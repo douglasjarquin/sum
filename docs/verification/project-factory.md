@@ -1,0 +1,39 @@
+# GitHub Projects factory acceptance
+
+Use a disposable GitHub Projects board, disposable repositories, a private HC profile, and the operator's authorized authenticated harnesses.
+Gather the exact candidate, base and PR SHAs, board and issue IDs, verified terminal and parent identities, timestamps, and saved reports.
+Keep credential values and private issue content out of transcripts.
+
+| Scenario | Expected evidence | Observed delivery status |
+| --- | --- | --- |
+| Discovery | Both harness projections resolve to the optional factory skill and legacy files match their pinned baseline. | Covered by the package assertions. |
+| Wake CLI | An absent slot is launched, uncertain launch is reconciled, and only the exact qualified idle terminal is sent input. | Automated command-boundary scenarios in `tests/test_project_factory_wake.py`. |
+| Isolated native transport | Installed HC starts one root, recovers a missing address from its attempt label, delivers a guarded wake, and starts a different terminal after the old one exits. | Observed with HC 0.1.22 and a model-free foreground fixture in a scratch core. |
+| Actual scheduled harness | An enabled disposable scheduler reaches the selected authenticated model, receives work that arrived while idle, and resumes from a confirmed coordinator exit. | Not run. Requires a qualified authenticated HC coordinator and a disposable schedule. |
+| Cross-model recovery | Reproduce interruption after claim and after draft PR creation, then resume with another supported model without duplicate work. | Not run. Requires authenticated harnesses and a writable disposable board and repo. |
+| Admission | Two eligible repos share a global limit of two with a local limit of one, and a waiting PR frees capacity. | Not run against actual agents. |
+| Review and delivery | An independent reviewer reports on the actual head. Ready-only required CI starts where configured. `Done` leaves the issue open until the operator's default-branch merge. | Not run against a writable GitHub pilot. |
+| Regression and repair | Conflicts or required CI failures send a factory issue from `Done` to `In review`. A repaired head earns new evidence and returns to `Done`. | Not run against a writable GitHub pilot. |
+| Board workflow settings | Project status changes preserve the GitHub issue state, and archive or linkage rules allow upkeep. | Not run against the deployment board. A workflow's enabled flag does not establish its trigger or effect. |
+
+## Model-free native wake evidence
+
+The baseline checkout had no optional factory skill, wake command, or packaged factory link.
+During implementation the first isolated HC run launched `t1` but could not recover its identity on the next pass.
+The installed HC's `ls --all --json` summary omitted labels even though the exact terminal's `get --json` result included them.
+The current wake command uses HC's server-side label filter when the address receipt is missing and verifies the exact result with `get`.
+
+An isolated fixture with fresh socket, state, and config paths emitted native idle status and exited after reading a single wake.
+The commands were driven through the wake module, using the real installed HC executable.
+
+```text
+Started t1; verify the coordinator's first turn.
+Wait reason: status
+Wake sent to t1; HC turn 0.
+Started t2; verify the coordinator's first turn.
+Model-free native HC proved launch, missing-address reconciliation, guarded wake and replacement.
+```
+
+This evidence covers the wake command and upstream HC transport.
+An interactive model session, LaunchAgent cadence, GitHub writes, and independent candidate delivery still require the acceptance rows above.
+Activate only after the deployment board qualifies and the operator authorizes it.

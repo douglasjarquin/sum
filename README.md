@@ -42,6 +42,7 @@ Preserve unfinished work and existing helper relationships when changing tasks o
 | [Resume](skills/sum-resume/SKILL.md) | Inspecting actual work, reports, and recipients after interruption |
 
 The `.agents/skills/` and `.claude/skills/` links expose the four native procedures plus `sum-develop` for repository maintenance.
+Both harnesses also expose the optional [GitHub Projects factory](skills/sum-project-factory/SKILL.md) for an explicitly enrolled board and its open pull requests.
 `CLAUDE.md`, `GEMINI.md`, and `GROK.md` point to the same entry contract; a pointer is not harness qualification.
 Helpers in other repositories receive the absolute procedure path in their briefs.
 
