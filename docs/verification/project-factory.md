@@ -35,5 +35,7 @@ Model-free native HC proved launch, missing-address reconciliation, guarded wake
 ```
 
 This evidence covers the wake command and upstream HC transport.
+A separate isolated Codex CLI probe reached reported `working` status with the intended startup prompt and no enrolled repositories.
+That probe did not establish a completed authenticated factory turn or guarded wake after completion.
 An interactive model session, LaunchAgent cadence, GitHub writes, and independent candidate delivery still require the acceptance rows above.
 Activate only after the deployment board qualifies and the operator authorizes it.

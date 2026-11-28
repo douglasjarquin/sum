@@ -82,6 +82,11 @@ class FactoryWakeTest(unittest.TestCase):
         self.save_attempt(address="t1")
         for terminal in (
             self.terminal("one", argv=["/bin/zsh"]),
+            self.terminal("one", cwd="/another/checkout"),
+            self.terminal("one", parent="t9"),
+            self.terminal("one", keep=True),
+            self.terminal("one", pid=None),
+            self.terminal("one", status={"state": "idle", "app": "foreign"}),
             self.terminal("one", status={"state": "done", "app": "codex"}),
             self.terminal("one", status={"state": "blocked", "app": "codex"}),
             self.terminal("different"),
@@ -108,6 +113,13 @@ class FactoryWakeTest(unittest.TestCase):
         calls = self.wake({"terminals": [self.slot(finished)]}, finished, {"address": "t2"})
         self.assertEqual(calls[2][0], "run")
         self.assertEqual(wake.read_receipt(self.profile)["address"], "t2")
+
+    def test_finished_attempt_does_not_replace_an_occupied_slot(self):
+        self.save_attempt(address="t1")
+        finished = self.terminal("one", state="finished", reason="exited")
+        foreign = self.terminal("different", address="t2")
+        calls = self.wake({"terminals": [self.slot(finished), self.slot(foreign)]}, finished)
+        self.assertEqual(calls, [("ls", "--all"), ("get", "t1")])
 
     def test_replacement_can_use_a_new_profile_after_old_program_exits(self):
         self.save_attempt(address="t1")
