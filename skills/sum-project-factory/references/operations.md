@@ -119,8 +119,8 @@ Keep the PR ID for later reconciliation even if the issue disappears from visibl
 | Observed result | Factory action |
 | --- | --- |
 | Pre-promotion checks, evidence, or independent review are incomplete | Keep an early PR in draft. |
-| Pre-promotion gates complete but a required check runs only after readiness | Publish the actual pending check state in the Pipeline and mark the PR ready. Keep the issue in `In review`. |
-| Current reviewed head, required CI, required approvals, and GitHub merge requirements pass | Check the current PR and issue again and move the open issue to `Done`. |
+| An early draft has passed independent review and all checks that can run before promotion, and its evidence is published | Mark the PR ready and re-read it. If any required check runs only after readiness, record it as pending in the Pipeline and keep the issue in `In review`. |
+| The PR is out of draft and its current reviewed head, required CI, required approvals, and GitHub merge requirements pass | Check the current PR and issue again and move the open issue to `Done`. |
 | PR or board read is incomplete or GitHub reports an unknown merge state | Record the evidence gap and retry on a later wake. Keep the last confirmed result visible as stale. |
 | Confirmed loss on an open factory PR in `Done` | Move the issue back to `In review` and record the failure. |
 | PR merged by the operator | End upkeep and verify closure through GitHub's closing link. |
