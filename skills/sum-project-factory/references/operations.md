@@ -72,7 +72,9 @@ GitHub's board field update does not compare the previous Status.
 Only the coordinator writes factory project status.
 Read item identity, repository, issue state, and current status immediately before the mutation, then read back and record the result.
 If the operator withdraws or reassigns an issue or a workflow moves it unexpectedly, preserve the work and surface the conflict.
-For a manual override of a factory-owned item, disable wake scheduling and settle the current turn before editing its Status.
+For a manual override of a factory-owned item, disable wake scheduling and ask the coordinator to stop taking work.
+Settle its owned assignments and pending effects, preserve their evidence, and confirm the exact coordinator has exited before editing the Status.
+Native completion messages can trigger reconciliation after the timer is disabled.
 A simultaneous board write can fall between the factory's pre-read and update and remain invisible on readback.
 If a simultaneous edit is reported, reconcile the intended status with the operator before continuing the affected item.
 Do not rewrite an issue status to override an external withdrawal.
