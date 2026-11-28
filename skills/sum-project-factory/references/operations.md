@@ -39,7 +39,9 @@ A scheduled wake does not enroll, start, stop, or change the user's shared core.
 Before scheduling, run `python3 skills/sum-project-factory/scripts/wake.py /absolute/private/path/factory.json` with the intended interpreter and qualify the actual startup prompt, session status and next wake.
 Open or attach to the named coordinator on the enrolled core to inspect its actual conversation and resolve any interactive setup.
 A process that stays live after a turn must report literal `idle` to receive the scheduled guarded wake.
-Use a different operator-approved, qualified launch profile if this cannot be demonstrated.
+A session that remains at `done` after a turn cannot qualify with this wake command.
+HC 0.1.22 lacks a guarded send for that state. See [upstream HC issue #154](https://github.com/herdrdev/herdr-core/issues/154).
+Use a different operator-approved, qualified launch profile if idle cannot be demonstrated.
 The wake command deliberately does not force input, target a finished shell, or restart a busy or blocked agent.
 A wake diagnostic includes the address and observed state. Inspect it together with the last completed pass and outstanding assignments.
 Before a profile change, stop its scheduled entry and settle the prior coordinator and owned assignments. Keep the worktree, task notes, and old attempt evidence.

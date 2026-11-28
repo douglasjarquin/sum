@@ -9,7 +9,7 @@ Keep credential values and private issue content out of transcripts.
 | Discovery | Both harness projections resolve to the optional factory skill and legacy files match their pinned baseline. | Covered by the package assertions. |
 | Wake CLI | An absent slot is launched, uncertain launch is reconciled, and only the exact qualified idle terminal is sent input. | Automated command-boundary scenarios in `tests/test_project_factory_wake.py`. |
 | Isolated native transport | Installed HC starts one root, recovers a missing address from its attempt label, delivers a guarded wake, and starts a different terminal after the old one exits. | Observed with HC 0.1.22 and a model-free foreground fixture in a scratch core. |
-| Actual scheduled harness | An enabled disposable scheduler reaches the selected authenticated model, receives work that arrived while idle, and resumes from a confirmed coordinator exit. | Not run. Requires a qualified authenticated HC coordinator and a disposable schedule. |
+| Actual scheduled harness | An enabled disposable scheduler reaches the selected authenticated model, receives work that arrived while idle, and resumes from a confirmed coordinator exit. | Blocked for the tested Codex profile. It reports `done` after a turn, while HC 0.1.22 cannot condition a send on `done`. LaunchAgent cadence was not run. |
 | Cross-model recovery | Reproduce interruption after claim and after draft PR creation, then resume with another supported model without duplicate work. | Not run. Requires authenticated harnesses and a writable disposable board and repo. |
 | Admission | Two eligible repos share a global limit of two with a local limit of one, and a waiting PR frees capacity. | Not run against actual agents. |
 | Review and delivery | An independent reviewer reports on the actual head. Ready-only required CI starts where configured. `Done` leaves the issue open until the operator's default-branch merge. | Not run against a writable GitHub pilot. |
@@ -35,7 +35,10 @@ Model-free native HC proved launch, missing-address reconciliation, guarded wake
 ```
 
 This evidence covers the wake command and upstream HC transport.
-A separate isolated Codex CLI probe reached reported `working` status with the intended startup prompt and no enrolled repositories.
-That probe did not establish a completed authenticated factory turn or guarded wake after completion.
+A separate isolated Codex CLI 0.172.0 probe reached `working` with the factory startup prompt and no enrolled repositories.
+A read-only Codex turn completed in a second isolated probe, and HC reported the live terminal as `done`.
+HC 0.1.22 only accepts `idle` or `working` as send conditions.
+[Upstream HC issue #154](https://github.com/herdrdev/herdr-core/issues/154) tracks conditional sends to a `done` recipient.
+This profile cannot qualify for recurring guarded factory wakes with the tested HC version.
 An interactive model session, LaunchAgent cadence, GitHub writes, and independent candidate delivery still require the acceptance rows above.
 Activate only after the deployment board qualifies and the operator authorizes it.
