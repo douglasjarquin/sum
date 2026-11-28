@@ -1,0 +1,14 @@
+# Project factory
+
+runner: native HC
+
+The floor is an operator-enrolled GitHub Projects board.
+Use the [GitHub Projects factory skill](../../sum-project-factory/SKILL.md) from the native HC coordinator.
+Its [operations guide](../../sum-project-factory/references/operations.md) defines the private profile, wake command, and acceptance requirements.
+
+The factory picks up open `Ready` issues within the global and per-repository lane limits.
+It moves them through `In progress` and independent review in `In review`, then to `Done` when their PRs are ready to merge.
+It watches open factory PRs and returns an issue to `In review` when its PR loses merge readiness.
+The operator merges. GitHub closes the linked issue when the PR merges into the repository’s default branch.
+
+Run this factory from native HC. The Grok Bot factory runner supports the software and directive workflows.
