@@ -1,6 +1,7 @@
 ---
 name: sum-work
 description: Brief and launch a native HC worker for approved software work. The lead session stays free for messages.
+compatibility: Requires an HC-backed Herdr session with native status and notifications.
 ---
 # Work
 

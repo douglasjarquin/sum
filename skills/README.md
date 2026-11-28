@@ -1,0 +1,36 @@
+# Sum skills
+
+Start here to find a procedure and check what it needs to run.
+Codex discovers project skills through `.agents/skills/` and Claude Code through `.claude/skills/`.
+Sum uses symlinks in both directories to the source files linked below.
+
+## Requires native HC
+
+- [sum-work](sum-work/SKILL.md) briefs and launches workers in Herdr and steers their work through native HC messages.
+
+## Maintenance and shared procedures
+
+- [sum-develop](sum-develop/SKILL.md) maintains Sum in the current coding environment.
+- [sum-review](sum-review/SKILL.md) independently reviews a stable candidate and reports findings.
+- [sum-finish](sum-finish/SKILL.md) accounts for checks, findings, authorized delivery, and cleanup.
+- [sum-resume](sum-resume/SKILL.md) reconciles task state after an interruption.
+
+Review, Finish, and Resume use the current harness during maintenance.
+They use HC to inspect and communicate with native assignments when operating in Herdr.
+
+## Portable verification
+
+- [verify](../tools/verify/skills/verify/SKILL.md) runs and reports repository checks.
+- [evidence](../tools/verify/skills/evidence/SKILL.md) captures before-and-after evidence.
+- [create-verification](../tools/verify/skills/create-verification/SKILL.md) creates a repository verification contract.
+- [maintain-verification](../tools/verify/skills/maintain-verification/SKILL.md) updates an existing verification contract.
+
+These tools run without Herdr or HC.
+See [Verification](../VERIFY.md) for the tool requirements.
+
+## Factory settings
+
+The [factory catalog](sum-factory/factories/) contains settings files that point to their workflows.
+
+- [Copy](sum-factory/factories/copy.md) uses the Grok Bot directive workflow with Notion as its floor and Spiral for writing.
+- [Software](sum-factory/factories/software.md) requires the [preserved legacy installation](../docs/legacy.md).
