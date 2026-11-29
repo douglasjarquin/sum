@@ -31,6 +31,7 @@ class InstructionPackageTest(unittest.TestCase):
     def test_active_documentation_links_resolve(self):
         documents = [ROOT / name for name in ("AGENTS.md", "README.md", "CONTRIBUTING.md", "VERIFY.md")]
         documents += list((ROOT / "docs").glob("*.md"))
+        documents.append(ROOT / "skills/README.md")
         documents += list((ROOT / "skills").glob("*/SKILL.md"))
         documents += list((ROOT / "templates").glob("*.md"))
         documents += [ROOT / "docs/verification/issue-348.md"]

@@ -32,18 +32,9 @@ If an existing conversation is stuck in operator routing, say: “Maintain Sum i
 No restart, extra role confirmation, memory wipe, or global harness change is needed.
 Preserve unfinished work and existing helper relationships when changing tasks or modes.
 
-## Four native procedures
+## Skills
 
-| Procedure | Use it for |
-| --- | --- |
-| [Work](skills/sum-work/SKILL.md) | Brief and launch a native HC worker, then steer from messages |
-| [Review](skills/sum-review/SKILL.md) | Independent inspection of a specified frozen candidate and explicit report to the parent |
-| [Finish](skills/sum-finish/SKILL.md) | Required checks, findings, authorized delivery, and conservative cleanup |
-| [Resume](skills/sum-resume/SKILL.md) | Inspecting actual work, reports, and recipients after interruption |
-
-The `.agents/skills/` and `.claude/skills/` links expose the four native procedures plus `sum-develop` for repository maintenance.
-Both harnesses also expose the optional [GitHub Projects factory](skills/sum-project-factory/SKILL.md) for an explicitly enrolled board and its open pull requests.
-The [factory settings directory](skills/sum-factory/factories/) lists `copy`, `software`, and `project`.
+Browse the [skill index](skills/README.md) to find native HC operations, maintenance procedures, verification tools, and factory settings.
 `CLAUDE.md`, `GEMINI.md`, and `GROK.md` point to the same entry contract; a pointer is not harness qualification.
 Helpers in other repositories receive the absolute procedure path in their briefs.
 

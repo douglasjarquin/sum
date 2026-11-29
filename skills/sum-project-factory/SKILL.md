@@ -1,6 +1,7 @@
 ---
 name: sum-project-factory
 description: Run an explicitly enrolled GitHub Projects factory in native HC, with persistent issue claims, bounded worker lanes, independent review, and upkeep of its open pull requests.
+compatibility: Requires an HC-backed Herdr session with native status and notifications, and access to an enrolled GitHub Projects board.
 ---
 # GitHub Projects factory
 
