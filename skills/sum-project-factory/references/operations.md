@@ -135,7 +135,8 @@ Launch the approved role through [Work](../../sum-work/SKILL.md#brief-and-launch
 When a builder hands off the frozen candidate, move the issue to `In review` and dispatch the independent reviewer using [Review](../../sum-review/SKILL.md).
 Collect that review and account for its terminal before reusing the lane.
 Use [Finish](../../sum-finish/SKILL.md) and the [PR template](../../../templates/pull-request.md) for the current candidate's Pipeline table, evidence, required checks and review.
-Use the target repo's authored checks. Fix blocking findings and refresh verification against the replacement candidate.
+Route current blocking findings to a fresh worker with the [repair brief](../../sum-work/SKILL.md#brief-and-launch).
+The repair worker follows [Finish's repair procedure](../../sum-finish/SKILL.md#capture-lessons-from-review-repairs) and records the result before handing off the replacement for the target repo's required checks and fresh independent review.
 
 If a PR must exist before all checks run, save a draft-creation intent, then open an authorized draft using the issue's closing link and default base.
 After an ambiguous creation result, look up the exact branch and base and verify the closing link and task ownership before taking action.

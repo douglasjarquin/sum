@@ -76,6 +76,9 @@ A helper brief contains:
 - Whether bounded further delegation is allowed.
 - The actual immediate parent and this obligation: save the report, then report findings, completion, a question, or a blocker with `hc send <actual-parent-address>`; wait for the parent to collect the report and close the completed worker.
 
+For a separately assigned repair of a current independent finding, include the finding, the saved review report, and the exact candidate it covers.
+Specify the paths and checks authorized for the repair and any lesson capture, and point the worker to [Finish's repair procedure](../sum-finish/SKILL.md#capture-lessons-from-review-repairs).
+
 Keep the referenced Sum checkout available while helpers use it, including when working in another repository.
 Use native `hc run --bg` from the validated lead so HC supplies parentage, notifications, and parent-linked lifetime.
 Read `hc run --help` for the installed launch syntax and selected interactive harness.
