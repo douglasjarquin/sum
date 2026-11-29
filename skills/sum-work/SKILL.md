@@ -71,6 +71,7 @@ A helper brief contains:
 - The task, bounded role, allowed edits, and forbidden scope.
 - Absolute repository/worktree and report paths plus the readable absolute path to the applicable Sum `SKILL.md`; instruct it to read that procedure and necessary referenced resources.
 - The target repository's applicable instructions, candidate/snapshot, and required checks/evidence.
+- For a reviewer, include the exact merge-base SHA and specify which review helpers [Review](../sum-review/SKILL.md) may use within the assignment's concurrency limits.
 - The resolved absolute path to the PR template when the helper prepares delivery artifacts in another repository.
 - Whether bounded further delegation is allowed.
 - The actual immediate parent and this obligation: save the report, then report findings, completion, a question, or a blocker with `hc send <actual-parent-address>`; wait for the parent to collect the report and close the completed worker.

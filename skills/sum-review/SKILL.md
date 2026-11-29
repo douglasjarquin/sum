@@ -10,13 +10,22 @@ A bounded reviewer remains a reviewer, even when inspecting Sum itself.
 
 Remain the bounded reviewer named by your brief.
 Review independently in a separate agent from the builder; do not substitute the builder's self-review.
-Read the absolute procedure path and target repository instructions, assigned scope, candidate/snapshot, required checks, report path, and concrete immediate parent/reporting route.
+Read the absolute procedure path and target repository instructions, assigned scope, candidate/snapshot and merge base, required checks, report path, and concrete immediate parent/reporting route.
 If any essential input is missing, save the gap and send a bounded question to that parent.
 Do not become lead or start helpers unless the brief explicitly permits it.
 
 Confirm the actual source and candidate, including relevant dirty/untracked inputs.
 Review only a [`frozen`](../sum-finish/SKILL.md#candidate-lifecycle) candidate; if its inputs change, report it `superseded` and request a new one.
 Inspect the requirements and actual diff/source independently of the builder's summary.
+Stay within the brief's limits on review helpers and follow the target repository's review settings.
+Before invoking `ce-code-review`, check its effective `cross_model_review_mode` using the installed skill's configuration rules.
+Unless the user explicitly authorized a second provider for this review, proceed only when the effective mode is `off` or the harness can enforce an explicit user prohibition on external review.
+If neither applies, report the configuration gap to the parent and leave the review incomplete.
+From the frozen candidate's checkout, invoke Compound Engineering's `ce-code-review mode:agent base:<merge-base-sha>` using the skill name exposed by your harness.
+Use findings only from a review of the assigned base and candidate.
+Check any assigned inputs the review did not cover, including relevant untracked files.
+If the skill is unavailable, returns an incomplete result, or reviews the wrong base or candidate, report the gap to the parent and leave the review incomplete.
+
 Use the target repository's review/verification requirements; the optional [engineering rubric](../../.agents/skills/verify/references/engineering-principles.md) adds questions, not architecture.
 Inspect before/after evidence for the changed behavior, base/candidate correspondence, redaction, and explicit baseline limitations.
 Check that prescribed-check accounting includes non-pass and unrun scenarios and that aggregate coverage does not claim separately observed steps.
@@ -24,6 +33,7 @@ Do not edit the candidate during read-only review.
 Run a check only when authorized and safe for this snapshot; tests may write source or shared state.
 
 Save a substantive report at the absolute assigned path outside disposable checkouts.
+Keep the `ce-code-review` result alongside the report and cite it there.
 Include candidate identity, reviewed scope, concrete findings with severity/location/consequence, required action, checks actually run, and limitations.
 Account for the prescribed-check inventory and distinguish observed check results from aggregate coverage or unrun scenarios.
 Separate observed defects from advice; say when no blocking findings remain without implying unrun checks passed.

@@ -13,7 +13,7 @@ Sum uses symlinks in both directories to the source files linked below.
 ## Maintenance and shared procedures
 
 - [sum-develop](sum-develop/SKILL.md) maintains Sum in the current coding environment.
-- [sum-review](sum-review/SKILL.md) independently reviews a stable candidate and reports findings.
+- [sum-review](sum-review/SKILL.md) uses Compound Engineering's `ce-code-review` to independently review a stable candidate and report findings.
 - [sum-finish](sum-finish/SKILL.md) accounts for checks, findings, authorized delivery, and cleanup.
 - [sum-resume](sum-resume/SKILL.md) reconciles task state after an interruption.
 
