@@ -71,7 +71,7 @@ test("docs index links the seven sections and the docs/*.md sources", async ({
   ]);
 });
 
-test("skills lists the four procedures under their canonical names", async ({
+test("skills lists the four procedures and three factories by name", async ({
   page,
 }) => {
   await page.goto("skills/");
@@ -82,6 +82,11 @@ test("skills lists the four procedures under their canonical names", async ({
     "/sum-resume",
   ]);
   await expect(page.locator('a[href$="/skills/sum-develop/SKILL.md"]')).toHaveText("sum-develop");
-  await expect(page.locator('a[href$="/skills/sum-project-factory/SKILL.md"]')).toHaveText("sum-project-factory");
+  const factories = page.getByRole("region", { name: "Factories", exact: true });
+  for (const name of ["sum-copy-factory", "sum-project-factory", "sum-software-factory"]) {
+    await expect(factories.getByRole("link", { name, exact: true })).toHaveAttribute(
+      "href", `https://github.com/douglasjarquin/sum/blob/main/skills/${name}/SKILL.md`
+    );
+  }
   await expect(page.locator("main")).toContainText("HC identity is required only for actual HC operations and native acceptance");
 });

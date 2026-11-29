@@ -34,7 +34,7 @@ Preserve unfinished work and existing helper relationships when changing tasks o
 
 ## Skills
 
-Browse the [skill index](skills/README.md) to find native HC operations, maintenance procedures, verification tools, and factory settings.
+Browse the [skill index](skills/README.md) to find native HC operations, maintenance procedures, verification tools, and all three factory skills.
 `CLAUDE.md`, `GEMINI.md`, and `GROK.md` point to the same entry contract; a pointer is not harness qualification.
 Helpers in other repositories receive the absolute procedure path in their briefs.
 

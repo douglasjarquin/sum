@@ -7,8 +7,15 @@ Sum uses symlinks in both directories to the source files linked below.
 ## Requires native HC
 
 - [sum-work](sum-work/SKILL.md) briefs and launches workers in Herdr and steers their work through native HC messages.
-- [sum-project-factory](sum-project-factory/SKILL.md) coordinates work from an enrolled GitHub Projects board and maintains its open pull requests.
+
+## Factories
+
+- [sum-copy-factory](sum-copy-factory/SKILL.md) routes copy work to the Grok Bot directive workflow with Notion and Spiral.
+- [sum-project-factory](sum-project-factory/SKILL.md) coordinates work from an enrolled GitHub Projects board using native HC.
   See [factory verification](../docs/verification/project-factory.md) for runtime qualification.
+- [sum-software-factory](sum-software-factory/SKILL.md) routes the generic software lane to a [preserved legacy installation](../docs/legacy.md).
+
+The [factory settings](sum-factory/factories/) remain the inputs for their respective workflows.
 
 ## Maintenance and shared procedures
 
@@ -29,11 +36,3 @@ They use HC to inspect and communicate with native assignments when operating in
 
 These tools run without Herdr or HC.
 See [Verification](../VERIFY.md) for the tool requirements.
-
-## Factory settings
-
-The [factory catalog](sum-factory/factories/) contains settings files that point to their workflows.
-
-- [Copy](sum-factory/factories/copy.md) uses the Grok Bot directive workflow with Notion as its floor and Spiral for writing.
-- [Software](sum-factory/factories/software.md) requires the [preserved legacy installation](../docs/legacy.md).
-- [Project](sum-factory/factories/project.md) uses native HC and an enrolled GitHub Projects board.

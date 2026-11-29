@@ -47,6 +47,7 @@ Read [Develop](skills/sum-develop/SKILL.md) for maintenance; these four procedur
 - [Resume](skills/sum-resume/SKILL.md): inspect actual work and recipients before continuing.
 
 Use [GitHub Projects factory](skills/sum-project-factory/SKILL.md) for an explicitly enrolled factory and its scheduled native workflow.
+Use [Copy factory](skills/sum-copy-factory/SKILL.md) for the Grok Bot copy workflow and [Software factory](skills/sum-software-factory/SKILL.md) for the generic lane on the preserved legacy installation.
 
 Keep a small [task note](templates/task.md) and separate helper reports outside disposable worktrees.
 Repository development uses [VERIFY.md](VERIFY.md); it is optional tooling, not ordinary startup.
