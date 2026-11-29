@@ -107,6 +107,29 @@ If a prior helper is still live, preserve its authority and report route and rec
 If the old attempt is conclusively over, consume any valid candidate-specific report or assign a new attempt on the preserved worktree.
 On inconclusive evidence, keep the item and report the blocker. Continue independent work within the remaining capacity.
 
+## Helper launch
+
+Keep helper presets in a user-owned `helpers.json` beside `factory.json`, in the same mode-0700 directory.
+When storing a profile in a Sum checkout, use an ignored directory such as `.sum/factory/`.
+Set the settings file's mode to `0600` and keep credentials in the harness's credential store.
+
+Give each role an operator-approved HC `template` name, an interactive `argv` array starting with an absolute executable, or both.
+For example:
+
+```json
+{
+  "build": {"template": "my-builder"},
+  "repair": {"template": "my-builder"},
+  "review": {"argv": ["/absolute/path/to/reviewer"]}
+}
+```
+
+Before reserving a lane or claiming a new issue, resolve the assignment's launch settings from the enrolled profile directory.
+If using a named template, inspect it on the isolated factory core and verify that its command, account, and permissions match the operator's approval.
+When a role entry gives both fields, require the configured template to match that argv.
+If a role has no approved launch settings, record the blocker for that assignment and continue other eligible work.
+Launch the approved role through [Work](../../sum-work/SKILL.md#brief-and-launch) with its assignment brief.
+
 ## Review and promotion
 
 When a builder hands off the frozen candidate, move the issue to `In review` and dispatch the independent reviewer using [Review](../../sum-review/SKILL.md).
