@@ -45,6 +45,8 @@ Read [Develop](skills/sum-develop/SKILL.md) for maintenance; these four procedur
 - [Finish](skills/sum-finish/SKILL.md): account for required checks and findings, deliver within authority, and clean up conservatively.
 - [Resume](skills/sum-resume/SKILL.md): inspect actual work and recipients before continuing.
 
+Use [GitHub Projects factory](skills/sum-project-factory/SKILL.md) for an explicitly enrolled factory and its scheduled native workflow.
+
 Keep a small [task note](templates/task.md) and separate helper reports outside disposable worktrees.
 Repository development uses [VERIFY.md](VERIFY.md); it is optional tooling, not ordinary startup.
 The excluded [Grok Bot packs](docs/legacy.md) are a separate legacy product with their existing contracts.

@@ -1,0 +1,152 @@
+# Factory operations
+
+## Operator enrollment
+
+Use a single writer per board and one factory coordinator on this host.
+Authorize a board and exact repository allowlist, a global active-lane limit, and a positive maximum for each enrolled repository.
+Use a private user-owned directory with mode `0700` and a short path that fits HC's Unix socket limit.
+Keep the checkout readable while helpers rely on absolute paths from their briefs.
+Verify access as the same user, account, and harness that the scheduler will use.
+
+Create a JSON profile in that directory.
+The wake command reads `hc`, `session`, `coordinator`, and `status_app`.
+The skill reads the board, repositories, lane limits, and board qualification record.
+For example, with operator-selected paths and values:
+
+```json
+{
+  "hc": "/absolute/path/to/hc",
+  "session": "sum-factory-pilot",
+  "coordinator": ["/absolute/path/to/codex", "--no-daemon"],
+  "status_app": "codex",
+  "board": {"owner": "example-org", "number": 7},
+  "global_lanes": 2,
+  "repositories": {
+    "example-org/repo-one": {"active_lanes": 1, "checkout": "/absolute/path/to/repo-one"},
+    "example-org/repo-two": {"active_lanes": 1, "checkout": "/absolute/path/to/repo-two"}
+  },
+  "board_qualification": "board-qualification.md"
+}
+```
+
+Use the selected interactive executable and arguments that accept a startup prompt as the final argument.
+Choose a separately authorized HC session with a `sum-factory-` name.
+The wake command routes HC to a socket and XDG state, config, and runtime paths inside the profile directory, clearing any inherited terminal identity.
+Install any needed native status integration in that isolated profile and verify that HC notes are enabled there.
+HC may start this selected core through its ordinary CLI behavior.
+A scheduled wake does not enroll, start, stop, or change the user's shared core.
+
+Before scheduling, run `python3 skills/sum-project-factory/scripts/wake.py /absolute/private/path/factory.json` with the intended interpreter and qualify the actual startup prompt, session status and next wake.
+Open or attach to the named coordinator on the enrolled core to inspect its actual conversation and resolve any interactive setup.
+A process that stays live after a turn must report literal `idle` to receive the scheduled guarded wake.
+A session that remains at `done` after a turn cannot qualify with this wake command.
+HC 0.1.22 lacks a guarded send for that state. See [upstream HC issue #154](https://github.com/herdrdev/herdr-core/issues/154).
+Use a different operator-approved, qualified launch profile if idle cannot be demonstrated.
+The wake command deliberately does not force input, target a finished shell, or restart a busy or blocked agent.
+A wake diagnostic includes the address and observed state. Inspect it together with the last completed pass and outstanding assignments.
+Before a profile change, stop its scheduled entry and settle the prior coordinator and owned assignments. Keep the worktree, task notes, and old attempt evidence.
+Preserve any uncertain receipt and reconcile it against the exact core, attempt label, full inventory and side effects before authorizing a fresh attempt.
+
+On macOS use a user LaunchAgent whose `ProgramArguments` are the absolute Python path, the absolute wake script path, and the absolute JSON profile path.
+Set a repeating `StartCalendarInterval` cadence and distinct `StandardOutPath` and `StandardErrorPath` files in the private directory.
+Use the same profile from each invocation. Enable or remove this one job from the user's launchd domain only with the operator's approval.
+The job can coalesce missed calendar firings after sleep. If the machine is off, it needs the next scheduled or manual wake once available.
+Disabling wake scheduling stops new scheduled turns. Settle running work explicitly using its exact native identities.
+See [Apple's timed job guide](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/ScheduledJobs.html).
+
+## GitHub board qualification
+
+Resolve the Projects v2 owner, project ID, Status field ID and the option IDs for `Ready`, `In progress`, `In review`, and `Done`.
+Resolve repository identities and default branches through GitHub. Fetch issue item pages to exhaustion.
+Use authenticated `gh` for GitHub reads and writes through the documented [Projects API](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects).
+Read effective PR and branch rules with the same GitHub identity that will perform delivery.
+Use the board's existing Status field for intake and workflow status.
+
+The operator's board qualification record must identify the exact board, field and options, GitHub identity, approved repositories, and the observed effects of the workflow settings.
+Check status sync, Auto-close, Auto-archive, and PR linkage workflows.
+Prove on a disposable issue that moving to `Done` leaves it open and moving back to `In review` succeeds.
+Check that linking a draft PR and promoting it do not rewrite the required board state prematurely.
+Keep writes disabled for an unqualified or changed configuration. Ask for the exact settings or evidence that is missing.
+An API response showing a workflow is enabled does not establish its triggers.
+Do not change project workflows from a factory turn.
+
+GitHub's board field update does not compare the previous Status.
+Only the coordinator writes factory project status.
+Read item identity, repository, issue state, and current status immediately before the mutation, then read back and record the result.
+If the operator withdraws or reassigns an issue or a workflow moves it unexpectedly, preserve the work and surface the conflict.
+For a manual override of a factory-owned item, disable wake scheduling and ask the coordinator to stop taking work.
+Settle its owned assignments and pending effects, preserve their evidence, and confirm the exact coordinator has exited before editing the Status.
+Native completion messages can trigger reconciliation after the timer is disabled.
+A simultaneous board write can fall between the factory's pre-read and update and remain invisible on readback.
+If a simultaneous edit is reported, reconcile the intended status with the operator before continuing the affected item.
+Do not rewrite an issue status to override an external withdrawal.
+
+## Durable ownership and lanes
+
+Keep one [task note](../../../templates/task.md) per issue under `tasks/` beside the profile.
+Use the stable issue node ID as the note key.
+Record the board item, repository and issue URL, checkout and reserved worktree and branch, expected prior and intended next effect, candidate, required checks, assignment attempts and report paths, and linked PR once known.
+Persist small note updates by atomically replacing a staged file in the same directory before a board, GitHub, or HC action, then save the observed receipt.
+Keep reviews and command output beside the task note, outside the disposable worktree.
+The note is a record of identity and intent. Read live GitHub state for board status, PR state, policy and hosted CI.
+
+The coordinator reserves capacity for one active assignment at a time per issue.
+Build, review, and repair occupy one global lane and one lane in their repository.
+Both live assignments and unresolved possibly-live dispatch attempts count.
+Waiting solely for hosted CI, a human merge, or a decision uses no lane once the active assignment has been accounted for.
+When a cap is lowered below existing use, finish or settle work already holding lanes and admit no work above the new cap.
+Take an eligible existing repair or follow-up ahead of a new `Ready` item in the same repository.
+
+For a new claim, save the task intent and a stable branch reference, re-read the authorized open `Ready` item, move it to `In progress`, then read back before dispatch.
+Use a distinct worktree for every concurrent writer.
+Before each native launch preserve the exact planned task, role, frozen candidate when applicable, worktree, report destination, and a unique attempt label.
+Use HC native launch and first-message evidence. Record the assigned address and immediate parent in the task note.
+Never assume a launch failed merely because its response was lost.
+After a coordinator exit, first inspect the previous exact core, attempt label and live process, actual worktree, saved reports, and any remote effects.
+If a prior helper is still live, preserve its authority and report route and record the blocker. A new coordinator does not acquire its parent relationship.
+If the old attempt is conclusively over, consume any valid candidate-specific report or assign a new attempt on the preserved worktree.
+On inconclusive evidence, keep the item and report the blocker. Continue independent work within the remaining capacity.
+
+## Review and promotion
+
+When a builder hands off the frozen candidate, move the issue to `In review` and dispatch the independent reviewer using [Review](../../sum-review/SKILL.md).
+Collect that review and account for its terminal before reusing the lane.
+Use [Finish](../../sum-finish/SKILL.md) and the [PR template](../../../templates/pull-request.md) for the current candidate's Pipeline table, evidence, required checks and review.
+Use the target repo's authored checks. Fix blocking findings and refresh verification against the replacement candidate.
+
+If a PR must exist before all checks run, save a draft-creation intent, then open an authorized draft using the issue's closing link and default base.
+After an ambiguous creation result, look up the exact branch and base and verify the closing link and task ownership before taking action.
+Keep the PR ID for later reconciliation even if the issue disappears from visible project items.
+
+| Observed result | Factory action |
+| --- | --- |
+| Pre-promotion checks, evidence, or independent review are incomplete | Keep an early PR in draft. |
+| An early draft has passed independent review and all checks that can run before promotion, and its evidence is published | Mark the PR ready and re-read it. If any required check runs only after readiness, record it as pending in the Pipeline and keep the issue in `In review`. |
+| The PR is out of draft and its current reviewed head, required CI, required approvals, and GitHub merge requirements pass | Check the current PR and issue again and move the open issue to `Done`. |
+| PR or board read is incomplete or GitHub reports an unknown merge state | Record the evidence gap and retry on a later wake. Keep the last confirmed result visible as stale. |
+| Confirmed loss on an open factory PR in `Done` | Move the issue back to `In review` and record the failure. |
+| PR merged by the operator | End upkeep and verify closure through GitHub's closing link. |
+| PR closed unmerged | Show the blocker on the issue and keep it outside `Done`. Do not reopen it or create a replacement without direction. |
+
+Use repository rules and GitHub's required checks for the live PR head or applicable test merge commit.
+Read back PR identity, draft state, base, head and effective gates before and after publication, and before and after the board update.
+A GitHub mergeability flag by itself cannot establish passing required checks or approval.
+A pending check is different from a confirmed failed check.
+When a new PR head supersedes prior review evidence, the current candidate has lost the corresponding verified gate.
+For every new head, repeat the affected local checks, independent review and required hosted checks. Update the Pipeline before the issue returns to `Done`.
+The operator merges. The factory keeps the linked issue open through `Done` and performs no merge or issue close.
+
+## Maintain the open PRs
+
+Check tracked open factory PR IDs on every wake, including those whose issues were archived by GitHub.
+If a strict repository rule requires updating a clean branch, prefer GitHub's [expected-head branch update](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch), then re-read the resulting head.
+For conflicts or test failures, use a repair worker in the owned worktree and revalidate review and checks for the current PR head.
+If the operator or another writer changes the head unexpectedly, preserve that update and reconcile before pushing.
+Follow the repository's branch rules. A history rewrite needs separate authorization and a verified expected head.
+Leave a previously ready PR out of draft during upkeep unless repository policy calls for draft. The issue's status shows the repair state.
+Keep a bounded repair budget and backoff with the observed failure and candidate in the task note. Stop repeating the same failure on unchanged inputs and make the specific blocker visible.
+Use the existing `Blocked` option when the operator authorized that transition for the work; otherwise keep `In review` and record the reason on the issue.
+Handle unrelated repositories and PRs only when separately enrolled.
+
+For wake, claim or delivery uncertainty use [Resume](../../sum-resume/SKILL.md) against actual observations.
+Save the last completed wake time, action summary, and blockers in `last-pass.md` beside the profile.
