@@ -46,6 +46,28 @@ Claim completion only for a `complete` candidate:
 
 A required result that failed, is missing, or was cancelled withholds its mark unless the user explicitly changes that requirement.
 
+### Capture lessons from review repairs
+
+The worker assigned to repair an independent finding proves the fix against an identified stable snapshot while the replacement worktree remains in editing.
+Use the [Work snapshot procedure](../sum-work/SKILL.md#prepare-the-work) and retain the targeted fix proof in the repair report.
+
+Evaluate what the verified correction teaches about an assumption that could recur.
+Group findings that teach the same lesson.
+Before choosing new capture, look for that lesson in the target's relevant tests, lint rules, standards, solution notes, and any prior capture reports available to the assignment.
+Reuse prior capture only when it covers that lesson and the artifact or verified guard still applies to the replacement.
+For a qualifying lesson that still needs capture, check the brief and target rules for possible writes, including standards or terminology files, before invoking a skill.
+If the assignment already uses `lfg` and authorizes its capture step and delegation, give it the original finding and fix proof for its existing pre-shipping decision.
+Otherwise invoke the installed `ce-compound mode:non-interactive depth:lightweight` with the finding, corrected assumption, fix, and proof.
+If the skill or write authority is unavailable, record the limitation and continue the authorized repair.
+
+Inspect the result and actual diff because a skip message can also report an error.
+After interruption or failure, inspect the existing report and diff before repeating capture.
+Keep authorized, validated output and undo only identifiable, unfinished edits from this attempt.
+Use the existing blocker rules for uncertain ownership or failed required checks.
+
+In the existing repair report, record the captured artifact or verified guard, the prior outcome and current proof if reused, or the specific reason capture was skipped or unavailable.
+Freeze the replacement with any retained capture edits and collect required checks and fresh independent review for that exact identity before claiming completion.
+
 ## Deliver and clean up
 
 Perform only delivery the user authorized: commit, push, PR creation, publication, merge, and deployment are separate actions.

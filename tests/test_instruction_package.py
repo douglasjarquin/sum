@@ -34,7 +34,10 @@ class InstructionPackageTest(unittest.TestCase):
         documents.append(ROOT / "skills/README.md")
         documents += list((ROOT / "skills").glob("*/SKILL.md"))
         documents += list((ROOT / "templates").glob("*.md"))
-        documents += [ROOT / "docs/verification/issue-348.md"]
+        documents += [
+            ROOT / "docs/verification/issue-348.md",
+            ROOT / "skills/sum-project-factory/references/operations.md",
+        ]
         for document in documents:
             for target in re.findall(r"\]\(([^)]+)\)", document.read_text()):
                 if re.match(r"^[a-z]+:", target) or target.startswith("#"):

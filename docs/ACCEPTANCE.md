@@ -15,7 +15,7 @@ Do not restart the user's shared core or mutate foreign terminals.
 | Background work | Real project command and interactive reviewer run while lead remains available for messages |
 | Success and failure | Native test exit notifications plus inspected actual output/status for both zero and nonzero exits |
 | Reviewer return | Report saved, then explicitly sent to actual parent input without collection or copy/paste |
-| Follow-up | Completed reviewer closed after report collection; fresh fixer receives findings, then fresh reviewer checks the corrected frozen candidate and refreshes affected evidence |
+| Follow-up | Lead closes the completed reviewer after collecting the report and briefs a fresh repair worker with the finding, reviewed identity, and authorized paths and checks. The repair report records the lesson capture decision and a fresh reviewer checks the exact replacement. |
 | Helper question | Question or blocker leaves worker unfinished; actual answer saved, sent, and visibly applied without invented approval |
 | Roles and isolation | Helper remains bounded after reading entry; separate writer worktrees and stable validation inputs |
 | Startup uncertainty | Live terminal with undelivered assignment distinguished; inspect before recovery, no blind duplicate |
@@ -39,7 +39,7 @@ Include visual and CLI/API changes across the runs.
 | Scenario | Observable result |
 | --- | --- |
 | Review handoff | Builder report is followed by a distinct reviewer launch; substantive saved review reaches the actual lead |
-| Review correction | A seeded finding returns to the builder; corrected candidate receives affected checks and follow-up review |
+| Review correction | A seeded independent finding reaches a fresh repair worker. The worker proves the fix, records the capture decision, and includes retained edits in the replacement for required checks and follow-up review. |
 | Compact PR accounting | The PR uses one Pipeline row per category with Stage, Status, and Result columns; the detailed report accounts for every prescribed target step, with aggregate coverage identified and unrun manual acceptance explicit in the summary |
 | Published behavior evidence | Real before/after screenshots or redacted command/request-response text is accessible on the PR and names the actual base/candidate |
 | Baseline unavailable | Available after evidence is clearly labeled with the real reason the base could not run |
@@ -47,6 +47,15 @@ Include visual and CLI/API changes across the runs.
 | Candidate changed | Old evidence is retained with its identity but cannot close the new candidate's review or verification obligations |
 
 Record observed outcomes and limitations in [review and PR evidence](verification/review-pr-evidence.md).
+
+For Follow-up and Review correction, exercise these cases in a disposable target:
+
+- Seed a finding that overturns an assumption about supported behavior.
+  Observe the targeted fix proof, the retained capture artifact or guard, and the required checks and fresh review against the replacement that includes it.
+- Seed an applicable earlier solution note under a different filename from the one the repair would use, and route a current independent finding about the same lesson without naming the note in the brief.
+  Check that the repair report cites the existing note and shows it still applies, and that the replacement contains no duplicate note.
+- Exercise a justified skip, unavailable capture, or interruption.
+  Check that the report gives the actual reason and that the worker reconciles any partial changes before the replacement handoff.
 
 Invoked implementation, verification, and shipping workflows in operational mode must preserve the same role boundary: the lead launches the worker and returns to messages while that workflow runs.
 Repository maintenance follows [Develop](../skills/sum-develop/SKILL.md) through verification, independent review, finish, and resume using the current environment's supported tools.
