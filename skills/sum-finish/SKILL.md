@@ -56,17 +56,25 @@ Group findings that teach the same lesson.
 Before choosing new capture, look for that lesson in the target's relevant tests, lint rules, standards, solution notes, and any prior capture reports available to the assignment.
 Reuse prior capture only when it covers that lesson and the artifact or verified guard still applies to the replacement.
 For a qualifying lesson that still needs capture, check the brief and target rules for possible writes, including standards or terminology files, before invoking a skill.
+Before invoking capture, save an in-progress checkpoint at the assigned repair report path.
+Record the assignment and parent, starting candidate, worktree and repair diff identity, targeted proof, and the next unfinished step.
+Keep that evidence in the final report so a later turn can continue from the last confirmed effect.
 If the assignment already uses `lfg` and authorizes its capture step and delegation, give it the original finding and fix proof for its existing pre-shipping decision.
 Otherwise invoke the installed `ce-compound mode:non-interactive depth:lightweight` with the finding, corrected assumption, fix, and proof.
+Give either capture path the checkpoint's next step and ask it to return the capture result to this repair assignment so work can continue.
 If the skill or write authority is unavailable, record the limitation and continue the authorized repair.
 
+Treat `Documentation complete` and `Documentation skipped` as results of lesson capture.
 Inspect the result and actual diff because a skip message can also report an error.
 After interruption or failure, inspect the existing report and diff before repeating capture.
 Keep authorized, validated output and undo only identifiable, unfinished edits from this attempt.
 Use the existing blocker rules for uncertain ownership or failed required checks.
 
 In the existing repair report, record the captured artifact or verified guard, the prior outcome and current proof if reused, or the specific reason capture was skipped or unavailable.
-Freeze the replacement with any retained capture edits and collect required checks and fresh independent review for that exact identity before claiming completion.
+Freeze the replacement with any retained capture edits and continue through the authorized repair handoff.
+Save and send the final repair report with its candidate, actual checks, and any missing result under [Work](../sum-work/SKILL.md#receive-reports-and-steer).
+If the repair cannot continue, save and send the specific blocker and the last confirmed worktree and PR state.
+The replacement needs its required checks and fresh independent review before it is complete.
 
 ## Deliver and clean up
 

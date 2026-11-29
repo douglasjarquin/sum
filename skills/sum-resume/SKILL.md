@@ -26,12 +26,18 @@ Reconcile what actually exists before launching or sending anything:
 - Read each helper row's [assignment state](../sum-work/SKILL.md#assignment-lifecycle) and the [candidate state](../sum-finish/SKILL.md#candidate-lifecycle), and take the legal next move.
 - Compare the recorded candidate identity with the actual inputs and published head; a difference makes it `superseded`.
 - Inspect the actual PR head/body and publication receipts before resuming delivery; an uncertain edit must be reconciled before republishing.
-- A completed report is a claim to inspect against the actual candidate and required checks.
+- A completed report is a claim to inspect against the actual attempt, candidate, and required checks.
+  If the report is valid and its notice was missed, record that under Work's `reported` transition and collect it once.
+- If the turn ended without a final report, preserve the checkpoint and reconcile the worktree, saved proof, and any pushed head before resuming.
+  If the original assignment can receive follow-up, resume from its last confirmed effect.
+  Otherwise, settle that attempt and confirm that no writer remains before assigning a replacement on the preserved worktree.
+  If ownership, quiescence, or a remote effect remains uncertain, keep the attempt unresolved and record the blocker.
 - An uncertain launch or send may have succeeded; inspect native state, output, and reports instead of blind duplication.
 - A message wake may precede actual incoming input; wait for the input rather than scraping it from the wait result.
 - A timeout, busy/blocked status, or returned shell is not success or a reason to force input through a dialog.
 
 If the parent/report destination no longer hosts the intended active eligible agent, keep the report and deliberately reestablish the recipient before sending.
+Recovering an existing report does not transfer a live helper's parentage or cleanup authority.
 Do not type task instructions into a remembered shell or automatically restore an agent session.
 Ask the user only for essential missing authority or information; record the question and actual answer in the note.
 Restart no shared core, seize no foreign terminal, and implement no collector, replay loop, mailbox, or return service.

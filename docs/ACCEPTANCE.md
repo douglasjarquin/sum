@@ -57,8 +57,11 @@ For Follow-up and Review correction, exercise these cases in a disposable target
   Observe the targeted fix proof, the retained capture artifact or guard, and the required checks and fresh review against the replacement that includes it.
 - Seed an applicable earlier solution note under a different filename from the one the repair would use, and route a current independent finding about the same lesson without naming the note in the brief.
   Check that the repair report cites the existing note and shows it still applies, and that the replacement contains no duplicate note.
-- Exercise a justified skip, unavailable capture, or interruption.
-  Check that the report gives the actual reason and that the worker reconciles any partial changes before the replacement handoff.
+- Exercise a justified `Documentation skipped` result or unavailable capture.
+  Verify that the worker records the actual reason, continues the repair, and the parent receives the final handoff for the replacement.
+- Interrupt a repair after it saves the pre-capture checkpoint and before it hands off.
+  Verify that the checkpoint identifies the proved repair and the next unfinished step, and that Resume preserves scoped changes and reconciles any PR effect before continuing.
+  Exercise a capture that writes an authorized lesson and verify the retained edit is included in the candidate that receives required checks and fresh review.
 
 Invoked implementation, verification, and shipping workflows in operational mode must preserve the same role boundary: the lead launches the worker and returns to messages while that workflow runs.
 Repository maintenance follows [Develop](../skills/sum-develop/SKILL.md) through verification, independent review, finish, and resume using the current environment's supported tools.

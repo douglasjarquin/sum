@@ -22,16 +22,16 @@ The coordinator does not build, investigate failures, or wait for tests or CI in
 1. Verify the enrolled board, repository allowlist, limits, and previously qualified workflow settings.
    Read current GitHub, Git and HC evidence for existing claims.
    Resolve uncertainty using [Resume](../sum-resume/SKILL.md) before repeating any effect.
-2. Collect reports from actual assignments and account for their terminals.
-   Check all tracked open factory PRs, including PRs whose board items are hidden.
-   Record observed state, identify repairs, and make confirmed readiness regressions visible on the board.
+2. Reconcile every outstanding assignment and account for its lane.
+   Refresh review, checks, and published evidence for every tracked open PR, including PRs whose board items are hidden or archived.
+   Record each readiness decision or blocker and make confirmed readiness regressions visible on the board.
 3. Admit eligible active work with approved helper launch settings while both the global and repository caps allow it.
    Reserve a lane in the issue's task note before dispatch.
    Take ready follow-up or repair work before new issues in that repository.
    Pick open `Ready` issues in board query order.
 4. With a frozen candidate, hand off to an independent [Review](../sum-review/SKILL.md) reviewer and publish the current [Finish](../sum-finish/SKILL.md) evidence.
    Follow the factory promotion and regression rules in [operations](references/operations.md).
-5. Save concrete blockers, the last completed pass, open work references, and the next action.
+5. Save the pass time, lane accounting, PR dispositions, and concrete blockers with their next actions.
    Leave the session available for native reports or another wake.
    If the coordinator exits, preserve its task notes and reconcile the prior attempts from the next qualified session.
 
