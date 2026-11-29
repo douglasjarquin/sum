@@ -82,5 +82,6 @@ test("skills lists the four procedures under their canonical names", async ({
     "/sum-resume",
   ]);
   await expect(page.locator('a[href$="/skills/sum-develop/SKILL.md"]')).toHaveText("sum-develop");
+  await expect(page.locator('a[href$="/skills/sum-project-factory/SKILL.md"]')).toHaveText("sum-project-factory");
   await expect(page.locator("main")).toContainText("HC identity is required only for actual HC operations and native acceptance");
 });

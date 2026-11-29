@@ -4,7 +4,7 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILLS = ("sum-work", "sum-review", "sum-finish", "sum-resume", "sum-develop")
+SKILLS = ("sum-work", "sum-review", "sum-finish", "sum-resume", "sum-develop", "sum-project-factory")
 
 
 class InstructionPackageTest(unittest.TestCase):
