@@ -14,6 +14,7 @@ Log a precise blocker if any prerequisite fails.
 A scheduled wake starts or reaches the visible factory coordinator.
 The coordinator reconciles durable task notes and performs a bounded pass.
 Builders, reviewers, and repair workers run in separate native assignments under [Work](../sum-work/SKILL.md).
+Read the operator's [private helper settings](references/operations.md#helper-launch) for each role before dispatch.
 The coordinator does not build, investigate failures, or wait for tests or CI in its own turn.
 
 ## One pass
@@ -24,7 +25,7 @@ The coordinator does not build, investigate failures, or wait for tests or CI in
 2. Collect reports from actual assignments and account for their terminals.
    Check all tracked open factory PRs, including PRs whose board items are hidden.
    Record observed state, identify repairs, and make confirmed readiness regressions visible on the board.
-3. Admit eligible active work while both the global and repository caps allow it.
+3. Admit eligible active work with approved helper launch settings while both the global and repository caps allow it.
    Reserve a lane in the issue's task note before dispatch.
    Take ready follow-up or repair work before new issues in that repository.
    Pick open `Ready` issues in board query order.
