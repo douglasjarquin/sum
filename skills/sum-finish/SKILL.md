@@ -88,6 +88,15 @@ Read back the PR body and current head after publication; verify the table, revi
 An authorized draft PR may hold `published` before the other marks; it stays a draft and claims no completion.
 Never claim local/static proof establishes authenticated native acceptance or production adoption.
 
+### Pull request bodies
+
+Omit the “Built with Compound Engineering” badge from every Sum-created PR, including early drafts.
+When invoking `ce-commit-push-pr`, pass `branding:off` as the sole branding argument, replacing any branding argument supplied by `lfg` or `ce-work`.
+For an authorized rewrite of a Sum-created PR description, explicitly request removal of any existing Compound Engineering badge and preserve content outside the scope of the rewrite.
+Check the body before submitting it and confirm on readback that the badge is absent.
+
+### Cleanup
+
 For native HC resources, the immediate parent closes each assignment that is [`collected` or `cancelled`](../sum-work/SKILL.md#assignment-lifecycle) and records `closed` in the task note.
 Before ending a parent-linked terminal, account for required child work and preserve its results.
 Reinspect exact task-owned terminal identities/programs using installed HC help; stop no foreign/shared terminal or core.
