@@ -61,6 +61,7 @@ Record the assignment and parent, starting candidate, worktree and repair diff i
 Keep that evidence in the final report so a later turn can continue from the last confirmed effect.
 If the assignment already uses `lfg` and authorizes its capture step and delegation, give it the original finding and fix proof for its existing pre-shipping decision.
 Otherwise invoke the installed `ce-compound mode:non-interactive depth:lightweight` with the finding, corrected assumption, fix, and proof.
+Give either capture path the checkpoint's next step and ask it to return the capture result to this repair assignment so work can continue.
 If the skill or write authority is unavailable, record the limitation and continue the authorized repair.
 
 Treat `Documentation complete` and `Documentation skipped` as results of lesson capture.

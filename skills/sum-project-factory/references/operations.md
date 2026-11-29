@@ -145,8 +145,10 @@ The repair worker follows [Finish's repair procedure](../../sum-finish/SKILL.md#
 When an early draft is needed, record the authorized issue, exact branch, default base, and intended closing behavior before opening it under [Finish's PR body rules](../../sum-finish/SKILL.md#pull-request-bodies).
 Use a standalone closing reference such as `Closes #N` for complete issue delivery and a non-closing reference such as `Refs #N` for partial delivery.
 After creation or an ambiguous result, look up the exact branch and base and confirm task ownership and actual GitHub closing linkage against the saved intent.
-Check GitHub's closing issue references as well as the PR body.
-Recheck the linkage before promotion or a board transition and hold the affected action on a mismatch or unknown result.
+Check GitHub's closing issue references, the PR body, and closing keywords in the candidate's commits.
+A commit can close an issue on the default branch without a linked PR. See [GitHub's closing-keyword rules](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue#linking-a-pull-request-to-an-issue-using-a-keyword).
+Before promotion or a board transition, recheck the current PR scope against the issue's acceptance, the recorded closing intent, and GitHub's actual linkage.
+If the intent is missing, stale, or conflicts with the current scope or linkage, hold the affected action until the authorized intent and linkage are confirmed.
 Keep the PR ID for later reconciliation even if the issue disappears from visible project items.
 
 | Observed result | Factory action |
@@ -154,7 +156,7 @@ Keep the PR ID for later reconciliation even if the issue disappears from visibl
 | Pre-promotion checks, evidence, or independent review are incomplete, or an explicit hold applies to an early draft | Keep the early PR in draft and record the reason. |
 | The draft passed current independent review and applicable pre-promotion checks, the evidence is published, and any explicit hold is cleared | Mark the PR ready and read back the result. Record any ready-only required check as pending and keep the issue out of `Done` until it passes. |
 | A ready PR is a partial delivery | Keep the parent issue open outside `Done` and show its remaining acceptance. |
-| A ready PR completes the issue's acceptance and its current review, required CI, approvals, and merge requirements pass | Recheck the live PR and issue, confirm board qualification, and move the open issue to `Done`. Read back its status and that it remains open. |
+| A ready PR completes the issue's acceptance, its current review and merge gates pass, and no explicit hold prevents board completion | Recheck the live PR and issue, confirm board qualification, and move the open issue to `Done`. Read back its status and that it remains open. |
 | A required read is incomplete or GitHub reports an unknown merge state | Record the gap and retry on a later pass. Keep the last confirmed result visible as stale. |
 | Confirmed loss on an open factory PR in `Done` | Move the issue back to `In review` and record the failure. |
 | PR merged by the operator | End upkeep for that PR. Verify closure for a complete delivery, or verify that the parent of a partial delivery stays open outside `Done` with remaining work visible. Report any unexpected effect. |
@@ -167,6 +169,7 @@ A pending check is different from a confirmed failed check.
 When a new PR head supersedes prior review evidence, the current candidate has lost the corresponding verified gate.
 For every new head, repeat the affected local checks, independent review and required hosted checks. Update the Pipeline before the issue returns to `Done`.
 The operator merges. The factory keeps the linked issue open through `Done` and performs no merge or issue close.
+For partial delivery, remind the operator to preserve the non-closing intent in the final merge or squash message.
 
 ## Maintain the open PRs
 
