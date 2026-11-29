@@ -52,8 +52,8 @@ For Follow-up and Review correction, exercise these cases in a disposable target
 
 - Seed a finding that overturns an assumption about supported behavior.
   Observe the targeted fix proof, the retained capture artifact or guard, and the required checks and fresh review against the replacement that includes it.
-- Start with an applicable earlier capture and route a current independent finding that teaches the same lesson through repair.
-  Check that the report cites the earlier capture and shows it still applies, and that the replacement contains one copy of the lesson.
+- Seed an applicable earlier solution note under a different filename from the one the repair would use, and route a current independent finding about the same lesson without naming the note in the brief.
+  Check that the repair report cites the existing note and shows it still applies, and that the replacement contains no duplicate note.
 - Exercise a justified skip, unavailable capture, or interruption.
   Check that the report gives the actual reason and that the worker reconciles any partial changes before the replacement handoff.
 

@@ -53,6 +53,7 @@ Use the [Work snapshot procedure](../sum-work/SKILL.md#prepare-the-work) and ret
 
 Evaluate what the verified correction teaches about an assumption that could recur.
 Group findings that teach the same lesson.
+Before choosing new capture, look for that lesson in the target's relevant tests, lint rules, standards, solution notes, and any prior capture reports available to the assignment.
 Reuse prior capture only when it covers that lesson and the artifact or verified guard still applies to the replacement.
 For a qualifying lesson that still needs capture, check the brief and target rules for possible writes, including standards or terminology files, before invoking a skill.
 If the assignment already uses `lfg` and authorizes its capture step and delegation, give it the original finding and fix proof for its existing pre-shipping decision.
