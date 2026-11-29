@@ -138,7 +138,7 @@ Use [Finish](../../sum-finish/SKILL.md) and the [PR template](../../../templates
 Route current blocking findings to a fresh worker with the [repair brief](../../sum-work/SKILL.md#brief-and-launch).
 The repair worker follows [Finish's repair procedure](../../sum-finish/SKILL.md#capture-lessons-from-review-repairs) and records the result before handing off the replacement for the target repo's required checks and fresh independent review.
 
-If a PR must exist before all checks run, save a draft-creation intent, then open an authorized draft using the issue's closing link and default base.
+If a PR must exist before all checks run, save a draft-creation intent, then open an authorized draft using the issue's closing link, default base, and [Finish's PR body rules](../../sum-finish/SKILL.md#pull-request-bodies).
 After an ambiguous creation result, look up the exact branch and base and verify the closing link and task ownership before taking action.
 Keep the PR ID for later reconciliation even if the issue disappears from visible project items.
 

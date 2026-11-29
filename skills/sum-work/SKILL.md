@@ -73,6 +73,7 @@ A helper brief contains:
 - The target repository's applicable instructions, candidate/snapshot, and required checks/evidence.
 - For a reviewer, include the exact merge-base SHA and specify which review helpers [Review](../sum-review/SKILL.md) may use within the assignment's concurrency limits.
 - The resolved absolute path to the PR template when the helper prepares delivery artifacts in another repository.
+- For a helper authorized to create or rewrite a PR body, include the absolute path to [Finish](../sum-finish/SKILL.md#pull-request-bodies) and state the badge rule in the brief, including when publishing through `lfg` or `ce-work`.
 - Whether bounded further delegation is allowed.
 - The actual immediate parent and this obligation: save the report, then report findings, completion, a question, or a blocker with `hc send <actual-parent-address>`; wait for the parent to collect the report and close the completed worker.
 

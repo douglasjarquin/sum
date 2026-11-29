@@ -48,6 +48,9 @@ Include visual and CLI/API changes across the runs.
 
 Record observed outcomes and limitations in [review and PR evidence](verification/review-pr-evidence.md).
 
+For the PR body check, read back a ready PR created through a Compound Engineering shipping handoff and an early factory draft opened directly.
+Confirm the Compound Engineering badge is absent from both bodies.
+
 For Follow-up and Review correction, exercise these cases in a disposable target:
 
 - Seed a finding that overturns an assumption about supported behavior.
