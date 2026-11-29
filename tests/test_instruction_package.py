@@ -45,6 +45,12 @@ class InstructionPackageTest(unittest.TestCase):
                 path = target.split("#", 1)[0]
                 self.assertTrue((document.parent / path).exists(), (document, target))
 
+    def test_factory_recovery_uses_shared_work_procedures(self):
+        factory = ROOT / "skills/sum-project-factory/references/operations.md"
+        finish = ROOT / "skills/sum-finish/SKILL.md"
+        self.assertIn("../../sum-work/SKILL.md#assignment-lifecycle", factory.read_text())
+        self.assertIn("../sum-work/SKILL.md#receive-reports-and-steer", finish.read_text())
+
     def test_delivery_template_discoverable_from_harness_procedures(self):
         expected = ROOT / "templates/pull-request.md"
         for harness in (".agents", ".claude"):

@@ -66,6 +66,7 @@ The operator's board qualification record must identify the exact board, field a
 Check status sync, Auto-close, Auto-archive, and PR linkage workflows.
 Prove on a disposable issue that moving to `Done` leaves it open and moving back to `In review` succeeds.
 Check that linking a draft PR and promoting it do not rewrite the required board state prematurely.
+Verify on the disposable board that merging a partial PR with a non-closing reference preserves the parent issue and its outstanding work.
 Keep writes disabled for an unqualified or changed configuration. Ask for the exact settings or evidence that is missing.
 An API response showing a workflow is enabled does not establish its triggers.
 Do not change project workflows from a factory turn.
@@ -102,10 +103,13 @@ Use a distinct worktree for every concurrent writer.
 Before each native launch preserve the exact planned task, role, frozen candidate when applicable, worktree, report destination, and a unique attempt label.
 Use HC native launch and first-message evidence. Record the assigned address and immediate parent in the task note.
 Never assume a launch failed merely because its response was lost.
-After a coordinator exit, first inspect the previous exact core, attempt label and live process, actual worktree, saved reports, and any remote effects.
-If a prior helper is still live, preserve its authority and report route and record the blocker. A new coordinator does not acquire its parent relationship.
-If the old attempt is conclusively over, consume any valid candidate-specific report or assign a new attempt on the preserved worktree.
-On inconclusive evidence, keep the item and report the blocker. Continue independent work within the remaining capacity.
+
+Before admitting work on every pass, inspect each outstanding attempt's recorded core, identity, immediate parent, worktree, report path, and remote effects.
+Use the [assignment lifecycle](../../sum-work/SKILL.md#assignment-lifecycle) and [Resume](../../sum-resume/SKILL.md) to decide whether to collect a final report, resume the same attempt, replace it after settlement, or record a blocker.
+An HC `done` status with only a checkpoint or no report needs reconciliation.
+If the coordinator changed and a prior helper is still live, preserve its parent and report route.
+Record the disposition, recovery owner or blocker, and lane impact in the task note.
+Continue independent work within the remaining capacity.
 
 ## Helper launch
 
@@ -138,22 +142,26 @@ Use [Finish](../../sum-finish/SKILL.md) and the [PR template](../../../templates
 Route current blocking findings to a fresh worker with the [repair brief](../../sum-work/SKILL.md#brief-and-launch).
 The repair worker follows [Finish's repair procedure](../../sum-finish/SKILL.md#capture-lessons-from-review-repairs) and records the result before handing off the replacement for the target repo's required checks and fresh independent review.
 
-If a PR must exist before all checks run, save a draft-creation intent, then open an authorized draft using the issue's closing link, default base, and [Finish's PR body rules](../../sum-finish/SKILL.md#pull-request-bodies).
-After an ambiguous creation result, look up the exact branch and base and verify the closing link and task ownership before taking action.
+When an early draft is needed, record the authorized issue, exact branch, default base, and intended closing behavior before opening it under [Finish's PR body rules](../../sum-finish/SKILL.md#pull-request-bodies).
+Use a standalone closing reference such as `Closes #N` for complete issue delivery and a non-closing reference such as `Refs #N` for partial delivery.
+After creation or an ambiguous result, look up the exact branch and base and confirm task ownership and actual GitHub closing linkage against the saved intent.
+Check GitHub's closing issue references as well as the PR body.
+Recheck the linkage before promotion or a board transition and hold the affected action on a mismatch or unknown result.
 Keep the PR ID for later reconciliation even if the issue disappears from visible project items.
 
 | Observed result | Factory action |
 | --- | --- |
-| Pre-promotion checks, evidence, or independent review are incomplete | Keep an early PR in draft. |
-| An early draft has passed independent review and all checks that can run before promotion, and its evidence is published | Mark the PR ready and re-read it. If any required check runs only after readiness, record it as pending in the Pipeline and keep the issue in `In review`. |
-| The PR is out of draft and its current reviewed head, required CI, required approvals, and GitHub merge requirements pass | Check the current PR and issue again and move the open issue to `Done`. |
-| PR or board read is incomplete or GitHub reports an unknown merge state | Record the evidence gap and retry on a later wake. Keep the last confirmed result visible as stale. |
+| Pre-promotion checks, evidence, or independent review are incomplete, or an explicit hold applies to an early draft | Keep the early PR in draft and record the reason. |
+| The draft passed current independent review and applicable pre-promotion checks, the evidence is published, and any explicit hold is cleared | Mark the PR ready and read back the result. Record any ready-only required check as pending and keep the issue out of `Done` until it passes. |
+| A ready PR is a partial delivery | Keep the parent issue open outside `Done` and show its remaining acceptance. |
+| A ready PR completes the issue's acceptance and its current review, required CI, approvals, and merge requirements pass | Recheck the live PR and issue, confirm board qualification, and move the open issue to `Done`. Read back its status and that it remains open. |
+| A required read is incomplete or GitHub reports an unknown merge state | Record the gap and retry on a later pass. Keep the last confirmed result visible as stale. |
 | Confirmed loss on an open factory PR in `Done` | Move the issue back to `In review` and record the failure. |
-| PR merged by the operator | End upkeep and verify closure through GitHub's closing link. |
+| PR merged by the operator | End upkeep for that PR. Verify closure for a complete delivery, or verify that the parent of a partial delivery stays open outside `Done` with remaining work visible. Report any unexpected effect. |
 | PR closed unmerged | Show the blocker on the issue and keep it outside `Done`. Do not reopen it or create a replacement without direction. |
 
 Use repository rules and GitHub's required checks for the live PR head or applicable test merge commit.
-Read back PR identity, draft state, base, head and effective gates before and after publication, and before and after the board update.
+Read back PR identity, draft state, base, head, closing linkage, and effective gates before and after publication, promotion, and any board update.
 A GitHub mergeability flag by itself cannot establish passing required checks or approval.
 A pending check is different from a confirmed failed check.
 When a new PR head supersedes prior review evidence, the current candidate has lost the corresponding verified gate.
@@ -162,7 +170,10 @@ The operator merges. The factory keeps the linked issue open through `Done` and 
 
 ## Maintain the open PRs
 
-Check tracked open factory PR IDs on every wake, including those whose issues were archived by GitHub.
+For every tracked open factory PR, read its current base, head, effective checks, and independent review on every pass, including when no worker is dispatched or the issue is archived.
+Refresh the authorized Pipeline and review summary if that evidence changed.
+Tie each result to the candidate it covers and record unresolved checks, holds, or publication gaps with the next action.
+Read back any recorded effect before retrying it and skip writes whose intended result already holds.
 If a strict repository rule requires updating a clean branch, prefer GitHub's [expected-head branch update](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch), then re-read the resulting head.
 For conflicts or test failures, use a repair worker in the owned worktree and revalidate review and checks for the current PR head.
 If the operator or another writer changes the head unexpectedly, preserve that update and reconcile before pushing.
@@ -173,4 +184,4 @@ Use the existing `Blocked` option when the operator authorized that transition f
 Handle unrelated repositories and PRs only when separately enrolled.
 
 For wake, claim or delivery uncertainty use [Resume](../../sum-resume/SKILL.md) against actual observations.
-Save the last completed wake time, action summary, and blockers in `last-pass.md` beside the profile.
+Save the last completed pass time, lane accounting, action summary, and PR dispositions with their blockers and next actions in `last-pass.md` beside the profile.

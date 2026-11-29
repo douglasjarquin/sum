@@ -9,8 +9,11 @@ Its [operations guide](../../sum-project-factory/references/operations.md) defin
 The operator can keep build, repair, and review presets in [private helper settings](../../sum-project-factory/references/operations.md#helper-launch).
 
 The factory picks up open `Ready` issues within the global and per-repository lane limits.
-It moves them through `In progress` and independent review in `In review`, then to `Done` when their PRs are ready to merge.
+It moves them through `In progress` and independent review in `In review`.
+An issue moves to `Done` when its acceptance is complete and its PR is ready to merge.
 It watches open factory PRs and returns an issue to `In review` when its PR loses merge readiness.
-The operator merges. GitHub closes the linked issue when the PR merges into the repository’s default branch.
+The operator merges.
+Complete delivery uses a GitHub closing reference.
+Partial delivery uses a non-closing reference and leaves the parent issue open outside `Done`.
 
 Run this factory from native HC. The Grok Bot factory runner supports the software and directive workflows.

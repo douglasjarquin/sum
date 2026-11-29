@@ -79,6 +79,8 @@ A helper brief contains:
 
 For a separately assigned repair of a current independent finding, include the finding, the saved review report, and the exact candidate it covers.
 Specify the paths and checks authorized for the repair and any lesson capture, and point the worker to [Finish's repair procedure](../sum-finish/SKILL.md#capture-lessons-from-review-repairs).
+Require a checkpoint at the repair report path before invoking lesson capture.
+After capture, continue the repair through final reporting or save and send a specific blocker.
 
 Keep the referenced Sum checkout available while helpers use it, including when working in another repository.
 Use native `hc run --bg` from the validated lead so HC supplies parentage, notifications, and parent-linked lifetime.
@@ -107,7 +109,10 @@ A test command needs no agent brief, Markdown report, or report-producing wrappe
 
 Interactive agents must explicitly save and send their reports.
 HC's automatic blocked/error/exit events do not forward the agent's final answer when its status becomes done.
-Read the substantive report after its concise native notification; a failed notification preserves useful evidence but does not prove receipt.
+Read the substantive report after its concise native notification.
+If the notification is missing, the coordinator can recover a final report from the recorded path after verifying its attempt, original parent, candidate, and required evidence under [Resume](../sum-resume/SKILL.md).
+Record the report's path and the missing notice separately.
+A repair checkpoint is unfinished work.
 
 A bounded helper may use `hc wait --children any` or `hc wait --children all` when waiting helps; the lead stays available for messages.
 A message wake may precede its incoming input; do not scrape a report body from a wait response or terminal screen.
@@ -125,9 +130,9 @@ Only a row's entry evidence moves an assignment into that state, and its legal n
 | `delivered` | `first_message.sent` is true | Return to messages |
 | `working` | The agent is running the assignment | Return to messages |
 | `asking` | A question or blocker arrived | Answer the same verified helper, or take the question to the user |
-| `reported` | The report is saved and its notification arrived | Read the report and record its candidate, findings, and command output |
+| `reported` | The saved final report was announced by the helper or recovered and verified under Resume | Read the report and record its candidate, findings, and command output |
 | `collected` | The task note holds the report's results | Close the exact owned worker under [Finish](../sum-finish/SKILL.md) |
-| `uncertain` | From any state before `closed`: a timeout, unclear return, dead terminal, returned shell, or an address that no longer hosts the helper | Inspect under [Resume](../sum-resume/SKILL.md) and record the state the evidence proves, or cancel; never relaunch, resend, or repeat an external action blind |
+| `uncertain` | From any state before `closed`: a timeout, unclear return, `done` without a final report, dead terminal, returned shell, or an address that no longer hosts the helper | Inspect under [Resume](../sum-resume/SKILL.md) and record the state the evidence proves, or cancel; never relaunch, resend, or repeat an external action blind |
 | `cancelled` | Before `reported`, or from `uncertain`: the parent cancelled the assignment, for instance because its candidate was superseded | Record the reason, preserve evidence, and close |
 | `closed` | The terminal finished and was removed | None |
 
@@ -137,7 +142,7 @@ Closing a `collected` worker does not wait for independent review, PR merge, or 
 
 ## Review the completed candidate
 
-After the builder reports completion, the lead reads its saved report and launches a separate reviewer under [Review](../sum-review/SKILL.md) against the frozen candidate.
+After collecting the builder's final report, the lead launches a separate reviewer under [Review](../sum-review/SKILL.md) against the frozen candidate.
 Give the reviewer the prescribed-check inventory, actual results, and the same concrete candidate identity used by the builder.
 The builder's self-review or green CI does not earn the `reviewed` mark.
 Record the reviewer address and report path, then return to messages.
