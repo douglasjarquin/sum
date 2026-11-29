@@ -18,7 +18,7 @@ Keep credential values and private issue content out of transcripts.
 | Review and delivery | An independent reviewer reports on the actual head. Ready-only required CI starts where configured. `Done` leaves the issue open until the operator's default-branch merge. | Not run against a writable GitHub pilot. |
 | Partial delivery | A reviewed slice with non-closing linkage becomes ready. The parent stays open outside `Done` after the operator merges. A draft narrowed from full delivery to a partial slice stays in draft until its old closing intent and actual linkage are reconciled. | Not run against a writable GitHub pilot. |
 | Hidden closing keyword | A partial draft says `Refs` and has no closing issue listed in GitHub, but a candidate commit has a closing keyword. The pass detects the keyword and withholds promotion. | Not run against a writable GitHub pilot. |
-| Regression and repair | Conflicts or required CI failures send a factory issue from `Done` to `In review`. A repaired head earns new evidence and returns to `Done`. | Not run against a writable GitHub pilot. |
+| Regression and repair | Conflicts, required CI failures, or confirmed loss of closing intent send a factory issue from `Done` to `In review`. An incomplete read alone leaves the last confirmed state stale. A repaired head earns new evidence before the issue can return to `Done`. | Not run against a writable GitHub pilot. |
 | Board workflow settings | Project status changes preserve the GitHub issue state, and archive or linkage rules allow upkeep. A disposable `Done` transition that closes its issue fails qualification. | Not run against the deployment board. A workflow's enabled flag does not establish its trigger or effect. |
 
 ## Model-free native wake evidence

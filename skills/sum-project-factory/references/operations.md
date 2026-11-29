@@ -147,8 +147,8 @@ Use a standalone closing reference such as `Closes #N` for complete issue delive
 After creation or an ambiguous result, look up the exact branch and base and confirm task ownership and actual GitHub closing linkage against the saved intent.
 Check GitHub's closing issue references, the PR body, and closing keywords in the candidate's commits.
 A commit can close an issue on the default branch without a linked PR. See [GitHub's closing-keyword rules](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue#linking-a-pull-request-to-an-issue-using-a-keyword).
-Before promotion or a board transition, recheck the current PR scope against the issue's acceptance, the recorded closing intent, and GitHub's actual linkage.
-If the intent is missing, stale, or conflicts with the current scope or linkage, hold the affected action until the authorized intent and linkage are confirmed.
+Before promoting a PR or moving its issue to `Done`, recheck the current PR scope against the issue's acceptance, the recorded closing intent, and GitHub's actual linkage.
+If the intent is missing, stale, or conflicts with the current scope or linkage, hold promotion and entry to `Done` until the authorized intent and linkage are confirmed.
 Keep the PR ID for later reconciliation even if the issue disappears from visible project items.
 
 | Observed result | Factory action |
@@ -158,7 +158,7 @@ Keep the PR ID for later reconciliation even if the issue disappears from visibl
 | A ready PR is a partial delivery | Keep the parent issue open outside `Done` and show its remaining acceptance. |
 | A ready PR completes the issue's acceptance, its current review and merge gates pass, and no explicit hold prevents board completion | Recheck the live PR and issue, confirm board qualification, and move the open issue to `Done`. Read back its status and that it remains open. |
 | A required read is incomplete or GitHub reports an unknown merge state | Record the gap and retry on a later pass. Keep the last confirmed result visible as stale. |
-| Confirmed loss on an open factory PR in `Done` | Move the issue back to `In review` and record the failure. |
+| An open factory PR in `Done` has lost merge readiness, no longer completes the issue, or shows a confirmed closing-link mismatch | Move the issue back to `In review` under the qualified board workflow and record the failure. |
 | PR merged by the operator | End upkeep for that PR. Verify closure for a complete delivery, or verify that the parent of a partial delivery stays open outside `Done` with remaining work visible. Report any unexpected effect. |
 | PR closed unmerged | Show the blocker on the issue and keep it outside `Done`. Do not reopen it or create a replacement without direction. |
 
