@@ -168,10 +168,9 @@ def render_row(decision):
 
 
 def parse_occurrence(value):
-    try:
+    if re.fullmatch(r"\d+", value or "0"):
         return int(value or "0"), ""
-    except ValueError:
-        return 0, value
+    return 0, value
 
 
 def parse_row(line):
@@ -782,6 +781,18 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(result["attention"], [(malformed_reload, ["malformed-occurrence"])])
         self.assertEqual(result["pending_inventory"], [valid_reload])
         self.assertEqual(result["reminders"], [valid_reload])
+
+    def test_noncanonical_occurrence_text_is_preserved_as_malformed(self):
+        for raw_occurrence in ("1_0", "+1", "-1"):
+            row = render_row(self.decision()).replace(
+                "| 1 | pending |", f"| {raw_occurrence} | pending |", 1,
+            )
+            parsed = parse_row(row)
+            self.assertEqual(parsed.occurrence, 0)
+            self.assertEqual(parsed.occurrence_raw, raw_occurrence)
+            result = evaluate([parsed], at(2026, 3, 20, 4))
+            self.assertEqual(result["attention"], [(parsed, ["malformed-occurrence"])])
+            self.assertEqual(result["reminders"], [])
 
     def test_deferral_instruction_is_not_answer_or_application(self):
         decision = self.decision()
