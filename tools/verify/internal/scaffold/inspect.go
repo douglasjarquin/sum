@@ -64,6 +64,7 @@ type miseTasks struct {
 	Available bool       `json:"available"`
 	Own       []miseTask `json:"own"`
 	Inherited []miseTask `json:"inherited"`
+	Error     string     `json:"error,omitempty"`
 }
 
 type target struct {
@@ -180,8 +181,17 @@ func findMiseTasks(root string) miseTasks {
 		return tasks
 	}
 	tasks.Available = true
+	if mise.Err != nil {
+		detail := strings.Join(strings.Fields(pycompat.DecodeUTF8(mise.Stderr)), " ")
+		if detail == "" {
+			detail = mise.Err.Error()
+		}
+		tasks.Error = "mise tasks ls --json failed: " + pycompat.Clip(detail, 200)
+		return tasks
+	}
 	var rows []any
-	if json.Unmarshal(mise.Stdout, &rows) != nil {
+	if err := json.Unmarshal(mise.Stdout, &rows); err != nil {
+		tasks.Error = "mise tasks ls --json returned invalid JSON: " + err.Error()
 		return tasks
 	}
 	for _, item := range rows {

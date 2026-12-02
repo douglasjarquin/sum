@@ -40,21 +40,28 @@ if [ "${1:-}" = "pin" ]; then
   sums="$(fetch "$releases/sum-verify-v$version/checksums.txt")" || fail "no checksums published for version $version"
   printf 'version %s\n%s\n' "$version" "$sums" >"$lock"
   echo "sum-verify: pinned $version in ${lock#"$PWD"/}"
+  pin_tmp="$(mktemp -d "${TMPDIR:-/tmp}/sum-verify-pin.XXXXXX")" || fail "could not create a temporary directory"
+  trap 'rm -rf "$pin_tmp"' EXIT
   set +e
-  update_output="$("$0" scaffold --update)"
+  "$0" scaffold --update >"$pin_tmp/stdout" 2>"$pin_tmp/stderr"
   update_status=$?
   set -e
-  if [ -n "$update_output" ]; then
-    printf '%s\n' "$update_output"
+  if [ -s "$pin_tmp/stdout" ]; then
+    cat "$pin_tmp/stdout"
+  fi
+  if [ -s "$pin_tmp/stderr" ]; then
+    cat "$pin_tmp/stderr" >&2
   fi
   if [ "$update_status" -ne 0 ]; then
-    update_counts="$(printf '%s\n' "$update_output" | awk '
+    update_counts="$(awk '
       /^problem: / { problems++ }
-      /^problem: no existing check was found/ { missing_checks++ }
       /^conflict: / { conflicts++ }
-      END { print problems + 0, missing_checks + 0, conflicts + 0 }
-    ')"
-    if [ "$update_status" -eq 1 ] && [ "$update_counts" = "1 1 0" ]; then
+      END { print problems + 0, conflicts + 0 }
+    ' "$pin_tmp/stdout")"
+    backtick='`'
+    no_check_problem="problem: no existing check was found (no test/lint/check task, package script, make target, or test directory); VERIFY.md names no runnable entrypoint until you declare one. A ${backtick}verify${backtick} task that merely succeeds is refused."
+    update_problem="$(sed -n '/^problem: /p' "$pin_tmp/stdout")"
+    if [ "$update_status" -eq 1 ] && [ ! -s "$pin_tmp/stderr" ] && [ "$update_counts" = "1 0" ] && [ "$update_problem" = "$no_check_problem" ]; then
       exit 0
     fi
     exit 1

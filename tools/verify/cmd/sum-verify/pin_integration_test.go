@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -39,11 +40,12 @@ func TestPinWithExistingChecksExitsZero(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo, env := pinLab(t, true, asset, "", false)
+	beforeProvenance := makeProvenanceStale(t, repo)
 	code, stdout, stderr := runPin(t, env, repo, "9.9.9")
 	if code != 0 {
 		t.Fatalf("pin exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
-	assertPinnedProject(t, repo, "9.9.9")
+	assertPinnedProject(t, repo, "9.9.9", beforeProvenance)
 	if !strings.Contains(stdout, "sum-verify: pinned 9.9.9") || !strings.Contains(stdout, "scaffold: update at ") {
 		t.Fatalf("pin output missing the pin or update report:\n%s", stdout)
 	}
@@ -64,11 +66,12 @@ func TestPinWithoutChecksExitsZeroAndDirectUpdateKeepsExitOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo, env := pinLab(t, false, asset, "", false)
+	beforeProvenance := makeProvenanceStale(t, repo)
 	code, stdout, stderr := runPin(t, env, repo, "9.9.9")
 	if code != 0 {
 		t.Fatalf("pin exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
-	assertPinnedProject(t, repo, "9.9.9")
+	assertPinnedProject(t, repo, "9.9.9", beforeProvenance)
 	if !strings.Contains(stdout, "sum-verify: pinned 9.9.9") || !strings.Contains(stdout, "problem: no existing check was found") {
 		t.Fatalf("pin output did not preserve the new-adopter guidance:\n%s", stdout)
 	}
@@ -161,6 +164,9 @@ func TestPinOnlyToleratesTheSingleNoCheckScaffoldProblem(t *testing.T) {
 		{name: "another problem", stdout: "problem: mise is not on PATH; task ownership could not be checked.\n", status: 1, wantPin: 1},
 		{name: "no-check plus another problem", stdout: noCheck + "problem: mise is not on PATH; task ownership could not be checked.\n", status: 1, wantPin: 1},
 		{name: "no-check plus conflict", stdout: noCheck + "conflict: .agents/skills/verify/SKILL.md differs from what would be generated; kept yours\n", status: 1, wantPin: 1},
+		{name: "no-check plus stderr error", stdout: noCheck, stderr: "sum-verify scaffold: write failed\n", status: 1, wantPin: 1, wantOutput: noCheck},
+		{name: "no-check plus stderr conflict", stdout: noCheck, stderr: "conflict: .agents/skills/verify/SKILL.md differs from what would be generated; kept yours\n", status: 1, wantPin: 1, wantOutput: noCheck},
+		{name: "altered no-check prefix", stdout: "problem: no existing check was found because inspection failed\n", status: 1, wantPin: 1},
 		{name: "scaffold io error", stderr: "sum-verify scaffold: write failed\n", status: 1, wantPin: 1},
 		{name: "scaffold repository error", stderr: "not inside a Git work tree\n", status: 2, wantPin: 1},
 	} {
@@ -178,6 +184,70 @@ func TestPinOnlyToleratesTheSingleNoCheckScaffoldProblem(t *testing.T) {
 				t.Fatalf("pin stderr = %q, want it to contain %q", stderr, tc.stderr)
 			}
 		})
+	}
+}
+
+func TestPinWithFailedMiseDiscoveryExitsOne(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the pin wrapper is a Bash script")
+	}
+	asset, err := os.ReadFile(builtSumVerify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, env := pinLab(t, true, asset, "", false)
+	if err := os.WriteFile(filepath.Join(repo, "mise.toml"), []byte("[tasks\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := runCommand(t, env, repo, builtSumVerify, "scaffold", "--root", repo, "--update")
+	if code != 1 || !strings.Contains(stdout, "problem: mise tasks ls --json failed:") {
+		t.Fatalf("direct scaffold --update exit = %d, want 1 with a mise discovery problem\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, "problem: no existing check was found") {
+		t.Fatalf("failed mise discovery masqueraded as a clean no-check adopter:\n%s", stdout)
+	}
+
+	code, stdout, stderr = runPin(t, env, repo, "9.9.9")
+	if code != 1 {
+		t.Fatalf("pin exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "problem: mise tasks ls --json failed:") {
+		t.Fatalf("pin stdout did not preserve the mise discovery problem:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "problem: no existing check was found") {
+		t.Fatalf("pin converted failed mise discovery into the no-check exception:\n%s", stdout)
+	}
+	if stderr != "" {
+		t.Fatalf("unexpected stderr:\n%s", stderr)
+	}
+}
+
+func TestPinWithInvalidMiseTaskJSONExitsOne(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the pin wrapper is a Bash script")
+	}
+	asset, err := os.ReadFile(builtSumVerify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, env := pinLab(t, true, asset, "", false)
+	env = append(env, "FAKE_MISE_INVALID_JSON=1")
+
+	code, stdout, stderr := runCommand(t, env, repo, builtSumVerify, "scaffold", "--root", repo, "--update")
+	if code != 1 || !strings.Contains(stdout, "problem: mise tasks ls --json returned invalid JSON:") {
+		t.Fatalf("direct scaffold --update exit = %d, want 1 with an invalid JSON problem\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runPin(t, env, repo, "9.9.9")
+	if code != 1 || !strings.Contains(stdout, "problem: mise tasks ls --json returned invalid JSON:") {
+		t.Fatalf("pin exit = %d, want 1 with an invalid JSON problem\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, "problem: no existing check was found") {
+		t.Fatalf("pin converted invalid mise JSON into the no-check exception:\n%s", stdout)
+	}
+	if stderr != "" {
+		t.Fatalf("unexpected stderr:\n%s", stderr)
 	}
 }
 
@@ -214,7 +284,7 @@ func pinEnv(binDir, cacheDir, releaseDir string) []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "PATH" || name == "XDG_CACHE_HOME" || name == "FAKE_RELEASES" || strings.HasPrefix(name, "SUM_VERIFY_") {
+		if name == "PATH" || name == "XDG_CACHE_HOME" || name == "FAKE_RELEASES" || strings.HasPrefix(name, "FAKE_MISE_") || strings.HasPrefix(name, "SUM_VERIFY_") {
 			continue
 		}
 		env = append(env, entry)
@@ -289,7 +359,7 @@ func runCommand(t *testing.T, env []string, cwd, name string, args ...string) (i
 	return 0, stdout.String(), stderr.String()
 }
 
-func assertPinnedProject(t *testing.T, repo, version string) {
+func assertPinnedProject(t *testing.T, repo, version, beforeProvenance string) {
 	t.Helper()
 	lock, err := os.ReadFile(filepath.Join(repo, ".agents/skills/verify/sum-verify.lock"))
 	if err != nil {
@@ -298,9 +368,50 @@ func assertPinnedProject(t *testing.T, repo, version string) {
 	if !strings.HasPrefix(string(lock), "version "+version+"\n") {
 		t.Fatalf("lock does not pin %s:\n%s", version, lock)
 	}
-	if _, err := os.Stat(filepath.Join(repo, ".agents/skills/.verification-provenance.json")); err != nil {
-		t.Fatalf("provenance missing after pin update: %v", err)
+	toolVersion := provenanceToolVersion(t, repo)
+	if toolVersion == beforeProvenance {
+		t.Fatalf("provenance tool version stayed %q across pin; update did not refresh it", beforeProvenance)
 	}
+	if toolVersion != "dev" {
+		t.Fatalf("provenance tool version = %q, want the dev build that performed the update", toolVersion)
+	}
+}
+
+func makeProvenanceStale(t *testing.T, repo string) string {
+	t.Helper()
+	path := filepath.Join(repo, ".agents/skills/.verification-provenance.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	record["tool_version"] = "0.0.1"
+	data, err = json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return "0.0.1"
+}
+
+func provenanceToolVersion(t *testing.T, repo string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(repo, ".agents/skills/.verification-provenance.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record struct {
+		ToolVersion string `json:"tool_version"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	return record.ToolVersion
 }
 
 func writeExecutable(t *testing.T, path, body string) {
@@ -325,6 +436,14 @@ func fakeScaffoldBinary(stdout, stderr string, status int) []byte {
 
 const fakeMise = `#!/bin/sh
 if [ "$1" = "tasks" ] && [ "$2" = "ls" ] && [ "$3" = "--json" ]; then
+  if [ "${FAKE_MISE_INVALID_JSON:-}" = "1" ]; then
+    printf 'not-json\n'
+    exit 0
+  fi
+  if [ -f mise.toml ] && grep -q '^\[tasks$' mise.toml; then
+    echo 'TOML parse error: malformed tasks table' >&2
+    exit 1
+  fi
   if [ -f mise.toml ] && grep -q '^test[[:space:]]*=' mise.toml; then
     printf '[{"name":"test","source":"%s/mise.toml","description":""}]\n' "$PWD"
   else
