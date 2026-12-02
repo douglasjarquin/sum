@@ -92,6 +92,7 @@ Keep reviews and command output beside the task note, outside the disposable wor
 The note is a record of identity and intent. Read live GitHub state for board status, PR state, policy and hosted CI.
 
 The coordinator reserves capacity for one active assignment at a time per issue.
+Local `sum-route` reservation files coordinate only this workspace/core and user; they are not distributed cross-machine locks or provider-side global caps.
 Build, review, and repair occupy one global lane and one lane in their repository.
 Both live assignments and unresolved possibly-live dispatch attempts count.
 Waiting solely for hosted CI, a human merge, or a decision uses no lane once the active assignment has been accounted for.
@@ -145,6 +146,8 @@ For an `auto` role, first check every explicit user constraint on the assignment
 When such a constraint applies, use an inspected matching fixed entry or explicit `--pin`; if the selector request cannot express and verify it, use the manual launch path instead of automatic policy.
 Never let standing policy override that explicit choice.
 Only for an unconstrained `auto` role with routing enabled and `sum-route` installed, run `sum-route select` with `--helpers`, `--policy`, `--context factory`, and the factory core's template directory immediately before launch, and launch exactly the selected template.
+When the operator enrolled Remainder allowance routing, pass pre-captured evidence with `--remainder-file` or explicitly bounded provider collection with repeated `--remainder-live`; the factory never reads provider credentials itself and never treats collection failure as sign-out or quota truth.
+For concurrent automatic admissions, use the private local reservation commands documented in [template routing](../../../docs/routing.md#local-admission-reservations): reserve before dispatch, commit only after accepted launch and revision recheck, release after definitive failure or settlement, and keep uncertain possibly-live attempts counted until explicit reconciliation evidence.
 Follow the named-template verification and reselection boundary in [template routing](../../../docs/routing.md#commands-and-records); native HC does not bind a launch to the selected template digest.
 For that named-template handoff, compare `sum-route inspect --templates-dir <dir> -- <template>` `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper` immediately before launch.
 After launch and before relying on the worker, reconcile `hc get <addr> --json` `template` with the selected launch, privately compare every element and the count of the returned `argv` with the complete command parsed from the revision-verified template bytes (including `env` wrapper assignments and harness arguments), and re-check those four inspected template fields.
@@ -152,7 +155,7 @@ An identically computed length-framed argv digest is an equivalent private compa
 Any inspection failure, missing executable, template mismatch, argv difference, or inspected-field mismatch stops the launch or closes the owned mismatched terminal, discards the stale decision, and reselects.
 When routing is enabled and any fixed entry is argv-only, use the immutable private snapshot procedure in [template routing](../../../docs/routing.md#commands-and-records) for selection and launch; never launch an unverified reread of the mutable `helpers.json`.
 When routing is disabled or `sum-route` is absent, do not invoke the selector; parse the same private snapshot and pass the fixed argv elements exactly as separate interactive-command words to native `hc run --bg`.
-Record the selection's source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, and reason codes in the issue's task note.
+Record the selection's source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, allowance/spend explanation, reservation identifier when used, and reason codes in the issue's task note.
 The `--machine` value must be the verified local hostname inspected by `sum-route`; do not use local executable facts for a remote launch target.
 If a role has no approved launch settings, or selection returns no eligible route, record the blocker for that assignment and continue other eligible work.
 The wake script's fixed coordinator argv is not worker-selection configuration.

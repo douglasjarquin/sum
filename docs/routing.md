@@ -3,7 +3,8 @@
 `sum-route` is an optional, short-lived helper that chooses an approved HC template for a native assignment and explains the choice.
 It lives in `tools/route/` as a small Rust library with a command interface.
 HC still owns terminals, launches, and messages; [Work](../skills/sum-work/SKILL.md) and the [factory helper launch](../skills/sum-project-factory/references/operations.md#helper-launch) still own the assignment lifecycle.
-The helper never launches, reserves capacity, consumes a model turn, or reads provider credentials.
+The helper never launches, consumes a model turn, or reads provider credentials.
+Its reservation subcommands only maintain local admission records when the caller explicitly uses them.
 Without it, or with no policy configured, the existing manual and fixed-template launches work unchanged.
 
 ## Enable and disable
@@ -44,6 +45,16 @@ The policy is strict, versioned JSON; unknown fields are errors.
       "projects": ["owner/repo"],
       "contexts": ["work", "factory"],
       "max_concurrent": 2,
+      "allowance": {
+        "provider": "devin",
+        "windows": ["acu"],
+        "reserve_amount": 1
+      },
+      "spend": {
+        "prefer_included": true,
+        "paid": {"authorization": "denied", "enforcement": "none"},
+        "saved_reset": {"capability": "unsupported", "authorization": "denied"}
+      },
       "approved": {
         "executable": "/absolute/path/to/devin",
         "permission": "permission-mode=dangerous",
@@ -81,6 +92,11 @@ Any other machine name returns `machine-unverified` because local template and e
 If no local hostname can be established, selection also returns `machine-unverified`.
 `fallback` is `next` (any later eligible preference) or `none` (only the first preference).
 `unknown_quota` is `allow` or `deny`, and `quota` is `ignore` (configured order only) or `prefer-headroom` (available, then unknown, then low, with preference breaking ties).
+`allowance` optionally binds a template to one Remainder provider and, when exact applicability is operator-known, exact window IDs and reserve amounts.
+Without exact windows the adapter uses only conservative provider-included windows for that harness; it never treats a Codex `code_review` meter as build capacity, never compares unrelated units, and never infers applicability from a template name.
+`spend` records separate operator decisions for included allowance, existing paid credits or metered execution, and saved-reset redemption.
+A paid route is usable only with `authorization: "standing"`; its `enforcement` is exactly one of `provider-enforced`, `estimate-only`, or `none`, and an estimate is never presented as a hard cap.
+No spend state is inferred from balances, Codex Fast, model names, or template names.
 
 Fill `approved` from `sum-route inspect --templates-dir <dir> -- <template>`, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, canonical permission profile (`inherited` when the command sets none), launch digest, template revision, and only the names of any `env` assignments.
 Automatic standing-policy selection never treats `inherited` as a verifiable permission approval, even when the policy repeats that value; the candidate is ineligible as `permission-unverifiable`.
@@ -128,7 +144,22 @@ The interactive argv grammar is a conservative recognized-option allowlist with 
 Positional prompts and subcommands, literals after an explicit `--`, help/version flags, print or single-turn forms, missing option values, unsupported permission values, and unknown options all make the launch malformed with a fixed redacted diagnostic rather than being ignored.
 The permission scanner serializes only canonical recognized modes across that validated argv.
 
-## Capacity facts
+## Allowance evidence and capacity facts
+
+`--remainder-file FILE` accepts pre-captured Remainder JSON v1 or anticipated JSON v2 observations and may be repeated.
+`--remainder-live codex|grok|devin` invokes one bounded one-shot `remainder --provider PROVIDER --profile default --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocess for each repetition.
+The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format as an invalid invocation, so current v1 Remainder works before v2 exists.
+The subprocess is bounded by a ten-second deadline, evidence input is capped at 2 MiB, and stderr is never copied into routing records.
+The helper itself still adds no credential readers, persistent quota daemon, profile discovery, or provider service.
+
+Malformed, oversized, duplicate, or contradictory evidence is unknown evidence for the affected input rather than a panic or fabricated capacity.
+HTTP 403 and 429 collection failures are collection failures only; they are never sign-out proof and never generation-quota proof.
+Provider-verified account binding (`verified` or `historical`) is kept distinct from local source context.
+A Grok observation with unknown provider account identity can still group by its local source context or v2 `sbv1` binding, without inventing an account.
+Pool keys are redacted digests over provider, account or source context, local context, and product meaning, so templates sharing a constrained pool can be admitted under one pool limit without exposing account identifiers.
+Zero, unknown, unlimited, partial, stale, unavailable, fresh, and fresh-with-historical-binding remain distinct in candidate explanations.
+When fresh finite included allowance is available, ranking prefers earlier-expiring suitable allowance before unlimited or unknown capacity so use-it-or-lose-it allowance is not passed over.
+Unknown applicability stays conservative; unlike units are never numerically compared, and estimates or hints stay separate from observed balances.
 
 `--facts FILE` accepts normalized observations owned by the quota work; this helper adds no provider readers.
 
@@ -139,6 +170,27 @@ The permission scanner serializes only canonical recognized modes across that va
 `quota` is `available`, `low`, `exhausted`, or `unknown`; a missing file, template, or field is unknown.
 `active` counts live assignments against `max_concurrent`; a zero limit is always full, and a positive limit with unknown occupancy is ineligible as `concurrency-unknown` rather than silently unlimited.
 `ref` is an opaque, non-secret observation reference echoed in the result.
+Remainder evidence, when explicitly supplied, supersedes these coarse quota labels for allowance ranking while `active` still supplies local occupancy facts.
+
+## Local admission reservations
+
+Automatic launchers may coordinate concurrent admissions with the reservation subcommands:
+
+```sh
+sum-route reserve --coordination-dir "$PRIVATE/reservations" --task-id TASK --assignment-id ATTEMPT --role build --template TEMPLATE --pool-key POOL --policy-revision REV --template-revision REV --total-limit 4 --repository-limit 1 --pool-limit 1 --checkout "$WORKTREE"
+sum-route commit --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --policy-revision REV --template-revision REV --total-limit 4 --repository-limit 1 --pool-limit 1
+sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV
+sum-route reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence live|settled|failed|uncertain
+sum-route reservations --coordination-dir "$PRIVATE/reservations"
+```
+
+The coordination directory must be private (`0700`); reservation files are staged and atomically renamed with mode `0600`, protected by a local atomic lock file.
+`reserve` atomically honors total, per-repository, per-pool, and one-live-writer-per-checkout limits and records `reservation_id`, `task_id`, `assignment_id`, `role`, `template`, `pool_key`, policy and template revisions, state, optional explicitly unit-labeled estimate, repository, checkout, and timestamps.
+`commit` rechecks those limits and both revisions before marking a reserved or uncertain attempt active.
+`release` is for a definitive failed launch or settled attempt.
+`reconcile` changes state only from explicit evidence; `uncertain` possibly-live attempts continue to count and never expire merely because time passed.
+This is only local workspace/core coordination for one user and filesystem.
+It is not distributed cross-machine locking, a global provider cap, or a substitute for provider-side enforcement.
 
 ## Commands and records
 
@@ -188,5 +240,6 @@ Compound Engineering work-engine and cross-model defaults stay off, as declared 
 
 ## Qualification
 
-Fixture tests in `tools/route/tests/` prove policy behavior only.
+Fixture tests in `tools/route/tests/` prove policy, allowance-evidence, and reservation behavior only.
+Live Remainder qualification is separate; see [issue 398 evidence](verification/issue-398.md).
 Each harness claimed as supported still needs an actual native launch recorded under [issue 397 evidence](verification/issue-397.md).

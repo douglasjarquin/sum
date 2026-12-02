@@ -5,8 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use sum_route::admission::{Estimate, Limits, ReserveRequest, Store};
 use sum_route::digest;
 use sum_route::policy::{self, Facts, Policy};
+use sum_route::remainder;
 use sum_route::select::{self, Decision, Inputs, Outcome, Request};
 use sum_route::template;
 
@@ -15,11 +17,19 @@ usage:
   sum-route inspect <template> [--templates-dir DIR]
   sum-route explain --role ROLE [options] [--json]
   sum-route select  --role ROLE [options] [--previous DECISION.json]
+  sum-route reserve --coordination-dir DIR --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --pool-key KEY --policy-revision REV --template-revision REV [limits]
+  sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [limits]
+  sum-route release --coordination-dir DIR --reservation-id ID
+  sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
+  sum-route reservations --coordination-dir DIR
 
 options:
   --policy FILE        private routing policy (version 1)
   --helpers FILE       factory helpers.json; fixed entries stay pins, {\"auto\": true} opts in
   --facts FILE         normalized capacity facts (version 1); absent means unknown
+  --remainder-file FILE pre-captured Remainder JSON v1/v2 observation(s); repeatable
+  --remainder-live PROVIDER collect one bounded one-shot codex, grok, or devin observation; repeatable
+  --remainder-bin FILE  Remainder executable for --remainder-live (default: remainder)
   --pin TEMPLATE       the user's current explicit choice; overrides policy and helpers
   --machine NAME       verified local hostname the launch will run on; remote names are refused
   --project NAME       target project, for project-restricted candidates
@@ -39,6 +49,9 @@ struct Args {
     policy: Option<PathBuf>,
     helpers: Option<PathBuf>,
     facts: Option<PathBuf>,
+    remainder_files: Vec<PathBuf>,
+    remainder_live: Vec<String>,
+    remainder_bin: PathBuf,
     previous: Option<PathBuf>,
     templates_dir: Option<PathBuf>,
     json: bool,
@@ -60,6 +73,9 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
         policy: None,
         helpers: None,
         facts: None,
+        remainder_files: Vec::new(),
+        remainder_live: Vec::new(),
+        remainder_bin: "remainder".into(),
         previous: None,
         templates_dir: None,
         json: false,
@@ -87,6 +103,9 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
             "--policy" => args.policy = Some(value("--policy")?.into()),
             "--helpers" => args.helpers = Some(value("--helpers")?.into()),
             "--facts" => args.facts = Some(value("--facts")?.into()),
+            "--remainder-file" => args.remainder_files.push(value("--remainder-file")?.into()),
+            "--remainder-live" => args.remainder_live.push(value("--remainder-live")?),
+            "--remainder-bin" => args.remainder_bin = value("--remainder-bin")?.into(),
             "--previous" if args.command == "select" => {
                 args.previous = Some(value("--previous")?.into())
             }
@@ -220,11 +239,25 @@ fn run(args: Args) -> Result<ExitCode, String> {
         ),
         None => None,
     };
+    let remainder_evidence =
+        if automatic && (!args.remainder_files.is_empty() || !args.remainder_live.is_empty()) {
+            let mut sets = Vec::new();
+            for path in &args.remainder_files {
+                sets.push(remainder::read_file(path));
+            }
+            for provider in &args.remainder_live {
+                sets.push(remainder::invoke(provider, &args.remainder_bin));
+            }
+            Some(remainder::merge(sets))
+        } else {
+            None
+        };
     let inspected_machine = local_machine();
     let inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),
         facts: facts.as_ref().map(|(f, rev)| (f, rev.clone())),
+        remainder: remainder_evidence.as_ref(),
         templates_dir: &templates_dir,
         inspected_machine: inspected_machine.as_deref(),
     };
@@ -245,11 +278,127 @@ fn run(args: Args) -> Result<ExitCode, String> {
     })
 }
 
+fn admission_options(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut options = BTreeMap::new();
+    let mut index = 0;
+    while index < raw.len() {
+        let key = &raw[index];
+        if !key.starts_with("--") {
+            return Err(format!("unexpected argument {key}"));
+        }
+        let Some(value) = raw.get(index + 1) else {
+            return Err(format!("{key} needs a value"));
+        };
+        if options.insert(key.clone(), value.clone()).is_some() {
+            return Err(format!("duplicate {key}"));
+        }
+        index += 2;
+    }
+    Ok(options)
+}
+
+fn opt_u32(options: &BTreeMap<String, String>, key: &str) -> Result<Option<u32>, String> {
+    options
+        .get(key)
+        .map(|value| value.parse().map_err(|_| format!("invalid {key}")))
+        .transpose()
+}
+
+fn admission_limits(options: &BTreeMap<String, String>) -> Result<Limits, String> {
+    Ok(Limits {
+        total: opt_u32(options, "--total-limit")?,
+        per_repository: opt_u32(options, "--repository-limit")?,
+        per_pool: opt_u32(options, "--pool-limit")?,
+    })
+}
+
+fn required<'a>(options: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str, String> {
+    options
+        .get(key)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+fn admission_store(options: &BTreeMap<String, String>) -> Result<Store, String> {
+    Store::new(required(options, "--coordination-dir")?)
+}
+
+fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
+    let command = raw.first().cloned().unwrap_or_default();
+    let options = admission_options(&raw[1..])?;
+    let store = admission_store(&options)?;
+    let result = match command.as_str() {
+        "reserve" => {
+            let estimate = match (
+                options.get("--estimate-amount"),
+                options.get("--estimate-unit"),
+            ) {
+                (Some(amount), Some(unit)) => Some(Estimate {
+                    amount: amount
+                        .parse()
+                        .map_err(|_| "invalid --estimate-amount".to_string())?,
+                    unit: unit.clone(),
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err("--estimate-amount and --estimate-unit must appear together".into());
+                }
+            };
+            let reservation = store.reserve(ReserveRequest {
+                task_id: required(&options, "--task-id")?.into(),
+                assignment_id: required(&options, "--assignment-id")?.into(),
+                role: required(&options, "--role")?.into(),
+                template: required(&options, "--template")?.into(),
+                pool_key: required(&options, "--pool-key")?.into(),
+                policy_revision: required(&options, "--policy-revision")?.into(),
+                template_revision: required(&options, "--template-revision")?.into(),
+                estimate,
+                repository: options.get("--repository").cloned(),
+                checkout: options.get("--checkout").cloned(),
+                limits: admission_limits(&options)?,
+            })?;
+            serde_json::to_value(reservation).expect("reservation serializes")
+        }
+        "commit" => serde_json::to_value(store.commit(
+            required(&options, "--reservation-id")?,
+            required(&options, "--policy-revision")?,
+            required(&options, "--template-revision")?,
+            &admission_limits(&options)?,
+        )?)
+        .expect("reservation serializes"),
+        "release" => serde_json::to_value(store.release(required(&options, "--reservation-id")?)?)
+            .expect("reservation serializes"),
+        "reconcile" => serde_json::to_value(store.reconcile(
+            required(&options, "--reservation-id")?,
+            required(&options, "--evidence")?,
+        )?)
+        .expect("reservation serializes"),
+        "reservations" => {
+            serde_json::to_value(store.reservations()?).expect("reservations serialize")
+        }
+        _ => return Err(format!("unknown command {command}")),
+    };
+    println!("{}", serde_json::to_string_pretty(&result).expect("json"));
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() {
         println!("{USAGE}");
         return ExitCode::from(2);
+    }
+    if matches!(
+        raw.first().map(String::as_str),
+        Some("reserve" | "commit" | "release" | "reconcile" | "reservations")
+    ) {
+        return match run_admission(raw) {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("sum-route: {message}");
+                ExitCode::from(2)
+            }
+        };
     }
     match parse_args(raw) {
         Ok(None) => {

@@ -191,6 +191,7 @@ impl Lab {
             policy: policy.as_ref().map(|(p, r)| (p, r.clone())),
             helpers: helpers.as_ref(),
             facts: facts.as_ref().map(|(f, r)| (f, r.clone())),
+            remainder: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -257,6 +258,7 @@ fn policy_preference_missing_template_fails_closed_without_panicking() {
         policy: Some((&policy, revision)),
         helpers: None,
         facts: None,
+        remainder: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -356,6 +358,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         policy: Some((&policy, revision.clone())),
         helpers: Some(&helpers),
         facts: None,
+        remainder: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -369,6 +372,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         policy: Some((&policy, revision.clone())),
         helpers: Some(&helpers),
         facts: None,
+        remainder: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -381,6 +385,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         policy: Some((&policy, revision)),
         helpers: None,
         facts: None,
+        remainder: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -1465,6 +1470,7 @@ fn hc_template_rejections_are_never_selected() {
         policy: Some((&policy, revision)),
         helpers: None,
         facts: None,
+        remainder: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -3074,4 +3080,202 @@ fn delimiter_safe_fixed_template_selection_supports_hyphen_names() {
         ],
     );
     assert_eq!(code, 0, "{stderr}");
+}
+
+fn evidence_set(json: &str) -> sum_route::remainder::EvidenceSet {
+    sum_route::remainder::EvidenceSet::parse(json.as_bytes(), "fixture")
+}
+
+fn decide_with_evidence(
+    lab: &Lab,
+    policy_text: &str,
+    evidence: &sum_route::remainder::EvidenceSet,
+) -> Decision {
+    let policy = Policy::parse(policy_text.as_bytes()).unwrap();
+    let revision = digest::bytes(policy_text.as_bytes());
+    let dir = lab.root.join("templates");
+    let inputs = Inputs {
+        policy: Some((&policy, revision)),
+        helpers: None,
+        facts: None,
+        remainder: Some(evidence),
+        templates_dir: &dir,
+        inspected_machine: Some("studio"),
+    };
+    select::decide(&request("build"), &inputs)
+}
+
+fn remainder_fixture(
+    provider: &str,
+    binding: &str,
+    account: &str,
+    state: &str,
+    amount: Option<f64>,
+    reset: &str,
+) -> String {
+    let mut limit =
+        serde_json::json!({"id":"remaining","field":"remaining","state":state,"reset_at":reset});
+    if let Some(amount) = amount {
+        limit["amount"] = amount.into();
+    }
+    serde_json::json!({
+        "schema_version":"v1","provider":provider,"profile":"default",
+        "account":{"binding":binding,"last_observed":account},
+        "source":{"kind":"fixture","name":format!("{provider}-context")},
+        "observed_at":"2026-03-08T07:00:00Z","freshness":"fresh","outcome":"complete",
+        "windows":[{"id":if provider=="devin"{"daily"}else if provider=="grok"{"credits"}else{"weekly"},"scope":"account","unit":"percent","limits":[limit]}]
+    }).to_string()
+}
+
+#[test]
+fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct_behavior() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+    for (state, amount, expected_template, expected_reason) in [
+        ("zero", Some(0.0), "grok-4-7-high-worker", "allowance-fresh"),
+        (
+            "defined",
+            Some(20.0),
+            "devin-swe21-high",
+            "allowance-fresh-historical-binding",
+        ),
+    ] {
+        let devin = remainder_fixture(
+            "devin",
+            "historical",
+            "acct",
+            state,
+            amount,
+            "2026-03-09T00:00:00Z",
+        );
+        let grok = remainder_fixture(
+            "grok",
+            "unknown",
+            "",
+            "defined",
+            Some(50.0),
+            "2026-03-10T00:00:00Z",
+        );
+        let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
+        assert!(
+            evidence.diagnostics.is_empty(),
+            "{:?}",
+            evidence.diagnostics
+        );
+        let decision = decide_with_evidence(&lab, &policy, &evidence);
+        assert_eq!(decision.template.as_deref(), Some(expected_template));
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|reason| reason == expected_reason),
+            "{:?}",
+            decision.reasons
+        );
+    }
+    let stale = remainder_fixture(
+        "devin",
+        "verified",
+        "acct",
+        "defined",
+        Some(90.0),
+        "2026-03-09T00:00:00Z",
+    )
+    .replace(r#""freshness":"fresh""#, r#""freshness":"stale""#);
+    let evidence = evidence_set(&stale);
+    let decision = decide_with_evidence(&lab, &policy, &evidence);
+    let devin_candidate = decision
+        .candidates
+        .iter()
+        .find(|c| c.template == "devin-swe21-high")
+        .unwrap();
+    assert_eq!(
+        devin_candidate.allowance.as_ref().unwrap().status,
+        sum_route::remainder::AllowanceStatus::Stale
+    );
+    let malformed = evidence_set("not json");
+    assert!(malformed.observations.is_empty());
+    assert_eq!(malformed.diagnostics.len(), 1);
+}
+
+#[test]
+fn remainder_expiring_included_allowance_and_shared_pool_are_explained() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+    let devin = remainder_fixture(
+        "devin",
+        "verified",
+        "shared-acct",
+        "defined",
+        Some(30.0),
+        "2026-03-08T08:00:00Z",
+    );
+    let grok = remainder_fixture(
+        "grok",
+        "verified",
+        "shared-acct",
+        "defined",
+        Some(80.0),
+        "2026-03-10T00:00:00Z",
+    );
+    let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
+    let decision = decide_with_evidence(&lab, &policy, &evidence);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe21-high"));
+    let devin_result = decision
+        .candidates
+        .iter()
+        .find(|c| c.template == "devin-swe21-high")
+        .unwrap();
+    let devin2_result = decision
+        .candidates
+        .iter()
+        .find(|c| c.template == "devin-swe2-high")
+        .unwrap();
+    assert_eq!(
+        devin_result.allowance.as_ref().unwrap().pool_key,
+        devin2_result.allowance.as_ref().unwrap().pool_key
+    );
+    assert!(
+        devin_result
+            .allowance
+            .as_ref()
+            .unwrap()
+            .windows
+            .iter()
+            .any(|w| w == "daily")
+    );
+}
+
+#[test]
+fn paid_and_saved_reset_are_separate_explicit_routes_never_inferred() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json().replacen(
+        r#""capabilities": ["code"], "quality": 3,"#,
+        r#""capabilities": ["code"], "quality": 3, "spend": {"prefer_included": true, "paid": {"authorization": "standing", "enforcement": "estimate-only", "estimate": {"amount": 2, "unit": "credits"}}, "saved_reset": {"capability": "supported", "authorization": "denied"}},"#,
+        1,
+    );
+    let devin = remainder_fixture(
+        "devin",
+        "verified",
+        "acct",
+        "zero",
+        Some(0.0),
+        "2026-03-08T08:00:00Z",
+    );
+    let evidence = evidence_set(&devin);
+    let decision = decide_with_evidence(&lab, &policy, &evidence);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe21-high"));
+    assert!(
+        decision.reasons.iter().any(|r| r == "spend-paid"),
+        "{:?}",
+        decision.reasons
+    );
+    let spend = decision.candidates[0].spend.as_ref().unwrap();
+    assert_eq!(
+        spend.paid_enforcement,
+        sum_route::policy::SpendEnforcement::EstimateOnly
+    );
 }
