@@ -1,0 +1,192 @@
+# Template routing
+
+`sum-route` is an optional, short-lived helper that chooses an approved HC template for a native assignment and explains the choice.
+It lives in `tools/route/` as a small Rust library with a command interface.
+HC still owns terminals, launches, and messages; [Work](../skills/sum-work/SKILL.md) and the [factory helper launch](../skills/sum-project-factory/references/operations.md#helper-launch) still own the assignment lifecycle.
+The helper never launches, reserves capacity, consumes a model turn, or reads provider credentials.
+Without it, or with no policy configured, the existing manual and fixed-template launches work unchanged.
+
+## Enable and disable
+
+Build it with the pinned toolchain: `mise run route:build`.
+The binary is `tools/route/target/release/sum-route` in that checkout; call it by absolute path or put it on your own PATH.
+Write the private policy described below and keep it outside any repository, with mode `0600`.
+A factory keeps it as `routing.json` beside `helpers.json`; a lead's Work policy can live anywhere private, such as `~/.config/sum/routing.json`.
+
+To disable selection, stop passing the policy, or remove the binary.
+Work then falls back to its manual template choice, and the factory treats a role without a fixed setting as not configured.
+There is no service, startup hook, reset, or task-store migration to undo.
+
+## Precedence
+
+1. A current explicit user choice wins and is never substituted.
+   A named template is passed as `--pin TEMPLATE`; a constraint on harness, account, model, or permission mode without a template name needs an inspected matching pin or the manual launch path because the selector request cannot express it.
+2. A fixed legacy `helpers.json` entry (`template`, `argv`, or both) stays a pin.
+3. A `helpers.json` entry of `{"auto": true}`, or a Work launch with no helpers file, uses the standing policy only when no explicit user constraint applies.
+
+A pin is still inspected: a missing template, missing executable, a Codex command without `--no-daemon`, or a template that no longer matches its `helpers.json` argv refuses the launch instead of falling back.
+Because the lower-precedence policy is not used for those launches, a malformed automatic policy or facts file does not disable a valid explicit pin or fixed helper.
+A factory role absent from `helpers.json` remains `role-not-configured`, as before.
+Malformed `helpers.json` document structure rejects the input before selection, but semantic validation is role-local: an invalid sibling role does not block a valid requested role, while an invalid requested role still exits 2.
+
+## Policy
+
+The policy is strict, versioned JSON; unknown fields are errors.
+
+```json
+{
+  "version": 1,
+  "templates": {
+    "devin-swe21-high": {
+      "capabilities": ["code"],
+      "quality": 3,
+      "machines": ["studio"],
+      "projects": ["owner/repo"],
+      "contexts": ["work", "factory"],
+      "max_concurrent": 2,
+      "approved": {
+        "executable": "/absolute/path/to/devin",
+        "permission": "permission-mode=dangerous",
+        "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "devin-swe2-high": {
+      "capabilities": ["code"],
+      "quality": 2,
+      "approved": {
+        "executable": "/absolute/path/to/devin",
+        "permission": "permission-mode=dangerous",
+        "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
+  },
+  "roles": {
+    "build": {
+      "preference": ["devin-swe21-high", "devin-swe2-high"],
+      "min_quality": 2,
+      "require": ["code"],
+      "fallback": "next",
+      "unknown_quota": "allow",
+      "quota": "ignore"
+    }
+  }
+}
+```
+
+Each `templates` key names an existing HC template; the role's `preference` list is both the allowed set and the order.
+`machines`, `projects`, and `contexts` restrict eligibility when present; a candidate with a restriction is ineligible when the request omits that value.
+The selector inspects only the machine where it runs.
+Pass the exact local hostname as `--machine`; omit it only for a local launch, in which case the helper resolves and records the inspected hostname.
+Any other machine name returns `machine-unverified` because local template and executable facts must never stand in for an uninspected remote machine.
+If no local hostname can be established, selection also returns `machine-unverified`.
+`fallback` is `next` (any later eligible preference) or `none` (only the first preference).
+`unknown_quota` is `allow` or `deny`, and `quota` is `ignore` (configured order only) or `prefer-headroom` (available, then unknown, then low, with preference breaking ties).
+
+Fill `approved` from `sum-route inspect --templates-dir <dir> -- <template>`, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, canonical permission profile (`inherited` when the command sets none), launch digest, template revision, and only the names of any `env` assignments.
+Automatic standing-policy selection never treats `inherited` as a verifiable permission approval, even when the policy repeats that value; the candidate is ineligible as `permission-unverifiable`.
+The launch-bound argv must establish the harness's complete primary permission posture and bind every ambient-configurable grant that can widen that posture, not merely set one permission-related option.
+For Codex, that means no `--profile`/`-p` and either an all-in-one launch switch such as `--approve-for-me` or `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, or both an explicit sandbox (`--sandbox` or `-c 'sandbox_mode="workspace-write"'`) and explicit approval (`--ask-for-approval` or `-c 'approval_policy="never"'`).
+Every automatically selectable Codex form must bind hosted search in the launch argv.
+`--search` is the live-search binding, while `-c 'web_search="disabled"'`, `-c 'web_search="cached"'`, `-c 'web_search="indexed"'`, or `-c 'web_search="live"'` binds that setting explicitly.
+A separated Codex sandbox-and-approval form must also bind `approvals_reviewer` in the launch argv.
+`--approve-for-me` requires that hosted-search binding plus explicit bindings for `sandbox_workspace_write.network_access`, `sandbox_workspace_write.writable_roots`, `sandbox_workspace_write.exclude_tmpdir_env_var`, and `sandbox_workspace_write.exclude_slash_tmp`.
+`--dangerously-bypass-approvals-and-sandbox` and `--yolo` already establish the maximum shell posture, but they still require that hosted-search binding because ambient `web_search` otherwise changes the hosted tool surface without changing the approved template, permission profile, or launch digest.
+A separated Codex `workspace-write` form must bind the same four `sandbox_workspace_write` keys as `--approve-for-me`.
+Those `-c` values are TOML values inside one shell word.
+Quote the whole key=value argument for TOML strings and arrays as in `-c 'approvals_reviewer="user"'`, `-c 'web_search="disabled"'`, and `-c 'sandbox_workspace_write.writable_roots=[]'`; booleans can remain unquoted as in `-c sandbox_workspace_write.network_access=false`.
+An unbound Codex `workspace-write` form is unverifiable because `$CODEX_HOME/config.toml` can otherwise widen network access, writable roots, temporary-directory write access, the escalation reviewer, or hosted search without changing the approved template, permission profile, or launch digest.
+Codex sandbox-only, approval-only, `--search`-only, `web_search`-only, or hook-trust-only settings are therefore unverifiable for automatic selection.
+For Claude, automatic selection requires `--dangerously-skip-permissions` or `--permission-mode bypassPermissions`.
+Other modes can be widened by ambient permission rules, and `--allow-dangerously-skip-permissions` alone only enables an option and is unverifiable.
+For Grok, automatic selection requires `--always-approve` or `--permission-mode bypassPermissions` for the same reason.
+For Devin, automatic selection requires `--permission-mode dangerous` without `--sandbox`.
+Lesser modes and sandboxed forms can be widened by ambient permission scopes, while `--sandbox` alone is unverifiable.
+Any Codex `--profile` is likewise unverifiable for automatic selection because it layers an external config file whose other permission-relevant settings are not bound into the template launch digest.
+Explicit user pins, fixed helper pins, and manual launches may still use partially specified templates after inspection.
+The approved `executable` is the canonical target, so retargeting an operator-approved symlink invalidates approval while the decision still records the launch path used by the template.
+`env_wrapper` may be omitted only when the launch uses no wrapper; a wrapped launch must approve the resolved wrapper path as well as the program.
+`launch_digest` is required; binary, wrapper and permission approval alone never approves the operative launch.
+Do not infer model quality, price, billing route, or quota pools from template names; `capabilities` and `quality` are the operator's own labels.
+
+## Selection and change detection
+
+Selection reads the complete installed template from HC's template directory, including its body and its `submit` and readiness keys.
+It splits the quoted command without a shell and rejects shell syntax; task content never reaches the selector.
+Because HC launches in the core's environment rather than the caller's, a bare program name is accepted only when an absolute `env` wrapper explicitly assigns a usable `PATH` before the program; otherwise use an absolute executable path.
+The wrapper parser accepts only the portable assignment form and bounded `-u` use, rejects platform-specific long options and options after assignments, and refuses any wrapper that clears or unsets the HC identity variables required of a Sum helper.
+Execute access is checked as the local user for both wrapper and program.
+Candidates are filtered before ranking by role preference, capability, quality floor, native availability, machine, project, context, approved executable, wrapper, launch-bound permission, permission verifiability, Codex `--no-daemon`, concurrency, exhausted quota, and the unknown-quota rule.
+Ranking then uses configured preference, or headroom first when the role opts in, so allowance never rescues a disallowed candidate.
+
+A renamed or moved binary (`executable-changed`), wrapper (`env-wrapper-changed`), or a changed permission mode (`permission-changed`) makes a candidate ineligible until the policy approves the new facts.
+The required `launch_digest` also rejects any other launch-relevant edit (`launch-changed`), including a new model or account flag, a submit or readiness key, a paste-gap edit, or an edit to the delivered body.
+Only frontmatter metadata HC ignores (`description`, the ignored `name` label, and unknown extension keys) can change without new approval; every edit still changes the reported template revision.
+The parser follows HC 0.1.23's effective template semantics, including CRLF normalization, last duplicate key winning, validation of every `paste_gap_ms` occurrence, hidden leading-dot names, ignored frontmatter `name`, delivery-time body trimming, and effective readiness (`quiet` only for literal `quiet`, otherwise `report`, whether the header is present or omitted).
+Only the supported interactive Claude, Codex, Devin, and Grok harness forms are eligible.
+Harness identity is checked from both the operator's launch basename and the canonical executable target; aliases that resolve to a supported target are identified by it, while unknown or conflicting identities fail closed.
+The interactive argv grammar is a conservative recognized-option allowlist with checked arity.
+Positional prompts and subcommands, literals after an explicit `--`, help/version flags, print or single-turn forms, missing option values, unsupported permission values, and unknown options all make the launch malformed with a fixed redacted diagnostic rather than being ignored.
+The permission scanner serializes only canonical recognized modes across that validated argv.
+
+## Capacity facts
+
+`--facts FILE` accepts normalized observations owned by the quota work; this helper adds no provider readers.
+
+```json
+{"version": 1, "templates": {"devin-swe21-high": {"quota": "available", "active": 1, "ref": "obs-17"}}}
+```
+
+`quota` is `available`, `low`, `exhausted`, or `unknown`; a missing file, template, or field is unknown.
+`active` counts live assignments against `max_concurrent`; a zero limit is always full, and a positive limit with unknown occupancy is ineligible as `concurrency-unknown` rather than silently unlimited.
+`ref` is an opaque, non-secret observation reference echoed in the result.
+
+## Commands and records
+
+```sh
+sum-route explain --role build --policy "$POLICY" --machine studio --project owner/repo --context work
+sum-route select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --previous "$NOTE_DIR/build-route.json"
+```
+
+`explain` prints a concise human explanation (or the JSON decision with `--json`); `select` prints the JSON decision.
+Both compute the same pure decision, so a preview agrees with the committed selection when the inspected inputs are unchanged.
+Exit status is 0 for a selection, 3 for no eligible route, and 2 for invalid input.
+With `--previous`, `select` adds `changes` such as `template-revised`, `launch-changed`, `policy-revised`, `facts-revised`, `pin-changed:old->new`, `selection-changed:old->new`, or `outcome-changed:selected->refused`.
+Selection names in `selection-changed` come only from successful selections; a refused current decision uses `none` even when its `requested_pin` still identifies the unavailable pin.
+For a hyphen-leading template name, pass pins as the separate `--pin "-build"` option value; the parser consumes the next token even when it starts with `-`, while `--pin=-build` is not a supported form.
+
+Run `select` immediately before launching, then launch exactly the selected template through Work with native `hc run --bg`, so HC keeps parentage, notifications, and `first_message.sent`.
+For a named template decision, the native launch passes the template name as positional argv after all `hc run` options and an explicit end-of-options delimiter: `hc run --bg --name <name> --cwd <cwd> -- <template> "<task>"`.
+That delimiter keeps a template such as `-build` positional under the installed `hc run` positional `[ARGV]...` contract.
+The installed `hc --skill` contract describes that name as a Markdown file at `<templates dir>/<name>.md`, and `hc run --help` exposes no template-path override, content snapshot, or expected-digest flag.
+`hc get <addr> --json` reports the terminal's observable `template` name and `argv`, not a digest of the template content, so it cannot prove that HC consumed the selected bytes.
+Because the launch does not carry the selected digest, never edit the named template while a launch using it is in flight.
+Immediately before `hc run --bg`, re-run `sum-route inspect --templates-dir <dir> -- <template>` against the same template directory and compare its `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
+Treat inspection failure, a missing `executable`, or any mismatch in those fields as grounds to stop before launch; discard the decision, run `select` again, and update the private task note.
+Re-running `sum-route select` catches a retargeted executable symlink as `executable-changed` until the policy approves the new target.
+After the launch starts and before relying on its output, inspect both the returned terminal and the named template.
+Read the returned terminal with `hc get <addr> --json` and reconcile its `template` with the selected decision's `template`.
+Privately split the quoted command from the same revision-verified template bytes without a shell and compare every element of that complete expected argv, in order and count, with the terminal's returned `argv`, including any `env` wrapper assignments and every harness argument.
+An identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
+Never write raw argv or environment values into the task note or a report.
+At the same time, re-run `sum-route inspect --templates-dir <dir> -- <template>` on the named template and confirm that `template_revision`, `launch_digest`, `executable`, and `env_wrapper` still match the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
+If either inspection fails, the executable is missing, the terminal's observable `template` does not match, any returned argv element or count differs, or any inspected field differs, close that owned mismatched terminal before giving it further work, discard the stale decision, reselect, and launch the revised selection.
+When routing is enabled and a fixed `helpers.json` entry is argv-only, a successful decision validates that exact argv but intentionally records only its digest and executable.
+Before launch, copy the private `helpers.json` once to a per-launch private snapshot, set that snapshot read-only, and treat it as immutable for that launch.
+When routing is enabled, pass the snapshot to `sum-route select --helpers`.
+Whether routing selected the entry or routing is disabled or `sum-route` is absent, the launcher must parse the same snapshot and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
+Never launch an unverified reread of the mutable source `helpers.json`; if the snapshot is edited or replaced before launch, discard any decision based on it and begin again from a new snapshot.
+Do not reconstruct the argv from a redacted routing decision or substitute a template for an argv-only entry.
+Record in the task note the role, `source` (`user-pin`, `helpers-pin`, or `policy`), `requested_pin` when present, template, template revision, policy revision, machine, project, context, capability and quality filters, and reason codes.
+The record carries the canonical executable and operator launch paths, wrapper path, request and effective filters, fixed-argv digest, and `env` key names but never full argv or environment values; keep it in the private note, not in a PR.
+A role with no eligible route records that blocker while independent eligible work continues.
+
+## Reviewer routing
+
+An approved policy may choose among allowed reviewer templates.
+The selected reviewer is the one independent reviewer; it must not start its own hidden cross-provider hop.
+Compound Engineering work-engine and cross-model defaults stay off, as declared in `.compound-engineering/config.yaml`.
+
+## Qualification
+
+Fixture tests in `tools/route/tests/` prove policy behavior only.
+Each harness claimed as supported still needs an actual native launch recorded under [issue 397 evidence](verification/issue-397.md).

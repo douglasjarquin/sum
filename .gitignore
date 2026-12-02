@@ -32,6 +32,9 @@ opencode.json
 .compound-engineering/*.local.yaml
 .context/compound-engineering/
 
+# Cargo build output for the optional routing helper.
+tools/route/target/
+
 # Web build and test output under web/.
 web/node_modules/
 web/dist/

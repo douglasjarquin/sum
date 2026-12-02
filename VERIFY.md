@@ -1,6 +1,6 @@
 # Verification contract
 
-This optional developer contract verifies Sum's instruction package, portable tools, excluded Bot pack preservation, and website.
+This optional developer contract verifies Sum's instruction package, portable tools, optional routing and bounded-judgment helpers, excluded Bot pack preservation, and website.
 Ordinary instruction use needs none of these tools or checks at startup.
 The portable tool is the `sum-verify` binary, built from `tools/verify/` and driven through `.agents/skills/verify/scripts/sum-verify`; `.agents/skills/evidence/` covers optional evidence capture.
 
@@ -20,6 +20,9 @@ commands = ["git", "mise", "go", "python3", "node", "aube"]
 ## Setup
 
 Use the pinned tools with `mise install go python node aube` for repository development.
+Automatic `test`/`lint`/`verify` uses Rust `1.100.0` when Cargo is installed, either as `cargo` on PATH or as CI's `rust@1.100.0`; when Cargo is absent those tasks skip the optional Rust lane.
+Explicitly invoking `mise run route:build` requires Cargo.
+Hosted CI installs pinned Rust `1.100.0` with `rustfmt` and `clippy`.
 No Sum runtime is built or installed.
 Inside this repository the wrapper builds `sum-verify` from source with the pinned Go; adopting projects run a pinned release binary instead.
 
@@ -38,11 +41,12 @@ Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-ver
 | --- | --- | --- |
 | Portable tools | `cd tools/verify && go test ./...`, `cd tests/portable && python3 ../../scripts/fixture_git_env.py -- go test -count=1 ./...` | Scaffold, verifier, audit, capture, evidence, publication, and packaging behavior of the built `sum-verify` in disposable projects, without a Sum runtime |
 | Package and Bot contracts | `python3 scripts/fixture_git_env.py -- python3 -m unittest discover -s tests -p 'test_*.py'` | Four native procedures plus maintainer discovery, entry packaging, protected immutable-baseline bytes, Bot recipe/invariant tests, Git isolation, and active local links |
+| Routing helper | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` in `tools/route/` when Cargo is available, otherwise a documented skip | `sum-route` precedence, eligibility, deterministic ordering, unknown quota, changed templates, preview/select agreement, and no-eligible-route results against synthetic templates; not live native launch qualification |
 | Website | `aube -C web install --frozen-lockfile`, `aube -C web run check`, `aube -C web run test:unit`, `aube -C web run build`, route assertions | Dependency lock, Astro/type checks, URL helper tests, static routes under /sum/ |
 | Bounded judgments | `cargo test --manifest-path tools/judge/Cargo.toml` when Cargo is available, otherwise a documented skip | Optional typed judgment contract, loopback Jev adapter behavior, application guards, redaction, deadlines, cancellation, and fallback without live TypeSafe access |
 
-`mise run lint` checks formatting and vets the `sum-verify` module and the standalone Go test module; when Cargo, rustfmt, or clippy is available it also checks the optional Rust helper without making Rust a prerequisite.
-`mise run test` runs retained Go/Python suites for iteration and runs the optional Rust helper tests when Cargo is available.
+`mise run lint` checks formatting and vets the `sum-verify` module and the standalone Go test module; when Cargo, rustfmt, or clippy is available it also checks the optional Rust helpers.
+`mise run test` runs retained Go/Python suites for iteration and runs the routing-helper and bounded-judgment tests when Cargo is available.
 `mise run web:test` runs website unit and Playwright E2E checks; `mise run web:deps` installs its optional Chromium browser once.
 GitHub Actions uses the same canonical runner and separately runs the website E2E build workflow.
 A passing hosted job is not authenticated native workflow acceptance.

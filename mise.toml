@@ -28,3 +28,7 @@ run = "aube -C web run build"
 [tasks."web:test"]
 description = "Run Astro unit and end-to-end tests (run web:deps once for the browser)"
 run = "aube -C web run test"
+
+[tasks."route:build"]
+description = "Build the optional sum-route template selector at tools/route/target/release/sum-route"
+run = "cargo build --release --locked --manifest-path tools/route/Cargo.toml"

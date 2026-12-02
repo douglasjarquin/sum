@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-#MISE description="Run optional portable-tool and instruction/Bot package tests"
+#MISE description="Run optional portable-tool, routing-helper, and instruction/Bot package tests"
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$(dirname "$(mise which go)"):$(dirname "$(mise which python)"):${PATH:-}"
+if cargo_bin="$(mise which cargo 2>/dev/null)"; then
+  export PATH="$(dirname "$cargo_bin"):${PATH}"
+fi
 unset GOROOT
 (cd tools/verify && go test ./...)
 # -count=1: these tests drive the binary built from tools/verify, which the Go test cache does not track.
@@ -16,11 +19,12 @@ record_cargo_lane() {
 if cargo --version >/dev/null 2>&1; then
   cargo_status=0
   cargo test --manifest-path tools/judge/Cargo.toml || cargo_status=$?
+  cargo test --locked --manifest-path tools/route/Cargo.toml || cargo_status=$?
   record_cargo_lane executed
   if [ "$cargo_status" -ne 0 ]; then
     exit "$cargo_status"
   fi
 else
   record_cargo_lane skipped
-  echo "cargo not found; skipping optional tools/judge Rust tests" >&2
+  echo "cargo not found; skipping optional Rust helper tests" >&2
 fi
