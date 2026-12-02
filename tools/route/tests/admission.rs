@@ -72,6 +72,48 @@ fn run(args: &[String]) -> (i32, String, String) {
     )
 }
 
+fn run_bounded(args: &[String], milliseconds: u64) -> (i32, String, String) {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_end(&mut stdout)
+                .unwrap();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_end(&mut stderr)
+                .unwrap();
+            return (
+                status.code().unwrap(),
+                String::from_utf8(stdout).unwrap(),
+                String::from_utf8(stderr).unwrap(),
+            );
+        }
+        if start.elapsed() > Duration::from_millis(milliseconds) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("sum-route did not finish within {milliseconds}ms");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn reserve_args(dir: &Path, checkout: &str, assignment: &str) -> Vec<String> {
     [
         "reserve",
@@ -336,21 +378,8 @@ fn stray_git_directory_does_not_shadow_real_worktree_and_fifo_never_blocks() {
             .unwrap()
             .success()
     );
-    let release_id = serde_json::from_str::<serde_json::Value>(&first.1).unwrap()["reservation_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        run(&[
-            "release".into(),
-            "--coordination-dir".into(),
-            dir.to_string_lossy().into_owned(),
-            "--reservation-id".into(),
-            release_id
-        ])
-        .0,
-        0
-    );
+    // The primary and linked worktrees are distinct checkouts. Both writers may
+    // be held simultaneously; neither may collapse into the other's identity.
     let separate = run(&reserve_args(&dir, linked.to_str().unwrap(), "linked"));
     assert_eq!(separate.0, 0, "{}", separate.2);
 
@@ -362,11 +391,14 @@ fn stray_git_directory_does_not_shadow_real_worktree_and_fifo_never_blocks() {
             .unwrap()
             .success()
     );
-    let list = run(&[
-        "reservations".into(),
-        "--coordination-dir".into(),
-        dir.to_string_lossy().into_owned(),
-    ]);
+    let list = run_bounded(
+        &[
+            "reservations".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+        ],
+        3_000,
+    );
     assert_eq!(list.0, 2);
     assert!(list.2.contains("regular file"), "{}", list.2);
     let _ = fs::remove_dir_all(root);
@@ -440,6 +472,83 @@ fn commit_revision_guards_fail_closed_and_persist_reserved_state() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&commit.1).unwrap()["state"],
         "active"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+fn reserve_without_pool(dir: &Path, assignment: &str, extra: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "reserve".to_string(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "task".into(),
+        "--assignment-id".into(),
+        assignment.into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+    ];
+    args.extend(extra.iter().map(|value| value.to_string()));
+    args
+}
+
+#[test]
+fn non_pool_limits_do_not_fabricate_pool_identity_and_pool_cap_requires_a_key() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout");
+    let args = reserve_without_pool(
+        &dir,
+        "no-pool",
+        &[
+            "--total-limit",
+            "1",
+            "--checkout",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "{stderr}");
+    let reservation: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(reservation["pool_key"], "");
+    assert_eq!(reservation["pool_keys"], serde_json::json!([]));
+
+    let denied = reserve_without_pool(&dir, "pool-cap", &["--pool-limit", "1"]);
+    let result = run(&denied);
+    assert_eq!(result.0, 2);
+    assert!(result.2.contains("pool-key-required"), "{}", result.2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn trailing_space_checkout_identity_is_preserved_and_distinct() {
+    let (root, dir) = lab();
+    for name in ["repo", "repo "] {
+        git_repo(&root.join(name), false);
+    }
+    let spaced = root.join("repo ");
+    let first = run(&reserve_args(&dir, spaced.to_str().unwrap(), "spaced"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let reservation: serde_json::Value = serde_json::from_str(&first.1).unwrap();
+    let recorded = reservation["checkout"].as_str().unwrap();
+    assert_eq!(
+        recorded,
+        fs::canonicalize(&spaced).unwrap().to_string_lossy()
+    );
+    assert!(recorded.ends_with(' '), "{recorded}");
+
+    let plain = root.join("repo");
+    let second = run(&reserve_args(&dir, plain.to_str().unwrap(), "plain"));
+    assert_eq!(second.0, 0, "{}", second.2);
+    let second_record: serde_json::Value = serde_json::from_str(&second.1).unwrap();
+    assert_eq!(
+        second_record["checkout"].as_str().unwrap(),
+        fs::canonicalize(&plain).unwrap().to_string_lossy()
     );
     let _ = fs::remove_dir_all(root);
 }

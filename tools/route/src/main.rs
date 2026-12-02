@@ -19,7 +19,7 @@ usage:
   sum-route inspect <template> [--templates-dir DIR]
   sum-route explain --role ROLE [options] [--json]
   sum-route select  --role ROLE [options] [--previous DECISION.json]
-  sum-route reserve --coordination-dir DIR --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --pool-key KEY --policy-revision REV --template-revision REV [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
+  sum-route reserve --coordination-dir DIR --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --policy-revision REV --template-revision REV [--pool-key KEY ...] [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
   sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [limits]
   sum-route release --coordination-dir DIR --reservation-id ID
   sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
@@ -247,8 +247,14 @@ fn run(args: Args) -> Result<ExitCode, String> {
         helpers: helpers.as_ref(),
         facts: facts.as_ref().map(|(f, rev)| (f, rev.clone())),
         remainder: None,
+        prequota: None,
         templates_dir: &templates_dir,
         inspected_machine: inspected_machine.as_deref(),
+    };
+    let prequota = if automatic {
+        select::inspect_prequota(&args.request, &preflight_inputs)
+    } else {
+        None
     };
     let remainder_evidence =
         if automatic && (!args.remainder_files.is_empty() || !args.remainder_live.is_empty()) {
@@ -258,17 +264,22 @@ fn run(args: Args) -> Result<ExitCode, String> {
             }
             for provider in &args.remainder_live {
                 let mut contexts: Vec<(String, CredentialOverrides)> = Vec::new();
-                for snapshot in
-                    select::prequota_live_snapshots(&args.request, &preflight_inputs, provider)
-                {
-                    let profile = snapshot
-                        .facts
-                        .credential_profile
-                        .clone()
-                        .unwrap_or_else(|| "default".into());
-                    let context = (profile, snapshot.facts.env_overrides.clone());
-                    if !contexts.contains(&context) {
-                        contexts.push(context);
+                if let Some(prequota) = &prequota {
+                    for name in &prequota.live_templates {
+                        let Some(Ok(facts)) = prequota.launches.get(name) else {
+                            continue;
+                        };
+                        if facts.harness != *provider {
+                            continue;
+                        }
+                        let profile = facts
+                            .credential_profile
+                            .clone()
+                            .unwrap_or_else(|| "default".into());
+                        let context = (profile, facts.env_overrides.clone());
+                        if !contexts.contains(&context) {
+                            contexts.push(context);
+                        }
                     }
                 }
                 for (profile, credential_env) in contexts {
@@ -289,6 +300,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
         helpers: helpers.as_ref(),
         facts: facts.as_ref().map(|(f, rev)| (f, rev.clone())),
         remainder: remainder_evidence.as_ref(),
+        prequota: prequota.as_ref(),
         templates_dir: &templates_dir,
         inspected_machine: inspected_machine.as_deref(),
     };
@@ -415,9 +427,38 @@ fn validate_admission_keys(
     Ok(())
 }
 
+fn take_pool_keys(raw: &mut Vec<String>) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    let mut kept = Vec::new();
+    let mut index = 0;
+    while index < raw.len() {
+        if raw[index] == "--pool-key" {
+            let Some(value) = raw.get(index + 1) else {
+                return Err("--pool-key needs a value".into());
+            };
+            if value.starts_with("--") {
+                return Err("--pool-key needs a value".into());
+            }
+            keys.push(value.clone());
+            index += 2;
+        } else {
+            kept.push(raw[index].clone());
+            index += 1;
+        }
+    }
+    *raw = kept;
+    Ok(keys)
+}
+
 fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
     let command = raw.first().cloned().unwrap_or_default();
-    let options = admission_options(&raw[1..])?;
+    let mut arguments = raw[1..].to_vec();
+    let pool_keys = if command == "reserve" {
+        take_pool_keys(&mut arguments)?
+    } else {
+        Vec::new()
+    };
+    let options = admission_options(&arguments)?;
     validate_admission_keys(&command, &options)?;
     let store = admission_store(&options)?;
     let result = match command.as_str() {
@@ -448,7 +489,8 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 assignment_id: required(&options, "--assignment-id")?.into(),
                 role: required(&options, "--role")?.into(),
                 template: required(&options, "--template")?.into(),
-                pool_key: required(&options, "--pool-key")?.into(),
+                pool_key: pool_keys.first().cloned().unwrap_or_default(),
+                pool_keys,
                 policy_revision: required(&options, "--policy-revision")?.into(),
                 template_revision: required(&options, "--template-revision")?.into(),
                 estimate,

@@ -47,7 +47,11 @@ pub struct Reservation {
     pub assignment_id: String,
     pub role: String,
     pub template: String,
+    /// Primary pool key retained for compatibility with existing readers.
     pub pool_key: String,
+    /// Every demonstrated constrained pool held atomically by this reservation.
+    #[serde(default)]
+    pub pool_keys: Vec<String>,
     pub policy_revision: String,
     pub template_revision: String,
     pub state: ReservationState,
@@ -89,6 +93,7 @@ pub struct ReserveRequest {
     pub role: String,
     pub template: String,
     pub pool_key: String,
+    pub pool_keys: Vec<String>,
     pub policy_revision: String,
     pub template_revision: String,
     pub estimate: Option<Estimate>,
@@ -152,7 +157,16 @@ impl Store {
     }
 
     pub fn reserve(&self, mut request: ReserveRequest) -> Result<Reservation, String> {
+        let primary_pool_key = request.pool_key.clone();
+        request.pool_keys.push(request.pool_key.clone());
+        request.pool_keys.retain(|key| !key.is_empty());
+        request.pool_keys.sort();
+        request.pool_keys.dedup();
+        request.pool_key = primary_pool_key;
         validate_identity(&request)?;
+        if request.limits.per_pool.is_some() && request.pool_keys.is_empty() {
+            return Err("pool-key-required".into());
+        }
         if request.estimate.as_ref().is_some_and(|e| !e.valid()) {
             return Err("invalid reservation estimate".into());
         }
@@ -189,7 +203,7 @@ impl Store {
         check_limits(
             &existing,
             None,
-            &request.pool_key,
+            &request.pool_keys,
             request.repository.as_ref(),
             request.checkout.as_deref(),
             &request.limits,
@@ -212,6 +226,7 @@ impl Store {
             role: request.role,
             template: request.template,
             pool_key: request.pool_key,
+            pool_keys: request.pool_keys,
             policy_revision: request.policy_revision,
             template_revision: request.template_revision,
             state: ReservationState::Reserved,
@@ -272,7 +287,7 @@ impl Store {
         check_limits(
             &existing,
             Some(reservation_id),
-            &reservation.pool_key,
+            &reservation_pool_keys(&reservation),
             reservation.repository.as_ref(),
             reservation.checkout.as_deref(),
             &reservation.limits,
@@ -414,10 +429,20 @@ impl Store {
     }
 }
 
+fn reservation_pool_keys(reservation: &Reservation) -> Vec<String> {
+    let mut keys = reservation.pool_keys.clone();
+    if keys.is_empty() && !reservation.pool_key.is_empty() {
+        keys.push(reservation.pool_key.clone());
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 fn check_limits(
     existing: &[Reservation],
     exclude_id: Option<&str>,
-    pool_key: &str,
+    pool_keys: &[String],
     repository: Option<&String>,
     checkout: Option<&str>,
     limits: &Limits,
@@ -440,10 +465,15 @@ fn check_limits(
     {
         return Err("repository-limit-full".into());
     }
-    if limits
-        .per_pool
-        .is_some_and(|limit| live.iter().filter(|r| r.pool_key == pool_key).count() as u32 >= limit)
-    {
+    if limits.per_pool.is_some_and(|limit| {
+        live.iter()
+            .filter(|reservation| {
+                let held = reservation_pool_keys(reservation);
+                held.iter().any(|key| pool_keys.contains(key))
+            })
+            .count() as u32
+            >= limit
+    }) {
         return Err("pool-limit-full".into());
     }
     if let (Some(limit), Some(checkout)) = (limits.per_checkout, checkout)
@@ -484,13 +514,19 @@ fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
         &request.assignment_id,
         &request.role,
         &request.template,
-        &request.pool_key,
         &request.policy_revision,
         &request.template_revision,
     ] {
         if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
             return Err("invalid reservation identity".into());
         }
+    }
+    if request
+        .pool_keys
+        .iter()
+        .any(|key| key.is_empty() || key.len() > 512 || key.chars().any(char::is_control))
+    {
+        return Err("invalid reservation identity".into());
     }
     for value in [&request.repository, &request.checkout]
         .into_iter()
@@ -509,6 +545,10 @@ fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> 
         || reservation.task_id.len() > 512
         || reservation.assignment_id.len() > 512
         || reservation.pool_key.len() > 512
+        || reservation
+            .pool_keys
+            .iter()
+            .any(|key| key.is_empty() || key.len() > 512)
         || reservation.estimate.as_ref().is_some_and(|e| !e.valid())
     {
         return Err("reservation-malformed".into());
@@ -567,31 +607,83 @@ fn read_validated_file(path: &Path, what: &str) -> Result<Vec<u8>, String> {
 }
 
 fn resolve_worktree_root(checkout: &str) -> Result<PathBuf, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
     let canonical =
         fs::canonicalize(checkout).map_err(|_| "checkout-canonicalization-failed".to_string())?;
     if !canonical.is_dir() {
         return Err("checkout-canonicalization-failed".into());
     }
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .arg("-C")
         .arg(&canonical)
         .args(["rev-parse", "--show-toplevel"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(key);
+    }
+    let mut child = command
+        .spawn()
         .map_err(|_| "checkout-worktree-unresolvable".to_string())?;
-    if !output.status.success() {
+    let mut stdout = child.stdout.take().expect("piped stdout").take(4097);
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        let _ = send.send(bytes);
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(_) => break None,
+        }
+    };
+    if !status.is_some_and(|status| status.success()) {
         return Err("checkout-worktree-unresolvable".into());
     }
-    let root = String::from_utf8(output.stdout)
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty() && !text.contains('\0'))
-        .ok_or("checkout-worktree-unresolvable")?;
-    fs::canonicalize(root).map_err(|_| "checkout-worktree-unresolvable".to_string())
+    let bytes = recv
+        .recv_timeout(Duration::from_millis(100))
+        .map_err(|_| "checkout-worktree-unresolvable".to_string())?;
+    if bytes.len() > 4096 {
+        return Err("checkout-worktree-unresolvable".into());
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| "checkout-worktree-unresolvable".to_string())?;
+    let root = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    if root.is_empty() || root.contains('\0') || root.contains('\n') || root.contains('\r') {
+        return Err("checkout-worktree-unresolvable".into());
+    }
+    let root = fs::canonicalize(root).map_err(|_| "checkout-worktree-unresolvable".to_string())?;
+    if !canonical.starts_with(&root) {
+        return Err("checkout-worktree-unresolvable".into());
+    }
+    Ok(root)
 }
 
 struct TemporaryPath {

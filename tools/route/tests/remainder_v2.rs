@@ -421,16 +421,33 @@ fn unavailable_outcomes_stay_scoped_and_fractional_observed_at_orders_newest() {
         AllowanceStatus::Unknown
     );
 
-    let now = sum_route::remainder::current_time();
-    let stem = &now[..19];
-    let older = current_observation("devin", serde_json::json!([{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]}])).replace(&format!(r#""observed_at":"{now}""#), &format!(r#""observed_at":"{stem}.100Z""#));
-    let newer = current_observation("devin", serde_json::json!([{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"zero","amount":0,"reset_at":"2999-01-02T00:00:00Z"}]}])).replace(&format!(r#""observed_at":"{now}""#), &format!(r#""observed_at":"{stem}.200Z""#));
+    let stem = "2026-03-10T12:00:00";
+    let now = sum_route::remainder::parse_time(&format!("{stem}.200Z")).unwrap();
+    let observation = |amount: u32, state: &str, observed_at: String| {
+        serde_json::json!({
+            "schema_version":"v1","provider":"devin","profile":"default",
+            "account":{"binding":"verified","last_observed":"acct"},
+            "source":{"kind":"fixture","name":"context"},
+            "observed_at":observed_at,"freshness":"fresh","outcome":"complete",
+            "windows":[{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":state,"amount":amount,"reset_at":"2999-01-02T00:00:00Z"}]}]
+        })
+        .to_string()
+    };
+    let older = observation(80, "defined", format!("{stem}.100Z"));
+    let newer = observation(0, "zero", format!("{stem}.200Z"));
     let set = EvidenceSet::parse(
         format!(r#"{{"observations":[{older},{newer}]}}"#).as_bytes(),
         "fractional",
     );
-    let assessment =
-        sum_route::remainder::assess(&set, "devin", None, "build", &Default::default());
+    let assessment = sum_route::remainder::assess_at(
+        &set,
+        "devin",
+        None,
+        "build",
+        &Default::default(),
+        (&[], None, None),
+        now,
+    );
     assert_eq!(assessment.value, AllowanceValue::Zero);
 }
 
@@ -450,20 +467,36 @@ fn pace_reserve_requires_documented_uniform_percent_calculation() {
 
 #[test]
 fn exact_source_reference_still_requires_exact_launch_profile() {
-    let set = fixture("json-v2-source-context.json");
+    let mut set = fixture("json-v2-source-context.json");
     let reference = "sbv1_afa728b6ded5c77b58e629fab65b4b0462a7d0874707f94a9298e0c676eddb98";
     let policy = AllowancePolicy {
         context: Some(reference.into()),
         windows: vec!["model_raw_metered_feature_window_3600".into()],
         ..Default::default()
     };
-    let matched = sum_route::remainder::assess_for_launch(
+    let untagged = sum_route::remainder::assess_for_launch(
         &set,
         "codex",
         Some(&policy),
         "build",
         &Default::default(),
         (&[], Some("default"), None),
+    );
+    assert_eq!(untagged.status, AllowanceStatus::Unknown);
+    let context = sum_route::remainder::collection_context_id("codex", "default", &[]);
+    for observation in &mut set.observations {
+        observation.extra.insert(
+            sum_route::remainder::COLLECTION_CONTEXT_KEY.to_string(),
+            serde_json::Value::String(context.clone()),
+        );
+    }
+    let matched = sum_route::remainder::assess_for_launch(
+        &set,
+        "codex",
+        Some(&policy),
+        "build",
+        &Default::default(),
+        (&[], Some("default"), Some(context.as_str())),
     );
     assert!(!matched.windows.is_empty());
     let mismatched = sum_route::remainder::assess_for_launch(

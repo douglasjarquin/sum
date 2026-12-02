@@ -313,10 +313,17 @@ pub struct EvidenceSet {
     pub envelope_outcome: Option<String>,
     /// Producer outcome scoped to `provider\0profile`; the key never carries secret values.
     pub scoped_outcomes: BTreeMap<String, String>,
+    /// Live producer outcome scoped to `provider\0profile\0collection-context`.
+    /// Exact collection-context outcomes never leak across credential homes.
+    pub scoped_context_outcomes: BTreeMap<String, String>,
 }
 
 pub fn scoped_outcome_key(provider: &str, profile: &str) -> String {
     format!("{provider}\0{profile}")
+}
+
+fn scoped_context_outcome_key(provider: &str, profile: &str, context: &str) -> String {
+    format!("{}\0{}", scoped_outcome_key(provider, profile), context)
 }
 
 impl EvidenceSet {
@@ -447,10 +454,21 @@ fn parse_v2_envelope(value: Value, label: &str) -> EvidenceSet {
     }
     for diagnostic in &set.typed_diagnostics {
         if let Some(provider) = diagnostic.provider.as_deref() {
-            set.scoped_outcomes.insert(
-                scoped_outcome_key(provider, diagnostic.profile.as_deref().unwrap_or("default")),
-                envelope.outcome.clone(),
-            );
+            let profile = diagnostic.profile.as_deref().unwrap_or("default");
+            let has_observation = envelope.observations.iter().any(|observation| {
+                observation.provider == provider && observation.profile == profile
+            });
+            let outcome = if !has_observation
+                && matches!(
+                    diagnostic.category.as_str(),
+                    "quota_collection_failure" | "cancellation"
+                ) {
+                "unavailable"
+            } else {
+                envelope.outcome.as_str()
+            };
+            set.scoped_outcomes
+                .insert(scoped_outcome_key(provider, profile), outcome.to_string());
         }
     }
     let metadata_present = !envelope.observation_metadata.is_empty();
@@ -682,7 +700,19 @@ pub fn merge(sets: impl IntoIterator<Item = EvidenceSet>) -> EvidenceSet {
         merged.observations.append(&mut set.observations);
         merged.diagnostics.append(&mut set.diagnostics);
         merged.typed_diagnostics.append(&mut set.typed_diagnostics);
-        merged.scoped_outcomes.append(&mut set.scoped_outcomes);
+        for (scope, outcome) in std::mem::take(&mut set.scoped_outcomes) {
+            let replace = outcome == "unavailable" || !merged.scoped_outcomes.contains_key(&scope);
+            if replace {
+                merged.scoped_outcomes.insert(scope, outcome);
+            }
+        }
+        for (scope, outcome) in std::mem::take(&mut set.scoped_context_outcomes) {
+            let replace =
+                outcome == "unavailable" || !merged.scoped_context_outcomes.contains_key(&scope);
+            if replace {
+                merged.scoped_context_outcomes.insert(scope, outcome);
+            }
+        }
         if merged.envelope_outcome.is_none() {
             merged.envelope_outcome = set.envelope_outcome;
         } else if set.envelope_outcome.is_some() {
@@ -704,19 +734,27 @@ pub fn invoke_with_context(
     credential_env: &[(String, Option<String>)],
 ) -> EvidenceSet {
     if !matches!(provider, "codex" | "grok" | "devin") {
-        return invocation_failure(provider, profile, "invalid-provider");
+        return invocation_failure(provider, profile, "invalid-provider", credential_env);
     }
     match invoke_format(provider, remainder_bin, "json-v2", profile, credential_env) {
         Ok(set) => set,
         Err((2, true)) => {
             match invoke_format(provider, remainder_bin, "json", profile, credential_env) {
                 Ok(set) => set,
-                Err((fallback, _)) => {
-                    invocation_failure(provider, profile, &format!("collection-exit-{fallback}"))
-                }
+                Err((fallback, _)) => invocation_failure(
+                    provider,
+                    profile,
+                    &format!("collection-exit-{fallback}"),
+                    credential_env,
+                ),
             }
         }
-        Err((code, _)) => invocation_failure(provider, profile, &format!("collection-exit-{code}")),
+        Err((code, _)) => invocation_failure(
+            provider,
+            profile,
+            &format!("collection-exit-{code}"),
+            credential_env,
+        ),
     }
 }
 
@@ -724,6 +762,16 @@ pub const COLLECTION_CONTEXT_KEY: &str = "sum_route_collection_context";
 
 /// Non-secret digest of the exact credential collection context. Values are
 /// mixed only into the digest and never exposed in routing output.
+pub fn credential_selector(provider: &str, key: &str) -> bool {
+    matches!(key, "HOME" | "XDG_DATA_HOME")
+        || match provider {
+            "codex" => key == "CODEX_HOME",
+            "grok" => matches!(key, "GROK_HOME" | "GROK_AUTH_JSON" | "GROK_AUTH_PATH"),
+            "devin" => matches!(key, "DEVIN_CREDENTIALS" | "DEVIN_HOME"),
+            _ => false,
+        }
+}
+
 pub fn collection_context_id(
     provider: &str,
     profile: &str,
@@ -731,6 +779,7 @@ pub fn collection_context_id(
 ) -> String {
     let mut parts: Vec<String> = credential_env
         .iter()
+        .filter(|(key, _)| credential_selector(provider, key))
         .map(|(key, value)| match value {
             Some(value) => format!("set:{key}={value}"),
             None => format!("unset:{key}"),
@@ -747,8 +796,18 @@ pub fn collection_context_id(
     format!("ctx:{}", digest::short(&digest::bytes(&canonical)))
 }
 
-fn invocation_failure(provider: &str, profile: &str, kind: &str) -> EvidenceSet {
+fn invocation_failure(
+    provider: &str,
+    profile: &str,
+    kind: &str,
+    credential_env: &[(String, Option<String>)],
+) -> EvidenceSet {
+    let context = collection_context_id(provider, profile, credential_env);
     EvidenceSet {
+        scoped_context_outcomes: BTreeMap::from([(
+            scoped_context_outcome_key(provider, profile, &context),
+            "unavailable".to_string(),
+        )]),
         diagnostics: vec![format!("{provider}:{}", safe_token(kind))],
         typed_diagnostics: vec![EvidenceDiagnostic {
             category: "quota_collection_failure".into(),
@@ -854,23 +913,29 @@ fn invoke_format(
     }
     if code == 2 && stdout.is_empty() {
         let text = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
-        let unsupported_format = text.contains("unsupported format")
-            && (text.contains("json-v2") || text.contains("\"json-v2\""));
+        let unsupported_format = (text.contains("unsupported format")
+            || text.contains("invalid format"))
+            && text.contains("\"json-v2\"");
         return Err((2, unsupported_format));
     }
     let mut set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
-    if let Some(outcome) = set.envelope_outcome.clone() {
-        set.scoped_outcomes
-            .insert(scoped_outcome_key(provider, profile), outcome);
-    }
     let context = collection_context_id(provider, profile, credential_env);
+    if let Some(outcome) = set.envelope_outcome.clone() {
+        set.scoped_context_outcomes.insert(
+            scoped_context_outcome_key(provider, profile, &context),
+            outcome,
+        );
+    }
     for observation in &mut set.observations {
         observation.extra.insert(
             COLLECTION_CONTEXT_KEY.to_string(),
             Value::String(context.clone()),
         );
     }
-    if set.observations.is_empty() && set.typed_diagnostics.is_empty() {
+    if set.observations.is_empty()
+        && set.typed_diagnostics.is_empty()
+        && set.envelope_outcome.as_deref() != Some("unavailable")
+    {
         return Err((1, false));
     }
     Ok(set)
@@ -928,6 +993,8 @@ pub struct AllowanceAssessment {
     /// Quota-value axis for the selected relevant window evidence.
     pub value: AllowanceValue,
     pub pool_key: Option<String>,
+    #[serde(default)]
+    pub pool_keys: Vec<String>,
     pub account_binding: String,
     /// Redacted source identity: an exact opaque sbv1 reference when available,
     /// otherwise only a digest of the local source identity.
@@ -991,6 +1058,18 @@ pub fn assess_at(
     let provider = policy
         .and_then(|p| p.provider.clone())
         .unwrap_or_else(|| harness.to_string());
+    if policy
+        .and_then(|policy| policy.provider.as_deref())
+        .is_some_and(|mapped| mapped != harness)
+    {
+        return absent_assessment(
+            &provider,
+            &EvidenceSet::default(),
+            launch_profile.unwrap_or("default"),
+            None,
+            false,
+        );
+    }
     let unsupported = !matches!(provider.as_str(), "codex" | "grok" | "devin");
     let observations = if unsupported {
         Vec::new()
@@ -1011,7 +1090,13 @@ pub fn assess_at(
             .collect()
     };
     let Some(observation) = observations.first().copied() else {
-        return absent_assessment(provider, evidence, launch_profile.unwrap_or("default"));
+        return absent_assessment(
+            &provider,
+            evidence,
+            launch_profile.unwrap_or("default"),
+            collection_context,
+            unscoped_outcome_allowed(&provider, policy, launch_env_keys),
+        );
     };
     let context_ok = true;
     let mut status = match observation.freshness.as_str() {
@@ -1040,12 +1125,16 @@ pub fn assess_at(
     {
         status = AllowanceStatus::Stale;
     }
-    let windows = if context_ok {
-        relevant_windows(observation, policy, role, require)
+    let constraints = if context_ok {
+        included_constraint_windows(observation, policy, role, require)
     } else {
-        Vec::new()
+        ConstraintWindows {
+            windows: Vec::new(),
+            unresolved: true,
+        }
     };
-    let mut windows = expand_linked_windows(observation, windows);
+    let unresolved_constraints = constraints.unresolved;
+    let mut windows = constraints.windows;
     windows.sort_by(|a, b| a.id.cmp(&b.id));
     let window_names = windows
         .iter()
@@ -1092,7 +1181,10 @@ pub fn assess_at(
         }
         None => (None, None, None, None, None),
     };
-    let value = constraint_value(&windows, remaining);
+    let mut value = constraint_value(&windows, remaining);
+    if unresolved_constraints && value != AllowanceValue::Zero {
+        value = AllowanceValue::Unknown;
+    }
     let mut reserve_blocked = false;
     if matches!(
         status,
@@ -1100,17 +1192,29 @@ pub fn assess_at(
     ) && value == AllowanceValue::Defined
         && let Some(policy) = policy
     {
-        if let Some(reserve) = policy.reserve_percent
-            && unit.as_deref() == Some("percent")
-            && remaining.is_some_and(|amount| amount <= reserve)
-        {
-            reserve_blocked = true;
-        }
-        if let Some(reserve) = policy.reserve_amount
-            && unit.as_deref() != Some("percent")
-            && remaining.is_some_and(|amount| amount <= reserve)
-        {
-            reserve_blocked = true;
+        for window in &windows {
+            let Some(amount) = window
+                .limits
+                .iter()
+                .find(|limit| limit.field == "remaining")
+                .and_then(|limit| limit.amount.as_ref())
+                .and_then(Number::as_f64)
+                .filter(|amount| amount.is_finite())
+            else {
+                continue;
+            };
+            if let Some(reserve) = policy.reserve_percent
+                && window.unit == "percent"
+                && amount <= reserve
+            {
+                reserve_blocked = true;
+            }
+            if let Some(reserve) = policy.reserve_amount
+                && window.unit != "percent"
+                && amount <= reserve
+            {
+                reserve_blocked = true;
+            }
         }
     }
     let mut metadata_keys = BTreeSet::new();
@@ -1159,10 +1263,18 @@ pub fn assess_at(
         .collect();
     categories.sort();
     categories.dedup();
-    let mut assessment = absent_assessment(provider, evidence, &observation.profile);
+    let mut assessment = absent_assessment(
+        &provider,
+        evidence,
+        &observation.profile,
+        collection_context,
+        unscoped_outcome_allowed(&provider, policy, launch_env_keys),
+    );
     assessment.status = status;
     assessment.value = value;
-    assessment.pool_key = Some(pool_key(observation, policy, &windows));
+    let (primary_pool, pool_keys) = pool_keys(observation, &windows);
+    assessment.pool_keys = pool_keys;
+    assessment.pool_key = primary_pool.or_else(|| assessment.pool_keys.first().cloned());
     assessment.account_binding = observation.account.binding.clone();
     assessment.source_context = source_context(observation);
     assessment.windows = window_names;
@@ -1197,35 +1309,58 @@ pub fn assess_at(
     assessment
 }
 
+fn unscoped_outcome_allowed(
+    provider: &str,
+    policy: Option<&AllowancePolicy>,
+    launch_env_keys: &[String],
+) -> bool {
+    matches!(
+        policy.and_then(|policy| policy.context.as_deref()),
+        None | Some("default")
+    ) && !launch_env_keys
+        .iter()
+        .any(|key| credential_selector(provider, key))
+}
+
 fn absent_assessment(
-    provider: String,
+    provider: &str,
     evidence: &EvidenceSet,
     profile: &str,
+    collection_context: Option<&str>,
+    unscoped_allowed: bool,
 ) -> AllowanceAssessment {
-    let diagnostics = evidence.provider_diagnostics(&provider, profile);
+    let diagnostics = evidence.provider_diagnostics(provider, profile);
     let mut categories: Vec<_> = diagnostics
         .iter()
         .map(|diagnostic| safe_token(&diagnostic.category))
         .collect();
     categories.sort();
     categories.dedup();
-    let scoped = evidence
-        .scoped_outcomes
-        .get(&scoped_outcome_key(&provider, profile))
-        .map(String::as_str);
-    let status = if scoped == Some("unavailable")
-        || (evidence.scoped_outcomes.is_empty()
-            && evidence.envelope_outcome.as_deref() == Some("unavailable"))
-    {
+    let scoped = collection_context
+        .and_then(|context| {
+            evidence
+                .scoped_context_outcomes
+                .get(&scoped_context_outcome_key(provider, profile, context))
+        })
+        .map(String::as_str)
+        .or_else(|| {
+            unscoped_allowed.then_some(())?;
+            evidence
+                .scoped_outcomes
+                .get(&scoped_outcome_key(provider, profile))
+                .map(String::as_str)
+        });
+    let status = if scoped == Some("unavailable") {
         AllowanceStatus::Unavailable
     } else {
         AllowanceStatus::Unknown
     };
     AllowanceAssessment {
-        provider,
+        provider: provider.to_string(),
         status,
         value: AllowanceValue::Unknown,
         pool_key: None,
+        pool_keys: Vec::new(),
         account_binding: "unknown".into(),
         source_context: "unknown".into(),
         windows: Vec::new(),
@@ -1254,12 +1389,9 @@ fn template_context_matches(
     launch_profile: Option<&str>,
     collection_context: Option<&str>,
 ) -> bool {
-    let custom_key = match provider {
-        "codex" => "CODEX_HOME",
-        "grok" => "GROK_HOME",
-        _ => "DEVIN_HOME",
-    };
-    let custom_context = launch_env_keys.iter().any(|key| key == custom_key);
+    let custom_context = launch_env_keys
+        .iter()
+        .any(|key| credential_selector(provider, key));
     let expected = policy.and_then(|policy| policy.context.as_deref());
     let established_reference = observation
         .observation_metadata
@@ -1271,35 +1403,57 @@ fn template_context_matches(
         .extra
         .get(COLLECTION_CONTEXT_KEY)
         .and_then(Value::as_str);
+    // Live collection is tagged with the exact approved credential-environment
+    // digest. A tag from another home is never interchangeable with ambient or
+    // custom evidence. Untagged captured evidence is usable only for an ambient
+    // default mapping; exact references and custom labels must fail closed.
+    let provenance_matches = match observed_context {
+        Some(observed) => collection_context.is_some_and(|expected| observed == expected),
+        None => matches!(expected, None | Some("default")),
+    };
+    if !provenance_matches || observation.profile != effective_profile {
+        return false;
+    }
     match expected {
         None | Some("default") => {
             !custom_context
-                && observation.profile == effective_profile
                 && matches!(
                     observation.account.binding.as_str(),
                     "verified" | "historical" | "unknown"
                 )
         }
         Some(reference) if valid_source_reference(reference) => {
-            established_reference == Some(reference) && observation.profile == effective_profile
+            established_reference == Some(reference)
         }
         // An operator label is only a mapping hint, never credential identity.
-        // For an overridden home, admit only evidence collected for this exact
-        // approved environment digest, with exact launch-profile equality.
-        Some(label) if !label.is_empty() => {
-            custom_context
-                && observation.profile == effective_profile
-                && collection_context.is_some()
-                && observed_context == collection_context
-        }
+        Some(label) if !label.is_empty() => custom_context,
         Some(_) => false,
     }
 }
 
-fn expand_linked_windows<'a>(
+struct ConstraintWindows<'a> {
+    windows: Vec<&'a Window>,
+    unresolved: bool,
+}
+
+fn included_constraint_windows<'a>(
     observation: &'a Observation,
-    seed: Vec<&'a Window>,
-) -> Vec<&'a Window> {
+    policy: Option<&AllowancePolicy>,
+    role: &str,
+    require: &BTreeSet<String>,
+) -> ConstraintWindows<'a> {
+    let seed = relevant_windows(observation, policy, role, require);
+    let mut unresolved = false;
+    if let Some(policy) = policy
+        && !policy.windows.is_empty()
+    {
+        for id in &policy.windows {
+            let present_included = seed.iter().any(|window| &window.id == id);
+            if !present_included {
+                unresolved = true;
+            }
+        }
+    }
     let mut linked: BTreeSet<&str> = seed.iter().map(|window| window.id.as_str()).collect();
     loop {
         let before = linked.len();
@@ -1308,27 +1462,47 @@ fn expand_linked_windows<'a>(
                 continue;
             };
             let id = window.id.as_str();
-            if linked.contains(id) {
-                linked.extend(metadata.pool.jointly_limits.iter().map(String::as_str));
-            }
-            if metadata
+            let reverse_linked = metadata
                 .pool
                 .jointly_limits
                 .iter()
-                .any(|other| linked.contains(other.as_str()))
-            {
+                .any(|other| linked.contains(other.as_str()));
+            if reverse_linked && !linked.contains(id) && !is_paid_window(observation, window) {
                 linked.insert(id);
+            }
+            if !linked.contains(id) {
+                continue;
+            }
+            for target_id in &metadata.pool.jointly_limits {
+                if linked.contains(target_id.as_str()) {
+                    continue;
+                }
+                let Some(target) = observation
+                    .windows
+                    .iter()
+                    .find(|window| &window.id == target_id)
+                else {
+                    unresolved = true;
+                    continue;
+                };
+                if !is_paid_window(observation, target) {
+                    linked.insert(target.id.as_str());
+                }
             }
         }
         if linked.len() == before {
             break;
         }
     }
-    observation
+    let windows = observation
         .windows
         .iter()
         .filter(|window| linked.contains(window.id.as_str()))
-        .collect()
+        .collect();
+    ConstraintWindows {
+        windows,
+        unresolved,
+    }
 }
 
 fn constraint_value(windows: &[&Window], remaining: Option<f64>) -> AllowanceValue {
@@ -1464,11 +1638,7 @@ fn metadata_for_window<'a>(
         .get(&window.id)
 }
 
-fn pool_key(
-    observation: &Observation,
-    _policy: Option<&AllowancePolicy>,
-    windows: &[&Window],
-) -> String {
+fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>, Vec<String>) {
     let principal = if !observation.account.last_observed.is_empty()
         && matches!(
             observation.account.binding.as_str(),
@@ -1485,25 +1655,38 @@ fn pool_key(
     } else {
         "source-context-unestablished".into()
     };
-    // Template-local product labels are routing policy, not provider pool
-    // identity. Account-scope windows for one verified account form the shared
-    // account pool; typed non-account windows retain only demonstrated window
-    // semantics so distinct provider restrictions are not merged by unit alone.
-    let semantics = if windows.iter().any(|window| window.scope == "account") {
-        "account-windows".to_string()
-    } else {
-        let mut parts: Vec<_> = windows
-            .iter()
-            .map(|window| format!("{}:{}:{}", window.scope, window.id, window.unit))
-            .collect();
-        parts.sort();
-        format!(
-            "windows:{}",
-            digest::short(&digest::bytes(parts.join("|").as_bytes()))
-        )
-    };
-    let raw = format!("{}|{}|{}", observation.provider, principal, semantics);
-    format!("pool:{}", digest::short(&digest::bytes(raw.as_bytes())))
+    // Account-scope windows share one account-level constraint. Every other
+    // demonstrated window keeps its own provider restriction identity, so two
+    // mappings that overlap on one product constraint compete for that pool
+    // without merging unrelated restrictions by unit or template label.
+    let mut identities = BTreeSet::new();
+    for window in windows {
+        if window.scope == "account" {
+            identities.insert("account-windows".to_string());
+        } else {
+            let identity = metadata_for_window(observation, window)
+                .filter(|metadata| metadata.pool.status == "established")
+                .and_then(|metadata| metadata.pool.id.as_deref())
+                .map(|id| format!("pool:{id}"))
+                .unwrap_or_else(|| {
+                    format!("window:{}:{}:{}", window.scope, window.id, window.unit)
+                });
+            identities.insert(identity);
+        }
+    }
+    let mut primary = None;
+    let mut keys = Vec::new();
+    for semantics in identities {
+        let raw = format!("{}|{}|{}", observation.provider, principal, semantics);
+        let key = format!("pool:{}", digest::short(&digest::bytes(raw.as_bytes())));
+        if semantics == "account-windows" {
+            primary = Some(key.clone());
+        }
+        keys.push(key);
+    }
+    keys.sort();
+    keys.dedup();
+    (primary, keys)
 }
 
 fn relevant_windows<'a>(

@@ -3,7 +3,7 @@
 //! `decide` only reads its inputs. Explain and select share it, so a preview and a
 //! committed selection agree whenever the inspected inputs are unchanged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,9 @@ pub struct Inputs<'a> {
     /// Pre-captured or freshly collected Remainder evidence. This optional input
     /// supersedes coarse quota facts for allowance ranking when present.
     pub remainder: Option<&'a EvidenceSet>,
+    /// Frozen pre-quota template inspections used for both live collection and
+    /// final assessment when automatic selection collected or consumed evidence.
+    pub prequota: Option<&'a PrequotaInspection>,
     pub templates_dir: &'a Path,
     /// Machine whose templates and executable search path were inspected.
     /// A named remote machine is never treated as locally verified.
@@ -207,95 +210,89 @@ pub fn decide(request: &Request, inputs: &Inputs) -> Decision {
     by_policy(request, inputs)
 }
 
-/// Frozen template snapshots that pass every non-quota eligibility gate.
-/// Live allowance collection may use only these approved contexts.
-pub struct LiveSnapshot {
-    pub template: String,
-    pub facts: LaunchFacts,
+/// Frozen template inspections and the pre-quota-approved live collection set.
+pub struct PrequotaInspection {
+    pub launches: BTreeMap<String, Result<LaunchFacts, template::TemplateError>>,
+    pub live_templates: BTreeSet<String>,
 }
 
-pub fn prequota_live_snapshots(
-    request: &Request,
-    inputs: &Inputs,
-    provider: &str,
-) -> Vec<LiveSnapshot> {
+/// Inspect every policy template once and determine which approved candidates
+/// may collect live allowance evidence. Quota state is deliberately excluded;
+/// `fallback: none` never permits later preferences into the live set.
+pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaInspection> {
     let mut effective = request.clone();
     if effective.machine.is_none() {
         effective.machine = inputs.inspected_machine.map(str::to_string);
     }
     let request = &effective;
     if !machine_verified(request, inputs) {
-        return Vec::new();
+        return None;
     }
-    let Some((policy, _)) = &inputs.policy else {
-        return Vec::new();
-    };
-    let Some(rule) = policy.roles.get(&request.role) else {
-        return Vec::new();
-    };
+    let (policy, _) = inputs.policy.as_ref()?;
+    let rule = policy.roles.get(&request.role)?;
     let floor = rule.min_quality.max(request.min_quality.unwrap_or(0));
     let required: BTreeSet<&String> = rule.require.iter().chain(&request.require).collect();
-    let mut snapshots = Vec::new();
-    for name in &rule.preference {
+    let mut launches = BTreeMap::new();
+    let mut live_templates = BTreeSet::new();
+    for (index, name) in rule.preference.iter().enumerate() {
+        let launch = template::load(inputs.templates_dir, name)
+            .and_then(|template| template::inspect(&template));
         let Some(candidate) = policy.templates.get(name) else {
+            launches.insert(name.clone(), launch);
             continue;
         };
-        let Ok(template) = template::load(inputs.templates_dir, name) else {
-            continue;
-        };
-        let Ok(facts) = template::inspect(&template) else {
-            continue;
-        };
-        if facts.harness != provider || !launch_problems(&facts).is_empty() {
-            continue;
-        }
-        if permission_unverifiable(&facts) {
-            continue;
-        }
-        let approved = &candidate.approved;
-        if facts
-            .executable
-            .as_ref()
-            .is_some_and(|executable| *executable != approved.executable)
-            || facts.env_wrapper != approved.env_wrapper
-            || facts.permission != approved.permission
-            || approved.launch_digest != facts.launch_digest
-        {
-            continue;
-        }
-        if required
-            .iter()
-            .any(|capability| !candidate.capabilities.contains(*capability))
-            || candidate.quality < floor
-        {
-            continue;
-        }
-        if restricted(&candidate.machines, &request.machine, "machine").is_some()
-            || restricted(&candidate.projects, &request.project, "project").is_some()
-            || restricted(&candidate.contexts, &request.context, "context").is_some()
-        {
-            continue;
-        }
-        let observed = inputs
-            .facts
-            .as_ref()
-            .and_then(|(facts, _)| facts.templates.get(name))
-            .cloned()
-            .unwrap_or_default();
-        if let Some(limit) = candidate.max_concurrent {
-            match observed.active {
-                _ if limit == 0 => continue,
-                Some(active) if active >= limit => continue,
-                None => continue,
-                _ => {}
+        if let Ok(facts) = &launch {
+            let approved = &candidate.approved;
+            let approved_launch = facts
+                .executable
+                .as_ref()
+                .is_some_and(|executable| *executable == approved.executable)
+                && facts.env_wrapper == approved.env_wrapper
+                && facts.permission == approved.permission
+                && approved.launch_digest == facts.launch_digest;
+            let capabilities = required
+                .iter()
+                .all(|capability| candidate.capabilities.contains(*capability))
+                && candidate.quality >= floor;
+            let unrestricted = restricted(&candidate.machines, &request.machine, "machine")
+                .is_none()
+                && restricted(&candidate.projects, &request.project, "project").is_none()
+                && restricted(&candidate.contexts, &request.context, "context").is_none();
+            let observed = inputs
+                .facts
+                .as_ref()
+                .and_then(|(facts, _)| facts.templates.get(name))
+                .cloned()
+                .unwrap_or_default();
+            let concurrency = match candidate.max_concurrent {
+                None => true,
+                Some(0) => false,
+                Some(limit) => observed.active.is_some_and(|active| active < limit),
+            };
+            let foreign_provider = candidate
+                .allowance
+                .as_ref()
+                .and_then(|allowance| allowance.provider.as_deref())
+                .is_some_and(|provider| provider != facts.harness);
+            let fallback_permitted = rule.fallback != crate::policy::Fallback::None || index == 0;
+            if fallback_permitted
+                && launch_problems(facts).is_empty()
+                && !permission_unverifiable(facts)
+                && approved_launch
+                && capabilities
+                && unrestricted
+                && concurrency
+                && !foreign_provider
+            {
+                live_templates.insert(name.clone());
             }
         }
-        snapshots.push(LiveSnapshot {
-            template: name.clone(),
-            facts,
-        });
+        launches.insert(name.clone(), launch);
     }
-    snapshots
+    Some(PrequotaInspection {
+        launches,
+        live_templates,
+    })
 }
 
 fn observe_template(decision: &mut Decision, facts: &LaunchFacts) {
@@ -466,7 +463,13 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             .unwrap_or_default();
         let mut reasons = Vec::new();
 
-        let launch = template::load(inputs.templates_dir, name).and_then(|t| template::inspect(&t));
+        let launch = inputs
+            .prequota
+            .and_then(|prequota| prequota.launches.get(name))
+            .cloned()
+            .unwrap_or_else(|| {
+                template::load(inputs.templates_dir, name).and_then(|t| template::inspect(&t))
+            });
         match &launch {
             Err(err) => reasons.push(err.code().to_string()),
             Ok(facts) => {
@@ -496,6 +499,15 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                     reasons.push("launch-changed".into());
                 }
             }
+        }
+        if let Ok(facts) = &launch
+            && candidate
+                .allowance
+                .as_ref()
+                .and_then(|allowance| allowance.provider.as_deref())
+                .is_some_and(|provider| provider != facts.harness)
+        {
+            reasons.push("allowance-provider-foreign".into());
         }
         for capability in &required {
             if !candidate.capabilities.contains(*capability) {

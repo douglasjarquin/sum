@@ -1,0 +1,751 @@
+//! CLI regressions for Remainder provenance, applicability, and admission handoff.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use sum_route::template;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+const REFERENCE: &str = "sbv1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+struct Lab {
+    root: PathBuf,
+    templates: PathBuf,
+    candidates: BTreeMap<String, serde_json::Value>,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "remainder-repair-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        fs::create_dir_all(root.join("templates")).unwrap();
+        for provider in ["grok", "devin"] {
+            let program = root.join(provider);
+            fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Lab {
+            templates: root.join("templates"),
+            root,
+            candidates: BTreeMap::new(),
+        }
+    }
+
+    fn template(
+        &mut self,
+        name: &str,
+        provider: &str,
+        env: &[(&str, &str)],
+        allowance: serde_json::Value,
+    ) {
+        let mut argv = Vec::new();
+        if !env.is_empty() {
+            argv.push("/usr/bin/env".to_string());
+            argv.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
+        }
+        argv.push(self.root.join(provider).to_string_lossy().into_owned());
+        argv.extend([
+            "--permission-mode".to_string(),
+            if provider == "grok" {
+                "bypassPermissions"
+            } else {
+                "dangerous"
+            }
+            .to_string(),
+        ]);
+        let command = argv
+            .iter()
+            .map(|part| format!("'{}'", part.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        fs::write(
+            self.templates.join(format!("{name}.md")),
+            format!("---\ncommand: {command}\nsubmit: enter\n---\nSynthetic fixture.\n"),
+        )
+        .unwrap();
+        let loaded = template::load(&self.templates, name).unwrap();
+        let facts = template::inspect(&loaded).unwrap();
+        let mut approved = serde_json::json!({
+            "executable": facts.executable,
+            "permission": facts.permission,
+            "launch_digest": facts.launch_digest,
+        });
+        if let Some(wrapper) = facts.env_wrapper {
+            approved["env_wrapper"] = wrapper.into();
+        }
+        let mut candidate = serde_json::json!({
+            "capabilities": [],
+            "quality": 3,
+            "approved": approved,
+        });
+        if !allowance.is_null() {
+            candidate["allowance"] = allowance;
+        }
+        self.candidates.insert(name.to_string(), candidate);
+    }
+
+    fn policy(&self, preference: &[&str], fallback: &str, unknown_quota: &str) -> PathBuf {
+        let policy = serde_json::json!({
+            "version": 1,
+            "templates": self.candidates,
+            "roles": {"build": {"preference": preference, "fallback": fallback, "unknown_quota": unknown_quota}},
+        });
+        let path = self.root.join("policy.json");
+        fs::write(&path, serde_json::to_string_pretty(&policy).unwrap()).unwrap();
+        path
+    }
+
+    fn select(&self, policy: &Path, extra: &[String]) -> (i32, serde_json::Value, String) {
+        let mut args = vec![
+            "select".to_string(),
+            "--role".into(),
+            "build".into(),
+            "--policy".into(),
+            policy.to_string_lossy().into_owned(),
+            "--templates-dir".into(),
+            self.templates.to_string_lossy().into_owned(),
+        ];
+        args.extend(extra.iter().cloned());
+        let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            serde_json::from_slice(&output.stdout).unwrap_or(serde_json::json!({})),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    fn write_json(&self, name: &str, value: serde_json::Value) -> PathBuf {
+        let path = self.root.join(name);
+        fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+        path
+    }
+
+    fn producer(&self, body: &str) -> PathBuf {
+        let path = self.root.join("remainder");
+        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+fn observation(provider: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": "v1",
+        "provider": provider,
+        "profile": "default",
+        "account": {"binding": "verified", "last_observed": "fixture-account"},
+        "source": {"kind": "fixture", "name": "fixture-source"},
+        "observed_at": sum_route::remainder::current_time(),
+        "freshness": "fresh",
+        "outcome": "complete",
+        "windows": [{
+            "id": if provider == "grok" { "credits" } else { "daily" },
+            "scope": "account",
+            "unit": "percent",
+            "limits": [{"id": "remaining", "field": "remaining", "state": "defined", "amount": 75}]
+        }]
+    })
+}
+
+fn envelope(
+    observation: Option<&serde_json::Value>,
+    outcome: &str,
+    window_meta: serde_json::Value,
+) -> serde_json::Value {
+    let (observations, metadata) = if let Some(observation) = observation {
+        (
+            vec![observation.clone()],
+            vec![serde_json::json!({
+                "provider": observation["provider"],
+                "profile": observation["profile"],
+                "observed_at": observation["observed_at"],
+                "source_binding": {"status": "established", "reference": REFERENCE},
+                "windows": window_meta,
+            })],
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    serde_json::json!({
+        "schema_version": "v2",
+        "outcome": outcome,
+        "observations": observations,
+        "observation_metadata": metadata,
+        "diagnostics": [],
+    })
+}
+
+fn candidate<'a>(decision: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    decision["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["template"] == name)
+        .unwrap()
+}
+
+#[test]
+fn cli_custom_and_ambient_collection_contexts_never_mix_and_fallback_none_freezes_set() {
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    lab.template(
+        "custom",
+        "grok",
+        &[("GROK_HOME", "/fixture/custom")],
+        serde_json::json!({"context": "custom"}),
+    );
+    let live = lab.write_json("live.json", observation("grok"));
+    let calls = lab.root.join("calls");
+    let fake = lab.producer(&format!(
+        "printf '%s\\n' \"${{GROK_HOME:-ambient}}\" >> '{}'\nif [ \"$GROK_HOME\" = /fixture/custom ]; then cat '{}'; else exit 1; fi\n",
+        calls.display(),
+        live.display()
+    ));
+    let policy = lab.policy(&["ambient", "custom"], "next", "deny");
+    let live_args = vec![
+        "--remainder-live".into(),
+        "grok".into(),
+        "--remainder-bin".into(),
+        fake.to_string_lossy().into_owned(),
+    ];
+    let (code, decision, stderr) = lab.select(&policy, &live_args);
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(decision["template"], "custom");
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        candidate(&decision, "custom")["allowance"]["status"],
+        "fresh"
+    );
+
+    let fake = lab.producer(&format!(
+        "printf '%s\\n' \"${{GROK_HOME:-ambient}}\" >> '{}'\nif [ -z \"${{GROK_HOME:-}}\" ]; then cat '{}'; else exit 1; fi\n",
+        calls.display(),
+        live.display()
+    ));
+    let live_args = vec![
+        "--remainder-live".into(),
+        "grok".into(),
+        "--remainder-bin".into(),
+        fake.to_string_lossy().into_owned(),
+    ];
+    let (_, decision, _) = lab.select(&policy, &live_args);
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["status"],
+        "fresh",
+        "{decision}"
+    );
+    assert_eq!(
+        candidate(&decision, "custom")["allowance"]["status"],
+        "unavailable",
+        "{decision}"
+    );
+
+    fs::remove_file(&calls).unwrap();
+    let policy = lab.policy(&["ambient", "custom"], "none", "deny");
+    let (_, _, _) = lab.select(&policy, &live_args);
+    let collected = fs::read_to_string(&calls).unwrap_or_default();
+    assert_eq!(collected, "ambient\n", "{collected}");
+}
+
+#[test]
+fn cli_custom_devin_file_evidence_and_exact_reference_provenance_fail_closed() {
+    for (key, value) in [
+        ("XDG_DATA_HOME", "/fixture/xdg"),
+        ("DEVIN_CREDENTIALS", "/fixture/credentials.json"),
+    ] {
+        let mut lab = Lab::new();
+        lab.template(
+            "custom-devin",
+            "devin",
+            &[(key, value)],
+            serde_json::json!({"context": "custom"}),
+        );
+        let evidence = lab.write_json("untagged.json", observation("devin"));
+        let policy = lab.policy(&["custom-devin"], "next", "deny");
+        let (code, decision, _) = lab.select(
+            &policy,
+            &[
+                "--remainder-file".into(),
+                evidence.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 3, "{key}: {decision}");
+        assert_eq!(
+            candidate(&decision, "custom-devin")["allowance"]["status"],
+            "unknown",
+            "{key}: {decision}"
+        );
+    }
+
+    let mut lab = Lab::new();
+    lab.template(
+        "exact-a",
+        "grok",
+        &[("GROK_HOME", "/fixture/exact-a")],
+        serde_json::json!({"context": REFERENCE}),
+    );
+    lab.template(
+        "exact-b",
+        "grok",
+        &[("GROK_HOME", "/fixture/exact-b")],
+        serde_json::json!({"context": REFERENCE}),
+    );
+    let mut tagged = envelope(
+        Some(&observation("grok")),
+        "complete",
+        serde_json::json!({}),
+    );
+    let live = lab.write_json("exact-live.json", tagged.clone());
+    let fake = lab.producer(&format!(
+        "if [ \"$GROK_HOME\" = /fixture/exact-a ]; then cat '{}'; else exit 1; fi\n",
+        live.display()
+    ));
+    let policy = lab.policy(&["exact-a", "exact-b"], "next", "deny");
+    let (code, decision, stderr) = lab.select(
+        &policy,
+        &[
+            "--remainder-live".into(),
+            "grok".into(),
+            "--remainder-bin".into(),
+            fake.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    let a = candidate(&decision, "exact-a");
+    let b = candidate(&decision, "exact-b");
+    assert_eq!(a["allowance"]["status"], "fresh", "{decision}");
+    assert_eq!(b["allowance"]["status"], "unavailable", "{decision}");
+    tagged["observations"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove(sum_route::remainder::COLLECTION_CONTEXT_KEY);
+    let untagged = lab.write_json("exact-untagged.json", tagged);
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            untagged.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    assert_eq!(
+        candidate(&decision, "exact-a")["allowance"]["status"],
+        "unknown"
+    );
+}
+
+#[test]
+fn cli_linked_missing_constraint_is_unknown_and_paid_link_stays_out_of_included_allowance() {
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    let policy = lab.policy(&["ambient"], "next", "deny");
+
+    let missing_meta = serde_json::json!({
+        "credits": {"category": "quota", "pool": {"status": "established", "jointly_limits": ["missing"]}}
+    });
+    let missing = lab.write_json(
+        "missing-link.json",
+        envelope(Some(&observation("grok")), "complete", missing_meta),
+    );
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            missing.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["value"],
+        "unknown"
+    );
+
+    let mut paid_observation = observation("grok");
+    paid_observation["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "prepaid",
+            "scope": "account",
+            "unit": "credits",
+            "limits": [{"id": "remaining", "field": "remaining", "state": "zero", "amount": 0}]
+        }));
+    let paid_meta = serde_json::json!({
+        "credits": {"category": "quota", "pool": {"status": "established", "jointly_limits": ["prepaid"]}}
+    });
+    let paid = lab.write_json(
+        "paid-link.json",
+        envelope(Some(&paid_observation), "complete", paid_meta),
+    );
+    let (code, decision, stderr) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            paid.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["value"],
+        "defined"
+    );
+}
+
+#[test]
+fn cli_foreign_provider_mapping_and_every_unit_reserve_fail_closed() {
+    let mut lab = Lab::new();
+    lab.template(
+        "foreign",
+        "devin",
+        &[],
+        serde_json::json!({"provider": "grok"}),
+    );
+    let evidence = lab.write_json("grok.json", observation("grok"));
+    let policy = lab.policy(&["foreign"], "next", "deny");
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            evidence.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    let foreign = candidate(&decision, "foreign");
+    assert_eq!(foreign["allowance"]["status"], "unknown");
+    assert!(
+        foreign["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "allowance-provider-foreign"),
+        "{foreign}"
+    );
+
+    let mut lab = Lab::new();
+    lab.template(
+        "mixed-units",
+        "devin",
+        &[],
+        serde_json::json!({"windows": ["daily", "acu"], "reserve_amount": 5.0}),
+    );
+    let mut mixed = observation("devin");
+    mixed["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "acu",
+            "scope": "account",
+            "unit": "acu",
+            "limits": [{"id": "remaining", "field": "remaining", "state": "defined", "amount": 1}]
+        }));
+    let evidence = lab.write_json("mixed.json", mixed);
+    let policy = lab.policy(&["mixed-units"], "next", "deny");
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            evidence.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    let mixed = candidate(&decision, "mixed-units");
+    assert_eq!(mixed["allowance"]["reserve_blocked"], true);
+    assert!(
+        mixed["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "allowance-reserve-blocked"),
+        "{mixed}"
+    );
+}
+
+#[test]
+fn cli_scoped_unavailable_outcomes_survive_file_live_and_mixed_merges() {
+    let mut lab = Lab::new();
+    lab.template("ambient-grok", "grok", &[], serde_json::Value::Null);
+    lab.template("ambient-devin", "devin", &[], serde_json::Value::Null);
+    let policy = lab.policy(&["ambient-grok", "ambient-devin"], "next", "deny");
+
+    let unscoped = lab.write_json(
+        "unscoped.json",
+        envelope(None, "unavailable", serde_json::json!({})),
+    );
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            unscoped.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    for name in ["ambient-grok", "ambient-devin"] {
+        assert_eq!(
+            candidate(&decision, name)["allowance"]["status"],
+            "unknown",
+            "{name}"
+        );
+    }
+
+    let mut mixed = envelope(Some(&observation("grok")), "partial", serde_json::json!({}));
+    mixed["diagnostics"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "category": "quota_collection_failure",
+            "origin": "provider",
+            "scope": "collection",
+            "provider": "devin",
+            "profile": "default",
+            "message": "synthetic unavailable provider"
+        }));
+    let mixed = lab.write_json("mixed-outcome.json", mixed);
+    let (_, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            mixed.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(
+        candidate(&decision, "ambient-devin")["allowance"]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        candidate(&decision, "ambient-grok")["allowance"]["status"],
+        "fresh"
+    );
+
+    let empty = lab.write_json(
+        "empty-unavailable.json",
+        envelope(None, "unavailable", serde_json::json!({})),
+    );
+    let fake = lab.producer(&format!("cat '{}'\nexit 1\n", empty.display()));
+    let policy = lab.policy(&["ambient-grok"], "next", "deny");
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-live".into(),
+            "grok".into(),
+            "--remainder-bin".into(),
+            fake.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    assert_eq!(
+        candidate(&decision, "ambient-grok")["allowance"]["status"],
+        "unavailable"
+    );
+}
+
+#[test]
+fn cli_only_exact_json_v2_unsupported_format_retries_legacy_json() {
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    let calls = lab.root.join("formats");
+    let fake = lab.producer(&format!(
+        "printf '%s\\n' \"$6\" >> '{}'\nprintf '%s\\n' 'remainder: invalid command usage: unsupported format \"json-v20\"' >&2\nexit 2\n",
+        calls.display()
+    ));
+    let policy = lab.policy(&["ambient"], "next", "deny");
+    let _ = lab.select(
+        &policy,
+        &[
+            "--remainder-live".into(),
+            "grok".into(),
+            "--remainder-bin".into(),
+            fake.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "json-v2\n");
+}
+
+fn reserve(dir: &Path, assignment: &str, keys: &[String]) -> (i32, String, String) {
+    let mut args = vec![
+        "reserve".to_string(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "task".into(),
+        "--assignment-id".into(),
+        assignment.into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-limit".into(),
+        "1".into(),
+    ];
+    for key in keys {
+        args.push("--pool-key".into());
+        args.push(key.clone());
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cli_overlapping_product_pool_keys_reserve_atomically() {
+    let mut lab = Lab::new();
+    lab.template(
+        "shared-product",
+        "grok",
+        &[],
+        serde_json::json!({"windows": ["credits"]}),
+    );
+    lab.template(
+        "shared-product-extra",
+        "grok",
+        &[],
+        serde_json::json!({"windows": ["credits", "other-product"]}),
+    );
+    let mut product = observation("grok");
+    product["windows"][0]["scope"] = "product".into();
+    product["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "other-product",
+            "scope": "product",
+            "unit": "percent",
+            "limits": [{"id": "remaining", "field": "remaining", "state": "defined", "amount": 60}]
+        }));
+    let evidence = lab.write_json("product.json", product);
+    let policy = lab.policy(&["shared-product", "shared-product-extra"], "next", "deny");
+    let (code, decision, stderr) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            evidence.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    let first_keys: Vec<String> = candidate(&decision, "shared-product")["allowance"]["pool_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key.as_str().unwrap().to_string())
+        .collect();
+    let second_keys: Vec<String> =
+        candidate(&decision, "shared-product-extra")["allowance"]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key.as_str().unwrap().to_string())
+            .collect();
+    assert_eq!(first_keys.len(), 1, "{first_keys:?}");
+    assert_eq!(second_keys.len(), 2, "{second_keys:?}");
+    assert!(
+        second_keys.contains(&first_keys[0]),
+        "{first_keys:?} {second_keys:?}"
+    );
+
+    let coordination = lab.root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    let first = reserve(&coordination, "first", &first_keys);
+    assert_eq!(first.0, 0, "{}", first.2);
+    let second = reserve(&coordination, "second", &second_keys);
+    assert_eq!(second.0, 2, "{} {}", second.1, second.2);
+    assert!(second.2.contains("pool-limit-full"), "{}", second.2);
+}
+
+#[test]
+fn cli_scoped_outcomes_survive_repeated_file_merge() {
+    let mut lab = Lab::new();
+    lab.template("ambient-grok", "grok", &[], serde_json::Value::Null);
+    lab.template("ambient-devin", "devin", &[], serde_json::Value::Null);
+    let policy = lab.policy(&["ambient-grok", "ambient-devin"], "next", "deny");
+    let unavailable = lab.write_json(
+        "grok-unavailable.json",
+        serde_json::json!({
+            "schema_version": "v2",
+            "outcome": "unavailable",
+            "observations": [],
+            "observation_metadata": [],
+            "diagnostics": [{
+                "category": "quota_collection_failure",
+                "origin": "producer",
+                "provider": "grok",
+                "profile": "default",
+                "message": "down"
+            }]
+        }),
+    );
+    let complete = lab.write_json("devin-complete.json", observation("devin"));
+    let (code, decision, stderr) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            unavailable.to_string_lossy().into_owned(),
+            "--remainder-file".into(),
+            complete.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(decision["template"], "ambient-devin");
+    assert_eq!(
+        candidate(&decision, "ambient-grok")["allowance"]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        candidate(&decision, "ambient-devin")["allowance"]["status"],
+        "fresh"
+    );
+}
+
+#[test]
+fn cli_exact_json_v2_usage_error_retries_legacy_json_once() {
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    let legacy = lab.write_json("legacy.json", observation("grok"));
+    let calls = lab.root.join("formats");
+    let fake = lab.producer(&format!(
+        "printf '%s\\n' \"$6\" >> '{}'\nif [ \"$6\" = json-v2 ]; then printf '%s\\n' 'remainder: invalid command usage: unsupported format \"json-v2\"' >&2; exit 2; fi\ncat '{}'\n",
+        calls.display(),
+        legacy.display()
+    ));
+    let policy = lab.policy(&["ambient"], "next", "deny");
+    let (code, decision, stderr) = lab.select(
+        &policy,
+        &[
+            "--remainder-live".into(),
+            "grok".into(),
+            "--remainder-bin".into(),
+            fake.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "json-v2\njson\n");
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["status"],
+        "fresh"
+    );
+}

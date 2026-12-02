@@ -90,8 +90,26 @@ Automated coverage in `tools/route/tests/selection.rs` covers:
 - `usable_partial_included_route_outranks_fresh_zero_paid_fallback` for included-spend ranking ahead of a paid fallback from fresh zero.
 - `cli_redacts_opaque_window_identity_and_malformed_time_fails_cleanly` for redacted opaque window identity in both JSON and human output and for panic-free CLI malformed timestamp handling.
 - `live_collection_uses_the_selected_role_template_credential_context` and `changed_unapproved_home_never_reaches_live_remainder_and_env_unset_is_enforced` for approved pre-quota live collection, exact credential-home use, and explicit environment unsets.
-- `custom_home_requires_exact_approved_collection_context_and_profile`, `exact_source_reference_still_requires_exact_launch_profile`, `shared_account_pool_key_ignores_extra_product_window_mappings`, `linked_constraint_set_preserves_zero_and_applies_linked_reset`, `unavailable_outcomes_stay_scoped_and_fractional_observed_at_orders_newest`, and `pace_reserve_requires_documented_uniform_percent_calculation` for round-three context, pool, linked-window, scoped-outcome, timestamp, and pace regressions.
+- `custom_home_requires_exact_approved_collection_context_and_profile` for round-three custom-context profile and digest filtering.
 - `remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct_behavior`, `remainder_expiring_included_allowance_and_shared_pool_are_explained`, and `paid_and_saved_reset_are_separate_explicit_routes_never_inferred` for collection/value separation, shared pools, and explicit spend routes.
+
+Additional automated coverage in `tools/route/tests/remainder_v2.rs` covers:
+
+- `exact_source_reference_still_requires_exact_launch_profile` for exact-source profile matching with tagged collection provenance.
+- `shared_account_pool_key_ignores_extra_product_window_mappings` for stable primary account-pool identity while complete pool-key sets retain demonstrated product constraints.
+- `linked_constraint_set_preserves_zero_and_applies_linked_reset` for transitive linked windows.
+- `unavailable_outcomes_stay_scoped_and_fractional_observed_at_orders_newest` for scoped outcomes and deterministic fractional timestamp ordering.
+- `pace_reserve_requires_documented_uniform_percent_calculation` for documented pace-reserve decoding.
+
+Automated CLI regression coverage in `tools/route/tests/remainder_repair.rs` covers:
+
+- `cli_custom_and_ambient_collection_contexts_never_mix_and_fallback_none_freezes_set` for custom/ambient provenance and the frozen `fallback: none` collection boundary.
+- `cli_custom_devin_file_evidence_and_exact_reference_provenance_fail_closed` for `XDG_DATA_HOME`, `DEVIN_CREDENTIALS`, exact-source, untagged-file, and wrong-context rejection.
+- `cli_linked_missing_constraint_is_unknown_and_paid_link_stays_out_of_included_allowance` for missing linked constraints and paid-link separation.
+- `cli_scoped_unavailable_outcomes_survive_file_live_and_mixed_merges` and `cli_scoped_outcomes_survive_repeated_file_merge` for unavailable outcome scoping.
+- `cli_only_exact_json_v2_unsupported_format_retries_legacy_json` and `cli_exact_json_v2_usage_error_retries_legacy_json_once` for exact fallback-token behavior.
+- `cli_foreign_provider_mapping_and_every_unit_reserve_fail_closed` for foreign provider mappings and every-unit reserve enforcement.
+- `cli_overlapping_product_pool_keys_reserve_atomically` for overlapping product-pool reservation exclusion.
 
 ## Local admission coverage
 
@@ -101,6 +119,9 @@ It covers:
 - `lifecycle_json_errors_limits_and_restart_recovery_work` for successful `reserve`, `commit`, `reconcile`, `reservations`, and `release` JSON stdout, exit 0, unknown flags, malformed or missing reservations, duplicate live task/assignment admission, non-finite estimates, restart-shaped rereading, and explicit reconciliation.
 - `separate_process_reserve_race_and_canonical_checkout_collision_are_excluded` for symlink checkout aliases and an eight-process race in which exactly the configured pool cap succeeds.
 - `checkout_subdirectory_collides_with_enclosing_worktree_root_and_zero_limit_requires_identity` for resolving a checkout subdirectory to its enclosing Git worktree root and for requiring checkout identity whenever a checkout cap is used.
+- `stray_git_directory_does_not_shadow_real_worktree_and_fifo_never_blocks` for real worktree identity, simultaneously held primary and linked worktree reservations, and bounded regular-file validation.
+- `trailing_space_checkout_identity_is_preserved_and_distinct` for side-by-side `repo` and `repo ` checkout identities.
+- `non_pool_limits_do_not_fabricate_pool_identity_and_pool_cap_requires_a_key` for pool-free total/checkout reservations and fail-closed pool caps.
 - `commit_revision_guards_fail_closed_and_persist_reserved_state` for independent policy/template revision mismatches, persisted `reserved` state after each failed guard, and successful commit only with matching revisions.
 
 Reservation files are private owner-owned descriptor-validated files written through unique temporary files, synced, atomically renamed, directory-synced with explicit durability errors, and protected by a process-failure-safe `flock` descriptor.
