@@ -21,7 +21,7 @@ LEGACY_HEADER = (
     "Question", "Actual answer and source", "Open / answered / applied",
     "Application evidence",
 )
-EVIDENCE_ENTRY = re.compile(r"(?:^|;\s*)O([1-9]\d*)\s+(pending|presented|uncertain|absent):\s*([^;]+)")
+EVIDENCE_ENTRY = re.compile(r"O([1-9]\d*)\s+(pending|presented|uncertain|absent):\s*(.+)")
 
 
 @dataclass(frozen=True)
@@ -47,6 +47,13 @@ class LegacyDecision:
     answer: str
     disposition: str
     application: str
+
+
+@dataclass(frozen=True)
+class EvidenceEntry:
+    occurrence: int
+    state: str
+    locator: str
 
 
 @dataclass(frozen=True)
@@ -79,11 +86,11 @@ def valid_timezone(value):
 
 def escape_cell(value):
     return (str(value).replace("\\", "\\\\").replace("\n", "\\n")
-            .replace("\r", "\\r").replace("|", "\\|"))
+            .replace("\r", "\\r").replace("\t", "\\t").replace("|", "\\|"))
 
 
 def unescape_cell(value):
-    escapes = {"\\": "\\", "|": "|", "n": "\n", "r": "\r"}
+    escapes = {"\\": "\\", "|": "|", "n": "\n", "r": "\r", "t": "\t"}
     recovered = []
     index = 0
     while index < len(value):
@@ -96,7 +103,19 @@ def unescape_cell(value):
     return "".join(recovered)
 
 
-def split_table_line(line):
+def unescape_legacy_cell(value):
+    return value.replace("\\|", "|")
+
+
+def strip_table_padding(value):
+    if value.startswith(" "):
+        value = value[1:]
+    if value.endswith(" "):
+        value = value[:-1]
+    return value
+
+
+def split_table_cells(line):
     parts = []
     cell = []
     escaped = False
@@ -117,7 +136,15 @@ def split_table_line(line):
     parts.append("".join(cell))
     if len(parts) < 3 or parts[0].strip() or parts[-1].strip():
         raise ValueError("decision row is corrupt or unreadable")
-    return [unescape_cell(part.strip()) for part in parts[1:-1]]
+    return [strip_table_padding(part) for part in parts[1:-1]]
+
+
+def split_table_line(line):
+    return [unescape_cell(part) for part in split_table_cells(line)]
+
+
+def split_legacy_table_line(line):
+    return [unescape_legacy_cell(part) for part in split_table_cells(line)]
 
 
 def render_table_row(values):
@@ -159,7 +186,7 @@ def parse_row(line):
 
 
 def parse_legacy_row(line):
-    cells = split_table_line(line)
+    cells = split_legacy_table_line(line)
     if len(cells) != 4:
         raise ValueError("legacy decision row is corrupt or unreadable")
     return LegacyDecision(question=cells[0], answer=cells[1], disposition=cells[2], application=cells[3])
@@ -199,7 +226,7 @@ def scan_decisions_table(markdown):
 
 def validate_complete_decisions_section(scan):
     for line in scan.lines[scan.heading_index + 1:scan.header_index]:
-        if line.strip() and "|" in line:
+        if line.strip():
             raise ValueError("decision table is corrupt or unreadable")
     for line in scan.lines[scan.row_end:scan.section_end]:
         if line.strip():
@@ -245,15 +272,81 @@ def migrate_note_file(path):
 
 def parse_decisions(markdown):
     scan = scan_decisions_table(markdown)
+    validate_complete_decisions_section(scan)
     if scan.header != CURRENT_HEADER:
         raise ValueError("decision table has not been migrated")
     return [parse_row(row) for row in scan.rows]
 
 
+def escape_evidence_locator(locator):
+    return str(locator).replace("\\", "\\\\").replace(";", "\\;")
+
+
+def unescape_evidence_locator(value):
+    escapes = {"\\": "\\", ";": ";"}
+    recovered = []
+    index = 0
+    while index < len(value):
+        if value[index] == "\\" and index + 1 < len(value) and value[index + 1] in escapes:
+            recovered.append(escapes[value[index + 1]])
+            index += 2
+        else:
+            recovered.append(value[index])
+            index += 1
+    return "".join(recovered)
+
+
+def split_evidence_text(evidence):
+    parts = []
+    current = []
+    index = 0
+    while index < len(evidence):
+        if evidence[index] == "\\" and index + 1 < len(evidence) and evidence[index + 1] in {"\\", ";"}:
+            current.append(evidence[index:index + 2])
+            index += 2
+        elif evidence[index] == ";":
+            parts.append("".join(current))
+            current = []
+            index += 1
+        else:
+            current.append(evidence[index])
+            index += 1
+    parts.append("".join(current))
+    return parts
+
+
+def parse_evidence_record(evidence):
+    items = []
+    for raw in split_evidence_text(evidence):
+        text = raw.strip()
+        if not text:
+            continue
+        match = EVIDENCE_ENTRY.fullmatch(text)
+        if match:
+            items.append(EvidenceEntry(
+                occurrence=int(match.group(1)), state=match.group(2),
+                locator=unescape_evidence_locator(match.group(3).strip())))
+        else:
+            items.append(text)
+    return items
+
+
+def evidence_entry_text(entry):
+    return f"O{entry.occurrence} {entry.state}: {escape_evidence_locator(entry.locator)}"
+
+
+def serialize_evidence_record(items):
+    return "; ".join(
+        evidence_entry_text(item) if isinstance(item, EvidenceEntry) else item
+        for item in items
+    )
+
+
 def evidence_entries(decision):
     return [
-        (int(match.group(1)), match.group(2), match.group(3).strip())
-        for match in EVIDENCE_ENTRY.finditer(decision.evidence)
+        (item.occurrence, item.state, item.locator)
+        for item in parse_evidence_record(decision.evidence)
+        if isinstance(item, EvidenceEntry)
     ]
 
 
@@ -269,7 +362,7 @@ def append_evidence(existing, entry):
 
 
 def occurrence_entry(decision, state, locator):
-    return f"O{decision.occurrence} {state}: {locator}"
+    return f"O{decision.occurrence} {state}: {escape_evidence_locator(locator)}"
 
 
 def begin_presentation(decision, locator):
@@ -292,11 +385,6 @@ def confirmed(decision, evidence):
     return confirm_presentation(begin_presentation(decision, evidence), evidence)
 
 
-def replace_evidence_entry(evidence, old_entry, new_entry):
-    entries = [entry.strip() for entry in evidence.split(";")]
-    return "; ".join(new_entry if entry == old_entry else entry for entry in entries)
-
-
 def reconcile_uncertain(decision, evidence_outcomes):
     if decision.presentation != "uncertain":
         return decision
@@ -307,14 +395,14 @@ def reconcile_uncertain(decision, evidence_outcomes):
         if evidence_outcomes.get(locator) == "visible":
             return confirm_presentation(decision, locator)
     if all(evidence_outcomes.get(locator) == "absent" for locator in attempts):
-        evidence = decision.evidence
-        for locator in attempts:
-            evidence = replace_evidence_entry(
-                evidence,
-                occurrence_entry(decision, "uncertain", locator),
-                occurrence_entry(decision, "absent", locator),
-            )
-        return replace(decision, presentation="pending", evidence=evidence)
+        items = []
+        for item in parse_evidence_record(decision.evidence):
+            if (isinstance(item, EvidenceEntry) and item.occurrence == decision.occurrence
+                    and item.state == "uncertain" and item.locator in attempts):
+                items.append(replace(item, state="absent"))
+            else:
+                items.append(item)
+        return replace(decision, presentation="pending", evidence=serialize_evidence_record(items))
     return decision
 
 
@@ -423,6 +511,7 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual([cell.strip() for cell in header.split("|")[1:-1]], list(CURRENT_HEADER))
         self.assertIn("presentation metadata only; they never replace", template)
         self.assertIn("atomically upgrade the whole table", template)
+        self.assertEqual(parse_decisions(template), [])
         contract = self.read("docs/decision-deferrals.md")
         self.assertIn("formed as `D` followed by a positive decimal integer", contract)
         checkpoint = template.split("## Goal and authority", 1)[0]
@@ -559,6 +648,58 @@ class DatedDecisionDeferralTest(unittest.TestCase):
             self.assertEqual(occurrence_evidence(recovered, "uncertain"), [])
             unresolved = evaluate([recovered], at(2026, 3, 10, 4))
             self.assertEqual(unresolved["reminders"], [recovered])
+
+    def test_uncertain_evidence_with_extra_whitespace_settles_structurally_before_retry(self):
+        first_locator = "pass-first-interrupted"
+        second_locator = "pass-second-interrupted"
+        first = begin_presentation(self.decision(), first_locator)
+        first = replace(
+            first,
+            evidence=first.evidence.replace(
+                f"O1 uncertain: {first_locator}", f"O1 uncertain:  {first_locator}", 1,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(render_decisions_note([first]))
+            interrupted_first = parse_decisions(note_path.read_text())[0]
+            self.assertIn(f"O1 uncertain:  {first_locator}", interrupted_first.evidence)
+            settled = reconcile_uncertain(interrupted_first, {first_locator: "absent"})
+            self.assertEqual(settled.presentation, "pending")
+            self.assertEqual(occurrence_evidence(settled, "absent"), [first_locator])
+            self.assertEqual(occurrence_evidence(settled, "uncertain"), [])
+
+            note_path.write_text(render_decisions_note([settled]))
+            settled_reload = parse_decisions(note_path.read_text())[0]
+            retry = begin_presentation(settled_reload, second_locator)
+            note_path.write_text(render_decisions_note([retry]))
+            interrupted_second = parse_decisions(note_path.read_text())[0]
+            recovered = reconcile_uncertain(interrupted_second, {second_locator: "absent"})
+            self.assertEqual(recovered.presentation, "pending")
+            self.assertEqual(occurrence_evidence(recovered, "absent"), [first_locator, second_locator])
+            self.assertEqual(occurrence_evidence(recovered, "uncertain"), [])
+
+    def test_semicolon_locator_round_trips_and_reconciles_losslessly(self):
+        locator = ".artifacts/evidence/pass;final.txt"
+        prepared = begin_presentation(self.decision(), locator)
+        persisted = render_decisions_note([prepared])
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(persisted)
+            reloaded = parse_decisions(note_path.read_text())[0]
+        self.assertEqual(reloaded, prepared)
+        self.assertEqual(occurrence_evidence(reloaded, "uncertain"), [locator])
+
+        visible = reconcile_uncertain(reloaded, {locator: "visible"})
+        self.assertEqual(visible.presentation, "presented")
+        self.assertEqual(occurrence_evidence(visible, "presented"), [locator])
+        self.assertEqual(parse_decisions(render_decisions_note([visible]))[0], visible)
+
+        absent = reconcile_uncertain(reloaded, {locator: "absent"})
+        self.assertEqual(absent.presentation, "pending")
+        self.assertEqual(occurrence_evidence(absent, "absent"), [locator])
+        self.assertEqual(occurrence_evidence(absent, "uncertain"), [])
+        self.assertEqual(parse_decisions(render_decisions_note([absent]))[0], absent)
 
     def test_redating_creates_new_occurrence_and_renewed_eligibility(self):
         old = confirmed(self.decision(), "first pass")
@@ -729,6 +870,17 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(reloaded.instruction, wording)
         self.assertEqual(reloaded, decision)
 
+    def test_boundary_whitespace_in_verbatim_cells_round_trips(self):
+        instruction = "  revisit\t"
+        decision = self.decision(instruction=instruction)
+        persisted = render_decisions_note([decision])
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(persisted)
+            reloaded = parse_decisions(note_path.read_text())[0]
+        self.assertEqual(reloaded.instruction, instruction)
+        self.assertEqual(reloaded, decision)
+
     def legacy_note(self, rows):
         return "\n".join([
             "# Task", "", "## Decisions", "",
@@ -784,6 +936,48 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("| Question | Actual answer and source | Open / answered / applied |", mixed)
         with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
             migrate_decisions_table(mixed)
+
+    def test_legacy_migration_preserves_literal_backslash_text_verbatim(self):
+        row = r"| Preserve cache\new? | user: use cache\release | answered | artifact\proof\done |"
+        original = self.legacy_note([row])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "task.md"
+            path.write_text(original)
+            migrated = migrate_note_file(path)
+            self.assertEqual(path.read_text(), migrated)
+            reloaded = parse_decisions(path.read_text())
+        self.assertEqual(len(reloaded), 1)
+        self.assertEqual(reloaded[0].question, r"Preserve cache\new?")
+        self.assertEqual(reloaded[0].answer, r"user: use cache\release")
+        self.assertEqual(reloaded[0].application, r"artifact\proof\done")
+        self.assertEqual(parse_decisions(render_decisions_note(reloaded)), reloaded)
+
+    def test_current_schema_row_after_blank_line_fails_closed_instead_of_disappearing(self):
+        first = self.decision(decision_id="D1", answer="user: yes, ship it", disposition="answered")
+        late = self.decision(decision_id="D2", question="Ask later?", answer="user: yes", disposition="answered")
+        persisted = render_decisions_note([first]) + "\n" + render_row(late) + "\n"
+        with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
+            parse_decisions(persisted)
+
+    def test_pipe_free_text_before_table_header_is_rejected_on_read_and_migration(self):
+        current = "\n".join([
+            "# Task", "", "## Decisions", "", "malformed note text", "",
+            render_table_row(CURRENT_HEADER), "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            render_row(self.decision()), "", "## Remaining work", "", "Continue.", "",
+        ])
+        with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
+            parse_decisions(current)
+
+        legacy = self.legacy_note(["| Ship migration? | user: yes, ship it | answered |  |"]).replace(
+            "## Decisions\n\n| Question |", "## Decisions\n\nmalformed note text\n\n| Question |", 1,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for index, original in enumerate((current, legacy)):
+                path = Path(directory) / f"task-{index}.md"
+                path.write_text(original)
+                with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
+                    migrate_note_file(path)
+                self.assertEqual(path.read_text(), original)
 
     def test_legacy_migration_refuses_blank_line_separated_row_without_changing_bytes(self):
         original = self.legacy_note([

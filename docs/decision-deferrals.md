@@ -6,8 +6,14 @@ The task note remains the durable decision record.
 A pre-existing `## Decisions` table in the older four-column format remains usable as ordinary decision history until the first write that uses the current schema.
 On that first write, the note owner must prepare one complete replacement that upgrades the table header, separator, and every existing row together, then atomically replace the note.
 Before replacement, validate the complete `## Decisions` section through the next second-level heading or end of file.
-Blank-line-separated trailing rows, unbordered rows, mixed-width rows, or malformed non-table lines in that section must fail closed with the original bytes unchanged.
+Reads that use the current schema validate the same complete section rather than silently returning a contiguous prefix of rows.
+Within that section, only blank lines may precede the table header, and the header and separator must be followed by one contiguous block of data rows.
+Only blank lines may follow that contiguous block through the next second-level heading or end of file.
+Malformed non-table text, blank-line-separated trailing rows, unbordered rows, mixed-width rows, or rows after the contiguous block must fail closed.
+Migration failures leave the original bytes unchanged, and current-schema read failures preserve the note for recovery rather than dropping valid rows silently.
 Never place a twelve-cell row under a four-column header or leave a four-cell row under the twelve-column header.
+Legacy four-column cells do not use the current twelve-column escape convention.
+When reading them, unescape only the legacy Markdown pipe escape (`\|` as `|`) and preserve other backslash-containing text byte-for-byte, then re-encode the recovered values with the current cell encoding in the migrated table.
 Preserve each legacy row's question, answer/source, disposition, and application evidence in its corresponding new columns, assign stable unused decision IDs in existing row order, and only then record deferral fields.
 Absence of deferral fields in such a migrated row means no recorded deferral, not corruption.
 
@@ -21,13 +27,16 @@ A decision that has never been deferred may leave every deferral column empty; e
 A deferral is recorded in the same row as the decision it concerns:
 
 - `Deferral instruction and source` preserves the user's wording and where it came from; do not paraphrase it away or treat it as an answer.
-  If that wording contains a literal pipe, render it as a backslash-escaped pipe (`\|`); render a literal backslash as `\\`, a newline as `\n`, and a carriage return as `\r`; reverse those escapes when parsing so the recovered text preserves the wording exactly.
+  Current table cells render a literal pipe as `\|`, a literal backslash as `\\`, a newline as `\n`, a carriage return as `\r`, and a tab as `\t`; reverse those escapes when parsing so recovered text preserves the wording exactly.
+  Rendered rows use one space of Markdown padding inside each border pipe, and readers remove only that padding, so meaningful leading and trailing whitespace in a cell remains part of the recovered value.
 - `Revisit date` is the resolved local calendar date in `YYYY-MM-DD` form, or empty when no date was resolved.
 - `Timezone` is the intended IANA timezone used for that date, or empty when the timezone is not established.
 - `Deferral reason` is a concise record of why the user deferred the decision.
 - `Deferral occurrence` is a positive integer beginning at `1` for the first active dated deferral.
 - `Presentation state` is exactly `none`, `pending`, `presented`, or `uncertain`.
-- `Presentation evidence` names the ordinary Resume/pass output or durable artifact that confirmed or conflicts with presentation, with each entry qualified by its occurrence (for example `O1 presented: pass-2026-03-09`).
+- `Presentation evidence` names the ordinary Resume/pass output or durable artifact that confirmed or conflicts with presentation, with each semicolon-separated entry qualified by its occurrence (for example `O1 presented: pass-2026-03-09`).
+  Within a locator, render a literal backslash as `\\` and a literal semicolon as `\;` before applying ordinary table-cell encoding, so artifact paths containing those characters remain lossless.
+  Evidence entries are parsed structurally as occurrence, state, and locator values; whitespace immediately after the colon is entry formatting rather than part of the locator, and reconciliation rewrites parsed entries rather than matching one canonicalized string.
 
 The occurrence identity is the decision ID plus the occurrence integer.
 Changing the revisit date or timezone creates a newly eligible occurrence: increment the integer and reset presentation state to `pending`.
