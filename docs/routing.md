@@ -152,18 +152,20 @@ Legacy standalone or multi-observation v1 input remains readable for existing ca
 A flat object merely calling itself v2, an unknown schema version, duplicate JSON object keys, mismatched metadata, invalid timestamps, contradictory values, or oversized input becomes unknown evidence with a bounded non-secret diagnostic.
 Go's `null` slice forms for observations, windows, failures, metadata, and diagnostics are accepted as empty lists.
 
-`--remainder-live codex|grok|devin` invokes one bounded one-shot `remainder --provider PROVIDER --profile default --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocess for each repetition.
-The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2 and empty stdout.
-When exit 1, 2, or 3 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.
+`--remainder-live codex|grok|devin` invokes bounded one-shot `remainder --provider PROVIDER --profile PROFILE --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocesses for each repetition.
+`PROFILE` and the provider credential-home environment are derived independently from the current approved templates for the selected role; the ambient default profile is used only when that role's template uses the default context.
+The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2, empty stdout, and the producer's unsupported-format diagnostic on stderr.
+When exit 1, 2, 3, or 130 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.
 The subprocess is bounded by a ten-second deadline, evidence input is capped at 2 MiB, and stderr is never copied into routing records.
 The helper itself still adds no credential readers, persistent quota daemon, profile discovery, or provider service.
 
 The embedded v1 observations remain authoritative for timestamps, units, values, windows, account identity, freshness, and outcome.
 v2 metadata is index-aligned and validated against provider, profile, and observation time before use.
 Established `source_binding.reference` values are opaque `sbv1_...` strings; only equality/inequality is meaningful.
-Applicability execution remains provider-unknown, so a template that overrides a credential-home environment variable requires an explicit operator `allowance.context` mapping before that evidence can be used.
+Applicability execution remains provider-unknown unless the producer proves it, so exact role or capability equality with a provider product label is not applicability evidence.
 `default` names the harness default context, while an exact `sbv1_...` value binds to that established source reference.
-Pool keys are redacted digests over provider plus verified/historical account identity or established source binding and product/pool meaning; template names are not pool identity.
+A custom operator label cannot by itself map an overridden credential home; custom-context evidence must also be for the launch profile and carry verified account identity or the exact established source binding.
+Pool keys are redacted digests over provider plus verified/historical account identity or established source binding and demonstrated account-window or typed window semantics; template names and template-local operator product labels are not pool identity.
 
 Collection/freshness and value state are separate axes.
 Freshness can be fresh, fresh-with-historical-binding, partial, stale, unavailable, or unknown; value can be defined, zero, unlimited, unknown, or not applicable.
@@ -201,13 +203,15 @@ sum-route reservations --coordination-dir "$PRIVATE/reservations"
 ```
 
 `--repository-limit` requires `--repository` in the same reservation; omitting repository identity is invalid rather than silently skipping that cap.
-Checkout paths must exist and are canonicalized before comparison, so symlink and `.`/`..` aliases cannot duplicate a writer.
+Checkout paths must exist inside a Git worktree and are canonicalized to the enclosing worktree root before comparison, so symlink, `.`/`..`, root, and subdirectory aliases cannot duplicate a writer.
+`--checkout-limit` requires `--checkout`, including a zero limit.
 The coordination directory and its reservations directory must be real private owner-owned directories (`0700`); reservation and lock files are private owner-owned files, symlink-free, staged uniquely, synced, atomically renamed, and directory-synced where the platform supports it.
 Cross-process exclusion uses an `flock` lock descriptor rather than deleting stale lock files, so process death releases the lock without a removal race.
 
 `reserve` atomically rejects a duplicate live task/assignment pair and honors total, per-repository, per-pool, explicit per-checkout, and the always-on one-live-writer-per-canonical-checkout exclusion.
 The effective limits are persisted in the reservation record at admission.
-`commit` rechecks those persisted limits and both revisions before marking a reserved or uncertain attempt active.
+Before calling `commit`, the operator or coordinator independently re-reads the current policy bytes and recomputes their digest, reruns `sum-route inspect` for the selected template, and uses those current revisions rather than copying stale placeholders from an earlier decision.
+`commit` rechecks those persisted limits and both freshly supplied revisions before marking a reserved or uncertain attempt active.
 Supplying a different non-omitted limit at commit is a mismatch error; omitting limit flags at commit never weakens the stored policy.
 If that recheck fails, leave the reservation counted and reconcile or release it only from explicit evidence after inspecting policy/template input provenance.
 `release` is for a definitive failed launch or settled attempt.

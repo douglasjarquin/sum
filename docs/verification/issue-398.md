@@ -18,21 +18,35 @@ sum-route: unknown command reserve
 ```
 
 The after behavior is exercised by executable tests rather than copied as success proof from a live provider.
-Representative command shapes are:
+A redacted offline CLI run with a fresh verified Devin observation for the ambient default profile and a template overriding `DEVIN_HOME` produced this real output shape:
 
 ```text
 $ sum-route select --role build --policy policy.json --templates-dir templates \
-    --machine <local-hostname> --project owner/repo --context work \
-    --remainder-file json-v2-source-context.json
+    --remainder-file evidence.json
 {
   "outcome": "no-eligible-route",
+  "reasons": ["no-eligible-candidate"],
+  "observations": [
+    "policy@<redacted-digest>",
+    "remainder:devin:complete:fresh:verified"
+  ],
   "candidates": [
     {
+      "template": "devin-custom",
+      "eligible": false,
+      "quota": "unknown",
+      "reasons": ["allowance-unknown-denied"],
       "allowance": {
-        "status": "stale",
-        "value": "defined",
-        "windows": ["model_raw_metered_feature_window_3600"],
-        "applicability": "credential-context-unmapped"
+        "status": "unknown",
+        "value": "unknown",
+        "windows": [],
+        "applicability": "none",
+        "source_context": "unknown"
+      },
+      "spend": {
+        "route": "none",
+        "paid_authorization": "denied",
+        "saved_reset_authorization": "denied"
       }
     }
   ]
@@ -40,54 +54,55 @@ $ sum-route select --role build --policy policy.json --templates-dir templates \
 ```
 
 The exact selected route depends on the operator-approved templates and policy.
-The important contract is that stale replay remains stale even when its embedded value is positive, and unmapped credential context does not become launch evidence.
+The important contract is that fresh positive evidence for a different credential profile does not become launch evidence for the selected template, and `unknown-quota = deny` denies the resulting unknown effective quota when no standing spend route applies.
 
 ## Tagged Remainder v0.6.0 fixture coverage
 
 `tools/route/tests/remainder_v2.rs` parses the six unmodified tagged fixtures:
 
-- `json-v2-complete.json`: one complete embedded v1 observation, index-aligned metadata, unknown source binding, and unknown availability controls.
-- `json-v2-legacy-metadata.json`: the same metadata shape with historical embedded account binding preserved distinctly.
-- `json-v2-source-context.json`: the exact established `sbv1_...` source reference, restriction category, unknown execution applicability, unknown pool status, provider identifiers, and source identifiers.
-- `json-v2-partial-cache-warning.json`: a partial observation with Go `null` windows accepted as empty, plus both cache-warning and quota-collection diagnostics retained in typed form.
-- `json-v2-unavailable-backoff.json`: zero invented observations, with the transient failure kind and exact retry deadline preserved.
-- `json-v2-forward-compat.json`: an unknown future diagnostic category and additive fields preserved without parse failure.
+- `tagged_v2_complete_and_legacy_metadata_parse_exactly` covers `json-v2-complete.json` and `json-v2-legacy-metadata.json`.
+- `tagged_v2_source_context_preserves_established_binding_and_window_metadata` covers `json-v2-source-context.json`.
+- `tagged_v2_partial_accepts_null_windows_and_preserves_all_diagnostics` covers `json-v2-partial-cache-warning.json`.
+- `tagged_v2_unavailable_preserves_backoff_without_inventing_observations` covers `json-v2-unavailable-backoff.json` and asserts the producer `unavailable` collection status.
+- `tagged_v2_forward_compatibility_preserves_additive_diagnostics` covers `json-v2-forward-compat.json`.
+- `malformed_flat_v2_duplicate_keys_and_misaligned_metadata_are_unknown` rejects flat fake v2 objects, duplicate object keys, and misaligned metadata.
+- `standalone_v1_cannot_attach_v2_metadata_and_producer_unavailable_is_preserved` rejects v2-only nested metadata on standalone v1 observations.
 
-The same tests reject flat fake v2 objects, duplicate object keys, and metadata whose provider, profile, or `observed_at` does not align with the embedded observation.
 Unsupported schemas are unknown evidence with bounded non-secret diagnostics, never silently ranked allowance.
 
 ## Evidence semantics covered offline
 
-Automated coverage in `tools/route/tests/selection.rs` and `tools/route/tests/remainder_v2.rs` covers:
+Automated coverage in `tools/route/tests/remainder_v2.rs` covers:
 
-- v2 envelope parsing and legacy embedded v1 observations.
-- original observation timestamps, decision-time replay aging, reset-passed stale handling, and separation of collection state from zero/unlimited/defined value state.
-- unavailable and partial outcomes without treating them as account sign-out or generation-quota proof.
-- retry deadlines and forward-compatible diagnostic categories without exposing raw provider messages in routing decisions.
-- strict source-context binding for templates that override credential-home environment variables, with explicit operator mappings required for custom contexts.
-- conservative provider-included applicability, explicit manual window mappings, and exclusion of paid, prepaid, metered, and credit-family windows before either path.
-- mixed-unit comparisons falling back to configured preference instead of numeric comparison.
-- positive uniform-pace reserve ranking before negative reserve because it represents slower spending and more unused-at-risk allowance.
-- missing reset ordering after demonstrable finite reset evidence rather than before it.
-- `quota: "ignore"` preserving configured preference order even when evidence exists.
-- redacted pool identity from verified/historical account identity or established `sbv1` source binding rather than template labels.
-- explicit standing paid and saved-reset decisions remaining separate; saved-reset redemption is represented as a pending blocked action and is never dispatched as a launch route.
+- `stale_replay_does_not_become_zero_or_unavailable_collection_truth` for aged captured evidence.
+- `stale_source_at_and_any_passed_applicable_reset_make_collection_stale` for source timestamps and every applicable reset.
+- `unknown_jointly_limiting_window_preserves_uncertainty` for unresolved jointly limiting restrictions.
+- `grok_shared_credits_percentage_is_included_while_prepaid_balance_is_paid` for the documented Grok shared-percentage/prepaid separation.
+- `operator_product_labels_do_not_change_verified_account_pool_key` for stable shared account-window pool identity.
+- `reset_ranking_is_chronological_across_offsets_and_fractional_seconds` for UTC-normalized subsecond reset ordering.
+- `malformed_timestamp_bytes_are_rejected_without_panicking` for malformed timestamp bytes.
+- `exit_130_envelope_preserves_cancellation_and_unrelated_exit2_never_falls_back` for cancellation decoding and strict unsupported-format fallback.
+
+Automated coverage in `tools/route/tests/selection.rs` covers:
+
+- `fresh_non_default_profile_cannot_admit_default_template` for credential profile/context filtering.
+- `fresh_unknown_effective_quota_is_denied_after_spend_evaluation` for `unknown-quota = deny` after spend authorization is evaluated.
+- `usable_partial_included_route_outranks_fresh_zero_paid_fallback` for included-spend ranking ahead of a paid fallback from fresh zero.
+- `cli_redacts_opaque_window_identity_and_malformed_time_fails_cleanly` for redacted opaque window identity in both JSON and human output and for panic-free CLI malformed timestamp handling.
+- `live_collection_uses_the_selected_role_template_credential_context` for binding live collection to the selected role template's credential home and profile.
+- `remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct_behavior`, `remainder_expiring_included_allowance_and_shared_pool_are_explained`, and `paid_and_saved_reset_are_separate_explicit_routes_never_inferred` for collection/value separation, shared pools, and explicit spend routes.
 
 ## Local admission coverage
 
 `tools/route/tests/admission.rs` executes the real CLI in separate processes against disposable private coordination directories.
 It covers:
 
-- successful `reserve`, `commit`, `reconcile`, `reservations`, and `release` JSON stdout and exit 0.
-- exit 2 error paths for unknown flags, malformed or missing reservations, invalid reconciliation evidence, duplicate live task/assignment admission, and non-finite estimates.
-- exact persisted total, repository, pool, and checkout limits in reservation JSON.
-- repository identity required whenever a repository cap is used.
-- canonicalized checkout collision rejection through a symlink alias.
-- an eight-process concurrent reserve race on one pool in which exactly the configured pool cap succeeds.
-- restart-shaped rereading by later processes, with no time-based expiry.
-- uncertain possibly-live work remaining counted until explicit settled evidence.
+- `lifecycle_json_errors_limits_and_restart_recovery_work` for successful `reserve`, `commit`, `reconcile`, `reservations`, and `release` JSON stdout, exit 0, unknown flags, malformed or missing reservations, duplicate live task/assignment admission, non-finite estimates, restart-shaped rereading, and explicit reconciliation.
+- `separate_process_reserve_race_and_canonical_checkout_collision_are_excluded` for symlink checkout aliases and an eight-process race in which exactly the configured pool cap succeeds.
+- `checkout_subdirectory_collides_with_enclosing_worktree_root_and_zero_limit_requires_identity` for resolving a checkout subdirectory to its enclosing Git worktree root and for requiring checkout identity whenever a checkout cap is used.
+- `commit_revision_guards_fail_closed_and_persist_reserved_state` for independent policy/template revision mismatches, persisted `reserved` state after each failed guard, and successful commit only with matching revisions.
 
-Reservation files are private owner-owned files written through unique temporary files, synced, atomically renamed, and protected by a process-failure-safe `flock` descriptor.
+Reservation files are private owner-owned descriptor-validated files written through unique temporary files, synced, atomically renamed, directory-synced with explicit durability errors, and protected by a process-failure-safe `flock` descriptor.
 The coordination store remains local workspace/core coordination only, not distributed cross-machine locking or provider-side global capping.
 
 ## Live native qualification

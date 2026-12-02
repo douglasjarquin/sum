@@ -3,10 +3,10 @@
 //! This is local workspace/core coordination only. It is not distributed
 //! cross-machine locking and cannot enforce a provider-side global cap.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -116,15 +116,11 @@ impl Store {
         {
             return Err("coordination directory must not be a symlink".into());
         }
-        let existed = root.exists();
-        fs::create_dir_all(root.join("reservations"))
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root.join("reservations"))
             .map_err(|e| format!("cannot create coordination directory: {e}"))?;
-        if !existed {
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("cannot protect coordination directory: {e}"))?;
-        }
-        fs::set_permissions(root.join("reservations"), fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot protect reservations directory: {e}"))?;
         validate_private_dir(&root, "coordination directory")?;
         validate_private_dir(&root.join("reservations"), "reservations directory")?;
         Ok(Store { root })
@@ -136,11 +132,10 @@ impl Store {
             .read(true)
             .write(true)
             .create(true)
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| format!("cannot lock reservations: {e}"))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("cannot protect reservation lock: {e}"))?;
         validate_file_metadata(
             &file.metadata().map_err(|e| e.to_string())?,
             "reservation lock",
@@ -166,12 +161,13 @@ impl Store {
         {
             return Err("repository-identity-required".into());
         }
+        if request.limits.per_checkout.is_some()
+            && request.checkout.as_deref().is_none_or(str::is_empty)
+        {
+            return Err("checkout-identity-required".into());
+        }
         if let Some(checkout) = &request.checkout {
-            let canonical = fs::canonicalize(checkout)
-                .map_err(|_| "checkout-canonicalization-failed".to_string())?;
-            if !canonical.is_dir() {
-                return Err("checkout-canonicalization-failed".into());
-            }
+            let canonical = resolve_worktree_root(checkout)?;
             request.checkout = Some(canonical.to_string_lossy().into_owned());
         }
         let _lock = self.lock()?;
@@ -333,8 +329,8 @@ impl Store {
         if !valid_id(id) {
             return Err("invalid reservation id".into());
         }
-        let bytes =
-            read_no_follow(&self.path(id)).map_err(|_| "reservation-missing".to_string())?;
+        let bytes = read_validated_file(&self.path(id), "reservation")
+            .map_err(|_| "reservation-missing".to_string())?;
         let reservation: Reservation =
             serde_json::from_slice(&bytes).map_err(|_| "reservation-malformed".to_string())?;
         validate_reservation_record(&reservation)?;
@@ -354,14 +350,8 @@ impl Store {
             if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
-            let metadata = fs::symlink_metadata(&path)
-                .map_err(|e| format!("cannot inspect reservation: {e}"))?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err("reservation-store-malformed".into());
-            }
-            validate_file_metadata(&metadata, "reservation")?;
-            let bytes =
-                read_no_follow(&path).map_err(|e| format!("cannot read reservation: {e}"))?;
+            let bytes = read_validated_file(&path, "reservation")
+                .map_err(|e| format!("cannot read reservation: {e}"))?;
             let reservation: Reservation = serde_json::from_slice(&bytes)
                 .map_err(|_| "reservation-store-malformed".to_string())?;
             validate_reservation_record(&reservation)?;
@@ -391,33 +381,36 @@ impl Store {
             std::process::id(),
             unique
         ));
-        let write_result = (|| {
-            {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&temporary)
-                    .map_err(|e| format!("cannot stage reservation: {e}"))?;
-                file.write_all(&bytes)
-                    .and_then(|_| file.sync_all())
-                    .map_err(|e| format!("cannot write reservation: {e}"))?;
-            }
-            fs::rename(&temporary, self.path(&reservation.reservation_id))
-                .map_err(|e| format!("cannot commit reservation write: {e}"))?;
-            if let Ok(dir) = File::open(self.root.join("reservations")) {
-                let _ = dir.sync_all();
-            }
-            let metadata = fs::symlink_metadata(self.path(&reservation.reservation_id))
-                .map_err(|e| format!("cannot inspect reservation: {e}"))?;
-            validate_file_metadata(&metadata, "reservation")?;
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&temporary);
+        let mut temporary_guard = TemporaryPath::armed(temporary.clone());
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temporary)
+                .map_err(|e| format!("cannot stage reservation: {e}"))?;
+            file.write_all(&bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| format!("cannot write reservation: {e}"))?;
         }
-        write_result
+        fs::rename(&temporary, self.path(&reservation.reservation_id))
+            .map_err(|e| format!("cannot commit reservation write: {e}"))?;
+        temporary_guard.disarm();
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.root.join("reservations"))
+            .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
+        validate_dir_metadata(
+            &directory.metadata().map_err(|e| e.to_string())?,
+            "reservations directory",
+        )?;
+        directory
+            .sync_all()
+            .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
+        read_validated_file(&self.path(&reservation.reservation_id), "reservation")?;
+        Ok(())
     }
 }
 
@@ -524,40 +517,93 @@ fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> 
 }
 
 fn validate_private_dir(path: &Path, what: &str) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|e| format!("cannot inspect {what}: {e}"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("cannot inspect {what}: {e}"))?;
+    validate_dir_metadata(&file.metadata().map_err(|e| e.to_string())?, what)
+}
+
+fn validate_dir_metadata(metadata: &fs::Metadata, what: &str) -> Result<(), String> {
+    if !metadata.is_dir() {
         return Err(format!("{what} must be a real directory"));
     }
-    if metadata.uid() != unsafe { libc::geteuid() } {
-        return Err(format!("{what} has the wrong owner"));
-    }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(format!("{what} must be private (mode 0700)"));
-    }
-    Ok(())
+    validate_owner_mode(metadata, what, 0o700)
 }
 
 fn validate_file_metadata(metadata: &fs::Metadata, what: &str) -> Result<(), String> {
-    if metadata.uid() != unsafe { libc::geteuid() } {
-        return Err(format!("{what} has the wrong owner"));
+    if !metadata.is_file() {
+        return Err(format!("{what} must be a regular file"));
     }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(format!("{what} permissions are unsafe"));
-    }
+    validate_owner_mode(metadata, what, 0o600)?;
     if metadata.nlink() != 1 && what == "reservation lock" {
         return Err("reservation lock is linked".into());
     }
     Ok(())
 }
 
-fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
+fn validate_owner_mode(metadata: &fs::Metadata, what: &str, mode: u32) -> Result<(), String> {
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{what} has the wrong owner"));
+    }
+    if metadata.permissions().mode() & 0o777 != mode {
+        return Err(format!("{what} permissions are unsafe"));
+    }
+    Ok(())
+}
+
+fn read_validated_file(path: &Path, what: &str) -> Result<Vec<u8>, String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+        .open(path)
+        .map_err(|e| format!("cannot read {what}: {e}"))?;
+    validate_file_metadata(&file.metadata().map_err(|e| e.to_string())?, what)?;
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    std::io::Read::read_to_end(&mut file, &mut bytes)
+        .map_err(|e| format!("cannot read {what}: {e}"))?;
     Ok(bytes)
+}
+
+fn resolve_worktree_root(checkout: &str) -> Result<PathBuf, String> {
+    let canonical =
+        fs::canonicalize(checkout).map_err(|_| "checkout-canonicalization-failed".to_string())?;
+    if !canonical.is_dir() {
+        return Err("checkout-canonicalization-failed".into());
+    }
+    for directory in canonical.ancestors() {
+        let marker = directory.join(".git");
+        if fs::symlink_metadata(&marker).is_ok_and(|metadata| {
+            !metadata.file_type().is_symlink() && (metadata.is_dir() || metadata.is_file())
+        }) {
+            return Ok(directory.to_path_buf());
+        }
+    }
+    Err("checkout-worktree-unresolvable".into())
+}
+
+struct TemporaryPath {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TemporaryPath {
+    fn armed(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TemporaryPath {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn now() -> String {

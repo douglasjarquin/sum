@@ -439,6 +439,10 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 &request.role,
                 &decision.effective_require,
                 env_keys,
+                launch
+                    .as_ref()
+                    .ok()
+                    .and_then(|facts| facts.credential_profile.as_deref()),
             )
         });
         let mut effective_quota = observed.quota;
@@ -505,6 +509,15 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 _ => {}
             }
         }
+        if effective_quota == Quota::Unknown
+            && rule.unknown_quota == UnknownQuota::Deny
+            && !alternate_spend
+            && !reasons
+                .iter()
+                .any(|reason| reason.ends_with("-unknown-denied"))
+        {
+            reasons.push("quota-unknown-denied".into());
+        }
         if matches!(spend_route, SpendRoute::SavedReset) {
             reasons.push("saved-reset-redemption-pending".into());
         }
@@ -568,10 +581,15 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 && candidate.spend.as_ref().is_some_and(|spend| {
                     matches!(spend.route, SpendRoute::Paid | SpendRoute::SavedReset)
                 });
-            if (allowance.0 >= 3 || blocked_with_alternate)
-                && candidate.spend.as_ref().is_some_and(|spend| {
-                    matches!(spend.route, SpendRoute::Paid | SpendRoute::SavedReset)
-                })
+            if candidate.spend.as_ref().is_some_and(|spend| {
+                matches!(spend.route, SpendRoute::Paid | SpendRoute::SavedReset)
+            }) && (allowance.0 >= 3
+                || blocked_with_alternate
+                || !matches!(allowance.1, 0 | 1)
+                || matches!(
+                    candidate.allowance.as_ref().map(|a| a.value),
+                    Some(remainder::AllowanceValue::Zero)
+                ))
             {
                 allowance = (2, 1, String::new(), String::new(), 0, 1_000_000_000);
             }

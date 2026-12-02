@@ -15,7 +15,7 @@ fn lab() -> (PathBuf, PathBuf) {
     let coordination = root.join("coordination");
     fs::create_dir_all(&coordination).unwrap();
     fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::create_dir_all(root.join("checkout")).unwrap();
+    fs::create_dir_all(root.join("checkout/.git")).unwrap();
     (root, coordination)
 }
 
@@ -201,7 +201,7 @@ fn separate_process_reserve_race_and_canonical_checkout_collision_are_excluded()
     let mut children = Vec::new();
     for index in 0..8 {
         let checkout = root.join(format!("race-{index}"));
-        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(checkout.join(".git")).unwrap();
         children.push(
             Command::new(env!("CARGO_BIN_EXE_sum-route"))
                 .args(reserve_args(
@@ -221,5 +221,118 @@ fn separate_process_reserve_race_and_canonical_checkout_collision_are_excluded()
         .filter(|ok| *ok)
         .count();
     assert_eq!(successes, 2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn checkout_subdirectory_collides_with_enclosing_worktree_root_and_zero_limit_requires_identity() {
+    let (root, dir) = lab();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let first = run(&reserve_args(&dir, repo.to_str().unwrap(), "root"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let nested = run(&reserve_args(
+        &dir,
+        repo.join("src").to_str().unwrap(),
+        "nested",
+    ));
+    assert_eq!(nested.0, 2);
+    assert!(nested.2.contains("checkout-writer-active"), "{}", nested.2);
+
+    let other = root.join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    let mut missing_identity = reserve_args(&dir, other.to_str().unwrap(), "missing-identity");
+    let task_position = missing_identity
+        .iter()
+        .position(|arg| arg == "task")
+        .unwrap();
+    missing_identity[task_position] = "task-missing-identity".into();
+    let position = missing_identity
+        .iter()
+        .position(|arg| arg == "--checkout")
+        .unwrap();
+    missing_identity.truncate(position);
+    missing_identity.push("--checkout-limit".into());
+    missing_identity.push("0".into());
+    let result = run(&missing_identity);
+    assert_eq!(result.0, 2);
+    assert!(
+        result.2.contains("checkout-identity-required"),
+        "{}",
+        result.2
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn commit_revision_guards_fail_closed_and_persist_reserved_state() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let first = run(&reserve_args(&dir, &checkout, "guarded"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let id = serde_json::from_str::<serde_json::Value>(&first.1).unwrap()["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (flag, changed, want) in [
+        (
+            "--policy-revision",
+            "changed-policy",
+            "policy-revision-changed",
+        ),
+        (
+            "--template-revision",
+            "changed-template",
+            "template-revision-changed",
+        ),
+    ] {
+        let args = vec![
+            "commit".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+            "--reservation-id".into(),
+            id.clone(),
+            flag.into(),
+            changed.into(),
+            if flag == "--policy-revision" {
+                "--template-revision".into()
+            } else {
+                "--policy-revision".into()
+            },
+            if flag == "--policy-revision" {
+                "template".into()
+            } else {
+                "policy".into()
+            },
+        ];
+        let result = run(&args);
+        assert_eq!(result.0, 2, "{args:?}");
+        assert!(result.2.contains(want), "{}", result.2);
+        let list = run(&[
+            "reservations".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(list.0, 0);
+        let records = serde_json::from_str::<serde_json::Value>(&list.1).unwrap();
+        assert_eq!(records[0]["state"], "reserved");
+    }
+    let commit = run(&[
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+    ]);
+    assert_eq!(commit.0, 0, "{}", commit.2);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&commit.1).unwrap()["state"],
+        "active"
+    );
     let _ = fs::remove_dir_all(root);
 }

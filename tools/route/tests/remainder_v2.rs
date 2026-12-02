@@ -1,4 +1,4 @@
-use sum_route::remainder::{AllowanceValue, EvidenceSet};
+use sum_route::remainder::{AllowancePolicy, AllowanceStatus, AllowanceValue, EvidenceSet};
 
 fn fixture(name: &str) -> EvidenceSet {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -79,6 +79,9 @@ fn tagged_v2_unavailable_preserves_backoff_without_inventing_observations() {
         set.typed_diagnostics[0].failure_kind.as_deref(),
         Some("transient")
     );
+    let assessment =
+        sum_route::remainder::assess(&set, "codex", None, "build", &Default::default());
+    assert_eq!(assessment.status, AllowanceStatus::Unavailable);
 }
 
 #[test]
@@ -129,4 +132,190 @@ fn stale_replay_does_not_become_zero_or_unavailable_collection_truth() {
         sum_route::remainder::AllowanceStatus::Stale
     );
     assert_eq!(assessment.value, AllowanceValue::Defined);
+}
+
+fn current_observation(provider: &str, windows: serde_json::Value) -> String {
+    serde_json::json!({
+        "schema_version":"v1","provider":provider,"profile":"default",
+        "account":{"binding":"verified","last_observed":"acct"},
+        "source":{"kind":"fixture","name":"context"},
+        "observed_at":sum_route::remainder::current_time(),"freshness":"fresh","outcome":"complete",
+        "windows":windows
+    })
+    .to_string()
+}
+
+#[test]
+fn standalone_v1_cannot_attach_v2_metadata_and_producer_unavailable_is_preserved() {
+    let nested = serde_json::json!({
+        "schema_version":"v1","provider":"codex","profile":"default",
+        "account":{"binding":"verified","last_observed":"acct"},
+        "source":{"kind":"fixture","name":"context"},
+        "observed_at":sum_route::remainder::current_time(),"freshness":"fresh","outcome":"complete",
+        "windows":[],
+        "observation_metadata":{"provider":"codex","profile":"default","observed_at":sum_route::remainder::current_time()}
+    }).to_string();
+    let set = EvidenceSet::parse(nested.as_bytes(), "nested");
+    assert!(set.observations.is_empty());
+    assert!(
+        set.diagnostics
+            .iter()
+            .any(|d| d.contains("evidence-malformed"))
+    );
+}
+
+#[test]
+fn grok_shared_credits_percentage_is_included_while_prepaid_balance_is_paid() {
+    let windows = serde_json::json!([
+        {"id":"credits","scope":"account","unit":"percent","limits":[{"id":"credits_remaining","field":"remaining","state":"defined","amount":100,"reset_at":"2999-01-01T00:00:00Z"}]},
+        {"id":"prepaid","scope":"account","unit":"credits","limits":[{"id":"prepaid_remaining","field":"remaining","state":"defined","amount":12}]}
+    ]);
+    let set = EvidenceSet::parse(current_observation("grok", windows).as_bytes(), "grok");
+    let assessment = sum_route::remainder::assess(&set, "grok", None, "build", &Default::default());
+    assert_eq!(assessment.windows, ["credits"]);
+    assert_eq!(assessment.value, AllowanceValue::Defined);
+    assert_eq!(assessment.remaining, Some(100.0));
+}
+
+#[test]
+fn unknown_jointly_limiting_window_preserves_uncertainty() {
+    let windows = serde_json::json!([
+        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"daily_remaining","field":"remaining","state":"unknown","reset_at":"2999-01-01T00:00:00Z"}]},
+        {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"weekly_remaining","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]}
+    ]);
+    let set = EvidenceSet::parse(current_observation("devin", windows).as_bytes(), "joint");
+    let assessment =
+        sum_route::remainder::assess(&set, "devin", None, "build", &Default::default());
+    assert_eq!(assessment.status, AllowanceStatus::Fresh);
+    assert_eq!(assessment.value, AllowanceValue::Unknown);
+}
+
+#[test]
+fn stale_source_at_and_any_passed_applicable_reset_make_collection_stale() {
+    let windows = serde_json::json!([
+        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"daily_remaining","field":"remaining","state":"defined","amount":50,"reset_at":"2999-01-01T00:00:00Z"}]},
+        {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"weekly_remaining","field":"remaining","state":"defined","amount":80,"reset_at":"2000-01-01T00:00:00Z"}]}
+    ]);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&current_observation("devin", windows)).unwrap();
+    let set = EvidenceSet::parse(value.to_string().as_bytes(), "reset");
+    let assessment =
+        sum_route::remainder::assess(&set, "devin", None, "build", &Default::default());
+    assert_eq!(assessment.status, AllowanceStatus::Stale);
+
+    value["windows"][1]["limits"][0]["reset_at"] = "2999-01-02T00:00:00Z".into();
+    value["source_at"] = "2000-01-01T00:00:00Z".into();
+    let set = EvidenceSet::parse(value.to_string().as_bytes(), "source");
+    let assessment =
+        sum_route::remainder::assess(&set, "devin", None, "build", &Default::default());
+    assert_eq!(assessment.status, AllowanceStatus::Stale);
+}
+
+#[test]
+fn operator_product_labels_do_not_change_verified_account_pool_key() {
+    let windows = serde_json::json!([
+        {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"weekly_remaining","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]}
+    ]);
+    let set = EvidenceSet::parse(current_observation("devin", windows).as_bytes(), "pool");
+    let first_policy = AllowancePolicy {
+        product: Some("first-operator-label".into()),
+        ..AllowancePolicy::default()
+    };
+    let second_policy = AllowancePolicy {
+        product: Some("second-operator-label".into()),
+        ..AllowancePolicy::default()
+    };
+    let first = sum_route::remainder::assess(
+        &set,
+        "devin",
+        Some(&first_policy),
+        "build",
+        &Default::default(),
+    );
+    let second = sum_route::remainder::assess(
+        &set,
+        "devin",
+        Some(&second_policy),
+        "build",
+        &Default::default(),
+    );
+    assert!(first.pool_key.is_some());
+    assert_eq!(first.pool_key, second.pool_key);
+}
+
+#[test]
+fn reset_ranking_is_chronological_across_offsets_and_fractional_seconds() {
+    fn ranked(reset: &str) -> sum_route::remainder::AllowanceAssessment {
+        let windows = serde_json::json!([
+            {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"weekly_remaining","field":"remaining","state":"defined","amount":80,"reset_at":reset}]}
+        ]);
+        let set = EvidenceSet::parse(current_observation("devin", windows).as_bytes(), "rank");
+        sum_route::remainder::assess(&set, "devin", None, "build", &Default::default())
+    }
+    let offset = ranked("2999-03-08T12:00:00+02:00");
+    let fractional = ranked("2999-03-08T10:00:00.500Z");
+    assert!(sum_route::remainder::rank_key(&offset) < sum_route::remainder::rank_key(&fractional));
+}
+
+#[test]
+fn malformed_timestamp_bytes_are_rejected_without_panicking() {
+    for timestamp in ["\u{1}", "2026-01-01T00:00:0\nZ", "----"] {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&current_observation("devin", serde_json::json!([]))).unwrap();
+        value["observed_at"] = timestamp.into();
+        let set = EvidenceSet::parse(value.to_string().as_bytes(), "time");
+        assert!(set.observations.is_empty());
+        assert!(
+            set.diagnostics
+                .iter()
+                .any(|d| d.contains("evidence-malformed"))
+        );
+    }
+}
+
+#[test]
+fn exit_130_envelope_preserves_cancellation_and_unrelated_exit2_never_falls_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("remainder-invoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cancel = root.join("cancel-remainder");
+    let envelope = serde_json::json!({
+        "schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],
+        "diagnostics":[{"category":"cancellation","origin":"producer","provider":"codex","profile":"default","failure_kind":"transient","retry_at":"2999-01-01T00:00:00Z","provider_retry_at":"2999-01-01T00:00:30Z","message":"cancelled"}]
+    }).to_string();
+    std::fs::write(
+        &cancel,
+        format!("#!/bin/sh\nprintf '%s' '{}' \nexit 130\n", envelope),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cancel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let set = sum_route::remainder::invoke_with_context("codex", &cancel, "default", &[]);
+    assert_eq!(set.envelope_outcome.as_deref(), Some("unavailable"));
+    assert_eq!(set.typed_diagnostics[0].category, "cancellation");
+    assert_eq!(
+        set.typed_diagnostics[0].retry_at.as_deref(),
+        Some("2999-01-01T00:00:00Z")
+    );
+
+    let usage = root.join("usage-remainder");
+    let count = root.join("count");
+    std::fs::write(
+        &usage,
+        format!(
+            "#!/bin/sh\necho \"$6\" >> '{}'\necho 'usage: unexpected' >&2\nexit 2\n",
+            count.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let set = sum_route::remainder::invoke_with_context("codex", &usage, "default", &[]);
+    assert!(set.observations.is_empty());
+    assert_eq!(
+        set.typed_diagnostics[0].category,
+        "quota_collection_failure"
+    );
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
+    let _ = std::fs::remove_dir_all(&root);
 }

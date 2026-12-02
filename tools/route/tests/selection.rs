@@ -3151,11 +3151,15 @@ fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct
         );
         let grok = remainder_fixture(
             "grok",
-            "unknown",
-            "",
+            "verified",
+            "acct",
             "defined",
             Some(50.0),
             "2999-03-10T00:00:00Z",
+        )
+        .replace(
+            r#""profile":"default""#,
+            r#""profile":"synthetic-grok-home""#,
         );
         let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
         assert!(
@@ -3283,4 +3287,273 @@ fn paid_and_saved_reset_are_separate_explicit_routes_never_inferred() {
         spend.paid_enforcement,
         sum_route::policy::SpendEnforcement::EstimateOnly
     );
+}
+
+#[test]
+fn fresh_unknown_effective_quota_is_denied_after_spend_evaluation() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+    let codex = remainder_fixture(
+        "codex",
+        "verified",
+        "acct",
+        "unknown",
+        None,
+        "2999-03-09T00:00:00Z",
+    );
+    let evidence = evidence_set(&codex);
+    let decision = {
+        let policy_value = Policy::parse(policy.as_bytes()).unwrap();
+        let revision = digest::bytes(policy.as_bytes());
+        let dir = lab.root.join("templates");
+        let inputs = Inputs {
+            policy: Some((&policy_value, revision)),
+            helpers: None,
+            facts: None,
+            remainder: Some(&evidence),
+            templates_dir: &dir,
+            inspected_machine: Some("studio"),
+        };
+        select::decide(&request("review"), &inputs)
+    };
+    let codex_candidate = decision
+        .candidates
+        .iter()
+        .find(|candidate| candidate.template == "codex-astra-62-med-fast")
+        .unwrap();
+    assert!(!codex_candidate.eligible);
+    assert_eq!(codex_candidate.quota, sum_route::policy::Quota::Unknown);
+    assert_eq!(
+        codex_candidate.spend.as_ref().unwrap().route,
+        select::SpendRoute::None
+    );
+    assert!(
+        codex_candidate
+            .reasons
+            .iter()
+            .any(|reason| reason == "quota-unknown-denied"),
+        "{:?}",
+        codex_candidate.reasons
+    );
+}
+
+#[test]
+fn fresh_non_default_profile_cannot_admit_default_template() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+    let codex = remainder_fixture(
+        "codex",
+        "verified",
+        "acct",
+        "defined",
+        Some(80.0),
+        "2999-03-09T00:00:00Z",
+    )
+    .replace(r#""profile":"default""#, r#""profile":"other-profile""#);
+    let evidence = evidence_set(&codex);
+    let decision = {
+        let policy_value = Policy::parse(policy.as_bytes()).unwrap();
+        let revision = digest::bytes(policy.as_bytes());
+        let dir = lab.root.join("templates");
+        let inputs = Inputs {
+            policy: Some((&policy_value, revision)),
+            helpers: None,
+            facts: None,
+            remainder: Some(&evidence),
+            templates_dir: &dir,
+            inspected_machine: Some("studio"),
+        };
+        select::decide(&request("review"), &inputs)
+    };
+    let codex_candidate = decision
+        .candidates
+        .iter()
+        .find(|candidate| candidate.template == "codex-astra-62-med-fast")
+        .unwrap();
+    assert!(!codex_candidate.eligible);
+    let allowance = codex_candidate.allowance.as_ref().unwrap();
+    assert_eq!(
+        allowance.status,
+        sum_route::remainder::AllowanceStatus::Unknown
+    );
+    assert!(allowance.windows.is_empty());
+}
+
+#[test]
+fn usable_partial_included_route_outranks_fresh_zero_paid_fallback() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json().replacen(
+        r#""capabilities": ["code"], "quality": 3,"#,
+        r#""capabilities": ["code"], "quality": 3, "spend": {"prefer_included": true, "paid": {"authorization": "standing", "enforcement": "estimate-only"}, "saved_reset": {"capability": "unsupported", "authorization": "denied"}},"#,
+        1,
+    );
+    let mut policy_json: serde_json::Value = serde_json::from_str(&policy).unwrap();
+    policy_json["roles"]["build"]["quota"] = "prefer-headroom".into();
+    let policy = serde_json::to_string(&policy_json).unwrap();
+    let devin = remainder_fixture(
+        "devin",
+        "verified",
+        "acct",
+        "zero",
+        Some(0.0),
+        "2999-03-08T08:00:00Z",
+    );
+    let grok = remainder_fixture(
+        "grok",
+        "verified",
+        "acct",
+        "defined",
+        Some(50.0),
+        "2999-03-10T00:00:00Z",
+    )
+    .replace(
+        r#""profile":"default""#,
+        r#""profile":"synthetic-grok-home""#,
+    )
+    .replace(r#""outcome":"complete""#, r#""outcome":"partial""#);
+    let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
+    let decision = decide_with_evidence(&lab, &policy, &evidence);
+    assert_eq!(
+        decision.template.as_deref(),
+        Some("grok-4-7-high-worker"),
+        "{:?}",
+        decision.candidates
+    );
+}
+
+fn remainder_cli_files(lab: &Lab, evidence: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let policy_path = lab.root.join("routing-remainder.json");
+    let evidence_path = lab.root.join("remainder.json");
+    let templates = lab.root.join("templates");
+    fs::write(&policy_path, lab.policy_json()).unwrap();
+    fs::write(&evidence_path, evidence).unwrap();
+    (policy_path, evidence_path, templates)
+}
+
+#[test]
+fn cli_redacts_opaque_window_identity_and_malformed_time_fails_cleanly() {
+    let lab = Lab::new();
+    lab.inventory();
+    let marker = "/Users/example/secret-path";
+    let mut policy: serde_json::Value = serde_json::from_str(&lab.policy_json()).unwrap();
+    policy["templates"]["devin-swe21-high"]["allowance"] = serde_json::json!({
+        "windows": [marker]
+    });
+    let policy_path = lab.root.join("routing-redaction.json");
+    fs::write(&policy_path, serde_json::to_string_pretty(&policy).unwrap()).unwrap();
+    let evidence = remainder_fixture(
+        "devin",
+        "verified",
+        "acct",
+        "defined",
+        Some(80.0),
+        "2999-03-09T00:00:00Z",
+    )
+    .replace(r#""id":"daily""#, &format!(r#""id":"{marker}""#));
+    let evidence_path = lab.root.join("remainder-redaction.json");
+    fs::write(&evidence_path, evidence).unwrap();
+    let templates = lab.root.join("templates");
+    for command in ["select", "explain"] {
+        let (code, stdout, stderr) = cli_full(
+            &lab,
+            &[
+                command,
+                "--role",
+                "build",
+                "--policy",
+                policy_path.to_str().unwrap(),
+                "--remainder-file",
+                evidence_path.to_str().unwrap(),
+                "--templates-dir",
+                templates.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 0, "{command}: {stderr}");
+        assert!(
+            !stdout.contains(marker),
+            "{command} leaked marker: {stdout}"
+        );
+        assert!(
+            !stderr.contains(marker),
+            "{command} leaked marker: {stderr}"
+        );
+    }
+
+    let malformed = remainder_fixture(
+        "devin",
+        "verified",
+        "acct",
+        "defined",
+        Some(80.0),
+        "2999-03-09T00:00:00Z",
+    )
+    .replace(
+        &format!(
+            r#""observed_at":"{}""#,
+            sum_route::remainder::current_time()
+        ),
+        r#""observed_at":"2026-01-01T00:00:0\nZ""#,
+    );
+    let (policy_path, evidence_path, templates) = remainder_cli_files(&lab, &malformed);
+    for command in ["select", "explain"] {
+        let (code, stdout, _) = cli_full(
+            &lab,
+            &[
+                command,
+                "--role",
+                "build",
+                "--policy",
+                policy_path.to_str().unwrap(),
+                "--remainder-file",
+                evidence_path.to_str().unwrap(),
+                "--templates-dir",
+                templates.to_str().unwrap(),
+            ],
+        );
+        assert_ne!(code, 101);
+        assert!(stdout.contains("unknown"), "{command}: {stdout}");
+    }
+}
+
+#[test]
+fn live_collection_uses_the_selected_role_template_credential_context() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (policy_path, _, templates) = remainder_cli_files(&lab, "{}");
+    let fake = lab.root.join("bin").join("remainder");
+    let capture = lab.root.join("remainder-capture");
+    let envelope = r#"{"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[]}"#;
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf 'profile=%s home=%s\\n' \"$4\" \"$GROK_HOME\" > '{}'\nprintf '%s' '{}'\n",
+            capture.display(),
+            envelope
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, _, stderr) = cli_full(
+        &lab,
+        &[
+            "select",
+            "--role",
+            "build",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--remainder-live",
+            "grok",
+            "--remainder-bin",
+            fake.to_str().unwrap(),
+            "--templates-dir",
+            templates.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let capture = fs::read_to_string(capture).unwrap();
+    assert!(capture.contains("profile=default"), "{capture}");
+    assert!(capture.contains("home=/synthetic"), "{capture}");
 }

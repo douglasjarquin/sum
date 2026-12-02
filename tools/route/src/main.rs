@@ -143,6 +143,67 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
     }
 }
 
+fn live_contexts(
+    provider: &str,
+    role: &str,
+    policy: Option<&Policy>,
+    templates_dir: &std::path::Path,
+) -> Vec<(String, Vec<(String, String)>)> {
+    let home_key = match provider {
+        "codex" => "CODEX_HOME",
+        "grok" => "GROK_HOME",
+        "devin" => "DEVIN_HOME",
+        _ => return vec![("default".into(), Vec::new())],
+    };
+    let mut contexts = Vec::new();
+    if let Some(policy) = policy
+        && let Some(role) = policy.roles.get(role)
+    {
+        for name in &role.preference {
+            let Ok(template) = template::load(templates_dir, name) else {
+                continue;
+            };
+            let Ok(facts) = template::inspect(&template) else {
+                continue;
+            };
+            if facts.harness != provider {
+                continue;
+            }
+            let profile = facts
+                .credential_profile
+                .clone()
+                .unwrap_or_else(|| "default".into());
+            let mut credential_env = Vec::new();
+            if let Ok(argv) = template::split_command(&template.frontmatter["command"])
+                && argv
+                    .first()
+                    .and_then(|part| std::path::Path::new(part).file_name())
+                    .is_some_and(|name| name == "env")
+            {
+                for part in argv.iter().skip(1) {
+                    let Some((key, value)) = part.split_once('=') else {
+                        if !part.starts_with('-') {
+                            break;
+                        }
+                        continue;
+                    };
+                    if key == home_key {
+                        credential_env.push((key.to_string(), value.to_string()));
+                    }
+                }
+            }
+            let context = (profile, credential_env);
+            if !contexts.contains(&context) {
+                contexts.push(context);
+            }
+        }
+    }
+    if contexts.is_empty() {
+        contexts.push(("default".into(), Vec::new()));
+    }
+    contexts
+}
+
 fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -246,7 +307,19 @@ fn run(args: Args) -> Result<ExitCode, String> {
                 sets.push(remainder::read_file(path));
             }
             for provider in &args.remainder_live {
-                sets.push(remainder::invoke(provider, &args.remainder_bin));
+                for (profile, credential_env) in live_contexts(
+                    provider,
+                    &args.request.role,
+                    policy.as_ref().map(|(policy, _)| policy),
+                    &templates_dir,
+                ) {
+                    sets.push(remainder::invoke_with_context(
+                        provider,
+                        &args.remainder_bin,
+                        &profile,
+                        &credential_env,
+                    ));
+                }
             }
             Some(remainder::merge(sets))
         } else {
