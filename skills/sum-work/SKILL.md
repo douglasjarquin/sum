@@ -40,6 +40,7 @@ Do not take the heavy work in the lead session.
 
 Create a small task note from [the template](../../templates/task.md) in an ordinary durable directory outside any disposable worktree.
 The lead owns that note; each interactive helper owns a separate report.
+Persist updates by staging one complete replacement in the same directory and atomically renaming it over the note.
 Record the approved scope, source checkout/branch, candidate, required checks/review, decisions, helper references, and next action.
 Before execution, inventory every prescribed check from the target repository's instructions, verification contract, and referenced scenario maps, including required setup, readiness, and teardown.
 Keep that detailed inventory in a verification report or task artifact referenced from the task note.
@@ -52,6 +53,16 @@ The portable [Evidence procedure](../../.agents/skills/evidence/SKILL.md) is one
 Resolve its absolute Sum checkout path in a helper brief when the target does not carry these tools, and keep captures outside disposable worktrees.
 Keep question state as open, answered with the actual answer, then applied with evidence.
 Never invent user approval.
+
+## Checkpoint before a controlled handoff
+
+Before an intentional session reset or handoff under the agent's control, make a best-effort update to the existing task note with the atomic replacement convention above.
+Refresh the compact recovery checkpoint first with uncaptured decisions, confirmed effects, current roles, exact native addresses and immediate parents, and the unfinished next step.
+Point to durable evidence and reports outside disposable worktrees rather than copying them.
+If the checkpoint cannot complete, disclose exactly which information remains unsaved in the visible handoff, report, or blocker.
+Neither the checkpoint nor the handoff claims success for that unsaved information.
+A crash or forced compaction may produce no checkpoint.
+Never promise that such an interruption ran this procedure.
 
 Inspect Git status and existing work before editing.
 Use Git worktrees and separate branches for concurrent writers; do not share a writable checkout or source-generating output tree.

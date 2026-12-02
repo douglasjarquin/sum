@@ -117,4 +117,5 @@ Maintainers clean up only their proven-owned resources through the current envir
 Use ordinary Git cleanup only after delivery/preservation requirements and user authority are satisfied.
 
 Update the task note with final candidate, results, unresolved decisions, and next action.
+Before an intentional reset or handoff under the agent's control, apply [Work's controlled checkpoint](../sum-work/SKILL.md#checkpoint-before-a-controlled-handoff) and disclose any information that could not be saved.
 Report what changed, how it was checked, what shipped, and what remains; no unattended completion is promised after this conversation ends.

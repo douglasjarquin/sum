@@ -87,7 +87,7 @@ Do not rewrite an issue status to override an external withdrawal.
 Keep one [task note](../../../templates/task.md) per issue under `tasks/` beside the profile.
 Use the stable issue node ID as the note key.
 Record the board item, repository and issue URL, checkout and reserved worktree and branch, expected prior and intended next effect, candidate, required checks, assignment attempts and report paths, and linked PR once known.
-Persist small note updates by atomically replacing a staged file in the same directory before a board, GitHub, or HC action, then save the observed receipt.
+Persist small note updates with [Work's atomic note replacement](../../sum-work/SKILL.md#prepare-the-work) before a board, GitHub, or HC action, then save the observed receipt.
 Keep reviews and command output beside the task note, outside the disposable worktree.
 The note is a record of identity and intent. Read live GitHub state for board status, PR state, policy and hosted CI.
 
@@ -187,4 +187,5 @@ Use the existing `Blocked` option when the operator authorized that transition f
 Handle unrelated repositories and PRs only when separately enrolled.
 
 For wake, claim or delivery uncertainty use [Resume](../../sum-resume/SKILL.md) against actual observations.
-Save the last completed pass time, lane accounting, action summary, and PR dispositions with their blockers and next actions in `last-pass.md` beside the profile.
+Save `last-pass.md` beside the profile as a concise pass index: completion time, lane accounting, action summary, PR dispositions with blockers and next actions, and direct pointers to the owning task notes.
+Keep per-issue history, attempt detail, and evidence in those task notes and reports rather than expanding `last-pass.md` into a second task ledger.

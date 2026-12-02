@@ -9,10 +9,29 @@ Sum maintainers resume through [Develop](../sum-develop/SKILL.md), using the cur
 An available HC installation does not change maintainer mode; an explicit new user task or role instruction can.
 The source, report, evidence, and publication reconciliation below applies to every role; native-address inspection applies only to actual HC resources.
 
-Read the durable task note and approved scope before taking action.
+## Bounded initial read
+
+Read in this order before taking action:
+
+1. The note's compact recovery checkpoint, when present.
+2. The current task, candidate, and decision details it identifies as relevant.
+3. Only the specific saved reports, evidence, and live checks needed for the exact next action.
+
+A legacy note without the compact recovery checkpoint remains fully usable.
+Apply the same order to its existing goal, source, decision, and remaining-work details instead of treating the note as invalid.
+Reconcile it through this procedure and add the checkpoint when next updating the note.
+The checkpoint is an index to current claims and evidence, not proof of success or authority.
+Never bulk-load all history, reports, or factory records merely because work resumed.
+Preserving long decision and attempt history does not require reading it all; open only the entries needed to reconcile the next action.
+When active work is too large for one view, disclose the extent and page into the relevant records rather than silently omitting an unresolved effect or human decision.
+There is no token-budget engine.
+
+Recover the approved scope through that bounded read before taking action.
 Inspect actual Git branch/worktree/status and candidate content, saved reports, required command output, open questions, actual answers, and whether each answer was applied.
 Preserve all unfinished work.
 A remembered address, terminal name, report, or old commit is a clue, not current authority or proof of completion.
+A missing or stale checkpoint, report, address, or evidence pointer is a visible recovery gap.
+Reconcile the targeted actual state before dependent action rather than guessing completion.
 
 For actual HC operations, use the installed `hc --skill` and relevant help.
 Before native HC delegation or follow-up, apply [Work's native prerequisite](../sum-work/SKILL.md#native-prerequisite).
@@ -32,7 +51,7 @@ Reconcile what actually exists before launching or sending anything:
   If the original assignment can receive follow-up, resume from its last confirmed effect.
   Otherwise, settle that attempt and confirm that no writer remains before assigning a replacement on the preserved worktree.
   If ownership, quiescence, or a remote effect remains uncertain, keep the attempt unresolved and record the blocker.
-- An uncertain launch or send may have succeeded; inspect native state, output, and reports instead of blind duplication.
+- An uncertain launch, push, publication, or send may have succeeded; inspect native state, Git refs, publication receipts, output, and reports instead of blind duplication.
 - A message wake may precede actual incoming input; wait for the input rather than scraping it from the wait result.
 - A timeout, busy/blocked status, or returned shell is not success or a reason to force input through a dialog.
 
@@ -47,4 +66,6 @@ Investigation, implementation, verification, and CI remain operational worker as
 Maintainers may resume that work directly or use supported helpers without an HC detour.
 A bounded worker may resume its own unfinished assignment; reading this procedure does not promote it to lead.
 Record the actual result and next action in the note.
+Before an intentional reset or handoff under the agent's control, use [Work's controlled checkpoint](../sum-work/SKILL.md#checkpoint-before-a-controlled-handoff).
+If a controlled checkpoint is missing or incomplete, treat the gap as a recovery limitation and reconcile actual state rather than assuming a crash ran it.
 Use [Finish](../sum-finish/SKILL.md) for final delivery.
