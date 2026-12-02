@@ -27,10 +27,15 @@ export GOTOOLCHAIN=local
 # single terminator mise prints.
 raw_pin_file="$(mktemp)"
 staging=""
+created_out_dir=0
 cleanup() {
+  status=$?
   rm -f "$raw_pin_file"
   if [[ -n "$staging" ]]; then
     rm -rf "$staging"
+  fi
+  if [[ "$created_out_dir" -eq 1 && "$status" -ne 0 ]]; then
+    rm -rf "$out"
   fi
 }
 trap cleanup EXIT
@@ -54,7 +59,7 @@ fi
 # A fresh output directory keeps stale binaries out of checksums.txt. Refuse an
 # existing one before spending time on the build; create it only after every
 # binary has been verified.
-if [[ -e "$out" ]]; then
+if [[ -e "$out" || -L "$out" ]]; then
   echo "output directory $out already exists" >&2
   exit 1
 fi
@@ -123,6 +128,7 @@ done
 )
 
 mkdir "$out"
+created_out_dir=1
 for bin in "${bins[@]}"; do
   cp "$staging/$bin" "$out/$bin"
 done

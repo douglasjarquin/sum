@@ -1,7 +1,9 @@
 """Exercise the sum-verify release build guard that the tag-only release workflow runs."""
 
+import importlib.util
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -9,8 +11,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "build-sum-verify-release.sh"
+FIXTURE_GIT_ENV = ROOT / "scripts" / "fixture_git_env.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "release-sum-verify.yml"
 TARGETS = ("darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64")
+
+spec = importlib.util.spec_from_file_location("fixture_git_env", FIXTURE_GIT_ENV)
+fixture_git_env = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture_git_env)
 
 # Stand-in go: reports FAKE_GOVERSION as the build Go and FAKE_EMBEDDED as the
 # version embedded in each binary, supplies scripted VCS build metadata, fails
@@ -22,6 +29,7 @@ echo "${GOTOOLCHAIN-unset}" >> "$FAKE_LOG"
 case "$1" in
   env) echo "$FAKE_GOVERSION" ;;
   build)
+    if [ -n "${FAKE_BUILD_LOG:-}" ]; then echo build >> "$FAKE_BUILD_LOG"; fi
     if [ -n "${FAKE_OUT_DIR:-}" ] && [ -e "$FAKE_OUT_DIR" ]; then
       echo "output directory exists during go build" >&2
       exit 3
@@ -68,13 +76,14 @@ class ReleaseBuildGuardTest(unittest.TestCase):
         (self.repo / "tools" / "verify").mkdir(parents=True)
         shutil.copy2(SCRIPT, self.repo / "scripts" / SCRIPT.name)
         shutil.copy2(ROOT / "mise.toml", self.repo / "mise.toml")
-        subprocess.run(["git", "init"], cwd=self.repo, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Sum Test"], cwd=self.repo, check=True)
-        subprocess.run(["git", "config", "user.email", "sum-test@example.invalid"], cwd=self.repo, check=True)
-        subprocess.run(["git", "add", "mise.toml", "scripts/build-sum-verify-release.sh"], cwd=self.repo, check=True)
-        subprocess.run(["git", "commit", "-m", "fixture"], cwd=self.repo, check=True, capture_output=True)
+        self.git_env = fixture_git_env.environment(self.tmp)
+        subprocess.run(["git", "init"], cwd=self.repo, env=self.git_env, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Sum Test"], cwd=self.repo, env=self.git_env, check=True)
+        subprocess.run(["git", "config", "user.email", "sum-test@example.invalid"], cwd=self.repo, env=self.git_env, check=True)
+        subprocess.run(["git", "add", "mise.toml", "scripts/build-sum-verify-release.sh"], cwd=self.repo, env=self.git_env, check=True)
+        subprocess.run(["git", "commit", "-m", "fixture"], cwd=self.repo, env=self.git_env, check=True, capture_output=True)
         self.revision = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True, text=True,
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, env=self.git_env, check=True, capture_output=True, text=True,
         ).stdout.strip()
         fake_bin = self.tmp / "fake-bin"
         fake_bin.mkdir()
@@ -82,8 +91,8 @@ class ReleaseBuildGuardTest(unittest.TestCase):
         (fake_bin / "go").chmod(0o755)
         self.log = self.tmp / "go.log"
         self.env = {
-            **os.environ,
-            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            **self.git_env,
+            "PATH": f"{fake_bin}{os.pathsep}{self.git_env['PATH']}",
             "FAKE_LOG": str(self.log),
             "FAKE_GOVERSION": f"go{self.pin}",
             "FAKE_VCS_REVISION": self.revision,
@@ -121,6 +130,52 @@ class ReleaseBuildGuardTest(unittest.TestCase):
         for target in TARGETS:
             self.assertTrue((out / f"sum-verify-{target}").exists())
         self.assertTrue((out / "checksums.txt").exists())
+
+    def test_mid_copy_failure_cleans_output_and_retry_succeeds(self):
+        shim_dir = self.tmp / "cp-shim"
+        shim_dir.mkdir()
+        real_cp = shutil.which("cp", path=os.environ["PATH"])
+        self.assertIsNotNone(real_cp)
+        shim = shim_dir / "cp"
+        shim.write_text(f"""#!/usr/bin/env bash
+set -euo pipefail
+count_file="${{FAKE_CP_COUNT:?}}"
+failed_file="${{FAKE_CP_FAILED_ONCE:?}}"
+count=0
+if [ -e "$count_file" ]; then count="$(cat "$count_file")"; fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$count_file"
+if [ "$count" -eq 2 ] && [ ! -e "$failed_file" ]; then
+  touch "$failed_file"
+  exit 7
+fi
+exec {shlex.quote(real_cp)} "$@"
+""")
+        shim.chmod(0o755)
+        cp_env = {
+            "PATH": f"{shim_dir}{os.pathsep}{self.env['PATH']}",
+            "FAKE_CP_COUNT": str(self.tmp / "cp-count"),
+            "FAKE_CP_FAILED_ONCE": str(self.tmp / "cp-failed-once"),
+        }
+        failed = self.build(**cp_env)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(self.out.exists())
+        retry = self.build(**cp_env)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        for target in TARGETS:
+            self.assertTrue((self.out / f"sum-verify-{target}").exists())
+        self.assertTrue((self.out / "checksums.txt").exists())
+
+    def test_dangling_output_symlink_is_refused_before_build(self):
+        missing = self.tmp / "missing destination"
+        self.out.symlink_to(missing)
+        build_log = self.tmp / "builds.log"
+        result = self.build(FAKE_BUILD_LOG=str(build_log))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already exists", result.stderr)
+        self.assertTrue(self.out.is_symlink())
+        self.assertEqual(os.readlink(self.out), str(missing))
+        self.assertFalse(build_log.exists())
 
     def test_last_target_with_dirty_vcs_stamp_is_refused(self):
         target = "sum-verify-linux-amd64"
@@ -174,7 +229,7 @@ class ReleaseBuildGuardTest(unittest.TestCase):
         self.assert_refused(self.build(FAKE_GOVERSION="go1.27.1", MISE_GO_VERSION="1.27.1"), f"go{self.pin}")
 
     def test_real_pinned_go_ignores_incoming_overrides(self):
-        real_env = {**os.environ, "GOTOOLCHAIN": "go1.27.1", "MISE_GO_VERSION": "1.27.1"}
+        real_env = {**self.git_env, "GOTOOLCHAIN": "go1.27.1", "MISE_GO_VERSION": "1.27.1"}
         result = subprocess.run(["bash", str(SCRIPT), "1.2.3", str(self.out)], env=real_env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         revision = subprocess.run(
