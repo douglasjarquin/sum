@@ -91,7 +91,7 @@ The helper never prints or stores the key.
 It uses only `TYPESAFE_API_KEY`; it does not choose among credential stores or identities.
 
 The production endpoint is `https://api.typesafe.ai/v1/systemone`.
-`SUM_JEV_ENDPOINT` is parsed as a URL and accepted only when it is exactly that same endpoint or an exact loopback fixture host (`localhost`, `127.0.0.1`, or `::1`) used by tests.
+`SUM_JEV_ENDPOINT` is parsed as a URL and accepted only when it is exactly that same endpoint or a loopback fixture host (`localhost`, any IPv4 loopback address in `127.0.0.0/8`, or IPv6 `::1`) used by tests.
 Userinfo, lookalike prefixes, non-loopback overrides, and non-HTTP schemes are rejected before egress.
 The exact parsed and validated URL is the URL used for transport, and redirects are disabled rather than followed.
 The helper uses the `jev-latest` model alias and does not select a different paid route, account, or credential.

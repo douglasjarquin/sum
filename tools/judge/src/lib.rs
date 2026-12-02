@@ -187,9 +187,97 @@ impl Serialize for Fact {
     }
 }
 
+struct StrictValueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("JSON numbers must be finite"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(value.to_string()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(StrictValueVisitor)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut sequence: A,
+    ) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
+        while let Some(item) = sequence.next_element_seed(StrictValueSeed)? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate key `{key}` in fact object"
+                )));
+            }
+            object.insert(key, map.next_value_seed(StrictValueSeed)?);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+struct StrictValueSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(StrictValueVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for Fact {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
+        let value = deserializer.deserialize_any(StrictValueVisitor)?;
         let Some(object) = value.as_object() else {
             return Ok(Fact::Plain(value));
         };
@@ -637,7 +725,23 @@ pub fn validate_result(result: &JudgmentResult) -> bool {
                 Outcome::Failed => attempt.failure.as_ref().is_some_and(detail_valid),
             }
     });
-    if !attempts_valid || !usage_valid(&result.extra_usage) {
+    let preterminal_failed = result
+        .attempts
+        .iter()
+        .take(result.attempts.len().saturating_sub(1))
+        .all(|attempt| attempt.outcome == Outcome::Failed);
+    let usage_consistent = match result.outcome {
+        Outcome::Answered | Outcome::Abstained => result
+            .attempts
+            .last()
+            .is_some_and(|attempt| attempt.extra_usage == result.extra_usage),
+        Outcome::Failed => result.extra_usage == ExtraUsage::Unknown,
+    };
+    if !attempts_valid
+        || !preterminal_failed
+        || !usage_consistent
+        || !usage_valid(&result.extra_usage)
+    {
         return false;
     }
     if let Some(failure) = &result.failure {
@@ -736,6 +840,7 @@ fn provenance_consistent(request: &JudgmentRequest, result: &JudgmentResult) -> 
         return false;
     }
     let mut position = 0usize;
+    let mut positions = Vec::with_capacity(result.attempts.len());
     for attempt in &result.attempts {
         if !request.policy.allowed_answerers.contains(&attempt.source)
             || (attempt.source == AnswererKind::Jev && request.policy.jev_disabled)
@@ -749,9 +854,10 @@ fn provenance_consistent(request: &JudgmentRequest, result: &JudgmentResult) -> 
         else {
             return false;
         };
+        positions.push(index);
         position = index + 1;
     }
-    true
+    result.fallback_used == positions.iter().any(|index| *index > 0)
 }
 
 pub fn evaluate_application(

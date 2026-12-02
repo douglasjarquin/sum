@@ -145,7 +145,7 @@ func runEntrypoint(root, runDir string, timeout int, binary string) (*execution,
 	cmd := exec.CommandContext(ctx, binary, "run", "verify")
 	cmd.Dir = root
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, log, log
-	cmd.Env = append(os.Environ(), "VERIFY_RUN_DIR="+runDir)
+	cmd.Env = append(os.Environ(), "VERIFY_RUN_DIR="+runDir, "SUM_VERIFY_CONDITIONAL_LANES_FILE="+runDir+"/"+conditionalLanesFileName)
 	result := &execution{Command: "mise run verify", Cwd: root, StartedAt: tool.UTCNow()}
 	result.Log, _ = pycompat.Rel(logPath, root)
 	started := time.Now()

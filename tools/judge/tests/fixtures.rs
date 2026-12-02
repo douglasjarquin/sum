@@ -2,7 +2,7 @@ mod common;
 
 use common::{authority_for, base_request, ScriptedAnswerer, ScriptedStep};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use std::time::Duration;
 use sum_judge::{
@@ -731,5 +731,141 @@ fn application_rejects_unauthorized_or_inconsistent_answerer_provenance() {
         ApplicationDecision::Rejected {
             reason: ApplicationRejectReason::InvalidResult
         }
+    );
+}
+
+fn raw_request_with_fact_json(fact_json: &str) -> String {
+    let mut value = serde_json::to_value(base_request(UseId::Tags)).expect("request JSON");
+    value["facts"] = json!({});
+    let raw = serde_json::to_string(&value).expect("request JSON string");
+    let replacement = format!("\"facts\":{{\"fact\":{fact_json}}}");
+    let rewritten = raw.replacen("\"facts\":{}", &replacement, 1);
+    assert_ne!(
+        raw, rewritten,
+        "test fixture did not inject the raw fact JSON"
+    );
+    rewritten
+}
+
+#[test]
+fn duplicate_keys_in_fact_json_are_rejected_before_shape_validation() {
+    for fact_json in [
+        r#"{"category":"task","category":"secret","value":"x"}"#,
+        r#"{"category":"task","value":"x","value":"y"}"#,
+        r#"{"category":"task","value":"x","extra":true,"extra":false}"#,
+    ] {
+        let raw = raw_request_with_fact_json(fact_json);
+        assert!(
+            serde_json::from_str::<JudgmentRequest>(&raw).is_err(),
+            "duplicate keys were accepted: {fact_json}"
+        );
+    }
+}
+
+fn observed_usage() -> ExtraUsage {
+    let mut fields = BTreeMap::new();
+    fields.insert("input_tokens".to_string(), json!(1));
+    ExtraUsage::Observed { fields }
+}
+
+fn skipped_first_route_result() -> (
+    JudgmentRequest,
+    sum_judge::JudgmentResult,
+    sum_judge::ApplicationAuthority,
+) {
+    let mut request = base_request(UseId::Tags);
+    request.policy.fallback_order = vec![AnswererKind::Jev, AnswererKind::Native];
+    let native = ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("small")]);
+    let engine = JudgmentEngine::new(vec![Box::new(native)]);
+    let result = engine.judge(&request, &CancellationToken::new());
+    assert_eq!(result.outcome, Outcome::Answered);
+    assert_eq!(result.attempts.len(), 1);
+    assert_eq!(result.attempts[0].source, AnswererKind::Native);
+    assert!(result.fallback_used);
+    let authority = authority_for(&request);
+    (request, result, authority)
+}
+
+#[test]
+fn application_accepts_a_later_route_when_an_unconfigured_first_adapter_made_no_attempt() {
+    let (request, result, authority) = skipped_first_route_result();
+    assert!(matches!(
+        evaluate_application(&request, &result, &authority),
+        ApplicationDecision::Applied { .. }
+    ));
+}
+
+#[test]
+fn application_rejects_fallback_after_a_terminal_preterminal_attempt() {
+    let (request, good, authority) = skipped_first_route_result();
+    for outcome in [Outcome::Abstained, Outcome::Answered] {
+        let mut forged = good.clone();
+        let mut preterminal = forged.attempts[0].clone();
+        preterminal.source = AnswererKind::Jev;
+        preterminal.outcome = outcome;
+        preterminal.failure = None;
+        if outcome == Outcome::Answered {
+            forged.answer = Some("small".into());
+        }
+        forged.attempts.insert(0, preterminal);
+        assert_eq!(
+            evaluate_application(&request, &forged, &authority),
+            ApplicationDecision::Rejected {
+                reason: ApplicationRejectReason::InvalidResult
+            },
+            "preterminal {outcome:?} was accepted"
+        );
+    }
+}
+
+#[test]
+fn application_rejects_fallback_and_usage_claims_that_disagree_with_the_trace() {
+    let (request, good, authority) = skipped_first_route_result();
+
+    let mut missing_fallback_flag = good.clone();
+    missing_fallback_flag.fallback_used = false;
+    assert_eq!(
+        evaluate_application(&request, &missing_fallback_flag, &authority),
+        ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::InvalidResult
+        }
+    );
+
+    let mut mismatched_usage = good.clone();
+    mismatched_usage.attempts[0].extra_usage = observed_usage();
+    assert_eq!(
+        evaluate_application(&request, &mismatched_usage, &authority),
+        ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::InvalidResult
+        }
+    );
+}
+
+#[test]
+fn judge_with_deadline_clamps_to_the_request_budget_before_fallback() {
+    let mut request = base_request(UseId::Tags);
+    request.deadline_ms = 30;
+    request.policy.fallback_order = vec![AnswererKind::Jev, AnswererKind::Native];
+    let jev = ScriptedAnswerer::new(
+        AnswererKind::Jev,
+        vec![ScriptedStep::DelayFail(
+            60,
+            FailureKind::Transport,
+            "slow failure",
+        )],
+    );
+    let native = ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("small")]);
+    let engine = JudgmentEngine::new(vec![Box::new(jev), Box::new(native)]);
+    let caller_deadline = Deadline::start(500);
+    let result = engine.judge_with_deadline(&request, &caller_deadline, &CancellationToken::new());
+    assert_eq!(result.outcome, Outcome::Failed);
+    assert_eq!(
+        result.failure.as_ref().unwrap().kind,
+        FailureKind::DeadlineExceeded
+    );
+    assert_eq!(
+        result.attempts.len(),
+        1,
+        "fallback work started after the request budget"
     );
 }

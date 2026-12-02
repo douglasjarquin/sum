@@ -689,16 +689,18 @@ func TestRunnerRecordsConditionalAutomatedLaneAvailability(t *testing.T) {
 	mapPath := filepath.Join(repo, filepath.FromSlash(relative))
 	mustWrite(t, mapPath, addScenarioRow(t, readFile(t, mapPath),
 		"| `"+scenario+"` | Rust fixture passes | automated when cargo is available: cargo test | unit output |"))
+	mustWrite(t, filepath.Join(repo, "verify-inner.sh"), `#!/bin/sh
+case "$INNER_CARGO_LANE" in
+executed) printf 'cargo=executed\n' > "$SUM_VERIFY_CONDITIONAL_LANES_FILE" ;;
+skipped) printf 'cargo=skipped\n' > "$SUM_VERIFY_CONDITIONAL_LANES_FILE" ;;
+esac
+exit 0
+`)
+	mustWrite(t, filepath.Join(repo, "mise.toml"), "[tasks]\nverify = \"sh verify-inner.sh\"\n")
 	git(t, repo, "add", "-A")
 	git(t, repo, "commit", "-q", "-m", "conditional automated lane")
 	head := git(t, repo, "rev-parse", "HEAD")
-	cargo := filepath.Join(v.stop, "bin", "cargo")
-	writeCargo := func(body string) {
-		t.Helper()
-		if err := os.WriteFile(cargo, []byte(body), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+
 	rowStatus := func(record map[string]any) (string, string) {
 		t.Helper()
 		for _, item := range asSlice(record["scenarios"]) {
@@ -710,19 +712,28 @@ func TestRunnerRecordsConditionalAutomatedLaneAvailability(t *testing.T) {
 		t.Fatalf("scenario %s missing from verification record: %v", scenario, record["scenarios"])
 		return "", ""
 	}
-
-	writeCargo("#!/bin/sh\nexit 127\n")
-	_, record, stderr := v.runner(repo, "--base", head)
-	status, reason := rowStatus(record)
-	if status != "not-run" || !strings.Contains(reason, "cargo") {
-		t.Fatalf("cargo shim failing: status=%q reason=%q stderr=%s", status, reason, stderr)
+	withLane := func(env []string, lane string) []string {
+		t.Helper()
+		return append(append([]string{}, env...), "INNER_CARGO_LANE="+lane)
 	}
 
-	writeCargo("#!/bin/sh\nprintf 'cargo 1.88.0\\n'\n")
-	_, record, stderr = v.runner(repo, "--base", head)
-	status, _ = rowStatus(record)
+	cargo := filepath.Join(v.stop, "bin", "cargo")
+	if err := os.WriteFile(cargo, []byte("#!/bin/sh\nprintf 'cargo 1.88.0\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, record, stderr := v.runnerWithEnv(repo, withLane(v.env, "skipped"), "--base", head)
+	status, reason := rowStatus(record)
+	if status != "not-run" || !strings.Contains(reason, "cargo") {
+		t.Fatalf("outer cargo present but inner lane skipped: status=%q reason=%q stderr=%s", status, reason, stderr)
+	}
+
+	if err := os.Remove(cargo); err != nil {
+		t.Fatal(err)
+	}
+	_, record, stderr = v.runnerWithEnv(repo, withLane(v.env, "executed"), "--base", head)
+	status, reason = rowStatus(record)
 	if status != "pass" {
-		t.Fatalf("cargo shim succeeding: status=%q stderr=%s record=%v", status, stderr, record["scenarios"])
+		t.Fatalf("outer cargo absent but inner lane executed: status=%q reason=%q stderr=%s", status, reason, stderr)
 	}
 }
 

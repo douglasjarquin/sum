@@ -105,6 +105,10 @@ fn unset_or_empty_key_means_zero_jev_network_calls_and_clean_fallback() {
         assert!(result.fallback_used);
         assert_eq!(server.request_count(), 0);
         assert!(key_reads.load(Ordering::Relaxed) <= 1);
+        assert!(matches!(
+            evaluate_application(&request, &result, &authority_for(&request)),
+            ApplicationDecision::Applied { .. }
+        ));
     }
 }
 

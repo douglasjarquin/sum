@@ -116,6 +116,11 @@ impl JudgmentEngine {
         deadline: &Deadline,
         cancellation: &CancellationToken,
     ) -> JudgmentResult {
+        let effective_deadline = Deadline {
+            start: deadline.start,
+            budget: deadline.budget.min(duration_from_ms(request.deadline_ms)),
+        };
+        let deadline = &effective_deadline;
         if let Err(failure) = validate_executable_request(request) {
             return failure_result(request, failure, deadline.elapsed_ms(), Vec::new(), false);
         }
