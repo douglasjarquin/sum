@@ -68,6 +68,20 @@ def pinned_go():
     ).stdout.strip()
 
 
+def release_shells(path):
+    shells = []
+    seen = set()
+    for shell in (shutil.which("bash", path=path), "/bin/bash"):
+        if not shell or not os.path.exists(shell):
+            continue
+        real = os.path.realpath(shell)
+        if real in seen:
+            continue
+        seen.add(real)
+        shells.append(shell)
+    return shells
+
+
 class ReleaseBuildGuardTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="release-build-"))
@@ -102,10 +116,10 @@ class ReleaseBuildGuardTest(unittest.TestCase):
         }
         self.out = self.tmp / "out dir"
 
-    def build(self, script=None, out=None, **env):
+    def build(self, script=None, out=None, shell="bash", **env):
         output = self.out if out is None else out
         return subprocess.run(
-            ["bash", str(script or self.repo / "scripts" / SCRIPT.name), "1.2.3", str(output)],
+            [shell, str(script or self.repo / "scripts" / SCRIPT.name), "1.2.3", str(output)],
             env={**self.env, "FAKE_OUT_DIR": str(output), **env}, capture_output=True, text=True,
         )
 
@@ -113,6 +127,99 @@ class ReleaseBuildGuardTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(message, result.stderr)
         self.assertFalse((self.out / "checksums.txt").exists())
+
+    def remove_path(self, path):
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.exists():
+            shutil.rmtree(path)
+
+    def assert_complete_output(self):
+        for target in TARGETS:
+            self.assertTrue((self.out / f"sum-verify-{target}").exists())
+        self.assertTrue((self.out / "checksums.txt").exists())
+
+    def cancel_build(self, shell, signum, env, ready):
+        process = subprocess.Popen(
+            [shell, str(self.repo / "scripts" / SCRIPT.name), "1.2.3", str(self.out)],
+            env={**self.env, "FAKE_OUT_DIR": str(self.out), **env},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not ready.exists() and process.poll() is None:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), "script did not reach the cancellation point")
+            os.killpg(process.pid, signum)
+            process.communicate(timeout=10)
+        except Exception:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+            raise
+        return process
+
+    def write_python_publish_shim(self, name):
+        shim_dir = self.tmp / name
+        shim_dir.mkdir()
+        real_python = shutil.which("python3", path=os.environ["PATH"])
+        self.assertIsNotNone(real_python)
+        shim = shim_dir / "python3"
+        shim.write_text(f"""#!{real_python}
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+real_python = {real_python!r}
+
+
+def delegate():
+    os.execv(real_python, [real_python] + sys.argv[1:])
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "-":
+    competitor = os.environ.get("FAKE_PUBLISH_COMPETITOR")
+    done = os.environ.get("FAKE_PUBLISH_COMPETITOR_DONE")
+    if competitor and not done:
+        raise SystemExit("FAKE_PUBLISH_COMPETITOR_DONE is required")
+    if competitor and not os.path.exists(done):
+        Path(done).touch()
+        compete_out = Path(os.environ["FAKE_COMPETE_OUT"])
+        if competitor == "nonempty":
+            compete_out.mkdir()
+            (compete_out / "sentinel").write_text("sentinel" + chr(10))
+        elif competitor == "emptydir":
+            compete_out.mkdir()
+        elif competitor == "file":
+            compete_out.write_text("sentinel" + chr(10))
+        elif competitor == "dangling":
+            compete_out.symlink_to(os.environ["FAKE_COMPETE_MISSING"])
+        else:
+            raise SystemExit(f"unknown competitor {{competitor}}")
+
+    pause = os.environ.get("FAKE_PUBLISH_PAUSE", "")
+    if pause == "before":
+        Path(os.environ["FAKE_PUBLISH_READY"]).touch()
+        time.sleep(60)
+    elif pause == "after":
+        result = subprocess.run([real_python] + sys.argv[1:]).returncode
+        if result != 0:
+            raise SystemExit(result)
+        Path(os.environ["FAKE_PUBLISH_READY"]).touch()
+        time.sleep(60)
+        raise SystemExit(result)
+    elif pause:
+        raise SystemExit(f"unknown publish pause {{pause}}")
+
+delegate()
+""")
+        shim.chmod(0o755)
+        return shim_dir
 
     def test_pin_is_exact(self):
         self.assertRegex(self.pin, r"^\d+\.\d+\.\d+$")
@@ -162,6 +269,7 @@ exec {shlex.quote(real_cp)} "$@"
         failed = self.build(**cp_env)
         self.assertNotEqual(failed.returncode, 0)
         self.assertFalse(self.out.exists())
+        self.assertEqual([], list(self.tmp.glob(".sum-verify-release.*")))
         retry = self.build(**cp_env)
         self.assertEqual(retry.returncode, 0, retry.stderr)
         for target in TARGETS:
@@ -192,47 +300,111 @@ exec {shlex.quote(real_cp)} "$@"
 """)
         shim.chmod(0o755)
 
-        def cancel_and_retry(signum):
-            stem = f"cp-signal-{signum}"
+        def cancel_and_retry(shell, shell_index, signum):
+            stem = f"cp-signal-{shell_index}-{signum}"
             cp_env = {
                 "PATH": f"{shim_dir}{os.pathsep}{self.env['PATH']}",
                 "FAKE_CP_COUNT": str(self.tmp / f"{stem}-count"),
                 "FAKE_CP_PAUSE_ARMED": str(self.tmp / f"{stem}-armed"),
                 "FAKE_CP_PAUSE_READY": str(self.tmp / f"{stem}-ready"),
             }
-            shutil.rmtree(self.out, ignore_errors=True)
+            self.remove_path(self.out)
             ready = Path(cp_env["FAKE_CP_PAUSE_READY"])
-            process = subprocess.Popen(
-                ["bash", str(self.repo / "scripts" / SCRIPT.name), "1.2.3", str(self.out)],
-                env={**self.env, "FAKE_OUT_DIR": str(self.out), **cp_env},
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-            )
-            try:
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline and not ready.exists() and process.poll() is None:
-                    time.sleep(0.01)
-                self.assertTrue(ready.exists(), "copy shim did not reach the second copy")
-                os.killpg(process.pid, signum)
-                process.communicate(timeout=10)
-            except Exception:
-                if process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    process.communicate()
-                raise
+            process = self.cancel_build(shell, signum, cp_env, ready)
             self.assertNotEqual(process.returncode, 0)
-            self.assertFalse(self.out.exists())
-            retry = self.build(**cp_env)
+            self.assertFalse(self.out.exists() or self.out.is_symlink())
+            self.assertEqual([], list(self.tmp.glob(".sum-verify-release.*")))
+            retry = self.build(shell=shell, **cp_env)
             self.assertEqual(retry.returncode, 0, retry.stderr)
-            for target in TARGETS:
-                self.assertTrue((self.out / f"sum-verify-{target}").exists())
-            self.assertTrue((self.out / "checksums.txt").exists())
+            self.assert_complete_output()
 
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            with self.subTest(signum=signum):
-                cancel_and_retry(signum)
+        for shell_index, shell in enumerate(release_shells(self.env["PATH"])):
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(shell=shell, signum=signum):
+                    cancel_and_retry(shell, shell_index, signum)
+
+    def test_cancellation_during_publication_leaves_no_output_and_retry_succeeds(self):
+        shim_dir = self.write_python_publish_shim("python-pause-shim")
+
+        for shell_index, shell in enumerate(release_shells(self.env["PATH"])):
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(shell=shell, signum=signum):
+                    stem = f"publish-signal-{shell_index}-{signum}"
+                    ready = self.tmp / f"{stem}-ready"
+                    publish_env = {
+                        "PATH": f"{shim_dir}{os.pathsep}{self.env['PATH']}",
+                        "FAKE_PUBLISH_PAUSE": "before",
+                        "FAKE_PUBLISH_READY": str(ready),
+                    }
+                    self.remove_path(self.out)
+                    process = self.cancel_build(shell, signum, publish_env, ready)
+                    self.assertNotEqual(process.returncode, 0)
+                    self.assertFalse(self.out.exists() or self.out.is_symlink())
+                    self.assertEqual([], list(self.tmp.glob(".sum-verify-release.*")))
+                    retry = self.build(shell=shell)
+                    self.assertEqual(retry.returncode, 0, retry.stderr)
+                    self.assert_complete_output()
+
+    def test_cancellation_after_atomic_publish_preserves_complete_output(self):
+        shim_dir = self.write_python_publish_shim("python-after-shim")
+
+        for shell_index, shell in enumerate(release_shells(self.env["PATH"])):
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(shell=shell, signum=signum):
+                    stem = f"after-publish-signal-{shell_index}-{signum}"
+                    ready = self.tmp / f"{stem}-ready"
+                    publish_env = {
+                        "PATH": f"{shim_dir}{os.pathsep}{self.env['PATH']}",
+                        "FAKE_PUBLISH_PAUSE": "after",
+                        "FAKE_PUBLISH_READY": str(ready),
+                    }
+                    self.remove_path(self.out)
+                    process = self.cancel_build(shell, signum, publish_env, ready)
+                    self.assertNotEqual(process.returncode, 0)
+                    self.assert_complete_output()
+                    self.assertEqual([], list(self.tmp.glob(".sum-verify-release.*")))
+
+    def test_competing_destination_at_atomic_publish_fails_closed(self):
+        shim_dir = self.write_python_publish_shim("python-competitor-shim")
+
+        for kind in ("nonempty", "emptydir", "file", "dangling"):
+            with self.subTest(kind=kind):
+                self.remove_path(self.out)
+                missing = self.tmp / f"missing-for-{kind}"
+                publish_env = {
+                    "PATH": f"{shim_dir}{os.pathsep}{self.env['PATH']}",
+                    "FAKE_PUBLISH_COMPETITOR": kind,
+                    "FAKE_PUBLISH_COMPETITOR_DONE": str(self.tmp / f"competitor-{kind}-done"),
+                    "FAKE_COMPETE_OUT": str(self.out),
+                    "FAKE_COMPETE_MISSING": str(missing),
+                }
+                result = self.build(**publish_env)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("already exists", result.stderr)
+                if kind == "nonempty":
+                    self.assertTrue(self.out.is_dir())
+                    self.assertEqual((self.out / "sentinel").read_text(), "sentinel\n")
+                elif kind == "emptydir":
+                    self.assertTrue(self.out.is_dir())
+                    self.assertEqual([], list(self.out.iterdir()))
+                elif kind == "file":
+                    self.assertTrue(self.out.is_file())
+                    self.assertEqual(self.out.read_text(), "sentinel\n")
+                else:
+                    self.assertTrue(self.out.is_symlink())
+                    self.assertEqual(os.readlink(self.out), str(missing))
+                    self.assertFalse(missing.exists())
+                self.assertEqual([], list(self.tmp.glob(".sum-verify-release.*")))
+
+    def test_existing_output_is_refused_before_build(self):
+        self.out.mkdir()
+        (self.out / "sentinel").write_text("sentinel\n")
+        build_log = self.tmp / "builds.log"
+        result = self.build(FAKE_BUILD_LOG=str(build_log))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already exists", result.stderr)
+        self.assertEqual((self.out / "sentinel").read_text(), "sentinel\n")
+        self.assertFalse(build_log.exists())
 
     def test_dangling_output_symlink_is_refused_before_build(self):
         missing = self.tmp / "missing destination"
@@ -256,6 +428,15 @@ exec {shlex.quote(real_cp)} "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("output directory must not be empty", result.stderr)
         self.assertFalse((self.tmp / "dist").exists())
+
+    def test_missing_output_parent_is_refused_before_build(self):
+        out = self.tmp / "missing parent" / "out"
+        build_log = self.tmp / "builds.log"
+        result = self.build(out=out, FAKE_BUILD_LOG=str(build_log))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("output parent directory", result.stderr)
+        self.assertFalse((self.tmp / "missing parent").exists())
+        self.assertFalse(build_log.exists())
 
     def test_last_target_with_dirty_vcs_stamp_is_refused(self):
         target = "sum-verify-linux-amd64"
