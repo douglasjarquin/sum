@@ -70,6 +70,6 @@ Record the actual result and next action in the note.
 Before an intentional reset or handoff under the agent's control, use [Work's controlled checkpoint](../sum-work/SKILL.md#checkpoint-before-a-controlled-handoff).
 Only the task-note owner replaces the task note.
 A bounded helper never edits or replaces the parent's task note.
-It writes confirmed effects, the unfinished next step, and any unsaved-information disclosure to its assigned report, then sends that report pointer to its immediate parent.
+It writes confirmed effects, each uncertain external attempt together with the exact target, recipient, or receipt to check before repeating it, the unfinished next step, and any unsaved-information disclosure to its assigned report, then sends that report pointer to its immediate parent.
 If a controlled checkpoint is missing or incomplete, treat the gap as a recovery limitation and reconcile actual state rather than assuming a crash ran it.
 Use [Finish](../sum-finish/SKILL.md) for final delivery.
