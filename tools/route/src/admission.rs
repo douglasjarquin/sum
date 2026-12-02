@@ -3,9 +3,10 @@
 //! This is local workspace/core coordination only. It is not distributed
 //! cross-machine locking and cannot enforce a provider-side global cap.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,21 @@ pub enum ReservationState {
     Active,
     Uncertain,
     Released,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[serde(default)]
+    pub total: Option<u32>,
+    #[serde(default)]
+    pub per_repository: Option<u32>,
+    #[serde(default)]
+    pub per_pool: Option<u32>,
+    /// Optional explicit checkout occupancy cap. Independent of the always-on
+    /// one-writer-per-canonical-checkout exclusion.
+    #[serde(default)]
+    pub per_checkout: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +57,10 @@ pub struct Reservation {
     pub repository: Option<String>,
     #[serde(default)]
     pub checkout: Option<String>,
+    /// Effective caps frozen at admission. Commit rechecks these persisted
+    /// values; omitted command-line flags can never weaken them.
+    #[serde(default)]
+    pub limits: Limits,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -52,11 +72,14 @@ pub struct Estimate {
     pub unit: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Limits {
-    pub total: Option<u32>,
-    pub per_repository: Option<u32>,
-    pub per_pool: Option<u32>,
+impl Estimate {
+    pub fn valid(&self) -> bool {
+        self.amount.is_finite()
+            && self.amount >= 0.0
+            && !self.unit.is_empty()
+            && self.unit.len() <= 64
+            && !self.unit.chars().any(char::is_control)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -79,18 +102,20 @@ pub struct Store {
 }
 
 struct Lock {
-    path: PathBuf,
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+    _file: File,
 }
 
 impl Store {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
+        if root.as_os_str().is_empty() {
+            return Err("coordination directory is empty".into());
+        }
+        if let Ok(metadata) = fs::symlink_metadata(&root)
+            && metadata.file_type().is_symlink()
+        {
+            return Err("coordination directory must not be a symlink".into());
+        }
         let existed = root.exists();
         fs::create_dir_all(root.join("reservations"))
             .map_err(|e| format!("cannot create coordination directory: {e}"))?;
@@ -98,39 +123,66 @@ impl Store {
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
                 .map_err(|e| format!("cannot protect coordination directory: {e}"))?;
         }
-        let metadata = fs::metadata(&root)
-            .map_err(|e| format!("cannot inspect coordination directory: {e}"))?;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("coordination directory must be private (mode 0700)".into());
-        }
+        fs::set_permissions(root.join("reservations"), fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot protect reservations directory: {e}"))?;
+        validate_private_dir(&root, "coordination directory")?;
+        validate_private_dir(&root.join("reservations"), "reservations directory")?;
         Ok(Store { root })
     }
 
     fn lock(&self) -> Result<Lock, String> {
         let path = self.root.join("lock");
-        for _ in 0..100 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(Lock { path });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if stale_lock(&path) {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(err) => return Err(format!("cannot lock reservations: {err}")),
-            }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("cannot lock reservations: {e}"))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot protect reservation lock: {e}"))?;
+        validate_file_metadata(
+            &file.metadata().map_err(|e| e.to_string())?,
+            "reservation lock",
+        )?;
+        // flock is process-failure safe: process death closes the descriptor and
+        // releases the lock, avoiding stale-lock deletion races entirely.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "cannot lock reservations: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        Err("reservation store is locked".into())
+        Ok(Lock { _file: file })
     }
 
-    pub fn reserve(&self, request: ReserveRequest) -> Result<Reservation, String> {
+    pub fn reserve(&self, mut request: ReserveRequest) -> Result<Reservation, String> {
         validate_identity(&request)?;
+        if request.estimate.as_ref().is_some_and(|e| !e.valid()) {
+            return Err("invalid reservation estimate".into());
+        }
+        if request.limits.per_repository.is_some()
+            && request.repository.as_deref().is_none_or(str::is_empty)
+        {
+            return Err("repository-identity-required".into());
+        }
+        if let Some(checkout) = &request.checkout {
+            let canonical = fs::canonicalize(checkout)
+                .map_err(|_| "checkout-canonicalization-failed".to_string())?;
+            if !canonical.is_dir() {
+                return Err("checkout-canonicalization-failed".into());
+            }
+            request.checkout = Some(canonical.to_string_lossy().into_owned());
+        }
         let _lock = self.lock()?;
         let existing = self.read_all_locked()?;
+        if existing.iter().any(|reservation| {
+            live(reservation)
+                && reservation.task_id == request.task_id
+                && reservation.assignment_id == request.assignment_id
+        }) {
+            return Err("assignment-active".into());
+        }
         if let Some(checkout) = &request.checkout
             && existing.iter().any(|reservation| {
                 live(reservation) && reservation.checkout.as_ref() == Some(checkout)
@@ -138,29 +190,14 @@ impl Store {
         {
             return Err("checkout-writer-active".into());
         }
-        let count = |predicate: &dyn Fn(&Reservation) -> bool| {
-            existing.iter().filter(|r| live(r) && predicate(r)).count() as u32
-        };
-        if request
-            .limits
-            .total
-            .is_some_and(|limit| count(&|_| true) >= limit)
-        {
-            return Err("total-limit-full".into());
-        }
-        if let (Some(limit), Some(repository)) =
-            (request.limits.per_repository, &request.repository)
-            && count(&|r| r.repository.as_ref() == Some(repository)) >= limit
-        {
-            return Err("repository-limit-full".into());
-        }
-        if request
-            .limits
-            .per_pool
-            .is_some_and(|limit| count(&|r| r.pool_key == request.pool_key) >= limit)
-        {
-            return Err("pool-limit-full".into());
-        }
+        check_limits(
+            &existing,
+            None,
+            &request.pool_key,
+            request.repository.as_ref(),
+            request.checkout.as_deref(),
+            &request.limits,
+        )?;
         let now = now();
         let seed = format!(
             "{}|{}|{}|{}|{}",
@@ -185,6 +222,7 @@ impl Store {
             estimate: request.estimate,
             repository: request.repository,
             checkout: request.checkout,
+            limits: request.limits,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -197,7 +235,7 @@ impl Store {
         reservation_id: &str,
         policy_revision: &str,
         template_revision: &str,
-        limits: &Limits,
+        supplied_limits: &Limits,
     ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
@@ -212,42 +250,37 @@ impl Store {
         if reservation.template_revision != template_revision {
             return Err("template-revision-changed".into());
         }
+        for (supplied, persisted, name) in [
+            (supplied_limits.total, reservation.limits.total, "total"),
+            (
+                supplied_limits.per_repository,
+                reservation.limits.per_repository,
+                "repository",
+            ),
+            (
+                supplied_limits.per_pool,
+                reservation.limits.per_pool,
+                "pool",
+            ),
+            (
+                supplied_limits.per_checkout,
+                reservation.limits.per_checkout,
+                "checkout",
+            ),
+        ] {
+            if supplied.is_some() && supplied != persisted {
+                return Err(format!("commit-{name}-limit-mismatch"));
+            }
+        }
         let existing = self.read_all_locked()?;
-        let others: Vec<_> = existing
-            .iter()
-            .filter(|other| other.reservation_id != reservation_id && live(other))
-            .collect();
-        if limits
-            .total
-            .is_some_and(|limit| others.len() as u32 >= limit)
-        {
-            return Err("total-limit-full".into());
-        }
-        if let (Some(limit), Some(repository)) = (limits.per_repository, &reservation.repository)
-            && others
-                .iter()
-                .filter(|r| r.repository.as_ref() == Some(repository))
-                .count() as u32
-                >= limit
-        {
-            return Err("repository-limit-full".into());
-        }
-        if limits.per_pool.is_some_and(|limit| {
-            others
-                .iter()
-                .filter(|r| r.pool_key == reservation.pool_key)
-                .count() as u32
-                >= limit
-        }) {
-            return Err("pool-limit-full".into());
-        }
-        if let Some(checkout) = &reservation.checkout
-            && others
-                .iter()
-                .any(|other| other.checkout.as_ref() == Some(checkout))
-        {
-            return Err("checkout-writer-active".into());
-        }
+        check_limits(
+            &existing,
+            Some(reservation_id),
+            &reservation.pool_key,
+            reservation.repository.as_ref(),
+            reservation.checkout.as_deref(),
+            &reservation.limits,
+        )?;
         reservation.state = ReservationState::Active;
         reservation.updated_at = now();
         self.write_atomic_locked(&reservation)?;
@@ -297,14 +330,18 @@ impl Store {
     }
 
     fn read_locked(&self, id: &str) -> Result<Reservation, String> {
-        if !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if !valid_id(id) {
             return Err("invalid reservation id".into());
         }
-        let bytes = fs::read(self.path(id)).map_err(|_| "reservation-missing".to_string())?;
-        serde_json::from_slice(&bytes).map_err(|_| "reservation-malformed".to_string())
+        let bytes =
+            read_no_follow(&self.path(id)).map_err(|_| "reservation-missing".to_string())?;
+        let reservation: Reservation =
+            serde_json::from_slice(&bytes).map_err(|_| "reservation-malformed".to_string())?;
+        validate_reservation_record(&reservation)?;
+        if reservation.reservation_id != id {
+            return Err("reservation-malformed".into());
+        }
+        Ok(reservation)
     }
 
     fn read_all_locked(&self) -> Result<Vec<Reservation>, String> {
@@ -313,13 +350,26 @@ impl Store {
             .map_err(|e| format!("cannot read reservations: {e}"))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot read reservations: {e}"))?;
-            if entry.path().extension().and_then(|x| x.to_str()) != Some("json") {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|e| format!("cannot inspect reservation: {e}"))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err("reservation-store-malformed".into());
+            }
+            validate_file_metadata(&metadata, "reservation")?;
             let bytes =
-                fs::read(entry.path()).map_err(|e| format!("cannot read reservation: {e}"))?;
+                read_no_follow(&path).map_err(|e| format!("cannot read reservation: {e}"))?;
             let reservation: Reservation = serde_json::from_slice(&bytes)
                 .map_err(|_| "reservation-store-malformed".to_string())?;
+            validate_reservation_record(&reservation)?;
+            if path.file_stem().and_then(|x| x.to_str())
+                != Some(reservation.reservation_id.as_str())
+            {
+                return Err("reservation-store-malformed".into());
+            }
             result.push(reservation);
         }
         result.sort_by(|a, b| a.reservation_id.cmp(&b.reservation_id));
@@ -327,33 +377,97 @@ impl Store {
     }
 
     fn write_atomic_locked(&self, reservation: &Reservation) -> Result<(), String> {
+        if !valid_id(&reservation.reservation_id) {
+            return Err("invalid reservation id".into());
+        }
         let bytes = serde_json::to_vec_pretty(reservation).expect("reservation serializes");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let temporary = self.root.join("reservations").join(format!(
-            ".{}.{}.tmp",
+            ".{}.{}.{}.tmp",
             reservation.reservation_id,
-            std::process::id()
+            std::process::id(),
+            unique
         ));
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-                .map_err(|e| format!("cannot stage reservation: {e}"))?;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("cannot protect reservation: {e}"))?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|e| format!("cannot write reservation: {e}"))?;
+        let write_result = (|| {
+            {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&temporary)
+                    .map_err(|e| format!("cannot stage reservation: {e}"))?;
+                file.write_all(&bytes)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| format!("cannot write reservation: {e}"))?;
+            }
+            fs::rename(&temporary, self.path(&reservation.reservation_id))
+                .map_err(|e| format!("cannot commit reservation write: {e}"))?;
+            if let Ok(dir) = File::open(self.root.join("reservations")) {
+                let _ = dir.sync_all();
+            }
+            let metadata = fs::symlink_metadata(self.path(&reservation.reservation_id))
+                .map_err(|e| format!("cannot inspect reservation: {e}"))?;
+            validate_file_metadata(&metadata, "reservation")?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
-        fs::rename(&temporary, self.path(&reservation.reservation_id))
-            .map_err(|e| format!("cannot commit reservation write: {e}"))?;
-        let metadata = fs::metadata(self.path(&reservation.reservation_id))
-            .map_err(|e| format!("cannot inspect reservation: {e}"))?;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("reservation file permissions are unsafe".into());
-        }
-        Ok(())
+        write_result
     }
+}
+
+fn check_limits(
+    existing: &[Reservation],
+    exclude_id: Option<&str>,
+    pool_key: &str,
+    repository: Option<&String>,
+    checkout: Option<&str>,
+    limits: &Limits,
+) -> Result<(), String> {
+    let live: Vec<_> = existing
+        .iter()
+        .filter(|reservation| {
+            live(reservation) && Some(reservation.reservation_id.as_str()) != exclude_id
+        })
+        .collect();
+    if limits.total.is_some_and(|limit| live.len() as u32 >= limit) {
+        return Err("total-limit-full".into());
+    }
+    if let (Some(limit), Some(repository)) = (limits.per_repository, repository)
+        && live
+            .iter()
+            .filter(|r| r.repository.as_ref() == Some(repository))
+            .count() as u32
+            >= limit
+    {
+        return Err("repository-limit-full".into());
+    }
+    if limits
+        .per_pool
+        .is_some_and(|limit| live.iter().filter(|r| r.pool_key == pool_key).count() as u32 >= limit)
+    {
+        return Err("pool-limit-full".into());
+    }
+    if let (Some(limit), Some(checkout)) = (limits.per_checkout, checkout)
+        && live
+            .iter()
+            .filter(|r| r.checkout.as_deref() == Some(checkout))
+            .count() as u32
+            >= limit
+    {
+        return Err("checkout-limit-full".into());
+    }
+    if let Some(checkout) = checkout
+        && live.iter().any(|r| r.checkout.as_deref() == Some(checkout))
+    {
+        return Err("checkout-writer-active".into());
+    }
+    Ok(())
 }
 
 fn live(reservation: &Reservation) -> bool {
@@ -361,6 +475,14 @@ fn live(reservation: &Reservation) -> bool {
         reservation.state,
         ReservationState::Reserved | ReservationState::Active | ReservationState::Uncertain
     )
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
@@ -377,22 +499,65 @@ fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
             return Err("invalid reservation identity".into());
         }
     }
+    for value in [&request.repository, &request.checkout]
+        .into_iter()
+        .flatten()
+    {
+        if value.len() > 4096 || value.chars().any(char::is_control) {
+            return Err("invalid reservation identity".into());
+        }
+    }
     Ok(())
 }
 
-fn stale_lock(path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<i32>() else {
-        return false;
-    };
-    if pid == std::process::id() as i32 {
-        return false;
+fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> {
+    if reservation.schema != "sum-route-reservation-v1"
+        || !valid_id(&reservation.reservation_id)
+        || reservation.task_id.len() > 512
+        || reservation.assignment_id.len() > 512
+        || reservation.pool_key.len() > 512
+        || reservation.estimate.as_ref().is_some_and(|e| !e.valid())
+    {
+        return Err("reservation-malformed".into());
     }
-    // ponytail: process-existence probing is POSIX-local and enough for this local
-    // workspace lock; a future cross-machine store needs real distributed locking.
-    unsafe { libc::kill(pid, 0) != 0 }
+    Ok(())
+}
+
+fn validate_private_dir(path: &Path, what: &str) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| format!("cannot inspect {what}: {e}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!("{what} must be a real directory"));
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{what} has the wrong owner"));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(format!("{what} must be private (mode 0700)"));
+    }
+    Ok(())
+}
+
+fn validate_file_metadata(metadata: &fs::Metadata, what: &str) -> Result<(), String> {
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{what} has the wrong owner"));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(format!("{what} permissions are unsafe"));
+    }
+    if metadata.nlink() != 1 && what == "reservation lock" {
+        return Err("reservation lock is linked".into());
+    }
+    Ok(())
+}
+
+fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
 }
 
 fn now() -> String {
@@ -406,7 +571,7 @@ fn now() -> String {
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400 + if (5 * doe + 2) / 153 + 3 <= 2 { 1 } else { 0 };
+    let year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let month = mp + if mp < 10 { 3 } else { -9 };
@@ -417,116 +582,4 @@ fn now() -> String {
         day_seconds % 3600 / 60,
         day_seconds % 60
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    fn store() -> (PathBuf, Store) {
-        let root = std::env::temp_dir().join(format!(
-            "sum-route-admission-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        fs::create_dir_all(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let store = Store::new(&root).unwrap();
-        (root, store)
-    }
-
-    fn request(id: &str, pool: &str) -> ReserveRequest {
-        ReserveRequest {
-            task_id: format!("task-{id}"),
-            assignment_id: format!("assignment-{id}"),
-            role: "build".into(),
-            template: "template".into(),
-            pool_key: pool.into(),
-            policy_revision: "policy".into(),
-            template_revision: "template".into(),
-            estimate: Some(Estimate {
-                amount: 1.0,
-                unit: "percent".into(),
-            }),
-            repository: Some("owner/repo".into()),
-            checkout: Some(format!("/checkout/{id}")),
-            limits: Limits {
-                total: Some(2),
-                per_repository: Some(1),
-                per_pool: Some(1),
-            },
-        }
-    }
-
-    #[test]
-    fn limits_one_writer_commit_release_and_uncertain_reconciliation_work() {
-        let (root, store) = store();
-        let first = store.reserve(request("a", "pool")).unwrap();
-        assert_eq!(first.state, ReservationState::Reserved);
-        let mut second = request("b", "pool");
-        second.repository = Some("owner/other".into());
-        let err = store.reserve(second).unwrap_err();
-        assert_eq!(err, "pool-limit-full");
-        let committed = store
-            .commit(
-                &first.reservation_id,
-                "policy",
-                "template",
-                &Limits::default(),
-            )
-            .unwrap();
-        assert_eq!(committed.state, ReservationState::Active);
-        assert!(
-            store
-                .commit(
-                    &first.reservation_id,
-                    "changed",
-                    "template",
-                    &Limits::default()
-                )
-                .is_err()
-        );
-        let uncertain = store.reconcile(&first.reservation_id, "uncertain").unwrap();
-        assert_eq!(uncertain.state, ReservationState::Uncertain);
-        assert!(
-            store.reserve(request("c", "other")).is_err(),
-            "uncertain still counts"
-        );
-        let released = store.reconcile(&first.reservation_id, "settled").unwrap();
-        assert_eq!(released.state, ReservationState::Released);
-        assert_eq!(store.reservations().unwrap().len(), 1);
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn concurrent_reserves_do_not_exceed_pool_limit() {
-        let (root, store) = store();
-        let root = std::sync::Arc::new(root);
-        let mut handles = Vec::new();
-        for index in 0..8 {
-            let root = root.clone();
-            handles.push(std::thread::spawn(move || {
-                let store = Store::new(&*root).unwrap();
-                let mut req = request(&index.to_string(), "pool");
-                req.checkout = Some(format!("/checkout/{index}"));
-                req.limits = Limits {
-                    total: None,
-                    per_repository: None,
-                    per_pool: Some(2),
-                };
-                store.reserve(req).is_ok()
-            }));
-        }
-        let successes = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .filter(|ok| *ok)
-            .count();
-        assert_eq!(successes, 2);
-        assert_eq!(store.reservations().unwrap().len(), 2);
-        let _ = fs::remove_dir_all(&*root);
-    }
 }

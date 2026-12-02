@@ -17,7 +17,7 @@ usage:
   sum-route inspect <template> [--templates-dir DIR]
   sum-route explain --role ROLE [options] [--json]
   sum-route select  --role ROLE [options] [--previous DECISION.json]
-  sum-route reserve --coordination-dir DIR --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --pool-key KEY --policy-revision REV --template-revision REV [limits]
+  sum-route reserve --coordination-dir DIR --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --pool-key KEY --policy-revision REV --template-revision REV [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
   sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [limits]
   sum-route release --coordination-dir DIR --reservation-id ID
   sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
@@ -289,6 +289,9 @@ fn admission_options(raw: &[String]) -> Result<BTreeMap<String, String>, String>
         let Some(value) = raw.get(index + 1) else {
             return Err(format!("{key} needs a value"));
         };
+        if key == "--" || value.starts_with("--") {
+            return Err(format!("unexpected argument {key}"));
+        }
         if options.insert(key.clone(), value.clone()).is_some() {
             return Err(format!("duplicate {key}"));
         }
@@ -309,6 +312,7 @@ fn admission_limits(options: &BTreeMap<String, String>) -> Result<Limits, String
         total: opt_u32(options, "--total-limit")?,
         per_repository: opt_u32(options, "--repository-limit")?,
         per_pool: opt_u32(options, "--pool-limit")?,
+        per_checkout: opt_u32(options, "--checkout-limit")?,
     })
 }
 
@@ -323,9 +327,67 @@ fn admission_store(options: &BTreeMap<String, String>) -> Result<Store, String> 
     Store::new(required(options, "--coordination-dir")?)
 }
 
+fn validate_admission_keys(
+    command: &str,
+    options: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let common = ["--coordination-dir"];
+    let limits = [
+        "--total-limit",
+        "--repository-limit",
+        "--pool-limit",
+        "--checkout-limit",
+    ];
+    let allowed: Vec<&str> = match command {
+        "reserve" => common
+            .iter()
+            .chain(&limits)
+            .copied()
+            .chain([
+                "--task-id",
+                "--assignment-id",
+                "--role",
+                "--template",
+                "--pool-key",
+                "--policy-revision",
+                "--template-revision",
+                "--estimate-amount",
+                "--estimate-unit",
+                "--repository",
+                "--checkout",
+            ])
+            .collect(),
+        "commit" => common
+            .iter()
+            .chain(&limits)
+            .copied()
+            .chain([
+                "--reservation-id",
+                "--policy-revision",
+                "--template-revision",
+            ])
+            .collect(),
+        "release" => common.iter().copied().chain(["--reservation-id"]).collect(),
+        "reconcile" => common
+            .iter()
+            .copied()
+            .chain(["--reservation-id", "--evidence"])
+            .collect(),
+        "reservations" => common.to_vec(),
+        _ => return Err(format!("unknown command {command}")),
+    };
+    for key in options.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unexpected argument {key}"));
+        }
+    }
+    Ok(())
+}
+
 fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
     let command = raw.first().cloned().unwrap_or_default();
     let options = admission_options(&raw[1..])?;
+    validate_admission_keys(&command, &options)?;
     let store = admission_store(&options)?;
     let result = match command.as_str() {
         "reserve" => {
@@ -333,12 +395,18 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 options.get("--estimate-amount"),
                 options.get("--estimate-unit"),
             ) {
-                (Some(amount), Some(unit)) => Some(Estimate {
-                    amount: amount
-                        .parse()
-                        .map_err(|_| "invalid --estimate-amount".to_string())?,
-                    unit: unit.clone(),
-                }),
+                (Some(amount), Some(unit)) => {
+                    let estimate = Estimate {
+                        amount: amount
+                            .parse()
+                            .map_err(|_| "invalid --estimate-amount".to_string())?,
+                        unit: unit.clone(),
+                    };
+                    if !estimate.valid() {
+                        return Err("invalid --estimate-amount".into());
+                    }
+                    Some(estimate)
+                }
                 (None, None) => None,
                 _ => {
                     return Err("--estimate-amount and --estimate-unit must appear together".into());

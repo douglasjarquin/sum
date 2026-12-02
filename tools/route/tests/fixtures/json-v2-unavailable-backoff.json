@@ -1,0 +1,1 @@
+{"schema_version":"v2","outcome":"unavailable","observations":[],"diagnostics":[{"category":"quota_collection_failure","origin":"cache","scope":"refresh","provider":"codex","profile":"default","failure_kind":"transient","retry_at":"2026-09-09T16:00:30Z","message":"cache refresh is temporarily backed off"}]}

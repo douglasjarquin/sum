@@ -1,9 +1,11 @@
 //! Remainder allowance evidence ingestion and conservative applicability.
 //!
-//! This adapter consumes one-shot Remainder JSON. It never reads provider
-//! credentials itself, never treats collection errors as quota truth, and keeps
-//! provider-verified account identity separate from local source context.
+//! The adapter consumes Remainder's tagged JSON v2 envelope and legacy embedded
+//! v1 observations. It never reads provider credentials, never treats collection
+//! errors as quota truth, and keeps provider/account evidence separate from the
+//! launch context approved for a template.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -12,15 +14,17 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use std::collections::BTreeMap;
-
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Number, Value};
 
 use crate::digest;
 
 pub const MAX_EVIDENCE_BYTES: usize = 2 * 1024 * 1024;
 pub const INVOKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A captured observation may be replayed only while it still represents the
+/// current launch environment. Live collection requests a fresher snapshot.
+pub const REPLAY_MAX_AGE_SECONDS: i64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Observation {
@@ -34,17 +38,14 @@ pub struct Observation {
     pub source_at: Option<String>,
     pub freshness: String,
     pub outcome: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub windows: Vec<Window>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub failures: Vec<Failure>,
-    /// Anticipated JSON v2 metadata is preserved without interpretation as
-    /// credential material. The selector only reads bounded semantic keys.
-    #[serde(default)]
-    pub observation_metadata: Option<Value>,
-    #[serde(default)]
-    pub availability_controls: Option<Value>,
-    /// Forward-compatible v2 fields not yet interpreted by this adapter.
+    /// Real JSON v2 metadata attached by envelope index. The embedded v1
+    /// observation remains authoritative for values, timestamps, and outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_metadata: Option<ObservationMetadata>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -72,7 +73,7 @@ pub struct Window {
     pub scope: String,
     #[serde(default)]
     pub unit: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub limits: Vec<Limit>,
     #[serde(default)]
     pub pace: Option<Value>,
@@ -99,24 +100,217 @@ pub struct Limit {
 pub struct Failure {
     pub scope: String,
     pub message: String,
-    /// JSON v2 typed retry deadline, when supplied by Remainder.
     #[serde(default)]
     pub retry_at: Option<String>,
     #[serde(default)]
     pub retry_after: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
-    /// Typed v2 retry detail and future failure metadata.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceBinding {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub reference: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Applicability {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub execution: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pool {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub jointly_limits: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderIdentifier {
+    pub field: String,
+    pub value: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowMetadata {
+    #[serde(default, deserialize_with = "null_default")]
+    pub source_identifiers: Vec<String>,
+    #[serde(default)]
+    pub provider_identifier: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub provider_identifiers: Vec<ProviderIdentifier>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub applicability: Applicability,
+    #[serde(default)]
+    pub pool: Pool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for WindowMetadata {
+    fn default() -> Self {
+        Self {
+            source_identifiers: Vec::new(),
+            provider_identifier: None,
+            provider_identifiers: Vec::new(),
+            category: "unknown".into(),
+            applicability: Applicability::default(),
+            pool: Pool::default(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl Default for Applicability {
+    fn default() -> Self {
+        Self {
+            kind: "unknown".into(),
+            subject: None,
+            execution: "unknown".into(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self {
+            status: "unknown".into(),
+            id: None,
+            jointly_limits: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AvailabilityControls {
+    #[serde(default, deserialize_with = "null_default")]
+    pub source_identifiers: Vec<String>,
+    #[serde(default)]
+    pub applicability: Applicability,
+    #[serde(default = "unknown_control")]
+    pub credits_has_credits: String,
+    #[serde(default = "unknown_control")]
+    pub credits_unlimited: String,
+    #[serde(default = "unknown_control")]
+    pub spend_control_reached: String,
+    #[serde(default = "unknown_control")]
+    pub rate_limit_allowed: String,
+    #[serde(default = "unknown_control")]
+    pub rate_limit_limit_reached: String,
+    #[serde(default)]
+    pub rate_limit_reached_type: Option<String>,
+    #[serde(default = "unknown_control")]
+    pub extra_usage_enabled: String,
+    #[serde(default = "unknown_control")]
+    pub spend_cap_status: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn unknown_control() -> String {
+    "unknown".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservationMetadata {
+    pub provider: String,
+    pub profile: String,
+    pub observed_at: String,
+    #[serde(default)]
+    pub source_binding: SourceBinding,
+    #[serde(default, deserialize_with = "null_default")]
+    pub windows: BTreeMap<String, WindowMetadata>,
+    #[serde(default)]
+    pub availability_controls: Option<AvailabilityControls>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for SourceBinding {
+    fn default() -> Self {
+        Self {
+            status: "unknown".into(),
+            reference: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceDiagnostic {
+    pub category: String,
+    pub origin: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub failure_kind: Option<String>,
+    #[serde(default)]
+    pub retry_at: Option<String>,
+    #[serde(default)]
+    pub provider_retry_at: Option<String>,
+    pub message: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Envelope {
+    schema_version: String,
+    outcome: String,
+    #[serde(default, deserialize_with = "null_default")]
+    observations: Vec<Observation>,
+    #[serde(default, deserialize_with = "null_default")]
+    observation_metadata: Vec<ObservationMetadata>,
+    #[serde(default, deserialize_with = "null_default")]
+    diagnostics: Vec<EvidenceDiagnostic>,
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EvidenceSet {
     pub observations: Vec<Observation>,
-    /// Non-secret parse/collection diagnostics. Malformed entries are unknown,
-    /// never fatal panics and never quota truth.
+    /// Bounded non-secret diagnostic labels for audit output.
     pub diagnostics: Vec<String>,
+    /// Typed non-secret producer diagnostics; messages are retained inside the
+    /// process for debugging but never copied raw into routing decisions.
+    pub typed_diagnostics: Vec<EvidenceDiagnostic>,
+    pub envelope_outcome: Option<String>,
 }
 
 impl EvidenceSet {
@@ -126,26 +320,37 @@ impl EvidenceSet {
             set.diagnostics.push(format!("{label}:evidence-oversized"));
             return set;
         }
-        let value: Value = match serde_json::from_slice(bytes) {
-            Ok(value) => value,
+        let value: Value = match serde_json::from_slice::<StrictJson>(bytes) {
+            Ok(strict) => strict.0,
             Err(_) => {
                 set.diagnostics.push(format!("{label}:evidence-malformed"));
                 return set;
             }
         };
-        let items = if value.get("observations").is_some_and(Value::is_array) {
-            value["observations"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            vec![value]
+        let Some(object) = value.as_object() else {
+            set.diagnostics.push(format!("{label}:evidence-malformed"));
+            return set;
         };
-        for item in items {
-            match parse_observation_value(item) {
-                Ok(observation) => set.observations.push(observation),
-                Err(kind) => set.diagnostics.push(format!("{label}:{kind}")),
+        if object.contains_key("observations") || object.contains_key("diagnostics") {
+            if object.get("schema_version").is_some() || object.contains_key("observation_metadata")
+            {
+                return parse_v2_envelope(value, label);
             }
+            // Legacy multi-observation JSON used by pre-v2 callers. Each entry is
+            // still validated as a complete embedded v1 observation.
+            if let Some(items) = object.get("observations").and_then(Value::as_array) {
+                for item in items.iter().cloned() {
+                    match parse_observation_value(item) {
+                        Ok(observation) => set.observations.push(observation),
+                        Err(kind) => set.diagnostics.push(format!("{label}:{kind}")),
+                    }
+                }
+                return set;
+            }
+        }
+        match parse_observation_value(value) {
+            Ok(observation) => set.observations.push(observation),
+            Err(kind) => set.diagnostics.push(format!("{label}:{kind}")),
         }
         set
     }
@@ -156,24 +361,157 @@ impl EvidenceSet {
             .iter()
             .filter(|observation| observation.provider == provider)
             .collect();
-        found.sort_by(|a, b| b.observed_at.cmp(&a.observed_at));
+        found.sort_by_key(|observation| {
+            std::cmp::Reverse(parse_time(&observation.observed_at).unwrap_or(i64::MIN))
+        });
         found
+    }
+
+    pub fn provider_diagnostics<'a>(
+        &'a self,
+        provider: &str,
+        profile: &str,
+    ) -> Vec<&'a EvidenceDiagnostic> {
+        self.typed_diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.provider.as_deref().is_none_or(|p| p == provider)
+                    && diagnostic.profile.as_deref().is_none_or(|p| p == profile)
+            })
+            .collect()
+    }
+}
+
+fn parse_v2_envelope(value: Value, label: &str) -> EvidenceSet {
+    let mut set = EvidenceSet::default();
+    let envelope: Envelope = match serde_json::from_value(value) {
+        Ok(envelope) => envelope,
+        Err(_) => {
+            set.diagnostics.push(format!("{label}:evidence-malformed"));
+            return set;
+        }
+    };
+    if envelope.schema_version != "v2" {
+        set.diagnostics
+            .push(format!("{label}:evidence-unsupported-schema"));
+        return set;
+    }
+    if !matches!(
+        envelope.outcome.as_str(),
+        "complete" | "partial" | "unavailable"
+    ) {
+        set.diagnostics.push(format!("{label}:evidence-malformed"));
+        return set;
+    }
+    if !envelope.observations.is_empty()
+        && envelope.observation_metadata.len() != envelope.observations.len()
+    {
+        set.diagnostics
+            .push(format!("{label}:evidence-metadata-misaligned"));
+        return set;
+    }
+    for diagnostic in &envelope.diagnostics {
+        if diagnostic.category.len() > 128
+            || diagnostic.origin.len() > 128
+            || diagnostic.message.len() > 4096
+            || diagnostic
+                .retry_at
+                .as_deref()
+                .is_some_and(|time| parse_time(time).is_none())
+            || diagnostic
+                .provider_retry_at
+                .as_deref()
+                .is_some_and(|time| parse_time(time).is_none())
+        {
+            set.diagnostics.push(format!("{label}:evidence-malformed"));
+            return set;
+        }
+        set.diagnostics.push(format!(
+            "{label}:diagnostic:{}",
+            safe_token(&diagnostic.category)
+        ));
+    }
+    set.typed_diagnostics = envelope.diagnostics;
+    set.envelope_outcome = Some(envelope.outcome);
+    let metadata_present = !envelope.observation_metadata.is_empty();
+    for (index, mut observation) in envelope.observations.into_iter().enumerate() {
+        if observation.schema_version != "v1" {
+            set.diagnostics
+                .push(format!("{label}:evidence-unsupported-schema"));
+            continue;
+        }
+        if metadata_present {
+            let metadata = envelope.observation_metadata[index].clone();
+            if metadata.provider != observation.provider
+                || metadata.profile != observation.profile
+                || metadata.observed_at != observation.observed_at
+            {
+                set.diagnostics
+                    .push(format!("{label}:evidence-metadata-misaligned"));
+                continue;
+            }
+            if !valid_source_binding(&metadata.source_binding) {
+                set.diagnostics.push(format!("{label}:evidence-malformed"));
+                continue;
+            }
+            observation.observation_metadata = Some(metadata);
+        }
+        match validate_observation(observation) {
+            Ok(observation) => set.observations.push(observation),
+            Err(kind) => set.diagnostics.push(format!("{label}:{kind}")),
+        }
+    }
+    set
+}
+
+fn valid_source_binding(binding: &SourceBinding) -> bool {
+    match binding.status.as_str() {
+        "unknown" => binding.reference.is_none(),
+        "established" => binding
+            .reference
+            .as_deref()
+            .is_some_and(valid_source_reference),
+        _ => false,
+    }
+}
+
+fn valid_source_reference(reference: &str) -> bool {
+    reference.len() == 69
+        && reference.starts_with("sbv1_")
+        && reference[5..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn safe_token(value: &str) -> String {
+    let bounded: String = value
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    if bounded == value && !bounded.is_empty() {
+        bounded
+    } else {
+        format!(
+            "redacted-{}",
+            digest::short(&digest::bytes(value.as_bytes()))
+        )
     }
 }
 
 fn parse_observation_value(value: Value) -> Result<Observation, &'static str> {
     let observation: Observation =
         serde_json::from_value(value).map_err(|_| "evidence-malformed")?;
-    validate_observation(&observation)
-}
-
-fn validate_observation(observation: &Observation) -> Result<Observation, &'static str> {
-    let schema = observation.schema_version.as_str();
-    if schema != "v1" && schema != "v2" && schema != "remainder-json-v2" {
+    if observation.schema_version != "v1" {
         return Err("evidence-unsupported-schema");
     }
+    validate_observation(observation)
+}
+
+fn validate_observation(observation: Observation) -> Result<Observation, &'static str> {
     if !matches!(observation.provider.as_str(), "codex" | "grok" | "devin")
         || observation.profile.is_empty()
+        || observation.profile.len() > 128
         || observation.observed_at.is_empty()
         || !matches!(
             observation.freshness.as_str(),
@@ -181,33 +519,40 @@ fn validate_observation(observation: &Observation) -> Result<Observation, &'stat
         )
         || !matches!(
             observation.outcome.as_str(),
-            "complete" | "partial" | "stale" | "unavailable" | "error"
+            "complete" | "partial" | "unavailable"
+        )
+        || !matches!(
+            observation.account.binding.as_str(),
+            "verified" | "historical" | "unknown" | "mismatch"
         )
     {
         return Err("evidence-malformed");
     }
-    if !valid_time(&observation.observed_at)
+    if parse_time(&observation.observed_at).is_none()
         || observation
             .source_at
             .as_deref()
-            .is_some_and(|time| !valid_time(time))
+            .is_some_and(|time| parse_time(time).is_none())
     {
         return Err("evidence-malformed");
     }
-    let mut windows = std::collections::BTreeSet::new();
-    let mut limits = std::collections::BTreeSet::new();
+    let mut windows = BTreeSet::new();
+    let mut limits = BTreeSet::new();
     for window in &observation.windows {
-        if window.id.is_empty() || !windows.insert(window.id.clone()) {
+        if window.id.is_empty() || window.id.len() > 256 || !windows.insert(window.id.clone()) {
             return Err("evidence-contradictory");
         }
         for limit in &window.limits {
-            if limit.id.is_empty() || !limits.insert(limit.id.clone()) {
+            if limit.id.is_empty()
+                || limit.id.len() > 256
+                || !limits.insert((window.id.clone(), limit.id.clone()))
+            {
                 return Err("evidence-contradictory");
             }
             if limit
                 .reset_at
                 .as_deref()
-                .is_some_and(|time| !valid_time(time))
+                .is_some_and(|time| parse_time(time).is_none())
             {
                 return Err("evidence-malformed");
             }
@@ -237,15 +582,60 @@ fn validate_observation(observation: &Observation) -> Result<Observation, &'stat
             }
         }
     }
-    Ok(observation.clone())
+    if let Some(metadata) = &observation.observation_metadata {
+        for (window_id, window_metadata) in &metadata.windows {
+            if !observation
+                .windows
+                .iter()
+                .any(|window| &window.id == window_id)
+            {
+                return Err("evidence-metadata-misaligned");
+            }
+            if !valid_control_or_unknown(&window_metadata.applicability.execution)
+                && !matches!(window_metadata.applicability.execution.as_str(), "unknown")
+            {
+                return Err("evidence-malformed");
+            }
+            if !matches!(
+                window_metadata.pool.status.as_str(),
+                "unknown" | "established"
+            ) {
+                return Err("evidence-malformed");
+            }
+        }
+        if let Some(controls) = &metadata.availability_controls {
+            for state in [
+                &controls.credits_has_credits,
+                &controls.credits_unlimited,
+                &controls.spend_control_reached,
+                &controls.rate_limit_allowed,
+                &controls.rate_limit_limit_reached,
+                &controls.extra_usage_enabled,
+                &controls.spend_cap_status,
+            ] {
+                if !valid_control_or_unknown(state) {
+                    return Err("evidence-malformed");
+                }
+            }
+        }
+    }
+    Ok(observation)
+}
+
+fn valid_control_or_unknown(value: &str) -> bool {
+    matches!(value, "true" | "false" | "unknown")
 }
 
 pub fn read_file(path: &Path) -> EvidenceSet {
+    let label = format!(
+        "evidence-file:{}",
+        digest::short(&digest::bytes(path.display().to_string().as_bytes()))
+    );
     match fs::read(path) {
-        Ok(bytes) => EvidenceSet::parse(&bytes, &path.display().to_string()),
+        Ok(bytes) => EvidenceSet::parse(&bytes, &label),
         Err(_) => EvidenceSet {
-            observations: Vec::new(),
-            diagnostics: vec![format!("{}:evidence-unavailable", path.display())],
+            diagnostics: vec![format!("{label}:evidence-unavailable")],
+            ..EvidenceSet::default()
         },
     }
 }
@@ -255,94 +645,48 @@ pub fn merge(sets: impl IntoIterator<Item = EvidenceSet>) -> EvidenceSet {
     for mut set in sets {
         merged.observations.append(&mut set.observations);
         merged.diagnostics.append(&mut set.diagnostics);
+        merged.typed_diagnostics.append(&mut set.typed_diagnostics);
+        if merged.envelope_outcome.is_none() {
+            merged.envelope_outcome = set.envelope_outcome;
+        } else if set.envelope_outcome.is_some() {
+            merged.envelope_outcome = Some("mixed".into());
+        }
     }
     merged
 }
 
 /// Invoke one bounded one-shot Remainder provider observation.
-///
-/// JSON v2 is requested first; an invalid-invocation exit is retried as v1 so
-/// current Remainder releases work before the v2 contract exists. stderr is
-/// deliberately not copied into diagnostics because provider errors can mention
-/// local account or path details.
 pub fn invoke(provider: &str, remainder_bin: &Path) -> EvidenceSet {
     if !matches!(provider, "codex" | "grok" | "devin") {
-        return unavailable(provider, "invalid-provider");
+        return invocation_failure(provider, "invalid-provider");
     }
     match invoke_format(provider, remainder_bin, "json-v2") {
         Ok(set) => set,
         Err(2) => match invoke_format(provider, remainder_bin, "json") {
             Ok(set) => set,
-            Err(fallback) => unavailable(provider, &format!("collection-exit-{fallback}")),
+            Err(fallback) => invocation_failure(provider, &format!("collection-exit-{fallback}")),
         },
-        Err(code) => unavailable(provider, &format!("collection-exit-{code}")),
+        Err(code) => invocation_failure(provider, &format!("collection-exit-{code}")),
     }
 }
 
-fn unavailable(provider: &str, kind: &str) -> EvidenceSet {
+fn invocation_failure(provider: &str, kind: &str) -> EvidenceSet {
     EvidenceSet {
-        observations: vec![Observation {
-            schema_version: "v1".into(),
-            provider: provider.into(),
-            profile: "default".into(),
-            account: AccountIdentity {
-                last_observed: String::new(),
-                binding: "unknown".into(),
-            },
-            source: SourceIdentity {
-                kind: "sum-route".into(),
-                name: "remainder-invocation".into(),
-            },
-            observed_at: now_rfc3339(),
-            source_at: None,
-            freshness: "unknown".into(),
-            outcome: "unavailable".into(),
-            windows: Vec::new(),
-            failures: vec![Failure {
-                scope: "collection".into(),
-                message: kind.into(),
-                retry_at: None,
-                retry_after: None,
-                kind: Some("collection".into()),
-                extra: BTreeMap::new(),
-            }],
-            observation_metadata: None,
-            availability_controls: None,
+        diagnostics: vec![format!("{provider}:{}", safe_token(kind))],
+        typed_diagnostics: vec![EvidenceDiagnostic {
+            category: "quota_collection_failure".into(),
+            origin: "consumer".into(),
+            scope: Some("collection".into()),
+            provider: Some(provider.into()),
+            profile: Some("default".into()),
+            failure_kind: Some("collection".into()),
+            retry_at: None,
+            provider_retry_at: None,
+            message: kind.into(),
             extra: BTreeMap::new(),
         }],
-        diagnostics: vec![format!("{provider}:{kind}")],
+        ..EvidenceSet::default()
     }
-}
-
-fn now_rfc3339() -> String {
-    // Second precision is sufficient for a local collection-failure envelope.
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        day_seconds / 3600,
-        day_seconds % 3600 / 60,
-        day_seconds % 60
-    )
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    // Howard Hinnant's civil calendar conversion.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    (y + if month <= 2 { 1 } else { 0 }, month, day)
 }
 
 fn invoke_format(provider: &str, bin: &Path, format: &str) -> Result<EvidenceSet, i32> {
@@ -370,7 +714,7 @@ fn invoke_format(provider: &str, bin: &Path, format: &str) -> Result<EvidenceSet
         .stdout
         .take()
         .expect("piped stdout")
-        .take(MAX_EVIDENCE_BYTES as u64);
+        .take(MAX_EVIDENCE_BYTES as u64 + 1);
     let mut stderr = child.stderr.take().expect("piped stderr").take(8192);
     let (out_send, out_recv) = mpsc::channel();
     let (err_send, err_recv) = mpsc::channel();
@@ -402,8 +746,6 @@ fn invoke_format(provider: &str, bin: &Path, format: &str) -> Result<EvidenceSet
     let Some(status) = status else {
         return Err(124);
     };
-    // A finished provider can still leave a descendant holding a pipe open.
-    // Do not join those reader threads indefinitely; the deadline stays bounded.
     let stdout = out_recv
         .recv_timeout(Duration::from_millis(100))
         .unwrap_or_default();
@@ -411,33 +753,35 @@ fn invoke_format(provider: &str, bin: &Path, format: &str) -> Result<EvidenceSet
         .recv_timeout(Duration::from_millis(100))
         .unwrap_or_default();
     let code = status.code().unwrap_or(1);
-    if !matches!(code, 0 | 3) {
-        return Err(code);
-    }
-    let mut set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
-    if set.observations.is_empty() {
+    if stdout.len() > MAX_EVIDENCE_BYTES {
         return Err(1);
     }
-    for observation in &mut set.observations {
-        if code == 3 && observation.outcome == "complete" {
-            observation.outcome = "partial".into();
-        }
+    if !matches!(code, 0..=3) {
+        return Err(code);
+    }
+    if code == 2 && stdout.is_empty() {
+        return Err(2);
+    }
+    let set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
+    if set.observations.is_empty() && set.typed_diagnostics.is_empty() {
+        return Err(1);
     }
     Ok(set)
 }
 
-/// Bounded, operator-authored applicability mapping in routing policy.
+/// Bounded, operator-authored applicability and context mapping in policy.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowancePolicy {
     #[serde(default)]
     pub provider: Option<String>,
+    /// Credential context expected by this approved template. Use `default` for
+    /// the harness default, or an exact `sbv1_...` established source binding.
     #[serde(default)]
     pub context: Option<String>,
     #[serde(default)]
     pub product: Option<String>,
-    /// Exact Remainder window IDs known by the operator to apply. This manual
-    /// list is an explicit conservative override, not inferred applicability.
+    /// Exact Remainder window IDs known by the operator to apply.
     #[serde(default)]
     pub windows: Vec<String>,
     #[serde(default)]
@@ -459,30 +803,43 @@ pub enum AllowanceStatus {
     FreshHistoricalBinding,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AllowanceValue {
+    Defined,
+    Zero,
+    Unlimited,
+    Unknown,
+    NotApplicable,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AllowanceAssessment {
     pub provider: String,
+    /// Collection/freshness axis. Value exhaustion never overwrites it.
     pub status: AllowanceStatus,
-    /// Redacted grouping key for the shared allowance pool. Equal values mean
-    /// candidates draw from the same provider/context/account/product pool.
+    /// Quota-value axis for the selected relevant window evidence.
+    pub value: AllowanceValue,
     pub pool_key: Option<String>,
     pub account_binding: String,
+    /// Redacted source identity: an exact opaque sbv1 reference when available,
+    /// otherwise only a digest of the local source identity.
     pub source_context: String,
     pub windows: Vec<String>,
     pub unit: Option<String>,
     pub remaining: Option<f64>,
     pub reset_at: Option<String>,
+    pub observed_at: Option<String>,
     pub pace: Option<String>,
-    /// Uniform-time reserve heuristic in percentage points, when supplied.
-    /// Negative means ahead of uniform pace; it is not burn-rate forecasting.
     pub pace_reserve_percent_points: Option<f64>,
-    /// Positive remaining evidence is present but inside the operator reserve.
-    /// This is not represented as provider zero.
     pub reserve_blocked: bool,
     pub applicability: String,
     pub metadata_keys: Vec<String>,
     pub availability_control_keys: Vec<String>,
     pub failures: Vec<String>,
+    pub diagnostic_categories: Vec<String>,
+    pub retry_at: Option<String>,
+    pub provider_retry_at: Option<String>,
 }
 
 pub fn assess(
@@ -490,7 +847,38 @@ pub fn assess(
     harness: &str,
     policy: Option<&AllowancePolicy>,
     role: &str,
-    require: &std::collections::BTreeSet<String>,
+    require: &BTreeSet<String>,
+) -> AllowanceAssessment {
+    assess_for_launch(evidence, harness, policy, role, require, &[])
+}
+
+pub fn assess_for_launch(
+    evidence: &EvidenceSet,
+    harness: &str,
+    policy: Option<&AllowancePolicy>,
+    role: &str,
+    require: &BTreeSet<String>,
+    launch_env_keys: &[String],
+) -> AllowanceAssessment {
+    assess_at(
+        evidence,
+        harness,
+        policy,
+        role,
+        require,
+        launch_env_keys,
+        unix_now(),
+    )
+}
+
+pub fn assess_at(
+    evidence: &EvidenceSet,
+    harness: &str,
+    policy: Option<&AllowancePolicy>,
+    role: &str,
+    require: &BTreeSet<String>,
+    launch_env_keys: &[String],
+    now: i64,
 ) -> AllowanceAssessment {
     let provider = policy
         .and_then(|p| p.provider.clone())
@@ -502,14 +890,12 @@ pub fn assess(
         evidence.for_provider(&provider)
     };
     let Some(observation) = observations.first().copied() else {
-        return absent_assessment(provider);
+        return absent_assessment(provider, evidence, "default");
     };
+    let context_ok = template_context_matches(&provider, observation, policy, launch_env_keys);
     let mut status = match observation.freshness.as_str() {
         "stale" => AllowanceStatus::Stale,
-        _ if observation.outcome == "stale" => AllowanceStatus::Stale,
-        _ if matches!(observation.outcome.as_str(), "unavailable" | "error") => {
-            AllowanceStatus::Unavailable
-        }
+        _ if matches!(observation.outcome.as_str(), "unavailable") => AllowanceStatus::Unavailable,
         _ if observation.outcome == "partial" => AllowanceStatus::Partial,
         "fresh" if observation.account.binding == "historical" => {
             AllowanceStatus::FreshHistoricalBinding
@@ -517,251 +903,173 @@ pub fn assess(
         "fresh" => AllowanceStatus::Fresh,
         _ => AllowanceStatus::Unknown,
     };
-    let source_context = source_context(observation);
-    let mut windows = relevant_windows(observation, policy, role, require);
+    let observed = parse_time(&observation.observed_at).unwrap_or(i64::MIN);
+    if matches!(
+        status,
+        AllowanceStatus::Fresh | AllowanceStatus::FreshHistoricalBinding | AllowanceStatus::Partial
+    ) && (observed > now + 60 || now.saturating_sub(observed) > REPLAY_MAX_AGE_SECONDS)
+    {
+        status = AllowanceStatus::Stale;
+    }
+    let windows = if context_ok {
+        relevant_windows(observation, policy, role, require)
+    } else {
+        Vec::new()
+    };
+    let mut windows = windows;
     windows.sort_by(|a, b| a.id.cmp(&b.id));
     let window_names = windows.iter().map(|window| window.id.clone()).collect();
-    let mut remaining_states = Vec::new();
-    for window in &windows {
-        if let Some(limit) = window
-            .limits
-            .iter()
-            .find(|limit| limit.field == "remaining")
-        {
-            remaining_states.push((window, limit));
-        }
-    }
-    let mut unit = None;
-    let mut remaining: Option<f64> = None;
-    let mut reset_at = None;
-    if !remaining_states.is_empty() {
-        // ponytail: choose one representative scalar only within one unit. Mixed-unit
-        // evidence still constrains eligibility, but unlike units are never compared.
-        let chosen_unit = if remaining_states.iter().any(|(w, _)| w.unit == "percent") {
-            "percent"
-        } else {
-            remaining_states[0].0.unit.as_str()
-        };
-        let comparable: Vec<_> = remaining_states
-            .iter()
-            .filter(|(window, _)| window.unit == chosen_unit)
-            .collect();
-        unit = Some(chosen_unit.to_string());
-        for (window, limit) in comparable {
-            if let Some(value) = limit.amount.as_ref().and_then(Number::as_f64) {
-                remaining = Some(match remaining {
-                    None => value,
-                    Some(current) => current.min(value),
-                });
-                if reset_at.is_none() {
-                    reset_at = window
-                        .limits
-                        .iter()
-                        .find_map(|limit| limit.reset_at.clone());
-                }
-            }
-        }
-    }
-    let saw_zero = remaining_states.iter().any(|(_, limit)| {
-        limit.state == "zero" || limit.amount.as_ref().and_then(Number::as_f64) == Some(0.0)
-    });
-    let saw_defined = remaining_states
-        .iter()
-        .any(|(_, limit)| matches!(limit.state.as_str(), "defined" | "zero" | "unlimited"));
-    let all_not_applicable = !remaining_states.is_empty()
-        && remaining_states
-            .iter()
-            .all(|(_, limit)| limit.state == "not_applicable");
-    let all_unlimited = !remaining_states.is_empty()
-        && remaining_states
-            .iter()
-            .all(|(_, limit)| limit.state == "unlimited" || limit.state == "not_applicable")
-        && remaining_states
-            .iter()
-            .any(|(_, limit)| limit.state == "unlimited");
-    if saw_zero {
-        status = AllowanceStatus::Zero;
-    } else if all_unlimited {
-        status = AllowanceStatus::Unlimited;
-    } else if all_not_applicable
-        || (!saw_defined
-            && matches!(
-                status,
-                AllowanceStatus::Fresh
-                    | AllowanceStatus::FreshHistoricalBinding
-                    | AllowanceStatus::Partial
-            ))
+    let chosen = choose_constraint(&windows);
+    if matches!(
+        status,
+        AllowanceStatus::Fresh | AllowanceStatus::FreshHistoricalBinding | AllowanceStatus::Partial
+    ) && chosen
+        .and_then(|(_, limit, _)| limit.reset_at.as_deref())
+        .and_then(parse_time)
+        .is_some_and(|reset| reset <= now)
     {
-        status = AllowanceStatus::Unknown;
+        status = AllowanceStatus::Stale;
     }
+    let (unit, remaining, reset_at, pace, pace_reserve) = match chosen {
+        Some((window, limit, value)) => {
+            let pace_value = window.pace.as_ref();
+            (
+                Some(window.unit.clone()).filter(|unit| !unit.is_empty()),
+                value,
+                limit.reset_at.clone(),
+                pace_value
+                    .and_then(|pace| pace.get("status"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                pace_value
+                    .and_then(|pace| pace.get("reserve_percent_points"))
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite()),
+            )
+        }
+        None => (None, None, None, None, None),
+    };
+    let value = constraint_value(&windows, remaining);
     let mut reserve_blocked = false;
-    if let Some(policy) = policy {
+    if matches!(
+        status,
+        AllowanceStatus::Fresh | AllowanceStatus::FreshHistoricalBinding | AllowanceStatus::Partial
+    ) && value == AllowanceValue::Defined
+        && let Some(policy) = policy
+    {
         if let Some(reserve) = policy.reserve_percent
             && unit.as_deref() == Some("percent")
-            && remaining.is_some_and(|value| value <= reserve)
+            && remaining.is_some_and(|amount| amount <= reserve)
         {
             reserve_blocked = true;
         }
         if let Some(reserve) = policy.reserve_amount
             && unit.as_deref() != Some("percent")
-            && remaining.is_some_and(|value| value <= reserve)
+            && remaining.is_some_and(|amount| amount <= reserve)
         {
             reserve_blocked = true;
         }
     }
-    let pace = windows.iter().find_map(|window| {
-        window
-            .pace
-            .as_ref()
-            .and_then(|pace| pace.get("status"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    let pace_reserve_percent_points = windows.iter().find_map(|window| {
-        window
-            .pace
-            .as_ref()
-            .and_then(|pace| pace.get("reserve_percent_points"))
-            .and_then(Value::as_f64)
-    });
-    let mut metadata_keys = windows
-        .iter()
-        .flat_map(|window| {
-            window_metadata(observation, window)
-                .and_then(Value::as_object)
-                .map(|object| object.keys().cloned().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>();
-    if let Some(object) = observation
+    let mut metadata_keys = BTreeSet::new();
+    for window in &windows {
+        if metadata_for_window(observation, window).is_some() {
+            metadata_keys.extend([
+                "category".to_string(),
+                "applicability".to_string(),
+                "pool".to_string(),
+                "provider_identifier".to_string(),
+                "provider_identifiers".to_string(),
+                "source_identifiers".to_string(),
+            ]);
+        }
+    }
+    if observation.observation_metadata.is_some() {
+        metadata_keys.insert("source_binding".into());
+    }
+    let availability_control_keys = observation
         .observation_metadata
         .as_ref()
-        .and_then(Value::as_object)
-    {
-        metadata_keys.extend(object.keys().cloned());
-    }
-    metadata_keys.sort();
-    metadata_keys.dedup();
-    let availability_control_keys = observation
-        .availability_controls
-        .as_ref()
-        .and_then(Value::as_object)
-        .map(|object| object.keys().cloned().collect())
+        .and_then(|metadata| metadata.availability_controls.as_ref())
+        .map(|controls| {
+            [
+                ("credits_has_credits", &controls.credits_has_credits),
+                ("credits_unlimited", &controls.credits_unlimited),
+                ("spend_control_reached", &controls.spend_control_reached),
+                ("rate_limit_allowed", &controls.rate_limit_allowed),
+                (
+                    "rate_limit_limit_reached",
+                    &controls.rate_limit_limit_reached,
+                ),
+                ("extra_usage_enabled", &controls.extra_usage_enabled),
+                ("spend_cap_status", &controls.spend_cap_status),
+            ]
+            .into_iter()
+            .filter(|(_, value)| value.as_str() != "unknown")
+            .map(|(key, _)| key.to_string())
+            .collect()
+        })
         .unwrap_or_default();
-    AllowanceAssessment {
-        pool_key: Some(pool_key(observation, policy, &windows)),
-        provider,
-        status,
-        account_binding: observation.account.binding.clone(),
-        source_context,
-        windows: window_names,
-        unit,
-        remaining,
-        reset_at,
-        pace,
-        pace_reserve_percent_points,
-        reserve_blocked,
-        metadata_keys,
-        availability_control_keys,
-        applicability: if policy.is_some_and(|p| !p.windows.is_empty()) {
-            "manual-explicit".into()
-        } else {
-            "conservative-provider".into()
-        },
-        failures: observation
-            .failures
-            .iter()
-            .map(|failure| format!("{}:{}", failure.scope, sanitize_failure(&failure.message)))
-            .collect(),
-    }
+    let diagnostics = evidence.provider_diagnostics(&provider, &observation.profile);
+    let mut categories: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| safe_token(&diagnostic.category))
+        .collect();
+    categories.sort();
+    categories.dedup();
+    let mut assessment = absent_assessment(provider, evidence, &observation.profile);
+    assessment.status = status;
+    assessment.value = value;
+    assessment.pool_key = Some(pool_key(observation, policy, &windows));
+    assessment.account_binding = observation.account.binding.clone();
+    assessment.source_context = source_context(observation);
+    assessment.windows = window_names;
+    assessment.unit = unit;
+    assessment.remaining = remaining;
+    assessment.reset_at = reset_at;
+    assessment.observed_at = Some(observation.observed_at.clone());
+    assessment.pace = pace;
+    assessment.pace_reserve_percent_points = pace_reserve;
+    assessment.reserve_blocked = reserve_blocked;
+    assessment.metadata_keys = metadata_keys.into_iter().collect();
+    assessment.availability_control_keys = availability_control_keys;
+    assessment.applicability = if !context_ok {
+        "credential-context-unmapped".into()
+    } else if policy.is_some_and(|p| !p.windows.is_empty()) {
+        "manual-explicit".into()
+    } else {
+        "conservative-provider".into()
+    };
+    assessment.failures = observation
+        .failures
+        .iter()
+        .map(|failure| {
+            format!(
+                "{}:{}",
+                safe_token(&failure.scope),
+                sanitize_failure(&failure.message)
+            )
+        })
+        .collect();
+    assessment.diagnostic_categories = categories;
+    assessment
 }
 
-fn valid_time(value: &str) -> bool {
-    fn number(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
-        bytes
-            .get(start..start + len)?
-            .iter()
-            .try_fold(0u32, |acc, byte| {
-                byte.is_ascii_digit()
-                    .then_some(acc * 10 + u32::from(byte - b'0'))
-            })
-    }
-    let bytes = value.as_bytes();
-    if bytes.len() < 20
-        || bytes.get(4) != Some(&b'-')
-        || bytes.get(7) != Some(&b'-')
-        || bytes.get(10) != Some(&b'T')
-        || bytes.get(13) != Some(&b':')
-        || bytes.get(16) != Some(&b':')
-    {
-        return false;
-    }
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
-        number(bytes, 0, 4),
-        number(bytes, 5, 2),
-        number(bytes, 8, 2),
-        number(bytes, 11, 2),
-        number(bytes, 14, 2),
-        number(bytes, 17, 2),
-    ) else {
-        return false;
-    };
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let days = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if year == 0
-        || !(1..=12).contains(&month)
-        || day == 0
-        || day > days[(month - 1) as usize]
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return false;
-    }
-    let mut index = 19;
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        let digits = index;
-        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
-            index += 1;
-        }
-        if index == digits || index - digits > 9 {
-            return false;
-        }
-    }
-    if bytes.get(index) == Some(&b'Z') {
-        return index + 1 == bytes.len();
-    }
-    if !matches!(bytes.get(index), Some(b'+') | Some(b'-')) || bytes.get(index + 3) != Some(&b':') {
-        return false;
-    }
-    let Some(offset_hour) = number(bytes, index + 1, 2) else {
-        return false;
-    };
-    let Some(offset_minute) = number(bytes, index + 4, 2) else {
-        return false;
-    };
-    index += 6;
-    index == bytes.len() && offset_hour <= 23 && offset_minute <= 59
-}
-
-fn absent_assessment(provider: String) -> AllowanceAssessment {
+fn absent_assessment(
+    provider: String,
+    evidence: &EvidenceSet,
+    profile: &str,
+) -> AllowanceAssessment {
+    let diagnostics = evidence.provider_diagnostics(&provider, profile);
+    let mut categories: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| safe_token(&diagnostic.category))
+        .collect();
+    categories.sort();
+    categories.dedup();
     AllowanceAssessment {
         provider,
         status: AllowanceStatus::Unknown,
+        value: AllowanceValue::Unknown,
         pool_key: None,
         account_binding: "unknown".into(),
         source_context: "unknown".into(),
@@ -769,6 +1077,7 @@ fn absent_assessment(provider: String) -> AllowanceAssessment {
         unit: None,
         remaining: None,
         reset_at: None,
+        observed_at: None,
         pace: None,
         pace_reserve_percent_points: None,
         reserve_blocked: false,
@@ -776,12 +1085,128 @@ fn absent_assessment(provider: String) -> AllowanceAssessment {
         metadata_keys: Vec::new(),
         availability_control_keys: Vec::new(),
         failures: Vec::new(),
+        diagnostic_categories: categories,
+        retry_at: diagnostics.iter().find_map(|d| d.retry_at.clone()),
+        provider_retry_at: diagnostics.iter().find_map(|d| d.provider_retry_at.clone()),
     }
 }
 
+fn template_context_matches(
+    provider: &str,
+    observation: &Observation,
+    policy: Option<&AllowancePolicy>,
+    launch_env_keys: &[String],
+) -> bool {
+    let custom_key = match provider {
+        "codex" => "CODEX_HOME",
+        "grok" => "GROK_HOME",
+        _ => "DEVIN_HOME",
+    };
+    let custom_context = launch_env_keys.iter().any(|key| key == custom_key);
+    let expected = policy.and_then(|policy| policy.context.as_deref());
+    match expected {
+        None => !custom_context,
+        Some("default") => !custom_context,
+        Some(reference) if valid_source_reference(reference) => observation
+            .observation_metadata
+            .as_ref()
+            .is_some_and(|metadata| {
+                metadata.source_binding.status == "established"
+                    && metadata.source_binding.reference.as_deref() == Some(reference)
+            }),
+        // Any other non-empty value is an operator-owned label for a custom
+        // credential context. The label is not evidence by itself; it is the
+        // explicit mapping required before a custom-context template may use
+        // provider observations. Exact sbv1 references above remain verifiable.
+        Some(_) => custom_context,
+    }
+}
+
+fn constraint_value(windows: &[&Window], remaining: Option<f64>) -> AllowanceValue {
+    let remaining_limits: Vec<_> = windows
+        .iter()
+        .filter_map(|window| {
+            window
+                .limits
+                .iter()
+                .find(|limit| limit.field == "remaining")
+                .map(|limit| (window, limit))
+        })
+        .collect();
+    if remaining_limits.is_empty() {
+        return AllowanceValue::Unknown;
+    }
+    if remaining_limits.iter().any(|(_, limit)| {
+        limit.state == "zero" || limit.amount.as_ref().and_then(Number::as_f64) == Some(0.0)
+    }) {
+        return AllowanceValue::Zero;
+    }
+    if remaining_limits
+        .iter()
+        .all(|(_, limit)| limit.state == "not_applicable")
+    {
+        return AllowanceValue::NotApplicable;
+    }
+    if remaining_limits
+        .iter()
+        .any(|(_, limit)| limit.state == "unlimited")
+        && remaining_limits
+            .iter()
+            .all(|(_, limit)| matches!(limit.state.as_str(), "unlimited" | "not_applicable"))
+    {
+        return AllowanceValue::Unlimited;
+    }
+    if remaining.is_some() {
+        AllowanceValue::Defined
+    } else {
+        AllowanceValue::Unknown
+    }
+}
+
+fn choose_constraint<'a>(windows: &[&'a Window]) -> Option<(&'a Window, &'a Limit, Option<f64>)> {
+    let mut states = Vec::new();
+    for window in windows {
+        if let Some(limit) = window
+            .limits
+            .iter()
+            .find(|limit| limit.field == "remaining")
+        {
+            states.push((*window, limit));
+        }
+    }
+    if states.is_empty() {
+        return None;
+    }
+    let chosen_unit = if states.iter().any(|(window, _)| window.unit == "percent") {
+        "percent"
+    } else {
+        states[0].0.unit.as_str()
+    };
+    states
+        .into_iter()
+        .filter(|(window, _)| window.unit == chosen_unit)
+        .filter_map(|(window, limit)| {
+            limit
+                .amount
+                .as_ref()
+                .and_then(Number::as_f64)
+                .filter(|value| value.is_finite())
+                .map(|amount| (window, limit, amount))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.id.cmp(&b.0.id)))
+        .map(|(window, limit, amount)| (window, limit, Some(amount)))
+        .or_else(|| {
+            windows.iter().find_map(|window| {
+                window
+                    .limits
+                    .iter()
+                    .find(|limit| limit.field == "remaining")
+                    .map(|limit| (*window, limit, None))
+            })
+        })
+}
+
 fn sanitize_failure(message: &str) -> String {
-    // Failure text is provider-supplied. Keep only its coarse classification in
-    // decisions so credential paths and account details cannot leak into notes.
     let lower = message.to_ascii_lowercase();
     if lower.contains("429") || lower.contains("rate limited") {
         "collection-rate-limited".into()
@@ -797,43 +1222,30 @@ fn sanitize_failure(message: &str) -> String {
 }
 
 fn source_context(observation: &Observation) -> String {
-    if let Some(binding) = metadata_string(
-        observation.observation_metadata.as_ref(),
-        &["sbv1_source_binding", "source_binding"],
-    )
-    .or_else(|| metadata_string(observation.observation_metadata.as_ref(), &["sbv1"]))
+    if let Some(metadata) = &observation.observation_metadata
+        && metadata.source_binding.status == "established"
+        && let Some(reference) = &metadata.source_binding.reference
+        && valid_source_reference(reference)
     {
-        return binding;
+        return reference.clone();
     }
-    format!("{}/{}", observation.source.kind, observation.source.name)
+    format!(
+        "source:{}",
+        digest::short(&digest::bytes(
+            format!("{}\0{}", observation.source.kind, observation.source.name).as_bytes()
+        ))
+    )
 }
 
-fn window_metadata<'a>(observation: &'a Observation, window: &'a Window) -> Option<&'a Value> {
-    if window.metadata.is_some() {
-        return window.metadata.as_ref();
-    }
-    let top = observation.observation_metadata.as_ref()?.as_object()?;
-    for container in ["windows", "per_window", "window_metadata"] {
-        if let Some(found) = top
-            .get(container)
-            .and_then(Value::as_object)
-            .and_then(|windows| windows.get(&window.id))
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn metadata_string(metadata: Option<&Value>, keys: &[&str]) -> Option<String> {
-    let object = metadata?.as_object()?;
-    keys.iter().find_map(|key| {
-        object
-            .get(*key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
+fn metadata_for_window<'a>(
+    observation: &'a Observation,
+    window: &'a Window,
+) -> Option<&'a WindowMetadata> {
+    observation
+        .observation_metadata
+        .as_ref()?
+        .windows
+        .get(&window.id)
 }
 
 fn pool_key(
@@ -847,25 +1259,39 @@ fn pool_key(
             "verified" | "historical"
         ) {
         format!("account:{}", observation.account.last_observed)
+    } else if observation
+        .observation_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.source_binding.status == "established")
+    {
+        format!(
+            "source-binding:{}",
+            observation
+                .observation_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.source_binding.reference.as_deref())
+                .unwrap_or("unknown")
+        )
     } else {
-        format!("source:{}", source_context(observation))
+        "source-context-unestablished".into()
     };
-    let product = policy
-        .and_then(|p| p.product.clone())
-        .or_else(|| {
-            windows.first().and_then(|window| {
-                metadata_string(
-                    window_metadata(observation, window),
-                    &["pool", "product", "raw_identifier"],
-                )
+    let product = policy.and_then(|p| p.product.clone()).or_else(|| {
+        windows.iter().find_map(|window| {
+            metadata_for_window(observation, window).and_then(|metadata| {
+                metadata
+                    .pool
+                    .id
+                    .clone()
+                    .or_else(|| metadata.provider_identifier.clone())
             })
         })
-        .unwrap_or_else(|| "provider-included".into());
-    let context = policy
-        .and_then(|p| p.context.clone())
-        .unwrap_or_else(|| source_context(observation));
-    let raw = format!("{}|{}|{}", observation.provider, principal, context);
-    let raw = format!("{raw}|{product}");
+    });
+    let raw = format!(
+        "{}|{}|{}",
+        observation.provider,
+        principal,
+        product.unwrap_or_else(|| "provider-included".into())
+    );
     format!("pool:{}", digest::short(&digest::bytes(raw.as_bytes())))
 }
 
@@ -873,115 +1299,123 @@ fn relevant_windows<'a>(
     observation: &'a Observation,
     policy: Option<&AllowancePolicy>,
     role: &str,
-    require: &std::collections::BTreeSet<String>,
+    require: &BTreeSet<String>,
 ) -> Vec<&'a Window> {
-    let review = role.contains("review") || require.contains("review");
     observation
         .windows
         .iter()
         .filter(|window| {
+            if is_paid_window(observation, window) {
+                return false;
+            }
             if let Some(policy) = policy
                 && !policy.windows.is_empty()
             {
                 return policy.windows.iter().any(|id| id == &window.id);
             }
-            if is_paid_window(observation, window) {
-                return false;
-            }
-            // v1 has no demonstrated cross-product applicability metadata. Use
-            // only the provider's demonstrated shared included-allowance windows;
-            // exact ACU/product/model meters need v2 metadata or operator windows.
-            let conservative_shared = match observation.provider.as_str() {
-                "codex" => window.scope == "account",
-                "devin" => {
-                    window.scope == "account" && matches!(window.id.as_str(), "daily" | "weekly")
-                }
-                "grok" => {
-                    window.scope == "account" && window.id == "credits" && window.unit == "percent"
-                }
-                _ => false,
-            };
-            let demonstrated_review =
-                review && (window.scope == "code_review" || window.id.starts_with("code_review_"));
-            if !conservative_shared
-                && !demonstrated_review
-                && metadata_string(
-                    window_metadata(observation, window),
-                    &["applicability", "task_types"],
-                )
-                .is_none()
-            {
-                return false;
-            }
-            if window.scope == "code_review" || window.id.starts_with("code_review_") {
-                return review;
-            }
-            if window.scope == "model" && !window.id.starts_with("model_") {
-                return false;
-            }
-            if window.scope == "model" && policy.and_then(|p| p.product.as_ref()).is_none() {
-                // A model meter is irrelevant without explicit v2 or operator applicability.
-                return metadata_string(
-                    window_metadata(observation, window),
-                    &["applicability", "task_types"],
-                )
-                .is_some_and(|value| value.split(',').any(|part| part.trim() == role));
-            }
-            if let Some(applicability) = metadata_string(
-                window_metadata(observation, window),
-                &["applicability", "task_types"],
-            ) {
-                return applicability.split(',').any(|part| {
-                    part.trim() == role || part.trim() == "*" || require.contains(part.trim())
-                });
-            }
-            true
+            demonstrated_applicable(observation, window, policy, role, require)
         })
         .collect()
 }
 
-fn is_paid_window(observation: &Observation, window: &Window) -> bool {
-    let id = window.id.to_ascii_lowercase();
-    window.unit == "credits"
-        || id.contains("prepaid")
-        || id.contains("paid")
-        || metadata_string(window_metadata(observation, window), &["pool", "kind"]).is_some_and(
-            |value| value.contains("paid") || value.contains("credit") || value.contains("metered"),
-        )
-}
-
-/// Deterministic ranking key. Smaller is better. Finite expiring included
-/// allowance deliberately outranks unlimited allowance so use-it-or-lose-it
-/// capacity is consumed first; preference breaks ties at the caller.
-pub fn rank_key(assessment: &AllowanceAssessment) -> (u8, u8, String, i64, u64) {
-    match assessment.status {
-        AllowanceStatus::Fresh | AllowanceStatus::FreshHistoricalBinding => (
-            0,
-            if assessment.remaining.is_some() { 0 } else { 1 },
-            assessment.reset_at.clone().unwrap_or_default(),
-            pace_rank(assessment),
-            inverse_amount(assessment.remaining),
-        ),
-        AllowanceStatus::Partial => (
-            1,
-            0,
-            assessment.reset_at.clone().unwrap_or_default(),
-            0,
-            inverse_amount(assessment.remaining),
-        ),
-        AllowanceStatus::Unlimited => (2, 0, String::new(), 0, inverse_amount(None)),
-        AllowanceStatus::Unknown => (3, 0, String::new(), 0, inverse_amount(None)),
-        AllowanceStatus::Stale => (4, 0, String::new(), 0, inverse_amount(None)),
-        AllowanceStatus::Unavailable => (5, 0, String::new(), 0, inverse_amount(None)),
-        AllowanceStatus::Zero => (6, 0, String::new(), 0, inverse_amount(None)),
+fn demonstrated_applicable(
+    observation: &Observation,
+    window: &Window,
+    policy: Option<&AllowancePolicy>,
+    role: &str,
+    require: &BTreeSet<String>,
+) -> bool {
+    if let Some(metadata) = metadata_for_window(observation, window) {
+        match metadata.applicability.kind.as_str() {
+            "account" => return true,
+            "product" | "feature" => {
+                let Some(subject) = metadata.applicability.subject.as_deref() else {
+                    return false;
+                };
+                return policy.and_then(|p| p.product.as_deref()) == Some(subject)
+                    || subject == role
+                    || require.contains(subject);
+            }
+            _ => {}
+        }
+    }
+    // Conservative included-account allowances demonstrated by the provider's
+    // stable v1 shapes. Model/product meters and review-specific meters require
+    // typed v2 metadata or an operator window list.
+    match observation.provider.as_str() {
+        "codex" => window.scope == "account",
+        "devin" => window.scope == "account" && matches!(window.id.as_str(), "daily" | "weekly"),
+        "grok" => window.scope == "account" && window.id == "credits" && window.unit == "percent",
+        _ => false,
     }
 }
 
+fn is_paid_window(observation: &Observation, window: &Window) -> bool {
+    let id = window.id.to_ascii_lowercase();
+    if window.unit == "credits"
+        || id.contains("prepaid")
+        || id.contains("paid")
+        || id.contains("credit")
+    {
+        return true;
+    }
+    let Some(metadata) = metadata_for_window(observation, window) else {
+        return false;
+    };
+    let mut terms = Vec::new();
+    if let Some(identifier) = &metadata.provider_identifier {
+        terms.push(identifier.as_str());
+    }
+    terms.extend(
+        metadata
+            .provider_identifiers
+            .iter()
+            .map(|id| id.value.as_str()),
+    );
+    terms.iter().any(|value| {
+        let lower = value.to_ascii_lowercase();
+        lower.contains("credit") || lower.contains("paid") || lower.contains("metered")
+    }) || (metadata.category == "balance" && window.unit == "credits")
+}
+
+/// Deterministic ranking key. Smaller is better within one comparable unit.
+/// The unit is exposed so the caller can refuse numeric cross-unit comparison.
+pub fn rank_key(assessment: &AllowanceAssessment) -> (u8, u8, String, String, i64, u64) {
+    let collection = match assessment.status {
+        AllowanceStatus::Fresh | AllowanceStatus::FreshHistoricalBinding => 0,
+        AllowanceStatus::Partial => 1,
+        AllowanceStatus::Unknown => 3,
+        AllowanceStatus::Stale => 4,
+        AllowanceStatus::Unavailable => 5,
+        AllowanceStatus::Zero | AllowanceStatus::Unlimited => 3,
+    };
+    let value = match assessment.value {
+        AllowanceValue::Defined => 0,
+        AllowanceValue::Unlimited => 1,
+        AllowanceValue::Unknown | AllowanceValue::NotApplicable => 2,
+        AllowanceValue::Zero => 3,
+    };
+    let reset = assessment
+        .reset_at
+        .clone()
+        .unwrap_or_else(|| "~missing-reset".into());
+    (
+        collection,
+        value,
+        reset,
+        assessment.unit.clone().unwrap_or_default(),
+        pace_rank(assessment),
+        inverse_amount(assessment.remaining),
+    )
+}
+
 fn pace_rank(assessment: &AllowanceAssessment) -> i64 {
+    // Positive reserve means slower than uniform pace and more unused-at-risk
+    // allowance, so it should sort first under ascending tuple ordering.
     assessment
         .pace_reserve_percent_points
         .filter(|value| value.is_finite())
-        .map(|value| (value * 1000.0) as i64)
+        .map(|value| (-value * 1000.0) as i64)
         .unwrap_or(0)
 }
 
@@ -1005,176 +1439,226 @@ pub fn status_label(status: AllowanceStatus) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
 
-    fn parse_test_observation(json: &str) -> Observation {
-        let set = EvidenceSet::parse(json.as_bytes(), "test");
-        assert!(set.diagnostics.is_empty(), "{:?}", set.diagnostics);
-        set.observations.into_iter().next().unwrap()
-    }
+pub fn format_time(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        day_seconds / 3600,
+        day_seconds % 3600 / 60,
+        day_seconds % 60
+    )
+}
 
-    #[test]
-    fn malformed_contradictory_and_oversized_evidence_become_unknown() {
-        assert!(
-            EvidenceSet::parse(b"not json", "bad")
-                .observations
-                .is_empty()
-        );
-        let bad = br#"{"schema_version":"v1","provider":"codex","profile":"default","account":{"binding":"verified","last_observed":"a"},"source":{"kind":"x","name":"y"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"complete","windows":[{"id":"w","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"zero","amount":4}]}]}"#;
-        assert!(EvidenceSet::parse(bad, "bad").observations.is_empty());
-        let huge = vec![b' '; MAX_EVIDENCE_BYTES + 1];
-        assert!(EvidenceSet::parse(&huge, "huge").observations.is_empty());
-    }
+pub fn current_time() -> String {
+    format_time(unix_now())
+}
 
-    #[test]
-    fn v1_zero_unlimited_and_historical_binding_are_distinct() {
-        let base = r#"{"schema_version":"v1","provider":"devin","profile":"default","account":{"binding":"historical","last_observed":"acct"},"source":{"kind":"native","name":"devin"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"complete","windows":[{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"daily_remaining","field":"remaining","state":"zero","amount":0}]}]}"#;
-        let observation = parse_test_observation(base);
-        let set = EvidenceSet {
-            observations: vec![observation],
-            diagnostics: Vec::new(),
-        };
-        let assessment = assess(&set, "devin", None, "build", &Default::default());
-        assert_eq!(assessment.status, AllowanceStatus::Zero);
-        assert_eq!(assessment.account_binding, "historical");
-        let unlimited = base.replace(r#""state":"zero","amount":0"#, r#""state":"unlimited""#);
-        let unlimited_observation = parse_test_observation(&unlimited);
-        let set = EvidenceSet {
-            observations: vec![unlimited_observation],
-            diagnostics: Vec::new(),
-        };
-        assert_eq!(
-            assess(&set, "devin", None, "build", &Default::default()).status,
-            AllowanceStatus::Unlimited
-        );
+pub fn parse_time(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
     }
-
-    #[test]
-    fn codex_review_meter_is_irrelevant_to_build() {
-        let json = r#"{"schema_version":"v1","provider":"codex","profile":"default","account":{"binding":"verified","last_observed":"acct"},"source":{"kind":"native","name":"codex"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"complete","windows":[{"id":"code_review_five_hour","scope":"code_review","unit":"percent","limits":[{"id":"cr","field":"remaining","state":"zero","amount":0}]}]}"#;
-        let set = EvidenceSet::parse(json.as_bytes(), "test");
-        let build = assess(&set, "codex", None, "build", &Default::default());
-        assert_eq!(build.status, AllowanceStatus::Unknown);
-        let mut require = std::collections::BTreeSet::new();
-        require.insert("review".to_string());
-        let review = assess(&set, "codex", None, "review", &require);
-        assert_eq!(review.status, AllowanceStatus::Zero);
+    fn number(bytes: &[u8], start: usize, len: usize) -> Option<i64> {
+        bytes
+            .get(start..start + len)?
+            .iter()
+            .try_fold(0i64, |acc, byte| {
+                byte.is_ascii_digit()
+                    .then_some(acc * 10 + i64::from(byte - b'0'))
+            })
     }
-
-    #[test]
-    fn grok_unknown_provider_account_still_has_local_pool_context() {
-        let json = r#"{"schema_version":"v1","provider":"grok","profile":"default","account":{"binding":"unknown","last_observed":""},"source":{"kind":"native_file","name":"grok"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"complete","observation_metadata":{"sbv1_source_binding":"sbv1_test"},"windows":[{"id":"credits","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"defined","amount":50}]}]}"#;
-        let set = EvidenceSet::parse(json.as_bytes(), "test");
-        let assessment = assess(&set, "grok", None, "build", &Default::default());
-        assert_eq!(assessment.account_binding, "unknown");
-        assert_eq!(assessment.source_context, "sbv1_test");
-        assert!(assessment.pool_key.unwrap().starts_with("pool:"));
+    let year = number(bytes, 0, 4)?;
+    let month = number(bytes, 5, 2)?;
+    let day = number(bytes, 8, 2)?;
+    let hour = number(bytes, 11, 2)?;
+    let minute = number(bytes, 14, 2)?;
+    let second = number(bytes, 17, 2)?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if year == 0
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > i64::from(days_in_month[(month - 1) as usize])
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
     }
-    #[test]
-    fn v2_metadata_outcome_error_and_retry_detail_are_preserved_conservatively() {
-        let json = r#"{"schema_version":"v2","provider":"codex","profile":"default","account":{"binding":"verified","last_observed":"acct"},"source":{"kind":"native","name":"codex"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"error","observation_metadata":{"sbv1_source_binding":"sbv1_local","windows":{"five_hour":{"pool":"included","applicability":"build","raw_identifier":"primary"}}},"availability_controls":{"fast":true},"windows":[{"id":"five_hour","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"defined","amount":50}]}],"failures":[{"scope":"usage","message":"HTTP 429","retry":{"at":"2026-01-01T00:00:05Z","type":"typed"}}]}"#;
-        let set = EvidenceSet::parse(json.as_bytes(), "test");
-        assert!(set.diagnostics.is_empty(), "{:?}", set.diagnostics);
-        let observation = &set.observations[0];
-        assert_eq!(observation.outcome, "error");
-        assert!(observation.failures[0].extra.contains_key("retry"));
-        let assessment = assess(&set, "codex", None, "build", &Default::default());
-        assert_eq!(assessment.status, AllowanceStatus::Unavailable);
-        assert_eq!(assessment.source_context, "sbv1_local");
-        assert!(
-            assessment
-                .metadata_keys
-                .iter()
-                .any(|key| key == "sbv1_source_binding")
-        );
-        assert_eq!(assessment.availability_control_keys, ["fast"]);
-    }
-    #[test]
-    fn grok_shared_percent_is_included_but_prepaid_credits_and_unknown_product_are_not() {
-        let json = r#"{"schema_version":"v1","provider":"grok","profile":"default","account":{"binding":"unknown","last_observed":""},"source":{"kind":"native","name":"grok"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"complete","windows":[{"id":"credits","scope":"account","unit":"percent","limits":[{"id":"shared","field":"remaining","state":"defined","amount":40}]},{"id":"prepaid","scope":"account","unit":"credits","limits":[{"id":"pre","field":"remaining","state":"zero","amount":0}]},{"id":"product:chat","scope":"product:chat","unit":"percent","limits":[{"id":"prod","field":"remaining","state":"zero","amount":0}]}]}"#;
-        let set = EvidenceSet::parse(json.as_bytes(), "test");
-        let assessment = assess(&set, "grok", None, "build", &Default::default());
-        assert_eq!(assessment.status, AllowanceStatus::Fresh);
-        assert_eq!(assessment.windows, ["credits"]);
-    }
-    #[test]
-    fn invocation_falls_back_from_json_v2_to_current_json_v1_with_exact_bounded_shape() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!(
-            "remainder-fake-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let bin = root.join("remainder");
-        std::fs::write(&bin, r#"#!/bin/sh
-case "$*" in
-  *"--format json-v2"*) exit 2 ;;
-  *"--provider codex --profile default --format json --cache auto --max-age 5s --freshness fresh"*)
-    printf '%s' '{"schema_version":"v1","provider":"codex","profile":"default","account":{"binding":"verified","last_observed":"acct"},"source":{"kind":"fake","name":"test"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"complete","windows":[]}'
-    ;;
-  *) exit 2 ;;
-esac
-"#).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let set = invoke("codex", &bin);
-        assert_eq!(set.observations.len(), 1);
-        assert_eq!(set.observations[0].schema_version, "v1");
-        let _ = std::fs::remove_dir_all(root);
-    }
-    #[test]
-    fn devin_acu_is_not_folded_into_percentage_allowance_without_applicability() {
-        let json = r#"{"schema_version":"v1","provider":"devin","profile":"default","account":{"binding":"verified","last_observed":"acct"},"source":{"kind":"native","name":"devin"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"complete","windows":[{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"daily_remaining","field":"remaining","state":"defined","amount":40}]},{"id":"acu","scope":"account","unit":"acu","limits":[{"id":"acu_remaining","field":"remaining","state":"zero","amount":0}]},{"id":"prompt_credits","scope":"account","unit":"credits","limits":[{"id":"credits_remaining","field":"remaining","state":"zero","amount":0}]}]}"#;
-        let set = EvidenceSet::parse(json.as_bytes(), "test");
-        let assessment = assess(&set, "devin", None, "build", &Default::default());
-        assert_eq!(assessment.status, AllowanceStatus::Fresh);
-        assert_eq!(assessment.windows, ["daily"]);
-    }
-    #[test]
-    fn partial_stale_unavailable_and_unknown_states_remain_distinct() {
-        let base = r#"{"schema_version":"v1","provider":"devin","profile":"default","account":{"binding":"verified","last_observed":"acct"},"source":{"kind":"native","name":"devin"},"observed_at":"2026-01-01T00:00:00Z","freshness":"fresh","outcome":"complete","windows":[{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"defined","amount":40}]}]}"#;
-        for (outcome, freshness, want) in [
-            ("partial", "fresh", AllowanceStatus::Partial),
-            ("complete", "stale", AllowanceStatus::Stale),
-            ("unavailable", "unknown", AllowanceStatus::Unavailable),
-        ] {
-            let json = base
-                .replace(
-                    r#""outcome":"complete""#,
-                    &format!(r#""outcome":"{outcome}""#),
-                )
-                .replace(
-                    r#""freshness":"fresh""#,
-                    &format!(r#""freshness":"{freshness}""#),
-                );
-            let set = EvidenceSet::parse(json.as_bytes(), "test");
-            assert_eq!(
-                assess(&set, "devin", None, "build", &Default::default()).status,
-                want
-            );
+    let mut index = 19;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
         }
-        let unknown = base.replace(r#""state":"defined","amount":40"#, r#""state":"unknown""#);
-        let set = EvidenceSet::parse(unknown.as_bytes(), "test");
-        assert_eq!(
-            assess(&set, "devin", None, "build", &Default::default()).status,
-            AllowanceStatus::Unknown
-        );
+        if index == start || index - start > 9 {
+            return None;
+        }
     }
-    #[test]
-    fn pace_reserve_orders_expiring_allowance_without_becoming_a_balance() {
-        let mut ahead = absent_assessment("devin".into());
-        ahead.status = AllowanceStatus::Fresh;
-        ahead.remaining = Some(50.0);
-        ahead.reset_at = Some("2026-01-02T00:00:00Z".into());
-        ahead.pace_reserve_percent_points = Some(-20.0);
-        let mut behind = ahead.clone();
-        behind.pace_reserve_percent_points = Some(20.0);
-        assert!(rank_key(&ahead) < rank_key(&behind));
-        assert_eq!(ahead.remaining, Some(50.0));
+    let offset = if bytes.get(index) == Some(&b'Z') {
+        index += 1;
+        0
+    } else {
+        let sign = match bytes.get(index) {
+            Some(b'+') => 1,
+            Some(b'-') => -1,
+            _ => return None,
+        };
+        if bytes.get(index + 3) != Some(&b':') {
+            return None;
+        }
+        let offset_hour = number(bytes, index + 1, 2)?;
+        let offset_minute = number(bytes, index + 4, 2)?;
+        if offset_hour > 23 || offset_minute > 59 {
+            return None;
+        }
+        index += 6;
+        sign * (offset_hour * 3600 + offset_minute * 60)
+    };
+    if index != bytes.len() {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let mp = (month + 9).rem_euclid(12);
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// serde_json::Value parsing with duplicate object-member rejection at every
+/// depth. Duplicate keys are contradictory evidence, not last-one-wins input.
+struct StrictJson(Value);
+
+impl<'de> Deserialize<'de> for StrictJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(StrictVisitor).map(StrictJson)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.into()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Deserialize::deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut access: A) -> Result<Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::with_capacity(access.size_hint().unwrap_or(0));
+        while let Some(value) = access.next_element::<StrictJson>()? {
+            values.push(value.0);
+        }
+        if values.len() > 10_000 {
+            return Err(de::Error::custom("evidence array too large"));
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom("duplicate object key"));
+            }
+            let value = access.next_value::<StrictJson>()?.0;
+            object.insert(key, value);
+            if object.len() > 10_000 {
+                return Err(de::Error::custom("evidence object too large"));
+            }
+        }
+        Ok(Value::Object(object))
     }
 }

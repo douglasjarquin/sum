@@ -146,20 +146,36 @@ The permission scanner serializes only canonical recognized modes across that va
 
 ## Allowance evidence and capacity facts
 
-`--remainder-file FILE` accepts pre-captured Remainder JSON v1 or anticipated JSON v2 observations and may be repeated.
+`--remainder-file FILE` accepts pre-captured Remainder output and may be repeated.
+The supported v2 form is exactly the tagged Remainder `schema_version: "v2"` envelope: embedded v1 observations, index-aligned `observation_metadata`, and typed `diagnostics`.
+Legacy standalone or multi-observation v1 input remains readable for existing callers.
+A flat object merely calling itself v2, an unknown schema version, duplicate JSON object keys, mismatched metadata, invalid timestamps, contradictory values, or oversized input becomes unknown evidence with a bounded non-secret diagnostic.
+Go's `null` slice forms for observations, windows, failures, metadata, and diagnostics are accepted as empty lists.
+
 `--remainder-live codex|grok|devin` invokes one bounded one-shot `remainder --provider PROVIDER --profile default --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocess for each repetition.
-The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format as an invalid invocation, so current v1 Remainder works before v2 exists.
+The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2 and empty stdout.
+When exit 1, 2, or 3 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.
 The subprocess is bounded by a ten-second deadline, evidence input is capped at 2 MiB, and stderr is never copied into routing records.
 The helper itself still adds no credential readers, persistent quota daemon, profile discovery, or provider service.
 
-Malformed, oversized, duplicate, or contradictory evidence is unknown evidence for the affected input rather than a panic or fabricated capacity.
-HTTP 403 and 429 collection failures are collection failures only; they are never sign-out proof and never generation-quota proof.
-Provider-verified account binding (`verified` or `historical`) is kept distinct from local source context.
-A Grok observation with unknown provider account identity can still group by its local source context or v2 `sbv1` binding, without inventing an account.
-Pool keys are redacted digests over provider, account or source context, local context, and product meaning, so templates sharing a constrained pool can be admitted under one pool limit without exposing account identifiers.
-Zero, unknown, unlimited, partial, stale, unavailable, fresh, and fresh-with-historical-binding remain distinct in candidate explanations.
-When fresh finite included allowance is available, ranking prefers earlier-expiring suitable allowance before unlimited or unknown capacity so use-it-or-lose-it allowance is not passed over.
-Unknown applicability stays conservative; unlike units are never numerically compared, and estimates or hints stay separate from observed balances.
+The embedded v1 observations remain authoritative for timestamps, units, values, windows, account identity, freshness, and outcome.
+v2 metadata is index-aligned and validated against provider, profile, and observation time before use.
+Established `source_binding.reference` values are opaque `sbv1_...` strings; only equality/inequality is meaningful.
+Applicability execution remains provider-unknown, so a template that overrides a credential-home environment variable requires an explicit operator `allowance.context` mapping before that evidence can be used.
+`default` names the harness default context, while an exact `sbv1_...` value binds to that established source reference.
+Pool keys are redacted digests over provider plus verified/historical account identity or established source binding and product/pool meaning; template names are not pool identity.
+
+Collection/freshness and value state are separate axes.
+Freshness can be fresh, fresh-with-historical-binding, partial, stale, unavailable, or unknown; value can be defined, zero, unlimited, unknown, or not applicable.
+A zero or unlimited reading never overwrites stale or unavailable collection evidence.
+Captured evidence is replayed only while current; observations older than the bounded replay age, future observations, or relevant windows whose reset has passed are stale at decision time.
+Producer diagnostics, retry deadlines, availability-control states, provider identifiers, pool metadata, and additive forward-compatible fields are preserved internally without copying raw provider messages or source paths into decisions.
+
+Paid, prepaid, metered, and credit-family windows are excluded before conservative or manual applicability.
+Positive balances, `availability_controls`, Codex Fast hints, and provider identifiers never create spending permission.
+Manual `allowance.windows` is an explicit operator applicability assertion, not a way to reclassify paid windows as included allowance.
+Finite same-unit included windows are ranked by reset time, positive uniform-pace reserve (unused-at-risk allowance first), and amount only when the eligible candidates are comparable; mixed units fall back to policy preference.
+`quota: "ignore"` always means configured preference order only, including when Remainder evidence exists.
 
 `--facts FILE` accepts normalized observations owned by the quota work; this helper adds no provider readers.
 
@@ -177,20 +193,29 @@ Remainder evidence, when explicitly supplied, supersedes these coarse quota labe
 Automatic launchers may coordinate concurrent admissions with the reservation subcommands:
 
 ```sh
-sum-route reserve --coordination-dir "$PRIVATE/reservations" --task-id TASK --assignment-id ATTEMPT --role build --template TEMPLATE --pool-key POOL --policy-revision REV --template-revision REV --total-limit 4 --repository-limit 1 --pool-limit 1 --checkout "$WORKTREE"
-sum-route commit --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --policy-revision REV --template-revision REV --total-limit 4 --repository-limit 1 --pool-limit 1
+sum-route reserve --coordination-dir "$PRIVATE/reservations" --task-id TASK --assignment-id ATTEMPT --role build --template TEMPLATE --pool-key POOL --policy-revision REV --template-revision REV --total-limit 4 --repository owner/repo --repository-limit 1 --pool-limit 1 --checkout "$WORKTREE" --checkout-limit 1
+sum-route commit --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --policy-revision REV --template-revision REV
 sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV
 sum-route reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence live|settled|failed|uncertain
 sum-route reservations --coordination-dir "$PRIVATE/reservations"
 ```
 
-The coordination directory must be private (`0700`); reservation files are staged and atomically renamed with mode `0600`, protected by a local atomic lock file.
-`reserve` atomically honors total, per-repository, per-pool, and one-live-writer-per-checkout limits and records `reservation_id`, `task_id`, `assignment_id`, `role`, `template`, `pool_key`, policy and template revisions, state, optional explicitly unit-labeled estimate, repository, checkout, and timestamps.
-`commit` rechecks those limits and both revisions before marking a reserved or uncertain attempt active.
+`--repository-limit` requires `--repository` in the same reservation; omitting repository identity is invalid rather than silently skipping that cap.
+Checkout paths must exist and are canonicalized before comparison, so symlink and `.`/`..` aliases cannot duplicate a writer.
+The coordination directory and its reservations directory must be real private owner-owned directories (`0700`); reservation and lock files are private owner-owned files, symlink-free, staged uniquely, synced, atomically renamed, and directory-synced where the platform supports it.
+Cross-process exclusion uses an `flock` lock descriptor rather than deleting stale lock files, so process death releases the lock without a removal race.
+
+`reserve` atomically rejects a duplicate live task/assignment pair and honors total, per-repository, per-pool, explicit per-checkout, and the always-on one-live-writer-per-canonical-checkout exclusion.
+The effective limits are persisted in the reservation record at admission.
+`commit` rechecks those persisted limits and both revisions before marking a reserved or uncertain attempt active.
+Supplying a different non-omitted limit at commit is a mismatch error; omitting limit flags at commit never weakens the stored policy.
+If that recheck fails, leave the reservation counted and reconcile or release it only from explicit evidence after inspecting policy/template input provenance.
 `release` is for a definitive failed launch or settled attempt.
-`reconcile` changes state only from explicit evidence; `uncertain` possibly-live attempts continue to count and never expire merely because time passed.
-This is only local workspace/core coordination for one user and filesystem.
-It is not distributed cross-machine locking, a global provider cap, or a substitute for provider-side enforcement.
+`reconcile uncertain` keeps possibly-live work counted; elapsed time alone never expires a reservation.
+All five subcommands print JSON on success, use exit 0 for success and exit 2 for input/store/admission failure, reject unknown flags and positional arguments, and reject non-finite or negative estimates.
+
+The lock and files are local workspace/core coordination only, not distributed cross-machine locking or provider-side global capping.
+
 
 ## Commands and records
 

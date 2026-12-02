@@ -1,0 +1,225 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn lab() -> (PathBuf, PathBuf) {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "admission-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let coordination = root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(root.join("checkout")).unwrap();
+    (root, coordination)
+}
+
+fn run(args: &[String]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn reserve_args(dir: &Path, checkout: &str, assignment: &str) -> Vec<String> {
+    [
+        "reserve",
+        "--coordination-dir",
+        dir.to_str().unwrap(),
+        "--task-id",
+        "task",
+        "--assignment-id",
+        assignment,
+        "--role",
+        "build",
+        "--template",
+        "template",
+        "--pool-key",
+        "pool",
+        "--policy-revision",
+        "policy",
+        "--template-revision",
+        "template",
+        "--estimate-amount",
+        "1.5",
+        "--estimate-unit",
+        "percent",
+        "--repository",
+        "owner/repo",
+        "--repository-limit",
+        "3",
+        "--pool-limit",
+        "2",
+        "--total-limit",
+        "8",
+        "--checkout",
+        checkout,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+#[test]
+fn lifecycle_json_errors_limits_and_restart_recovery_work() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let bad_flags = vec![
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--wat".into(),
+        "x".into(),
+    ];
+    assert_eq!(run(&bad_flags).0, 2);
+    let mut bad_estimate = reserve_args(&dir, &checkout, "bad-estimate");
+    let pos = bad_estimate.iter().position(|x| x == "1.5").unwrap();
+    bad_estimate[pos] = "NaN".into();
+    assert_eq!(run(&bad_estimate).0, 2);
+
+    let (code, stdout, stderr) = run(&reserve_args(&dir, &checkout, "a"));
+    assert_eq!(code, 0, "{stderr}");
+    let reservation: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let id = reservation["reservation_id"].as_str().unwrap().to_string();
+    assert_eq!(reservation["state"], "reserved");
+    assert_eq!(reservation["limits"]["per_pool"], 2);
+
+    let duplicate = run(&reserve_args(&dir, &checkout, "a"));
+    assert_eq!(duplicate.0, 2);
+    assert!(
+        duplicate.2.contains("assignment-active") || duplicate.2.contains("checkout-writer-active")
+    );
+
+    for (subcommand, extra, want) in [
+        (
+            "commit",
+            vec![
+                "--policy-revision",
+                "policy",
+                "--template-revision",
+                "template",
+                "--pool-limit",
+                "2",
+            ],
+            "active",
+        ),
+        ("reconcile", vec!["--evidence", "uncertain"], "uncertain"),
+        ("reconcile", vec!["--evidence", "settled"], "released"),
+    ] {
+        let mut args = vec![
+            subcommand.into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+            "--reservation-id".into(),
+            id.clone(),
+        ];
+        args.extend(extra.into_iter().map(str::to_string));
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(code, 0, "{subcommand}: {stderr}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["state"],
+            want
+        );
+    }
+    let args = vec![
+        "reservations".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+    ];
+    let (code, stdout, _) = run(&args);
+    assert_eq!(code, 0);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A new process/store observes the same records after restart.
+    assert_eq!(run(&args).0, 0);
+    let release = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+    ];
+    assert_eq!(run(&release).0, 0);
+    let missing = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        "rsv_missing".into(),
+    ];
+    assert_eq!(run(&missing).0, 2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn separate_process_reserve_race_and_canonical_checkout_collision_are_excluded() {
+    let (root, dir) = lab();
+    let real = root.join("checkout");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let first = run(&reserve_args(&dir, real.to_str().unwrap(), "first"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let collided = run(&reserve_args(&dir, alias.to_str().unwrap(), "second"));
+    assert_eq!(collided.0, 2);
+    assert!(
+        collided.2.contains("checkout-writer-active"),
+        "{}",
+        collided.2
+    );
+
+    // Release the collision fixture, then race independent checkouts across
+    // separate OS processes. Exactly the pool cap may be admitted.
+    let id = serde_json::from_str::<serde_json::Value>(&first.1).unwrap()["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let release = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+    ];
+    assert_eq!(run(&release).0, 0);
+    let mut children = Vec::new();
+    for index in 0..8 {
+        let checkout = root.join(format!("race-{index}"));
+        fs::create_dir_all(&checkout).unwrap();
+        children.push(
+            Command::new(env!("CARGO_BIN_EXE_sum-route"))
+                .args(reserve_args(
+                    &dir,
+                    checkout.to_str().unwrap(),
+                    &format!("race-{index}"),
+                ))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    let successes = children
+        .into_iter()
+        .filter_map(|mut child| child.wait().ok().map(|status| status.success()))
+        .filter(|ok| *ok)
+        .count();
+    assert_eq!(successes, 2);
+    let _ = fs::remove_dir_all(root);
+}

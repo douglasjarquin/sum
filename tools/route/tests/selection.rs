@@ -125,7 +125,7 @@ impl Lab {
       "approved": {{"executable": "{devin}", "permission": "permission-mode=dangerous", "launch_digest": "{d0}"}}}},
     "devin-swe21-high": {{"capabilities": ["code"], "quality": 3,
       "approved": {{"executable": "{devin}", "permission": "permission-mode=dangerous", "launch_digest": "{d1}"}}}},
-    "grok-4-7-high-worker": {{"capabilities": ["code"], "quality": 3, "machines": ["studio"],
+    "grok-4-7-high-worker": {{"capabilities": ["code"], "quality": 3, "machines": ["studio"], "allowance": {{"context": "synthetic-grok-home"}},
       "approved": {{"executable": "{grok}", "env_wrapper": "/usr/bin/env", "permission": "permission-mode=bypassPermissions", "launch_digest": "{d2}"}}}},
     "codex-astra-62-med-fast": {{"capabilities": ["review"], "quality": 3,
       "approved": {{"executable": "{codex}", "permission": "ask-for-approval=never,config:approvals_reviewer=user,config:web_search=disabled,sandbox=read-only", "launch_digest": "{d3}"}}}},
@@ -3122,7 +3122,7 @@ fn remainder_fixture(
         "schema_version":"v1","provider":provider,"profile":"default",
         "account":{"binding":binding,"last_observed":account},
         "source":{"kind":"fixture","name":format!("{provider}-context")},
-        "observed_at":"2026-03-08T07:00:00Z","freshness":"fresh","outcome":"complete",
+        "observed_at":sum_route::remainder::current_time(),"freshness":"fresh","outcome":"complete",
         "windows":[{"id":if provider=="devin"{"daily"}else if provider=="grok"{"credits"}else{"weekly"},"scope":"account","unit":"percent","limits":[limit]}]
     }).to_string()
 }
@@ -3147,7 +3147,7 @@ fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct
             "acct",
             state,
             amount,
-            "2026-03-09T00:00:00Z",
+            "2999-03-09T00:00:00Z",
         );
         let grok = remainder_fixture(
             "grok",
@@ -3155,7 +3155,7 @@ fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct
             "",
             "defined",
             Some(50.0),
-            "2026-03-10T00:00:00Z",
+            "2999-03-10T00:00:00Z",
         );
         let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
         assert!(
@@ -3164,7 +3164,12 @@ fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct
             evidence.diagnostics
         );
         let decision = decide_with_evidence(&lab, &policy, &evidence);
-        assert_eq!(decision.template.as_deref(), Some(expected_template));
+        assert_eq!(
+            decision.template.as_deref(),
+            Some(expected_template),
+            "state {state}: {:?}",
+            decision.candidates
+        );
         assert!(
             decision
                 .reasons
@@ -3180,7 +3185,7 @@ fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct
         "acct",
         "defined",
         Some(90.0),
-        "2026-03-09T00:00:00Z",
+        "2999-03-09T00:00:00Z",
     )
     .replace(r#""freshness":"fresh""#, r#""freshness":"stale""#);
     let evidence = evidence_set(&stale);
@@ -3210,7 +3215,7 @@ fn remainder_expiring_included_allowance_and_shared_pool_are_explained() {
         "shared-acct",
         "defined",
         Some(30.0),
-        "2026-03-08T08:00:00Z",
+        "2999-03-08T08:00:00Z",
     );
     let grok = remainder_fixture(
         "grok",
@@ -3218,7 +3223,7 @@ fn remainder_expiring_included_allowance_and_shared_pool_are_explained() {
         "shared-acct",
         "defined",
         Some(80.0),
-        "2026-03-10T00:00:00Z",
+        "2999-03-10T00:00:00Z",
     );
     let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
     let decision = decide_with_evidence(&lab, &policy, &evidence);
@@ -3263,7 +3268,7 @@ fn paid_and_saved_reset_are_separate_explicit_routes_never_inferred() {
         "acct",
         "zero",
         Some(0.0),
-        "2026-03-08T08:00:00Z",
+        "2999-03-08T08:00:00Z",
     );
     let evidence = evidence_set(&devin);
     let decision = decide_with_evidence(&lab, &policy, &evidence);
