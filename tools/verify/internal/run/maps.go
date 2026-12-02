@@ -126,7 +126,7 @@ func loadFeatureMaps(root, indexRelative, ownerRelative string) ([]featureMap, [
 			conditionalCommand := ""
 			if automated {
 				if match := conditionalDriver.FindStringSubmatch(pycompat.Strip(row.Driver)); match != nil {
-					conditionalCommand = match[1]
+					conditionalCommand = strings.ToLower(match[1])
 				}
 			}
 			scenarios = append(scenarios, scenario{

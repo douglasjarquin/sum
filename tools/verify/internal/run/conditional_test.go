@@ -3,6 +3,7 @@ package run
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -36,7 +37,7 @@ func TestConditionalAutomatedScenarioIsNotCreditedWhenCommandUnavailable(t *test
 	t.Setenv("PATH", bin)
 	code := 0
 	execution := &execution{Exit: &code}
-	base := scenario{ID: "feature.case", Driver: "automated", DriverText: "automated when conditional-good is available", ConditionalCommand: "conditional-good"}
+	base := scenario{ID: "feature.case", Driver: "automated", DriverText: "automated when conditional-good is available", ConditionalCommand: strings.ToLower("conditional-good")}
 	s := &session{}
 	rows := s.scenarioResults([]scenario{base}, execution)
 	if rows[0].Status != "pass" {
