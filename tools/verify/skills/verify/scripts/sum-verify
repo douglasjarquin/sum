@@ -4,6 +4,8 @@
 #   sum-verify <command> [arguments]   run the pinned binary
 #   sum-verify pin <version>           pin a released version, then refresh the unchanged stock skill files from it
 #
+# pin exits 0 when the pin and update complete, even when the update only reports that a new adopter has no check yet.
+# pin exits 1 for an invalid version or a lock, download, checksum, or update failure.
 # The pin is sum-verify.lock beside this skill: the version and the SHA-256 of each platform's release binary.
 # SUM_VERIFY_BIN names a binary to run instead. Inside the Sum source tree, with no pin, the tool is built from source.
 set -euo pipefail
@@ -14,7 +16,7 @@ releases="https://github.com/douglasjarquin/sum/releases/download"
 
 fail() {
   echo "sum-verify: $*" >&2
-  exit 2
+  exit 1
 }
 
 sha256_of() {
@@ -38,7 +40,26 @@ if [ "${1:-}" = "pin" ]; then
   sums="$(fetch "$releases/sum-verify-v$version/checksums.txt")" || fail "no checksums published for version $version"
   printf 'version %s\n%s\n' "$version" "$sums" >"$lock"
   echo "sum-verify: pinned $version in ${lock#"$PWD"/}"
-  exec "$0" scaffold --update
+  set +e
+  update_output="$("$0" scaffold --update)"
+  update_status=$?
+  set -e
+  if [ -n "$update_output" ]; then
+    printf '%s\n' "$update_output"
+  fi
+  if [ "$update_status" -ne 0 ]; then
+    update_counts="$(printf '%s\n' "$update_output" | awk '
+      /^problem: / { problems++ }
+      /^problem: no existing check was found/ { missing_checks++ }
+      /^conflict: / { conflicts++ }
+      END { print problems + 0, missing_checks + 0, conflicts + 0 }
+    ')"
+    if [ "$update_status" -eq 1 ] && [ "$update_counts" = "1 1 0" ]; then
+      exit 0
+    fi
+    exit 1
+  fi
+  exit 0
 fi
 
 if [ -n "${SUM_VERIFY_BIN:-}" ]; then

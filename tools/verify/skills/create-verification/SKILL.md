@@ -73,6 +73,11 @@ A previously vendored file the new release no longer ships is reported `would-de
 Re-running the update for the same version writes nothing.
 Inspect and `--inspect` still write nothing and run no target command.
 
+`pin` exits 0 when the pin and update complete, including the new-adopter case where the update's only problem is that no reusable check exists yet.
+That scaffold guidance is printed as follow-up work, not as a pin failure.
+`pin` exits 1 when the version is invalid, the lock cannot be written, the release or checksum cannot be fetched, the downloaded binary does not match the lock, or the update cannot be completed.
+Direct `sum-verify scaffold --update` keeps its own contract: exit 1 when the repository still has no runnable verification entrypoint.
+
 The lifecycle is inspect, then a reviewed onboarding or update PR, then local and CI proof, then a human merge.
 New tasks see the adopted version.
 In-flight tasks keep the `verification_policy` snapshot recorded at prepare.
