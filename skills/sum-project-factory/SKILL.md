@@ -25,7 +25,7 @@ The coordinator does not build, investigate failures, or wait for tests or CI in
 2. Reconcile every outstanding assignment and account for its lane.
    Refresh review, checks, and published evidence for every tracked open PR, including PRs whose board items are hidden or archived.
    Evaluate dated decision deferrals in enrolled task notes using [the decision-deferral contract](../../docs/decision-deferrals.md), surface eligible unresolved questions in the ordinary pass, and suppress only confirmed duplicate presentation of the same occurrence.
-   For each eligible question, record an occurrence-keyed `uncertain` attempt and evidence locator before surfacing it, upgrade that occurrence to `presented` only after confirmed output, and reconcile that locator before retrying after a restart.
+   For each eligible question, record an occurrence-keyed `uncertain` attempt and evidence locator before surfacing it, upgrade that occurrence to `presented` only after confirmed output, settle conclusive non-visibility as occurrence-qualified `absent` evidence before returning to `pending`, and reconcile that locator before retrying after a restart.
    Record each readiness decision or blocker and make confirmed readiness regressions visible on the board.
 3. Admit eligible active work with approved helper launch settings while both the global and repository caps allow it.
    Reserve a lane in the issue's task note before dispatch.

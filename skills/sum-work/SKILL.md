@@ -54,7 +54,7 @@ Resolve its absolute Sum checkout path in a helper brief when the target does no
 Keep question state as open, answered with the actual answer, then applied with evidence; record withdrawal or evidence-based resolution explicitly rather than treating either as application.
 When the user defers a decision, record it in the task note's decision row using [the decision-deferral contract](../../docs/decision-deferrals.md).
 Preserve the user's deferral wording, source, reason, resolved calendar date, timezone, occurrence, and presentation state separately from the answer and application fields.
-When first writing the current schema to a legacy four-column decision table, atomically upgrade the header, separator, and every existing row in one complete note replacement, preserving the four original values and assigning stable IDs before adding deferral fields.
+When first writing the current schema to a legacy four-column decision table, validate the complete `## Decisions` section, then atomically upgrade the header, separator, and every existing row in one complete note replacement, preserving the four original values and assigning stable IDs before adding deferral fields; ambiguous trailing or unbordered rows fail closed without changing the note.
 A deferral instruction is never the substantive answer and never evidence that an answer was applied.
 Never invent user approval.
 

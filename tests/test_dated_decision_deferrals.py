@@ -21,7 +21,7 @@ LEGACY_HEADER = (
     "Question", "Actual answer and source", "Open / answered / applied",
     "Application evidence",
 )
-EVIDENCE_ENTRY = re.compile(r"(?:^|;\s*)O([1-9]\d*)\s+(pending|presented|uncertain):\s*([^;]+)")
+EVIDENCE_ENTRY = re.compile(r"(?:^|;\s*)O([1-9]\d*)\s+(pending|presented|uncertain|absent):\s*([^;]+)")
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,7 @@ class Decision:
     occurrence: int = 0
     presentation: str = "none"
     evidence: str = ""
+    occurrence_raw: str = ""
 
 
 @dataclass(frozen=True)
@@ -52,10 +53,12 @@ class LegacyDecision:
 class DecisionTableScan:
     lines: tuple
     header: tuple
+    heading_index: int
     header_index: int
     row_start: int
     row_end: int
     rows: tuple
+    section_end: int
 
 
 def valid_calendar_date(value):
@@ -75,15 +78,17 @@ def valid_timezone(value):
 
 
 def escape_cell(value):
-    return str(value).replace("\\", "\\\\").replace("|", "\\|")
+    return (str(value).replace("\\", "\\\\").replace("\n", "\\n")
+            .replace("\r", "\\r").replace("|", "\\|"))
 
 
 def unescape_cell(value):
+    escapes = {"\\": "\\", "|": "|", "n": "\n", "r": "\r"}
     recovered = []
     index = 0
     while index < len(value):
-        if value[index] == "\\" and index + 1 < len(value) and value[index + 1] in {"\\", "|"}:
-            recovered.append(value[index + 1])
+        if value[index] == "\\" and index + 1 < len(value) and value[index + 1] in escapes:
+            recovered.append(escapes[value[index + 1]])
             index += 2
         else:
             recovered.append(value[index])
@@ -129,26 +134,28 @@ def render_decisions_note(decisions):
 def render_row(decision):
     values = [decision.decision_id, decision.question, decision.answer, decision.disposition,
               decision.application, decision.instruction, decision.revisit,
-              decision.timezone_name, decision.reason, str(decision.occurrence),
+              decision.timezone_name, decision.reason,
+              decision.occurrence_raw or str(decision.occurrence),
               decision.presentation, decision.evidence]
     return render_table_row(values)
 
 
 def parse_occurrence(value):
     try:
-        return int(value or "0")
-    except ValueError as error:
-        raise ValueError("decision row is corrupt or unreadable") from error
+        return int(value or "0"), ""
+    except ValueError:
+        return 0, value
 
 
 def parse_row(line):
     cells = split_table_line(line)
     if len(cells) != 12:
         raise ValueError("decision row is corrupt or unreadable")
+    occurrence, occurrence_raw = parse_occurrence(cells[9])
     return Decision(decision_id=cells[0], question=cells[1], answer=cells[2], disposition=cells[3],
                     application=cells[4], instruction=cells[5], revisit=cells[6],
-                    timezone_name=cells[7], reason=cells[8], occurrence=parse_occurrence(cells[9]),
-                    presentation=cells[10] or "none", evidence=cells[11])
+                    timezone_name=cells[7], reason=cells[8], occurrence=occurrence,
+                    presentation=cells[10] or "none", evidence=cells[11], occurrence_raw=occurrence_raw)
 
 
 def parse_legacy_row(line):
@@ -163,14 +170,17 @@ def scan_decisions_table(markdown):
     for heading_index, line in enumerate(lines):
         if line.strip() != "## Decisions":
             continue
-        for header_index in range(heading_index + 1, len(lines)):
-            stripped = lines[header_index].strip()
-            if stripped.startswith("## "):
+        section_end = len(lines)
+        for index in range(heading_index + 1, len(lines)):
+            if lines[index].strip().startswith("## "):
+                section_end = index
                 break
+        for header_index in range(heading_index + 1, section_end):
+            stripped = lines[header_index].strip()
             if not stripped.startswith("|"):
                 continue
             header = tuple(split_table_line(lines[header_index]))
-            if header_index + 1 >= len(lines):
+            if header_index + 1 >= section_end:
                 raise ValueError("decision table is corrupt or unreadable")
             delimiter = split_table_line(lines[header_index + 1])
             if len(delimiter) != len(header) or any(not re.fullmatch(r":?-{3,}:?", cell) for cell in delimiter):
@@ -178,16 +188,27 @@ def scan_decisions_table(markdown):
             row_start = header_index + 2
             row_end = row_start
             rows = []
-            while row_end < len(lines) and lines[row_end].strip().startswith("|"):
+            while row_end < section_end and lines[row_end].strip().startswith("|"):
                 rows.append(lines[row_end])
                 row_end += 1
-            return DecisionTableScan(lines=tuple(lines), header=header, header_index=header_index,
-                                     row_start=row_start, row_end=row_end, rows=tuple(rows))
+            return DecisionTableScan(lines=tuple(lines), header=header, heading_index=heading_index,
+                                     header_index=header_index, row_start=row_start, row_end=row_end,
+                                     rows=tuple(rows), section_end=section_end)
     raise ValueError("decision table is corrupt or unreadable")
+
+
+def validate_complete_decisions_section(scan):
+    for line in scan.lines[scan.heading_index + 1:scan.header_index]:
+        if line.strip() and "|" in line:
+            raise ValueError("decision table is corrupt or unreadable")
+    for line in scan.lines[scan.row_end:scan.section_end]:
+        if line.strip():
+            raise ValueError("decision table is corrupt or unreadable")
 
 
 def migrate_decisions_table(markdown):
     scan = scan_decisions_table(markdown)
+    validate_complete_decisions_section(scan)
     if scan.header == CURRENT_HEADER:
         for row in scan.rows:
             parse_row(row)
@@ -271,6 +292,11 @@ def confirmed(decision, evidence):
     return confirm_presentation(begin_presentation(decision, evidence), evidence)
 
 
+def replace_evidence_entry(evidence, old_entry, new_entry):
+    entries = [entry.strip() for entry in evidence.split(";")]
+    return "; ".join(new_entry if entry == old_entry else entry for entry in entries)
+
+
 def reconcile_uncertain(decision, evidence_outcomes):
     if decision.presentation != "uncertain":
         return decision
@@ -281,7 +307,14 @@ def reconcile_uncertain(decision, evidence_outcomes):
         if evidence_outcomes.get(locator) == "visible":
             return confirm_presentation(decision, locator)
     if all(evidence_outcomes.get(locator) == "absent" for locator in attempts):
-        return replace(decision, presentation="pending")
+        evidence = decision.evidence
+        for locator in attempts:
+            evidence = replace_evidence_entry(
+                evidence,
+                occurrence_entry(decision, "uncertain", locator),
+                occurrence_entry(decision, "absent", locator),
+            )
+        return replace(decision, presentation="pending", evidence=evidence)
     return decision
 
 
@@ -292,12 +325,14 @@ def defects(decision):
         return ["corrupt-disposition"]
     if decision.presentation not in PRESENTATIONS:
         return ["corrupt-presentation-state"]
-    dated = any((decision.revisit, decision.timezone_name,
-                 decision.occurrence, decision.presentation not in {"", "none"}))
+    dated = any((decision.revisit, decision.timezone_name, decision.occurrence,
+                 decision.occurrence_raw, decision.presentation not in {"", "none"}))
     if not dated:
         return []
     found = []
-    if decision.occurrence < 1:
+    if decision.occurrence_raw:
+        found.append("malformed-occurrence")
+    elif decision.occurrence < 1:
         found.append("corrupt-occurrence")
     if decision.presentation == "none":
         found.append("corrupt-occurrence-presentation")
@@ -360,7 +395,7 @@ def evaluate(decisions, instant):
 def redate(decision, instruction, revisit, timezone_name, reason):
     return replace(decision, instruction=instruction, revisit=revisit,
                    timezone_name=timezone_name, reason=reason,
-                   occurrence=decision.occurrence + 1, presentation="pending")
+                   occurrence=decision.occurrence + 1, presentation="pending", occurrence_raw="")
 
 
 def at(year, month, day, hour=0, minute=0):
@@ -451,16 +486,23 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         events = []
         prepared = begin_presentation(decision, locator)
         persisted = render_decisions_note([prepared])
-        events.append("persisted-uncertain-before-output")
-        events.append("visible-output")
-        events.append("crash-before-presented-write")
-        self.assertEqual(events, [
-            "persisted-uncertain-before-output", "visible-output", "crash-before-presented-write",
-        ])
 
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
             note_path.write_text(persisted)
+
+            def emit_visible_output():
+                on_disk = parse_decisions(note_path.read_text())[0]
+                self.assertEqual(on_disk.presentation, "uncertain")
+                self.assertIn(f"O1 uncertain: {locator}", on_disk.evidence)
+                events.append("verified-persisted-uncertain-before-output")
+                events.append("visible-output")
+
+            emit_visible_output()
+            events.append("crash-before-presented-write")
+            self.assertEqual(events, [
+                "verified-persisted-uncertain-before-output", "visible-output", "crash-before-presented-write",
+            ])
             reloaded = parse_decisions(note_path.read_text())[0]
         self.assertEqual(reloaded.presentation, "uncertain")
         self.assertIn(f"O1 uncertain: {locator}", reloaded.evidence)
@@ -486,8 +528,37 @@ class DatedDecisionDeferralTest(unittest.TestCase):
 
         not_shown = reconcile_uncertain(reloaded, {locator: "absent"})
         self.assertEqual(not_shown.presentation, "pending")
+        self.assertIn(f"O1 absent: {locator}", not_shown.evidence)
+        self.assertNotIn(f"O1 uncertain: {locator}", not_shown.evidence)
         retry = evaluate(parse_decisions(render_decisions_note([not_shown])), at(2026, 3, 10, 4))
         self.assertEqual(retry["reminders"], [not_shown])
+
+    def test_absent_reconciled_attempt_is_settled_before_later_interrupted_retry(self):
+        first_locator = "pass-first-interrupted"
+        second_locator = "pass-second-interrupted"
+        first = begin_presentation(self.decision(), first_locator)
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(render_decisions_note([first]))
+            interrupted_first = parse_decisions(note_path.read_text())[0]
+            settled = reconcile_uncertain(interrupted_first, {first_locator: "absent"})
+            self.assertEqual(settled.presentation, "pending")
+            self.assertIn(f"O1 absent: {first_locator}", settled.evidence)
+            self.assertNotIn(f"O1 uncertain: {first_locator}", settled.evidence)
+
+            note_path.write_text(render_decisions_note([settled]))
+            settled_reload = parse_decisions(note_path.read_text())[0]
+            retry = begin_presentation(settled_reload, second_locator)
+            note_path.write_text(render_decisions_note([retry]))
+            interrupted_second = parse_decisions(note_path.read_text())[0]
+            self.assertEqual(interrupted_second.presentation, "uncertain")
+
+            recovered = reconcile_uncertain(interrupted_second, {second_locator: "absent"})
+            self.assertEqual(recovered.presentation, "pending")
+            self.assertIn(f"O1 absent: {second_locator}", recovered.evidence)
+            self.assertEqual(occurrence_evidence(recovered, "uncertain"), [])
+            unresolved = evaluate([recovered], at(2026, 3, 10, 4))
+            self.assertEqual(unresolved["reminders"], [recovered])
 
     def test_redating_creates_new_occurrence_and_renewed_eligibility(self):
         old = confirmed(self.decision(), "first pass")
@@ -543,6 +614,33 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(result["application_work"], [answered])
         self.assertEqual(result["attention"], [(answered, ["missing-timezone"])])
         self.assertEqual(result["reminders"], [])
+
+    def test_malformed_occurrence_preserves_application_work_and_sibling_rows_after_reload(self):
+        malformed = replace(
+            self.decision(answer="user: yes, ship it", disposition="answered"),
+            occurrence=0,
+            occurrence_raw="one",
+        )
+        valid = self.decision(decision_id="D2", question="Expose an API?")
+        persisted = render_decisions_note([malformed, valid])
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(persisted)
+            reloaded = parse_decisions(note_path.read_text())
+        self.assertEqual(len(reloaded), 2)
+        malformed_reload, valid_reload = reloaded
+        self.assertEqual(malformed_reload.occurrence_raw, "one")
+        self.assertEqual(malformed_reload.question, "Ship the migration?")
+        self.assertEqual(malformed_reload.answer, "user: yes, ship it")
+        self.assertEqual(malformed_reload.disposition, "answered")
+        self.assertEqual(malformed_reload.application, "")
+        self.assertEqual(valid_reload, valid)
+
+        result = evaluate(reloaded, at(2026, 3, 20, 4))
+        self.assertEqual(result["application_work"], [malformed_reload])
+        self.assertEqual(result["attention"], [(malformed_reload, ["malformed-occurrence"])])
+        self.assertEqual(result["pending_inventory"], [valid_reload])
+        self.assertEqual(result["reminders"], [valid_reload])
 
     def test_deferral_instruction_is_not_answer_or_application(self):
         decision = self.decision()
@@ -619,6 +717,18 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(reloaded.reason, tricky)
         self.assertEqual(reloaded, decision)
 
+    def test_multiline_and_control_character_wording_survives_persisted_round_trip(self):
+        wording = 'user: "revisit Monday.\nUse alpha | beta with a \\ literal.\rFinish together."'
+        decision = self.decision(instruction=wording)
+        persisted = render_decisions_note([decision])
+        self.assertEqual(sum(1 for line in persisted.splitlines() if line.startswith("| D1 |")), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(persisted)
+            reloaded = parse_decisions(note_path.read_text())[0]
+        self.assertEqual(reloaded.instruction, wording)
+        self.assertEqual(reloaded, decision)
+
     def legacy_note(self, rows):
         return "\n".join([
             "# Task", "", "## Decisions", "",
@@ -674,6 +784,31 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("| Question | Actual answer and source | Open / answered / applied |", mixed)
         with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
             migrate_decisions_table(mixed)
+
+    def test_legacy_migration_refuses_blank_line_separated_row_without_changing_bytes(self):
+        original = self.legacy_note([
+            "| Ship migration? | user: yes, ship it | answered |  |",
+            "",
+            "| Ask operations? |  | open |  |",
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "task.md"
+            path.write_text(original)
+            with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
+                migrate_note_file(path)
+            self.assertEqual(path.read_text(), original)
+
+    def test_legacy_migration_refuses_unbordered_row_without_changing_bytes(self):
+        original = self.legacy_note([
+            "| Ship migration? | user: yes, ship it | answered |  |",
+            "Ask operations? |  | open |  |",
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "task.md"
+            path.write_text(original)
+            with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
+                migrate_note_file(path)
+            self.assertEqual(path.read_text(), original)
 
     def test_arriving_date_has_no_authority_or_completion_effect(self):
         decision = self.decision()

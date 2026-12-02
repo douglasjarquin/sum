@@ -9,7 +9,7 @@ The change is instruction and contract work: it adds no runtime service, schedul
 ## Automated contract evidence
 
 `python3 -m unittest tests.test_dated_decision_deferrals` exercises a deterministic reference evaluation over synthetic decision rows, including row and whole-table render/parse round trips that simulate restart from the task note.
-It covers stable decision identity, preservation of question/answer/disposition/application facts, timezone-controlled calendar eligibility, DST spring-forward and both `01:30` fall-back folds, future versus due visibility, occurrence re-dating, interruption-safe presentation reconciliation, current-occurrence presentation evidence, duplicate suppression after confirmed presentation, continued inventory visibility, independent decisions, answered application work, terminal dispositions, invalid or missing timezone/date data, corrupt presentation state, escaped pipes in verbatim wording, atomic legacy-table migration, and the empty authority-effect set.
+It covers stable decision identity, preservation of question/answer/disposition/application facts, timezone-controlled calendar eligibility, DST spring-forward and both `01:30` fall-back folds, future versus due visibility, occurrence re-dating, interruption-safe presentation reconciliation, settled absent-attempt evidence, current-occurrence presentation evidence, duplicate suppression after confirmed presentation, continued inventory visibility, independent decisions, answered application work, terminal dispositions, invalid or missing timezone/date data, malformed occurrence cells, corrupt presentation state, escaped pipes and multiline wording, atomic legacy-table migration, and the empty authority-effect set.
 Static assertions bind that contract to `docs/decision-deferrals.md`, `templates/task.md`, Work, Resume, factory operations, the feature map, and this acceptance surface.
 These are executable contract checks, not proof that an authenticated agent followed the instructions.
 
@@ -26,20 +26,22 @@ After a simulated crash, the row is parsed back from the persisted Markdown rath
 The reloaded row produces no duplicate reminder while it remains uncertain, and it remains in the pending-decision inventory.
 When the named pass evidence is inconclusive, reconciliation preserves `uncertain` and still emits no repeated reminder.
 When the named pass evidence confirms visibility, reconciliation records `O1 presented: pass-2026-03-09T050000Z` for the same occurrence; after another serialize/reload cycle, repeated evaluations produce no duplicate reminder while the open decision remains in the pending inventory.
-When the named evidence conclusively establishes non-visibility, reconciliation returns the occurrence to `pending` so a later pass may present it as new work rather than as a duplicate.
+When the named evidence conclusively establishes non-visibility, reconciliation replaces that attempt's uncertain evidence with an occurrence-qualified `absent` entry and returns the occurrence to `pending` so a later pass may present it as new work rather than as a duplicate.
+A persisted two-attempt reload proves that the first settled locator can be unavailable while a second interrupted attempt is reconciled conclusively absent and cleanly returns to pending.
 A due row marked `presented` with blank evidence or evidence qualified only to an older occurrence becomes attention-required reconciliation work instead of being silently suppressed.
 Re-dating that decision to `2026-03-12` increments its occurrence from `1` to `2`, resets presentation to pending, retains the occurrence-qualified `O1` evidence, and makes it newly eligible only on the later local calendar date.
 A spring-forward evaluation at `2026-03-08T07:30:00Z`, a UTC fall-back evaluation at `2026-11-01T05:30:00Z`, and local `2026-11-01T01:30` evaluations with both `fold=0` and `fold=1` all use only the local calendar date and require no exact wall-clock interpretation.
 
 The migration fixture starts with a legacy four-column decision table containing two rows: one open row and one answered row without application evidence.
-The migrator validates the complete table, constructs one replacement containing the twelve-column header, separator, and both expanded rows, assigns stable `D1` and `D2` IDs in row order, and atomically replaces the note.
+The migrator validates the complete `## Decisions` section, constructs one replacement containing the twelve-column header, separator, and both expanded rows, assigns stable `D1` and `D2` IDs in row order, and atomically replaces the note.
 After reopening the migrated note, both rows preserve their exact question, answer/source, disposition, and application-evidence values; the answered row appears in application work while the open row remains in pending inventory.
-A malformed legacy row or a mixed-width table raises a corruption error before replacement, leaving the original note unchanged.
-Escaped pipes and backslashes are rendered with Markdown escapes and parsed back exactly, so user wording such as `choose alpha | beta` survives the row round trip verbatim.
+A malformed legacy row, mixed-width table, blank-line-separated trailing row, or unbordered row raises a corruption error before replacement, leaving the original bytes unchanged.
+Escaped pipes, backslashes, newlines, and carriage returns are rendered with Markdown escapes and parsed back exactly, so user wording such as `choose alpha | beta` and multiline instructions survive persisted restart round trips verbatim.
 
 Rows with `2026-02-30`, an empty timezone, an invalid IANA timezone, or an unknown presentation state are returned as attention-required records.
 Their original fields are unchanged, none becomes due, and none is manufactured into an answered, applied, withdrawn, or resolved decision.
 An `answered` row without application evidence appears in application work rather than answer reminders, including when malformed deferral metadata also produces an attention item.
+A persisted answered row with malformed `Deferral occurrence` text preserves its raw occurrence value and application facts, produces a row-level malformed-occurrence attention item, and does not prevent evaluation of a valid sibling row.
 `applied`, `withdrawn`, and `resolved` rows do not resurface merely because their dates are in the past.
 
 ## Authenticated live qualification

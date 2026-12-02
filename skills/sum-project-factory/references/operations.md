@@ -91,7 +91,7 @@ Persist small note updates with [Work's atomic note replacement](../../sum-work/
 Keep reviews and command output beside the task note, outside the disposable worktree.
 The note is a record of identity and intent. Read live GitHub state for board status, PR state, policy and hosted CI.
 Record and evaluate dated decision deferrals in that note according to [the decision-deferral contract](../../../docs/decision-deferrals.md); the pass may surface an eligible question, but the date itself never answers it or authorizes an effect.
-Before that visible surface, atomically record the occurrence-keyed `uncertain` attempt and evidence locator, upgrade only confirmed output to `presented`, and reconcile any persisted uncertain locator before retrying.
+Before that visible surface, atomically record the occurrence-keyed `uncertain` attempt and evidence locator, upgrade only confirmed output to `presented`, settle conclusive non-visibility as occurrence-qualified `absent` evidence before returning to `pending`, and reconcile any persisted uncertain locator before retrying.
 
 The coordinator reserves capacity for one active assignment at a time per issue.
 Build, review, and repair occupy one global lane and one lane in their repository.
