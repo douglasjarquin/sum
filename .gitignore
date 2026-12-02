@@ -38,3 +38,6 @@ web/dist/
 web/.astro/
 web/test-results/
 web/playwright-report/
+
+# Rust build output for the optional bounded-judgment helper.
+tools/judge/target/

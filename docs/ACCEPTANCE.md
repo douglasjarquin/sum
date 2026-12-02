@@ -30,6 +30,13 @@ Do not restart the user's shared core or mutate foreign terminals.
 All authenticated native rows remain unrun in the API development conversation because it has no HC_TERMINAL_ID.
 This gap does not authorize a custom transport; issue Phase 1 permits implementation with the limitation explicit.
 
+## Bounded judgment helper
+
+The optional helper documented in [Bounded judgments](judgments.md) is not required by any native acceptance row above.
+A row must never require Rust, Cargo, Jev, or `TYPESAFE_API_KEY` to demonstrate ordinary native Work, Review, Finish, or Resume.
+If a future change wires the helper into an authenticated workflow, qualify disabled, unapproved, key-absent, abstained, fallback, revoked, stale, cancelled, and deadline-expired behavior with the real caller before claiming that integration.
+Loopback fixtures prove the helper boundary; they do not prove live TypeSafe behavior or production latency/cost.
+
 ## Review and PR evidence acceptance
 
 Use the final candidate in at least two available harness/skill-stack combinations, recording which combinations actually ran.

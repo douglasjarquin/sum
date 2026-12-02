@@ -45,6 +45,14 @@ class InstructionPackageTest(unittest.TestCase):
                 path = target.split("#", 1)[0]
                 self.assertTrue((document.parent / path).exists(), (document, target))
 
+    def test_native_procedures_do_not_require_bounded_judgment_helper(self):
+        self.assertTrue((ROOT / "tools/judge/Cargo.toml").is_file())
+        self.assertTrue((ROOT / "docs/judgments.md").is_file())
+        for name in ("sum-work", "sum-review", "sum-finish", "sum-resume"):
+            text = (ROOT / "skills" / name / "SKILL.md").read_text()
+            for token in ("tools/judge", "sum-judge", "TYPESAFE_API_KEY"):
+                self.assertNotIn(token, text, (name, token))
+
     def test_factory_recovery_uses_shared_work_procedures(self):
         factory = ROOT / "skills/sum-project-factory/references/operations.md"
         finish = ROOT / "skills/sum-finish/SKILL.md"

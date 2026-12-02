@@ -8,6 +8,11 @@ unset GOROOT
 # -count=1: these tests drive the binary built from tools/verify, which the Go test cache does not track.
 (cd tests/portable && python3 ../../scripts/fixture_git_env.py -- go test -count=1 ./...)
 python3 scripts/fixture_git_env.py -- python3 -m unittest discover -s tests -p 'test_*.py'
+if command -v cargo >/dev/null 2>&1; then
+  cargo test --manifest-path tools/judge/Cargo.toml
+else
+  echo "cargo not found; skipping optional tools/judge Rust tests" >&2
+fi
 aube -C web install --frozen-lockfile
 aube -C web run check
 aube -C web run test:unit

@@ -12,3 +12,18 @@ for module in tools/verify tests/portable; do
   fi
   (cd "$module" && go vet ./...)
 done
+
+if command -v cargo >/dev/null 2>&1; then
+  if cargo fmt --version >/dev/null 2>&1; then
+    cargo fmt --manifest-path tools/judge/Cargo.toml -- --check
+  else
+    echo "rustfmt not found; skipping optional tools/judge formatting check" >&2
+  fi
+  if cargo clippy --version >/dev/null 2>&1; then
+    cargo clippy --manifest-path tools/judge/Cargo.toml --all-targets -- -D warnings
+  else
+    echo "clippy not found; skipping optional tools/judge lint" >&2
+  fi
+else
+  echo "cargo not found; skipping optional tools/judge Rust lint" >&2
+fi
