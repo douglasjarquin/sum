@@ -676,6 +676,56 @@ func TestRunnerReportsRequiredEvidence(t *testing.T) {
 	}
 }
 
+func TestRunnerRecordsConditionalAutomatedLaneAvailability(t *testing.T) {
+	v := newVerifyLab(t)
+	repo := v.rawRepo("cli", filepath.Join(v.stop, "conditional-lane"))
+	if code, _, stderr := v.scaffold(repo, "--write"); code != 0 {
+		t.Fatal(stderr)
+	}
+	v.fill(repo, "cli")
+	relative := seededMap(t, repo)
+	feature := strings.TrimSuffix(filepath.Base(relative), ".md")
+	scenario := feature + ".conditional"
+	mapPath := filepath.Join(repo, filepath.FromSlash(relative))
+	mustWrite(t, mapPath, addScenarioRow(t, readFile(t, mapPath),
+		"| `"+scenario+"` | Rust fixture passes | automated when cargo is available: cargo test | unit output |"))
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "conditional automated lane")
+	head := git(t, repo, "rev-parse", "HEAD")
+	cargo := filepath.Join(v.stop, "bin", "cargo")
+	writeCargo := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(cargo, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rowStatus := func(record map[string]any) (string, string) {
+		t.Helper()
+		for _, item := range asSlice(record["scenarios"]) {
+			row := asMap(item)
+			if asString(row["id"]) == scenario {
+				return asString(row["status"]), asString(row["reason"])
+			}
+		}
+		t.Fatalf("scenario %s missing from verification record: %v", scenario, record["scenarios"])
+		return "", ""
+	}
+
+	writeCargo("#!/bin/sh\nexit 127\n")
+	_, record, stderr := v.runner(repo, "--base", head)
+	status, reason := rowStatus(record)
+	if status != "not-run" || !strings.Contains(reason, "cargo") {
+		t.Fatalf("cargo shim failing: status=%q reason=%q stderr=%s", status, reason, stderr)
+	}
+
+	writeCargo("#!/bin/sh\nprintf 'cargo 1.88.0\\n'\n")
+	_, record, stderr = v.runner(repo, "--base", head)
+	status, _ = rowStatus(record)
+	if status != "pass" {
+		t.Fatalf("cargo shim succeeding: status=%q stderr=%s record=%v", status, stderr, record["scenarios"])
+	}
+}
+
 func TestRunnerFlagsAgentsMdAsPolicyChange(t *testing.T) {
 	v := newVerifyLab(t)
 	repo := v.rawRepo("cli", filepath.Join(v.stop, "agents-policy"))

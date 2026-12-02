@@ -303,3 +303,105 @@ fn missing_or_out_of_range_probability_shape_is_malformed() {
         FailureKind::MalformedResponse
     );
 }
+
+#[test]
+fn endpoint_validation_rejects_userinfo_and_prefix_lookalikes_before_egress() {
+    for endpoint in [
+        "https://api.typesafe.example.evil/v1/systemone",
+        "http://127.0.0.1.evil.test/v1/systemone",
+        "http://127.0.0.1@evil.test/v1/systemone",
+        "https://user@api.typesafe.ai/v1/systemone",
+    ] {
+        let (env, _, _) = counting_env(Some("tsk_endpoint_shape"), endpoint.to_string());
+        let jev = JevAnswerer::with_env_reader(env);
+        let native =
+            ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("small")]);
+        let engine = JudgmentEngine::new(vec![Box::new(jev), Box::new(native)]);
+        let request = jev_then_native_request();
+        let result = engine.judge(&request, &CancellationToken::new());
+        assert_eq!(result.outcome, Outcome::Answered, "{endpoint}");
+        assert_eq!(result.source, ResultSource::Native, "{endpoint}");
+        assert_eq!(
+            result.attempts[0].failure.as_ref().unwrap().kind,
+            FailureKind::Unavailable,
+            "{endpoint}"
+        );
+    }
+}
+
+fn spawn_redirect(target: String) -> (String, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind redirect loopback");
+    let address = listener.local_addr().expect("redirect address");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let thread_hits = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            thread_hits.fetch_add(1, Ordering::Relaxed);
+            let mut buffer = [0u8; 8192];
+            let _ = std::io::Read::read(&mut stream, &mut buffer);
+            let body = "";
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://{address}/v1/systemone"), hits)
+}
+
+#[test]
+fn loopback_redirect_to_another_host_is_not_followed() {
+    let canary = "tsk_redirect_canary";
+    let target = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let (redirect, redirect_hits) = spawn_redirect(target.url.clone());
+    let (env, _, _) = counting_env(Some(canary), redirect);
+    let jev = JevAnswerer::with_env_reader(env);
+    let native = ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("small")]);
+    let engine = JudgmentEngine::new(vec![Box::new(jev), Box::new(native)]);
+    let request = jev_then_native_request();
+    let result = engine.judge(&request, &CancellationToken::new());
+    assert_eq!(result.outcome, Outcome::Answered);
+    assert_eq!(result.source, ResultSource::Native);
+    assert_eq!(redirect_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(target.request_count(), 0);
+}
+
+fn run_cli(input: &[u8]) -> std::process::Output {
+    let binary = env!("CARGO_BIN_EXE_sum-judge");
+    let mut child = Command::new(binary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sum-judge");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input)
+        .expect("write input");
+    child.wait_with_output().expect("wait for sum-judge")
+}
+
+#[test]
+fn cli_reports_typed_input_envelope_for_undecodable_json() {
+    let output = run_cli(b"not json");
+    assert!(!output.status.success());
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(stdout["error"], json!("invalid_request"));
+    assert_eq!(stdout["failure"]["kind"], json!("invalid_request"));
+    assert!(stdout.get("outcome").is_none());
+}
+
+#[test]
+fn cli_reports_standard_result_shape_for_decodable_but_invalid_requests() {
+    let output = run_cli(br#"{"use_id":"tags","request_id":"","question_id":"q","question_version":1,"question":"q?","facts":{},"allowed_answers":["yes"],"abstention_value":"uncertain","policy":{"enabled":true,"approved":true,"allowed_answerers":["native"],"fallback_order":["native"],"permitted_data_categories":["task"],"qualified_capabilities":[]},"deadline_ms":1000,"task_revision":1,"policy_revision":1,"eligible_answers":["yes"]}"#);
+    assert!(!output.status.success());
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
+    assert_eq!(stdout["outcome"], json!("failed"));
+    assert_eq!(stdout["source"], json!("policy"));
+    assert_eq!(stdout["failure"]["kind"], json!("invalid_request"));
+    assert!(stdout.get("request_id").is_some());
+    assert!(stdout.get("extra_usage").is_some());
+}

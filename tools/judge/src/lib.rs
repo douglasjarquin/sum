@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 pub mod engine;
 pub mod jev;
 
-pub use engine::{judgment_batch, CancellationToken, Deadline, JudgmentEngine, SharedBudget};
+pub use engine::{
+    judgment_batch, BatchJudgment, CancellationToken, Deadline, JudgmentEngine, SharedBudget,
+};
 pub use jev::{JevAnswerer, NativeAnswerer, ProviderAnswerer};
 
 pub const MAX_FACTS: usize = 16;
@@ -166,11 +168,49 @@ impl From<AnswererKind> for ResultSource {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug)]
 pub enum Fact {
     Plain(Value),
     Categorized { category: String, value: Value },
+}
+
+impl Serialize for Fact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Fact::Plain(value) => value.serialize(serializer),
+            Fact::Categorized { category, value } => serde_json::json!({
+                "category": category,
+                "value": value,
+            })
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Fact {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object() else {
+            return Ok(Fact::Plain(value));
+        };
+        let wrapper_keys = object.contains_key("category") || object.contains_key("value");
+        if !wrapper_keys {
+            return Ok(Fact::Plain(value));
+        }
+        if object.len() == 2 {
+            if let (Some(Value::String(category)), Some(fact_value)) =
+                (object.get("category"), object.get("value"))
+            {
+                return Ok(Fact::Categorized {
+                    category: category.clone(),
+                    value: fact_value.clone(),
+                });
+            }
+        }
+        Err(serde::de::Error::custom(
+            "fact objects containing `category` or `value` must be exactly the categorized wrapper shape",
+        ))
+    }
 }
 
 impl Fact {
@@ -312,13 +352,29 @@ pub struct JudgmentResult {
     pub extra_usage: ExtraUsage,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum InputErrorEnvelope {
+    InvalidRequest { failure: FailureDetail },
+}
+
+impl InputErrorEnvelope {
+    pub fn invalid_request(detail: impl AsRef<str>) -> Self {
+        Self::InvalidRequest {
+            failure: FailureDetail::new(FailureKind::InvalidRequest, detail),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ApplicationAuthority {
     pub task_revision: u64,
     pub policy_revision: u64,
     pub revoked: bool,
     pub cancelled: bool,
     pub eligible_answers: BTreeSet<String>,
+    /// The caller-owned monotonic deadline supplied to the judgment that produced the result.
+    pub deadline: Deadline,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -547,33 +603,155 @@ fn value_depth(value: &Value, depth: usize) -> usize {
 }
 
 pub fn validate_result(result: &JudgmentResult) -> bool {
-    let attempts_valid = result.attempts.len() <= MAX_ATTEMPTS
-        && result.attempts.iter().all(|attempt| match attempt.outcome {
-            Outcome::Answered | Outcome::Abstained => attempt.failure.is_none(),
-            Outcome::Failed => attempt.failure.is_some(),
-        });
-    if !attempts_valid {
+    let mut errors = Vec::new();
+    valid_id(&result.request_id, "result request_id", &mut errors);
+    valid_id(&result.question_id, "result question_id", &mut errors);
+    if result.question_version == 0 || result.deadline_ms == 0 || result.deadline_ms > 30_000 {
         return false;
     }
+    if !errors.is_empty() || result.attempts.len() > MAX_ATTEMPTS {
+        return false;
+    }
+    let detail_valid = |failure: &FailureDetail| {
+        failure.detail.len() <= 240 && !failure.detail.chars().any(char::is_control)
+    };
+    let usage_valid = |usage: &ExtraUsage| match usage {
+        ExtraUsage::Unknown => true,
+        ExtraUsage::Observed { fields } => {
+            fields.len() <= 16
+                && fields.iter().all(|(name, value)| {
+                    !name.is_empty()
+                        && name.len() <= MAX_ID_BYTES
+                        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+                        && serde_json::to_vec(value)
+                            .map(|bytes| bytes.len() <= 1024)
+                            .unwrap_or(false)
+                        && value_depth(value, 0) <= 5
+                })
+        }
+    };
+    let attempts_valid = result.attempts.iter().all(|attempt| {
+        usage_valid(&attempt.extra_usage)
+            && match attempt.outcome {
+                Outcome::Answered | Outcome::Abstained => attempt.failure.is_none(),
+                Outcome::Failed => attempt.failure.as_ref().is_some_and(detail_valid),
+            }
+    });
+    if !attempts_valid || !usage_valid(&result.extra_usage) {
+        return false;
+    }
+    if let Some(failure) = &result.failure {
+        if !detail_valid(failure) {
+            return false;
+        }
+    }
+    if let Some(answer) = &result.answer {
+        let mut answer_errors = Vec::new();
+        valid_answer(answer, "result answer", &mut answer_errors);
+        if !answer_errors.is_empty() {
+            return false;
+        }
+    }
+    let terminal_consistent = |source: ResultSource, outcome: Outcome| {
+        result.attempts.last().is_some_and(|attempt| {
+            Some(attempt.source) == answerer_kind_for_source(source) && attempt.outcome == outcome
+        })
+    };
     match result.outcome {
         Outcome::Answered => {
             result.answer.is_some()
                 && result.failure.is_none()
-                && matches!(
-                    result.source,
-                    ResultSource::Jev | ResultSource::Native | ResultSource::Provider
-                )
+                && answerer_kind_for_source(result.source).is_some()
+                && terminal_consistent(result.source, Outcome::Answered)
         }
         Outcome::Abstained => {
             result.answer.is_none()
                 && result.failure.is_none()
-                && matches!(
-                    result.source,
-                    ResultSource::Jev | ResultSource::Native | ResultSource::Provider
-                )
+                && answerer_kind_for_source(result.source).is_some()
+                && terminal_consistent(result.source, Outcome::Abstained)
         }
         Outcome::Failed => result.answer.is_none() && result.failure.is_some(),
     }
+}
+
+fn answerer_kind_for_source(source: ResultSource) -> Option<AnswererKind> {
+    match source {
+        ResultSource::Jev => Some(AnswererKind::Jev),
+        ResultSource::Native => Some(AnswererKind::Native),
+        ResultSource::Provider => Some(AnswererKind::Provider),
+        ResultSource::Policy | ResultSource::Caller => None,
+    }
+}
+
+pub(crate) fn preflight_denial(request: &JudgmentRequest) -> Option<FailureDetail> {
+    if !request.policy.enabled {
+        return Some(FailureDetail::new(
+            FailureKind::Disabled,
+            "this use is disabled by policy",
+        ));
+    }
+    if !request.policy.approved {
+        return Some(FailureDetail::new(
+            FailureKind::Unapproved,
+            "this use is not approved by policy",
+        ));
+    }
+    if let Some(category) = request
+        .facts
+        .values()
+        .map(|fact| fact.category())
+        .find(|category| !request.policy.permitted_data_categories.contains(*category))
+    {
+        return Some(FailureDetail::new(
+            FailureKind::UnauthorizedData,
+            format!("fact data category `{category}` is not permitted"),
+        ));
+    }
+    if let Some(required) = request.use_id.required_capability() {
+        if !request.policy.qualified_capabilities.contains(required) {
+            return Some(FailureDetail::new(
+                FailureKind::UnqualifiedCapability,
+                format!("use requires qualified capability `{required}`"),
+            ));
+        }
+    }
+    None
+}
+
+fn provenance_consistent(request: &JudgmentRequest, result: &JudgmentResult) -> bool {
+    let Some(kind) = answerer_kind_for_source(result.source) else {
+        return false;
+    };
+    if !request.policy.allowed_answerers.contains(&kind)
+        || !request.policy.fallback_order.contains(&kind)
+        || (kind == AnswererKind::Jev && request.policy.jev_disabled)
+    {
+        return false;
+    }
+    if request
+        .policy
+        .usage_cap
+        .is_some_and(|cap| result.attempts.len() > cap as usize)
+    {
+        return false;
+    }
+    let mut position = 0usize;
+    for attempt in &result.attempts {
+        if !request.policy.allowed_answerers.contains(&attempt.source)
+            || (attempt.source == AnswererKind::Jev && request.policy.jev_disabled)
+        {
+            return false;
+        }
+        let Some(index) = request.policy.fallback_order[position..]
+            .iter()
+            .position(|candidate| *candidate == attempt.source)
+            .map(|index| position + index)
+        else {
+            return false;
+        };
+        position = index + 1;
+    }
+    true
 }
 
 pub fn evaluate_application(
@@ -599,6 +777,14 @@ pub fn evaluate_application(
             reason: EchoMismatch,
         };
     }
+    if !validate_request(request).is_empty()
+        || preflight_denial(request).is_some()
+        || !provenance_consistent(request, result)
+    {
+        return ApplicationDecision::Rejected {
+            reason: InvalidResult,
+        };
+    }
     if authority.task_revision != request.task_revision
         || authority.policy_revision != request.policy_revision
     {
@@ -612,7 +798,7 @@ pub fn evaluate_application(
     if authority.cancelled {
         return ApplicationDecision::Rejected { reason: Cancelled };
     }
-    if result.elapsed_ms > result.deadline_ms {
+    if result.elapsed_ms > result.deadline_ms || authority.deadline.expired() {
         return ApplicationDecision::Rejected { reason: Late };
     }
     if result.outcome != Outcome::Answered {

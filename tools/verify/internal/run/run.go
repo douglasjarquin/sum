@@ -9,13 +9,16 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/douglasjarquin/sum/tools/verify/internal/contract"
 	"github.com/douglasjarquin/sum/tools/verify/internal/pycompat"
@@ -345,7 +348,11 @@ func (s *session) scenarioResults(scenarios []scenario, execution *execution) []
 	for _, scenario := range scenarios {
 		row := scenarioResult{scenario: scenario, Status: "not-run", Reason: "manual/interactive scenario was not exercised in this run"}
 		if scenario.Driver == "automated" {
-			row.Status, row.Reason = automated, fmt.Sprintf("covered by `mise run verify` (exit %s)", exit)
+			if scenario.ConditionalCommand != "" && !conditionalCommandAvailable(scenario.ConditionalCommand) {
+				row.Status, row.Reason = "not-run", fmt.Sprintf("conditional automated lane was not exercised because `%s` is unavailable", scenario.ConditionalCommand)
+			} else {
+				row.Status, row.Reason = automated, fmt.Sprintf("covered by `mise run verify` (exit %s)", exit)
+			}
 		} else if given, ok := s.outcomes[scenario.ID]; ok {
 			row.Status, row.Reason = given.status, given.reason
 			if row.Reason == "" {
@@ -355,6 +362,14 @@ func (s *session) scenarioResults(scenarios []scenario, execution *execution) []
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// conditionalCommandAvailable treats a conditional lane as exercised only when the command the task probes
+// can actually execute. A shim that exists on PATH but exits nonzero is unavailable, not a passing lane.
+func conditionalCommandAvailable(command string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, command, "--version").Run() == nil
 }
 
 // runOutcome names what the run established. Precedence: blocked, fail, provisional, uncompared, needs-root-review, certified.

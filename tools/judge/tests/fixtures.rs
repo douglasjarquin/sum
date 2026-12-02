@@ -3,6 +3,8 @@ mod common;
 use common::{authority_for, base_request, ScriptedAnswerer, ScriptedStep};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::thread;
+use std::time::Duration;
 use sum_judge::{
     evaluate_application, judgment_batch, use_registry, Answerer, AnswererAttempt, AnswererKind,
     ApplicationDecision, ApplicationRejectReason, CancellationToken, Deadline, ExtraUsage,
@@ -445,10 +447,10 @@ fn a_batch_shares_one_deadline_across_requests() {
         &CancellationToken::new(),
     );
     assert_eq!(results.len(), 2);
-    assert_eq!(results[0].outcome, Outcome::Failed);
-    assert_eq!(results[1].outcome, Outcome::Failed);
+    assert_eq!(results[0].result.outcome, Outcome::Failed);
+    assert_eq!(results[1].result.outcome, Outcome::Failed);
     assert_eq!(
-        results[1].failure.as_ref().unwrap().kind,
+        results[1].result.failure.as_ref().unwrap().kind,
         FailureKind::DeadlineExceeded
     );
 }
@@ -567,4 +569,167 @@ fn malformed_and_overlarge_request_facts_are_rejected_before_invocation() {
     assert_eq!(result.outcome, Outcome::Failed);
     assert_eq!(result.failure.unwrap().kind, FailureKind::InvalidRequest);
     assert!(result.attempts.is_empty());
+}
+
+struct CountingAnswerer {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Answerer for CountingAnswerer {
+    fn kind(&self) -> AnswererKind {
+        AnswererKind::Native
+    }
+    fn answer(&self, _: &JudgmentRequest, _: &Deadline, _: &CancellationToken) -> AnswererAttempt {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        AnswererAttempt::answered("small", 1, ExtraUsage::Unknown)
+    }
+}
+
+fn decoded_request_with_fact(
+    fact: serde_json::Value,
+) -> Result<JudgmentRequest, serde_json::Error> {
+    let mut value = serde_json::to_value(base_request(UseId::Tags)).expect("request JSON");
+    value["facts"] = json!({"fact": fact});
+    serde_json::from_value(value)
+}
+
+#[test]
+fn fact_json_wire_shape_preserves_categories_and_rejects_malformed_wrappers() {
+    let permitted = decoded_request_with_fact(json!({"category":"task","value":{"nested":true}}))
+        .expect("exact categorized fact");
+    assert_eq!(permitted.facts["fact"].category(), "task");
+
+    for malformed in [
+        json!({"category":"task"}),
+        json!({"value":"task"}),
+        json!({"category":"task","value":"x","extra":true}),
+        json!({"category":7,"value":"x"}),
+    ] {
+        assert!(
+            decoded_request_with_fact(malformed.clone()).is_err(),
+            "{malformed}"
+        );
+    }
+
+    let prohibited = decoded_request_with_fact(json!({"category":"credential","value":"secret"}))
+        .expect("categorized prohibited fact");
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine = JudgmentEngine::new(vec![Box::new(CountingAnswerer {
+        calls: calls.clone(),
+    })]);
+    let result = engine.judge(&prohibited, &CancellationToken::new());
+    assert_eq!(result.failure.unwrap().kind, FailureKind::UnauthorizedData);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn raw_adapter_answers_are_not_sanitized_into_the_closed_set() {
+    for raw in ["code\0", "code\n"] {
+        let mut request = base_request(UseId::Tags);
+        request.allowed_answers = vec!["code".into()];
+        request.eligible_answers = vec!["code".into()];
+        let answerer = ScriptedAnswerer::new(
+            AnswererKind::Native,
+            vec![ScriptedStep::Answer(Box::leak(
+                raw.to_string().into_boxed_str(),
+            ))],
+        );
+        let engine = JudgmentEngine::new(vec![Box::new(answerer)]);
+        let result = engine.judge(&request, &CancellationToken::new());
+        assert_eq!(result.outcome, Outcome::Failed, "{raw:?}");
+        assert_eq!(
+            result.failure.unwrap().kind,
+            FailureKind::MalformedResponse,
+            "{raw:?}"
+        );
+    }
+}
+
+#[test]
+fn batch_remaining_time_is_not_charged_twice() {
+    let first = base_request(UseId::Tags);
+    let mut second = base_request(UseId::Computer);
+    second.request_id = "req-second".into();
+    let native = ScriptedAnswerer::new(
+        AnswererKind::Native,
+        vec![
+            ScriptedStep::DelayFail(80, FailureKind::Transport, "slow failure"),
+            ScriptedStep::DelayAnswer(5, "small"),
+        ],
+    );
+    let engine = JudgmentEngine::new(vec![Box::new(native)]);
+    let results = judgment_batch(
+        &engine,
+        &[first, second],
+        SharedBudget::new(100),
+        &CancellationToken::new(),
+    );
+    assert_eq!(results[0].result.outcome, Outcome::Failed);
+    assert_eq!(results[1].result.outcome, Outcome::Answered);
+}
+
+#[test]
+fn application_rejects_results_delivered_after_the_caller_deadline() {
+    let request = base_request(UseId::Tags);
+    let deadline = Deadline::start(30);
+    let answerer = ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("small")]);
+    let engine = JudgmentEngine::new(vec![Box::new(answerer)]);
+    let result = engine.judge_with_deadline(&request, &deadline, &CancellationToken::new());
+    assert_eq!(result.outcome, Outcome::Answered);
+    assert!(result.elapsed_ms <= result.deadline_ms);
+    thread::sleep(Duration::from_millis(40));
+    let mut authority = authority_for(&request);
+    authority.deadline = deadline;
+    assert_eq!(
+        evaluate_application(&request, &result, &authority),
+        ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::Late
+        }
+    );
+}
+
+#[test]
+fn application_rejects_unauthorized_or_inconsistent_answerer_provenance() {
+    let request = base_request(UseId::Tags);
+    let answerer = ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("small")]);
+    let engine = JudgmentEngine::new(vec![Box::new(answerer)]);
+    let good = engine.judge(&request, &CancellationToken::new());
+    let authority = authority_for(&request);
+
+    let mut empty_trail = good.clone();
+    empty_trail.attempts.clear();
+    assert_eq!(
+        evaluate_application(&request, &empty_trail, &authority),
+        ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::InvalidResult
+        }
+    );
+
+    let mut wrong_terminal = good.clone();
+    wrong_terminal.attempts[0].source = AnswererKind::Jev;
+    assert_eq!(
+        evaluate_application(&request, &wrong_terminal, &authority),
+        ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::InvalidResult
+        }
+    );
+
+    let mut unauthorized = good.clone();
+    unauthorized.source = sum_judge::ResultSource::Jev;
+    unauthorized.attempts[0].source = AnswererKind::Jev;
+    assert_eq!(
+        evaluate_application(&request, &unauthorized, &authority),
+        ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::InvalidResult
+        }
+    );
+
+    let mut disabled_policy = request.clone();
+    disabled_policy.policy.enabled = false;
+    assert_eq!(
+        evaluate_application(&disabled_policy, &good, &authority),
+        ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::InvalidResult
+        }
+    );
 }

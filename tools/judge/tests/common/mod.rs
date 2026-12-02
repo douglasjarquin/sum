@@ -224,6 +224,7 @@ pub fn base_request(use_id: UseId) -> JudgmentRequest {
 
 pub fn authority_for(request: &JudgmentRequest) -> ApplicationAuthority {
     ApplicationAuthority {
+        deadline: Deadline::start(request.deadline_ms),
         task_revision: request.task_revision,
         policy_revision: request.policy_revision,
         revoked: false,

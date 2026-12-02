@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
+use url::Url;
 
 const DEFAULT_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_MODEL: &str = "jev-latest";
@@ -71,10 +72,10 @@ impl Answerer for JevAnswerer {
                 ExtraUsage::Unknown,
             );
         };
-        let endpoint = self
+        let endpoint_text = self
             .read_env("SUM_JEV_ENDPOINT")
             .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
-        if !approved_endpoint(&endpoint) {
+        let Some(endpoint) = approved_endpoint(&endpoint_text) else {
             return AnswererAttempt::failed(
                 FailureDetail::new(
                     FailureKind::Unavailable,
@@ -83,7 +84,7 @@ impl Answerer for JevAnswerer {
                 0,
                 ExtraUsage::Unknown,
             );
-        }
+        };
         let model = DEFAULT_MODEL.to_string();
         let Some(remaining) = deadline.remaining() else {
             return AnswererAttempt::failed(
@@ -100,9 +101,10 @@ impl Answerer for JevAnswerer {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(remaining)
             .timeout_read(remaining)
+            .redirects(0)
             .build();
         let response = agent
-            .post(&endpoint)
+            .post(endpoint.as_str())
             .timeout(remaining)
             .set("authorization", &format!("Bearer {key}"))
             .set("content-type", "application/json")
@@ -242,11 +244,23 @@ impl Answerer for JevAnswerer {
     }
 }
 
-fn approved_endpoint(endpoint: &str) -> bool {
-    endpoint == DEFAULT_ENDPOINT
-        || endpoint.starts_with("http://127.0.0.1:")
-        || endpoint.starts_with("http://localhost:")
-        || endpoint.starts_with("http://[::1]:")
+fn approved_endpoint(endpoint: &str) -> Option<Url> {
+    let parsed = Url::parse(endpoint).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.as_str() == DEFAULT_ENDPOINT {
+        return Some(parsed);
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let loopback = match parsed.host()? {
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+        url::Host::Domain(domain) => domain == "localhost",
+    };
+    loopback.then_some(parsed)
 }
 
 fn system_one_body(request: &JudgmentRequest, model: &str) -> Value {

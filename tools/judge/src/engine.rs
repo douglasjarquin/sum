@@ -1,6 +1,6 @@
 use crate::{
-    duration_from_ms, echo_fragment, monotonic_elapsed_ms, validate_request, Answerer,
-    AnswererAttempt, AnswererKind, AttemptRecord, ExtraUsage, FailureDetail, FailureKind,
+    duration_from_ms, echo_fragment, monotonic_elapsed_ms, preflight_denial, validate_request,
+    Answerer, AnswererAttempt, AnswererKind, AttemptRecord, ExtraUsage, FailureDetail, FailureKind,
     JudgmentRequest, JudgmentResult, Outcome, ResultSource, MAX_ATTEMPTS,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -289,41 +289,6 @@ fn validate_executable_request(request: &JudgmentRequest) -> Result<(), FailureD
     }
 }
 
-fn preflight_denial(request: &JudgmentRequest) -> Option<FailureDetail> {
-    if !request.policy.enabled {
-        return Some(FailureDetail::new(
-            FailureKind::Disabled,
-            "this use is disabled by policy",
-        ));
-    }
-    if !request.policy.approved {
-        return Some(FailureDetail::new(
-            FailureKind::Unapproved,
-            "this use is not approved by policy",
-        ));
-    }
-    if let Some(category) = request
-        .facts
-        .values()
-        .map(|fact| fact.category())
-        .find(|category| !request.policy.permitted_data_categories.contains(*category))
-    {
-        return Some(FailureDetail::new(
-            FailureKind::UnauthorizedData,
-            format!("fact data category `{category}` is not permitted"),
-        ));
-    }
-    if let Some(required) = request.use_id.required_capability() {
-        if !request.policy.qualified_capabilities.contains(required) {
-            return Some(FailureDetail::new(
-                FailureKind::UnqualifiedCapability,
-                format!("use requires qualified capability `{required}`"),
-            ));
-        }
-    }
-    None
-}
-
 fn closed_answer_allowed(request: &JudgmentRequest, answer: &str) -> bool {
     request
         .allowed_answers
@@ -350,7 +315,7 @@ fn bounded_attempt(
         _ => None,
     };
     let answer = match attempt.outcome {
-        Outcome::Answered => attempt.answer.map(|answer| echo_fragment(&answer)),
+        Outcome::Answered => attempt.answer,
         _ => None,
     };
     AnswererAttempt {
@@ -442,12 +407,18 @@ fn failure_result(
     result
 }
 
+#[derive(Clone, Debug)]
+pub struct BatchJudgment {
+    pub result: JudgmentResult,
+    pub application_deadline: Deadline,
+}
+
 pub fn judgment_batch(
     engine: &JudgmentEngine,
     requests: &[JudgmentRequest],
     budget: SharedBudget,
     cancellation: &CancellationToken,
-) -> Vec<JudgmentResult> {
+) -> Vec<BatchJudgment> {
     let shared_start = Instant::now();
     let shared = Deadline::from_start(shared_start, budget.deadline_ms);
     requests
@@ -455,8 +426,11 @@ pub fn judgment_batch(
         .map(|request| {
             let remaining = shared.remaining_ms();
             let budget_ms = request.deadline_ms.min(remaining);
-            let deadline = Deadline::from_start(shared_start, budget_ms);
-            engine.judge_with_deadline(request, &deadline, cancellation)
+            let deadline = Deadline::from_start(Instant::now(), budget_ms);
+            BatchJudgment {
+                result: engine.judge_with_deadline(request, &deadline, cancellation),
+                application_deadline: deadline,
+            }
         })
         .collect()
 }

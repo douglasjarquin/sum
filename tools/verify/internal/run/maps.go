@@ -19,6 +19,7 @@ const (
 var (
 	snapshotBasePaths = []string{"VERIFY.md", "mise.toml", ".mise.toml", ".mise/config.toml", "mise-tasks/verify", ".mise/tasks/verify", "mise-tasks/test", ".mise/tasks/test"}
 	visualProof       = regexp.MustCompile(`(?i)screenshot|screencast|red/green|before/after`)
+	conditionalDriver = regexp.MustCompile(`(?i)^automated when ([A-Za-z0-9][A-Za-z0-9._+-]{0,63}) is available(?:\s*:|$)`)
 )
 
 type featureMap struct {
@@ -27,13 +28,14 @@ type featureMap struct {
 }
 
 type scenario struct {
-	ID               string `json:"id"`
-	Map              string `json:"map"`
-	Feature          string `json:"feature"`
-	Driver           string `json:"driver"`
-	DriverText       string `json:"driver_text"`
-	Description      string `json:"description"`
-	RequiresEvidence bool   `json:"requires_evidence"`
+	ID                 string `json:"id"`
+	Map                string `json:"map"`
+	Feature            string `json:"feature"`
+	Driver             string `json:"driver"`
+	DriverText         string `json:"driver_text"`
+	ConditionalCommand string `json:"conditional_command,omitempty"`
+	Description        string `json:"description"`
+	RequiresEvidence   bool   `json:"requires_evidence"`
 }
 
 // loadFeatureMaps reads the index and every map it links. The index links every feature map; each map lists scenarios
@@ -121,10 +123,16 @@ func loadFeatureMaps(root, indexRelative, ownerRelative string) ([]featureMap, [
 			if automated {
 				driver = "automated"
 			}
+			conditionalCommand := ""
+			if automated {
+				if match := conditionalDriver.FindStringSubmatch(pycompat.Strip(row.Driver)); match != nil {
+					conditionalCommand = match[1]
+				}
+			}
 			scenarios = append(scenarios, scenario{
 				ID: row.ID, Map: relative, Feature: stem(relative), Driver: driver,
-				DriverText: pycompat.Clip(row.Driver, 200), Description: pycompat.Clip(row.Description, 200),
-				RequiresEvidence: namesVisualProof(row.Evidence),
+				DriverText: pycompat.Clip(row.Driver, 200), ConditionalCommand: conditionalCommand,
+				Description: pycompat.Clip(row.Description, 200), RequiresEvidence: namesVisualProof(row.Evidence),
 			})
 		}
 	}

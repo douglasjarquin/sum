@@ -1,8 +1,7 @@
-use serde_json::json;
 use std::io::{self, Read, Write};
 use sum_judge::{
-    validate_request, CancellationToken, FailureDetail, FailureKind, JudgmentEngine,
-    JudgmentRequest, MAX_REQUEST_BYTES,
+    validate_request, CancellationToken, InputErrorEnvelope, JudgmentEngine, JudgmentRequest,
+    MAX_REQUEST_BYTES,
 };
 
 fn main() {
@@ -32,7 +31,11 @@ fn main() {
     };
     let errors = validate_request(&request);
     if !errors.is_empty() {
-        write_invalid(format!("invalid request: {}", errors.join("; ")));
+        let result = JudgmentEngine::new(vec![]).judge(&request, &CancellationToken::new());
+        match serde_json::to_string(&result) {
+            Ok(encoded) => println!("{encoded}"),
+            Err(error) => write_invalid(format!("could not encode result: {error}")),
+        }
         std::process::exit(2);
     }
 
@@ -47,12 +50,16 @@ fn main() {
 }
 
 fn write_invalid(detail: String) {
-    let failure = FailureDetail::new(FailureKind::InvalidRequest, detail);
-    let body = json!({
-        "outcome": "failed",
-        "source": "caller",
-        "failure": failure,
-        "extra_usage": { "status": "unknown" }
-    });
-    let _ = writeln!(io::stdout(), "{body}");
+    let body = InputErrorEnvelope::invalid_request(detail);
+    match serde_json::to_string(&body) {
+        Ok(encoded) => {
+            let _ = writeln!(io::stdout(), "{encoded}");
+        }
+        Err(_) => {
+            let _ = io::stdout().write_all(
+                br#"{"error":"invalid_request","failure":{"kind":"invalid_request","detail":"input error envelope could not be encoded"}}
+"#,
+            );
+        }
+    }
 }

@@ -49,8 +49,10 @@ Switching answerers never changes native worker ownership, task authority, revie
 ## Request contract
 
 A request is one bounded JSON object.
-The CLI reads it from standard input and writes one result JSON object to standard output.
-The library exposes the same contract to Rust callers.
+The CLI reads it from standard input and writes one JSON object to standard output.
+When input decodes to a request but validation or preflight rejects it, the output is the standard `JudgmentResult` failure shape.
+When standard input cannot be read, exceeds the bounded size, or does not decode as a judgment request at all, the output is the typed input-error envelope `{"error":"invalid_request","failure":{"kind":"invalid_request","detail":"..."}}` and the process exits nonzero.
+The library exposes the same request/result contract plus `InputErrorEnvelope` to Rust callers.
 The implementation uses blocking `ureq` HTTPS plus `serde`/`serde_json`; it has no async runtime or background service.
 
 The important fields are:
@@ -65,8 +67,9 @@ The important fields are:
 - `deadline_ms`, a positive budget of at most 30 seconds.
 - `task_revision` and `policy_revision`, the caller-side authority revisions being classified.
 
-A fact may be a plain JSON value or an object with `category` and `value`.
+A fact may be a plain JSON value or an exact categorized wrapper object with only two fields: string `category` and JSON `value`.
 A plain fact is treated as category `task`.
+A fact object that contains either reserved wrapper key but is not exactly that two-field wrapper is invalid JSON input, not silently treated as plain task data.
 Fact values are bounded in size and nesting depth so a request cannot become a general state transfer.
 The caller must still send only the minimum specific facts needed for the question.
 
@@ -88,8 +91,9 @@ The helper never prints or stores the key.
 It uses only `TYPESAFE_API_KEY`; it does not choose among credential stores or identities.
 
 The production endpoint is `https://api.typesafe.ai/v1/systemone`.
-`SUM_JEV_ENDPOINT` is accepted only for that same endpoint or a loopback fixture endpoint used by tests.
-A non-loopback override is not used for egress.
+`SUM_JEV_ENDPOINT` is parsed as a URL and accepted only when it is exactly that same endpoint or an exact loopback fixture host (`localhost`, `127.0.0.1`, or `::1`) used by tests.
+Userinfo, lookalike prefixes, non-loopback overrides, and non-HTTP schemes are rejected before egress.
+The exact parsed and validated URL is the URL used for transport, and redirects are disabled rather than followed.
 The helper uses the `jev-latest` model alias and does not select a different paid route, account, or credential.
 
 A Jev request is one TypeSafe `choice` question.
@@ -111,11 +115,16 @@ The engine does not apply it and may use the next authorized fallback answerer.
 The invocation cap bounds actual answerer invocations.
 
 Answering and application are separate.
-`evaluate_application` rejects before application when the result shape is invalid, its echoed identity does not match the request, the current task or policy revision is stale, authority has been revoked or cancelled, the result is late, the outcome is not `answered`, or the answer is outside either the request's or the current authority's eligible set.
+`evaluate_application` rejects before application when the result shape or answerer provenance is invalid, its echoed identity does not match the request, the request itself fails validation or preflight policy, the reported source was not authorized by the request's fallback policy, the current task or policy revision is stale, authority has been revoked or cancelled, the result is late, the outcome is not `answered`, or the answer is outside either the request's or the current authority's eligible set.
+Application lateness is checked against both the echoed bounded fields and the caller-owned monotonic `Deadline` retained in `ApplicationAuthority`.
+A result delivered after that monotonic expiration is rejected even when its self-reported `elapsed_ms` appears in range.
 This check is caller-side authority enforcement, not model output.
 
 The library exposes cancellation and batch entry points.
 A batch shares one budget across requests, so a slow earlier assessment cannot give a later assessment a fresh hidden deadline.
+Each item's remaining budget starts when that item starts; earlier elapsed time is charged once, not subtracted twice.
+`judgment_batch` returns each result with the item's monotonic `application_deadline`, which the caller must retain in `ApplicationAuthority` when deciding whether that result may apply.
+When applying a single result, construct one `Deadline` first, pass it to `judge_with_deadline`, and retain the same value in `ApplicationAuthority`; the convenience `judge` entry point is for callers that do not apply the result.
 Cancellation invalidates an answer that arrives while cancellation is in flight.
 The short-lived CLI process has no independent retry or recovery loop; a caller that needs cancellation can stop the process or use the library.
 
@@ -174,6 +183,7 @@ cargo test --manifest-path tools/judge/Cargo.toml
 
 Cargo is optional for ordinary Sum use and for the rest of the repository test suite.
 When Cargo is unavailable, the mise task reports that it is skipping the Rust suite and continues the non-Rust checks.
+The crate's declared minimum Rust version is 1.88, matching the locked transitive dependency graph.
 
 ## Limitations
 
