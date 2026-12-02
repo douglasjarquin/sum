@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 var builtSumVerify string
@@ -164,6 +166,8 @@ func TestPinOnlyToleratesTheSingleNoCheckScaffoldProblem(t *testing.T) {
 		{name: "another problem", stdout: "problem: mise is not on PATH; task ownership could not be checked.\n", status: 1, wantPin: 1},
 		{name: "no-check plus another problem", stdout: noCheck + "problem: mise is not on PATH; task ownership could not be checked.\n", status: 1, wantPin: 1},
 		{name: "no-check plus conflict", stdout: noCheck + "conflict: .agents/skills/verify/SKILL.md differs from what would be generated; kept yours\n", status: 1, wantPin: 1},
+		{name: "no-check plus bare problem", stdout: noCheck + "problem:\n", status: 1, wantPin: 1},
+		{name: "no-check plus bare conflict", stdout: noCheck + "conflict:\n", status: 1, wantPin: 1},
 		{name: "no-check plus stderr error", stdout: noCheck, stderr: "sum-verify scaffold: write failed\n", status: 1, wantPin: 1, wantOutput: noCheck},
 		{name: "no-check plus stderr conflict", stdout: noCheck, stderr: "conflict: .agents/skills/verify/SKILL.md differs from what would be generated; kept yours\n", status: 1, wantPin: 1, wantOutput: noCheck},
 		{name: "altered no-check prefix", stdout: "problem: no existing check was found because inspection failed\n", status: 1, wantPin: 1},
@@ -250,6 +254,255 @@ func TestPinWithInvalidMiseTaskJSONExitsOne(t *testing.T) {
 		t.Fatalf("unexpected stderr:\n%s", stderr)
 	}
 }
+
+func TestPinWithInvalidMiseTaskListExitsOne(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the pin wrapper is a Bash script")
+	}
+	asset, err := os.ReadFile(builtSumVerify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "null", payload: "null"},
+		{name: "object", payload: "{}"},
+		{name: "string", payload: `"tasks"`},
+		{name: "malformed entries", payload: "[null,1,{}]"},
+		{name: "numeric name", payload: `[{"name":123}]`},
+		{name: "empty name", payload: `[{"name":""}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, env := pinLab(t, true, asset, "", false)
+			env = append(env, "FAKE_MISE_STDOUT="+tc.payload)
+
+			code, stdout, stderr := runCommand(t, env, repo, builtSumVerify, "scaffold", "--root", repo, "--update")
+			if code != 1 || !strings.Contains(stdout, "problem: mise tasks ls --json returned invalid task list:") {
+				t.Fatalf("direct scaffold --update exit = %d, want 1 with an invalid task list problem\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+			if strings.Contains(stdout, "problem: no existing check was found") {
+				t.Fatalf("invalid mise task list masqueraded as a clean no-check adopter:\n%s", stdout)
+			}
+
+			code, stdout, stderr = runPin(t, env, repo, "9.9.9")
+			if code != 1 || !strings.Contains(stdout, "problem: mise tasks ls --json returned invalid task list:") {
+				t.Fatalf("pin exit = %d, want 1 with an invalid task list problem\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+			if strings.Contains(stdout, "problem: no existing check was found") {
+				t.Fatalf("pin converted an invalid mise task list into the no-check exception:\n%s", stdout)
+			}
+			if stderr != "" {
+				t.Fatalf("unexpected stderr:\n%s", stderr)
+			}
+		})
+	}
+}
+
+func TestPinSignalStopsScaffoldChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the pin wrapper is a Bash script")
+	}
+	asset, err := os.ReadFile(builtSumVerify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		signal   syscall.Signal
+		wantExit int
+	}{
+		{name: "sigterm", signal: syscall.SIGTERM, wantExit: 143},
+		{name: "sigint", signal: syscall.SIGINT, wantExit: 130},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, env := pinLab(t, true, asset, "", false)
+			beforeProvenance := makeProvenanceStale(t, repo)
+			marker := filepath.Join(filepath.Dir(repo), "mise-started-"+tc.name)
+			env = append(env, "FAKE_MISE_DELAY=1", "FAKE_MISE_MARKER="+marker)
+
+			wrapper := filepath.Join(repo, ".agents/skills/verify/scripts/sum-verify")
+			cmd := exec.Command(wrapper, "pin", "9.9.9")
+			cmd.Dir = repo
+			cmd.Env = env
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitResult := make(chan error, 1)
+			go func() { waitResult <- cmd.Wait() }()
+
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if _, err := os.Stat(marker); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					_ = cmd.Process.Kill()
+					select {
+					case <-waitResult:
+					case <-time.After(time.Second):
+					}
+					t.Fatalf("scaffold did not reach fake mise\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			if err := cmd.Process.Signal(tc.signal); err != nil {
+				t.Fatalf("send %s to pin: %v", tc.signal, err)
+			}
+			var waitErr error
+			select {
+			case waitErr = <-waitResult:
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Kill()
+				select {
+				case <-waitResult:
+				case <-time.After(time.Second):
+				}
+				t.Fatalf("pin did not exit promptly after %s\nstdout:\n%s\nstderr:\n%s", tc.signal, stdout.String(), stderr.String())
+			}
+			exit, ok := waitErr.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("pin wait error = %v, want exit %d", waitErr, tc.wantExit)
+			}
+			if exit.ExitCode() != tc.wantExit {
+				t.Fatalf("pin exit = %d, want %d\nstdout:\n%s\nstderr:\n%s", exit.ExitCode(), tc.wantExit, stdout.String(), stderr.String())
+			}
+
+			time.Sleep(1200 * time.Millisecond)
+			if got := provenanceToolVersion(t, repo); got != beforeProvenance {
+				t.Fatalf("provenance tool version changed to %q after pin exited; scaffold child survived %s", got, tc.signal)
+			}
+		})
+	}
+}
+
+func TestPinUpgradeFromExecWrapper(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the pin wrapper is a Bash script")
+	}
+	asset, err := os.ReadFile(builtSumVerify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, env := pinLab(t, false, asset, "", false)
+	wrapperPath := filepath.Join(repo, ".agents/skills/verify/scripts/sum-verify")
+	writeExecutable(t, wrapperPath, oldPinWrapper)
+	recordProvenanceHash(t, repo, ".agents/skills/verify/scripts/sum-verify", oldPinWrapper)
+
+	code, stdout, stderr := runPin(t, env, repo, "9.9.9")
+	if code != 1 {
+		t.Fatalf("first pin exit = %d, want the pre-fix wrapper's direct scaffold status 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "problem: no existing check was found") {
+		t.Fatalf("first pin stdout did not preserve the no-check problem:\n%s", stdout)
+	}
+	if stderr != "" {
+		t.Fatalf("unexpected first pin stderr:\n%s", stderr)
+	}
+
+	_, testFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not locate this test file")
+	}
+	currentWrapper, err := os.ReadFile(filepath.Join(filepath.Dir(testFile), "../../skills/verify/scripts/sum-verify"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed, err := os.ReadFile(wrapperPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(installed, currentWrapper) {
+		t.Fatal("first pin did not install the current wrapper")
+	}
+
+	code, stdout, stderr = runPin(t, env, repo, "9.9.9")
+	if code != 0 {
+		t.Fatalf("repeated pin exit = %d, want 0 after the wrapper upgrade\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "problem: no existing check was found") {
+		t.Fatalf("repeated pin stdout did not preserve the no-check guidance:\n%s", stdout)
+	}
+	if stderr != "" {
+		t.Fatalf("unexpected repeated pin stderr:\n%s", stderr)
+	}
+}
+
+func recordProvenanceHash(t *testing.T, repo, rel, content string) {
+	t.Helper()
+	path := filepath.Join(repo, ".agents/skills/.verification-provenance.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	files, ok := record["files"].([]any)
+	if !ok {
+		t.Fatal("provenance files are not an array")
+	}
+	sum := sha256.Sum256([]byte(content))
+	for _, entry := range files {
+		row, ok := entry.(map[string]any)
+		if ok && row["path"] == rel {
+			row["sha256"] = hex.EncodeToString(sum[:])
+			data, err := json.Marshal(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatalf("provenance does not record %s", rel)
+}
+
+const oldPinWrapper = `#!/usr/bin/env bash
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+lock="$here/../sum-verify.lock"
+releases="https://github.com/douglasjarquin/sum/releases/download"
+
+if [ "${1:-}" = "pin" ]; then
+  version="${2:-}"
+  sums="$(curl -fsSL --connect-timeout 15 --max-time 300 "$releases/sum-verify-v$version/checksums.txt")"
+  printf 'version %s\n%s\n' "$version" "$sums" >"$lock"
+  echo "sum-verify: pinned $version"
+  exec "$0" scaffold --update
+fi
+
+version="$(sed -n 's/^version //p' "$lock")"
+case "$(uname -s)" in
+  Darwin) os=darwin ;;
+  Linux) os=linux ;;
+  *) exit 2 ;;
+esac
+case "$(uname -m)" in
+  arm64 | aarch64) arch=arm64 ;;
+  x86_64 | amd64) arch=amd64 ;;
+  *) exit 2 ;;
+esac
+asset="sum-verify-$os-$arch"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/sum-verify/$version"
+bin="$cache/$asset"
+if [ ! -x "$bin" ]; then
+  mkdir -p "$cache"
+  fetched="$(mktemp "$cache/$asset.XXXXXX")"
+  curl -fsSL --connect-timeout 15 --max-time 300 -o "$fetched" "$releases/sum-verify-v$version/$asset" || exit 1
+  chmod +x "$fetched"
+  mv "$fetched" "$bin"
+fi
+exec "$bin" "$@"
+`
 
 func pinLab(t *testing.T, withCheck bool, asset []byte, checksumOverride string, omitAsset bool) (string, []string) {
 	t.Helper()
@@ -439,6 +692,14 @@ if [ "$1" = "tasks" ] && [ "$2" = "ls" ] && [ "$3" = "--json" ]; then
   if [ "${FAKE_MISE_INVALID_JSON:-}" = "1" ]; then
     printf 'not-json\n'
     exit 0
+  fi
+  if [ -n "${FAKE_MISE_STDOUT:-}" ]; then
+    printf '%s\n' "$FAKE_MISE_STDOUT"
+    exit 0
+  fi
+  if [ -n "${FAKE_MISE_DELAY:-}" ]; then
+    [ -z "${FAKE_MISE_MARKER:-}" ] || : >"$FAKE_MISE_MARKER"
+    sleep "$FAKE_MISE_DELAY"
   fi
   if [ -f mise.toml ] && grep -q '^\[tasks$' mise.toml; then
     echo 'TOML parse error: malformed tasks table' >&2

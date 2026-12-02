@@ -31,6 +31,25 @@ fetch() {
   curl -fsSL --connect-timeout 15 --max-time 300 "$@"
 }
 
+child_pid=""
+cancel_pin() {
+  signal="$1"
+  if [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
+    kill -"$signal" "$child_pid" 2>/dev/null || true
+  fi
+  if [ -n "$child_pid" ]; then
+    while kill -0 "$child_pid" 2>/dev/null; do
+      wait "$child_pid" 2>/dev/null || true
+    done
+  fi
+  rm -rf "$pin_tmp"
+  case "$signal" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+    HUP) exit 129 ;;
+  esac
+}
+
 module="$here/../../.."
 
 if [ "${1:-}" = "pin" ]; then
@@ -41,9 +60,16 @@ if [ "${1:-}" = "pin" ]; then
   printf 'version %s\n%s\n' "$version" "$sums" >"$lock"
   echo "sum-verify: pinned $version in ${lock#"$PWD"/}"
   pin_tmp="$(mktemp -d "${TMPDIR:-/tmp}/sum-verify-pin.XXXXXX")" || fail "could not create a temporary directory"
+  trap 'cancel_pin INT' INT
+  trap 'cancel_pin TERM' TERM
+  trap 'cancel_pin HUP' HUP
   trap 'rm -rf "$pin_tmp"' EXIT
   set +e
-  "$0" scaffold --update >"$pin_tmp/stdout" 2>"$pin_tmp/stderr"
+  set -m
+  "$0" scaffold --update >"$pin_tmp/stdout" 2>"$pin_tmp/stderr" &
+  child_pid=$!
+  set +m
+  wait "$child_pid"
   update_status=$?
   set -e
   if [ -s "$pin_tmp/stdout" ]; then
@@ -54,13 +80,13 @@ if [ "${1:-}" = "pin" ]; then
   fi
   if [ "$update_status" -ne 0 ]; then
     update_counts="$(awk '
-      /^problem: / { problems++ }
-      /^conflict: / { conflicts++ }
+      /^problem:/ { problems++ }
+      /^conflict:/ { conflicts++ }
       END { print problems + 0, conflicts + 0 }
     ' "$pin_tmp/stdout")"
     backtick='`'
     no_check_problem="problem: no existing check was found (no test/lint/check task, package script, make target, or test directory); VERIFY.md names no runnable entrypoint until you declare one. A ${backtick}verify${backtick} task that merely succeeds is refused."
-    update_problem="$(sed -n '/^problem: /p' "$pin_tmp/stdout")"
+    update_problem="$(sed -n '/^problem:/p' "$pin_tmp/stdout")"
     if [ "$update_status" -eq 1 ] && [ ! -s "$pin_tmp/stderr" ] && [ "$update_counts" = "1 0" ] && [ "$update_problem" = "$no_check_problem" ]; then
       exit 0
     fi

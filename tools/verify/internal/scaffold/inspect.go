@@ -189,16 +189,26 @@ func findMiseTasks(root string) miseTasks {
 		tasks.Error = "mise tasks ls --json failed: " + pycompat.Clip(detail, 200)
 		return tasks
 	}
-	var rows []any
-	if err := json.Unmarshal(mise.Stdout, &rows); err != nil {
+	var listing any
+	if err := json.Unmarshal(mise.Stdout, &listing); err != nil {
 		tasks.Error = "mise tasks ls --json returned invalid JSON: " + err.Error()
 		return tasks
 	}
-	for _, item := range rows {
-		row, _ := item.(map[string]any)
-		name, _ := row["name"].(string)
-		if name == "" {
-			continue
+	rows, ok := listing.([]any)
+	if !ok {
+		tasks.Error = "mise tasks ls --json returned invalid task list: top-level value must be an array"
+		return tasks
+	}
+	for i, item := range rows {
+		row, ok := item.(map[string]any)
+		if !ok {
+			tasks.Error = "mise tasks ls --json returned invalid task list: entry " + strconv.Itoa(i+1) + " must be an object with a non-empty string name"
+			return tasks
+		}
+		name, ok := row["name"].(string)
+		if !ok || name == "" {
+			tasks.Error = "mise tasks ls --json returned invalid task list: entry " + strconv.Itoa(i+1) + " must be an object with a non-empty string name"
+			return tasks
 		}
 		task := miseTask{Name: name}
 		task.Description, _ = row["description"].(string)
