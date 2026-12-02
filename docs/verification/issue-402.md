@@ -1,0 +1,69 @@
+# Workflow judgment consumer evidence
+
+## Scope and baseline
+
+Issue [#402](https://github.com/douglasjarquin/sum/issues/402) applies bounded judgments to native task and instruction workflows without adding a control plane.
+Issue [#404](https://github.com/douglasjarquin/sum/issues/404) reconciles activation, abstention, fallback, and honest failure semantics across those consumers.
+The merge base is `c9f56571713cfb122207658d11370809e1122ddf`, which already contains the issue #401 bounded-judgment boundary.
+The final PR head identifies the committed candidate for this change.
+
+The implementation adds `tools/judge/src/consumers.rs`, a `sum-judge consumer` CLI mode, provider-request accounting on answerer attempts, consumer documentation in [Bounded judgments](../judgments.md), feature coverage in [the judgments feature map](../features/judgments.md), and Finish guidance for optional correction-retention/readability advice.
+It adds no Cargo dependency, daemon, watcher, database, UI, credential reader, provider reset path, permission mutation path, automatic bootstrap, or native startup requirement.
+
+## Automated offline coverage
+
+`tools/judge/tests/consumers.rs` adds 33 deterministic consumer tests on top of the 42 pre-existing issue #401 tests, and `tools/judge/tests/fixtures.rs` adds a provider-request regression for unavailable native/provider adapters.
+The tests use scripted answerers, counting environment readers, and loopback HTTP fixtures only.
+They do not use live TypeSafe credentials or network access.
+
+The consumer suite covers:
+
+- fixed work-kind answers routing only through caller-approved route mappings while abstention keeps the ordinary eligible route;
+- invalid work-kind/profile vocabulary failing closed before invocation;
+- in-vocabulary tag continuations carrying `tag_vocabulary` revisions for caller-side stale-output checks;
+- missing tag vocabulary producing no judgment call, no fallback call, no key read, and no positive tag;
+- correction candidates becoming scoped proposals when standing-direction write authority is absent;
+- already authorized correction persistence remaining caller-written with current-file revision verification and readback;
+- exact normalized deduplication against existing rules and repair lessons before any key read or answerer invocation;
+- ambiguous corrections being unable to receive a positive `retain` application;
+- optional unrelated routine events being suppressed only after an answered `unrelated` result with a compact suppression reason;
+- every named required operational obligation passing through without a judgment call: factory reconciliation, direct user instructions, pending permission questions, authority revocations, worker failures, quota blockers, required check evidence, and required review evidence;
+- advisory readability producing at most one same-draft suggestion while preserving technical findings, limitations, completion state, and approval state and never acting as a review gate;
+- reviewer and computer answers remaining preferences among already eligible options, with pins, independent-review requirements, authority, and extra-provider-hop exclusions outside model control;
+- zero or one eligible execution context producing zero computer placement calls and zero key reads;
+- saved-reset unavailability until fresh provider inventory, waiting work, account-specific standing grant, deduplication/reconciliation, execution-time recheck, and the exact capability all exist;
+- saved-reset positive output remaining only a rechecked candidate, never execution, spending, redemption, or provider mutation;
+- exact inside-job grants winning before semantic classification even when the capability-gated classifier is unavailable;
+- destructive, unknown, cross-scope, self-serving, or hookless inside-job requests never reaching a classifier;
+- inside-job positive output remaining single-request only with no broader grant, execution, or terminal prompt typing;
+- terminal abstention producing zero fallback classifier calls;
+- failure using the configured authorized fallback inside the existing deadline and usage policy;
+- already revoked or cancelled consumer authority producing zero invocation, while retained authority tests reject revoked, cancelled, late, or stale results before application;
+- stale task revisions and stale consumer vocabulary revisions preventing positive continuations.
+
+The activation suite covers:
+
+- non-empty `TYPESAFE_API_KEY` activating the configured Jev path automatically at consumer invocation against a loopback fixture;
+- unset, empty, and whitespace-only keys producing zero loopback Jev requests and `provider_request: false` for the pre-call unavailability;
+- explicit `jev_disabled` producing zero key reads, zero loopback requests, and ordinary uncertainty behavior;
+- slow loopback responses recording timeout/deadline failure with `provider_request: true`, so an attempted provider call is never falsely reported as zero-touch;
+- unavailable native/provider adapters recording no provider request before any call exists;
+- CLI consumer invocation emitting no key material on stdout or stderr;
+- malformed consumer CLI input returning the typed invalid-request envelope.
+
+The retained issue #401 suite continues to cover generic request bounds, fact shape validation, duplicate JSON keys, endpoint validation, redirect refusal, malformed/out-of-range Jev responses, authentication failure redaction, closed answer sets, fallback ordering, invocation caps, application authority, revision/revocation/cancellation/lateness guards, cancellation, and shared batch deadlines.
+
+## Workflow documentation coverage
+
+[Bounded judgments](../judgments.md) now documents the consumer invocation schema, data categories, zero-call gates, caller-owned consequences, uncertainty behavior, provider-request accounting, and revision checks for each of the nine consumers.
+[Finish](../../skills/sum-finish/SKILL.md) documents optional correction-retention and output-readability use without making the helper a native prerequisite or duplicating the existing repair-lesson capture procedure.
+The feature map marks live Jev, authenticated native adoption, and real provider-hook scenarios as manual/not run.
+
+## Non-claims and unrun scenarios
+
+No live TypeSafe request was made.
+Live service latency, availability, provider behavior, and real cost remain unobserved.
+No authenticated HC workflow adoption was exercised.
+No real provider-specific saved-reset inventory, account standing grant, redemption, spending, or reset support exists or is claimed.
+No real native permission hook/integration gateway exists or is claimed for inside-approved-job containment.
+The consumer helper never writes instructions, applies tags, suppresses events, selects reviewers or computers, resets providers, widens permissions, or types through terminal prompts; native callers remain responsible for executing or rejecting each continuation after their own current authority checks.

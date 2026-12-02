@@ -329,6 +329,7 @@ fn bounded_attempt(
         failure,
         elapsed_ms,
         extra_usage: attempt.extra_usage,
+        provider_request: attempt.provider_request,
     }
 }
 
@@ -338,6 +339,7 @@ fn record_attempt(attempt: &AnswererAttempt, source: AnswererKind) -> AttemptRec
         outcome: attempt.outcome,
         failure: attempt.failure.clone(),
         elapsed_ms: attempt.elapsed_ms,
+        provider_request: attempt.provider_request,
         extra_usage: attempt.extra_usage.clone(),
     }
 }

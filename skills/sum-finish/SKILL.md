@@ -46,6 +46,23 @@ Claim completion only for a `complete` candidate:
 
 A required result that failed, is missing, or was cancelled withholds its mark unless the user explicitly changes that requirement.
 
+
+### Optional bounded judgment feedback
+
+When the optional bounded-judgment helper described in [Bounded judgments](../../docs/judgments.md) is already available and the task policy explicitly enables it, Finish may use only its correction-retention and output-readability consumers as bounded advice.
+Its absence, incompatibility, disablement, abstention, failure, cancellation, staleness, or revocation never blocks or changes the ordinary finish procedure.
+
+For a repeated correction that appears to encode a standing working preference, use the correction-retention consumer only with current instructions and existing repair lessons supplied as bounded facts.
+Treat its result as a scoped proposal unless the user already explicitly authorized that exact standing direction and destination.
+An authorized persistence plan still requires the native caller to verify the current file revision, perform the write itself, and read back the result.
+Ambiguous, one-off, task-specific, product-behavior, duplicate, uncertain, or failed outcomes persist nothing silently.
+This does not replace or duplicate the required review-repair lesson capture below.
+
+Use output-readability feedback only when explicitly requested or when a demonstrated readability gap makes it useful; it is not a default pass over every message.
+Accept at most one bounded revision suggestion for the same draft.
+Never let it alter technical findings, hide limitations or unrun checks, change completion or approval state, delay required reporting, or substitute for independent review.
+Uncertainty or failure keeps the original draft.
+
 ### Capture lessons from review repairs
 
 The worker assigned to repair an independent finding proves the fix against an identified stable snapshot while the replacement worktree remains in editing.

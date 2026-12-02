@@ -1,27 +1,29 @@
 use std::io::{self, Read, Write};
 use sum_judge::{
-    validate_request, CancellationToken, InputErrorEnvelope, JudgmentEngine, JudgmentRequest,
-    MAX_REQUEST_BYTES,
+    run_consumer, validate_request, CancellationToken, ConsumerInvocation, InputErrorEnvelope,
+    JudgmentEngine, JudgmentRequest, MAX_REQUEST_BYTES,
 };
 
 fn main() {
-    if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("sum-judge: read one bounded judgment request as JSON on stdin and write one judgment result as JSON on stdout");
+        println!("sum-judge consumer: read one bounded consumer invocation as JSON on stdin and write one typed consumer report as JSON on stdout");
         return;
     }
 
-    let mut input = Vec::new();
-    if let Err(error) = io::stdin()
-        .take((MAX_REQUEST_BYTES + 1) as u64)
-        .read_to_end(&mut input)
-    {
-        write_invalid(format!("could not read stdin: {error}"));
-        std::process::exit(2);
+    let input = match read_stdin() {
+        Ok(input) => input,
+        Err(error) => {
+            write_invalid(error);
+            std::process::exit(2);
+        }
+    };
+    if args.get(1).is_some_and(|arg| arg == "consumer") {
+        run_consumer_cli(&input);
+        return;
     }
-    if input.len() > MAX_REQUEST_BYTES {
-        write_invalid(format!("request exceeds {MAX_REQUEST_BYTES} bytes"));
-        std::process::exit(2);
-    }
+
     let request: JudgmentRequest = match serde_json::from_slice(&input) {
         Ok(request) => request,
         Err(error) => {
@@ -44,6 +46,42 @@ fn main() {
         Ok(encoded) => println!("{encoded}"),
         Err(error) => {
             write_invalid(format!("could not encode result: {error}"));
+            std::process::exit(2);
+        }
+    }
+}
+
+fn read_stdin() -> Result<Vec<u8>, String> {
+    let mut input = Vec::new();
+    io::stdin()
+        .take((MAX_REQUEST_BYTES + 1) as u64)
+        .read_to_end(&mut input)
+        .map_err(|error| format!("could not read stdin: {error}"))?;
+    if input.len() > MAX_REQUEST_BYTES {
+        return Err(format!("request exceeds {MAX_REQUEST_BYTES} bytes"));
+    }
+    Ok(input)
+}
+
+fn run_consumer_cli(input: &[u8]) {
+    let invocation: ConsumerInvocation = match serde_json::from_slice(input) {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            write_invalid(format!(
+                "request is not valid consumer invocation JSON: {error}"
+            ));
+            std::process::exit(2);
+        }
+    };
+    let report = run_consumer(
+        &invocation,
+        &JudgmentEngine::production(),
+        &CancellationToken::new(),
+    );
+    match serde_json::to_string(&report) {
+        Ok(encoded) => println!("{encoded}"),
+        Err(error) => {
+            write_invalid(format!("could not encode consumer report: {error}"));
             std::process::exit(2);
         }
     }

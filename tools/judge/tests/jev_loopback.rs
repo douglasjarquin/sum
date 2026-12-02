@@ -285,6 +285,7 @@ fn non_loopback_endpoint_override_is_not_used_for_network_egress() {
     assert_eq!(result.source, ResultSource::Native);
     assert_eq!(server.request_count(), 0);
     assert_eq!(key_reads.load(Ordering::Relaxed), 1);
+    assert!(!result.attempts[0].provider_request);
 }
 
 #[test]

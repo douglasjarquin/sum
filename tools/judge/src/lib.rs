@@ -12,9 +12,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod consumers;
 pub mod engine;
 pub mod jev;
 
+pub use consumers::{
+    run_consumer, ActivationState, ConsumerAction, ConsumerActivation, ConsumerContinuation,
+    ConsumerInvocation, ConsumerReport,
+};
 pub use engine::{
     judgment_batch, BatchJudgment, CancellationToken, Deadline, JudgmentEngine, SharedBudget,
 };
@@ -413,6 +418,11 @@ pub struct AttemptRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureDetail>,
     pub elapsed_ms: u64,
+    /// Whether this attempt actually attempted an external provider request.
+    /// Pre-call unavailability, policy denial, endpoint rejection, and cancellation
+    /// remain false so callers do not mistake them for attempted paid egress.
+    #[serde(default)]
+    pub provider_request: bool,
     #[serde(default)]
     pub extra_usage: ExtraUsage,
 }
@@ -502,6 +512,7 @@ pub struct AnswererAttempt {
     pub failure: Option<FailureDetail>,
     pub elapsed_ms: u64,
     pub extra_usage: ExtraUsage,
+    pub provider_request: bool,
 }
 
 impl AnswererAttempt {
@@ -512,6 +523,7 @@ impl AnswererAttempt {
             failure: None,
             elapsed_ms,
             extra_usage,
+            provider_request: false,
         }
     }
 
@@ -522,6 +534,7 @@ impl AnswererAttempt {
             failure: None,
             elapsed_ms,
             extra_usage,
+            provider_request: false,
         }
     }
 
@@ -532,7 +545,13 @@ impl AnswererAttempt {
             failure: Some(failure),
             elapsed_ms,
             extra_usage,
+            provider_request: false,
         }
+    }
+
+    pub fn with_provider_request(mut self) -> Self {
+        self.provider_request = true;
+        self
     }
 }
 

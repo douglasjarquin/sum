@@ -38,6 +38,10 @@ A row must never require Rust, Cargo, Jev, or `TYPESAFE_API_KEY` to demonstrate 
 If a future change wires the helper into an authenticated workflow, qualify disabled, unapproved, key-absent, abstained, fallback, revoked, stale, cancelled, and deadline-expired behavior with the real caller before claiming that integration.
 Loopback fixtures prove the helper boundary; they do not prove live TypeSafe behavior or production latency/cost.
 
+Issue #402 adds offline consumer-helper acceptance for the nine native workflow consumers in [Bounded judgments](judgments.md).
+The observable offline result is the typed consumer continuation: work-kind routes stay caller-approved, missing tag vocabularies and single execution contexts make zero calls, correction output remains a proposal or caller-executed authorized persistence plan, required routine obligations pass through, readability remains advisory, reviewer/computer output remains a preference, and capability-gated reset/job uses stay unavailable without qualified hooks.
+Authenticated native adoption, live TypeSafe service behavior, real provider reset inventory/redemption, and real permission-hook qualification remain separate unrun scenarios until explicitly exercised.
+
 ## Review and PR evidence acceptance
 
 Use the final candidate in at least two available harness/skill-stack combinations, recording which combinations actually ran.
