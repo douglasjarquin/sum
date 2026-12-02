@@ -100,8 +100,23 @@ After capture, continue the repair through final reporting or save and send a sp
 
 Keep the referenced Sum checkout available while helpers use it, including when working in another repository.
 Use native `hc run --bg` from the validated lead so HC supplies parentage, notifications, and parent-linked lifetime.
-Read `hc run --help` for the installed launch syntax and selected interactive harness.
+Read `hc run --help` for the installed launch syntax and selected interactive harness; put an explicit `--` after every option and before positional template or argv words, so a hyphen-leading template such as `-build` remains positional.
 Preserve the user's chosen harness, account, model, and permissions; inspect any template before adopting its command or model.
+Every explicit user constraint wins even when the user does not name a template.
+When the user names a template for this assignment, that pin wins.
+When the user constrains the harness, account, model, or permission mode without naming a template, use a matching explicit `--pin` only after inspecting that the template satisfies every constraint; if no installed template can express and verify the constraint, use the existing manual launch path instead.
+Never let standing routing policy substitute for or override an explicit user choice.
+Only when no such explicit constraint applies and the operator has enabled [template routing](../../docs/routing.md), run `sum-route select` for the role immediately before launch and use the selected template without asking again.
+Follow the named-template verification and reselection boundary in [template routing](../../docs/routing.md#commands-and-records); native HC does not bind a launch to the selected template digest.
+For that named-template handoff, compare `sum-route inspect --templates-dir <dir> -- <template>` `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper` immediately before launch.
+After launch and before relying on the worker, reconcile `hc get <addr> --json` `template` with the selected launch, privately compare every element and the count of the returned `argv` with the complete command parsed from the revision-verified template bytes (including `env` wrapper assignments and harness arguments), and re-check those four inspected template fields.
+An identically computed length-framed argv digest is an equivalent private comparison; never record raw argv or environment values.
+Any inspection failure, missing executable, template mismatch, argv difference, or inspected-field mismatch stops the launch or closes the owned mismatched terminal, discards the stale decision, and reselects.
+When routing input includes a fixed argv-only helper entry, use the immutable private snapshot procedure in [template routing](../../docs/routing.md#commands-and-records) before launch.
+Record its source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, and reason codes in the task note; on no eligible route, record that blocker and continue independent work.
+Pass only the verified local hostname as `--machine` or omit it for a local launch; never let local inspection stand in for a remote machine.
+When routing is disabled or `sum-route` is absent, do not invoke the selector; use the existing manual template choice as before.
+For a fixed argv-only entry in that state, use the same immutable private snapshot procedure and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
 Do not substitute a one-shot print-mode agent for an interactive helper.
 Default launches omit `--no-parent`, `--no-notify`, and `--outlive-parent`.
 An exceptional outliving helper needs an explicit reason and manual recovery/reporting plan in the task note.
@@ -109,8 +124,9 @@ An exceptional outliving helper needs an explicit reason and manual recovery/rep
 For example, after validating the native prerequisite, substitute actual task-specific values:
 
 ```sh
-hc run --bg --name "task-tests" --cwd "/absolute/task-worktree" <project-check-command>
-hc run --bg --name "task-review" --cwd "/absolute/task-worktree" codex --no-daemon "<complete brief with absolute procedure/report paths and actual parent>"
+hc run --bg --name "task-tests" --cwd "/absolute/task-worktree" -- <project-check-command>
+hc run --bg --name "task-review" --cwd "/absolute/task-worktree" -- codex --no-daemon "<complete brief with absolute procedure/report paths and actual parent>"
+hc run --bg --name "task-template" --cwd "/absolute/task-worktree" -- "<template>" "<complete brief with absolute procedure/report paths and actual parent>"
 ```
 
 Record exact returned addresses; names aid discovery but do not establish ownership after recovery.

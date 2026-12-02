@@ -122,16 +122,40 @@ For example:
 
 ```json
 {
-  "build": {"template": "my-builder"},
-  "repair": {"template": "my-builder"},
-  "review": {"argv": ["/absolute/path/to/reviewer"]}
+  "version": 1,
+  "roles": {
+    "build": {"template": "my-builder"},
+    "repair": {"template": "my-builder"},
+    "review": {"argv": ["/absolute/path/to/reviewer"]}
+  }
 }
 ```
+
+The versioned document has exactly the top-level `version` and `roles` keys, version `1`, and an object value for `roles`; malformed JSON, another version, unknown top-level keys, or a non-object `roles` value rejects the whole settings file before selection.
+The pre-routing unversioned direct role-entry form remains readable so existing fixed helper settings keep working; write new profiles in the versioned form.
+Document structure stays strict, while launch-setting validation is role-local: an invalid sibling role does not block a valid requested role, and an invalid requested role fails closed before launch.
+
+A role entry of `{"auto": true}` instead opts that role into automatic [template routing](../../../docs/routing.md) under a private `routing.json` beside `helpers.json`.
+Fixed `template` and `argv` entries stay pins and are never replaced by policy.
 
 Before reserving a lane or claiming a new issue, resolve the assignment's launch settings from the enrolled profile directory.
 If using a named template, inspect it on the isolated factory core and verify that its command, account, and permissions match the operator's approval.
 When a role entry gives both fields, require the configured template to match that argv.
-If a role has no approved launch settings, record the blocker for that assignment and continue other eligible work.
+For an `auto` role, first check every explicit user constraint on the assignment's harness, account, model, or permission mode.
+When such a constraint applies, use an inspected matching fixed entry or explicit `--pin`; if the selector request cannot express and verify it, use the manual launch path instead of automatic policy.
+Never let standing policy override that explicit choice.
+Only for an unconstrained `auto` role with routing enabled and `sum-route` installed, run `sum-route select` with `--helpers`, `--policy`, `--context factory`, and the factory core's template directory immediately before launch, and launch exactly the selected template.
+Follow the named-template verification and reselection boundary in [template routing](../../../docs/routing.md#commands-and-records); native HC does not bind a launch to the selected template digest.
+For that named-template handoff, compare `sum-route inspect --templates-dir <dir> -- <template>` `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper` immediately before launch.
+After launch and before relying on the worker, reconcile `hc get <addr> --json` `template` with the selected launch, privately compare every element and the count of the returned `argv` with the complete command parsed from the revision-verified template bytes (including `env` wrapper assignments and harness arguments), and re-check those four inspected template fields.
+An identically computed length-framed argv digest is an equivalent private comparison; never record raw argv or environment values.
+Any inspection failure, missing executable, template mismatch, argv difference, or inspected-field mismatch stops the launch or closes the owned mismatched terminal, discards the stale decision, and reselects.
+When routing is enabled and any fixed entry is argv-only, use the immutable private snapshot procedure in [template routing](../../../docs/routing.md#commands-and-records) for selection and launch; never launch an unverified reread of the mutable `helpers.json`.
+When routing is disabled or `sum-route` is absent, do not invoke the selector; parse the same private snapshot and pass the fixed argv elements exactly as separate interactive-command words to native `hc run --bg`.
+Record the selection's source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, and reason codes in the issue's task note.
+The `--machine` value must be the verified local hostname inspected by `sum-route`; do not use local executable facts for a remote launch target.
+If a role has no approved launch settings, or selection returns no eligible route, record the blocker for that assignment and continue other eligible work.
+The wake script's fixed coordinator argv is not worker-selection configuration.
 Launch the approved role through [Work](../../sum-work/SKILL.md#brief-and-launch) with its assignment brief.
 
 ## Review and promotion

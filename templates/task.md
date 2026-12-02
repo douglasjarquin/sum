@@ -19,6 +19,7 @@ Refresh it whenever the note is updated.
 ## Goal and authority
 
 Approved goal, scope, user-selected harness/model/permissions, and standing decisions:
+Launch route per helper role (pin or policy source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, reason codes), when routing is used:
 
 ## Source and candidate
 

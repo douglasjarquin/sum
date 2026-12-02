@@ -1,9 +1,11 @@
 # Architecture
 
 Sum owns working instructions; HC owns live terminals and native communication, Git owns source isolation, and the target project owns verification.
-There is no Sum executable, registry, task database, receipt protocol, lifecycle engine, release staging, collector, or background service.
+There is no required Sum executable, registry, task database, receipt protocol, lifecycle engine, release staging, collector, or background service.
 The `sum-verify` binary under `tools/verify/` is a separate, optional developer tool for the [verification contract](../VERIFY.md); ordinary instruction use never builds, installs, or runs it.
 The `sum-judge` helper under `tools/judge/` is likewise an optional bounded-judgment tool documented in [Bounded judgments](judgments.md); ordinary instruction use never builds, installs, or runs it.
+The optional `sum-route` helper under `tools/route/` is a short-lived, read-only command that selects an approved HC template before a native launch; see [template routing](routing.md).
+It holds no state and runs no service, and Work and factory launches without it keep their manual or fixed choices.
 
 The approved task selects the role: an explicit bounded helper stays bounded, maintenance of Sum itself uses [Develop](../skills/sum-develop/SKILL.md), and operational coordination uses the native HC lead workflow.
 Role selection precedes HC prerequisites and survives verification, review, finish, and resume.

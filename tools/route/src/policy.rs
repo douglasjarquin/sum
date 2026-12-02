@@ -1,0 +1,779 @@
+//! Private operator inputs: the standing routing policy, legacy `helpers.json`
+//! pins, and normalized capacity facts supplied by the quota work (#398).
+//!
+//! All three are strict JSON documents; unknown fields are errors so a typo can
+//! never silently widen what the policy allows.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::template::valid_name;
+
+pub const POLICY_VERSION: u32 = 1;
+pub const FACTS_VERSION: u32 = 1;
+pub const HELPERS_VERSION: u32 = 1;
+
+/// Standing policy: which approved templates may serve which roles, in what order.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub version: u32,
+    pub templates: BTreeMap<String, Candidate>,
+    pub roles: BTreeMap<String, RolePolicy>,
+}
+
+/// One existing HC template and the facts the operator approved for it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    #[serde(default)]
+    pub capabilities: BTreeSet<String>,
+    #[serde(default)]
+    pub quality: u32,
+    /// Absent means any machine; present restricts to the listed machine names.
+    pub machines: Option<BTreeSet<String>>,
+    pub projects: Option<BTreeSet<String>>,
+    pub contexts: Option<BTreeSet<String>>,
+    pub max_concurrent: Option<u32>,
+    pub approved: Approval,
+}
+
+/// Launch facts the operator approved. A template that drifts from them is ineligible.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    /// Canonical absolute target the template's program must resolve to.
+    pub executable: String,
+    /// Resolved `env` wrapper path, or absent when the command uses no wrapper.
+    #[serde(default)]
+    pub env_wrapper: Option<String>,
+    /// Permission profile as reported by `sum-route inspect` (`inherited` when none).
+    pub permission: String,
+    /// Required strict pin on the effective launch, including its operative body.
+    pub launch_digest: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolePolicy {
+    /// Allowed templates for this role, most preferred first.
+    pub preference: Vec<String>,
+    #[serde(default)]
+    pub min_quality: u32,
+    #[serde(default)]
+    pub require: BTreeSet<String>,
+    #[serde(default)]
+    pub fallback: Fallback,
+    #[serde(default)]
+    pub unknown_quota: UnknownQuota,
+    #[serde(default)]
+    pub quota: QuotaUse,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Fallback {
+    /// Any later eligible preference may serve when earlier ones cannot.
+    #[default]
+    Next,
+    /// Only the first preference may serve.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnknownQuota {
+    #[default]
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuotaUse {
+    /// Configured preference order alone ranks eligible candidates.
+    #[default]
+    Ignore,
+    /// Among eligible candidates, available beats unknown beats low; preference breaks ties.
+    PreferHeadroom,
+}
+
+impl Policy {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let policy: Policy =
+            serde_json::from_slice(bytes).map_err(|e| format!("routing policy: {e}"))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.version != POLICY_VERSION {
+            return Err(format!(
+                "routing policy: unsupported version {} (expected {POLICY_VERSION})",
+                self.version
+            ));
+        }
+        for (name, candidate) in &self.templates {
+            if !valid_name(name) {
+                return Err(format!("routing policy: invalid template name {name:?}"));
+            }
+            if !candidate.approved.executable.starts_with('/') {
+                return Err(format!(
+                    "routing policy: {name} approved.executable must be an absolute canonical target"
+                ));
+            }
+            if let Some(wrapper) = &candidate.approved.env_wrapper
+                && !wrapper.starts_with('/')
+            {
+                return Err(format!(
+                    "routing policy: {name} approved.env_wrapper must be absolute"
+                ));
+            }
+            if candidate.approved.permission.is_empty() {
+                return Err(format!(
+                    "routing policy: {name} approved.permission is empty"
+                ));
+            }
+            let digest = &candidate.approved.launch_digest;
+            let hex = digest.strip_prefix("sha256:").unwrap_or("");
+            if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "routing policy: {name} approved.launch_digest must be a sha256 digest"
+                ));
+            }
+        }
+        for (role, rule) in &self.roles {
+            if rule.preference.is_empty() {
+                return Err(format!("routing policy: role {role} has no preference"));
+            }
+            let mut seen = BTreeSet::new();
+            for name in &rule.preference {
+                if !self.templates.contains_key(name) {
+                    return Err(format!(
+                        "routing policy: role {role} prefers undefined template {name}"
+                    ));
+                }
+                if !seen.insert(name) {
+                    return Err(format!("routing policy: role {role} lists {name} twice"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One role entry in the factory's private `helpers.json`.
+#[derive(Debug, Clone)]
+pub struct HelperEntry {
+    pub template: Option<String>,
+    pub argv: Option<Vec<String>>,
+    /// Additive form: `{"auto": true}` opts the role into policy selection.
+    pub auto: bool,
+}
+
+pub type Helpers = BTreeMap<String, HelperEntry>;
+
+/// A syntax-validated JSON value. Object members stay in order so duplicates in
+/// a requested role remain visible to validation instead of being collapsed by
+/// a map type. Conversion errors use only field names and expected types.
+#[derive(Debug, Clone)]
+enum JsonShape {
+    Null,
+    Bool(bool),
+    Number(JsonNumber),
+    String(String),
+    Array(Vec<JsonShape>),
+    Object(Vec<(String, JsonShape)>),
+}
+
+#[derive(Debug, Clone)]
+enum JsonNumber {
+    I64(i64),
+    U64(u64),
+    F64,
+}
+
+impl JsonNumber {
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::I64(value) => u64::try_from(*value).ok(),
+            Self::U64(value) => Some(*value),
+            Self::F64 => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonShape {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonShapeVisitor)
+    }
+}
+
+struct JsonShapeVisitor;
+
+impl<'de> Visitor<'de> for JsonShapeVisitor {
+    type Value = JsonShape;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(JsonShape::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(JsonShape::Number(JsonNumber::I64(value)))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(JsonShape::Number(JsonNumber::U64(value)))
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(JsonShape::Number(JsonNumber::F64))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(JsonShape::String(value.to_string()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(JsonShape::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(JsonShape::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(JsonShape::Null)
+    }
+
+    fn visit_seq<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::with_capacity(access.size_hint().unwrap_or(0));
+        while let Some(value) = access.next_element::<JsonShape>()? {
+            values.push(value);
+        }
+        Ok(JsonShape::Array(values))
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut fields = Vec::with_capacity(access.size_hint().unwrap_or(0));
+        while let Some(key) = access.next_key::<String>()? {
+            let value = access.next_value::<JsonShape>()?;
+            fields.push((key, value));
+        }
+        Ok(JsonShape::Object(fields))
+    }
+}
+
+fn invalid<T, E>(message: &'static str) -> Result<T, E>
+where
+    E: de::Error,
+{
+    Err(E::custom(message))
+}
+
+/// Parsed `helpers.json` document structure. Role entries stay uninterpreted
+/// here so one role-local error cannot reject an unrelated assignment.
+pub struct HelpersDocument {
+    roles: BTreeMap<String, JsonShape>,
+}
+
+impl<'de> Deserialize<'de> for HelpersDocument {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(HelpersDocumentVisitor)
+    }
+}
+
+struct HelpersDocumentVisitor;
+
+impl<'de> Visitor<'de> for HelpersDocumentVisitor {
+    type Value = HelpersDocument;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a helpers.json object")
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut envelope_keys = BTreeSet::new();
+        let mut legacy_roles = BTreeMap::new();
+        let mut version = None;
+        let mut versioned_roles = None;
+        while let Some(key) = access.next_key::<String>()? {
+            if !envelope_keys.insert(key.clone()) {
+                return invalid("duplicate envelope key");
+            }
+            match key.as_str() {
+                "version" => version = Some(access.next_value::<JsonShape>()?),
+                "roles" => versioned_roles = Some(access.next_value_seed(RolesSeed)?),
+                _ => {
+                    let entry = access.next_value::<JsonShape>()?;
+                    legacy_roles.insert(key, entry);
+                }
+            }
+        }
+
+        if version.is_some() || versioned_roles.is_some() {
+            if !legacy_roles.is_empty() {
+                return invalid("versioned document allows only version and roles");
+            }
+            let (Some(version), Some(roles)) = (version, versioned_roles) else {
+                return invalid("versioned document allows only version and roles");
+            };
+            return match version {
+                JsonShape::Number(number) if number.as_u64() == Some(HELPERS_VERSION as u64) => {
+                    Ok(HelpersDocument { roles })
+                }
+                JsonShape::Number(_) => Err(<A::Error as de::Error>::custom(format!(
+                    "unsupported version (expected {HELPERS_VERSION})"
+                ))),
+                _ => invalid("version must be a number"),
+            };
+        }
+        Ok(HelpersDocument {
+            roles: legacy_roles,
+        })
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("top level must be an object")
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("top level must be an object")
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("top level must be an object")
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("top level must be an object")
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("top level must be an object")
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("top level must be an object")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("top level must be an object")
+    }
+
+    fn visit_seq<A>(self, _: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        invalid("top level must be an object")
+    }
+}
+
+struct RolesSeed;
+
+impl<'de> de::DeserializeSeed<'de> for RolesSeed {
+    type Value = BTreeMap<String, JsonShape>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(RolesVisitor)
+    }
+}
+
+struct RolesVisitor;
+
+impl<'de> Visitor<'de> for RolesVisitor {
+    type Value = BTreeMap<String, JsonShape>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a helpers.json roles object")
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut roles = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        while let Some(role) = access.next_key::<String>()? {
+            if !seen.insert(role.clone()) {
+                return invalid("duplicate role");
+            }
+            let entry = access.next_value::<JsonShape>()?;
+            roles.insert(role, entry);
+        }
+        Ok(roles)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("roles must be an object")
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("roles must be an object")
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("roles must be an object")
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("roles must be an object")
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("roles must be an object")
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("roles must be an object")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        invalid("roles must be an object")
+    }
+
+    fn visit_seq<A>(self, _: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        invalid("roles must be an object")
+    }
+}
+
+impl HelpersDocument {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| format!("helpers.json: {e}"))
+    }
+
+    /// Validates and returns only the requested role entry.
+    pub fn helper_for_role(&self, role: &str) -> Result<Option<HelperEntry>, String> {
+        let Some(raw) = self.roles.get(role) else {
+            return Ok(None);
+        };
+        let entry = helper_entry_from_shape(role, raw)?;
+        validate_helper(role, &entry)?;
+        Ok(Some(entry))
+    }
+}
+
+fn helper_entry_from_shape(role: &str, raw: &JsonShape) -> Result<HelperEntry, String> {
+    let JsonShape::Object(fields) = raw else {
+        return Err(format!("helpers.json: role {role} must be an object"));
+    };
+    let mut seen = BTreeSet::new();
+    let mut template = None;
+    let mut argv = None;
+    let mut auto = false;
+    for (field, value) in fields {
+        if !seen.insert(field.as_str()) {
+            return Err(format!(
+                "helpers.json: role {role} contains a duplicate field"
+            ));
+        }
+        match field.as_str() {
+            "template" => {
+                let JsonShape::String(value) = value else {
+                    return Err(format!(
+                        "helpers.json: role {role} field template must be a string"
+                    ));
+                };
+                template = Some(value.clone());
+            }
+            "argv" => {
+                let JsonShape::Array(items) = value else {
+                    return Err(format!(
+                        "helpers.json: role {role} field argv must be an array of strings"
+                    ));
+                };
+                let mut command = Vec::with_capacity(items.len());
+                for item in items {
+                    let JsonShape::String(item) = item else {
+                        return Err(format!(
+                            "helpers.json: role {role} field argv must be an array of strings"
+                        ));
+                    };
+                    command.push(item.clone());
+                }
+                argv = Some(command);
+            }
+            "auto" => {
+                let JsonShape::Bool(value) = value else {
+                    return Err(format!(
+                        "helpers.json: role {role} field auto must be a boolean"
+                    ));
+                };
+                auto = *value;
+            }
+            _ => {
+                return Err(format!(
+                    "helpers.json: role {role} contains an unknown field"
+                ));
+            }
+        }
+    }
+    Ok(HelperEntry {
+        template,
+        argv,
+        auto,
+    })
+}
+
+fn validate_helper(role: &str, entry: &HelperEntry) -> Result<(), String> {
+    let fixed = entry.template.is_some() || entry.argv.is_some();
+    if entry.auto && fixed {
+        return Err(format!(
+            "helpers.json: role {role} mixes auto with a fixed template or argv"
+        ));
+    }
+    if !entry.auto && !fixed {
+        return Err(format!("helpers.json: role {role} has no launch setting"));
+    }
+    if let Some(name) = &entry.template
+        && !valid_name(name)
+    {
+        return Err(format!(
+            "helpers.json: role {role} has an invalid template name"
+        ));
+    }
+    if let Some(argv) = &entry.argv
+        && argv.first().is_none_or(|p| !p.starts_with('/'))
+    {
+        return Err(format!(
+            "helpers.json: role {role} argv must start with an absolute executable"
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly parses every role entry. The command interface uses
+/// `HelpersDocument::helper_for_role` instead so sibling roles stay isolated.
+pub fn parse_helpers(bytes: &[u8]) -> Result<Helpers, String> {
+    let document = HelpersDocument::parse(bytes)?;
+    let mut helpers = Helpers::new();
+    for role in document.roles.keys() {
+        if let Some(entry) = document.helper_for_role(role)? {
+            helpers.insert(role.clone(), entry);
+        }
+    }
+    Ok(helpers)
+}
+
+/// Normalized capacity observations. Producing them is the quota issue's job;
+/// this selector only consumes the shape and never reads providers itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Facts {
+    pub version: u32,
+    #[serde(default)]
+    pub templates: BTreeMap<String, TemplateFacts>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateFacts {
+    #[serde(default)]
+    pub quota: Quota,
+    /// Live assignments already using this template, when known.
+    pub active: Option<u32>,
+    /// Opaque, non-secret reference to the observation that produced these facts.
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Quota {
+    Available,
+    Low,
+    Exhausted,
+    #[default]
+    Unknown,
+}
+
+impl Facts {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let facts: Facts = serde_json::from_slice(bytes).map_err(|e| format!("facts: {e}"))?;
+        if facts.version != FACTS_VERSION {
+            return Err(format!(
+                "facts: unsupported version {} (expected {FACTS_VERSION})",
+                facts.version
+            ));
+        }
+        Ok(facts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"{"version":1,
+      "templates":{"a":{"approved":{"executable":"/bin/a","permission":"inherited","launch_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}},
+      "roles":{"build":{"preference":["a"]}}}"#;
+
+    #[test]
+    fn parses_minimal_policy_with_defaults() {
+        let policy = Policy::parse(MINIMAL.as_bytes()).unwrap();
+        let rule = &policy.roles["build"];
+        assert_eq!(rule.fallback, Fallback::Next);
+        assert_eq!(rule.unknown_quota, UnknownQuota::Allow);
+        assert_eq!(rule.quota, QuotaUse::Ignore);
+    }
+
+    #[test]
+    fn rejects_unsafe_or_ambiguous_policies() {
+        let cases = [
+            MINIMAL.replace("\"version\":1", "\"version\":2"),
+            MINIMAL.replace("\"preference\":[\"a\"]", "\"preference\":[\"b\"]"),
+            MINIMAL.replace("\"preference\":[\"a\"]", "\"preference\":[\"a\",\"a\"]"),
+            MINIMAL.replace("\"preference\":[\"a\"]", "\"preference\":[]"),
+            MINIMAL.replace("/bin/a", "bin/a"),
+            MINIMAL.replace("\"approved\"", "\"qualty\":1,\"approved\""),
+            MINIMAL.replace("\"preference\"", "\"fallback\":\"any\",\"preference\""),
+        ];
+        for case in cases {
+            assert!(Policy::parse(case.as_bytes()).is_err(), "{case}");
+        }
+    }
+
+    #[test]
+    fn helpers_keep_fixed_pins_and_accept_auto() {
+        let helpers = parse_helpers(
+            br#"{"build":{"template":"b"},"review":{"argv":["/bin/r"]},"repair":{"auto":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(helpers["build"].template.as_deref(), Some("b"));
+        assert!(helpers["repair"].auto);
+        for bad in [
+            r#"{"build":{"auto":true,"template":"b"}}"#,
+            r#"{"build":{}}"#,
+            r#"{"build":{"argv":["rel"]}}"#,
+            r#"{"build":{"template":"../x"}}"#,
+        ] {
+            assert!(parse_helpers(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn strict_helper_parse_rejects_duplicates_without_echoing_values() {
+        for bad in [
+            r#"{"build":{"template":"a","template":"b"}}"#,
+            r#"{"version":1,"roles":{"build":{"template":"a","template":"b"}}}"#,
+            r#"{"version":2,"version":1,"roles":{"build":{"template":"a"}}}"#,
+            r#"{"version":1,"roles":{"build":{"template":"a"},"build":{"template":"b"}}}"#,
+            r#"{"build":{"template":"a"},"build":{"template":"b"}}"#,
+            r#"{"build":{"template":"a"},"review":{"template":"x","template":"y"}}"#,
+        ] {
+            let err = parse_helpers(bad.as_bytes()).unwrap_err();
+            assert!(err.contains("duplicate"), "{bad}: {err}");
+        }
+
+        let err = parse_helpers(
+            br#"{"build":{"argv":"env SECRET=PRIVATE_ENV_SECRET_MARKER_991 devin"}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("role build field argv must be an array of strings"),
+            "{err}"
+        );
+        assert!(!err.contains("PRIVATE_ENV_SECRET_MARKER_991"), "{err}");
+    }
+
+    #[test]
+    fn facts_default_to_unknown() {
+        let facts = Facts::parse(br#"{"version":1,"templates":{"a":{"active":1}}}"#).unwrap();
+        assert_eq!(facts.templates["a"].quota, Quota::Unknown);
+        assert!(Facts::parse(br#"{"version":1,"templates":{"a":{"quota":"plenty"}}}"#).is_err());
+    }
+}

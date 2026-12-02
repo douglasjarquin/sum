@@ -5,6 +5,7 @@ Automated rows run in mise run verify; manual rows remain not-run unless actuall
 
 - [Instruction package and native acceptance](native.md)
 - [Portable verification](verification.md)
+- [Template routing](routing.md)
 - [Before/after evidence](evidence.md)
 - [Bounded judgments](judgments.md)
 - [Public website](site.md)
