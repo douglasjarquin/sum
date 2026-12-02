@@ -153,6 +153,8 @@ A flat object merely calling itself v2, an unknown schema version, duplicate JSO
 Go's `null` slice forms for observations, windows, failures, metadata, and diagnostics are accepted as empty lists.
 
 `--remainder-live codex|grok|devin` invokes bounded one-shot `remainder --provider PROVIDER --profile PROFILE --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocesses for each repetition.
+Unlike file/offline selection, this live mode may refresh Remainder’s own cache under Remainder’s cache contract.
+Collection contexts come only from frozen approved template snapshots that pass approval, machine, role, capability, quality, and other non-quota eligibility checks; validated `env` assignments and explicit unsets are applied to the child without exposing values in decisions.
 `PROFILE` and the provider credential-home environment are derived independently from the current approved templates for the selected role; the ambient default profile is used only when that role's template uses the default context.
 The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2, empty stdout, and the producer's unsupported-format diagnostic on stderr.
 When exit 1, 2, 3, or 130 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.

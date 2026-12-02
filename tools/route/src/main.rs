@@ -12,6 +12,8 @@ use sum_route::remainder;
 use sum_route::select::{self, Decision, Inputs, Outcome, Request};
 use sum_route::template;
 
+type CredentialOverrides = Vec<(String, Option<String>)>;
+
 const USAGE: &str = "\
 usage:
   sum-route inspect <template> [--templates-dir DIR]
@@ -143,67 +145,6 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
     }
 }
 
-fn live_contexts(
-    provider: &str,
-    role: &str,
-    policy: Option<&Policy>,
-    templates_dir: &std::path::Path,
-) -> Vec<(String, Vec<(String, String)>)> {
-    let home_key = match provider {
-        "codex" => "CODEX_HOME",
-        "grok" => "GROK_HOME",
-        "devin" => "DEVIN_HOME",
-        _ => return vec![("default".into(), Vec::new())],
-    };
-    let mut contexts = Vec::new();
-    if let Some(policy) = policy
-        && let Some(role) = policy.roles.get(role)
-    {
-        for name in &role.preference {
-            let Ok(template) = template::load(templates_dir, name) else {
-                continue;
-            };
-            let Ok(facts) = template::inspect(&template) else {
-                continue;
-            };
-            if facts.harness != provider {
-                continue;
-            }
-            let profile = facts
-                .credential_profile
-                .clone()
-                .unwrap_or_else(|| "default".into());
-            let mut credential_env = Vec::new();
-            if let Ok(argv) = template::split_command(&template.frontmatter["command"])
-                && argv
-                    .first()
-                    .and_then(|part| std::path::Path::new(part).file_name())
-                    .is_some_and(|name| name == "env")
-            {
-                for part in argv.iter().skip(1) {
-                    let Some((key, value)) = part.split_once('=') else {
-                        if !part.starts_with('-') {
-                            break;
-                        }
-                        continue;
-                    };
-                    if key == home_key {
-                        credential_env.push((key.to_string(), value.to_string()));
-                    }
-                }
-            }
-            let context = (profile, credential_env);
-            if !contexts.contains(&context) {
-                contexts.push(context);
-            }
-        }
-    }
-    if contexts.is_empty() {
-        contexts.push(("default".into(), Vec::new()));
-    }
-    contexts
-}
-
 fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -300,6 +241,15 @@ fn run(args: Args) -> Result<ExitCode, String> {
         ),
         None => None,
     };
+    let inspected_machine = local_machine();
+    let preflight_inputs = Inputs {
+        policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
+        helpers: helpers.as_ref(),
+        facts: facts.as_ref().map(|(f, rev)| (f, rev.clone())),
+        remainder: None,
+        templates_dir: &templates_dir,
+        inspected_machine: inspected_machine.as_deref(),
+    };
     let remainder_evidence =
         if automatic && (!args.remainder_files.is_empty() || !args.remainder_live.is_empty()) {
             let mut sets = Vec::new();
@@ -307,12 +257,21 @@ fn run(args: Args) -> Result<ExitCode, String> {
                 sets.push(remainder::read_file(path));
             }
             for provider in &args.remainder_live {
-                for (profile, credential_env) in live_contexts(
-                    provider,
-                    &args.request.role,
-                    policy.as_ref().map(|(policy, _)| policy),
-                    &templates_dir,
-                ) {
+                let mut contexts: Vec<(String, CredentialOverrides)> = Vec::new();
+                for snapshot in
+                    select::prequota_live_snapshots(&args.request, &preflight_inputs, provider)
+                {
+                    let profile = snapshot
+                        .facts
+                        .credential_profile
+                        .clone()
+                        .unwrap_or_else(|| "default".into());
+                    let context = (profile, snapshot.facts.env_overrides.clone());
+                    if !contexts.contains(&context) {
+                        contexts.push(context);
+                    }
+                }
+                for (profile, credential_env) in contexts {
                     sets.push(remainder::invoke_with_context(
                         provider,
                         &args.remainder_bin,
@@ -325,7 +284,6 @@ fn run(args: Args) -> Result<ExitCode, String> {
         } else {
             None
         };
-    let inspected_machine = local_machine();
     let inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),

@@ -43,6 +43,10 @@ pub struct LaunchFacts {
     pub harness: String,
     /// Names, never values, of environment assignments made by an `env` wrapper.
     pub env_keys: Vec<String>,
+    /// Effective assignments and explicit unsets from a validated `env` wrapper.
+    /// Values remain process-local and are never serialized into decisions.
+    #[serde(skip)]
+    pub env_overrides: Vec<(String, Option<String>)>,
     /// Harness credential profile selected by the launch argv, when explicit.
     /// This is operational routing context and is not serialized into decisions.
     #[serde(skip)]
@@ -369,6 +373,7 @@ pub fn inspect_argv(
         credential_profile: parsed.credential_profile,
         harness,
         env_keys: analyzed.env_keys,
+        env_overrides: argv_env_overrides(argv, analyzed.program_index),
         submit,
     })
 }
@@ -468,6 +473,42 @@ fn analyze_argv(argv: &[String]) -> Result<ArgvAnalysis, String> {
         }
     }
     Err("env wrapper starts no program".into())
+}
+
+/// Returns the validated `env` wrapper credential environment as effective
+/// assignments (`Some`) and explicit unsets (`None`) in argument order.
+pub fn env_overrides(template: &Template) -> Result<Vec<(String, Option<String>)>, TemplateError> {
+    let malformed = |why: String| TemplateError::Malformed(template.name.clone(), why);
+    let command = template
+        .frontmatter
+        .get("command")
+        .ok_or_else(|| malformed("missing command".into()))?;
+    let argv = split_command(command).map_err(malformed)?;
+    let analyzed = analyze_argv(&argv).map_err(malformed)?;
+    if analyzed.wrapper.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(argv_env_overrides(&argv, analyzed.program_index))
+}
+
+fn argv_env_overrides(argv: &[String], program_index: usize) -> Vec<(String, Option<String>)> {
+    let mut effective: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut i = 1;
+    while i < program_index {
+        let arg = &argv[i];
+        if arg == "-u" {
+            if let Some(key) = argv.get(i + 1) {
+                effective.insert(key.clone(), None);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((key, value)) = arg.split_once('=') {
+            effective.insert(key.to_string(), Some(value.to_string()));
+        }
+        i += 1;
+    }
+    effective.into_iter().collect()
 }
 
 fn resolve(spec: &str, path_var: Option<&str>) -> Result<(Option<PathBuf>, &'static str), String> {

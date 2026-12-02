@@ -556,7 +556,7 @@ fn validate_owner_mode(metadata: &fs::Metadata, what: &str, mode: u32) -> Result
 fn read_validated_file(path: &Path, what: &str) -> Result<Vec<u8>, String> {
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| format!("cannot read {what}: {e}"))?;
     validate_file_metadata(&file.metadata().map_err(|e| e.to_string())?, what)?;
@@ -572,15 +572,26 @@ fn resolve_worktree_root(checkout: &str) -> Result<PathBuf, String> {
     if !canonical.is_dir() {
         return Err("checkout-canonicalization-failed".into());
     }
-    for directory in canonical.ancestors() {
-        let marker = directory.join(".git");
-        if fs::symlink_metadata(&marker).is_ok_and(|metadata| {
-            !metadata.file_type().is_symlink() && (metadata.is_dir() || metadata.is_file())
-        }) {
-            return Ok(directory.to_path_buf());
-        }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&canonical)
+        .args(["rev-parse", "--show-toplevel"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .output()
+        .map_err(|_| "checkout-worktree-unresolvable".to_string())?;
+    if !output.status.success() {
+        return Err("checkout-worktree-unresolvable".into());
     }
-    Err("checkout-worktree-unresolvable".into())
+    let root = String::from_utf8(output.stdout)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty() && !text.contains('\0'))
+        .ok_or("checkout-worktree-unresolvable")?;
+    fs::canonicalize(root).map_err(|_| "checkout-worktree-unresolvable".to_string())
 }
 
 struct TemporaryPath {

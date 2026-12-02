@@ -304,7 +304,7 @@ fn exit_130_envelope_preserves_cancellation_and_unrelated_exit2_never_falls_back
     std::fs::write(
         &usage,
         format!(
-            "#!/bin/sh\necho \"$6\" >> '{}'\necho 'usage: unexpected' >&2\nexit 2\n",
+            "#!/bin/sh\necho \"$6\" >> '{}'\necho 'invalid command usage: invalid profile --format json-v2' >&2\nexit 2\n",
             count.display()
         ),
     )
@@ -318,4 +318,162 @@ fn exit_130_envelope_preserves_cancellation_and_unrelated_exit2_never_falls_back
     );
     assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn v2_envelope(mut observation: serde_json::Value, metadata_windows: serde_json::Value) -> String {
+    let metadata = serde_json::json!({
+        "provider": observation["provider"], "profile": observation["profile"],
+        "observed_at": observation["observed_at"], "windows": metadata_windows
+    });
+    observation
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_metadata");
+    serde_json::json!({"schema_version":"v2","outcome":"complete","observations":[observation],"observation_metadata":[metadata],"diagnostics":[]}).to_string()
+}
+
+#[test]
+fn linked_constraint_set_preserves_zero_and_applies_linked_reset() {
+    let windows = serde_json::json!([
+        {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"w","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]},
+        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"d","field":"remaining","state":"zero","amount":0,"reset_at":"2999-01-01T00:00:00Z"}]},
+        {"id":"hourly","scope":"account","unit":"percent","limits":[{"id":"h","field":"remaining","state":"unknown","reset_at":"2999-01-01T00:00:00Z"}]}
+    ]);
+    let observation: serde_json::Value =
+        serde_json::from_str(&current_observation("devin", windows)).unwrap();
+    let metadata = serde_json::json!({"weekly":{"category":"quota","applicability":{"kind":"account","execution":"true"},"pool":{"status":"established","jointly_limits":["daily"]}},"daily":{"category":"quota","applicability":{"kind":"account","execution":"true"},"pool":{"status":"established","jointly_limits":["hourly"]}},"hourly":{"category":"quota","applicability":{"kind":"account","execution":"true"},"pool":{"status":"established"}}});
+    let set = EvidenceSet::parse(
+        v2_envelope(observation, metadata.clone()).as_bytes(),
+        "linked",
+    );
+    let policy = AllowancePolicy {
+        windows: vec!["weekly".into()],
+        ..Default::default()
+    };
+    let assessment =
+        sum_route::remainder::assess(&set, "devin", Some(&policy), "build", &Default::default());
+    assert_eq!(
+        assessment.value,
+        AllowanceValue::Zero,
+        "{assessment:?} diagnostics {:?} obs {}",
+        set.diagnostics,
+        set.observations.len()
+    );
+
+    let windows = serde_json::json!([
+        {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"w","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]},
+        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"d","field":"remaining","state":"defined","amount":10,"reset_at":"2000-01-01T00:00:00Z"}]},
+        {"id":"hourly","scope":"account","unit":"percent","limits":[{"id":"h","field":"remaining","state":"defined","amount":20,"reset_at":"2999-01-01T00:00:00Z"}]}
+    ]);
+    let observation: serde_json::Value =
+        serde_json::from_str(&current_observation("devin", windows)).unwrap();
+    let set = EvidenceSet::parse(
+        v2_envelope(observation, metadata).as_bytes(),
+        "linked-reset",
+    );
+    let assessment =
+        sum_route::remainder::assess(&set, "devin", Some(&policy), "build", &Default::default());
+    assert_eq!(assessment.status, AllowanceStatus::Stale);
+}
+
+#[test]
+fn shared_account_pool_key_ignores_extra_product_window_mappings() {
+    let account = serde_json::json!({"id":"credits","scope":"account","unit":"percent","limits":[{"id":"c","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]});
+    let product = serde_json::json!({"id":"feature","scope":"product","unit":"percent","limits":[{"id":"f","field":"remaining","state":"defined","amount":50,"reset_at":"2999-01-02T00:00:00Z"}]});
+    let set = EvidenceSet::parse(
+        current_observation("grok", serde_json::json!([account, product])).as_bytes(),
+        "pool",
+    );
+    let shared = sum_route::remainder::assess(
+        &set,
+        "grok",
+        Some(&AllowancePolicy {
+            windows: vec!["credits".into()],
+            ..Default::default()
+        }),
+        "build",
+        &Default::default(),
+    );
+    let extended = sum_route::remainder::assess(
+        &set,
+        "grok",
+        Some(&AllowancePolicy {
+            windows: vec!["credits".into(), "feature".into()],
+            ..Default::default()
+        }),
+        "build",
+        &Default::default(),
+    );
+    assert!(shared.pool_key.is_some());
+    assert_eq!(shared.pool_key, extended.pool_key);
+}
+
+#[test]
+fn unavailable_outcomes_stay_scoped_and_fractional_observed_at_orders_newest() {
+    let unavailable = serde_json::json!({"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[{"category":"quota_collection_failure","origin":"producer","provider":"grok","profile":"default","message":"down"}]}).to_string();
+    let set = EvidenceSet::parse(unavailable.as_bytes(), "unavailable");
+    assert_eq!(
+        sum_route::remainder::assess(&set, "grok", None, "build", &Default::default()).status,
+        AllowanceStatus::Unavailable
+    );
+    assert_eq!(
+        sum_route::remainder::assess(&set, "devin", None, "build", &Default::default()).status,
+        AllowanceStatus::Unknown
+    );
+
+    let now = sum_route::remainder::current_time();
+    let stem = &now[..19];
+    let older = current_observation("devin", serde_json::json!([{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]}])).replace(&format!(r#""observed_at":"{now}""#), &format!(r#""observed_at":"{stem}.100Z""#));
+    let newer = current_observation("devin", serde_json::json!([{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"zero","amount":0,"reset_at":"2999-01-02T00:00:00Z"}]}])).replace(&format!(r#""observed_at":"{now}""#), &format!(r#""observed_at":"{stem}.200Z""#));
+    let set = EvidenceSet::parse(
+        format!(r#"{{"observations":[{older},{newer}]}}"#).as_bytes(),
+        "fractional",
+    );
+    let assessment =
+        sum_route::remainder::assess(&set, "devin", None, "build", &Default::default());
+    assert_eq!(assessment.value, AllowanceValue::Zero);
+}
+
+#[test]
+fn pace_reserve_requires_documented_uniform_percent_calculation() {
+    for (calculation, expected) in [
+        ("uniform_percent_reserve_v1", Some(-8.0)),
+        ("different", None),
+    ] {
+        let windows = serde_json::json!([{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"defined","amount":42,"reset_at":"2999-01-02T00:00:00Z"}],"pace":{"status":"ahead","calculation":calculation,"reserve_percent_points":-8}}]);
+        let set = EvidenceSet::parse(current_observation("devin", windows).as_bytes(), "pace");
+        let assessment =
+            sum_route::remainder::assess(&set, "devin", None, "build", &Default::default());
+        assert_eq!(assessment.pace_reserve_percent_points, expected);
+    }
+}
+
+#[test]
+fn exact_source_reference_still_requires_exact_launch_profile() {
+    let set = fixture("json-v2-source-context.json");
+    let reference = "sbv1_afa728b6ded5c77b58e629fab65b4b0462a7d0874707f94a9298e0c676eddb98";
+    let policy = AllowancePolicy {
+        context: Some(reference.into()),
+        windows: vec!["model_raw_metered_feature_window_3600".into()],
+        ..Default::default()
+    };
+    let matched = sum_route::remainder::assess_for_launch(
+        &set,
+        "codex",
+        Some(&policy),
+        "build",
+        &Default::default(),
+        (&[], Some("default"), None),
+    );
+    assert!(!matched.windows.is_empty());
+    let mismatched = sum_route::remainder::assess_for_launch(
+        &set,
+        "codex",
+        Some(&policy),
+        "build",
+        &Default::default(),
+        (&[], Some("profile-b"), None),
+    );
+    assert_eq!(mismatched.status, AllowanceStatus::Unknown);
+    assert!(mismatched.windows.is_empty());
 }

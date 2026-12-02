@@ -207,6 +207,97 @@ pub fn decide(request: &Request, inputs: &Inputs) -> Decision {
     by_policy(request, inputs)
 }
 
+/// Frozen template snapshots that pass every non-quota eligibility gate.
+/// Live allowance collection may use only these approved contexts.
+pub struct LiveSnapshot {
+    pub template: String,
+    pub facts: LaunchFacts,
+}
+
+pub fn prequota_live_snapshots(
+    request: &Request,
+    inputs: &Inputs,
+    provider: &str,
+) -> Vec<LiveSnapshot> {
+    let mut effective = request.clone();
+    if effective.machine.is_none() {
+        effective.machine = inputs.inspected_machine.map(str::to_string);
+    }
+    let request = &effective;
+    if !machine_verified(request, inputs) {
+        return Vec::new();
+    }
+    let Some((policy, _)) = &inputs.policy else {
+        return Vec::new();
+    };
+    let Some(rule) = policy.roles.get(&request.role) else {
+        return Vec::new();
+    };
+    let floor = rule.min_quality.max(request.min_quality.unwrap_or(0));
+    let required: BTreeSet<&String> = rule.require.iter().chain(&request.require).collect();
+    let mut snapshots = Vec::new();
+    for name in &rule.preference {
+        let Some(candidate) = policy.templates.get(name) else {
+            continue;
+        };
+        let Ok(template) = template::load(inputs.templates_dir, name) else {
+            continue;
+        };
+        let Ok(facts) = template::inspect(&template) else {
+            continue;
+        };
+        if facts.harness != provider || !launch_problems(&facts).is_empty() {
+            continue;
+        }
+        if permission_unverifiable(&facts) {
+            continue;
+        }
+        let approved = &candidate.approved;
+        if facts
+            .executable
+            .as_ref()
+            .is_some_and(|executable| *executable != approved.executable)
+            || facts.env_wrapper != approved.env_wrapper
+            || facts.permission != approved.permission
+            || approved.launch_digest != facts.launch_digest
+        {
+            continue;
+        }
+        if required
+            .iter()
+            .any(|capability| !candidate.capabilities.contains(*capability))
+            || candidate.quality < floor
+        {
+            continue;
+        }
+        if restricted(&candidate.machines, &request.machine, "machine").is_some()
+            || restricted(&candidate.projects, &request.project, "project").is_some()
+            || restricted(&candidate.contexts, &request.context, "context").is_some()
+        {
+            continue;
+        }
+        let observed = inputs
+            .facts
+            .as_ref()
+            .and_then(|(facts, _)| facts.templates.get(name))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(limit) = candidate.max_concurrent {
+            match observed.active {
+                _ if limit == 0 => continue,
+                Some(active) if active >= limit => continue,
+                None => continue,
+                _ => {}
+            }
+        }
+        snapshots.push(LiveSnapshot {
+            template: name.clone(),
+            facts,
+        });
+    }
+    snapshots
+}
+
 fn observe_template(decision: &mut Decision, facts: &LaunchFacts) {
     decision.observations.push(format!(
         "template:{}@{}",
@@ -431,18 +522,31 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             .map(|facts| facts.harness.clone())
             .unwrap_or_else(|| name.clone());
         let allowance_assessment = inputs.remainder.map(|evidence| {
-            let env_keys: &[String] = launch.as_ref().ok().map_or(&[], |facts| &facts.env_keys);
+            let facts = launch.as_ref().ok();
+            let mut env_keys: Vec<String> =
+                facts.map_or_else(Vec::new, |facts| facts.env_keys.clone());
+            if let Some(facts) = facts {
+                for (key, value) in &facts.env_overrides {
+                    if value.is_none() && !env_keys.contains(key) {
+                        env_keys.push(key.clone());
+                    }
+                }
+            }
+            let profile = facts.and_then(|facts| facts.credential_profile.as_deref());
+            let context = facts.map(|facts| {
+                remainder::collection_context_id(
+                    &harness,
+                    profile.unwrap_or("default"),
+                    &facts.env_overrides,
+                )
+            });
             remainder::assess_for_launch(
                 evidence,
                 &harness,
                 candidate.allowance.as_ref(),
                 &request.role,
                 &decision.effective_require,
-                env_keys,
-                launch
-                    .as_ref()
-                    .ok()
-                    .and_then(|facts| facts.credential_profile.as_deref()),
+                (&env_keys, profile, context.as_deref()),
             )
         });
         let mut effective_quota = observed.quota;

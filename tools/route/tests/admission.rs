@@ -6,6 +6,47 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+fn git_repo(path: &Path, commit: bool) {
+    fs::create_dir_all(path).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    if commit {
+        fs::write(path.join("tracked"), "x").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(["add", "tracked"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qm",
+                    "init"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
 fn lab() -> (PathBuf, PathBuf) {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "admission-{}-{}",
@@ -15,7 +56,7 @@ fn lab() -> (PathBuf, PathBuf) {
     let coordination = root.join("coordination");
     fs::create_dir_all(&coordination).unwrap();
     fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::create_dir_all(root.join("checkout/.git")).unwrap();
+    git_repo(&root.join("checkout"), false);
     (root, coordination)
 }
 
@@ -201,7 +242,7 @@ fn separate_process_reserve_race_and_canonical_checkout_collision_are_excluded()
     let mut children = Vec::new();
     for index in 0..8 {
         let checkout = root.join(format!("race-{index}"));
-        fs::create_dir_all(checkout.join(".git")).unwrap();
+        git_repo(&checkout, false);
         children.push(
             Command::new(env!("CARGO_BIN_EXE_sum-route"))
                 .args(reserve_args(
@@ -241,7 +282,7 @@ fn checkout_subdirectory_collides_with_enclosing_worktree_root_and_zero_limit_re
     assert!(nested.2.contains("checkout-writer-active"), "{}", nested.2);
 
     let other = root.join("other");
-    fs::create_dir_all(other.join(".git")).unwrap();
+    git_repo(&other, false);
     let mut missing_identity = reserve_args(&dir, other.to_str().unwrap(), "missing-identity");
     let task_position = missing_identity
         .iter()
@@ -262,6 +303,72 @@ fn checkout_subdirectory_collides_with_enclosing_worktree_root_and_zero_limit_re
         "{}",
         result.2
     );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn stray_git_directory_does_not_shadow_real_worktree_and_fifo_never_blocks() {
+    let (root, dir) = lab();
+    let repo = root.join("repo");
+    git_repo(&repo, true);
+    fs::create_dir_all(repo.join("nested/.git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let first = run(&reserve_args(&dir, repo.to_str().unwrap(), "root"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    for (path, assignment) in [(repo.join("src"), "subdir"), (repo.join("nested"), "stray")] {
+        let collided = run(&reserve_args(&dir, path.to_str().unwrap(), assignment));
+        assert_eq!(collided.0, 2);
+        assert!(
+            collided.2.contains("checkout-writer-active"),
+            "{}",
+            collided.2
+        );
+    }
+    let linked = root.join("linked");
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "add", "--detach", "-q"])
+            .arg(&linked)
+            .arg("HEAD")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let release_id = serde_json::from_str::<serde_json::Value>(&first.1).unwrap()["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        run(&[
+            "release".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+            "--reservation-id".into(),
+            release_id
+        ])
+        .0,
+        0
+    );
+    let separate = run(&reserve_args(&dir, linked.to_str().unwrap(), "linked"));
+    assert_eq!(separate.0, 0, "{}", separate.2);
+
+    let fifo = dir.join("reservations/fifo.json");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let list = run(&[
+        "reservations".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(list.0, 2);
+    assert!(list.2.contains("regular file"), "{}", list.2);
     let _ = fs::remove_dir_all(root);
 }
 

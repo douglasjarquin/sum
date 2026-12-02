@@ -3127,6 +3127,23 @@ fn remainder_fixture(
     }).to_string()
 }
 
+fn approved_grok_collection_fixture(
+    binding: &str,
+    state: &str,
+    amount: Option<f64>,
+    reset: &str,
+) -> String {
+    let raw = remainder_fixture("grok", binding, "acct", state, amount, reset);
+    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    value[sum_route::remainder::COLLECTION_CONTEXT_KEY] =
+        serde_json::json!(sum_route::remainder::collection_context_id(
+            "grok",
+            "default",
+            &[("GROK_HOME".to_string(), Some("/synthetic".to_string()))],
+        ));
+    value.to_string()
+}
+
 #[test]
 fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct_behavior() {
     let lab = Lab::new();
@@ -3149,17 +3166,11 @@ fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct
             amount,
             "2999-03-09T00:00:00Z",
         );
-        let grok = remainder_fixture(
-            "grok",
+        let grok = approved_grok_collection_fixture(
             "verified",
-            "acct",
             "defined",
             Some(50.0),
             "2999-03-10T00:00:00Z",
-        )
-        .replace(
-            r#""profile":"default""#,
-            r#""profile":"synthetic-grok-home""#,
         );
         let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
         assert!(
@@ -3401,19 +3412,9 @@ fn usable_partial_included_route_outranks_fresh_zero_paid_fallback() {
         Some(0.0),
         "2999-03-08T08:00:00Z",
     );
-    let grok = remainder_fixture(
-        "grok",
-        "verified",
-        "acct",
-        "defined",
-        Some(50.0),
-        "2999-03-10T00:00:00Z",
-    )
-    .replace(
-        r#""profile":"default""#,
-        r#""profile":"synthetic-grok-home""#,
-    )
-    .replace(r#""outcome":"complete""#, r#""outcome":"partial""#);
+    let grok =
+        approved_grok_collection_fixture("verified", "defined", Some(50.0), "2999-03-10T00:00:00Z")
+            .replace(r#""outcome":"complete""#, r#""outcome":"partial""#);
     let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
     let decision = decide_with_evidence(&lab, &policy, &evidence);
     assert_eq!(
@@ -3523,6 +3524,10 @@ fn live_collection_uses_the_selected_role_template_credential_context() {
     let lab = Lab::new();
     lab.inventory();
     let (policy_path, _, templates) = remainder_cli_files(&lab, "{}");
+    let unrestricted = fs::read_to_string(&policy_path)
+        .unwrap()
+        .replace(r#""machines": ["studio"], "#, "");
+    fs::write(&policy_path, unrestricted).unwrap();
     let fake = lab.root.join("bin").join("remainder");
     let capture = lab.root.join("remainder-capture");
     let envelope = r#"{"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[]}"#;
@@ -3556,4 +3561,149 @@ fn live_collection_uses_the_selected_role_template_credential_context() {
     let capture = fs::read_to_string(capture).unwrap();
     assert!(capture.contains("profile=default"), "{capture}");
     assert!(capture.contains("home=/synthetic"), "{capture}");
+}
+
+#[test]
+fn changed_unapproved_home_never_reaches_live_remainder_and_env_unset_is_enforced() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (policy_path, _, templates) = remainder_cli_files(&lab, "{}");
+    let unrestricted = fs::read_to_string(&policy_path)
+        .unwrap()
+        .replace(r#""machines": ["studio"], "#, "");
+    fs::write(&policy_path, unrestricted).unwrap();
+    let grok_template = templates.join("grok-4-7-high-worker.md");
+    let changed = fs::read_to_string(&grok_template)
+        .unwrap()
+        .replace("GROK_HOME=/synthetic", "GROK_HOME=/unapproved");
+    fs::write(&grok_template, changed).unwrap();
+    let fake = lab.root.join("bin").join("remainder");
+    let capture = lab.root.join("capture");
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho invoked > '{}'\nprintf '%s' '{{}}'\n",
+            capture.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, _, _) = cli_full(
+        &lab,
+        &[
+            "select",
+            "--role",
+            "build",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--remainder-live",
+            "grok",
+            "--remainder-bin",
+            fake.to_str().unwrap(),
+            "--templates-dir",
+            templates.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(!capture.exists(), "unapproved home reached remainder");
+
+    let lab = Lab::new();
+    lab.inventory();
+    let devin = lab.bin("devin");
+    lab.template(
+        "devin-swe21-high",
+        "SWE-2.1 High",
+        &format!("'/usr/bin/env' '-u' 'DEVIN_HOME' '{devin}' '--model' 'swe-2.1' '--permission-mode' 'dangerous'"),
+        "enter",
+    );
+    let (policy_path, _, templates) = remainder_cli_files(&lab, "{}");
+    let mut approved_env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&policy_path).unwrap()).unwrap();
+    approved_env["templates"]["devin-swe21-high"]["approved"]["env_wrapper"] =
+        serde_json::json!("/usr/bin/env");
+    fs::write(&policy_path, serde_json::to_string(&approved_env).unwrap()).unwrap();
+    let fake = lab.root.join("bin").join("remainder");
+    let capture = lab.root.join("capture");
+    let envelope = r#"{"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[]}"#;
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf 'home=%s\\n' \"${{DEVIN_HOME+set}}\" > '{}'\nprintf '%s' '{}'\n",
+            capture.display(),
+            envelope
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "select",
+            "--role",
+            "build",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            fake.to_str().unwrap(),
+            "--templates-dir",
+            templates.to_str().unwrap(),
+        ])
+        .env("PATH", lab.path_var())
+        .env("DEVIN_HOME", "/ambient")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout {} stderr {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(capture).unwrap(), "home=\n");
+}
+
+#[test]
+fn custom_home_requires_exact_approved_collection_context_and_profile() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+    let correct = sum_route::remainder::collection_context_id(
+        "grok",
+        "default",
+        &[("GROK_HOME".to_string(), Some("/synthetic".to_string()))],
+    );
+    let wrong = sum_route::remainder::collection_context_id(
+        "grok",
+        "default",
+        &[("GROK_HOME".to_string(), Some("/other".to_string()))],
+    );
+    for (tag, profile, admitted) in [
+        (correct.clone(), "default", true),
+        (correct.clone(), "profile-b", false),
+        (wrong, "default", false),
+    ] {
+        let grok = approved_grok_collection_fixture(
+            "verified",
+            "defined",
+            Some(50.0),
+            "2999-03-10T00:00:00Z",
+        );
+        let mut value: serde_json::Value = serde_json::from_str(&grok).unwrap();
+        value[sum_route::remainder::COLLECTION_CONTEXT_KEY] = tag.into();
+        value["profile"] = profile.into();
+        let evidence = evidence_set(&value.to_string());
+        let decision = decide_with_evidence(&lab, &policy, &evidence);
+        let candidate = decision
+            .candidates
+            .iter()
+            .find(|c| c.template == "grok-4-7-high-worker")
+            .unwrap();
+        assert_eq!(
+            candidate.allowance.as_ref().unwrap().status
+                == sum_route::remainder::AllowanceStatus::Fresh,
+            admitted,
+            "{profile}: {:?}",
+            candidate.allowance
+        );
+    }
 }

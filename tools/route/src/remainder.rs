@@ -311,6 +311,12 @@ pub struct EvidenceSet {
     /// process for debugging but never copied raw into routing decisions.
     pub typed_diagnostics: Vec<EvidenceDiagnostic>,
     pub envelope_outcome: Option<String>,
+    /// Producer outcome scoped to `provider\0profile`; the key never carries secret values.
+    pub scoped_outcomes: BTreeMap<String, String>,
+}
+
+pub fn scoped_outcome_key(provider: &str, profile: &str) -> String {
+    format!("{provider}\0{profile}")
 }
 
 impl EvidenceSet {
@@ -362,7 +368,7 @@ impl EvidenceSet {
             .filter(|observation| observation.provider == provider)
             .collect();
         found.sort_by_key(|observation| {
-            std::cmp::Reverse(parse_time(&observation.observed_at).unwrap_or(i64::MIN))
+            std::cmp::Reverse(parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
         });
         found
     }
@@ -432,7 +438,21 @@ fn parse_v2_envelope(value: Value, label: &str) -> EvidenceSet {
         ));
     }
     set.typed_diagnostics = envelope.diagnostics;
-    set.envelope_outcome = Some(envelope.outcome);
+    set.envelope_outcome = Some(envelope.outcome.clone());
+    for observation in &envelope.observations {
+        set.scoped_outcomes.insert(
+            scoped_outcome_key(&observation.provider, &observation.profile),
+            envelope.outcome.clone(),
+        );
+    }
+    for diagnostic in &set.typed_diagnostics {
+        if let Some(provider) = diagnostic.provider.as_deref() {
+            set.scoped_outcomes.insert(
+                scoped_outcome_key(provider, diagnostic.profile.as_deref().unwrap_or("default")),
+                envelope.outcome.clone(),
+            );
+        }
+    }
     let metadata_present = !envelope.observation_metadata.is_empty();
     for (index, mut observation) in envelope.observations.into_iter().enumerate() {
         if observation.observation_metadata.is_some() {
@@ -662,6 +682,7 @@ pub fn merge(sets: impl IntoIterator<Item = EvidenceSet>) -> EvidenceSet {
         merged.observations.append(&mut set.observations);
         merged.diagnostics.append(&mut set.diagnostics);
         merged.typed_diagnostics.append(&mut set.typed_diagnostics);
+        merged.scoped_outcomes.append(&mut set.scoped_outcomes);
         if merged.envelope_outcome.is_none() {
             merged.envelope_outcome = set.envelope_outcome;
         } else if set.envelope_outcome.is_some() {
@@ -680,7 +701,7 @@ pub fn invoke_with_context(
     provider: &str,
     remainder_bin: &Path,
     profile: &str,
-    credential_env: &[(String, String)],
+    credential_env: &[(String, Option<String>)],
 ) -> EvidenceSet {
     if !matches!(provider, "codex" | "grok" | "devin") {
         return invocation_failure(provider, profile, "invalid-provider");
@@ -697,6 +718,33 @@ pub fn invoke_with_context(
         }
         Err((code, _)) => invocation_failure(provider, profile, &format!("collection-exit-{code}")),
     }
+}
+
+pub const COLLECTION_CONTEXT_KEY: &str = "sum_route_collection_context";
+
+/// Non-secret digest of the exact credential collection context. Values are
+/// mixed only into the digest and never exposed in routing output.
+pub fn collection_context_id(
+    provider: &str,
+    profile: &str,
+    credential_env: &[(String, Option<String>)],
+) -> String {
+    let mut parts: Vec<String> = credential_env
+        .iter()
+        .map(|(key, value)| match value {
+            Some(value) => format!("set:{key}={value}"),
+            None => format!("unset:{key}"),
+        })
+        .collect();
+    parts.sort();
+    let mut canonical = Vec::new();
+    digest::append_length_prefixed(&mut canonical, b"sum-route-credential-context-v1");
+    digest::append_length_prefixed(&mut canonical, provider.as_bytes());
+    digest::append_length_prefixed(&mut canonical, profile.as_bytes());
+    for part in parts {
+        digest::append_length_prefixed(&mut canonical, part.as_bytes());
+    }
+    format!("ctx:{}", digest::short(&digest::bytes(&canonical)))
 }
 
 fn invocation_failure(provider: &str, profile: &str, kind: &str) -> EvidenceSet {
@@ -723,9 +771,10 @@ fn invoke_format(
     bin: &Path,
     format: &str,
     profile: &str,
-    credential_env: &[(String, String)],
+    credential_env: &[(String, Option<String>)],
 ) -> Result<EvidenceSet, (i32, bool)> {
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args([
             "--provider",
             provider,
@@ -740,12 +789,20 @@ fn invoke_format(
             "--freshness",
             "fresh",
         ])
-        .envs(credential_env.iter().map(|(key, value)| (key, value)))
+        .envs(
+            credential_env
+                .iter()
+                .filter_map(|(key, value)| value.as_ref().map(|value| (key, value))),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| (1, false))?;
+        .stderr(Stdio::piped());
+    for (key, value) in credential_env {
+        if value.is_none() {
+            command.env_remove(key);
+        }
+    }
+    let mut child = command.spawn().map_err(|_| (1, false))?;
     let mut stdout = child
         .stdout
         .take()
@@ -797,13 +854,22 @@ fn invoke_format(
     }
     if code == 2 && stdout.is_empty() {
         let text = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
-        let unsupported_format = (text.contains("--format") || text.contains("json-v2"))
-            && (text.contains("unsupported")
-                || text.contains("unknown")
-                || text.contains("invalid"));
+        let unsupported_format = text.contains("unsupported format")
+            && (text.contains("json-v2") || text.contains("\"json-v2\""));
         return Err((2, unsupported_format));
     }
-    let set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
+    let mut set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
+    if let Some(outcome) = set.envelope_outcome.clone() {
+        set.scoped_outcomes
+            .insert(scoped_outcome_key(provider, profile), outcome);
+    }
+    let context = collection_context_id(provider, profile, credential_env);
+    for observation in &mut set.observations {
+        observation.extra.insert(
+            COLLECTION_CONTEXT_KEY.to_string(),
+            Value::String(context.clone()),
+        );
+    }
     if set.observations.is_empty() && set.typed_diagnostics.is_empty() {
         return Err((1, false));
     }
@@ -890,7 +956,7 @@ pub fn assess(
     role: &str,
     require: &BTreeSet<String>,
 ) -> AllowanceAssessment {
-    assess_for_launch(evidence, harness, policy, role, require, &[], None)
+    assess_for_launch(evidence, harness, policy, role, require, (&[], None, None))
 }
 
 pub fn assess_for_launch(
@@ -899,8 +965,7 @@ pub fn assess_for_launch(
     policy: Option<&AllowancePolicy>,
     role: &str,
     require: &BTreeSet<String>,
-    launch_env_keys: &[String],
-    launch_profile: Option<&str>,
+    launch_context: (&[String], Option<&str>, Option<&str>),
 ) -> AllowanceAssessment {
     assess_at(
         evidence,
@@ -908,7 +973,7 @@ pub fn assess_for_launch(
         policy,
         role,
         require,
-        (launch_env_keys, launch_profile),
+        launch_context,
         unix_now(),
     )
 }
@@ -919,10 +984,10 @@ pub fn assess_at(
     policy: Option<&AllowancePolicy>,
     role: &str,
     require: &BTreeSet<String>,
-    launch_context: (&[String], Option<&str>),
+    launch_context: (&[String], Option<&str>, Option<&str>),
     now: i64,
 ) -> AllowanceAssessment {
-    let (launch_env_keys, launch_profile) = launch_context;
+    let (launch_env_keys, launch_profile, collection_context) = launch_context;
     let provider = policy
         .and_then(|p| p.provider.clone())
         .unwrap_or_else(|| harness.to_string());
@@ -940,12 +1005,13 @@ pub fn assess_at(
                     policy,
                     launch_env_keys,
                     launch_profile,
+                    collection_context,
                 )
             })
             .collect()
     };
     let Some(observation) = observations.first().copied() else {
-        return absent_assessment(provider, evidence, "default");
+        return absent_assessment(provider, evidence, launch_profile.unwrap_or("default"));
     };
     let context_ok = true;
     let mut status = match observation.freshness.as_str() {
@@ -979,7 +1045,7 @@ pub fn assess_at(
     } else {
         Vec::new()
     };
-    let mut windows = windows;
+    let mut windows = expand_linked_windows(observation, windows);
     windows.sort_by(|a, b| a.id.cmp(&b.id));
     let window_names = windows
         .iter()
@@ -1004,6 +1070,10 @@ pub fn assess_at(
         Some((window, limit, value)) => {
             let pace_value = window.pace.as_ref();
             let pace_status = pace_value
+                .filter(|pace| {
+                    pace.get("calculation").and_then(Value::as_str)
+                        == Some("uniform_percent_reserve_v1")
+                })
                 .and_then(|pace| pace.get("status"))
                 .and_then(Value::as_str)
                 .filter(|status| matches!(*status, "ahead" | "on_pace" | "behind"));
@@ -1022,10 +1092,7 @@ pub fn assess_at(
         }
         None => (None, None, None, None, None),
     };
-    let mut value = constraint_value(&windows, remaining);
-    if jointly_linked_unknown(observation, &windows) {
-        value = AllowanceValue::Unknown;
-    }
+    let value = constraint_value(&windows, remaining);
     let mut reserve_blocked = false;
     if matches!(
         status,
@@ -1142,7 +1209,14 @@ fn absent_assessment(
         .collect();
     categories.sort();
     categories.dedup();
-    let status = if evidence.envelope_outcome.as_deref() == Some("unavailable") {
+    let scoped = evidence
+        .scoped_outcomes
+        .get(&scoped_outcome_key(&provider, profile))
+        .map(String::as_str);
+    let status = if scoped == Some("unavailable")
+        || (evidence.scoped_outcomes.is_empty()
+            && evidence.envelope_outcome.as_deref() == Some("unavailable"))
+    {
         AllowanceStatus::Unavailable
     } else {
         AllowanceStatus::Unknown
@@ -1178,6 +1252,7 @@ fn template_context_matches(
     policy: Option<&AllowancePolicy>,
     launch_env_keys: &[String],
     launch_profile: Option<&str>,
+    collection_context: Option<&str>,
 ) -> bool {
     let custom_key = match provider {
         "codex" => "CODEX_HOME",
@@ -1191,73 +1266,69 @@ fn template_context_matches(
         .as_ref()
         .filter(|metadata| metadata.source_binding.status == "established")
         .and_then(|metadata| metadata.source_binding.reference.as_deref());
+    let effective_profile = launch_profile.unwrap_or("default");
+    let observed_context = observation
+        .extra
+        .get(COLLECTION_CONTEXT_KEY)
+        .and_then(Value::as_str);
     match expected {
         None | Some("default") => {
             !custom_context
-                && observation.profile == launch_profile.unwrap_or("default")
+                && observation.profile == effective_profile
                 && matches!(
                     observation.account.binding.as_str(),
                     "verified" | "historical" | "unknown"
                 )
         }
         Some(reference) if valid_source_reference(reference) => {
-            established_reference == Some(reference)
-                && launch_profile.is_none_or(|profile| profile == observation.profile)
+            established_reference == Some(reference) && observation.profile == effective_profile
         }
-        // An operator label is only a mapping hint. It cannot by itself prove
-        // that an overridden credential home is the same context that produced
-        // this observation; require a verified account binding as corroborating
-        // identity, and never admit the ambient default profile to a custom home.
+        // An operator label is only a mapping hint, never credential identity.
+        // For an overridden home, admit only evidence collected for this exact
+        // approved environment digest, with exact launch-profile equality.
         Some(label) if !label.is_empty() => {
             custom_context
-                && observation.profile != "default"
-                && matches!(
-                    observation.account.binding.as_str(),
-                    "verified" | "historical"
-                )
-                && (observation.profile == label
-                    || established_reference.is_some()
-                    || observation.account.binding == "verified")
+                && observation.profile == effective_profile
+                && collection_context.is_some()
+                && observed_context == collection_context
         }
         Some(_) => false,
     }
 }
 
-fn jointly_linked_unknown(observation: &Observation, windows: &[&Window]) -> bool {
-    let mut linked = BTreeSet::new();
-    for window in windows {
-        if let Some(metadata) = metadata_for_window(observation, window) {
-            linked.extend(metadata.pool.jointly_limits.iter().cloned());
-        }
-    }
-    for other in &observation.windows {
-        if let Some(metadata) = metadata_for_window(observation, other)
-            && metadata
+fn expand_linked_windows<'a>(
+    observation: &'a Observation,
+    seed: Vec<&'a Window>,
+) -> Vec<&'a Window> {
+    let mut linked: BTreeSet<&str> = seed.iter().map(|window| window.id.as_str()).collect();
+    loop {
+        let before = linked.len();
+        for window in &observation.windows {
+            let Some(metadata) = metadata_for_window(observation, window) else {
+                continue;
+            };
+            let id = window.id.as_str();
+            if linked.contains(id) {
+                linked.extend(metadata.pool.jointly_limits.iter().map(String::as_str));
+            }
+            if metadata
                 .pool
                 .jointly_limits
                 .iter()
-                .any(|id| windows.iter().any(|window| &window.id == id))
-        {
-            linked.insert(other.id.clone());
+                .any(|other| linked.contains(other.as_str()))
+            {
+                linked.insert(id);
+            }
+        }
+        if linked.len() == before {
+            break;
         }
     }
-    linked.into_iter().any(|id| {
-        observation
-            .windows
-            .iter()
-            .find(|window| window.id == id)
-            .and_then(|window| {
-                window
-                    .limits
-                    .iter()
-                    .find(|limit| limit.field == "remaining")
-            })
-            .is_some_and(|limit| {
-                limit.state == "unknown"
-                    || (matches!(limit.state.as_str(), "defined" | "zero")
-                        && limit.amount.as_ref().and_then(Number::as_f64).is_none())
-            })
-    })
+    observation
+        .windows
+        .iter()
+        .filter(|window| linked.contains(window.id.as_str()))
+        .collect()
 }
 
 fn constraint_value(windows: &[&Window], remaining: Option<f64>) -> AllowanceValue {
@@ -1418,7 +1489,7 @@ fn pool_key(
     // identity. Account-scope windows for one verified account form the shared
     // account pool; typed non-account windows retain only demonstrated window
     // semantics so distinct provider restrictions are not merged by unit alone.
-    let semantics = if windows.iter().all(|window| window.scope == "account") {
+    let semantics = if windows.iter().any(|window| window.scope == "account") {
         "account-windows".to_string()
     } else {
         let mut parts: Vec<_> = windows
@@ -1685,6 +1756,24 @@ pub fn format_time(seconds: i64) -> String {
 
 pub fn current_time() -> String {
     format_time(unix_now())
+}
+
+pub fn parse_time_precise(value: &str) -> Option<(i64, u32)> {
+    let seconds = parse_time(value)?;
+    let bytes = value.as_bytes();
+    if bytes.get(19) != Some(&b'.') {
+        return Some((seconds, 0));
+    }
+    let mut end = 20;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    let digits = std::str::from_utf8(&bytes[20..end]).ok()?;
+    let mut nanos = digits.parse::<u32>().ok()?;
+    for _ in digits.len()..9 {
+        nanos *= 10;
+    }
+    Some((seconds, nanos))
 }
 
 pub fn parse_time(value: &str) -> Option<i64> {

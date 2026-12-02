@@ -89,7 +89,8 @@ Automated coverage in `tools/route/tests/selection.rs` covers:
 - `fresh_unknown_effective_quota_is_denied_after_spend_evaluation` for `unknown-quota = deny` after spend authorization is evaluated.
 - `usable_partial_included_route_outranks_fresh_zero_paid_fallback` for included-spend ranking ahead of a paid fallback from fresh zero.
 - `cli_redacts_opaque_window_identity_and_malformed_time_fails_cleanly` for redacted opaque window identity in both JSON and human output and for panic-free CLI malformed timestamp handling.
-- `live_collection_uses_the_selected_role_template_credential_context` for binding live collection to the selected role template's credential home and profile.
+- `live_collection_uses_the_selected_role_template_credential_context` and `changed_unapproved_home_never_reaches_live_remainder_and_env_unset_is_enforced` for approved pre-quota live collection, exact credential-home use, and explicit environment unsets.
+- `custom_home_requires_exact_approved_collection_context_and_profile`, `exact_source_reference_still_requires_exact_launch_profile`, `shared_account_pool_key_ignores_extra_product_window_mappings`, `linked_constraint_set_preserves_zero_and_applies_linked_reset`, `unavailable_outcomes_stay_scoped_and_fractional_observed_at_orders_newest`, and `pace_reserve_requires_documented_uniform_percent_calculation` for round-three context, pool, linked-window, scoped-outcome, timestamp, and pace regressions.
 - `remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct_behavior`, `remainder_expiring_included_allowance_and_shared_pool_are_explained`, and `paid_and_saved_reset_are_separate_explicit_routes_never_inferred` for collection/value separation, shared pools, and explicit spend routes.
 
 ## Local admission coverage
