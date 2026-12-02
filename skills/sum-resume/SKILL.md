@@ -42,7 +42,8 @@ HC keep recovery restores a shell, not an agent session; exiting an agent to a s
 
 Reconcile what actually exists before launching or sending anything:
 
-- Read each helper row's [assignment state](../sum-work/SKILL.md#assignment-lifecycle) and the [candidate state](../sum-finish/SKILL.md#candidate-lifecycle), and take the legal next move.
+- Reconcile active, possibly live, uncertain, and action-relevant helper attempts through their [assignment state](../sum-work/SKILL.md#assignment-lifecycle) and the [candidate state](../sum-finish/SKILL.md#candidate-lifecycle), and take the legal next move.
+- Expand into historical helper rows only when identifying those attempts or resolving stale or missing evidence requires it.
 - Compare the recorded candidate identity with the actual inputs and published head; a difference makes it `superseded`.
 - Inspect the actual PR head/body and publication receipts before resuming delivery; an uncertain edit must be reconciled before republishing.
 - A completed report is a claim to inspect against the actual attempt, candidate, and required checks.
@@ -67,5 +68,8 @@ Maintainers may resume that work directly or use supported helpers without an HC
 A bounded worker may resume its own unfinished assignment; reading this procedure does not promote it to lead.
 Record the actual result and next action in the note.
 Before an intentional reset or handoff under the agent's control, use [Work's controlled checkpoint](../sum-work/SKILL.md#checkpoint-before-a-controlled-handoff).
+Only the task-note owner replaces the task note.
+A bounded helper never edits or replaces the parent's task note.
+It writes confirmed effects, the unfinished next step, and any unsaved-information disclosure to its assigned report, then sends that report pointer to its immediate parent.
 If a controlled checkpoint is missing or incomplete, treat the gap as a recovery limitation and reconcile actual state rather than assuming a crash ran it.
 Use [Finish](../sum-finish/SKILL.md) for final delivery.

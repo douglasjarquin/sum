@@ -54,21 +54,25 @@ Resolve its absolute Sum checkout path in a helper brief when the target does no
 Keep question state as open, answered with the actual answer, then applied with evidence.
 Never invent user approval.
 
+Inspect Git status and existing work before editing.
+Use Git worktrees and separate branches for concurrent writers; do not share a writable checkout or source-generating output tree.
+A read-only reviewer needs the actual candidate, not an empty checkout missing dirty work.
+Before review or checks the candidate must be [`frozen`](../sum-finish/SKILL.md#candidate-lifecycle): hold the tracked, dirty, and untracked inputs still, or copy all of them into an immutable snapshot.
+Tests may mutate source, snapshots, databases, or services; isolate according to their real effects.
+
 ## Checkpoint before a controlled handoff
 
-Before an intentional session reset or handoff under the agent's control, make a best-effort update to the existing task note with the atomic replacement convention above.
-Refresh the compact recovery checkpoint first with uncaptured decisions, confirmed effects, current roles, exact native addresses and immediate parents, and the unfinished next step.
+Before an intentional session reset or handoff under the agent's control, only the task-note owner (the lead, or a direct maintainer owning the note) makes a best-effort update to the existing task note with the atomic replacement convention above.
+A bounded worker or reviewer never edits or replaces the parent's task note.
+Before an intentional reset or handoff under the helper's control, the helper writes its checkpoint to its assigned report and sends that report pointer to its immediate parent.
+The helper checkpoint records confirmed effects, the unfinished next step, and any unsaved-information disclosure.
+For a task-note update, refresh the compact recovery checkpoint first with uncaptured decisions, confirmed effects, current roles, exact native addresses and immediate parents, and the unfinished next step.
 Point to durable evidence and reports outside disposable worktrees rather than copying them.
 If the checkpoint cannot complete, disclose exactly which information remains unsaved in the visible handoff, report, or blocker.
 Neither the checkpoint nor the handoff claims success for that unsaved information.
 A crash or forced compaction may produce no checkpoint.
 Never promise that such an interruption ran this procedure.
 
-Inspect Git status and existing work before editing.
-Use Git worktrees and separate branches for concurrent writers; do not share a writable checkout or source-generating output tree.
-A read-only reviewer needs the actual candidate, not an empty checkout missing dirty work.
-Before review or checks the candidate must be [`frozen`](../sum-finish/SKILL.md#candidate-lifecycle): hold the tracked, dirty, and untracked inputs still, or copy all of them into an immutable snapshot.
-Tests may mutate source, snapshots, databases, or services; isolate according to their real effects.
 The lead returns to messages.
 Do not block the lead turn on `hc wait`, a build, or CI.
 A worker report arrives as a message.
