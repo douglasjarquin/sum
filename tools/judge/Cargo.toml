@@ -1,0 +1,21 @@
+[package]
+name = "sum-judge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+
+[lib]
+name = "sum_judge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sum-judge"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+url = "2.5"

@@ -39,9 +39,10 @@ Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-ver
 | Portable tools | `cd tools/verify && go test ./...`, `cd tests/portable && python3 ../../scripts/fixture_git_env.py -- go test -count=1 ./...` | Scaffold, verifier, audit, capture, evidence, publication, and packaging behavior of the built `sum-verify` in disposable projects, without a Sum runtime |
 | Package and Bot contracts | `python3 scripts/fixture_git_env.py -- python3 -m unittest discover -s tests -p 'test_*.py'` | Four native procedures plus maintainer discovery, entry packaging, protected immutable-baseline bytes, Bot recipe/invariant tests, Git isolation, and active local links |
 | Website | `aube -C web install --frozen-lockfile`, `aube -C web run check`, `aube -C web run test:unit`, `aube -C web run build`, route assertions | Dependency lock, Astro/type checks, URL helper tests, static routes under /sum/ |
+| Bounded judgments | `cargo test --manifest-path tools/judge/Cargo.toml` when Cargo is available, otherwise a documented skip | Optional typed judgment contract, loopback Jev adapter behavior, application guards, redaction, deadlines, cancellation, and fallback without live TypeSafe access |
 
-`mise run lint` checks formatting and vets the `sum-verify` module and the standalone Go test module.
-`mise run test` runs retained Go/Python suites for iteration.
+`mise run lint` checks formatting and vets the `sum-verify` module and the standalone Go test module; when Cargo, rustfmt, or clippy is available it also checks the optional Rust helper without making Rust a prerequisite.
+`mise run test` runs retained Go/Python suites for iteration and runs the optional Rust helper tests when Cargo is available.
 `mise run web:test` runs website unit and Playwright E2E checks; `mise run web:deps` installs its optional Chromium browser once.
 GitHub Actions uses the same canonical runner and separately runs the website E2E build workflow.
 A passing hosted job is not authenticated native workflow acceptance.

@@ -38,6 +38,7 @@ Exit codes: 0 checked or any passing outcome, 1 fail, 2 blocked (configuration, 
 `
 
 const schema = 2
+const conditionalLanesFileName = "conditional-lanes.txt"
 
 var exitCodes = map[string]int{"checked": 0, "provisional": 0, "uncompared": 0, "needs-root-review": 0, "certified": 0, "fail": 1, "blocked": 2}
 
@@ -287,7 +288,8 @@ func (s *session) verify() error {
 	}
 	s.record.Set("freshness", fresh)
 
-	s.rows = s.scenarioResults(scenarios, execution)
+	lanes := readConditionalLaneObservations(runDir + "/" + conditionalLanesFileName)
+	s.rows = s.scenarioResults(scenarios, execution, lanes)
 	s.record.Set("scenarios", s.rows)
 	s.evidence = evidenceState(root, terms.evidence, head, scenarios)
 	s.record.Set("evidence", s.evidence)
@@ -329,7 +331,7 @@ func unknownScenarios(outcomes map[string]reported, scenarios []scenario) []stri
 	return unknown
 }
 
-func (s *session) scenarioResults(scenarios []scenario, execution *execution) []scenarioResult {
+func (s *session) scenarioResults(scenarios []scenario, execution *execution, lanes map[string]string) []scenarioResult {
 	automated := "fail"
 	switch {
 	case execution.passed():
@@ -345,7 +347,11 @@ func (s *session) scenarioResults(scenarios []scenario, execution *execution) []
 	for _, scenario := range scenarios {
 		row := scenarioResult{scenario: scenario, Status: "not-run", Reason: "manual/interactive scenario was not exercised in this run"}
 		if scenario.Driver == "automated" {
-			row.Status, row.Reason = automated, fmt.Sprintf("covered by `mise run verify` (exit %s)", exit)
+			if scenario.ConditionalCommand != "" && lanes[scenario.ConditionalCommand] != "executed" {
+				row.Status, row.Reason = "not-run", fmt.Sprintf("conditional automated lane was not exercised because the canonical task did not record `%s` execution", scenario.ConditionalCommand)
+			} else {
+				row.Status, row.Reason = automated, fmt.Sprintf("covered by `mise run verify` (exit %s)", exit)
+			}
 		} else if given, ok := s.outcomes[scenario.ID]; ok {
 			row.Status, row.Reason = given.status, given.reason
 			if row.Reason == "" {
@@ -355,6 +361,39 @@ func (s *session) scenarioResults(scenarios []scenario, execution *execution) []
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// readConditionalLaneObservations consumes the canonical task's run-scoped lane evidence.
+// The verifier deliberately never probes these commands itself: only an explicit
+// `name=executed` observation recorded by the task can credit a conditional lane.
+func readConditionalLaneObservations(path string) map[string]string {
+	lanes := map[string]string{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return lanes
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		name, status, ok := strings.Cut(line, "=")
+		name = strings.ToLower(strings.TrimSpace(name))
+		status = strings.ToLower(strings.TrimSpace(status))
+		if name == "" {
+			continue
+		}
+		if !ok || (status != "executed" && status != "skipped") {
+			lanes[name] = "invalid"
+			continue
+		}
+		if _, duplicate := lanes[name]; duplicate {
+			lanes[name] = "invalid"
+		} else {
+			lanes[name] = status
+		}
+	}
+	return lanes
 }
 
 // runOutcome names what the run established. Precedence: blocked, fail, provisional, uncompared, needs-root-review, certified.

@@ -676,6 +676,74 @@ func TestRunnerReportsRequiredEvidence(t *testing.T) {
 	}
 }
 
+func TestRunnerRecordsConditionalAutomatedLaneAvailability(t *testing.T) {
+	v := newVerifyLab(t)
+	repo := v.rawRepo("cli", filepath.Join(v.stop, "conditional-lane"))
+	if code, _, stderr := v.scaffold(repo, "--write"); code != 0 {
+		t.Fatal(stderr)
+	}
+	v.fill(repo, "cli")
+	relative := seededMap(t, repo)
+	feature := strings.TrimSuffix(filepath.Base(relative), ".md")
+	scenario := feature + ".conditional"
+	mapPath := filepath.Join(repo, filepath.FromSlash(relative))
+	mustWrite(t, mapPath, addScenarioRow(t, readFile(t, mapPath),
+		"| `"+scenario+"` | Rust fixture passes | automated when cargo is available: cargo test | unit output |"))
+	mustWrite(t, filepath.Join(repo, "verify-inner.sh"), `#!/bin/sh
+case "$INNER_CARGO_LANE" in
+executed) printf 'cargo=executed\n' > "$SUM_VERIFY_CONDITIONAL_LANES_FILE" ;;
+skipped) printf 'cargo=skipped\n' > "$SUM_VERIFY_CONDITIONAL_LANES_FILE" ;;
+malformed) printf 'cargo=garbled\ncargo=executed\n' > "$SUM_VERIFY_CONDITIONAL_LANES_FILE" ;;
+esac
+exit 0
+`)
+	mustWrite(t, filepath.Join(repo, "mise.toml"), "[tasks]\nverify = \"sh verify-inner.sh\"\n")
+	git(t, repo, "add", "-A")
+	git(t, repo, "commit", "-q", "-m", "conditional automated lane")
+	head := git(t, repo, "rev-parse", "HEAD")
+
+	rowStatus := func(record map[string]any) (string, string) {
+		t.Helper()
+		for _, item := range asSlice(record["scenarios"]) {
+			row := asMap(item)
+			if asString(row["id"]) == scenario {
+				return asString(row["status"]), asString(row["reason"])
+			}
+		}
+		t.Fatalf("scenario %s missing from verification record: %v", scenario, record["scenarios"])
+		return "", ""
+	}
+	withLane := func(env []string, lane string) []string {
+		t.Helper()
+		return append(append([]string{}, env...), "INNER_CARGO_LANE="+lane)
+	}
+
+	cargo := filepath.Join(v.stop, "bin", "cargo")
+	if err := os.WriteFile(cargo, []byte("#!/bin/sh\nprintf 'cargo 1.88.0\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, record, stderr := v.runnerWithEnv(repo, withLane(v.env, "skipped"), "--base", head)
+	status, reason := rowStatus(record)
+	if status != "not-run" || !strings.Contains(reason, "cargo") {
+		t.Fatalf("outer cargo present but inner lane skipped: status=%q reason=%q stderr=%s", status, reason, stderr)
+	}
+
+	if err := os.Remove(cargo); err != nil {
+		t.Fatal(err)
+	}
+	_, record, stderr = v.runnerWithEnv(repo, withLane(v.env, "executed"), "--base", head)
+	status, reason = rowStatus(record)
+	if status != "pass" {
+		t.Fatalf("outer cargo absent but inner lane executed: status=%q reason=%q stderr=%s", status, reason, stderr)
+	}
+
+	_, record, stderr = v.runnerWithEnv(repo, withLane(v.env, "malformed"), "--base", head)
+	status, reason = rowStatus(record)
+	if status != "not-run" {
+		t.Fatalf("malformed duplicate cargo lane was credited: status=%q reason=%q stderr=%s", status, reason, stderr)
+	}
+}
+
 func TestRunnerFlagsAgentsMdAsPolicyChange(t *testing.T) {
 	v := newVerifyLab(t)
 	repo := v.rawRepo("cli", filepath.Join(v.stop, "agents-policy"))
