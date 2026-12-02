@@ -1,0 +1,368 @@
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone
+from pathlib import Path
+import re
+import unittest
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+ROOT = Path(__file__).resolve().parents[1]
+UTC = timezone.utc
+DISPOSITIONS = {"open", "answered", "applied", "withdrawn", "resolved"}
+PRESENTATIONS = {"none", "pending", "presented", "uncertain"}
+
+
+@dataclass(frozen=True)
+class Decision:
+    decision_id: str
+    question: str
+    answer: str = ""
+    disposition: str = "open"
+    application: str = ""
+    instruction: str = ""
+    revisit: str = ""
+    timezone_name: str = ""
+    reason: str = ""
+    occurrence: int = 0
+    presentation: str = "none"
+    evidence: str = ""
+
+
+def valid_calendar_date(value):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def valid_timezone(value):
+    try:
+        return ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def defects(decision):
+    if not re.fullmatch(r"D[1-9]\d*", decision.decision_id):
+        return ["corrupt-decision-id"]
+    if decision.disposition not in DISPOSITIONS:
+        return ["corrupt-disposition"]
+    if decision.presentation not in PRESENTATIONS:
+        return ["corrupt-presentation-state"]
+    dated = any((decision.revisit, decision.timezone_name,
+                 decision.occurrence, decision.presentation not in {"", "none"}))
+    if not dated:
+        return []
+    found = []
+    if decision.occurrence < 1:
+        found.append("corrupt-occurrence")
+    if decision.presentation == "none":
+        found.append("corrupt-occurrence-presentation")
+    if not decision.revisit:
+        found.append("missing-date")
+    revisit = valid_calendar_date(decision.revisit)
+    if decision.revisit and revisit is None:
+        found.append("invalid-date")
+    if revisit is not None and not decision.timezone_name:
+        found.append("missing-timezone")
+    elif decision.timezone_name and valid_timezone(decision.timezone_name) is None:
+        found.append("invalid-timezone")
+    return found
+
+
+def evaluate(decisions, instant):
+    result = {
+        "reminders": [], "deferred": [], "pending_inventory": [],
+        "application_work": [], "attention": [], "uncertain": [],
+        "authority_effects": [],
+    }
+    counts = {}
+    for decision in decisions:
+        counts[decision.decision_id] = counts.get(decision.decision_id, 0) + 1
+    for decision in decisions:
+        duplicate = counts[decision.decision_id] > 1
+        problems = defects(decision)
+        if duplicate:
+            problems = ["duplicate-decision-id"] + problems
+        if decision.disposition == "open":
+            result["pending_inventory"].append(decision)
+        if problems:
+            result["attention"].append((decision, problems))
+            continue
+        elif decision.disposition == "answered":
+            result["application_work"].append(decision)
+        active = bool(decision.occurrence)
+        if not active or decision.disposition != "open" or not decision.revisit:
+            continue
+        zone = valid_timezone(decision.timezone_name)
+        revisit = valid_calendar_date(decision.revisit)
+        if zone is None or revisit is None:
+            result["attention"].append((decision, ["invalid-deferral"]))
+            continue
+        local_today = instant.astimezone(zone).date()
+        if local_today < revisit:
+            result["deferred"].append(decision)
+        elif decision.presentation == "pending":
+            result["reminders"].append(decision)
+        elif decision.presentation == "uncertain":
+            result["uncertain"].append(decision)
+    return result
+
+
+def render_row(decision):
+    values = [decision.decision_id, decision.question, decision.answer, decision.disposition,
+              decision.application, decision.instruction, decision.revisit,
+              decision.timezone_name, decision.reason, str(decision.occurrence),
+              decision.presentation, decision.evidence]
+    return "| " + " | ".join(values) + " |"
+
+
+def parse_occurrence(value):
+    try:
+        return int(value or "0")
+    except ValueError as error:
+        raise ValueError("decision row is corrupt or unreadable") from error
+
+
+def parse_row(line):
+    cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+    if len(cells) != 12:
+        raise ValueError("decision row is corrupt or unreadable")
+    return Decision(decision_id=cells[0], question=cells[1], answer=cells[2], disposition=cells[3],
+                    application=cells[4], instruction=cells[5], revisit=cells[6],
+                    timezone_name=cells[7], reason=cells[8], occurrence=parse_occurrence(cells[9]),
+                    presentation=cells[10] or "none", evidence=cells[11])
+
+
+def redate(decision, instruction, revisit, timezone_name, reason):
+    return replace(decision, instruction=instruction, revisit=revisit,
+                   timezone_name=timezone_name, reason=reason,
+                   occurrence=decision.occurrence + 1, presentation="pending")
+
+
+def confirmed(decision, evidence):
+    entry = f"O{decision.occurrence} presented: {evidence}"
+    combined = decision.evidence + "; " + entry if decision.evidence else entry
+    return replace(decision, presentation="presented", evidence=combined)
+
+
+def at(year, month, day, hour=0, minute=0):
+    return datetime(year, month, day, hour, minute, tzinfo=UTC)
+
+
+class DatedDecisionDeferralTest(unittest.TestCase):
+    def read(self, path):
+        return (ROOT / path).read_text()
+
+    def decision(self, **changes):
+        values = {
+            "decision_id": "D1", "question": "Ship the migration?",
+            "instruction": "user: \"revisit Monday\"",
+            "revisit": "2026-03-09", "timezone_name": "America/New_York",
+            "reason": "waiting for operations input", "occurrence": 1,
+            "presentation": "pending",
+        }
+        return Decision(**(values | changes))
+
+    def test_template_extends_existing_decision_record_without_replacing_answer_facts(self):
+        template = self.read("templates/task.md")
+        self.assertIn("details in Decisions", template)
+        header = next(line for line in template.splitlines() if line.startswith("| Decision ID |"))
+        self.assertEqual([cell.strip() for cell in header.split("|")[1:-1]], [
+            "Decision ID", "Question", "Actual answer and source", "Disposition",
+            "Application evidence", "Deferral instruction and source", "Revisit date",
+            "Timezone", "Deferral reason", "Deferral occurrence", "Presentation state",
+            "Presentation evidence",
+        ])
+        self.assertIn("presentation metadata only; they never replace", template)
+        self.assertIn("formed as `D` followed by a positive decimal integer", self.read("docs/decision-deferrals.md"))
+        checkpoint = template.split("## Goal and authority", 1)[0]
+        for token in ("Revisit date", "Presentation state", "Deferral occurrence"):
+            self.assertNotIn(token, checkpoint)
+
+    def test_future_deferral_round_trips_through_task_note_row_across_restart(self):
+        decision = self.decision(instruction='user: "revisit Monday"', reason="operations input due Monday")
+        reloaded = parse_row(render_row(decision))
+        self.assertEqual(reloaded, decision)
+        self.assertEqual(evaluate([reloaded], at(2026, 3, 8, 23, 59))["reminders"], [])
+        self.assertEqual(evaluate([reloaded], at(2026, 3, 8, 23, 59))["deferred"], [decision])
+        self.assertEqual(reloaded.question, "Ship the migration?")
+
+    def test_future_decision_is_deferred_and_due_decision_surfaces_its_question(self):
+        decision = self.decision()
+        before = evaluate([decision], at(2026, 3, 8, 23, 59))
+        self.assertEqual(before["reminders"], [])
+        self.assertEqual(before["deferred"], [decision])
+        self.assertEqual(before["pending_inventory"], [decision])
+
+        due = evaluate([decision], at(2026, 3, 9, 4, 0))
+        self.assertEqual(due["reminders"], [decision])
+        self.assertEqual(due["reminders"][0].question, "Ship the migration?")
+        self.assertEqual(due["deferred"], [])
+
+    def test_recorded_timezone_not_utc_controls_calendar_eligibility(self):
+        decision = self.decision()
+        self.assertEqual(evaluate([decision], at(2026, 3, 9, 1, 0))["reminders"], [])
+        self.assertEqual(evaluate([decision], at(2026, 3, 9, 4, 0))["reminders"], [decision])
+        utc_decision = self.decision(timezone_name="UTC")
+        self.assertEqual(evaluate([utc_decision], at(2026, 3, 9, 1, 0))["reminders"], [utc_decision])
+
+    def test_date_only_eligibility_survives_spring_forward_and_fall_back(self):
+        spring = self.decision(revisit="2026-03-08")
+        fall = self.decision(revisit="2026-11-01")
+        self.assertEqual(evaluate([spring], at(2026, 3, 8, 7, 30))["reminders"], [spring])
+        self.assertEqual(evaluate([fall], at(2026, 11, 1, 5, 30))["reminders"], [fall])
+
+    def test_confirmed_presentation_suppresses_duplicate_across_restarts_but_inventory_remains(self):
+        decision = self.decision()
+        first = evaluate([decision], at(2026, 3, 9, 5))
+        self.assertEqual(first["reminders"], [decision])
+        shown = confirmed(decision, "pass-2026-03-09 transcript")
+        for instant in (at(2026, 3, 9, 6), at(2026, 3, 10, 4), at(2026, 3, 11, 4)):
+            repeated = evaluate([shown], instant)
+            self.assertEqual(repeated["reminders"], [])
+            self.assertEqual(repeated["pending_inventory"], [shown])
+            self.assertEqual(repeated["deferred"], [])
+
+    def test_redating_creates_new_occurrence_and_renewed_eligibility(self):
+        old = confirmed(self.decision(), "first pass")
+        changed = redate(old, "user: \"make it Thursday\"", "2026-03-12", "America/New_York", "schedule moved")
+        self.assertEqual(changed.occurrence, 2)
+        self.assertEqual(changed.presentation, "pending")
+        self.assertEqual(changed.question, old.question)
+        self.assertEqual(changed.evidence, "O1 presented: first pass")
+        self.assertEqual(evaluate([changed], at(2026, 3, 10, 4))["reminders"], [])
+        self.assertEqual(evaluate([changed], at(2026, 3, 12, 4))["reminders"], [changed])
+
+    def test_uncertain_presentation_is_preserved_for_reconciliation_without_exact_once_claim(self):
+        decision = replace(self.decision(), presentation="uncertain", evidence="pass interrupted after visible output")
+        result = evaluate([decision], at(2026, 3, 9, 5))
+        self.assertEqual(result["uncertain"], [decision])
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["pending_inventory"], [decision])
+        self.assertEqual(decision.presentation, "uncertain")
+        contract = self.read("docs/decision-deferrals.md")
+        self.assertIn("not proof of exactly-once delivery", contract)
+        self.assertIn("older four-column format remains usable", contract)
+
+    def test_duplicate_decision_identity_fails_closed(self):
+        first = self.decision(decision_id="D1", question="One?")
+        second = self.decision(decision_id="D1", question="Two?")
+        result = evaluate([first, second], at(2026, 3, 9, 5))
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["attention"], [(first, ["duplicate-decision-id"]), (second, ["duplicate-decision-id"])])
+
+    def test_multiple_decisions_have_independent_dates_and_presentation_histories(self):
+        shown = confirmed(self.decision(decision_id="D1", question="Use SQLite?"), "pass one")
+        future = self.decision(decision_id="D2", question="Expose an API?", revisit="2026-03-20")
+        due = self.decision(decision_id="D3", question="Ask operations?", revisit="2026-03-09")
+        result = evaluate([shown, future, due], at(2026, 3, 10, 4))
+        self.assertEqual(result["reminders"], [due])
+        self.assertEqual(result["deferred"], [future])
+        self.assertEqual(result["pending_inventory"], [shown, future, due])
+
+    def test_answered_and_terminal_decisions_do_not_resurface_from_old_dates(self):
+        answered = self.decision(decision_id="D1", answer="user: yes, ship it", disposition="answered")
+        applied = self.decision(decision_id="D2", disposition="applied", application="applied in commit abc")
+        withdrawn = self.decision(decision_id="D3", disposition="withdrawn")
+        resolved = self.decision(decision_id="D4", disposition="resolved")
+        result = evaluate([answered, applied, withdrawn, resolved], at(2026, 3, 20, 4))
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["application_work"], [answered])
+        self.assertEqual(parse_row(render_row(answered)).answer, "user: yes, ship it")
+        self.assertEqual(result["pending_inventory"], [])
+
+    def test_deferral_instruction_is_not_answer_or_application(self):
+        decision = self.decision()
+        self.assertEqual(decision.disposition, "open")
+        self.assertEqual(decision.application, "")
+        result = evaluate([decision], at(2026, 3, 9, 5))
+        self.assertNotIn(decision, result["application_work"])
+        contract = self.read("docs/decision-deferrals.md")
+        self.assertIn("never overwritten by deferral presentation metadata", contract)
+        self.assertIn("do not paraphrase it away or treat it as an answer", contract)
+        self.assertIn("recovered text must preserve the wording exactly", contract)
+
+    def test_empty_deferral_cells_mean_no_active_occurrence(self):
+        row = "| D1 | Ship? |  | open |  |  |  |  |  |  |  |  |"
+        decision = parse_row(row)
+        self.assertEqual(decision.presentation, "none")
+        self.assertEqual(defects(decision), [])
+        self.assertEqual(evaluate([decision], at(2026, 3, 9, 5))["attention"], [])
+
+    def test_undated_deferral_preserves_instruction_without_hiding_the_open_decision(self):
+        decision = self.decision(revisit="", timezone_name="", occurrence=0, presentation="none")
+        result = evaluate([decision], at(2026, 3, 9, 5))
+        self.assertEqual(result["attention"], [])
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["deferred"], [])
+        self.assertEqual(result["pending_inventory"], [decision])
+        self.assertEqual(decision.instruction, 'user: "revisit Monday"')
+
+    def test_invalid_missing_and_corrupt_deferral_data_fails_closed_without_erasure(self):
+        invalid_date = self.decision(decision_id="D1", revisit="2026-02-30")
+        missing_zone = self.decision(decision_id="D2", timezone_name="")
+        invalid_zone = self.decision(decision_id="D3", timezone_name="Moon/NotAZone")
+        corrupt = self.decision(decision_id="D4", presentation="delivered")
+        missing_date = self.decision(decision_id="D5", revisit="", timezone_name="")
+        result = evaluate([invalid_date, missing_zone, invalid_zone, corrupt, missing_date], at(2026, 3, 20, 4))
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["pending_inventory"], [invalid_date, missing_zone, invalid_zone, corrupt, missing_date])
+        self.assertEqual(len(result["attention"]), 5)
+        self.assertEqual(invalid_date.revisit, "2026-02-30")
+        self.assertEqual(missing_zone.timezone_name, "")
+        self.assertEqual(corrupt.presentation, "delivered")
+        raw = "| D9 | broken row |"
+        with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
+            parse_row(raw)
+        self.assertEqual(raw, "| D9 | broken row |")
+        contract = self.read("docs/decision-deferrals.md")
+        self.assertIn("never receives an inferred date, a substituted timezone, or automatic eligibility", contract)
+        self.assertIn("If a whole note cannot be read, preserve it", contract)
+
+    def test_arriving_date_has_no_authority_or_completion_effect(self):
+        decision = self.decision()
+        result = evaluate([decision], at(2026, 3, 9, 5))
+        self.assertEqual(result["authority_effects"], [])
+        self.assertEqual(decision.disposition, "open")
+        contract = self.read("docs/decision-deferrals.md")
+        for phrase in ("clear a hold", "authorize dispatch", "promote a PR", "change board status",
+                       "change permissions", "imply merge permission", "close an issue", "complete work"):
+            self.assertIn(phrase, contract)
+        operations = self.read("skills/sum-project-factory/references/operations.md")
+        self.assertIn("a due deferral creates no dispatch authority", operations)
+        self.assertIn("already authorized independent work continues", operations)
+
+    def test_resume_and_factory_instructions_apply_the_contract_in_ordinary_passes(self):
+        resume = self.read("skills/sum-resume/SKILL.md")
+        self.assertIn("Evaluate dated decision deferrals", resume)
+        self.assertIn("suppress only confirmed duplicate presentation of the same occurrence", resume)
+        self.assertIn("pending-decision inventory", resume)
+        factory = self.read("skills/sum-project-factory/SKILL.md")
+        self.assertIn("ordinary pass", factory)
+        self.assertIn("suppress only confirmed duplicate presentation of the same occurrence", factory)
+        work = self.read("skills/sum-work/SKILL.md")
+        self.assertIn("A deferral instruction is never the substantive answer", work)
+        self.assertIn("record withdrawal or evidence-based resolution explicitly", work)
+
+    def test_documentation_scopes_delivery_and_catchup_without_new_infrastructure(self):
+        contract = self.read("docs/decision-deferrals.md")
+        self.assertIn("never autonomous reminders", contract)
+        self.assertIn("A future catch-up view may consume these fields as data", contract)
+        for forbidden in ("reminder service", "acknowledgement protocol", "notification queue", "database", "watcher", "cron entry", "timer"):
+            self.assertIn(forbidden, contract)
+        acceptance = self.read("docs/ACCEPTANCE.md")
+        self.assertIn("Dated decision deferrals", acceptance)
+        native = self.read("docs/features/native.md")
+        self.assertIn("tests/test_dated_decision_deferrals.py", native)
+        self.assertIn("native.dated-deferrals-live", native)
+
+    def test_legacy_boundary_is_not_used_for_deferral_implementation(self):
+        for path in ("docs/decision-deferrals.md", "templates/task.md", "skills/sum-resume/SKILL.md",
+                     "skills/sum-project-factory/SKILL.md", "skills/sum-project-factory/references/operations.md"):
+            self.assertNotIn("grok-bots/", self.read(path), path)
+
+
+if __name__ == "__main__":
+    unittest.main()

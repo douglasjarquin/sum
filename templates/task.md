@@ -39,8 +39,11 @@ PR URL, published candidate, and evidence reference:
 
 ## Decisions
 
-| Question | Actual answer and source | Open / answered / applied | Application evidence |
-| --- | --- | --- | --- |
+Use the optional dated deferral fields according to [the decision-deferral contract](../docs/decision-deferrals.md).
+The deferral columns are presentation metadata only; they never replace the question, answer/source, disposition, or application evidence.
+
+| Decision ID | Question | Actual answer and source | Disposition | Application evidence | Deferral instruction and source | Revisit date | Timezone | Deferral reason | Deferral occurrence | Presentation state | Presentation evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
 ## Remaining work
 

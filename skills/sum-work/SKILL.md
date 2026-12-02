@@ -51,7 +51,10 @@ For later-discovered behavior changes, capture the baseline from its own base ch
 Require screenshots for visual changes and transcripts or HTTP request/response evidence for CLI/API changes; use synthetic data and record unavailable baselines honestly.
 The portable [Evidence procedure](../../.agents/skills/evidence/SKILL.md) is one capture option; equivalent target-repository tools may produce the same artifacts.
 Resolve its absolute Sum checkout path in a helper brief when the target does not carry these tools, and keep captures outside disposable worktrees.
-Keep question state as open, answered with the actual answer, then applied with evidence.
+Keep question state as open, answered with the actual answer, then applied with evidence; record withdrawal or evidence-based resolution explicitly rather than treating either as application.
+When the user defers a decision, record it in the task note's decision row using [the decision-deferral contract](../../docs/decision-deferrals.md).
+Preserve the user's deferral wording, source, reason, resolved calendar date, timezone, occurrence, and presentation state separately from the answer and application fields.
+A deferral instruction is never the substantive answer and never evidence that an answer was applied.
 Never invent user approval.
 
 Inspect Git status and existing work before editing.
