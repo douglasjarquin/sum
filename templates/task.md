@@ -20,6 +20,9 @@ Refresh it whenever the note is updated.
 
 Approved goal, scope, user-selected harness/model/permissions, and standing decisions:
 Launch route per helper role (pin or policy source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, reason codes), when routing is used:
+Optional bounded work-kind outcome and route evidence, when used: <fixed kind, caller-approved route, ordinary fallback, or none>
+Optional approved project tag outcome and vocabulary revision, when used: <tag, no_tag, or none>
+Optional reviewer/computer preference evidence, when used: <eligible option preference or ordinary selection/placement>
 
 ## Source and candidate
 

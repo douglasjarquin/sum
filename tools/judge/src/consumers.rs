@@ -5,8 +5,9 @@
 //! return a continuation for the native workflow to execute or ignore.
 
 use crate::{
-    evaluate_application, ApplicationDecision, CancellationToken, Deadline, Fact, JudgmentEngine,
-    JudgmentPolicy, JudgmentRequest, JudgmentResult, Outcome, UseId,
+    evaluate_application, ApplicationDecision, ApplicationRejectReason, CancellationToken,
+    Deadline, Fact, JudgmentEngine, JudgmentPolicy, JudgmentRequest, JudgmentResult, Outcome,
+    UseId,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,6 +35,7 @@ pub const REQUIRED_ROUTINE_OBLIGATIONS: [&str; 8] = [
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsumerInvocation {
     pub use_id: UseId,
     pub request_id: String,
@@ -80,6 +82,7 @@ impl ConsumerInvocation {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkKindInput {
     pub goal: String,
     #[serde(default)]
@@ -98,6 +101,7 @@ pub struct WorkKindInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TagsInput {
     pub artifact: String,
     pub task_summary: String,
@@ -108,6 +112,7 @@ pub struct TagsInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CorrectionRetentionInput {
     pub correction_reference: String,
     pub correction_text: String,
@@ -134,6 +139,7 @@ pub struct CorrectionRetentionInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutineEventInput {
     pub routine_id: String,
     pub event_id: String,
@@ -149,6 +155,7 @@ pub struct RoutineEventInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputReadabilityInput {
     pub draft: String,
     #[serde(default)]
@@ -166,6 +173,7 @@ pub struct OutputReadabilityInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreferenceOption {
     pub id: String,
     #[serde(default)]
@@ -174,11 +182,12 @@ pub struct PreferenceOption {
     pub pinned: bool,
     #[serde(default)]
     pub extra_provider_hop: bool,
-    #[serde(flatten)]
+    #[serde(default)]
     pub attributes: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewerInput {
     pub decision_context: String,
     pub options: Vec<PreferenceOption>,
@@ -187,12 +196,14 @@ pub struct ReviewerInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComputerInput {
     pub decision_context: String,
     pub options: Vec<PreferenceOption>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedResetInput {
     #[serde(default)]
     pub fresh_provider_inventory: bool,
@@ -209,6 +220,7 @@ pub struct SavedResetInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InsideApprovedJobInput {
     #[serde(default)]
     pub exact_grant_matches: bool,
@@ -242,6 +254,7 @@ pub enum ActivationState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsumerActivation {
     pub state: ActivationState,
     pub reason: String,
@@ -275,6 +288,7 @@ pub enum ConsumerAction {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsumerContinuation {
     pub action: ConsumerAction,
     pub reason: String,
@@ -297,6 +311,7 @@ impl ConsumerContinuation {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsumerReport {
     pub use_id: UseId,
     pub request_id: String,
@@ -318,6 +333,128 @@ impl ConsumerReport {
         self.revisions
             .iter()
             .all(|(name, revision)| current.get(name) == Some(revision))
+    }
+}
+
+/// Caller-owned state captured after a judgment returns, immediately before a
+/// positive consumer consequence would be applied.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerAuthoritySnapshot {
+    pub task_revision: u64,
+    pub policy_revision: u64,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub revisions: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub eligible_answers: BTreeSet<String>,
+}
+
+impl ConsumerAuthoritySnapshot {
+    pub fn from_invocation(
+        invocation: &ConsumerInvocation,
+        eligible_answers: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            task_revision: invocation.task_revision,
+            policy_revision: invocation.policy_revision,
+            revoked: invocation.revoked,
+            cancelled: invocation.cancelled,
+            revisions: base_revisions(invocation),
+            eligible_answers,
+        }
+    }
+}
+
+/// Reapply a saved consumer report against current caller authority.
+///
+/// This gate performs no answerer invocation. It reconstructs the typed
+/// consumer request from the original invocation, reruns `evaluate_application`
+/// against the caller-owned deadline and post-call authority snapshot, checks
+/// consumer-owned revisions, and recomputes the continuation. Consequently a
+/// positive consequence in the original report cannot survive stale task or
+/// policy state, changed vocabulary/options, cancellation, revocation, or an
+/// expired deadline.
+pub fn apply_consumer_report(
+    invocation: &ConsumerInvocation,
+    report: &ConsumerReport,
+    current_authority: &ConsumerAuthoritySnapshot,
+    deadline: &Deadline,
+) -> ConsumerReport {
+    if report.use_id != invocation.use_id || report.request_id != invocation.request_id {
+        return blocked_report(
+            invocation,
+            ActivationState::InvalidInput,
+            "consumer report does not belong to the supplied invocation".to_string(),
+        );
+    }
+    let prepared = match prepare(invocation) {
+        Preparation::Ready(prepared) => prepared,
+        Preparation::NotApplicable {
+            reason,
+            continuation,
+        } => return not_applicable_report(invocation, reason, continuation),
+        Preparation::InvalidInput(reason) => {
+            return blocked_report(invocation, ActivationState::InvalidInput, reason)
+        }
+    };
+    let errors = crate::validate_request(&prepared.request);
+    if !errors.is_empty() {
+        return blocked_report(
+            invocation,
+            ActivationState::InvalidInput,
+            format!("invalid consumer judgment request: {}", errors.join("; ")),
+        );
+    }
+    let Some(judgment) = report.judgment.clone() else {
+        return blocked_report(
+            invocation,
+            ActivationState::InvalidInput,
+            "consumer report has no judgment to apply".to_string(),
+        );
+    };
+    if report.application.is_none() || report.revisions != prepared.revisions {
+        return blocked_report(
+            invocation,
+            ActivationState::InvalidInput,
+            "consumer report application provenance is incomplete".to_string(),
+        );
+    }
+    let authority = crate::ApplicationAuthority {
+        task_revision: current_authority.task_revision,
+        policy_revision: current_authority.policy_revision,
+        revoked: current_authority.revoked,
+        cancelled: current_authority.cancelled,
+        eligible_answers: current_authority.eligible_answers.clone(),
+        deadline: *deadline,
+    };
+    let mut application = evaluate_application(&prepared.request, &judgment, &authority);
+    if !report.consumer_revisions_current(&current_authority.revisions) {
+        application = ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::StaleRevision,
+        };
+    }
+    let continuation = continuation_for(&prepared, &judgment, &application);
+    let provider_requests = judgment
+        .attempts
+        .iter()
+        .filter(|attempt| attempt.provider_request)
+        .count();
+    ConsumerReport {
+        use_id: invocation.use_id,
+        request_id: invocation.request_id.clone(),
+        activation: ConsumerActivation {
+            state: ActivationState::Judged,
+            reason: "consumer report reapplied against current caller authority without a new answerer invocation".to_string(),
+            provider_requests,
+        },
+        judgment: Some(judgment.clone()),
+        application: Some(application),
+        continuation,
+        revisions: prepared.revisions,
     }
 }
 
@@ -353,6 +490,21 @@ pub fn run_consumer(
     invocation: &ConsumerInvocation,
     engine: &JudgmentEngine,
     cancellation: &CancellationToken,
+) -> ConsumerReport {
+    let deadline = Deadline::start(invocation.deadline_ms);
+    run_consumer_with_deadline(invocation, engine, cancellation, &deadline)
+}
+
+/// Run a consumer against a caller-owned monotonic deadline.
+///
+/// In-process callers that will apply the continuation later must retain this
+/// deadline and pass the same value to `apply_consumer_report` with a current
+/// authority snapshot.
+pub fn run_consumer_with_deadline(
+    invocation: &ConsumerInvocation,
+    engine: &JudgmentEngine,
+    cancellation: &CancellationToken,
+    deadline: &Deadline,
 ) -> ConsumerReport {
     if let Some((state, reason)) = static_policy_denial(invocation) {
         return blocked_report(invocation, state, reason);
@@ -399,7 +551,7 @@ pub fn run_consumer(
         );
     }
 
-    let deadline = Deadline::start(prepared.request.deadline_ms);
+    let deadline = *deadline;
     let judgment = engine.judge_with_deadline(&prepared.request, &deadline, cancellation);
     let authority = crate::ApplicationAuthority {
         task_revision: invocation.task_revision,
@@ -579,11 +731,15 @@ fn prepare_work_kind(invocation: &ConsumerInvocation) -> Preparation {
         );
     }
     if input.routes.is_empty() {
+        let mut details = BTreeMap::new();
+        details.insert("route".to_string(), json!(input.ordinary_route));
+        details.insert("role_or_authority_changed".to_string(), json!(false));
         return Preparation::NotApplicable {
             reason: "no approved work-kind routes exist".to_string(),
-            continuation: default_continuation(
-                UseId::WorkKind,
+            continuation: ConsumerContinuation::new(
+                ConsumerAction::OrdinaryNative,
                 "no approved work-kind routes exist",
+                details,
             ),
         };
     }
@@ -594,6 +750,11 @@ fn prepare_work_kind(invocation: &ConsumerInvocation) -> Preparation {
     {
         return Preparation::InvalidInput(
             "work_kind routes contain a key outside the fixed work-kind vocabulary".to_string(),
+        );
+    }
+    if input.routes.values().any(|route| route.trim().is_empty()) {
+        return Preparation::InvalidInput(
+            "work_kind routes must not contain empty or whitespace route values".to_string(),
         );
     }
     let eligible: Vec<_> = input.routes.keys().cloned().collect();
@@ -655,6 +816,16 @@ fn prepare_tags(invocation: &ConsumerInvocation) -> Preparation {
     if vocabulary.is_empty() {
         return Preparation::InvalidInput("tag vocabulary contains no usable tags".to_string());
     }
+    if vocabulary.iter().any(|tag| {
+        matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "no_tag" | "abstain" | "uncertain"
+        )
+    }) {
+        return Preparation::InvalidInput(
+            "tag vocabulary must not collide with reserved judgment answer ids".to_string(),
+        );
+    }
     let mut allowed: Vec<_> = vocabulary.iter().cloned().collect();
     allowed.push("no_tag".to_string());
     let eligible = allowed.clone();
@@ -701,6 +872,19 @@ fn prepare_correction(invocation: &ConsumerInvocation) -> Preparation {
     if input.correction_text.trim().is_empty() || input.correction_reference.trim().is_empty() {
         return Preparation::InvalidInput(
             "correction_retention requires a correction reference and text".to_string(),
+        );
+    }
+    if input.scope.trim().is_empty() {
+        return Preparation::InvalidInput(
+            "correction_retention requires an explicit proposal scope".to_string(),
+        );
+    }
+    if input.explicitly_authorized_persistence
+        && (input.destination.trim().is_empty() || input.instructions_revision == 0)
+    {
+        return Preparation::InvalidInput(
+            "authorized correction persistence requires a concrete destination and current-file revision"
+                .to_string(),
         );
     }
     let normalized = normalize_instruction(&input.correction_text);
@@ -1064,6 +1248,20 @@ fn prepare_inside_job(invocation: &ConsumerInvocation) -> Preparation {
         Ok(input) => input,
         Err(error) => return Preparation::InvalidInput(error),
     };
+    if !invocation.facts.is_empty() {
+        return Preparation::InvalidInput(
+            "inside_approved_job accepts only its typed hook facts; caller-supplied extra facts are prohibited"
+                .to_string(),
+        );
+    }
+    if input.original_approved_reason.trim().is_empty()
+        || input.typed_request_target.trim().is_empty()
+    {
+        return Preparation::InvalidInput(
+            "inside_approved_job requires a non-empty original approved reason and typed request target"
+                .to_string(),
+        );
+    }
     let shape_supported = matches!(
         input.action_shape.as_str(),
         "ordinary_add" | "ordinary_change"

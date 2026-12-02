@@ -12,7 +12,7 @@ It adds no Cargo dependency, daemon, watcher, database, UI, credential reader, p
 
 ## Automated offline coverage
 
-`tools/judge/tests/consumers.rs` adds 33 deterministic consumer tests on top of the 42 pre-existing issue #401 tests, and `tools/judge/tests/fixtures.rs` adds a provider-request regression for unavailable native/provider adapters.
+`tools/judge/tests/consumers.rs` adds deterministic consumer tests on top of the 42 pre-existing issue #401 tests, and `tools/judge/tests/fixtures.rs` adds a provider-request regression for unavailable native/provider adapters.
 The tests use scripted answerers, counting environment readers, and loopback HTTP fixtures only.
 They do not use live TypeSafe credentials or network access.
 
@@ -39,7 +39,9 @@ The consumer suite covers:
 - terminal abstention producing zero fallback classifier calls;
 - failure using the configured authorized fallback inside the existing deadline and usage policy;
 - already revoked or cancelled consumer authority producing zero invocation, while retained authority tests reject revoked, cancelled, late, or stale results before application;
-- stale task revisions and stale consumer vocabulary revisions preventing positive continuations.
+- stale task revisions and stale consumer vocabulary revisions preventing positive continuations;
+- executable `consumer-apply` current-authority rechecks downgrading positive continuations after revocation, stale vocabulary, or other current-state rejection without a new answerer invocation;
+- recursive duplicate keys, unknown input members, whitespace route values, reserved tag answer collisions, incomplete correction-persistence metadata, prohibited inside-job extra facts, and invalid authorization headers failing closed before invocation or transport.
 
 The activation suite covers:
 
@@ -49,14 +51,15 @@ The activation suite covers:
 - slow loopback responses recording timeout/deadline failure with `provider_request: true`, so an attempted provider call is never falsely reported as zero-touch;
 - unavailable native/provider adapters recording no provider request before any call exists;
 - CLI consumer invocation emitting no key material on stdout or stderr;
-- malformed consumer CLI input returning the typed invalid-request envelope.
+- malformed consumer CLI input returning the typed invalid-request envelope or invalid-input consumer report nonzero;
+- absent/disabled helper paths preserving the ordinary work-kind route while an eligible loopback helper selects only the approved mapped route.
 
 The retained issue #401 suite continues to cover generic request bounds, fact shape validation, duplicate JSON keys, endpoint validation, redirect refusal, malformed/out-of-range Jev responses, authentication failure redaction, closed answer sets, fallback ordering, invocation caps, application authority, revision/revocation/cancellation/lateness guards, cancellation, and shared batch deadlines.
 
 ## Workflow documentation coverage
 
 [Bounded judgments](../judgments.md) now documents the consumer invocation schema, data categories, zero-call gates, caller-owned consequences, uncertainty behavior, provider-request accounting, and revision checks for each of the nine consumers.
-[Finish](../../skills/sum-finish/SKILL.md) documents optional correction-retention and output-readability use without making the helper a native prerequisite or duplicating the existing repair-lesson capture procedure.
+[Work](../../skills/sum-work/SKILL.md), [Project Factory](../../skills/sum-project-factory/SKILL.md), [Finish](../../skills/sum-finish/SKILL.md), and [the task template](../../templates/task.md) document automatic eligible activation, deterministic fallback, compact note fields, and current-authority application gates without making the helper a native prerequisite or duplicating the existing repair-lesson capture procedure.
 The feature map marks live Jev, authenticated native adoption, and real provider-hook scenarios as manual/not run.
 
 ## Non-claims and unrun scenarios

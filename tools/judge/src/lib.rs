@@ -17,7 +17,8 @@ pub mod engine;
 pub mod jev;
 
 pub use consumers::{
-    run_consumer, ActivationState, ConsumerAction, ConsumerActivation, ConsumerContinuation,
+    apply_consumer_report, run_consumer, run_consumer_with_deadline, ActivationState,
+    ConsumerAction, ConsumerActivation, ConsumerAuthoritySnapshot, ConsumerContinuation,
     ConsumerInvocation, ConsumerReport,
 };
 pub use engine::{
@@ -280,6 +281,18 @@ impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
     }
 }
 
+/// Parse one JSON value while rejecting duplicate object keys recursively.
+///
+/// Ordinary `serde_json::Value` deserialization keeps only the last duplicate
+/// object member, so CLI trust boundaries must use this parser before typed
+/// deserialization.
+pub fn parse_strict_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value = serde::Deserializer::deserialize_any(&mut deserializer, StrictValueVisitor)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
 impl<'de> Deserialize<'de> for Fact {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = deserializer.deserialize_any(StrictValueVisitor)?;
@@ -323,6 +336,7 @@ impl Fact {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgmentPolicy {
     pub enabled: bool,
     pub approved: bool,
@@ -343,6 +357,7 @@ pub struct JudgmentPolicy {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgmentRequest {
     pub use_id: UseId,
     pub request_id: String,
@@ -387,6 +402,7 @@ pub enum FailureKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailureDetail {
     pub kind: FailureKind,
     pub detail: String,
@@ -412,6 +428,7 @@ pub enum ExtraUsage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttemptRecord {
     pub source: AnswererKind,
     pub outcome: Outcome,
@@ -428,6 +445,7 @@ pub struct AttemptRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgmentResult {
     pub outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -842,14 +860,16 @@ pub(crate) fn preflight_denial(request: &JudgmentRequest) -> Option<FailureDetai
 }
 
 fn provenance_consistent(request: &JudgmentRequest, result: &JudgmentResult) -> bool {
-    let Some(kind) = answerer_kind_for_source(result.source) else {
-        return false;
-    };
-    if !request.policy.allowed_answerers.contains(&kind)
-        || !request.policy.fallback_order.contains(&kind)
-        || (kind == AnswererKind::Jev && request.policy.jev_disabled)
-    {
-        return false;
+    if result.outcome != Outcome::Failed {
+        let Some(kind) = answerer_kind_for_source(result.source) else {
+            return false;
+        };
+        if !request.policy.allowed_answerers.contains(&kind)
+            || !request.policy.fallback_order.contains(&kind)
+            || (kind == AnswererKind::Jev && request.policy.jev_disabled)
+        {
+            return false;
+        }
     }
     if request
         .policy

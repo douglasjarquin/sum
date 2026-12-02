@@ -85,6 +85,16 @@ impl Answerer for JevAnswerer {
                 ExtraUsage::Unknown,
             );
         };
+        if key.chars().any(char::is_control) {
+            return AnswererAttempt::failed(
+                FailureDetail::new(
+                    FailureKind::InvalidRequest,
+                    "TYPESAFE_API_KEY cannot be represented as an authorization header value",
+                ),
+                0,
+                ExtraUsage::Unknown,
+            );
+        }
         let model = DEFAULT_MODEL.to_string();
         let Some(remaining) = deadline.remaining() else {
             return AnswererAttempt::failed(

@@ -410,3 +410,116 @@ fn cli_reports_standard_result_shape_for_decodable_but_invalid_requests() {
     assert!(stdout.get("request_id").is_some());
     assert!(stdout.get("extra_usage").is_some());
 }
+
+#[test]
+fn eligible_set_rejection_preserves_provider_request_provenance_over_loopback() {
+    let server = TestServer::spawn(
+        200,
+        r#"{"answers":{"judgment":{"type":"choice","choice":"large","confidence":0.9,"probabilities":{"large":0.9,"small":0.05,"uncertain":0.05}}},"usage":{"input_tokens":4,"output_tokens":1}}"#,
+        0,
+    );
+    let (env, _, _) = counting_env(Some("tsk_eligible_provenance"), server.url.clone());
+    let jev = JevAnswerer::with_env_reader(env);
+    let native = ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("small")]);
+    let engine = JudgmentEngine::new(vec![Box::new(jev), Box::new(native)]);
+    let mut request = jev_then_native_request();
+    request.eligible_answers.retain(|answer| answer == "small");
+    let result = engine.judge(&request, &CancellationToken::new());
+    assert_eq!(result.outcome, Outcome::Answered);
+    assert_eq!(result.source, ResultSource::Native);
+    assert_eq!(server.request_count(), 1);
+    assert!(result.attempts[0].provider_request);
+    assert_eq!(
+        result
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.provider_request)
+            .count(),
+        1
+    );
+    assert_eq!(
+        result.attempts[0].failure.as_ref().unwrap().kind,
+        FailureKind::MalformedResponse
+    );
+}
+
+#[test]
+fn invalid_authorization_header_is_rejected_before_transport_without_leaking_or_counting_a_request()
+{
+    let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let (env, _, _) = counting_env(Some("bad\r\nkey\u{1}"), server.url.clone());
+    let jev = JevAnswerer::with_env_reader(env);
+    let native = ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("small")]);
+    let engine = JudgmentEngine::new(vec![Box::new(jev), Box::new(native)]);
+    let request = jev_then_native_request();
+    let result = engine.judge(&request, &CancellationToken::new());
+    assert_eq!(result.outcome, Outcome::Answered);
+    assert_eq!(result.source, ResultSource::Native);
+    assert_eq!(server.request_count(), 0);
+    assert!(!result.attempts[0].provider_request);
+    assert_eq!(
+        result.attempts[0].failure.as_ref().unwrap().kind,
+        FailureKind::InvalidRequest
+    );
+    assert!(!serde_json::to_string(&result).unwrap().contains("key"));
+}
+
+#[test]
+fn cli_invalid_authorization_header_makes_zero_loopback_posts_and_does_not_leak() {
+    let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let mut request = base_request(UseId::Tags);
+    request.policy.fallback_order = vec![AnswererKind::Jev];
+    let input = serde_json::to_vec(&request).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sum-judge"))
+        .env("TYPESAFE_API_KEY", "bad\r\ncli-key-canary")
+        .env("SUM_JEV_ENDPOINT", server.url.clone())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sum-judge");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&input)
+        .expect("write request");
+    let output = child.wait_with_output().expect("wait for sum-judge");
+    assert!(output.status.success());
+    assert_eq!(server.request_count(), 0);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stdout.contains("cli-key-canary"));
+    assert!(!stderr.contains("cli-key-canary"));
+    let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["attempts"][0]["provider_request"], json!(false));
+    assert_eq!(
+        result["attempts"][0]["failure"]["kind"],
+        json!("invalid_request")
+    );
+}
+
+#[test]
+fn cli_rejects_recursive_duplicate_keys_and_unknown_request_members_before_schema_use() {
+    let duplicated_fact = br#"{
+      "use_id":"tags","request_id":"req","question_id":"q","question_version":1,"question":"q?",
+      "facts":{"one":"a","one":"b"},"allowed_answers":["yes"],"abstention_value":"uncertain",
+      "policy":{"enabled":true,"approved":true,"allowed_answerers":["native"],"fallback_order":["native"],"permitted_data_categories":["task"],"qualified_capabilities":[]},
+      "deadline_ms":1000,"task_revision":1,"policy_revision":1,"eligible_answers":["yes"]
+    }"#;
+    let output = run_cli(duplicated_fact);
+    assert!(!output.status.success());
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+
+    let unknown_member = br#"{
+      "use_id":"tags","request_id":"req","question_id":"q","question_version":1,"question":"q?",
+      "facts":{},"allowed_answers":["yes"],"abstention_value":"uncertain",
+      "policy":{"enabled":true,"approved":true,"allowed_answerers":["native"],"fallback_order":["native"],"permitted_data_categories":["task"],"qualified_capabilities":[]},
+      "deadline_ms":1000,"task_revision":1,"policy_revision":1,"eligible_answers":["yes"],"unexpected":true
+    }"#;
+    let output = run_cli(unknown_member);
+    assert!(!output.status.success());
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+}

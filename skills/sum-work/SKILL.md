@@ -54,6 +54,21 @@ Resolve its absolute Sum checkout path in a helper brief when the target does no
 Keep question state as open, answered with the actual answer, then applied with evidence.
 Never invent user approval.
 
+### Optional bounded judgment activation
+
+When `TYPESAFE_API_KEY` is non-empty, the `sum-judge` helper is installed, and Jev is not explicitly disabled, the work workflow automatically uses the bounded consumers below as advice.
+No separate task-policy enablement ceremony is required.
+If the key, helper, relevant vocabulary/options, or certainty is absent, or the helper is disabled, invalid, stale, revoked, cancelled, or fails, keep the ordinary native path exactly as before.
+The helper never changes role, scope, credentials, authority, worker ownership, review independence, or launch permission.
+Before applying any positive continuation, recheck current task/policy/consumer revisions, eligibility, revocation, cancellation, and deadline through `sum-judge consumer-apply` or the equivalent `apply_consumer_report` library gate.
+
+- Work kind: when no explicit user route constraint applies, a `work_kind` judgment may choose only among the fixed `plan`, `research`, `retrieval`, `reproduce`, `implement`, `fix`, and `chore` values that already have caller-approved routes; otherwise use the declared ordinary route.
+- Tags: only when the project already has an explicit approved tag vocabulary and authorized artifact, a `tags` judgment may return one current tag for the caller to apply; otherwise record no positive tag.
+- Reviewer and computer preferences: provide only currently eligible options to the approved selector or placement decision; a judgment may express a preference inside that set but cannot override pins, authority, independent-review requirements, identity, trust, readiness, permission checks, or exclusions for extra provider hops.
+- `saved_reset` and `inside_approved_job` remain unavailable because no qualified provider-reset or enforcing permission-hook capability exists; do not invoke those consumers as if the capability were present.
+
+Record only compact optional `work_kind`/tag/preference outcomes in the existing task note fields; do not create a second judgment store or disturb the checkpoint format.
+
 Inspect Git status and existing work before editing.
 Use Git worktrees and separate branches for concurrent writers; do not share a writable checkout or source-generating output tree.
 A read-only reviewer needs the actual candidate, not an empty checkout missing dirty work.

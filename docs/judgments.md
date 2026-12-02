@@ -59,7 +59,7 @@ The runner validates applicability before constructing the engine call.
 When the use is disabled, unapproved, unauthorized, unqualified, invalid, already revoked, already cancelled, or otherwise not applicable, no judgment or fallback answerer is invoked and no credential variable needs to be read.
 The report contains the activation state, provider-request count, optional typed judgment and application decision, caller-owned continuation, and consumer revisions.
 `provider_requests` counts attempts that actually attempted external provider egress.
-Pre-call key absence, endpoint rejection, cancellation, helper unavailability, and policy denial record `provider_request: false`; a failed or timed-out HTTP attempt records `provider_request: true` rather than falsely claiming zero provider requests.
+Pre-call key absence, invalid authorization-header values, endpoint rejection, cancellation, helper unavailability, and policy denial record `provider_request: false`; a failed, timed-out, malformed-response, or eligible-set-rejected HTTP attempt records `provider_request: true` rather than falsely claiming zero provider requests.
 
 The applicable data categories are part of the explicit policy boundary.
 Work-kind, routine, computer, and task facts use `task`; tag vocabulary uses `project`; correction context uses `instructions`; readability drafts use `result`; reviewer options use `review`; saved-reset and inside-job capability facts use `capability`.
@@ -109,22 +109,31 @@ Consumer-specific input is intentionally small and explicit:
 - `inside_approved_job`: exact-grant and qualified-hook markers, `ordinary_add` or `ordinary_change` action shape, same-task/account/connection/action-family markers, self-serving-justification marker, original approved reason, and typed request target.
 
 The typed Rust structs in `tools/judge/src/consumers.rs` are the canonical schema.
-Unknown or malformed input fails closed before answerer invocation.
+At the CLI trust boundary, JSON is parsed with recursive duplicate-object-key rejection before typed deserialization, and unknown input members, wrong types, empty work-kind route values, reserved tag answer identifiers (`no_tag`, `abstain`, and `uncertain`), missing correction scope, missing authorized-persistence destination or current-file revision, prohibited extra inside-job facts, and empty hook-supplied inside-job reason/target fields fail closed before answerer invocation.
+Preference option attributes are carried only in the explicit `attributes` object.
 
 ### Consumer revisions and application
 
-`run_consumer` refuses already revoked or cancelled authority before invocation and evaluates answered results through `evaluate_application` before producing a positive continuation.
-Stale task or policy revisions, revoked or cancelled authority, late results, malformed echoes, invalid provenance, unanswered outcomes, and answers outside the currently eligible set therefore produce the consumer's uncertainty continuation rather than a positive consequence.
-Consumer reports additionally carry context revisions such as `tag_vocabulary`, `instructions`, and `provider_inventory`.
-`ConsumerReport::consumer_revisions_current` lets the caller prove those revisions still match immediately before applying the continuation.
+`run_consumer` refuses already revoked or cancelled authority before invocation and evaluates answered results through `evaluate_application` before producing an initial continuation.
+That initial evaluation is not authority to apply a saved positive consequence later.
+Immediately before application, the caller must use `apply_consumer_report` with the original invocation, retained caller-owned monotonic `Deadline`, and a post-call `ConsumerAuthoritySnapshot`, or use the `sum-judge consumer-apply` CLI transport with the original deadline budget and elapsed milliseconds.
+The application gate reconstructs the typed request without invoking an answerer, reruns `evaluate_application` against current task/policy revisions, revocation, cancellation, deadline, and eligible answers, checks consumer-owned revisions such as `tag_vocabulary`, `instructions`, and `provider_inventory`, and recomputes the continuation.
+A legitimate unanswered or failed judgment is rejected as `not_answered`; `invalid_result` is reserved for malformed result provenance.
 The helper intentionally does not mutate the target artifact itself, so a stale report can never apply a tag, write an instruction, suppress an event, reset a provider, or widen permission authority by itself.
+
+## Native activation boundary
+
+Native Work, Project Factory, and Finish instructions consume the typed continuations only as bounded advice when `TYPESAFE_API_KEY` is non-empty, the helper is installed, and Jev is not explicitly disabled.
+No separate task-policy enablement ceremony is required for the eligible automatic consumers.
+Absence, disablement, uncertainty, failure, invalid input, staleness, revocation, cancellation, or deadline expiry always preserves the ordinary native path.
+`saved_reset` and `inside_approved_job` remain unavailable until their exact qualified provider/hook capabilities exist.
 
 ## Request contract
 
 A request is one bounded JSON object.
 The CLI reads it from standard input and writes one JSON object to standard output.
 When input decodes to a request but validation or preflight rejects it, the output is the standard `JudgmentResult` failure shape.
-When standard input cannot be read, exceeds the bounded size, or does not decode as a judgment request at all, the output is the typed input-error envelope `{"error":"invalid_request","failure":{"kind":"invalid_request","detail":"..."}}` and the process exits nonzero.
+When standard input cannot be read, exceeds the bounded size, contains recursive duplicate JSON object keys, has unknown or misspelled request members, or does not decode as a judgment request at all, the output is the typed input-error envelope `{"error":"invalid_request","failure":{"kind":"invalid_request","detail":"..."}}` and the process exits nonzero.
 The library exposes the same request/result contract plus `InputErrorEnvelope` to Rust callers.
 The implementation uses blocking `ureq` HTTPS plus `serde`/`serde_json`; it has no async runtime or background service.
 

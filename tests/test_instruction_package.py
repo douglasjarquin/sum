@@ -45,13 +45,27 @@ class InstructionPackageTest(unittest.TestCase):
                 path = target.split("#", 1)[0]
                 self.assertTrue((document.parent / path).exists(), (document, target))
 
-    def test_native_procedures_do_not_require_bounded_judgment_helper(self):
+    def test_native_procedures_keep_bounded_judgment_helper_optional(self):
         self.assertTrue((ROOT / "tools/judge/Cargo.toml").is_file())
         self.assertTrue((ROOT / "docs/judgments.md").is_file())
-        for name in ("sum-work", "sum-review", "sum-finish", "sum-resume"):
+        for name in ("sum-review", "sum-resume"):
             text = (ROOT / "skills" / name / "SKILL.md").read_text()
             for token in ("tools/judge", "sum-judge", "TYPESAFE_API_KEY"):
                 self.assertNotIn(token, text, (name, token))
+        work = (ROOT / "skills/sum-work/SKILL.md").read_text()
+        finish = (ROOT / "skills/sum-finish/SKILL.md").read_text()
+        factory = (ROOT / "skills/sum-project-factory/SKILL.md").read_text()
+        template = (ROOT / "templates/task.md").read_text()
+        for text in (work, finish, factory):
+            self.assertIn("TYPESAFE_API_KEY", text)
+            self.assertIn("not explicitly disabled", text)
+            self.assertNotIn("task policy explicitly enables", text)
+        self.assertIn("sum-judge consumer-apply", work)
+        self.assertIn("sum-judge consumer-apply", finish)
+        self.assertIn("saved_reset` and `inside_approved_job` remain unavailable", work)
+        self.assertIn("never suppressed or hidden", factory)
+        self.assertIn("Optional bounded work-kind outcome", template)
+        self.assertIn("Optional approved project tag outcome", template)
 
     def test_factory_recovery_uses_shared_work_procedures(self):
         factory = ROOT / "skills/sum-project-factory/references/operations.md"

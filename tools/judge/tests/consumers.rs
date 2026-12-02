@@ -14,9 +14,11 @@ use sum_judge::consumers::{
     REQUIRED_ROUTINE_OBLIGATIONS,
 };
 use sum_judge::{
-    run_consumer, ActivationState, AnswererKind, CancellationToken, ConsumerAction,
-    ConsumerInvocation, FailureKind, JevAnswerer, JudgmentEngine, JudgmentPolicy, Outcome,
-    ResultSource, UseId, INSIDE_APPROVED_JOB_ENFORCING_HOOK, SAVED_RESET_PROVIDER_HOOK,
+    apply_consumer_report, run_consumer, ActivationState, AnswererKind, ApplicationDecision,
+    ApplicationRejectReason, CancellationToken, ConsumerAction, ConsumerAuthoritySnapshot,
+    ConsumerInvocation, ConsumerReport, Deadline, FailureKind, JevAnswerer, JudgmentEngine,
+    JudgmentPolicy, Outcome, ResultSource, UseId, INSIDE_APPROVED_JOB_ENFORCING_HOOK,
+    SAVED_RESET_PROVIDER_HOOK,
 };
 
 fn policy(categories: &[&str], fallback_order: Vec<AnswererKind>) -> JudgmentPolicy {
@@ -1235,4 +1237,381 @@ fn consumer_cli_reports_typed_input_envelope_for_undecodable_json() {
     let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(stdout["error"], json!("invalid_request"));
     assert_eq!(stdout["failure"]["kind"], json!("invalid_request"));
+}
+
+fn snapshot_for(
+    invocation: &ConsumerInvocation,
+    report: &ConsumerReport,
+) -> ConsumerAuthoritySnapshot {
+    let eligible = invocation
+        .input
+        .get("vocabulary")
+        .and_then(|value| value.as_array())
+        .map(|tags| {
+            tags.iter()
+                .filter_map(|tag| tag.as_str().map(str::to_string))
+                .chain(["no_tag".to_string()])
+                .collect()
+        })
+        .unwrap_or_default();
+    ConsumerAuthoritySnapshot {
+        task_revision: invocation.task_revision,
+        policy_revision: invocation.policy_revision,
+        revoked: false,
+        cancelled: false,
+        revisions: report.revisions.clone(),
+        eligible_answers: eligible,
+    }
+}
+
+#[test]
+fn apply_consumer_report_recomputes_positive_consequences_against_current_authority() {
+    let invocation = tags_invocation(vec![AnswererKind::Native]);
+    let report = run_with_answer(&invocation, "documentation");
+    assert_eq!(report.continuation.action, ConsumerAction::ApplyTag);
+    let deadline = Deadline::start(1_000);
+    let snapshot = snapshot_for(&invocation, &report);
+    let reapplied = apply_consumer_report(&invocation, &report, &snapshot, &deadline);
+    assert_eq!(reapplied.continuation.action, ConsumerAction::ApplyTag);
+    assert!(matches!(
+        reapplied.application,
+        Some(ApplicationDecision::Applied { .. })
+    ));
+
+    let mut revoked = snapshot.clone();
+    revoked.revoked = true;
+    let reapplied = apply_consumer_report(&invocation, &report, &revoked, &deadline);
+    assert_eq!(reapplied.continuation.action, ConsumerAction::NoPositiveTag);
+    assert!(matches!(
+        reapplied.application,
+        Some(ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::Revoked
+        })
+    ));
+
+    let mut stale = snapshot.clone();
+    stale.revisions.insert("tag_vocabulary".to_string(), 12);
+    let reapplied = apply_consumer_report(&invocation, &report, &stale, &deadline);
+    assert_eq!(reapplied.continuation.action, ConsumerAction::NoPositiveTag);
+    assert!(matches!(
+        reapplied.application,
+        Some(ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::StaleRevision
+        })
+    ));
+}
+
+#[test]
+fn legitimate_failed_consumer_judgment_is_not_answered_rather_than_invalid_provenance() {
+    let invocation = tags_invocation(vec![AnswererKind::Native]);
+    let engine = native_engine(vec![ScriptedStep::Fail(
+        FailureKind::Unavailable,
+        "key absent fixture",
+    )]);
+    let report = run_consumer(&invocation, &engine, &CancellationToken::new());
+    assert_eq!(report.judgment.as_ref().unwrap().outcome, Outcome::Failed);
+    assert!(matches!(
+        report.application,
+        Some(ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::NotAnswered
+        })
+    ));
+    assert!(!report.continuation.reason.contains("invalid_result"));
+}
+
+#[test]
+fn whitespace_work_kind_routes_are_invalid_before_invocation_and_empty_mapping_preserves_ordinary_route(
+) {
+    let mut input = work_kind_input();
+    input.routes.insert("fix".to_string(), " \t".to_string());
+    let invocation = make_invocation(
+        UseId::WorkKind,
+        &input,
+        policy(&["task"], vec![AnswererKind::Native]),
+    );
+    let answerer = ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("fix")]);
+    let engine = JudgmentEngine::new(vec![Box::new(answerer)]);
+    let report = run_consumer(&invocation, &engine, &CancellationToken::new());
+    assert_eq!(report.activation.state, ActivationState::InvalidInput);
+    assert_eq!(report.continuation.action, ConsumerAction::OrdinaryNative);
+    assert!(report.judgment.is_none());
+
+    let mut input = work_kind_input();
+    input.routes.clear();
+    let invocation = make_invocation(
+        UseId::WorkKind,
+        &input,
+        policy(&["task"], vec![AnswererKind::Native]),
+    );
+    let report = run_consumer(&invocation, &engine, &CancellationToken::new());
+    assert_eq!(report.activation.state, ActivationState::NotApplicable);
+    assert_eq!(report.continuation.action, ConsumerAction::OrdinaryNative);
+    assert_eq!(
+        report.continuation.details["route"],
+        json!("ordinary-eligible-route")
+    );
+}
+
+#[test]
+fn correction_persistence_metadata_and_tag_reserved_ids_are_validated_before_invocation() {
+    for mutate in [
+        Box::new(|input: &mut CorrectionRetentionInput| input.scope.clear())
+            as Box<dyn Fn(&mut CorrectionRetentionInput)>,
+        Box::new(|input: &mut CorrectionRetentionInput| {
+            input.explicitly_authorized_persistence = true;
+            input.destination.clear();
+        }) as Box<dyn Fn(&mut CorrectionRetentionInput)>,
+        Box::new(|input: &mut CorrectionRetentionInput| {
+            input.explicitly_authorized_persistence = true;
+            input.destination = "docs/rules.md".to_string();
+            input.instructions_revision = 0;
+        }) as Box<dyn Fn(&mut CorrectionRetentionInput)>,
+    ] {
+        let mut input = correction_input();
+        mutate(&mut input);
+        let invocation = make_invocation(
+            UseId::CorrectionRetention,
+            &input,
+            policy(&["task", "instructions"], vec![AnswererKind::Native]),
+        );
+        let answerer =
+            ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("retain")]);
+        let engine = JudgmentEngine::new(vec![Box::new(answerer)]);
+        let report = run_consumer(&invocation, &engine, &CancellationToken::new());
+        assert_eq!(report.activation.state, ActivationState::InvalidInput);
+        assert!(report.judgment.is_none());
+    }
+
+    for reserved in ["no_tag", "abstain", "uncertain"] {
+        let mut input = tags_input();
+        input.vocabulary.push(reserved.to_string());
+        let invocation = make_invocation(
+            UseId::Tags,
+            &input,
+            policy(&["task", "project"], vec![AnswererKind::Native]),
+        );
+        let answerer = ScriptedAnswerer::new(
+            AnswererKind::Native,
+            vec![ScriptedStep::Answer("documentation")],
+        );
+        let engine = JudgmentEngine::new(vec![Box::new(answerer)]);
+        let report = run_consumer(&invocation, &engine, &CancellationToken::new());
+        assert_eq!(
+            report.activation.state,
+            ActivationState::InvalidInput,
+            "{reserved}"
+        );
+        assert!(report.judgment.is_none(), "{reserved}");
+    }
+}
+
+#[test]
+fn inside_job_rejects_extra_facts_and_empty_hook_fields_before_classification() {
+    let mut invocation = inside_invocation(&inside_job_input());
+    invocation.facts.insert(
+        "current_caller_claim".to_string(),
+        sum_judge::Fact::Plain(json!("self-serving current request text")),
+    );
+    let answerer =
+        ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("inside")]);
+    let engine = JudgmentEngine::new(vec![Box::new(answerer)]);
+    let report = run_consumer(&invocation, &engine, &CancellationToken::new());
+    assert_eq!(report.activation.state, ActivationState::InvalidInput);
+    assert!(report.judgment.is_none());
+
+    for mutate in [
+        Box::new(|input: &mut InsideApprovedJobInput| input.original_approved_reason.clear())
+            as Box<dyn Fn(&mut InsideApprovedJobInput)>,
+        Box::new(|input: &mut InsideApprovedJobInput| input.typed_request_target.clear())
+            as Box<dyn Fn(&mut InsideApprovedJobInput)>,
+    ] {
+        let mut input = inside_job_input();
+        mutate(&mut input);
+        let invocation = inside_invocation(&input);
+        let answerer =
+            ScriptedAnswerer::new(AnswererKind::Native, vec![ScriptedStep::Answer("inside")]);
+        let engine = JudgmentEngine::new(vec![Box::new(answerer)]);
+        let report = run_consumer(&invocation, &engine, &CancellationToken::new());
+        assert_eq!(report.activation.state, ActivationState::InvalidInput);
+        assert!(report.judgment.is_none());
+    }
+}
+
+fn run_consumer_apply_cli(input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sum-judge"))
+        .arg("consumer-apply")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sum-judge consumer-apply");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input)
+        .expect("write input");
+    child
+        .wait_with_output()
+        .expect("wait for sum-judge consumer-apply")
+}
+
+#[test]
+fn consumer_apply_cli_is_an_executable_current_authority_gate() {
+    let invocation = tags_invocation(vec![AnswererKind::Native]);
+    let report = run_with_answer(&invocation, "documentation");
+    let snapshot = snapshot_for(&invocation, &report);
+    for (mutated, expected_action, expected_reason) in [
+        (snapshot.clone(), "apply_tag", "applied"),
+        {
+            let mut value = snapshot.clone();
+            value.revisions.insert("tag_vocabulary".to_string(), 12);
+            (value, "no_positive_tag", "stale_revision")
+        },
+        {
+            let mut value = snapshot.clone();
+            value.revoked = true;
+            (value, "no_positive_tag", "revoked")
+        },
+    ] {
+        let input = serde_json::to_vec(&json!({
+            "invocation": invocation,
+            "report": report,
+            "current_authority": mutated,
+            "deadline_ms": 1000,
+            "elapsed_ms": 0,
+        }))
+        .unwrap();
+        let output = run_consumer_apply_cli(&input);
+        assert!(output.status.success());
+        let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(stdout["continuation"]["action"], json!(expected_action));
+        assert_eq!(
+            stdout["application"]["decision"],
+            json!(if expected_reason == "applied" {
+                "applied"
+            } else {
+                "rejected"
+            })
+        );
+        if expected_reason != "applied" {
+            assert_eq!(stdout["application"]["reason"], json!(expected_reason));
+        }
+    }
+}
+
+#[test]
+fn consumer_cli_rejects_recursive_duplicate_keys_and_unknown_input_members_before_invocation() {
+    let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let duplicated_input = br#"{
+      "use_id":"work_kind","request_id":"req-dupe","deadline_ms":1000,"task_revision":1,"policy_revision":1,
+      "policy":{"enabled":true,"approved":true,"allowed_answerers":["jev"],"fallback_order":["jev"],"permitted_data_categories":["task"],"qualified_capabilities":[]},
+      "facts":{},
+      "input":{"goal":"a","goal":"b","ordinary_route":"ordinary","routes":{"fix":"route"}}
+    }"#;
+    let output = run_consumer_cli(
+        duplicated_input,
+        Some("tsk_duplicate_input"),
+        Some(&server.url),
+    );
+    assert!(!output.status.success());
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+    assert_eq!(server.request_count(), 0);
+
+    let duplicated_fact = br#"{
+      "use_id":"tags","request_id":"req-dupe-fact","deadline_ms":1000,"task_revision":1,"policy_revision":1,
+      "policy":{"enabled":true,"approved":true,"allowed_answerers":["jev"],"fallback_order":["jev"],"permitted_data_categories":["task","project"],"qualified_capabilities":[]},
+      "facts":{"extra":"one","extra":"two"},
+      "input":{"artifact":"task-note","task_summary":"summary","vocabulary_revision":1,"vocabulary":["bugfix"],"authorized_artifact":true}
+    }"#;
+    let output = run_consumer_cli(
+        duplicated_fact,
+        Some("tsk_duplicate_fact"),
+        Some(&server.url),
+    );
+    assert!(!output.status.success());
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+    assert_eq!(server.request_count(), 0);
+
+    let invocation = make_invocation(
+        UseId::Reviewer,
+        &ReviewerInput {
+            decision_context: "review".to_string(),
+            independent_review_required: true,
+            options: vec![
+                option("a", true, false, false),
+                option("b", true, false, false),
+            ],
+        },
+        policy(&["review"], vec![AnswererKind::Jev]),
+    );
+    let mut encoded = serde_json::to_value(&invocation).unwrap();
+    encoded["input"]["options"][0]["unexpected"] = json!(true);
+    let output = run_consumer_cli(
+        &serde_json::to_vec(&encoded).unwrap(),
+        Some("tsk_unknown_member"),
+        Some(&server.url),
+    );
+    assert!(!output.status.success());
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["activation"]["state"], json!("invalid_input"));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn offline_workflow_boundary_work_kind_uses_ordinary_path_when_helper_is_absent_or_disabled_and_loopback_when_eligible(
+) {
+    let server = TestServer::spawn(
+        200,
+        Box::leak(
+            json!({
+                "answers": {"judgment": {"type": "choice", "choice": "fix", "confidence": 0.9, "probabilities": {"fix": 0.9, "implement": 0.05, "uncertain": 0.05}}},
+                "usage": {"input_tokens": 8, "output_tokens": 2}
+            })
+            .to_string()
+            .into_boxed_str(),
+        ),
+        0,
+    );
+
+    for disabled in [false, true] {
+        let mut invocation = make_invocation(
+            UseId::WorkKind,
+            &work_kind_input(),
+            policy(&["task"], vec![AnswererKind::Jev]),
+        );
+        invocation.policy.jev_disabled = disabled;
+        let input = serde_json::to_vec(&invocation).unwrap();
+        let output = run_consumer_cli(&input, None, Some(&server.url));
+        assert!(output.status.success());
+        let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(stdout["activation"]["provider_requests"], json!(0));
+        assert_eq!(stdout["continuation"]["action"], json!("ordinary_native"));
+        assert_eq!(
+            stdout["continuation"]["details"]["route"],
+            json!("ordinary-eligible-route")
+        );
+    }
+    assert_eq!(server.request_count(), 0);
+
+    let invocation = make_invocation(
+        UseId::WorkKind,
+        &work_kind_input(),
+        policy(&["task"], vec![AnswererKind::Jev]),
+    );
+    let input = serde_json::to_vec(&invocation).unwrap();
+    let output = run_consumer_cli(&input, Some("tsk_workflow_boundary"), Some(&server.url));
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("tsk_workflow_boundary"));
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["activation"]["provider_requests"], json!(1));
+    assert_eq!(report["continuation"]["action"], json!("route_task"));
+    assert_eq!(
+        report["continuation"]["details"]["route"],
+        json!("approved-fix-route")
+    );
+    assert_eq!(server.request_count(), 1);
 }

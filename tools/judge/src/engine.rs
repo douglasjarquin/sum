@@ -61,7 +61,15 @@ impl Deadline {
     }
 
     pub fn expired(&self) -> bool {
-        self.remaining().is_none()
+        self.budget.is_zero() || self.remaining().is_none()
+    }
+
+    /// Construct a caller-visible deadline view after `elapsed_ms` of a
+    /// `deadline_ms` budget has passed. This is intended for process-boundary
+    /// application rechecks; in-process callers should retain and pass the
+    /// original monotonic `Deadline` instead.
+    pub fn at_elapsed(elapsed_ms: u64, deadline_ms: u64) -> Self {
+        Self::start(deadline_ms.saturating_sub(elapsed_ms))
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -236,11 +244,12 @@ impl JudgmentEngine {
                         FailureKind::MalformedResponse,
                         "answerer returned a value outside the closed eligible answer set",
                     );
-                    let rejected = AnswererAttempt::failed(
+                    let mut rejected = AnswererAttempt::failed(
                         last_failure.clone(),
                         bounded_attempt.elapsed_ms,
                         bounded_attempt.extra_usage.clone(),
                     );
+                    rejected.provider_request = bounded_attempt.provider_request;
                     attempts.push(record_attempt(&rejected, *kind));
                 }
                 Outcome::Abstained => {
