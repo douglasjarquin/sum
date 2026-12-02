@@ -1,14 +1,27 @@
+import os
+import re
+import tempfile
+import unittest
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
-import re
-import unittest
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ROOT = Path(__file__).resolve().parents[1]
 UTC = timezone.utc
 DISPOSITIONS = {"open", "answered", "applied", "withdrawn", "resolved"}
 PRESENTATIONS = {"none", "pending", "presented", "uncertain"}
+CURRENT_HEADER = (
+    "Decision ID", "Question", "Actual answer and source", "Disposition",
+    "Application evidence", "Deferral instruction and source", "Revisit date",
+    "Timezone", "Deferral reason", "Deferral occurrence", "Presentation state",
+    "Presentation evidence",
+)
+LEGACY_HEADER = (
+    "Question", "Actual answer and source", "Open / answered / applied",
+    "Application evidence",
+)
+EVIDENCE_ENTRY = re.compile(r"(?:^|;\s*)O([1-9]\d*)\s+(pending|presented|uncertain):\s*([^;]+)")
 
 
 @dataclass(frozen=True)
@@ -27,6 +40,24 @@ class Decision:
     evidence: str = ""
 
 
+@dataclass(frozen=True)
+class LegacyDecision:
+    question: str
+    answer: str
+    disposition: str
+    application: str
+
+
+@dataclass(frozen=True)
+class DecisionTableScan:
+    lines: tuple
+    header: tuple
+    header_index: int
+    row_start: int
+    row_end: int
+    rows: tuple
+
+
 def valid_calendar_date(value):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         return None
@@ -41,6 +72,217 @@ def valid_timezone(value):
         return ZoneInfo(value)
     except (ZoneInfoNotFoundError, ValueError):
         return None
+
+
+def escape_cell(value):
+    return str(value).replace("\\", "\\\\").replace("|", "\\|")
+
+
+def unescape_cell(value):
+    recovered = []
+    index = 0
+    while index < len(value):
+        if value[index] == "\\" and index + 1 < len(value) and value[index + 1] in {"\\", "|"}:
+            recovered.append(value[index + 1])
+            index += 2
+        else:
+            recovered.append(value[index])
+            index += 1
+    return "".join(recovered)
+
+
+def split_table_line(line):
+    parts = []
+    cell = []
+    escaped = False
+    for char in line.strip():
+        if escaped:
+            cell.append("\\")
+            cell.append(char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == "|":
+            parts.append("".join(cell))
+            cell = []
+        else:
+            cell.append(char)
+    if escaped:
+        cell.append("\\")
+    parts.append("".join(cell))
+    if len(parts) < 3 or parts[0].strip() or parts[-1].strip():
+        raise ValueError("decision row is corrupt or unreadable")
+    return [unescape_cell(part.strip()) for part in parts[1:-1]]
+
+
+def render_table_row(values):
+    return "| " + " | ".join(escape_cell(value) for value in values) + " |"
+
+
+def render_decisions_note(decisions):
+    lines = ["# Task", "", "## Decisions", "", render_table_row(CURRENT_HEADER),
+             render_table_row(["---"] * len(CURRENT_HEADER))]
+    lines.extend(render_row(decision) for decision in decisions)
+    return "\n".join(lines) + "\n"
+
+
+def render_row(decision):
+    values = [decision.decision_id, decision.question, decision.answer, decision.disposition,
+              decision.application, decision.instruction, decision.revisit,
+              decision.timezone_name, decision.reason, str(decision.occurrence),
+              decision.presentation, decision.evidence]
+    return render_table_row(values)
+
+
+def parse_occurrence(value):
+    try:
+        return int(value or "0")
+    except ValueError as error:
+        raise ValueError("decision row is corrupt or unreadable") from error
+
+
+def parse_row(line):
+    cells = split_table_line(line)
+    if len(cells) != 12:
+        raise ValueError("decision row is corrupt or unreadable")
+    return Decision(decision_id=cells[0], question=cells[1], answer=cells[2], disposition=cells[3],
+                    application=cells[4], instruction=cells[5], revisit=cells[6],
+                    timezone_name=cells[7], reason=cells[8], occurrence=parse_occurrence(cells[9]),
+                    presentation=cells[10] or "none", evidence=cells[11])
+
+
+def parse_legacy_row(line):
+    cells = split_table_line(line)
+    if len(cells) != 4:
+        raise ValueError("legacy decision row is corrupt or unreadable")
+    return LegacyDecision(question=cells[0], answer=cells[1], disposition=cells[2], application=cells[3])
+
+
+def scan_decisions_table(markdown):
+    lines = markdown.splitlines()
+    for heading_index, line in enumerate(lines):
+        if line.strip() != "## Decisions":
+            continue
+        for header_index in range(heading_index + 1, len(lines)):
+            stripped = lines[header_index].strip()
+            if stripped.startswith("## "):
+                break
+            if not stripped.startswith("|"):
+                continue
+            header = tuple(split_table_line(lines[header_index]))
+            if header_index + 1 >= len(lines):
+                raise ValueError("decision table is corrupt or unreadable")
+            delimiter = split_table_line(lines[header_index + 1])
+            if len(delimiter) != len(header) or any(not re.fullmatch(r":?-{3,}:?", cell) for cell in delimiter):
+                raise ValueError("decision table is corrupt or unreadable")
+            row_start = header_index + 2
+            row_end = row_start
+            rows = []
+            while row_end < len(lines) and lines[row_end].strip().startswith("|"):
+                rows.append(lines[row_end])
+                row_end += 1
+            return DecisionTableScan(lines=tuple(lines), header=header, header_index=header_index,
+                                     row_start=row_start, row_end=row_end, rows=tuple(rows))
+    raise ValueError("decision table is corrupt or unreadable")
+
+
+def migrate_decisions_table(markdown):
+    scan = scan_decisions_table(markdown)
+    if scan.header == CURRENT_HEADER:
+        for row in scan.rows:
+            parse_row(row)
+        return markdown
+    if scan.header != LEGACY_HEADER:
+        raise ValueError("decision table has an unsupported schema")
+    legacy_rows = [parse_legacy_row(row) for row in scan.rows]
+    migrated = [
+        Decision(decision_id=f"D{index}", question=row.question, answer=row.answer,
+                 disposition=row.disposition, application=row.application)
+        for index, row in enumerate(legacy_rows, start=1)
+    ]
+    replacement = [render_table_row(CURRENT_HEADER), render_table_row(["---"] * len(CURRENT_HEADER))]
+    replacement.extend(render_row(decision) for decision in migrated)
+    lines = list(scan.lines)
+    lines[scan.header_index:scan.row_end] = replacement
+    ending = "\n" if markdown.endswith("\n") else ""
+    return "\n".join(lines) + ending
+
+
+def replace_text_atomically(path, content):
+    target = Path(path)
+    temporary = target.with_name(target.name + ".replacement")
+    temporary.write_text(content)
+    os.replace(temporary, target)
+
+
+def migrate_note_file(path):
+    original = Path(path).read_text()
+    migrated = migrate_decisions_table(original)
+    replace_text_atomically(path, migrated)
+    return migrated
+
+
+def parse_decisions(markdown):
+    scan = scan_decisions_table(markdown)
+    if scan.header != CURRENT_HEADER:
+        raise ValueError("decision table has not been migrated")
+    return [parse_row(row) for row in scan.rows]
+
+
+def evidence_entries(decision):
+    return [
+        (int(match.group(1)), match.group(2), match.group(3).strip())
+        for match in EVIDENCE_ENTRY.finditer(decision.evidence)
+    ]
+
+
+def occurrence_evidence(decision, state):
+    return [
+        locator for occurrence, entry_state, locator in evidence_entries(decision)
+        if occurrence == decision.occurrence and entry_state == state and locator
+    ]
+
+
+def append_evidence(existing, entry):
+    return existing + "; " + entry if existing else entry
+
+
+def occurrence_entry(decision, state, locator):
+    return f"O{decision.occurrence} {state}: {locator}"
+
+
+def begin_presentation(decision, locator):
+    if decision.presentation != "pending" or decision.occurrence < 1:
+        raise ValueError("only an active pending occurrence can begin presentation")
+    entry = occurrence_entry(decision, "uncertain", locator)
+    return replace(decision, presentation="uncertain", evidence=append_evidence(decision.evidence, entry))
+
+
+def confirm_presentation(decision, locator):
+    if decision.presentation != "uncertain":
+        raise ValueError("only an uncertain occurrence can be confirmed through the presentation lifecycle")
+    if locator not in occurrence_evidence(decision, "uncertain"):
+        raise ValueError("confirmed presentation must use the recorded occurrence evidence locator")
+    entry = occurrence_entry(decision, "presented", locator)
+    return replace(decision, presentation="presented", evidence=append_evidence(decision.evidence, entry))
+
+
+def confirmed(decision, evidence):
+    return confirm_presentation(begin_presentation(decision, evidence), evidence)
+
+
+def reconcile_uncertain(decision, evidence_outcomes):
+    if decision.presentation != "uncertain":
+        return decision
+    attempts = occurrence_evidence(decision, "uncertain")
+    if not attempts:
+        return decision
+    for locator in attempts:
+        if evidence_outcomes.get(locator) == "visible":
+            return confirm_presentation(decision, locator)
+    if all(evidence_outcomes.get(locator) == "absent" for locator in attempts):
+        return replace(decision, presentation="pending")
+    return decision
 
 
 def defects(decision):
@@ -68,6 +310,8 @@ def defects(decision):
         found.append("missing-timezone")
     elif decision.timezone_name and valid_timezone(decision.timezone_name) is None:
         found.append("invalid-timezone")
+    if decision.presentation == "uncertain" and not occurrence_evidence(decision, "uncertain"):
+        found.append("missing-uncertain-evidence")
     return found
 
 
@@ -87,11 +331,11 @@ def evaluate(decisions, instant):
             problems = ["duplicate-decision-id"] + problems
         if decision.disposition == "open":
             result["pending_inventory"].append(decision)
+        if decision.disposition == "answered":
+            result["application_work"].append(decision)
         if problems:
             result["attention"].append((decision, problems))
             continue
-        elif decision.disposition == "answered":
-            result["application_work"].append(decision)
         active = bool(decision.occurrence)
         if not active or decision.disposition != "open" or not decision.revisit:
             continue
@@ -105,46 +349,18 @@ def evaluate(decisions, instant):
             result["deferred"].append(decision)
         elif decision.presentation == "pending":
             result["reminders"].append(decision)
+        elif decision.presentation == "presented":
+            if not occurrence_evidence(decision, "presented"):
+                result["attention"].append((decision, ["unconfirmed-current-presentation"]))
         elif decision.presentation == "uncertain":
             result["uncertain"].append(decision)
     return result
-
-
-def render_row(decision):
-    values = [decision.decision_id, decision.question, decision.answer, decision.disposition,
-              decision.application, decision.instruction, decision.revisit,
-              decision.timezone_name, decision.reason, str(decision.occurrence),
-              decision.presentation, decision.evidence]
-    return "| " + " | ".join(values) + " |"
-
-
-def parse_occurrence(value):
-    try:
-        return int(value or "0")
-    except ValueError as error:
-        raise ValueError("decision row is corrupt or unreadable") from error
-
-
-def parse_row(line):
-    cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-    if len(cells) != 12:
-        raise ValueError("decision row is corrupt or unreadable")
-    return Decision(decision_id=cells[0], question=cells[1], answer=cells[2], disposition=cells[3],
-                    application=cells[4], instruction=cells[5], revisit=cells[6],
-                    timezone_name=cells[7], reason=cells[8], occurrence=parse_occurrence(cells[9]),
-                    presentation=cells[10] or "none", evidence=cells[11])
 
 
 def redate(decision, instruction, revisit, timezone_name, reason):
     return replace(decision, instruction=instruction, revisit=revisit,
                    timezone_name=timezone_name, reason=reason,
                    occurrence=decision.occurrence + 1, presentation="pending")
-
-
-def confirmed(decision, evidence):
-    entry = f"O{decision.occurrence} presented: {evidence}"
-    combined = decision.evidence + "; " + entry if decision.evidence else entry
-    return replace(decision, presentation="presented", evidence=combined)
 
 
 def at(year, month, day, hour=0, minute=0):
@@ -169,14 +385,11 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         template = self.read("templates/task.md")
         self.assertIn("details in Decisions", template)
         header = next(line for line in template.splitlines() if line.startswith("| Decision ID |"))
-        self.assertEqual([cell.strip() for cell in header.split("|")[1:-1]], [
-            "Decision ID", "Question", "Actual answer and source", "Disposition",
-            "Application evidence", "Deferral instruction and source", "Revisit date",
-            "Timezone", "Deferral reason", "Deferral occurrence", "Presentation state",
-            "Presentation evidence",
-        ])
+        self.assertEqual([cell.strip() for cell in header.split("|")[1:-1]], list(CURRENT_HEADER))
         self.assertIn("presentation metadata only; they never replace", template)
-        self.assertIn("formed as `D` followed by a positive decimal integer", self.read("docs/decision-deferrals.md"))
+        self.assertIn("atomically upgrade the whole table", template)
+        contract = self.read("docs/decision-deferrals.md")
+        self.assertIn("formed as `D` followed by a positive decimal integer", contract)
         checkpoint = template.split("## Goal and authority", 1)[0]
         for token in ("Revisit date", "Presentation state", "Deferral occurrence"):
             self.assertNotIn(token, checkpoint)
@@ -208,22 +421,73 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         utc_decision = self.decision(timezone_name="UTC")
         self.assertEqual(evaluate([utc_decision], at(2026, 3, 9, 1, 0))["reminders"], [utc_decision])
 
-    def test_date_only_eligibility_survives_spring_forward_and_fall_back(self):
+    def test_date_only_eligibility_survives_spring_forward_and_both_fall_back_folds(self):
         spring = self.decision(revisit="2026-03-08")
         fall = self.decision(revisit="2026-11-01")
         self.assertEqual(evaluate([spring], at(2026, 3, 8, 7, 30))["reminders"], [spring])
         self.assertEqual(evaluate([fall], at(2026, 11, 1, 5, 30))["reminders"], [fall])
+        new_york = ZoneInfo("America/New_York")
+        for fold in (0, 1):
+            repeated_0130 = datetime(2026, 11, 1, 1, 30, tzinfo=new_york, fold=fold)
+            self.assertEqual(evaluate([fall], repeated_0130)["reminders"], [fall])
 
     def test_confirmed_presentation_suppresses_duplicate_across_restarts_but_inventory_remains(self):
         decision = self.decision()
         first = evaluate([decision], at(2026, 3, 9, 5))
         self.assertEqual(first["reminders"], [decision])
         shown = confirmed(decision, "pass-2026-03-09 transcript")
+        persisted = render_decisions_note([shown])
+        reloaded = parse_decisions(persisted)[0]
+        self.assertEqual(reloaded, shown)
         for instant in (at(2026, 3, 9, 6), at(2026, 3, 10, 4), at(2026, 3, 11, 4)):
-            repeated = evaluate([shown], instant)
+            repeated = evaluate([reloaded], instant)
             self.assertEqual(repeated["reminders"], [])
-            self.assertEqual(repeated["pending_inventory"], [shown])
+            self.assertEqual(repeated["pending_inventory"], [reloaded])
             self.assertEqual(repeated["deferred"], [])
+
+    def test_interrupted_presentation_reconciles_without_duplicate_after_persisted_reload(self):
+        decision = self.decision()
+        locator = "pass-2026-03-09T050000Z"
+        events = []
+        prepared = begin_presentation(decision, locator)
+        persisted = render_decisions_note([prepared])
+        events.append("persisted-uncertain-before-output")
+        events.append("visible-output")
+        events.append("crash-before-presented-write")
+        self.assertEqual(events, [
+            "persisted-uncertain-before-output", "visible-output", "crash-before-presented-write",
+        ])
+
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(persisted)
+            reloaded = parse_decisions(note_path.read_text())[0]
+        self.assertEqual(reloaded.presentation, "uncertain")
+        self.assertIn(f"O1 uncertain: {locator}", reloaded.evidence)
+        after_crash = evaluate([reloaded], at(2026, 3, 9, 6))
+        self.assertEqual(after_crash["reminders"], [])
+        self.assertEqual(after_crash["uncertain"], [reloaded])
+        self.assertEqual(after_crash["pending_inventory"], [reloaded])
+
+        inconclusive = reconcile_uncertain(reloaded, {locator: "inconclusive"})
+        self.assertEqual(inconclusive.presentation, "uncertain")
+        unresolved = evaluate(parse_decisions(render_decisions_note([inconclusive])), at(2026, 3, 9, 7))
+        self.assertEqual(unresolved["reminders"], [])
+        self.assertEqual(unresolved["uncertain"], [inconclusive])
+        self.assertEqual(unresolved["pending_inventory"], [inconclusive])
+
+        recovered = reconcile_uncertain(reloaded, {locator: "visible"})
+        self.assertEqual(recovered.presentation, "presented")
+        self.assertIn(f"O1 presented: {locator}", recovered.evidence)
+        confirmed_reload = parse_decisions(render_decisions_note([recovered]))[0]
+        repeated = evaluate([confirmed_reload], at(2026, 3, 10, 4))
+        self.assertEqual(repeated["reminders"], [])
+        self.assertEqual(repeated["pending_inventory"], [confirmed_reload])
+
+        not_shown = reconcile_uncertain(reloaded, {locator: "absent"})
+        self.assertEqual(not_shown.presentation, "pending")
+        retry = evaluate(parse_decisions(render_decisions_note([not_shown])), at(2026, 3, 10, 4))
+        self.assertEqual(retry["reminders"], [not_shown])
 
     def test_redating_creates_new_occurrence_and_renewed_eligibility(self):
         old = confirmed(self.decision(), "first pass")
@@ -231,12 +495,12 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(changed.occurrence, 2)
         self.assertEqual(changed.presentation, "pending")
         self.assertEqual(changed.question, old.question)
-        self.assertEqual(changed.evidence, "O1 presented: first pass")
+        self.assertEqual(changed.evidence, "O1 uncertain: first pass; O1 presented: first pass")
         self.assertEqual(evaluate([changed], at(2026, 3, 10, 4))["reminders"], [])
         self.assertEqual(evaluate([changed], at(2026, 3, 12, 4))["reminders"], [changed])
 
     def test_uncertain_presentation_is_preserved_for_reconciliation_without_exact_once_claim(self):
-        decision = replace(self.decision(), presentation="uncertain", evidence="pass interrupted after visible output")
+        decision = begin_presentation(self.decision(), "pass interrupted after visible output")
         result = evaluate([decision], at(2026, 3, 9, 5))
         self.assertEqual(result["uncertain"], [decision])
         self.assertEqual(result["reminders"], [])
@@ -244,7 +508,7 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(decision.presentation, "uncertain")
         contract = self.read("docs/decision-deferrals.md")
         self.assertIn("not proof of exactly-once delivery", contract)
-        self.assertIn("older four-column format remains usable", contract)
+        self.assertIn("reconcile the named output or artifact before retrying", contract)
 
     def test_duplicate_decision_identity_fails_closed(self):
         first = self.decision(decision_id="D1", question="One?")
@@ -273,6 +537,13 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(parse_row(render_row(answered)).answer, "user: yes, ship it")
         self.assertEqual(result["pending_inventory"], [])
 
+    def test_answered_unapplied_work_remains_visible_with_malformed_deferral(self):
+        answered = self.decision(answer="user: yes, ship it", disposition="answered", timezone_name="")
+        result = evaluate([answered], at(2026, 3, 20, 4))
+        self.assertEqual(result["application_work"], [answered])
+        self.assertEqual(result["attention"], [(answered, ["missing-timezone"])])
+        self.assertEqual(result["reminders"], [])
+
     def test_deferral_instruction_is_not_answer_or_application(self):
         decision = self.decision()
         self.assertEqual(decision.disposition, "open")
@@ -282,7 +553,7 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         contract = self.read("docs/decision-deferrals.md")
         self.assertIn("never overwritten by deferral presentation metadata", contract)
         self.assertIn("do not paraphrase it away or treat it as an answer", contract)
-        self.assertIn("recovered text must preserve the wording exactly", contract)
+        self.assertIn("recovered text preserves the wording exactly", contract)
 
     def test_empty_deferral_cells_mean_no_active_occurrence(self):
         row = "| D1 | Ship? |  | open |  |  |  |  |  |  |  |  |"
@@ -321,6 +592,89 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("never receives an inferred date, a substituted timezone, or automatic eligibility", contract)
         self.assertIn("If a whole note cannot be read, preserve it", contract)
 
+    def test_presented_state_requires_current_occurrence_evidence_before_suppression(self):
+        blank = replace(self.decision(decision_id="D1"), presentation="presented", evidence="")
+        stale = replace(self.decision(decision_id="D2", occurrence=2), presentation="presented",
+                        evidence="O1 presented: pass-2026-03-08")
+        current = confirmed(self.decision(decision_id="D3"), "pass-2026-03-09")
+        result = evaluate([blank, stale, current], at(2026, 3, 9, 5))
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["attention"], [
+            (blank, ["unconfirmed-current-presentation"]),
+            (stale, ["unconfirmed-current-presentation"]),
+        ])
+        self.assertNotIn((current, ["unconfirmed-current-presentation"]), result["attention"])
+        self.assertEqual(result["pending_inventory"], [blank, stale, current])
+
+    def test_escaped_pipes_round_trip_verbatim_wording(self):
+        wording = 'user: "choose alpha | beta, then retry"'
+        tricky = "literal \\| sequence"
+        decision = self.decision(instruction=wording, question="Choose alpha | beta?", reason=tricky)
+        row = render_row(decision)
+        self.assertIn("alpha \\| beta", row)
+        self.assertIn("literal \\\\\\| sequence", row)
+        reloaded = parse_row(row)
+        self.assertEqual(reloaded.instruction, wording)
+        self.assertEqual(reloaded.question, "Choose alpha | beta?")
+        self.assertEqual(reloaded.reason, tricky)
+        self.assertEqual(reloaded, decision)
+
+    def legacy_note(self, rows):
+        return "\n".join([
+            "# Task", "", "## Decisions", "",
+            "| Question | Actual answer and source | Open / answered / applied | Application evidence |",
+            "| --- | --- | --- | --- |",
+            *rows,
+            "", "## Remaining work", "", "Continue.", "",
+        ])
+
+    def test_legacy_four_column_table_migrates_atomically_and_preserves_all_rows(self):
+        legacy_rows = [
+            "| Ship migration? | user: yes, ship it | answered |  |",
+            "| Ask operations? |  | open |  |",
+        ]
+        original = self.legacy_note(legacy_rows)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "task.md"
+            path.write_text(original)
+            migrated = migrate_note_file(path)
+            self.assertNotEqual(migrated, original)
+            self.assertEqual(path.read_text(), migrated)
+
+        self.assertIn("| Decision ID | Question | Actual answer and source | Disposition | Application evidence |", migrated)
+        self.assertIn("## Remaining work", migrated)
+        decisions = parse_decisions(migrated)
+        self.assertEqual([row.decision_id for row in decisions], ["D1", "D2"])
+        self.assertEqual(decisions[0].question, "Ship migration?")
+        self.assertEqual(decisions[0].answer, "user: yes, ship it")
+        self.assertEqual(decisions[0].disposition, "answered")
+        self.assertEqual(decisions[0].application, "")
+        self.assertEqual(decisions[1].question, "Ask operations?")
+        self.assertEqual(decisions[1].answer, "")
+        self.assertEqual(decisions[1].disposition, "open")
+        self.assertEqual(decisions[1].application, "")
+        self.assertTrue(all(row.occurrence == 0 and row.presentation == "none" for row in decisions))
+
+        reopened = parse_decisions(migrated)
+        result = evaluate(reopened, at(2026, 3, 20, 4))
+        self.assertEqual(result["application_work"], [reopened[0]])
+        self.assertEqual(result["pending_inventory"], [reopened[1]])
+        self.assertEqual(result["attention"], [])
+
+    def test_failed_legacy_migration_leaves_the_original_note_unchanged(self):
+        original = self.legacy_note(["| broken row |"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "task.md"
+            path.write_text(original)
+            with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
+                migrate_note_file(path)
+            self.assertEqual(path.read_text(), original)
+
+        mixed = self.legacy_note([render_row(self.decision())])
+        self.assertIn("| Question | Actual answer and source | Open / answered / applied |", mixed)
+        with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
+            migrate_decisions_table(mixed)
+
     def test_arriving_date_has_no_authority_or_completion_effect(self):
         decision = self.decision()
         result = evaluate([decision], at(2026, 3, 9, 5))
@@ -339,17 +693,25 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("Evaluate dated decision deferrals", resume)
         self.assertIn("suppress only confirmed duplicate presentation of the same occurrence", resume)
         self.assertIn("pending-decision inventory", resume)
+        self.assertIn("Before surfacing an eligible open decision", resume)
+        self.assertIn("record an occurrence-keyed `uncertain` attempt and evidence locator", resume)
+        self.assertIn("reconcile that locator before retrying", resume)
         factory = self.read("skills/sum-project-factory/SKILL.md")
         self.assertIn("ordinary pass", factory)
         self.assertIn("suppress only confirmed duplicate presentation of the same occurrence", factory)
+        self.assertIn("record an occurrence-keyed `uncertain` attempt and evidence locator before surfacing", factory)
         work = self.read("skills/sum-work/SKILL.md")
         self.assertIn("A deferral instruction is never the substantive answer", work)
         self.assertIn("record withdrawal or evidence-based resolution explicitly", work)
+        self.assertIn("atomically upgrade the header, separator, and every existing row", work)
 
     def test_documentation_scopes_delivery_and_catchup_without_new_infrastructure(self):
         contract = self.read("docs/decision-deferrals.md")
         self.assertIn("never autonomous reminders", contract)
         self.assertIn("A future catch-up view may consume these fields as data", contract)
+        self.assertIn("Before emitting that visible reminder", contract)
+        self.assertIn("records `uncertain` with an occurrence-keyed attempt and evidence locator", contract)
+        self.assertIn("reconcile the named output or artifact before retrying", contract)
         for forbidden in ("reminder service", "acknowledgement protocol", "notification queue", "database", "watcher", "cron entry", "timer"):
             self.assertIn(forbidden, contract)
         acceptance = self.read("docs/ACCEPTANCE.md")

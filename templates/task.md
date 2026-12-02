@@ -41,6 +41,7 @@ PR URL, published candidate, and evidence reference:
 
 Use the optional dated deferral fields according to [the decision-deferral contract](../docs/decision-deferrals.md).
 The deferral columns are presentation metadata only; they never replace the question, answer/source, disposition, or application evidence.
+When converting a legacy four-column table, atomically upgrade the whole table rather than mixing row widths.
 
 | Decision ID | Question | Actual answer and source | Disposition | Application evidence | Deferral instruction and source | Revisit date | Timezone | Deferral reason | Deferral occurrence | Presentation state | Presentation evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

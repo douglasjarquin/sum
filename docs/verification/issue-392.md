@@ -8,8 +8,8 @@ The change is instruction and contract work: it adds no runtime service, schedul
 
 ## Automated contract evidence
 
-`python3 -m unittest tests.test_dated_decision_deferrals` exercises a deterministic reference evaluation over synthetic decision rows, including a row render/parse round trip that simulates restart from the task-note table.
-It covers stable decision identity, preservation of question/answer/disposition/application facts, timezone-controlled calendar eligibility, DST spring-forward and fall-back dates, future versus due visibility, occurrence re-dating, duplicate suppression after confirmed presentation, continued inventory visibility, uncertain presentation, independent decisions, answered application work, terminal dispositions, invalid or missing timezone/date data, corrupt presentation state, and the empty authority-effect set.
+`python3 -m unittest tests.test_dated_decision_deferrals` exercises a deterministic reference evaluation over synthetic decision rows, including row and whole-table render/parse round trips that simulate restart from the task note.
+It covers stable decision identity, preservation of question/answer/disposition/application facts, timezone-controlled calendar eligibility, DST spring-forward and both `01:30` fall-back folds, future versus due visibility, occurrence re-dating, interruption-safe presentation reconciliation, current-occurrence presentation evidence, duplicate suppression after confirmed presentation, continued inventory visibility, independent decisions, answered application work, terminal dispositions, invalid or missing timezone/date data, corrupt presentation state, escaped pipes in verbatim wording, atomic legacy-table migration, and the empty authority-effect set.
 Static assertions bind that contract to `docs/decision-deferrals.md`, `templates/task.md`, Work, Resume, factory operations, the feature map, and this acceptance surface.
 These are executable contract checks, not proof that an authenticated agent followed the instructions.
 
@@ -21,18 +21,30 @@ That comparison is the regression evidence that the deferral implementation did 
 The deterministic fixture uses `America/New_York` and a decision due on `2026-03-09`.
 At `2026-03-09T01:00:00Z`, the UTC date has arrived but the New York local date is still `2026-03-08`, so no reminder is produced.
 At `2026-03-09T04:00:00Z`, the New York local date is `2026-03-09`, so the open question is eligible.
-After the occurrence is recorded as presented with pass evidence, repeated evaluations on later instants produce no duplicate reminder while the open decision remains in the pending inventory.
+Before visible presentation, the fixture records an occurrence-keyed `O1 uncertain: pass-2026-03-09T050000Z` attempt in the decision row and serializes that row.
+After a simulated crash, the row is parsed back from the persisted Markdown rather than reused in memory.
+The reloaded row produces no duplicate reminder while it remains uncertain, and it remains in the pending-decision inventory.
+When the named pass evidence is inconclusive, reconciliation preserves `uncertain` and still emits no repeated reminder.
+When the named pass evidence confirms visibility, reconciliation records `O1 presented: pass-2026-03-09T050000Z` for the same occurrence; after another serialize/reload cycle, repeated evaluations produce no duplicate reminder while the open decision remains in the pending inventory.
+When the named evidence conclusively establishes non-visibility, reconciliation returns the occurrence to `pending` so a later pass may present it as new work rather than as a duplicate.
+A due row marked `presented` with blank evidence or evidence qualified only to an older occurrence becomes attention-required reconciliation work instead of being silently suppressed.
 Re-dating that decision to `2026-03-12` increments its occurrence from `1` to `2`, resets presentation to pending, retains the occurrence-qualified `O1` evidence, and makes it newly eligible only on the later local calendar date.
-A spring-forward evaluation at `2026-03-08T07:30:00Z` and a fall-back evaluation at `2026-11-01T05:30:00Z` both use only the local calendar date and require no exact wall-clock interpretation.
+A spring-forward evaluation at `2026-03-08T07:30:00Z`, a UTC fall-back evaluation at `2026-11-01T05:30:00Z`, and local `2026-11-01T01:30` evaluations with both `fold=0` and `fold=1` all use only the local calendar date and require no exact wall-clock interpretation.
+
+The migration fixture starts with a legacy four-column decision table containing two rows: one open row and one answered row without application evidence.
+The migrator validates the complete table, constructs one replacement containing the twelve-column header, separator, and both expanded rows, assigns stable `D1` and `D2` IDs in row order, and atomically replaces the note.
+After reopening the migrated note, both rows preserve their exact question, answer/source, disposition, and application-evidence values; the answered row appears in application work while the open row remains in pending inventory.
+A malformed legacy row or a mixed-width table raises a corruption error before replacement, leaving the original note unchanged.
+Escaped pipes and backslashes are rendered with Markdown escapes and parsed back exactly, so user wording such as `choose alpha | beta` survives the row round trip verbatim.
 
 Rows with `2026-02-30`, an empty timezone, an invalid IANA timezone, or an unknown presentation state are returned as attention-required records.
 Their original fields are unchanged, none becomes due, and none is manufactured into an answered, applied, withdrawn, or resolved decision.
-An `answered` row without application evidence appears in application work rather than answer reminders.
+An `answered` row without application evidence appears in application work rather than answer reminders, including when malformed deferral metadata also produces an attention item.
 `applied`, `withdrawn`, and `resolved` rows do not resurface merely because their dates are in the past.
 
 ## Authenticated live qualification
 
 Not run in this change.
 The development conversation has no `HC_TERMINAL_ID` and cannot exercise an authenticated Resume or an enrolled ordinary factory pass.
-A later qualification must record the task note before restart, the exact local date/timezone interpretation, the visible due-question presentation, the pass or transcript evidence used to confirm presentation, repeated-pass duplicate suppression, unresolved inventory visibility after presentation, uncertainty reconciliation, and the absence of board, dispatch, PR, merge, issue-close, or completion effects.
+A later qualification must record the task note before restart, the exact local date/timezone interpretation, the pre-presentation occurrence-keyed uncertain write, the visible due-question presentation, the post-output presented write and pass or transcript evidence, repeated-pass duplicate suppression, unresolved inventory visibility after presentation, uncertainty reconciliation, and the absence of board, dispatch, PR, merge, issue-close, or completion effects.
 Without that evidence, the live rows in [acceptance](../ACCEPTANCE.md) and [the native feature map](../features/native.md) remain unrun.

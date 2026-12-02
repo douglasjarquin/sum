@@ -3,8 +3,11 @@
 This contract governs the optional deferral fields in the existing [task-note decision table](../templates/task.md#decisions).
 It creates no separate decision registry, reminder service, acknowledgement protocol, notification queue, database, watcher, cron entry, or timer.
 The task note remains the durable decision record.
-A pre-existing decision row in the older four-column format remains usable as ordinary decision history; when the note owner next updates that row, preserve its content while assigning a stable ID and expanding it to the current columns.
-Absence of deferral fields in such a row means no recorded deferral, not corruption.
+A pre-existing `## Decisions` table in the older four-column format remains usable as ordinary decision history until the first write that uses the current schema.
+On that first write, the note owner must prepare one complete replacement that upgrades the table header, separator, and every existing row together, then atomically replace the note.
+Never place a twelve-cell row under a four-column header or leave a four-cell row under the twelve-column header.
+Preserve each legacy row's question, answer/source, disposition, and application evidence in its corresponding new columns, assign stable unused decision IDs in existing row order, and only then record deferral fields.
+Absence of deferral fields in such a migrated row means no recorded deferral, not corruption.
 
 ## Record
 
@@ -16,7 +19,7 @@ A decision that has never been deferred may leave every deferral column empty; e
 A deferral is recorded in the same row as the decision it concerns:
 
 - `Deferral instruction and source` preserves the user's wording and where it came from; do not paraphrase it away or treat it as an answer.
-  If that wording contains Markdown table syntax, escape only the syntax needed to keep one row; the recovered text must preserve the wording exactly.
+  If that wording contains a literal pipe, render it as a backslash-escaped pipe (`\|`) and render a literal backslash as `\\`; reverse those escapes when parsing so the recovered text preserves the wording exactly.
 - `Revisit date` is the resolved local calendar date in `YYYY-MM-DD` form, or empty when no date was resolved.
 - `Timezone` is the intended IANA timezone used for that date, or empty when the timezone is not established.
 - `Deferral reason` is a concise record of why the user deferred the decision.
@@ -54,9 +57,10 @@ Calendar-date comparison is the whole rule across DST transitions; do not infer 
 
 Before eligibility, a valid deferral leaves the decision out of immediate attention while the row remains inspectable in the note.
 On or after eligibility, an open decision is surfaced with its underlying question, enough task context to answer it, the original deferral wording, the resolved date, timezone, reason, and any available options or consequences.
+Before emitting that visible reminder, the note owner first records `uncertain` with an occurrence-keyed attempt and evidence locator in the decision row, using the note's atomic replacement rule.
+After the ordinary output or durable artifact confirms that the exact occurrence became visible, the owner atomically updates the row to `presented` with confirmed occurrence-qualified evidence.
+When visibility or either write is uncertain, the owner preserves `uncertain` instead of upgrading to `presented`.
 After a confirmed presentation, do not repeat that occurrence on later passes or restarts.
-The note owner records `presented` only with the ordinary pass output or durable artifact that confirms visibility, using the note's atomic replacement rule.
-When visibility or that write is uncertain, the owner records or preserves `uncertain` instead of upgrading to `presented`.
 The open decision still remains in the pending-decision inventory until its disposition changes.
 Multiple decisions on one task are independent: eligibility, occurrence revisions, and presentation evidence never transfer between rows.
 
@@ -70,10 +74,14 @@ Deferral state does not override those dispositions.
 `pending` means the occurrence has not been confirmed as presented.
 `presented` is used only when the ordinary pass output or another durable artifact confirms that the exact occurrence's question and context were made visible.
 `uncertain` preserves a possible interruption or conflicting evidence between user-visible presentation and the durable write.
+Each `uncertain` attempt must carry occurrence-qualified evidence that names the ordinary output or artifact locator to reconcile.
+On restart or the next pass, reconcile the named output or artifact before retrying.
+If it confirms visibility, record `presented` for that occurrence; if it conclusively conflicts with visibility, correct the state to `pending` before retrying; if it remains inconclusive, do not repeat the reminder, keep the open decision in the pending-decision inventory, and report the uncertainty.
 Do not manufacture certainty: reconcile the named output or artifact, then either correct the state with evidence or leave the item visibly unresolved.
 Uncertainty is a state to reconcile, not proof of exactly-once delivery.
 
 Presentation evidence is intentionally ordinary evidence such as a Resume/pass record or transcript path.
+A `presented` state suppresses a due occurrence only when its evidence includes a non-empty entry qualified to that same occurrence; blank or older-occurrence evidence requires reconciliation instead of silent suppression.
 No acknowledgement protocol is required or implied.
 
 ## Authority boundary
