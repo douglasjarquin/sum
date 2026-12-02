@@ -380,7 +380,11 @@ func readConditionalLaneObservations(path string) map[string]string {
 		name, status, ok := strings.Cut(line, "=")
 		name = strings.ToLower(strings.TrimSpace(name))
 		status = strings.ToLower(strings.TrimSpace(status))
-		if !ok || name == "" || (status != "executed" && status != "skipped") {
+		if name == "" {
+			continue
+		}
+		if !ok || (status != "executed" && status != "skipped") {
+			lanes[name] = "invalid"
 			continue
 		}
 		if _, duplicate := lanes[name]; duplicate {

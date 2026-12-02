@@ -693,6 +693,7 @@ func TestRunnerRecordsConditionalAutomatedLaneAvailability(t *testing.T) {
 case "$INNER_CARGO_LANE" in
 executed) printf 'cargo=executed\n' > "$SUM_VERIFY_CONDITIONAL_LANES_FILE" ;;
 skipped) printf 'cargo=skipped\n' > "$SUM_VERIFY_CONDITIONAL_LANES_FILE" ;;
+malformed) printf 'cargo=garbled\ncargo=executed\n' > "$SUM_VERIFY_CONDITIONAL_LANES_FILE" ;;
 esac
 exit 0
 `)
@@ -734,6 +735,12 @@ exit 0
 	status, reason = rowStatus(record)
 	if status != "pass" {
 		t.Fatalf("outer cargo absent but inner lane executed: status=%q reason=%q stderr=%s", status, reason, stderr)
+	}
+
+	_, record, stderr = v.runnerWithEnv(repo, withLane(v.env, "malformed"), "--base", head)
+	status, reason = rowStatus(record)
+	if status != "not-run" {
+		t.Fatalf("malformed duplicate cargo lane was credited: status=%q reason=%q stderr=%s", status, reason, stderr)
 	}
 }
 

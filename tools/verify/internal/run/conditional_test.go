@@ -72,3 +72,31 @@ func TestConditionalLaneObservationsFailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestConditionalLaneMalformedObservationsPoisonLane(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lanes.txt")
+	s := &session{}
+	for name, contents := range map[string]string{
+		"valid then malformed":   "cargo=executed\ncargo=garbled\n",
+		"malformed then valid":   "cargo=garbled\ncargo=executed\n",
+		"unrelated lane remains": "cargo=garbled\ncargo=executed\nother=executed\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			lanes := readConditionalLaneObservations(path)
+			if lanes["cargo"] != "invalid" {
+				t.Fatalf("malformed duplicate cargo lane = %q, want invalid in %v", lanes["cargo"], lanes)
+			}
+			rows := s.scenarioResults([]scenario{conditionalScenario("cargo"), conditionalScenario("other")}, passingExecution(), lanes)
+			if rows[0].Status != "not-run" {
+				t.Fatalf("malformed duplicate cargo lane was credited: %v", rows[0])
+			}
+			if name == "unrelated lane remains" && rows[1].Status != "pass" {
+				t.Fatalf("valid unrelated lane was not credited: %v", rows[1])
+			}
+		})
+	}
+}
