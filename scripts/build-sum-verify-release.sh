@@ -8,8 +8,15 @@
 set -euo pipefail
 
 version="${1:?usage: build-sum-verify-release.sh <version> [<output dir>]}"
-out="${2:-dist}"
+out="${2-dist}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version $version is not X.Y.Z" >&2; exit 1; }
+if [[ -z "$out" ]]; then
+  echo "output directory must not be empty" >&2
+  exit 1
+fi
+while [[ "$out" == */ && "$out" != "/" ]]; do
+  out="${out%/}"
+done
 
 case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -28,16 +35,19 @@ export GOTOOLCHAIN=local
 raw_pin_file="$(mktemp)"
 staging=""
 created_out_dir=0
+published=0
 cleanup() {
-  status=$?
   rm -f "$raw_pin_file"
   if [[ -n "$staging" ]]; then
     rm -rf "$staging"
   fi
-  if [[ "$created_out_dir" -eq 1 && "$status" -ne 0 ]]; then
+  if [[ "$created_out_dir" -eq 1 && "$published" -eq 0 ]]; then
     rm -rf "$out"
   fi
 }
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 mise config get --file mise.toml tools.go > "$raw_pin_file" || { echo "cannot read tools.go from mise.toml" >&2; exit 1; }
 pinned_go="$(cat "$raw_pin_file")"
@@ -133,5 +143,6 @@ for bin in "${bins[@]}"; do
   cp "$staging/$bin" "$out/$bin"
 done
 cp "$staging/checksums.txt" "$out/checksums.txt"
+published=1
 cd "$out"
 go version sum-verify-*

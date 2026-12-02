@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -166,16 +168,94 @@ exec {shlex.quote(real_cp)} "$@"
             self.assertTrue((self.out / f"sum-verify-{target}").exists())
         self.assertTrue((self.out / "checksums.txt").exists())
 
+    def test_cancellation_mid_copy_cleans_output_and_retry_succeeds(self):
+        shim_dir = self.tmp / "cp-pause-shim"
+        shim_dir.mkdir()
+        real_cp = shutil.which("cp", path=os.environ["PATH"])
+        self.assertIsNotNone(real_cp)
+        shim = shim_dir / "cp"
+        shim.write_text(f"""#!/usr/bin/env bash
+set -euo pipefail
+count_file="${{FAKE_CP_COUNT:?}}"
+armed_file="${{FAKE_CP_PAUSE_ARMED:?}}"
+ready_file="${{FAKE_CP_PAUSE_READY:?}}"
+count=0
+if [ -e "$count_file" ]; then count="$(cat "$count_file")"; fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$count_file"
+if [ "$count" -eq 2 ] && [ ! -e "$armed_file" ]; then
+  touch "$armed_file"
+  touch "$ready_file"
+  sleep 60
+fi
+exec {shlex.quote(real_cp)} "$@"
+""")
+        shim.chmod(0o755)
+
+        def cancel_and_retry(signum):
+            stem = f"cp-signal-{signum}"
+            cp_env = {
+                "PATH": f"{shim_dir}{os.pathsep}{self.env['PATH']}",
+                "FAKE_CP_COUNT": str(self.tmp / f"{stem}-count"),
+                "FAKE_CP_PAUSE_ARMED": str(self.tmp / f"{stem}-armed"),
+                "FAKE_CP_PAUSE_READY": str(self.tmp / f"{stem}-ready"),
+            }
+            shutil.rmtree(self.out, ignore_errors=True)
+            ready = Path(cp_env["FAKE_CP_PAUSE_READY"])
+            process = subprocess.Popen(
+                ["bash", str(self.repo / "scripts" / SCRIPT.name), "1.2.3", str(self.out)],
+                env={**self.env, "FAKE_OUT_DIR": str(self.out), **cp_env},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not ready.exists() and process.poll() is None:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), "copy shim did not reach the second copy")
+                os.killpg(process.pid, signum)
+                process.communicate(timeout=10)
+            except Exception:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.communicate()
+                raise
+            self.assertNotEqual(process.returncode, 0)
+            self.assertFalse(self.out.exists())
+            retry = self.build(**cp_env)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            for target in TARGETS:
+                self.assertTrue((self.out / f"sum-verify-{target}").exists())
+            self.assertTrue((self.out / "checksums.txt").exists())
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signum=signum):
+                cancel_and_retry(signum)
+
     def test_dangling_output_symlink_is_refused_before_build(self):
         missing = self.tmp / "missing destination"
         self.out.symlink_to(missing)
         build_log = self.tmp / "builds.log"
-        result = self.build(FAKE_BUILD_LOG=str(build_log))
+        for suffix in ("", "/"):
+            with self.subTest(suffix=suffix):
+                result = self.build(out=str(self.out) + suffix, FAKE_BUILD_LOG=str(build_log))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("already exists", result.stderr)
+                self.assertTrue(self.out.is_symlink())
+                self.assertEqual(os.readlink(self.out), str(missing))
+                self.assertFalse(missing.exists())
+                self.assertFalse(build_log.exists())
+
+    def test_empty_output_path_is_refused(self):
+        result = subprocess.run(
+            ["bash", str(self.repo / "scripts" / SCRIPT.name), "1.2.3", ""],
+            env=self.env, cwd=self.tmp, capture_output=True, text=True,
+        )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("already exists", result.stderr)
-        self.assertTrue(self.out.is_symlink())
-        self.assertEqual(os.readlink(self.out), str(missing))
-        self.assertFalse(build_log.exists())
+        self.assertIn("output directory must not be empty", result.stderr)
+        self.assertFalse((self.tmp / "dist").exists())
 
     def test_last_target_with_dirty_vcs_stamp_is_refused(self):
         target = "sum-verify-linux-amd64"
