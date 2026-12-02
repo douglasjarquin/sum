@@ -21,7 +21,7 @@ Do not restart the user's shared core or mutate foreign terminals.
 | Startup uncertainty | Live terminal with undelivered assignment distinguished; inspect before recovery, no blind duplicate |
 | Busy/blocked/timeout | Native wait/send semantics, no forced dialog input, timeout treated as check-in; idle/done without a usable report does not trigger completion cleanup |
 | Missing prerequisite | Missing HC/connection/identity/status, old TUI, and unsupported harness receive truthful launch guidance |
-| Resume and shell lifetime | Actual program/conversation inspected after interruption or shell recovery; lead delegates further investigation and fixes while bounded workers resume only their own assignments |
+| Resume and shell lifetime | Actual program/conversation inspected after interruption or shell recovery; recovery starts from the compact checkpoint and opens only the records needed for the next action; lead delegates further investigation and fixes while bounded workers resume only their own assignments |
 | Completion | Every required result resolved against final stable candidate, within publication authority |
 | Cleanup | Completed builder closes after report collection while PR remains open; exact owned terminals removed, required child results accounted for, reports/output/branches/worktrees and unrelated terminals preserved |
 | Legacy adoption | Separate checkout leaves legacy callbacks, tasks, records, and worktrees intact |

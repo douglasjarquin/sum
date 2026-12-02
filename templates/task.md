@@ -1,5 +1,21 @@
 # Task
 
+## Recovery checkpoint
+
+Use this compact section as the current-state index before opening detailed history.
+Keep detail in its owning section or linked durable artifact; this index is not proof of success or authority.
+Refresh it whenever the note is updated.
+
+- Approved goal, role, scope, and authority: <concise current statement; details in Goal and authority>
+- Current candidate and state: <identity and state; details in Source and candidate>
+- Unresolved decisions: <open items or none; details in Decisions>
+- Active or unresolved assignments: <roles, exact native addresses, immediate parents, assignment states, or none; details in Helpers and checks>
+- Last confirmed effects: <launch, send, push, publication, or other externally visible effects confirmed, or none>
+- Uncertain effects: <launch, send, push, publication, or other effects requiring reconciliation before repetition, or none>
+- Exact next action: <one action>
+- Durable evidence and reports: <paths outside disposable worktrees>
+- Checkpoint updated: <UTC timestamp, or the information that could not be saved>
+
 ## Goal and authority
 
 Approved goal, scope, user-selected harness/model/permissions, and standing decisions:

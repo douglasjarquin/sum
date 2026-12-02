@@ -40,6 +40,7 @@ Do not take the heavy work in the lead session.
 
 Create a small task note from [the template](../../templates/task.md) in an ordinary durable directory outside any disposable worktree.
 The lead owns that note; each interactive helper owns a separate report.
+Persist updates by staging one complete replacement in the same directory and atomically renaming it over the note.
 Record the approved scope, source checkout/branch, candidate, required checks/review, decisions, helper references, and next action.
 Before execution, inventory every prescribed check from the target repository's instructions, verification contract, and referenced scenario maps, including required setup, readiness, and teardown.
 Keep that detailed inventory in a verification report or task artifact referenced from the task note.
@@ -58,6 +59,21 @@ Use Git worktrees and separate branches for concurrent writers; do not share a w
 A read-only reviewer needs the actual candidate, not an empty checkout missing dirty work.
 Before review or checks the candidate must be [`frozen`](../sum-finish/SKILL.md#candidate-lifecycle): hold the tracked, dirty, and untracked inputs still, or copy all of them into an immutable snapshot.
 Tests may mutate source, snapshots, databases, or services; isolate according to their real effects.
+
+## Checkpoint before a controlled handoff
+
+Before an intentional session reset or handoff under the agent's control, only the task-note owner (the lead, or a direct maintainer owning the note) makes a best-effort update to the existing task note with the atomic replacement convention above.
+A bounded worker or reviewer never edits or replaces the parent's task note.
+Before an intentional reset or handoff under the helper's control, the helper writes its checkpoint to its assigned report and sends that report pointer to its immediate parent.
+The helper checkpoint records confirmed effects, each uncertain external attempt (such as an unacknowledged send, launch, push, or publication) with the exact target, recipient, or receipt to check before repeating it, the unfinished next step, and any unsaved-information disclosure.
+When the owner receives that report pointer or reconciles the report, the owner points to the helper's disclosure from the task note's uncertain-effects index.
+For a task-note update, refresh the compact recovery checkpoint first with uncaptured decisions, confirmed effects, current roles, exact native addresses and immediate parents, and the unfinished next step.
+Point to durable evidence and reports outside disposable worktrees rather than copying them.
+If the checkpoint cannot complete, disclose exactly which information remains unsaved in the visible handoff, report, or blocker.
+Neither the checkpoint nor the handoff claims success for that unsaved information.
+A crash or forced compaction may produce no checkpoint.
+Never promise that such an interruption ran this procedure.
+
 The lead returns to messages.
 Do not block the lead turn on `hc wait`, a build, or CI.
 A worker report arrives as a message.

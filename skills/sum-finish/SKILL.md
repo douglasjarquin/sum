@@ -117,4 +117,8 @@ Maintainers clean up only their proven-owned resources through the current envir
 Use ordinary Git cleanup only after delivery/preservation requirements and user authority are satisfied.
 
 Update the task note with final candidate, results, unresolved decisions, and next action.
+Before an intentional reset or handoff under the agent's control, apply [Work's controlled checkpoint](../sum-work/SKILL.md#checkpoint-before-a-controlled-handoff) and disclose any information that could not be saved.
+Only the task-note owner replaces the task note.
+A bounded helper never edits or replaces the parent's task note.
+It writes confirmed effects, each uncertain external attempt together with the exact target, recipient, or receipt to check before repeating it, the unfinished next step, and any unsaved-information disclosure to its assigned report, then sends that report pointer to its immediate parent.
 Report what changed, how it was checked, what shipped, and what remains; no unattended completion is promised after this conversation ends.
