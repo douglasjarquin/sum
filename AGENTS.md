@@ -57,5 +57,6 @@ The excluded [Grok Bot packs](docs/legacy.md) are a separate legacy product with
 Compound Engineering artifacts use `docs/`; consult relevant `docs/solutions/` learnings before changing previously solved behavior.
 After a nontrivial fix, capture reusable repository lessons there when appropriate, keeping secrets and machine-local scratch out of committed artifacts.
 Use the `ce-noslop` writing guidance when available, preserving the user's requested voice and the repository's sentence-per-line Markdown convention.
+Repository maintainers, builders, and reviewers must read and follow the [development house rules](compound-packs/house-rules/development.md), not only during Compound Engineering planning or review.
 Team defaults and the development house-rules pack are declared in `.compound-engineering/config.yaml`.
 They preserve the current implementation harness and disable automatic cross-provider review; an explicit user request can select another reviewer.
