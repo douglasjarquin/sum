@@ -842,11 +842,43 @@ func assertProcessGroupGone(t *testing.T, pgidFile string) {
 		if err != nil && err != syscall.EPERM {
 			t.Fatalf("probe download process group %d: %v", pgid, err)
 		}
+		live, table, err := processGroupLiveProcesses(pgid)
+		if err != nil {
+			t.Fatalf("inspect download process group %d: %v\nprocess table:\n%s", pgid, err, table)
+		}
+		if !live {
+			return
+		}
 		if time.Now().After(deadline) {
-			t.Fatalf("download process group %d still has a process after pin exited", pgid)
+			t.Fatalf("download process group %d still has a live process after pin exited\nprocess table:\n%s", pgid, table)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func processGroupLiveProcesses(pgid int) (bool, string, error) {
+	out, err := exec.Command("ps", "-eo", "pid=,pgid=,stat=,comm=").CombinedOutput()
+	table := string(out)
+	if err != nil {
+		return false, table, err
+	}
+	var lines []string
+	live := false
+	for _, line := range strings.Split(table, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		observedPGID, err := strconv.Atoi(fields[1])
+		if err != nil || observedPGID != pgid {
+			continue
+		}
+		lines = append(lines, line)
+		if !strings.HasPrefix(fields[2], "Z") {
+			live = true
+		}
+	}
+	return live, strings.Join(lines, "\n"), nil
 }
 
 func writeExecutable(t *testing.T, path, body string) {
