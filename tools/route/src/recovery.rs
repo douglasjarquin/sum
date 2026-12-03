@@ -713,11 +713,28 @@ fn launch_receipt_material_eq(left: &LaunchReceipt, right: &LaunchReceipt) -> bo
         && left.native_address == right.native_address
 }
 
+fn time_material_eq(left: Option<&str>, right: Option<&str>) -> bool {
+    left.and_then(parse_time_precise) == right.and_then(parse_time_precise)
+}
+
+fn launch_receipt_has_typed_evidence(receipt: &LaunchReceipt) -> bool {
+    receipt.started.is_some()
+        || receipt.first_message_sent.is_some()
+        || receipt.native_address.is_some()
+}
+
+fn launch_receipt_material(receipt: &LaunchReceipt) -> Option<&LaunchReceipt> {
+    launch_receipt_has_typed_evidence(receipt).then_some(receipt)
+}
+
 fn reconciliation_material_eq(left: &ReconciliationReceipt, right: &ReconciliationReceipt) -> bool {
     left.assignment_id == right.assignment_id
         && left.disposition == right.disposition
         && left.prior_outcome == right.prior_outcome
-        && left.prior_observed_at == right.prior_observed_at
+        && time_material_eq(
+            left.prior_observed_at.as_deref(),
+            right.prior_observed_at.as_deref(),
+        )
 }
 
 /// Material equality for duplicate observations. Unknown extension data is
@@ -728,7 +745,15 @@ fn attempt_material_eq(left: &Attempt, right: &Attempt) -> bool {
         && left.launch_kind == right.launch_kind
         && left.outcome == right.outcome
         && left.evidence_source == right.evidence_source
-        && match (&left.launch_receipt, &right.launch_receipt) {
+        && match (
+            left.launch_receipt
+                .as_ref()
+                .and_then(launch_receipt_material),
+            right
+                .launch_receipt
+                .as_ref()
+                .and_then(launch_receipt_material),
+        ) {
             (Some(left), Some(right)) => launch_receipt_material_eq(left, right),
             (None, None) => true,
             _ => false,
@@ -738,11 +763,10 @@ fn attempt_material_eq(left: &Attempt, right: &Attempt) -> bool {
             (None, None) => true,
             _ => false,
         }
-        && left.observed_at == right.observed_at
-        && left.evidence == right.evidence
+        && time_material_eq(left.observed_at.as_deref(), right.observed_at.as_deref())
         && left.pool_keys == right.pool_keys
-        && left.reset_at == right.reset_at
-        && left.retry_at == right.retry_at
+        && time_material_eq(left.reset_at.as_deref(), right.reset_at.as_deref())
+        && time_material_eq(left.retry_at.as_deref(), right.retry_at.as_deref())
         && left.reservation_id == right.reservation_id
         && left.reservation_state == right.reservation_state
         && left.unused_reservation_confirmed == right.unused_reservation_confirmed
@@ -961,7 +985,7 @@ struct ReconciliationReceiptKey<'a> {
     assignment_id: &'a str,
     disposition: &'a str,
     prior_outcome: Option<AttemptOutcome>,
-    prior_observed_at: Option<&'a str>,
+    prior_observed_at: Option<(i64, u32)>,
 }
 
 #[derive(Serialize)]
@@ -973,11 +997,10 @@ struct AttemptKey<'a> {
     evidence_source: &'a EvidenceSource,
     launch_receipt: Option<LaunchReceiptKey<'a>>,
     reconciliation_receipt: Option<ReconciliationReceiptKey<'a>>,
-    observed_at: Option<&'a str>,
-    evidence: Option<&'a str>,
+    observed_at: Option<(i64, u32)>,
     pool_keys: &'a [String],
-    reset_at: Option<&'a str>,
-    retry_at: Option<&'a str>,
+    reset_at: Option<(i64, u32)>,
+    retry_at: Option<(i64, u32)>,
     reservation_id: Option<&'a str>,
     reservation_state: Option<&'a ReservationState>,
     unused_reservation_confirmed: bool,
@@ -1000,6 +1023,7 @@ fn attempt_content_key(attempt: &Attempt) -> String {
         launch_receipt: attempt
             .launch_receipt
             .as_ref()
+            .and_then(launch_receipt_material)
             .map(|receipt| LaunchReceiptKey {
                 started: receipt.started,
                 first_message_sent: receipt.first_message_sent,
@@ -1010,14 +1034,16 @@ fn attempt_content_key(attempt: &Attempt) -> String {
                 assignment_id: &receipt.assignment_id,
                 disposition: &receipt.disposition,
                 prior_outcome: receipt.prior_outcome,
-                prior_observed_at: receipt.prior_observed_at.as_deref(),
+                prior_observed_at: receipt
+                    .prior_observed_at
+                    .as_deref()
+                    .and_then(parse_time_precise),
             }
         }),
-        observed_at: attempt.observed_at.as_deref(),
-        evidence: attempt.evidence.as_deref(),
+        observed_at: attempt.observed_at.as_deref().and_then(parse_time_precise),
         pool_keys: attempt.pool_keys.as_slice(),
-        reset_at: attempt.reset_at.as_deref(),
-        retry_at: attempt.retry_at.as_deref(),
+        reset_at: attempt.reset_at.as_deref().and_then(parse_time_precise),
+        retry_at: attempt.retry_at.as_deref().and_then(parse_time_precise),
         reservation_id: attempt.reservation_id.as_deref(),
         reservation_state: attempt.reservation_state.as_ref(),
         unused_reservation_confirmed: attempt.unused_reservation_confirmed,

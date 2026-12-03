@@ -4020,3 +4020,293 @@ fn recovery_permission_exclusions_prevent_all_live_collection() {
     assert_eq!(decision["action"], "blocked", "{decision}");
     assert!(!calls.exists(), "excluded routes reached live collection");
 }
+
+fn duplicate_receipt_case(receipt: Option<Value>, second_observed_at: &str) -> Vec<Value> {
+    let first = json!({
+        "assignment_id":"attempt-b",
+        "template":"first",
+        "outcome":"ambiguous-launch",
+        "evidence_source":"missing",
+        "observed_at":"2026-12-03T01:58:00Z",
+        "worktree_changes":"confirmed-none"
+    });
+    let mut second = json!({
+        "assignment_id":"attempt-b",
+        "template":"first",
+        "outcome":"ambiguous-launch",
+        "evidence_source":"missing",
+        "observed_at":second_observed_at,
+        "worktree_changes":"confirmed-none"
+    });
+    if let Some(receipt) = receipt {
+        second["launch_receipt"] = receipt;
+    }
+    let settlement = json!({
+        "assignment_id":"attempt-b",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:59:00Z",
+        "worktree_changes":"partial-work",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "writer_settled":true,
+        "external_actions_rechecked":true,
+        "checkpoint_ref":"checkpoint-b",
+        "candidate_head":"2222222",
+        "reconciliation_receipt":{
+            "assignment_id":"attempt-b",
+            "disposition":"verified",
+            "prior_outcome":"ambiguous-launch",
+            "prior_observed_at":"2026-12-03T01:58:00Z"
+        }
+    });
+    vec![first, second, settlement]
+}
+
+fn run_duplicate_case(lab: &SelectorLab, rows: Vec<Value>) -> (i32, Value, String) {
+    let input = lab.recovery_input(json!(rows));
+    lab.recover(&input)
+}
+
+fn run_duplicate_case_both_orders(
+    lab: &SelectorLab,
+    rows: Vec<Value>,
+) -> ((i32, Value, String), (i32, Value, String)) {
+    let mut reversed = rows.clone();
+    reversed.reverse();
+    (
+        run_duplicate_case(lab, rows),
+        run_duplicate_case(lab, reversed),
+    )
+}
+
+#[test]
+fn empty_and_opaque_only_launch_receipts_are_absent_in_both_input_orders() {
+    for receipt in [
+        None,
+        Some(json!({})),
+        Some(json!({"producer_note":"opaque"})),
+    ] {
+        let lab = SelectorLab::new();
+        let rows = duplicate_receipt_case(receipt, "2026-12-03T01:58:00Z");
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_duplicate_case_both_orders(&lab, rows);
+        assert_eq!(forward_code, 0, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, 0, "{reverse_stderr}; {reverse}");
+        assert_eq!(forward["action"], "select");
+        assert_eq!(reverse["action"], "select");
+        assert_eq!(forward, reverse);
+    }
+}
+
+#[test]
+fn typed_launch_receipt_fields_remain_material_in_both_input_orders() {
+    for receipt in [
+        json!({"native_address":"t-synthetic"}),
+        json!({"started":"unknown","first_message_sent":"unknown"}),
+    ] {
+        let lab = SelectorLab::new();
+        let rows = duplicate_receipt_case(Some(receipt), "2026-12-03T01:58:00Z");
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_duplicate_case_both_orders(&lab, rows);
+        assert_eq!(forward_code, 5, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, 5, "{reverse_stderr}; {reverse}");
+        assert_eq!(forward["action"], "reconcile-required");
+        assert_eq!(reverse["action"], "reconcile-required");
+    }
+}
+
+fn settled_partial_observation(checkpoint: &str, head: &str, evidence: Option<&str>) -> Value {
+    let mut attempt = json!({
+        "assignment_id":"attempt-b",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:59:00Z",
+        "worktree_changes":"partial-work",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "writer_settled":true,
+        "external_actions_rechecked":true,
+        "checkpoint_ref":checkpoint,
+        "candidate_head":head
+    });
+    if let Some(evidence) = evidence {
+        attempt["evidence"] = json!(evidence);
+    }
+    attempt
+}
+
+fn run_attempts_both_orders(
+    lab: &SelectorLab,
+    attempts: Vec<Value>,
+) -> ((i32, Value, String), (i32, Value, String)) {
+    let mut reversed = attempts.clone();
+    reversed.reverse();
+    let forward_input = lab.recovery_input(json!(attempts));
+    let reverse_input = lab.recovery_input(json!(reversed));
+    (lab.recover(&forward_input), lab.recover(&reverse_input))
+}
+
+#[test]
+fn legacy_evidence_label_does_not_change_equal_time_partial_handoff() {
+    for label_on_second in [false, true] {
+        let lab = SelectorLab::new();
+        let first = settled_partial_observation("checkpoint-a", "1111111", None);
+        let second = settled_partial_observation(
+            "checkpoint-b",
+            "2222222",
+            label_on_second.then_some("diagnostic-reference-only"),
+        );
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_attempts_both_orders(&lab, vec![first, second]);
+        assert_eq!(forward_code, 0, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, 0, "{reverse_stderr}; {reverse}");
+        for decision in [&forward, &reverse] {
+            assert_eq!(decision["action"], "select");
+            assert_eq!(decision["handoff"]["checkpoint_ref"], "checkpoint-b");
+            assert_eq!(decision["handoff"]["preserved_candidate_head"], "2222222");
+        }
+    }
+}
+
+#[test]
+fn legacy_evidence_label_on_partial_observation_does_not_erase_clean_observation() {
+    let lab = SelectorLab::new();
+    let clean = json!({
+        "assignment_id":"attempt-b",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:59:00Z",
+        "worktree_changes":"confirmed-none",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "writer_settled":true,
+        "external_actions_rechecked":true
+    });
+    let partial =
+        settled_partial_observation("checkpoint-b", "2222222", Some("diagnostic-reference-only"));
+    let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+        run_attempts_both_orders(&lab, vec![clean, partial]);
+    assert_eq!(forward_code, 0, "{forward_stderr}; {forward}");
+    assert_eq!(reverse_code, 0, "{reverse_stderr}; {reverse}");
+    assert_eq!(forward["action"], "select");
+    assert_eq!(reverse["action"], "select");
+}
+
+#[test]
+fn equivalent_timestamp_spellings_have_one_chronological_order_in_both_input_orders() {
+    for spellings in [
+        ("2026-12-03T01:59:00Z", "2026-12-03T01:59:00Z"),
+        ("2026-12-03T02:59:00+01:00", "2026-12-03T01:59:00Z"),
+        ("2026-12-03T01:59:00.000Z", "2026-12-03T02:59:00.000+01:00"),
+    ] {
+        let lab = SelectorLab::new();
+        let mut first = settled_partial_observation("checkpoint-a", "1111111", None);
+        first["observed_at"] = json!(spellings.0);
+        let mut second = settled_partial_observation("checkpoint-b", "2222222", None);
+        second["observed_at"] = json!(spellings.1);
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_attempts_both_orders(&lab, vec![first, second]);
+        assert_eq!(forward_code, 0, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, 0, "{reverse_stderr}; {reverse}");
+        for decision in [&forward, &reverse] {
+            assert_eq!(decision["handoff"]["checkpoint_ref"], "checkpoint-b");
+            assert_eq!(decision["handoff"]["preserved_candidate_head"], "2222222");
+        }
+        assert_eq!(forward, reverse);
+    }
+}
+
+#[test]
+fn equivalent_timestamp_spellings_match_duplicate_targets_but_distinct_instants_do_not() {
+    for (second_observed_at, expected_code, expected_action) in [
+        ("2026-12-03T02:58:00+01:00", 0, "select"),
+        ("2026-12-03T01:58:00.000Z", 0, "select"),
+        ("2026-12-03T01:58:00.001Z", 5, "reconcile-required"),
+    ] {
+        let lab = SelectorLab::new();
+        let rows = duplicate_receipt_case(None, second_observed_at);
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_duplicate_case_both_orders(&lab, rows);
+        assert_eq!(forward_code, expected_code, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, expected_code, "{reverse_stderr}; {reverse}");
+        assert_eq!(forward["action"], expected_action);
+        assert_eq!(reverse["action"], expected_action);
+    }
+}
+
+#[test]
+fn equivalent_reset_and_retry_spellings_match_but_distinct_instants_do_not() {
+    for (second_reset, second_retry, expected_code, expected_action) in [
+        (
+            "2026-12-03T03:00:00+01:00",
+            "2026-12-03T02:05:00.000Z",
+            0,
+            "select",
+        ),
+        (
+            "2026-12-03T02:00:00.001Z",
+            "2026-12-03T02:05:00Z",
+            5,
+            "reconcile-required",
+        ),
+        (
+            "2026-12-03T02:00:00Z",
+            "2026-12-03T02:05:00.001Z",
+            5,
+            "reconcile-required",
+        ),
+    ] {
+        let lab = SelectorLab::new();
+        let mut rows = duplicate_receipt_case(None, "2026-12-03T01:58:00Z");
+        rows[0]["reset_at"] = json!("2026-12-03T02:00:00Z");
+        rows[0]["retry_at"] = json!("2026-12-03T02:05:00Z");
+        rows[1]["reset_at"] = json!(second_reset);
+        rows[1]["retry_at"] = json!(second_retry);
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_duplicate_case_both_orders(&lab, rows);
+        assert_eq!(forward_code, expected_code, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, expected_code, "{reverse_stderr}; {reverse}");
+        assert_eq!(forward["action"], expected_action);
+        assert_eq!(reverse["action"], expected_action);
+    }
+}
+
+#[test]
+fn equivalent_receipt_target_spellings_do_not_change_tie_break_order() {
+    for spellings in [
+        ("2026-12-03T01:58:00Z", "2026-12-03T02:58:00+01:00"),
+        ("2026-12-03T02:58:00+01:00", "2026-12-03T01:58:00.000Z"),
+    ] {
+        let lab = SelectorLab::new();
+        let ambiguous = json!({
+            "assignment_id":"attempt-b",
+            "template":"first",
+            "outcome":"ambiguous-launch",
+            "evidence_source":"missing",
+            "observed_at":"2026-12-03T01:58:00Z",
+            "worktree_changes":"confirmed-none"
+        });
+        let mut first = settled_partial_observation("checkpoint-a", "1111111", None);
+        let mut second = settled_partial_observation("checkpoint-b", "2222222", None);
+        for (attempt, prior_observed_at) in [(&mut first, spellings.0), (&mut second, spellings.1)]
+        {
+            attempt["reconciliation_receipt"] = json!({
+                "assignment_id":"attempt-b",
+                "disposition":"verified",
+                "prior_outcome":"ambiguous-launch",
+                "prior_observed_at":prior_observed_at
+            });
+        }
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_attempts_both_orders(&lab, vec![ambiguous, first, second]);
+        assert_eq!(forward_code, 0, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, 0, "{reverse_stderr}; {reverse}");
+        for decision in [&forward, &reverse] {
+            assert_eq!(decision["action"], "select");
+            assert_eq!(decision["handoff"]["checkpoint_ref"], "checkpoint-b");
+            assert_eq!(decision["handoff"]["preserved_candidate_head"], "2222222");
+        }
+        assert_eq!(forward, reverse);
+    }
+}
