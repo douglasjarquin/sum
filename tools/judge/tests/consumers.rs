@@ -14,11 +14,11 @@ use sum_judge::consumers::{
     REQUIRED_ROUTINE_OBLIGATIONS,
 };
 use sum_judge::{
-    apply_consumer_report, run_consumer, ActivationState, AnswererKind, ApplicationDecision,
-    ApplicationRejectReason, CancellationToken, ConsumerAction, ConsumerAuthoritySnapshot,
-    ConsumerInvocation, ConsumerReport, Deadline, FailureKind, JevAnswerer, JudgmentEngine,
-    JudgmentPolicy, Outcome, ResultSource, UseId, INSIDE_APPROVED_JOB_ENFORCING_HOOK,
-    SAVED_RESET_PROVIDER_HOOK,
+    apply_consumer_report, run_consumer, run_consumer_with_deadline, ActivationState, AnswererKind,
+    ApplicationDecision, ApplicationRejectReason, CancellationToken, ConsumerAction,
+    ConsumerAuthoritySnapshot, ConsumerInvocation, ConsumerReport, Deadline, FailureKind,
+    JevAnswerer, JudgmentEngine, JudgmentPolicy, Outcome, ResultSource, UseId,
+    INSIDE_APPROVED_JOB_ENFORCING_HOOK, SAVED_RESET_PROVIDER_HOOK,
 };
 
 fn policy(categories: &[&str], fallback_order: Vec<AnswererKind>) -> JudgmentPolicy {
@@ -1265,6 +1265,42 @@ fn snapshot_for(
 }
 
 #[test]
+fn consumer_report_binds_the_effective_caller_deadline_for_immediate_reapplication() {
+    let invocation = tags_invocation(vec![AnswererKind::Native]);
+    let mut invocation = invocation;
+    invocation.deadline_ms = 2_000;
+    let deadline = Deadline::start(1_000);
+    let engine = native_engine(vec![ScriptedStep::Answer("documentation")]);
+    let report =
+        run_consumer_with_deadline(&invocation, &engine, &CancellationToken::new(), &deadline);
+    assert_eq!(report.deadline_ms, 1_000);
+    assert_eq!(report.continuation.action, ConsumerAction::ApplyTag);
+
+    let snapshot = snapshot_for(&invocation, &report);
+    let reapplied = apply_consumer_report(&invocation, &report, &snapshot, &deadline);
+    assert_eq!(reapplied.continuation.action, ConsumerAction::ApplyTag);
+    assert!(matches!(
+        reapplied.application,
+        Some(ApplicationDecision::Applied { .. })
+    ));
+    assert_eq!(reapplied.deadline_ms, 1_000);
+
+    let inflated = Deadline::start(2_000);
+    let rejected = apply_consumer_report(&invocation, &report, &snapshot, &inflated);
+    assert_eq!(rejected.activation.state, ActivationState::InvalidInput);
+    assert!(rejected.application.is_none());
+
+    let expired = Deadline::at_elapsed(1_001, 1_000);
+    let late = apply_consumer_report(&invocation, &report, &snapshot, &expired);
+    assert!(matches!(
+        late.application,
+        Some(ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::Late
+        })
+    ));
+}
+
+#[test]
 fn apply_consumer_report_recomputes_positive_consequences_against_current_authority() {
     let invocation = tags_invocation(vec![AnswererKind::Native]);
     let report = run_with_answer(&invocation, "documentation");
@@ -1596,6 +1632,154 @@ fn positional_consumer_invocation_input_and_apply_arrays_are_rejected_before_tra
     let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(stdout["error"], json!("invalid_request"));
     assert_eq!(server.request_count(), 0);
+}
+
+fn jev_correction_response(choice: &str) -> String {
+    json!({
+        "answers": {
+            "judgment": {
+                "type": "choice",
+                "choice": choice,
+                "confidence": 0.9,
+                "probabilities": {
+                    "retain": 0.8,
+                    "propose": 0.1,
+                    "do_not_retain": 0.05,
+                    "uncertain": 0.05
+                }
+            }
+        },
+        "usage": {"input_tokens": 12, "output_tokens": 2}
+    })
+    .to_string()
+}
+
+#[test]
+fn consumer_apply_accepts_the_complete_bounded_apply_envelope_without_new_posts() {
+    let server = TestServer::spawn(
+        200,
+        Box::leak(jev_correction_response("retain").into_boxed_str()),
+        0,
+    );
+    let mut input = correction_input();
+    let base = serde_json::to_vec(&make_invocation(
+        UseId::CorrectionRetention,
+        &input,
+        policy(&["task", "instructions"], vec![AnswererKind::Jev]),
+    ))
+    .unwrap()
+    .len();
+    input.existing_rules = vec!["x".repeat(64_800usize.saturating_sub(base))];
+    let invocation = make_invocation(
+        UseId::CorrectionRetention,
+        &input,
+        policy(&["task", "instructions"], vec![AnswererKind::Jev]),
+    );
+    let invocation_bytes = serde_json::to_vec(&invocation).unwrap();
+    assert!(
+        invocation_bytes.len() < 65_536,
+        "the request must fit the individual consumer bound"
+    );
+    assert!(
+        invocation_bytes.len() > 64_000,
+        "the request must exercise the near-boundary envelope: {}",
+        invocation_bytes.len()
+    );
+
+    let output = run_consumer_cli(
+        &invocation_bytes,
+        Some("tsk_large_apply_envelope"),
+        Some(&server.url),
+    );
+    assert!(
+        output.status.success(),
+        "consumer rejected a valid near-boundary request: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(server.request_count(), 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["continuation"]["action"],
+        json!("instruction_proposal")
+    );
+
+    let authority = ConsumerAuthoritySnapshot {
+        task_revision: invocation.task_revision,
+        policy_revision: invocation.policy_revision,
+        revoked: false,
+        cancelled: false,
+        revisions: serde_json::from_value(report["revisions"].clone()).unwrap(),
+        eligible_answers: ["retain", "propose", "do_not_retain"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    };
+    let apply = json!({
+        "invocation": invocation,
+        "report": report,
+        "current_authority": authority,
+        "deadline_ms": 1000,
+        "elapsed_ms": 1,
+    });
+    let apply_bytes = serde_json::to_vec(&apply).unwrap();
+    assert!(
+        apply_bytes.len() > 65_536,
+        "the complete apply envelope must exceed the individual request bound"
+    );
+    assert!(
+        apply_bytes.len() < 262_144,
+        "the test envelope must remain inside the apply bound"
+    );
+    let applied = run_consumer_apply_cli(&apply_bytes);
+    assert!(
+        applied.status.success(),
+        "consumer-apply rejected the complete bounded envelope: {}",
+        String::from_utf8_lossy(&applied.stdout)
+    );
+    let applied_report: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(
+        applied_report["continuation"]["action"],
+        json!("instruction_proposal")
+    );
+    assert_eq!(
+        server.request_count(),
+        1,
+        "consumer-apply invoked the answerer again"
+    );
+
+    let mut overlarge_consumer = invocation_bytes.clone();
+    overlarge_consumer.resize(65_537, b' ');
+    let rejected = run_consumer_cli(
+        &overlarge_consumer,
+        Some("tsk_overlarge_consumer_never_post"),
+        Some(&server.url),
+    );
+    assert_eq!(rejected.status.code(), Some(2));
+    let stdout: serde_json::Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+    assert!(
+        stdout["failure"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("request exceeds 65536 bytes"),
+        "unexpected consumer bound diagnostic: {stdout}"
+    );
+    assert_eq!(server.request_count(), 1);
+
+    let mut overlarge_apply = apply_bytes.clone();
+    overlarge_apply.resize(262_145, b' ');
+    let rejected = run_consumer_apply_cli(&overlarge_apply);
+    assert_eq!(rejected.status.code(), Some(2));
+    let stdout: serde_json::Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+    assert!(
+        stdout["failure"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("request exceeds 262144 bytes"),
+        "unexpected apply bound diagnostic: {stdout}"
+    );
+    assert_eq!(server.request_count(), 1);
 }
 
 #[test]

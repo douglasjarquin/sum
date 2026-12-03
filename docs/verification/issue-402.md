@@ -41,7 +41,8 @@ The consumer suite covers:
 - already revoked or cancelled consumer authority producing zero invocation, while retained authority tests reject revoked, cancelled, late, or stale results before application;
 - stale task revisions and stale consumer vocabulary revisions preventing positive continuations;
 - executable `consumer-apply` current-authority rechecks downgrading positive continuations after revocation, stale vocabulary, or other current-state rejection without a new answerer invocation;
-- exact report binding to the complete canonical invocation digest and original deadline, with substituted route mappings and inflated application budgets rejected before use;
+- exact report binding to the complete canonical invocation digest and effective caller-owned deadline, with shorter caller deadlines reapplied immediately and substituted route mappings or inflated application budgets rejected before use;
+- complete near-64-KiB consumer invocations plus their generated reports and current authority fitting the bounded `consumer-apply` envelope without another provider request;
 - recursive duplicate keys, unknown input members, positional arrays at typed-object boundaries in all three CLI modes, whitespace route values, reserved tag answer collisions, missing correction destination/scope or persistence revision, prohibited inside-job extra facts, and invalid printable-ASCII authorization headers failing closed before invocation or transport.
 
 The activation suite covers:
@@ -60,7 +61,8 @@ The retained issue #401 suite continues to cover generic request bounds, fact sh
 ## Workflow documentation coverage
 
 [Bounded judgments](../judgments.md) now documents the consumer invocation schema, strict object-only CLI JSON, data categories, zero-call gates, caller-owned consequences, uncertainty behavior, printable-ASCII key preflight, exact invocation-digest/deadline binding, and revision checks for each of the nine consumers.
-[Work](../../skills/sum-work/SKILL.md), [Project Factory](../../skills/sum-project-factory/SKILL.md), [Finish](../../skills/sum-finish/SKILL.md), and [the task template](../../templates/task.md) document automatic eligible activation, deterministic fallback, compact note fields, current-authority application gates, and the `sum-route` preference handoff without making the helper a native prerequisite or duplicating the existing repair-lesson capture procedure.
+[Work](../../skills/sum-work/SKILL.md), [Project Factory](../../skills/sum-project-factory/SKILL.md), [Finish](../../skills/sum-finish/SKILL.md), and [the task template](../../templates/task.md) document automatic eligible activation, deterministic fallback, compact note fields, current-authority application gates, monotonic elapsed-time retention across the consumer/apply pair, and the `sum-route` preference handoff without making the helper a native prerequisite or duplicating the existing repair-lesson capture procedure.
+The routing handoff treats `--prefer-machine` as local-only template affinity: already-authorized remote or alternate-computer placement is applied before invoking `sum-route` in that target context, and a foreign machine name is never passed as a local ordering hint without that placement authority.
 The feature map marks live Jev, authenticated native adoption, and real provider-hook scenarios as manual/not run.
 
 ## Non-claims and unrun scenarios

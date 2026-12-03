@@ -424,11 +424,12 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
         let name = &decision.candidates[i].template;
         request.prefer_template.as_deref() == Some(name.as_str())
             || request.prefer_machine.as_deref().is_some_and(|machine| {
-                policy
-                    .templates
-                    .get(name)
-                    .and_then(|candidate| candidate.machines.as_ref())
-                    .is_some_and(|machines| machines.contains(machine))
+                inputs.inspected_machine == Some(machine)
+                    && policy
+                        .templates
+                        .get(name)
+                        .and_then(|candidate| candidate.machines.as_ref())
+                        .is_some_and(|machines| machines.contains(machine))
             })
     };
     eligible.sort_by_key(|&i| (tier(decision.candidates[i].quota), !preferred(i), i));

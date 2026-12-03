@@ -57,7 +57,7 @@ It never installs, builds, bootstraps, daemonizes, watches files, writes instruc
 A consumer invocation contains the use identity, request identity, judgment policy, deadline, task and policy revisions, revocation and cancellation state, caller-supplied bounded facts, and a consumer-specific `input` object.
 The runner validates applicability before constructing the engine call.
 When the use is disabled, unapproved, unauthorized, unqualified, invalid, already revoked, already cancelled, or otherwise not applicable, no judgment or fallback answerer is invoked and no credential variable needs to be read.
-The report contains a canonical digest of the complete invocation, the original deadline budget, activation state, provider-request count, optional typed judgment and application decision, caller-owned continuation, and consumer revisions.
+The report contains a canonical digest of the complete invocation, the effective original deadline budget, activation state, provider-request count, optional typed judgment and application decision, caller-owned continuation, and consumer revisions.
 `provider_requests` counts attempts that actually attempted external provider egress.
 The key is validated before transport as printable ASCII bytes `0x21..=0x7e`, matching the HTTP header representation; control characters and non-ASCII bytes fail pre-call.
 Pre-call key absence, invalid authorization-header values, endpoint rejection, cancellation, helper unavailability, and policy denial record `provider_request: false`; a failed, timed-out, malformed-response, or eligible-set-rejected HTTP attempt records `provider_request: true` rather than falsely claiming zero provider requests.
@@ -83,7 +83,10 @@ If any required category is not permitted, the consumer preserves ordinary nativ
 Reviewer and computer answers are preferences, not selections.
 They cannot override pins, authority, independent-review requirements, identity, trust, readiness, permission checks, or exclusions for extra hidden provider hops.
 A single-context computer workflow makes zero placement judgment calls.
-When a preference names an approved launch template or machine, Work may pass the reapplied identifier to `sum-route select` or `explain` as `--prefer-template` or `--prefer-machine`.
+When a preference names an approved launch template, Work may pass the reapplied identifier to `sum-route select` or `explain` as `--prefer-template`.
+An already-authorized remote or alternate-computer placement decision is applied before invoking local `sum-route` in that target context.
+Without that authorized placement decision, Work keeps ordinary computer placement rather than passing a foreign machine name as a local template-affinity hint.
+Work passes `--prefer-machine` only when the preference exactly names the verified local machine being inspected.
 Those selector hints only order already eligible candidates at the same ranking tier; they never override explicit pins, fixed helper entries, capability or quality floors, machine/project/context restrictions, quota rules, concurrency limits, or independent-review requirements.
 
 Routine screening never suppresses required factory reconciliation, direct user instructions, pending permission questions, authority revocations, worker failures, quota blockers, required check evidence, or required review evidence.
@@ -121,9 +124,10 @@ Preference option attributes are carried only in the explicit `attributes` objec
 
 `run_consumer` refuses already revoked or cancelled authority before invocation and evaluates answered results through `evaluate_application` before producing an initial continuation.
 That initial evaluation is not authority to apply a saved positive consequence later.
-Immediately before application, the caller must use `apply_consumer_report` with the exact original invocation, retained caller-owned monotonic `Deadline`, and a post-call `ConsumerAuthoritySnapshot`, or use the `sum-judge consumer-apply` CLI transport with the original deadline budget and elapsed milliseconds.
+Immediately before application, the caller must use `apply_consumer_report` with the exact original invocation, retained caller-owned monotonic `Deadline`, and a post-call `ConsumerAuthoritySnapshot`, or use the `sum-judge consumer-apply` CLI transport with the bound effective deadline budget and elapsed milliseconds.
 The report's `invocation_digest` must match the canonical digest recomputed over the complete supplied invocation, including route mappings, options, targets, revisions, and deadline fields.
-The report's `deadline_ms`, the invocation's `deadline_ms`, and the caller-supplied application budget must be exactly equal; an inflated or mismatched budget fails closed before use.
+The report's `deadline_ms` is the effective original budget: the smaller of the invocation's `deadline_ms` and the caller-owned deadline budget supplied when the report was produced.
+The caller-supplied application budget must exactly match the report's bound budget, and that bound budget may not exceed the invocation's `deadline_ms`; an inflated or mismatched budget fails closed before use.
 The application gate reconstructs the typed request without invoking an answerer, reruns `evaluate_application` against current task/policy revisions, revocation, cancellation, deadline, and eligible answers, checks consumer-owned revisions such as `tag_vocabulary`, `instructions`, and `provider_inventory`, and recomputes the continuation.
 A legitimate unanswered or failed judgment is rejected as `not_answered`; `invalid_result` is reserved for malformed result provenance.
 The helper intentionally does not mutate the target artifact itself, so a stale report can never apply a tag, write an instruction, suppress an event, reset a provider, or widen permission authority by itself.
@@ -139,6 +143,8 @@ Absence, disablement, uncertainty, failure, invalid input, staleness, revocation
 
 A request is one bounded JSON object.
 The CLI reads it from standard input and writes one JSON object to standard output.
+An individual generic judgment or `consumer` invocation is bounded to 64 KiB.
+A `consumer-apply` envelope is bounded to 256 KiB because it carries the exact accepted invocation, its generated report, and the current authority snapshot; it is not a general state-transfer channel.
 When input decodes to a request but validation or preflight rejects it, the output is the standard `JudgmentResult` failure shape.
 When standard input cannot be read, exceeds the bounded size, contains recursive duplicate JSON object keys, has unknown or misspelled request members, or does not decode as a judgment request at all, the output is the typed input-error envelope `{"error":"invalid_request","failure":{"kind":"invalid_request","detail":"..."}}` and the process exits nonzero.
 The library exposes the same request/result contract plus `InputErrorEnvelope` to Rust callers.

@@ -36,6 +36,7 @@ pub const MAX_FACT_BYTES: usize = 4 * 1024;
 pub const MAX_SINGLE_FACT_BYTES: usize = 1024;
 pub const MAX_ANSWERS: usize = 32;
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub const MAX_CONSUMER_APPLY_BYTES: usize = 256 * 1024;
 pub const MAX_ATTEMPTS: usize = 8;
 pub const MAX_QUESTION_BYTES: usize = 2 * 1024;
 pub const MAX_ID_BYTES: usize = 128;

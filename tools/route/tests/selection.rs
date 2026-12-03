@@ -257,6 +257,72 @@ fn caller_preferences_only_order_already_eligible_candidates() {
 }
 
 #[test]
+fn foreign_prefer_machine_does_not_reorder_local_templates() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json().replacen(
+        r#""machines": ["studio"]"#,
+        r#""machines": ["studio", "other-host"]"#,
+        1,
+    );
+
+    let mut foreign = request("build");
+    foreign.prefer_machine = Some("other-host".into());
+    let decision = lab.decide(&foreign, Some(&policy), None);
+    assert_eq!(decision.outcome, Outcome::Selected);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe21-high"));
+    assert!(!decision.reasons.contains(&"caller-preference".to_string()));
+
+    let mut local = request("build");
+    local.prefer_machine = Some("studio".into());
+    let decision = lab.decide(&local, Some(&policy), None);
+    assert_eq!(decision.template.as_deref(), Some("grok-4-7-high-worker"));
+    assert!(decision.reasons.contains(&"caller-preference".to_string()));
+}
+
+#[test]
+fn select_and_explain_ignore_foreign_prefer_machine_identically() {
+    let lab = Lab::new();
+    lab.inventory();
+    let machine = local_machine();
+    let policy_json = lab.policy_json().replacen(
+        r#""machines": ["studio"]"#,
+        &format!(r#""machines": ["{machine}", "other-host"]"#),
+        1,
+    );
+    let policy = lab.root.join("routing.json");
+    fs::write(&policy, policy_json).unwrap();
+    let templates = lab.root.join("templates");
+    let base = [
+        "--role",
+        "build",
+        "--policy",
+        policy.to_str().unwrap(),
+        "--templates-dir",
+        templates.to_str().unwrap(),
+        "--machine",
+        &machine,
+        "--prefer-machine",
+        "other-host",
+    ];
+
+    let (code, explained) = cli(&lab, &[&["explain"], &base[..], &["--json"]].concat());
+    assert_eq!(code, 0, "{explained}");
+    let (code, selected) = cli(&lab, &[&["select"], &base[..]].concat());
+    assert_eq!(code, 0, "{selected}");
+    assert_eq!(explained, selected);
+    let decision: serde_json::Value = serde_json::from_str(&selected).unwrap();
+    assert_eq!(decision["template"], "devin-swe21-high");
+    assert!(
+        !decision["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("caller-preference")),
+        "foreign machine affinity reordered local templates: {decision}"
+    );
+}
+
+#[test]
 fn select_cli_accepts_preference_hints_without_weakening_eligibility() {
     let lab = Lab::new();
     lab.inventory();

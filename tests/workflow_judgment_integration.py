@@ -14,8 +14,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-JUDGE = ROOT / "tools/judge/target/debug/sum-judge"
-ROUTE = ROOT / "tools/route/target/debug/sum-route"
+
+
+def helper_binary(crate, binary):
+    target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if target_dir:
+        return Path(target_dir) / "debug" / binary
+    return ROOT / f"tools/{crate}/target/debug/{binary}"
+
+
+JUDGE = helper_binary("judge", "sum-judge")
+ROUTE = helper_binary("route", "sum-route")
 
 
 class Loopback:
@@ -169,9 +178,14 @@ def invocation(disabled=False):
 
 
 def main():
-    if not JUDGE.exists() or not ROUTE.exists():
-        print("workflow judgment integration skipped: Rust helper binaries are absent")
-        return 0
+    missing = [str(path) for path in [JUDGE, ROUTE] if not path.exists()]
+    if missing:
+        print(
+            "workflow judgment integration failed: Rust helper binaries are absent: "
+            + ", ".join(missing),
+            file=sys.stderr,
+        )
+        return 1
 
     missing_helper = Path(tempfile.gettempdir()) / "sum-judge-definitely-absent-for-workflow-test"
     absent_report, helper_invoked = workflow_consumer(missing_helper, json.dumps(invocation()).encode(), {})

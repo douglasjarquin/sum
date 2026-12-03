@@ -5,7 +5,7 @@ use sum_judge::{
     ensure_judgment_request_shape, parse_strict_json, run_consumer, validate_request,
     ActivationState, CancellationToken, ConsumerAuthoritySnapshot, ConsumerInvocation,
     ConsumerReport, Deadline, InputErrorEnvelope, JudgmentEngine, JudgmentRequest,
-    MAX_REQUEST_BYTES,
+    MAX_CONSUMER_APPLY_BYTES, MAX_REQUEST_BYTES,
 };
 
 #[derive(Debug, Deserialize)]
@@ -26,7 +26,13 @@ fn main() {
         return;
     }
 
-    let input = match read_stdin() {
+    let is_consumer_apply = args.get(1).is_some_and(|arg| arg == "consumer-apply");
+    let max_input_bytes = if is_consumer_apply {
+        MAX_CONSUMER_APPLY_BYTES
+    } else {
+        MAX_REQUEST_BYTES
+    };
+    let input = match read_stdin(max_input_bytes) {
         Ok(input) => input,
         Err(error) => {
             write_invalid(error);
@@ -37,7 +43,7 @@ fn main() {
         run_consumer_cli(&input);
         return;
     }
-    if args.get(1).is_some_and(|arg| arg == "consumer-apply") {
+    if is_consumer_apply {
         run_consumer_apply_cli(&input);
         return;
     }
@@ -86,14 +92,14 @@ fn main() {
     }
 }
 
-fn read_stdin() -> Result<Vec<u8>, String> {
+fn read_stdin(max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut input = Vec::new();
     io::stdin()
-        .take((MAX_REQUEST_BYTES + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut input)
         .map_err(|error| format!("could not read stdin: {error}"))?;
-    if input.len() > MAX_REQUEST_BYTES {
-        return Err(format!("request exceeds {MAX_REQUEST_BYTES} bytes"));
+    if input.len() > max_bytes {
+        return Err(format!("request exceeds {max_bytes} bytes"));
     }
     Ok(input)
 }

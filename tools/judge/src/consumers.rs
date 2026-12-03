@@ -318,7 +318,7 @@ pub struct ConsumerReport {
     pub request_id: String,
     /// Canonical digest of the complete invocation that produced this report.
     pub invocation_digest: String,
-    /// Original caller-owned deadline budget bound to this report.
+    /// Effective original caller-owned deadline budget bound to this report.
     pub deadline_ms: u64,
     pub activation: ConsumerActivation,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -405,7 +405,7 @@ pub fn apply_consumer_report(
     deadline: &Deadline,
 ) -> ConsumerReport {
     if report.invocation_digest != consumer_invocation_digest(invocation)
-        || report.deadline_ms != invocation.deadline_ms
+        || report.deadline_ms > invocation.deadline_ms
         || deadline.original_budget_ms() != report.deadline_ms
     {
         return blocked_report(
@@ -478,7 +478,7 @@ pub fn apply_consumer_report(
         use_id: invocation.use_id,
         request_id: invocation.request_id.clone(),
         invocation_digest: consumer_invocation_digest(invocation),
-        deadline_ms: invocation.deadline_ms,
+        deadline_ms: report.deadline_ms,
         activation: ConsumerActivation {
             state: ActivationState::Judged,
             reason: "consumer report reapplied against current caller authority without a new answerer invocation".to_string(),
@@ -605,7 +605,7 @@ pub fn run_consumer_with_deadline(
         use_id: invocation.use_id,
         request_id: invocation.request_id.clone(),
         invocation_digest: consumer_invocation_digest(invocation),
-        deadline_ms: invocation.deadline_ms,
+        deadline_ms: deadline.budget_ms().min(invocation.deadline_ms),
         activation: ConsumerActivation {
             state: ActivationState::Judged,
             reason: "eligible consumer invoked the configured judgment chain".to_string(),
