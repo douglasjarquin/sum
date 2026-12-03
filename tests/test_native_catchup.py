@@ -52,7 +52,7 @@ EXPECTED_LINKS = {
 
 
 def _fence_open(line):
-    match = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+    match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
     if not match:
         return None
     marker = match.group(1)
@@ -60,8 +60,43 @@ def _fence_open(line):
 
 
 def _fence_close(line, fence):
-    match = re.match(r"^\s*(`{3,}|~{3,})\s*$", line)
+    match = re.match(r"^ {0,3}(`{3,}|~{3,})\s*$", line)
     return bool(match and match.group(1)[0] == fence[0] and len(match.group(1)) >= fence[1])
+
+
+def _indented_code_line(line):
+    return line.startswith("    ") or line.startswith("\t")
+
+
+def _html_block_start(line):
+    match = re.match(r"^ {0,3}(<.*)$", line)
+    if not match:
+        return None
+    text = match.group(1)
+    lower = text.lower()
+    embedded = re.match(r"^<(script|pre|textarea|style)(?=[\s>])", lower)
+    if embedded:
+        return re.compile(rf"</{embedded.group(1)}\s*>", re.I), False
+    if lower.startswith("<!--"):
+        return re.compile(r"-->"), False
+    if lower.startswith("<?"):
+        return re.compile(r"\?>"), False
+    if lower.startswith("<![cdata["):
+        return re.compile(r"\]\]>"), False
+    if re.match(r"^<![A-Z]", text):
+        return re.compile(r">"), False
+    block_tags = (
+        "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
+        "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+        "h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|"
+        "ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|"
+        "title|tr|track|ul"
+    )
+    if re.match(rf"^</?(?:{block_tags})(?=[\s/>]|$)", lower):
+        return None, True
+    if re.match(r"^</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?/?>\s*$", text):
+        return None, True
+    return None
 
 
 def _markdown_views(text):
@@ -110,18 +145,56 @@ def _markdown_views(text):
 
     structure_lines = []
     fence = None
+    html = None
+    in_indented_code = False
+    previous_blank = True
     for line in visible_text.splitlines(keepends=True):
         newline = "\n" if line.endswith("\n") else ""
         body = line[:-1] if newline else line
+        blanked = " " * len(body) + newline
         if fence:
-            structure_lines.append(" " * len(body) + newline)
+            structure_lines.append(blanked)
             if _fence_close(body, fence):
                 fence = None
+            previous_blank = not body.strip()
+            continue
+        if html:
+            structure_lines.append(blanked)
+            end_pattern, end_at_blank = html
+            if end_pattern:
+                if end_pattern.search(body):
+                    html = None
+            elif end_at_blank and not body.strip():
+                html = None
+            previous_blank = not body.strip()
+            continue
+        if re.match(r"^ {0,3}>", body):
+            structure_lines.append(blanked)
+            previous_blank = not body.strip()
+            continue
+        if in_indented_code:
+            if not body.strip() or _indented_code_line(body):
+                structure_lines.append(blanked)
+                previous_blank = not body.strip()
+                continue
+            in_indented_code = False
+        if previous_blank and body.strip() and _indented_code_line(body):
+            in_indented_code = True
+            structure_lines.append(blanked)
+            previous_blank = False
+            continue
+        opened_html = _html_block_start(body)
+        if opened_html:
+            structure_lines.append(blanked)
+            end_pattern, _ = opened_html
+            html = None if end_pattern and end_pattern.search(body) else opened_html
+            previous_blank = not body.strip()
             continue
         opened = _fence_open(body)
         if opened:
             fence = opened[:2]
         structure_lines.append(line)
+        previous_blank = not body.strip()
     return visible_text, "".join(structure_lines)
 
 
@@ -313,10 +386,10 @@ def _list_blocks(text):
         delimiter = None
 
     for line in structure.splitlines():
-        if re.match(r"^\s*(?:`{3,}|~{3,})", line):
+        if re.match(r"^ {0,3}(?:`{3,}|~{3,})", line):
             finish()
             continue
-        item = re.match(r"^\s*(?:(\d{1,9})([.)])|([-+*]))\s+(.+?)\s*$", line)
+        item = re.match(r"^ {0,3}(?:(\d{1,9})([.)])|([-+*]))[ \t]+(.+?)\s*$", line)
         if item:
             marker = ("ordered", item.group(2)) if item.group(2) else ("bullet", item.group(3))
             if delimiter != marker:
@@ -387,6 +460,38 @@ class NativeCatchupTest(unittest.TestCase):
 
     def test_instruction_structure_without_phrase_locks(self):
         self.assertEqual([], _instruction_errors(self.resume, self.factory, self.operations))
+
+    def test_hidden_old_heading_lists_are_rejected(self):
+        old_list = "\n".join(
+            [
+                "1. `Needs your decision`",
+                "2. `Finished`",
+                "3. `In progress`",
+                "4. `Next / deferred`",
+            ]
+        )
+        cases = {
+            "HTML comment": f"<!--\n{old_list}\n-->",
+            "backtick fence": f"```markdown\n{old_list}\n```",
+            "tilde fence": f"~~~markdown\n{old_list}\n~~~",
+            "indented backtick fence": f"   ```markdown\n{old_list}\n   ```",
+            "indented tilde fence": f"   ~~~markdown\n{old_list}\n   ~~~",
+            "space-indented code": "    " + old_list.replace("\n", "\n    "),
+            "tab-indented code": "\t" + old_list.replace("\n", "\n\t"),
+            "blockquote": "> " + old_list.replace("\n", "\n> "),
+            "preformatted HTML": f"<pre>\n{old_list}\n</pre>",
+        }
+        for name, hidden in cases.items():
+            with self.subTest(name):
+                mutated = re.sub(
+                    r"(?m)^4[.)] `Next / deferred`[ \t]*$",
+                    lambda _: "4. `Upcoming work`\n\n" + hidden,
+                    self.resume,
+                    count=1,
+                )
+                self.assertNotEqual(mutated, self.resume)
+                errors = _instruction_errors(mutated, self.factory, self.operations)
+                self.assertTrue(any("section headings" in error for error in errors), errors)
 
     def test_fixture_separates_note_identities(self):
         fixture = _markdown_section(self.evidence, "Saved-recap walkthrough fixture")
