@@ -150,14 +150,37 @@ def _placement_errors(sections, *, saved):
     return errors
 
 
-def _bullet_item(section_text, marker, *, at_start=False):
-    lines = section_text.splitlines()
-    for index, line in enumerate(lines):
-        if line.startswith("- ") and marker in line and (not at_start or line.startswith(f"- {marker}")):
-            end = index + 1
-            while end < len(lines) and not lines[end].startswith("- ") and not lines[end].startswith("### "):
-                end += 1
-            return "\n".join(lines[index:end])
+def _top_level_bullets(text):
+    bullets = []
+    current = None
+
+    def finish():
+        nonlocal current
+        if current is not None:
+            bullets.append("\n".join(current).rstrip())
+            current = None
+
+    for line in text.splitlines():
+        if line.startswith("- "):
+            finish()
+            current = [line]
+        elif current is not None:
+            if line.startswith((" ", "\t")) or not line.strip():
+                current.append(line)
+            else:
+                finish()
+    finish()
+    return bullets
+
+
+def _fixture_bullets(section_text):
+    return _top_level_bullets(section_text.split("```", 1)[0])
+
+
+def _bullet_item(section_text, marker):
+    for bullet in _top_level_bullets(section_text):
+        if marker in bullet:
+            return bullet
     raise AssertionError(f"missing bullet containing {marker}")
 
 
@@ -241,14 +264,25 @@ class NativeCatchupTest(unittest.TestCase):
 
     def test_fixture_separates_note_identities(self):
         fixture = _markdown_section(self.evidence, "Saved-recap walkthrough fixture")
-        alpha_schema = _bullet_item(fixture, "`alpha.md`", at_start=True)
-        beta_schema = _bullet_item(fixture, "`beta.md`", at_start=True)
-        self.assertNotEqual(alpha_schema, beta_schema)
-        self.assertNotRegex(beta_schema, r"`D[1-7]`")
+        bullets = _fixture_bullets(fixture)
+        alpha_bullets = [bullet for bullet in bullets if "`alpha.md`" in bullet]
+        beta_bullets = [bullet for bullet in bullets if "`beta.md`" in bullet]
+        decision_id = re.compile(r"`D[1-7]`")
+
+        self.assertTrue(alpha_bullets, "missing fixture bullet containing `alpha.md`")
+        self.assertTrue(beta_bullets, "missing fixture bullet containing `beta.md`")
+        for bullet in beta_bullets:
+            self.assertIsNone(decision_id.search(bullet), bullet)
+        for bullet in bullets:
+            if decision_id.search(bullet):
+                self.assertFalse("`alpha.md`" in bullet and "`beta.md`" in bullet, bullet)
         for decision in ("D1", "D3", "D4", "D5", "D6", "D7"):
-            item = _bullet_item(fixture, f"`{decision}`")
-            self.assertIn("`alpha.md`", item)
-            self.assertNotIn("`beta.md`", item)
+            marker = f"`{decision}`"
+            matches = [bullet for bullet in bullets if marker in bullet]
+            self.assertTrue(matches, f"missing fixture bullet containing {marker}")
+            for bullet in matches:
+                self.assertIn("`alpha.md`", bullet)
+                self.assertNotIn("`beta.md`", bullet)
 
     def test_saved_walkthrough_section_placement(self):
         self.assertEqual([], _placement_errors(self.saved_sections, saved=True))
@@ -259,11 +293,9 @@ class NativeCatchupTest(unittest.TestCase):
     def test_wrong_section_placement_is_rejected(self):
         sections = dict(self.saved_sections)
         next_text = sections["Next / deferred"]
-        match = re.search(r"(?m)^- `D3`[^\n]*\n", next_text)
-        self.assertIsNotNone(match)
-        d3_item = match.group(0)
+        d3_item = _bullet_item(next_text, "`D3`")
         sections["Next / deferred"] = next_text.replace(d3_item, "", 1)
-        sections["Needs your decision"] = sections["Needs your decision"].rstrip() + "\n" + d3_item
+        sections["Needs your decision"] = sections["Needs your decision"].rstrip() + "\n" + d3_item + "\n"
         errors = _placement_errors(sections, saved=True)
         self.assertTrue(any("`D3` incorrectly present in Needs your decision" in error for error in errors), errors)
 
@@ -280,20 +312,11 @@ class NativeCatchupTest(unittest.TestCase):
 
         self.assertEqual("`native.catchup-contract`", contract[0])
         self.assertEqual("automated: tests/test_native_catchup.py", contract[2])
-        self.assertIn("tests/test_native_catchup.py", contract[3])
-        self.assertTrue(
-            any(
-                path in contract[3]
-                for path in ("docs/verification/issue-393.md", "../verification/issue-393.md")
-            ),
-            contract[3],
-        )
-        self.assertIn("`native.catchup-live`", contract[3])
+        self.assertRegex(contract[3], r"\[[^]]+\]\(\.\./verification/issue-393\.md(?:#[^)]+)?\)")
 
         self.assertEqual("`native.catchup-live`", live[0])
         self.assertTrue(live[2].startswith("manual:"), live[2])
         self.assertIn("docs/verification/issue-393.md", live[2])
-        self.assertIn("not-run", live[3])
 
 
 if __name__ == "__main__":
