@@ -30,6 +30,38 @@ fn git_command() -> Command {
     command
 }
 
+fn python_probe() -> String {
+    let mut candidates = Vec::new();
+    if let Some(configured) = std::env::var_os("SUM_ROUTE_PYTHON") {
+        candidates.push(configured.to_string_lossy().into_owned());
+    }
+    candidates.extend(
+        ["python3", "python3.13", "python3.12", "python3.11"]
+            .into_iter()
+            .map(str::to_string),
+    );
+    for candidate in candidates {
+        let Ok(output) = Command::new(&candidate).arg("--version").output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let version = String::from_utf8_lossy(&output.stdout);
+        let Some(rest) = version.strip_prefix("Python ") else {
+            continue;
+        };
+        let mut parts = rest.split('.');
+        let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if major == "3" && minor.parse::<u32>().is_ok_and(|minor| minor >= 11) {
+            return candidate;
+        }
+    }
+    panic!("discovery tests require a Python 3.11+ interpreter on PATH");
+}
+
 fn copy_tree(source: &Path, destination: &Path) {
     fs::create_dir_all(destination).unwrap();
     for entry in fs::read_dir(source).unwrap() {
@@ -115,7 +147,7 @@ impl Lab {
     }
 
     fn discover_with_env(&self, extra: &[&str], env: &[(&str, String)]) -> Value {
-        let mut command = Command::new("python3");
+        let mut command = Command::new(python_probe());
         command
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
             .arg("--target")
@@ -146,6 +178,33 @@ impl Lab {
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn discover_output_with_env(
+        &self,
+        extra: &[&str],
+        env: &[(&str, String)],
+    ) -> std::process::Output {
+        let mut command = Command::new(python_probe());
+        command
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
+            .arg("--target")
+            .arg(&self.target)
+            .arg("--sum-checkout")
+            .arg(&self.checkout)
+            .arg("--routing-policy")
+            .arg(&self.policy)
+            .args(extra);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().unwrap()
+    }
+
+    fn invoke_output(&self, helper_args: &[&str]) -> std::process::Output {
+        let mut extra = vec!["--invoke"];
+        extra.extend_from_slice(helper_args);
+        self.discover_output_with_env(&extra, &[])
     }
 }
 
@@ -483,4 +542,570 @@ fn corrupt_or_locked_reservation_files_are_unavailable_not_capacity_truth() {
             .iter()
             .any(|item| item == "reservation-coordination-inaccessible")
     );
+}
+
+#[test]
+fn symlinked_artifact_or_parent_directory_is_never_available() {
+    use std::os::unix::fs::symlink;
+
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let outside = lab.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_binary = outside.join("sum-route");
+    fs::copy(&lab.artifact, &outside_binary).unwrap();
+    fs::remove_file(&lab.artifact).unwrap();
+    symlink(&outside_binary, &lab.artifact).unwrap();
+    let result = lab.discover(&[]);
+    assert_eq!(state(&result), "incompatible");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "canonical-artifact-symlink-unsafe")
+    );
+
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let real_release = lab.route.join("target/release");
+    let outside_release = lab.root.join("outside-release");
+    fs::create_dir_all(&outside_release).unwrap();
+    fs::copy(&lab.artifact, outside_release.join("sum-route")).unwrap();
+    fs::remove_file(&lab.artifact).unwrap();
+    fs::remove_dir(&real_release).unwrap();
+    symlink(&outside_release, &real_release).unwrap();
+    let result = lab.discover(&[]);
+    assert_eq!(state(&result), "incompatible");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "canonical-artifact-symlink-unsafe")
+    );
+}
+
+#[test]
+fn ambient_git_repository_environment_never_selects_or_hides_the_target_worktree() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let plain = std::env::temp_dir().join(format!(
+        "sum-route-plain-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&plain);
+    fs::create_dir_all(&plain).unwrap();
+    let plain = fs::canonicalize(&plain).unwrap();
+    let git_dir = lab.target.join(".git");
+    let output = lab.discover_output_with_env(
+        &["--target", plain.to_str().unwrap()],
+        &[
+            ("GIT_DIR", git_dir.to_string_lossy().into_owned()),
+            ("GIT_WORK_TREE", plain.to_string_lossy().into_owned()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Git worktree"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = fs::remove_dir_all(&plain);
+
+    let repository = lab.root.join("repository");
+    let linked = lab.root.join("linked");
+    fs::create_dir_all(&repository).unwrap();
+    assert!(
+        git_command()
+            .args(["init", "-q"])
+            .arg(&repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        git_command()
+            .arg("-C")
+            .arg(&repository)
+            .args(["config", "user.email", "test@example.invalid"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        git_command()
+            .arg("-C")
+            .arg(&repository)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repository.join("file"), "base\n").unwrap();
+    assert!(
+        git_command()
+            .arg("-C")
+            .arg(&repository)
+            .args(["add", "file"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        git_command()
+            .arg("-C")
+            .arg(&repository)
+            .args(["commit", "-q", "-m", "base"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        git_command()
+            .arg("-C")
+            .arg(&repository)
+            .args(["worktree", "add", "-q"])
+            .arg(&linked)
+            .arg("HEAD")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = lab.discover_output_with_env(
+        &["--target", linked.to_str().unwrap()],
+        &[("GIT_DIR", git_dir.to_string_lossy().into_owned())],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state(&result), "available");
+}
+
+#[test]
+fn python_39_gets_an_actionable_diagnostic_while_help_still_works() {
+    let system_python = Path::new("/usr/bin/python3");
+    if !system_python.exists() {
+        return;
+    }
+    let version = Command::new(system_python)
+        .arg("--version")
+        .output()
+        .unwrap();
+    let version = String::from_utf8_lossy(&version.stdout);
+    if !version.starts_with("Python 3.9") {
+        return;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py");
+    let help = Command::new(system_python)
+        .arg(&script)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let lab = Lab::new();
+    let output = Command::new(system_python)
+        .arg(&script)
+        .arg("--target")
+        .arg(&lab.target)
+        .arg("--sum-checkout")
+        .arg(&lab.checkout)
+        .arg("--routing-policy")
+        .arg(&lab.policy)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Python 3.11 or newer"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn append_frame(bytes: &mut Vec<u8>, value: &[u8]) {
+    bytes.extend((value.len() as u64).to_be_bytes());
+    bytes.extend(value);
+}
+
+fn collect_reference_sources(path: &Path, root: &Path, files: &mut Vec<(Vec<u8>, PathBuf)>) {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    assert!(!metadata.file_type().is_symlink());
+    if metadata.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            collect_reference_sources(&entry, root, files);
+        }
+    } else if metadata.is_file() {
+        let relative = path.strip_prefix(root).unwrap();
+        let encoded = relative
+            .components()
+            .map(|component| component.as_os_str().to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("/")
+            .into_bytes();
+        files.push((encoded, path.to_path_buf()));
+    }
+}
+
+fn reference_source_digest(route: &Path) -> String {
+    let mut bytes = Vec::new();
+    append_frame(&mut bytes, b"sum-route-source-v1");
+    for fixed in ["Cargo.toml", "Cargo.lock", "build.rs"] {
+        append_frame(&mut bytes, fixed.as_bytes());
+        append_frame(&mut bytes, &fs::read(route.join(fixed)).unwrap());
+    }
+    let mut files = Vec::new();
+    collect_reference_sources(&route.join("src"), &route.join("src"), &mut files);
+    files.sort();
+    for (relative, path) in files {
+        append_frame(&mut bytes, &relative);
+        append_frame(&mut bytes, &fs::read(path).unwrap());
+    }
+    sum_route::digest::bytes(&bytes)
+}
+
+#[test]
+fn digest_encoding_is_component_exact_for_literal_backslashes_and_symlinks_fail_closed() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let nested = lab.route.join("src/.nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("literal\\backslash"), b"// literal backslash\n").unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py");
+    let code = format!(
+        "import importlib.util; s=importlib.util.spec_from_file_location('route_discovery', r'{}'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.source_digest(r'{}'))",
+        script.display(),
+        lab.checkout.display()
+    );
+    let output = Command::new(python_probe())
+        .arg("-c")
+        .arg(code)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        reference_source_digest(&lab.route)
+    );
+
+    let outside = lab.root.join("outside-source.rs");
+    fs::write(&outside, b"// replacement\n").unwrap();
+    let source = lab.route.join("src/lib.rs");
+    fs::remove_file(&source).unwrap();
+    std::os::unix::fs::symlink(&outside, &source).unwrap();
+    fs::write(&outside, b"// edited symlink target\n").unwrap();
+    let result = lab.discover(&[]);
+    assert_eq!(state(&result), "incompatible");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item
+                .as_str()
+                .unwrap()
+                .starts_with("sum-checkout-unsupported-source"))
+    );
+}
+
+#[test]
+fn reservation_probe_uses_admission_validation_for_linked_locks_bad_records_and_missing_child() {
+    use std::os::fd::AsRawFd;
+
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let coordination = lab.root.join("coordination");
+    fs::create_dir_all(coordination.join("reservations")).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        coordination.join("reservations"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let lock_path = coordination.join("lock");
+    fs::write(&lock_path, "").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&lock_path, coordination.join("lock-alias")).unwrap();
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+    let result = lab.discover(&["--coordination-dir", &coordination_arg]);
+    assert_eq!(state(&result), "inaccessible-reservation");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-lock-inaccessible")
+    );
+    fs::remove_file(coordination.join("lock-alias")).unwrap();
+
+    let malformed = serde_json::json!({
+        "schema":"sum-route-reservation-v1",
+        "reservation_id":"rsv_other",
+        "task_id":"task",
+        "assignment_id":"assignment",
+        "role":"role",
+        "template":"template",
+        "pool_key":"pool",
+        "pool_keys":["pool"],
+        "policy_revision":"policy",
+        "template_revision":"template",
+        "state":"uncertain",
+        "created_at":"2026-01-01T00:00:00Z",
+        "updated_at":"2026-01-01T00:00:00Z"
+    });
+    fs::write(
+        coordination.join("reservations/bad.id.json"),
+        serde_json::to_string(&malformed).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(
+        coordination.join("reservations/bad.id.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let direct = Command::new(&lab.artifact)
+        .args(["reservations", "--coordination-dir", &coordination_arg])
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(2));
+    let result = lab.discover(&["--coordination-dir", &coordination_arg]);
+    assert_eq!(state(&result), "inaccessible-reservation");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-corrupt")
+    );
+
+    fs::remove_dir_all(coordination.join("reservations")).unwrap();
+    fs::remove_file(coordination.join("lock")).unwrap();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&lock_path)
+        .unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let result = lab.discover(&["--coordination-dir", &coordination_arg]);
+    assert_eq!(state(&result), "inaccessible-reservation");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-locked")
+    );
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+}
+
+fn valid_contract_json() -> String {
+    serde_json::json!({
+        "schema": "sum-route-contract-v1",
+        "package": "sum-route",
+        "package_version": env!("CARGO_PKG_VERSION"),
+        "cli_contract_version": 1,
+        "output_schema_version": 1,
+        "decision_schema": "sum-route-decision-v1",
+        "reservation_schema": "sum-route-reservation-v1",
+        "source_digest_algorithm": "sha256-length-prefixed-source-v1",
+        "source_digest": env!("SUM_ROUTE_SOURCE_DIGEST")
+    })
+    .to_string()
+}
+
+#[test]
+fn contract_json_numbers_depth_and_output_are_strictly_bounded() {
+    let lab = Lab::new();
+    let contract = valid_contract_json().replace(
+        "\"source_digest_algorithm\"",
+        "\"future\":1e400,\"source_digest_algorithm\"",
+    );
+    lab.install_script(&format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", contract));
+    let output = lab.discover_output_with_env(&[], &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\"state\":\"available\""), "{stdout}");
+    assert!(stdout.contains("\"future\":1E+400"), "{stdout}");
+    assert!(
+        !stdout.contains("Infinity") && !stdout.contains("NaN"),
+        "{stdout}"
+    );
+
+    for depth in [70, 1_800, 12_000] {
+        let mut deep = String::from("{\"schema\":");
+        for _ in 0..depth {
+            deep.push('[');
+        }
+        deep.push('1');
+        for _ in 0..depth {
+            deep.push(']');
+        }
+        deep.push('}');
+        lab.install_script(&format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", deep));
+        let output = lab.discover_output_with_env(&[], &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "depth {depth} must not traceback"
+        );
+        assert!(
+            output.stdout.len() <= 65536,
+            "depth {depth} output was unbounded"
+        );
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        assert!(
+            !stdout.contains("Infinity") && !stdout.contains("NaN"),
+            "{stdout}"
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(state(&result), "malformed-output", "depth {depth}");
+    }
+}
+
+fn install_selecting_template(lab: &Lab) -> PathBuf {
+    let templates = lab.root.join("templates");
+    let bin = lab.root.join("bin");
+    fs::create_dir_all(&templates).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        templates.join("worker.md"),
+        format!(
+            "---\ndescription: test\ncommand: '{}' '--no-daemon' '--model' 'x' '-s' 'read-only' '-a' 'never'\nsubmit: enter\n---\nbody\n",
+            codex.display()
+        ),
+    )
+    .unwrap();
+    templates
+}
+
+#[test]
+fn bounded_invocation_distinguishes_selected_no_eligible_timeout_and_malformed_output() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let output = lab.invoke_output(&[
+        "select",
+        "--role",
+        "dev",
+        "--pin",
+        "worker",
+        "--templates-dir",
+        &templates_arg,
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["schema"], "sum-route-invocation-v1");
+    assert_eq!(result["state"], "completed");
+    assert_eq!(result["output"]["outcome"], "selected");
+    assert_eq!(result["output"]["template"], "worker");
+
+    let output = lab.invoke_output(&["select", "--role", "missing"]);
+    assert_eq!(output.status.code(), Some(3));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "no-eligible");
+    assert_eq!(result["output"]["outcome"], "no-eligible-route");
+
+    let contract = valid_contract_json();
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nsleep 2\n",
+        contract
+    ));
+    let output = lab.discover_output_with_env(
+        &["--timeout-ms", "50", "--invoke", "select", "--role", "dev"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+
+    let output = lab.discover_output_with_env(
+        &[
+            "--timeout-ms",
+            "50",
+            "--invoke",
+            "reserve",
+            "--coordination-dir",
+            lab.root.join("coordination").to_str().unwrap(),
+            "--task-id",
+            "task",
+            "--assignment-id",
+            "attempt",
+            "--role",
+            "dev",
+            "--template",
+            "worker",
+            "--policy-revision",
+            "policy",
+            "--template-revision",
+            "template",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-effect-uncertain-reconcile-required")
+    );
+
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nprintf 'not json\\n'\n",
+        contract
+    ));
+    let output = lab.invoke_output(&["select", "--role", "dev"]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "malformed-output");
+}
+
+#[test]
+fn select_previous_fifo_fails_immediately_through_the_bounded_invocation() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let fifo = lab.root.join("previous.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fifo_arg = fifo.to_string_lossy().into_owned();
+    let started = std::time::Instant::now();
+    let output = lab.invoke_output(&["select", "--role", "missing", "--previous", &fifo_arg]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "FIFO input blocked the bounded invocation"
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "failed");
 }

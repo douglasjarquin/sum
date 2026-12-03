@@ -18,13 +18,15 @@ The command writes nothing and prints `sum-route-contract-v1` JSON containing th
 `tools/route/build.rs` embeds a deterministic `sha256-length-prefixed-source-v1` digest over `Cargo.toml`, `Cargo.lock`, `build.rs`, and the recursive `src/` sources.
 
 The candidate adds the self-contained standard-library resolver `tools/route/discover.py`.
-It requires an explicit applicable checkout or an explicit `skills/*/SKILL.md` reference, validates that the target is inside a Git worktree, resolves only `<checkout>/tools/route/target/release/sum-route`, invokes the contract command once under a bounded timeout, independently recomputes the source digest, and emits strict `sum-route-discovery-v1` JSON.
+It requires Python 3.11 or newer for the optional probe and exits 2 with an actionable diagnostic on older interpreters while preserving `--help`.
+It requires an explicit applicable checkout or an explicit `skills/*/SKILL.md` reference, canonicalizes and validates the target inside its Git worktree with repository-selection environment variables scrubbed, resolves only `<checkout>/tools/route/target/release/sum-route`, rejects symlinked artifact path components, invokes the contract command once under a bounded timeout, independently recomputes the source digest, and emits bounded strict `sum-route-discovery-v1` JSON.
 It never searches `PATH`, builds, installs, downloads, registers, or writes.
-Unknown additive JSON fields remain opaque.
+Unknown additive JSON fields remain opaque under strict depth, size, duplicate-key, and finite-JSON limits.
+The same resolver provides the documented bounded `--invoke` contract used for validated `inspect`, `explain --json`, `select`, and admission operations through the verified canonical artifact.
 
 ## Automated controlled evidence
 
-`tools/route/tests/discovery.rs` adds twelve controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
+`tools/route/tests/discovery.rs` adds twenty controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
 They cover:
 
 - `available` from a separate temporary target Git worktree through the explicit Sum skill reference;
@@ -39,7 +41,13 @@ They cover:
 - `malformed-output` for non-JSON, duplicate-keyed JSON, missing-required-field schema output, non-strict constants, and oversized output under the bounded capture;
 - unknown additive contract fields remaining opaque while a valid contract is `available`;
 - a not-yet-created coordination directory remaining compatible without the read-only probe creating it;
-- `inaccessible-reservation` for corrupt or incomplete admission JSON, a locked admission lock file, and a reservation directory without the required private owner-writable mode.
+- `inaccessible-reservation` for corrupt or incomplete admission JSON, a locked admission lock file, a multiply linked lock, malformed uncertain reservation identity, a held lock with no reservations child, and a reservation directory without the required private owner-writable mode;
+- symlinked artifact and parent-directory escapes remaining `incompatible`;
+- ambient `GIT_DIR`/`GIT_WORK_TREE` repository selection failing closed for a plain directory while a real linked worktree remains valid;
+- Python 3.9 producing the actionable Python 3.11+ diagnostic while `--help` remains usable;
+- exact digest encoding for a literal POSIX backslash filename and fail-closed behavior for a symlinked source file whose target is edited;
+- strict bounded JSON for additive `1e400`, deep nesting at 1,800 and 12,000 levels, duplicate keys, non-strict constants, and oversized output;
+- bounded `select` invocation for a valid selected decision, valid exit-3 no-eligible result, timeout, malformed output, and immediate FIFO-backed `--previous` failure.
 
 `tests/test_route_discovery.py` adds three Cargo-free controlled tests proving that the resolver still returns structured `absent` and `explicitly-disabled` fallback states when no Rust toolchain or helper binary is present, while a missing explicit checkout remains a usage error rather than a helper state.
 The tests prove controlled CLI, discovery, compatibility, and fault-handling behavior.
@@ -55,8 +63,9 @@ The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` w
 
 A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
 The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
-It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:81c4aaf90eae674ef351e71a6a13654b2b53b2feb2d1e99991ee63662b89cc94`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:33bd34f64f3913a8034960be0e27ad92eaf5cc02b3b45a5dad6b69e98086c9cd`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
+Controlled CLI tests also confirmed that helper file arguments reject FIFOs and symlinks without blocking, including immediate `select --previous <FIFO>` failure.
 The temporary directory was removed after the observation.
 This was local non-destructive evidence only; no HC worker was launched.
 
@@ -84,6 +93,15 @@ The canonical fallback contract is documented in [template routing](../routing.m
 It states that helper unavailability is not worker, quota, capacity, or spending evidence; explicit pins and permission/spend/concurrency constraints are not relaxed; independent authorized work continues; and uncertain reservation effects are reconciled before release or retry.
 Automated tests exercise corrupt, locked, and unsafe or unwritable admission files as `inaccessible-reservation`.
 They do not exercise live reservation reconciliation because doing so would require actual HC assignment effects.
+
+## Repair-round local verification
+
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 201 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:33bd34f64f3913a8034960be0e27ad92eaf5cc02b3b45a5dad6b69e98086c9cd`.
+`MISE_ENABLE_TOOLS=go,python,node,aube mise run test` exited 0, including the Go verify and portable suites, 156 Python tests, the Rust helper suites, and the workflow judgment integration.
+`MISE_ENABLE_TOOLS=go,python,node,aube mise run lint` exited 0.
+A cargo-free run with `cargo` and `rustc` absent from `PATH` completed the Go and Python lanes and printed `cargo not found; skipping optional Rust helper tests` as designed.
+The system `/usr/bin/python3` 3.9.6 probe exits 2 with the Python 3.11+ diagnostic while its `--help` path exits 0.
 
 ## Non-claims and remaining qualification
 

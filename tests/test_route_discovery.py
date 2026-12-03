@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -41,7 +42,7 @@ class RouteDiscoveryTests(unittest.TestCase):
     def discover(self, *args):
         result = subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(DISCOVER),
                 "--target",
                 str(self.target),
@@ -60,7 +61,7 @@ class RouteDiscoveryTests(unittest.TestCase):
         result = self.discover("--routing-policy", str(self.policy))
         self.assertEqual(result["state"], "absent")
         self.assertFalse(result["available"])
-        self.assertEqual(result["diagnostics"], ["canonical-artifact-missing-or-not-executable"])
+        self.assertEqual(result["diagnostics"], ["canonical-artifact-absent"])
 
     def test_policy_omission_is_explicit_disablement_without_cargo(self):
         result = self.discover()
@@ -71,7 +72,7 @@ class RouteDiscoveryTests(unittest.TestCase):
     def test_missing_explicit_checkout_is_usage_error_not_helper_state(self):
         result = subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(DISCOVER),
                 "--target",
                 str(self.target),
@@ -86,7 +87,7 @@ class RouteDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, b"")
-        self.assertIn(b"--sum-checkout does not exist", result.stderr)
+        self.assertIn(b"explicit Sum checkout cannot be resolved", result.stderr)
 
 
 if __name__ == "__main__":

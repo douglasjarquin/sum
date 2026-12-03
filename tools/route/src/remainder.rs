@@ -6,8 +6,9 @@
 //! launch context approved for a template.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -756,12 +757,22 @@ pub fn read_file(path: &Path) -> EvidenceSet {
         "evidence-file:{}",
         digest::short(&digest::bytes(path.display().to_string().as_bytes()))
     );
-    let bytes = File::open(path).and_then(|file| {
-        let mut bytes = Vec::new();
-        file.take(MAX_EVIDENCE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
+    let bytes = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .and_then(|file| {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_EVIDENCE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        });
     match bytes {
         Ok(bytes) => EvidenceSet::parse(&bytes, &label),
         _ => EvidenceSet {

@@ -1,7 +1,9 @@
 //! `sum-route`: short-lived, read-only command interface over the routing library.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -14,6 +16,8 @@ use sum_route::template;
 
 type CredentialOverrides = Vec<(String, Option<String>)>;
 
+const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
 const USAGE: &str = "\
 usage:
   sum-route contract
@@ -25,6 +29,7 @@ usage:
   sum-route release --coordination-dir DIR --reservation-id ID
   sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
   sum-route reservations --coordination-dir DIR
+  sum-route check-reservations --coordination-dir DIR
 
 options:
   --policy FILE        private routing policy (version 1)
@@ -152,8 +157,31 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
     }
 }
 
+fn read_input_file(path: &PathBuf) -> std::io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "input file is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    read_input_file(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn local_machine() -> Option<String> {
@@ -230,7 +258,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
     };
     let facts = if automatic {
         match &args.facts {
-            Some(path) => match fs::read(path) {
+            Some(path) => match read_input_file(path) {
                 Ok(bytes) => Some((Facts::parse(&bytes)?, digest::bytes(&bytes))),
                 // The documented capacity contract treats a missing facts file as unknown,
                 // not invalid input. Other read failures remain configuration errors.
@@ -423,7 +451,7 @@ fn validate_admission_keys(
             .copied()
             .chain(["--reservation-id", "--evidence"])
             .collect(),
-        "reservations" => common.to_vec(),
+        "reservations" | "check-reservations" => common.to_vec(),
         _ => return Err(format!("unknown command {command}")),
     };
     for key in options.keys() {
@@ -467,6 +495,11 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
     };
     let options = admission_options(&arguments)?;
     validate_admission_keys(&command, &options)?;
+    if command == "check-reservations" {
+        Store::check(required(&options, "--coordination-dir")?)?;
+        println!("{}", serde_json::json!({"state": "compatible"}));
+        return Ok(ExitCode::SUCCESS);
+    }
     let store = admission_store(&options)?;
     let result = match command.as_str() {
         "reserve" => {
@@ -550,7 +583,9 @@ fn main() -> ExitCode {
     }
     if matches!(
         raw.first().map(String::as_str),
-        Some("reserve" | "commit" | "release" | "reconcile" | "reservations")
+        Some(
+            "reserve" | "commit" | "release" | "reconcile" | "reservations" | "check-reservations"
+        )
     ) {
         return match run_admission(raw) {
             Ok(code) => code,

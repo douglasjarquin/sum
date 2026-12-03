@@ -131,6 +131,58 @@ impl Store {
         Ok(Store { root })
     }
 
+    /// Validate existing admission state without creating directories or files.
+    /// A present lock remains held for the whole read-only inspection.
+    pub fn check(root: impl AsRef<Path>) -> Result<(), String> {
+        let root = root.as_ref().to_path_buf();
+        if root.as_os_str().is_empty() {
+            return Err("coordination directory is empty".into());
+        }
+        let metadata = fs::symlink_metadata(&root)
+            .map_err(|e| format!("cannot inspect coordination directory: {e}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err("coordination directory must not be a symlink".into());
+        }
+        validate_private_dir(&root, "coordination directory")?;
+        let store = Store { root: root.clone() };
+        let lock_path = root.join("lock");
+        let _held_lock = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+        {
+            Ok(file) => {
+                validate_file_metadata(
+                    &file.metadata().map_err(|e| e.to_string())?,
+                    "reservation lock",
+                )?;
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                        return Err("reservation lock is held".into());
+                    }
+                    return Err(format!("cannot inspect reservation lock: {error}"));
+                }
+                Some(file)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("cannot inspect reservation lock: {error}")),
+        };
+        let reservations = root.join("reservations");
+        match fs::symlink_metadata(&reservations) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Err("reservations directory must not be a symlink".into())
+            }
+            Ok(_) => {
+                validate_private_dir(&reservations, "reservations directory")?;
+                store.read_all_locked().map(|_| ())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot inspect reservations directory: {error}")),
+        }
+    }
+
     fn lock(&self) -> Result<Lock, String> {
         let path = self.root.join("lock");
         let file = OpenOptions::new()

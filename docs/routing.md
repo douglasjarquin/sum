@@ -47,19 +47,25 @@ python3 "$SUM_CHECKOUT/tools/route/discover.py" \
   --routing-policy "$PRIVATE/routing.json"
 ```
 
-`discover.py` is a self-contained Python standard-library probe.
-It validates that the target is inside a Git worktree, derives or validates the explicit Sum checkout reference, requires the exact canonical artifact path, invokes `sum-route contract` once with a bounded timeout, and prints strict `sum-route-discovery-v1` JSON.
+`discover.py` is a self-contained Python standard-library probe and requires Python 3.11 or newer because it uses `tomllib`.
+On an older interpreter, `--help` still works and every probe exits 2 with an actionable Python-version diagnostic; use a Python 3.11+ interpreter or the repository's mise-provided Python.
+It canonicalizes `--target`, scrubs Git repository-selection environment variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_PREFIX`, and `GIT_SUPER_PREFIX`), validates that the target is inside the canonical worktree reported by `git rev-parse --show-toplevel`, derives or validates the explicit Sum checkout reference, requires the exact canonical artifact path, invokes `sum-route contract` once with a bounded timeout, and prints strict `sum-route-discovery-v1` JSON.
 It never builds, installs, downloads, registers, or writes anything.
 A `--routing-policy` argument is the explicit opt-in used by the probe; omitting it returns `explicitly-disabled` without invoking the helper.
 When the caller intends to use explicit local admission for the assignment, also pass that caller-owned directory as `--coordination-dir` so the probe can classify unreadable, unsafe, corrupt, or locked admission state without creating or modifying it.
 A not-yet-created coordination directory below a writable parent is compatible because the explicit mutating admission command is responsible for creating it with private permissions; an existing unsafe or unreadable path is not compatible.
+The read-only probe delegates existing admission validation to the same Rust admission implementation through `sum-route check-reservations`, uses no-follow descriptor checks, and never creates the coordination directory, reservations directory, lock, or reservation files.
 Invalid resolver input exits 2 with a usage error rather than being misreported as a helper state.
 
 `sum-route contract` is itself side-effect-free and prints `sum-route-contract-v1` JSON with the package version, CLI contract version, output schema version, decision and reservation schema identifiers, and a deterministic source digest.
-The resolver independently recomputes that `sha256-length-prefixed-source-v1` digest from the checkout's `Cargo.toml`, `Cargo.lock`, `build.rs`, and recursive non-symlink regular files under `src/`.
-Symlinked files or directories are not digest inputs and are not traversed.
-The digest input is the length-framed domain separator `sum-route-source-v1` followed by lexicographically sorted forward-slash relative paths and file bytes, with every variable-length domain, path, or content frame encoded as an unsigned 64-bit big-endian length followed by its bytes.
+The resolver independently recomputes that `sha256-length-prefixed-source-v1` digest from the checkout's `Cargo.toml`, `Cargo.lock`, `build.rs`, and recursive regular files under `src/`.
+Symlinked source files or directories are unsupported compiled inputs: a build refuses them, and discovery fails closed as `incompatible` rather than skipping or traversing them.
+The digest input is the length-framed domain separator `sum-route-source-v1` followed by lexicographically sorted UTF-8 relative path bytes and file bytes, with every variable-length domain, path, or content frame encoded as an unsigned 64-bit big-endian length followed by its bytes.
+Relative path components are joined with forward slashes without rewriting literal backslashes or other filename bytes, so the Rust and Python encodings are component-exact.
 A binary built before a source edit is therefore stale and incompatible even when its package version did not change.
+The trusted-checkout boundary is the canonical applicable checkout plus the lexical canonical artifact path `tools/route/target/release/sum-route` beneath it.
+Every artifact path component below that checkout must be a real directory or regular file, never a symlink; a symlinked artifact or parent is `incompatible` even when its target has matching bytes.
+Contract and invocation JSON is bounded to 65536 input bytes and 64 nesting levels, rejects duplicate keys and non-strict or non-finite values, preserves additive numeric extension values without serializing `Infinity` or `NaN`, and is emitted as bounded strict JSON.
 The required contract fields are `schema`, `package`, `package_version`, `cli_contract_version`, `output_schema_version`, `decision_schema`, `reservation_schema`, `source_digest_algorithm`, and `source_digest`.
 The required discovery fields are `schema`, `target`, `sum_checkout`, `artifact`, `routing_policy`, `state`, `available`, `contract`, `reservation`, and `diagnostics`.
 Unknown additive fields in either JSON document are opaque extension data and are never interpreted.
@@ -75,6 +81,30 @@ Work then falls back to its manual template choice, and the factory treats a rol
 Reading instructions never compiles the helper, provisions Rust, downloads a runtime, reconfigures the chosen agent, or requires a startup ceremony.
 There is no service, startup hook, reset, or task-store migration to undo.
 
+## Bounded helper invocation
+
+After discovery returns `available`, every helper-backed operation uses the same verified canonical artifact through the resolver's bounded invocation mode.
+That contract applies equally to explicit pins, fixed-helper validation, `inspect`, `select`, pre-launch inspection rechecks, and explicit admission commands.
+Do not re-resolve the binary from `PATH`, another checkout, a shell alias, or a symlinked copy.
+
+Append `--invoke` as the final resolver argument, followed by the helper subcommand and its arguments:
+
+```sh
+python3 "$SUM_CHECKOUT/tools/route/discover.py" \
+  --target "$TARGET_WORKTREE" \
+  --sum-skill "$SUM_CHECKOUT/skills/sum-work/SKILL.md" \
+  --routing-policy "$PRIVATE/routing.json" \
+  --invoke select --role build --policy "$PRIVATE/routing.json"
+```
+
+The invocation mode emits strict `sum-route-invocation-v1` JSON with `state`, `available`, `artifact`, `exit_code`, parsed `output`, and `diagnostics`.
+A valid exit-0 helper result is `completed` and exits 0.
+A valid `select` exit-3 decision is `no-eligible` and exits 3, distinctly from helper crashes, invalid input, timeouts, oversized output, malformed JSON, and schema mismatches.
+`explain` invocations must pass `--json` so the bounded owner can validate machine-readable output.
+When discovery is not `available`, invocation emits the structured helper-unavailability state without invoking the artifact.
+The subcommands below define the helper CLI semantics; operational callers invoke them through this bounded contract rather than launching an unverified path directly.
+In later examples, `route_invoke SUBCOMMAND ...` is shorthand for the full resolver command above followed by `--invoke SUBCOMMAND ...`; it is not a separate executable or a permission to bypass discovery.
+
 
 ## Helper states and usable fallback
 
@@ -85,9 +115,9 @@ The first two are ordinary usable configurations; the rest are helper-unavailabi
   The caller may use helper-backed deterministic selection and may explicitly use local admission commands, while the same agent still owns the HC launch.
 - `explicitly-disabled`: no routing policy was supplied or the operator deliberately left the role outside automatic routing.
   Ordinary conversation, maintenance, Resume, catch-up/status, manual templates, and fixed helper launches remain fully usable with zero build, install, or startup ceremony.
-- `absent`: the canonical artifact is missing or not executable.
+- `absent`: the canonical artifact is missing.
   Use the ordinary manual or fixed launch path when it is otherwise authorized, and state the reduced guarantee only when that assignment needed executable policy evaluation or helper-maintained atomic admission.
-- `incompatible`: the artifact is stale, version- or schema-mismatched, source-mismatched, or an unrelated executable.
+- `incompatible`: the artifact is stale, version- or schema-mismatched, source-mismatched, non-executable, symlink-unsafe, or an unrelated executable.
   Refuse it rather than silently treating it as valid; use the declared manual/fixed fallback or record the assignment-specific limitation.
 - `failed`: the bounded contract or selection invocation crashed or exited unexpectedly.
   Do not retry in a loop, treat the failure as a successful selection, or duplicate a launch; use the declared fallback or record the limitation.
@@ -185,7 +215,7 @@ Without exact windows the adapter uses only conservative provider-included windo
 A paid route is usable only with `authorization: "standing"`; its `enforcement` is exactly one of `provider-enforced`, `estimate-only`, or `none`, and an estimate is never presented as a hard cap.
 No spend state is inferred from balances, Codex Fast, model names, or template names.
 
-Fill `approved` from `sum-route inspect --templates-dir <dir> -- <template>`, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, canonical permission profile (`inherited` when the command sets none), launch digest, template revision, and only the names of any `env` assignments.
+Fill `approved` from the bounded `inspect --templates-dir <dir> -- <template>` invocation output, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, canonical permission profile (`inherited` when the command sets none), launch digest, template revision, and only the names of any `env` assignments.
 Automatic standing-policy selection never treats `inherited` as a verifiable permission approval, even when the policy repeats that value; the candidate is ineligible as `permission-unverifiable`.
 The launch-bound argv must establish the harness's complete primary permission posture and bind every ambient-configurable grant that can widen that posture, not merely set one permission-related option.
 For Codex, that means no `--profile`/`-p` and either an all-in-one launch switch such as `--approve-for-me` or `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, or both an explicit sandbox (`--sandbox` or `-c 'sandbox_mode="workspace-write"'`) and explicit approval (`--ask-for-approval` or `-c 'approval_policy="never"'`).
@@ -309,14 +339,15 @@ Remainder evidence, when explicitly supplied, supersedes these coarse quota labe
 
 ## Local admission reservations
 
-Automatic launchers may coordinate concurrent admissions with the reservation subcommands:
+Automatic launchers may coordinate concurrent admissions with the reservation subcommands.
+These examples use the bounded `route_invoke` shorthand defined above:
 
 ```sh
-sum-route reserve --coordination-dir "$PRIVATE/reservations" --task-id TASK --assignment-id ATTEMPT --role build --template TEMPLATE --pool-key POOL [--pool-key POOL ...] --policy-revision REV --template-revision REV --total-limit 4 --repository owner/repo --repository-limit 1 --pool-limit 1 --checkout "$WORKTREE" --checkout-limit 1
-sum-route commit --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --policy-revision REV --template-revision REV
-sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV
-sum-route reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence live|settled|failed|uncertain
-sum-route reservations --coordination-dir "$PRIVATE/reservations"
+route_invoke reserve --coordination-dir "$PRIVATE/reservations" --task-id TASK --assignment-id ATTEMPT --role build --template TEMPLATE --pool-key POOL [--pool-key POOL ...] --policy-revision REV --template-revision REV --total-limit 4 --repository owner/repo --repository-limit 1 --pool-limit 1 --checkout "$WORKTREE" --checkout-limit 1
+route_invoke commit --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --policy-revision REV --template-revision REV
+route_invoke release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV
+route_invoke reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence live|settled|failed|uncertain
+route_invoke reservations --coordination-dir "$PRIVATE/reservations"
 ```
 
 `--repository-limit` requires `--repository` in the same reservation; omitting repository identity is invalid rather than silently skipping that cap.
@@ -330,13 +361,14 @@ Cross-process exclusion uses an `flock` lock descriptor rather than deleting sta
 
 `reserve` atomically rejects a duplicate live task/assignment pair and honors total, per-repository, per-pool, explicit per-checkout, and the always-on one-live-writer-per-canonical-checkout exclusion.
 The effective limits are persisted in the reservation record at admission.
-Before calling `commit`, the operator or coordinator independently re-reads the current policy bytes and recomputes their digest, reruns `sum-route inspect` for the selected template, and uses those current revisions rather than copying stale placeholders from an earlier decision.
+Before calling `commit`, the operator or coordinator independently re-reads the current policy bytes and recomputes their digest, reruns the bounded `inspect` invocation for the selected template, and uses those current revisions rather than copying stale placeholders from an earlier decision.
 `commit` rechecks those persisted limits and both freshly supplied revisions before marking a reserved or uncertain attempt active.
 Supplying a different non-omitted limit at commit is a mismatch error; omitting limit flags at commit never weakens the stored policy.
 If that recheck fails, leave the reservation counted and reconcile or release it only from explicit evidence after inspecting policy/template input provenance.
 `release` is for a definitive failed launch or settled attempt.
 `reconcile uncertain` keeps possibly-live work counted; elapsed time alone never expires a reservation.
-All five subcommands print JSON on success, use exit 0 for success and exit 2 for input/store/admission failure, reject unknown flags and positional arguments, and reject non-finite or negative estimates.
+All mutating and read-only admission subcommands print JSON on success, use exit 0 for success and exit 2 for input/store/admission failure, reject unknown flags and positional arguments, and reject non-finite or negative estimates.
+`check-reservations` is the read-only validation command used by discovery: it creates nothing, validates an existing lock even when the reservations child is absent, rejects linked or unsafe lock files, holds a present lock while applying the same record and metadata validation as admission, and exits 2 rather than treating corrupt or locked state as capacity truth.
 
 The lock and files are local workspace/core coordination only, not distributed cross-machine locking or provider-side global capping.
 
@@ -345,11 +377,12 @@ The lock and files are local workspace/core coordination only, not distributed c
 
 ```sh
 sum-route contract
-sum-route explain --role build --policy "$POLICY" --machine studio --project owner/repo --context work
-sum-route select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --previous "$NOTE_DIR/build-route.json"
-sum-route select  --role build --policy "$POLICY" --machine studio --prefer-template devin-swe21-high
+route_invoke explain --json --role build --policy "$POLICY" --machine studio --project owner/repo --context work
+route_invoke select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --previous "$NOTE_DIR/build-route.json"
+route_invoke select  --role build --policy "$POLICY" --machine studio --prefer-template devin-swe21-high
 ```
 
+The `route_invoke` examples below pass the shown arguments after `--invoke`; `sum-route contract` remains the internal compatibility command already run by discovery.
 `explain` prints a concise human explanation (or the JSON decision with `--json`); `select` prints the JSON decision.
 Both compute the same pure decision, so a preview agrees with the committed selection when the inspected inputs are unchanged.
 Exit status is 0 for a selection, 3 for no eligible route, and 2 for invalid input.
@@ -363,19 +396,19 @@ That delimiter keeps a template such as `-build` positional under the installed 
 The installed `hc --skill` contract describes that name as a Markdown file at `<templates dir>/<name>.md`, and `hc run --help` exposes no template-path override, content snapshot, or expected-digest flag.
 `hc get <addr> --json` reports the terminal's observable `template` name and `argv`, not a digest of the template content, so it cannot prove that HC consumed the selected bytes.
 Because the launch does not carry the selected digest, never edit the named template while a launch using it is in flight.
-Immediately before `hc run --bg`, re-run `sum-route inspect --templates-dir <dir> -- <template>` against the same template directory and compare its `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
+Immediately before `hc run --bg`, re-run the bounded `inspect --templates-dir <dir> -- <template>` invocation against the same template directory and compare its `output.template_revision`, `output.launch_digest`, `output.executable`, and `output.env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
 Treat inspection failure, a missing `executable`, or any mismatch in those fields as grounds to stop before launch; discard the decision, run `select` again, and update the private task note.
-Re-running `sum-route select` catches a retargeted executable symlink as `executable-changed` until the policy approves the new target.
+Re-running the bounded `select` invocation catches a retargeted executable symlink as `executable-changed` until the policy approves the new target.
 After the launch starts and before relying on its output, inspect both the returned terminal and the named template.
 Read the returned terminal with `hc get <addr> --json` and reconcile its `template` with the selected decision's `template`.
 Privately split the quoted command from the same revision-verified template bytes without a shell and compare every element of that complete expected argv, in order and count, with the terminal's returned `argv`, including any `env` wrapper assignments and every harness argument.
 An identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
 Never write raw argv or environment values into the task note or a report.
-At the same time, re-run `sum-route inspect --templates-dir <dir> -- <template>` on the named template and confirm that `template_revision`, `launch_digest`, `executable`, and `env_wrapper` still match the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
+At the same time, re-run the bounded `inspect --templates-dir <dir> -- <template>` invocation on the named template and confirm that `output.template_revision`, `output.launch_digest`, `output.executable`, and `output.env_wrapper` still match the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
 If either inspection fails, the executable is missing, the terminal's observable `template` does not match, any returned argv element or count differs, or any inspected field differs, close that owned mismatched terminal before giving it further work, discard the stale decision, reselect, and launch the revised selection.
 When routing is enabled and a fixed `helpers.json` entry is argv-only, a successful decision validates that exact argv but intentionally records only its digest and executable.
 Before launch, copy the private `helpers.json` once to a per-launch private snapshot, set that snapshot read-only, and treat it as immutable for that launch.
-When routing is enabled, pass the snapshot to `sum-route select --helpers`.
+When routing is enabled, pass the snapshot path as `--helpers` to the bounded `select` invocation.
 Whether routing selected the entry or discovery did not return `available`, the launcher must parse the same snapshot and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg` when that fixed launch is otherwise authorized.
 Never launch an unverified reread of the mutable source `helpers.json`; if the snapshot is edited or replaced before launch, discard any decision based on it and begin again from a new snapshot.
 Do not reconstruct the argv from a redacted routing decision or substitute a template for an argv-only entry.
