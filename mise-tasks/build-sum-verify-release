@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
+#MISE description="Build reproducible sum-verify release binaries and checksums"
 # Build the sum-verify release binaries and checksums.txt, refusing any Go other
 # than the exact version the committed mise.toml pins. The tag-only release
 # workflow runs this script; tests/test_release_build.py exercises it on pull
 # requests.
 #
-# Usage: scripts/build-sum-verify-release.sh <version> [<output dir>]
+# Usage: mise run -q build-sum-verify-release -- <version> [<output dir>]
+#        mise-tasks/build-sum-verify-release <version> [<output dir>]
 set -euo pipefail
 
-version="${1:?usage: build-sum-verify-release.sh <version> [<output dir>]}"
+version="${1:?usage: build-sum-verify-release <version> [<output dir>]}"
 out="${2-dist}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version $version is not X.Y.Z" >&2; exit 1; }
 if [[ -z "$out" ]]; then
@@ -18,7 +20,11 @@ while [[ "$out" == */ && "$out" != "/" ]]; do
   out="${out%/}"
 done
 
-case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+out_base="$PWD"
+if [[ "${MISE_TASK_NAME:-}" == "build-sum-verify-release" && -n "${MISE_ORIGINAL_CWD:-}" ]]; then
+  out_base="$MISE_ORIGINAL_CWD"
+fi
+case "$out" in /*) ;; *) out="$out_base/$out" ;; esac
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
 

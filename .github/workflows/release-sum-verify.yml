@@ -14,7 +14,7 @@ jobs:
     env:
       MISE_ENABLE_TOOLS: go,python
       # Build only with the mise-pinned Go; never switch to another toolchain.
-      # scripts/build-sum-verify-release.sh enforces this independently.
+      # mise-tasks/build-sum-verify-release enforces this independently.
       GOTOOLCHAIN: local
     steps:
       - name: Check out tag
@@ -34,7 +34,7 @@ jobs:
           cache: false
 
       - name: Test the tool
-        run: mise run lint && (cd tools/verify && go test ./...) && (cd tests/portable && python3 ../../scripts/fixture_git_env.py -- go test -count=1 ./...)
+        run: mise run lint && (cd tools/verify && go test ./...) && (cd tests/portable && python3 ../../mise-tasks/fixture-git-env -- go test -count=1 ./...)
 
       - name: Build binaries and checksums
         env:
@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" == sum-verify-v* ]] || { echo "tag $TAG is not sum-verify-vX.Y.Z" >&2; exit 1; }
-          scripts/build-sum-verify-release.sh "${TAG#sum-verify-v}" dist | tee "$RUNNER_TEMP/toolchain.txt"
+          mise run -q build-sum-verify-release -- "${TAG#sum-verify-v}" dist | tee "$RUNNER_TEMP/toolchain.txt"
 
       - name: Publish release
         env:

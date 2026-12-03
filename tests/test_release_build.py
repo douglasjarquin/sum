@@ -1,5 +1,6 @@
 """Exercise the sum-verify release build guard that the tag-only release workflow runs."""
 
+import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
@@ -12,12 +13,13 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "build-sum-verify-release.sh"
-FIXTURE_GIT_ENV = ROOT / "scripts" / "fixture_git_env.py"
+SCRIPT = ROOT / "mise-tasks" / "build-sum-verify-release"
+FIXTURE_GIT_ENV = ROOT / "mise-tasks" / "fixture-git-env"
 WORKFLOW = ROOT / ".github" / "workflows" / "release-sum-verify.yml"
 TARGETS = ("darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64")
 
-spec = importlib.util.spec_from_file_location("fixture_git_env", FIXTURE_GIT_ENV)
+loader = importlib.machinery.SourceFileLoader("fixture_git_env", str(FIXTURE_GIT_ENV))
+spec = importlib.util.spec_from_loader("fixture_git_env", loader)
 fixture_git_env = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture_git_env)
 
@@ -88,15 +90,15 @@ class ReleaseBuildGuardTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.pin = pinned_go()
         self.repo = self.tmp / "repo"
-        (self.repo / "scripts").mkdir(parents=True)
+        (self.repo / "mise-tasks").mkdir(parents=True)
         (self.repo / "tools" / "verify").mkdir(parents=True)
-        shutil.copy2(SCRIPT, self.repo / "scripts" / SCRIPT.name)
+        shutil.copy2(SCRIPT, self.repo / "mise-tasks" / SCRIPT.name)
         shutil.copy2(ROOT / "mise.toml", self.repo / "mise.toml")
         self.git_env = fixture_git_env.environment(self.tmp)
         subprocess.run(["git", "init"], cwd=self.repo, env=self.git_env, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.name", "Sum Test"], cwd=self.repo, env=self.git_env, check=True)
         subprocess.run(["git", "config", "user.email", "sum-test@example.invalid"], cwd=self.repo, env=self.git_env, check=True)
-        subprocess.run(["git", "add", "mise.toml", "scripts/build-sum-verify-release.sh"], cwd=self.repo, env=self.git_env, check=True)
+        subprocess.run(["git", "add", "mise.toml", "mise-tasks/build-sum-verify-release"], cwd=self.repo, env=self.git_env, check=True)
         subprocess.run(["git", "commit", "-m", "fixture"], cwd=self.repo, env=self.git_env, check=True, capture_output=True)
         self.revision = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=self.repo, env=self.git_env, check=True, capture_output=True, text=True,
@@ -114,12 +116,14 @@ class ReleaseBuildGuardTest(unittest.TestCase):
             "FAKE_VCS_REVISION": self.revision,
             "MISE_TRUSTED_CONFIG_PATHS": str(self.repo),
         }
+        for key in ("MISE_ORIGINAL_CWD", "MISE_TASK_NAME", "MISE_TASK_FILE", "MISE_TASK_DIR"):
+            self.env.pop(key, None)
         self.out = self.tmp / "out dir"
 
     def build(self, script=None, out=None, shell="bash", **env):
         output = self.out if out is None else out
         return subprocess.run(
-            [shell, str(script or self.repo / "scripts" / SCRIPT.name), "1.2.3", str(output)],
+            [shell, str(script or self.repo / "mise-tasks" / SCRIPT.name), "1.2.3", str(output)],
             env={**self.env, "FAKE_OUT_DIR": str(output), **env}, capture_output=True, text=True,
         )
 
@@ -141,7 +145,7 @@ class ReleaseBuildGuardTest(unittest.TestCase):
 
     def cancel_build(self, shell, signum, env, ready):
         process = subprocess.Popen(
-            [shell, str(self.repo / "scripts" / SCRIPT.name), "1.2.3", str(self.out)],
+            [shell, str(self.repo / "mise-tasks" / SCRIPT.name), "1.2.3", str(self.out)],
             env={**self.env, "FAKE_OUT_DIR": str(self.out), **env},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
@@ -231,6 +235,59 @@ delegate()
         for target in TARGETS:
             self.assertIn(f"sum-verify-{target}", checksums)
             self.assertIn(f"sum-verify-{target}: go{self.pin}", result.stdout)
+
+    def test_direct_executable_builds_every_target_with_checksums(self):
+        output = self.repo / "direct out"
+        result = subprocess.run(
+            ["./mise-tasks/build-sum-verify-release", "1.2.3", "direct out"],
+            cwd=self.repo,
+            env={
+                **self.env,
+                "FAKE_OUT_DIR": str(output),
+                "MISE_ORIGINAL_CWD": str(self.tmp),
+                "MISE_TASK_NAME": "test",
+            },
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for target in TARGETS:
+            self.assertTrue((output / f"sum-verify-{target}").exists())
+        self.assertTrue((output / "checksums.txt").exists())
+        shutil.rmtree(output)
+
+    def test_mise_run_relative_output_uses_the_callers_directory(self):
+        # Some mise environments put the pinned real Go before the stand-in on PATH.
+        # Give the disposable repository a minimal module so either implementation can build it.
+        verify = self.repo / "tools" / "verify"
+        (verify / "cmd" / "sum-verify").mkdir(parents=True)
+        (verify / "internal" / "tool").mkdir(parents=True)
+        (verify / "go.mod").write_text(f"module github.com/douglasjarquin/sum/tools/verify\n\ngo {self.pin}\n")
+        (verify / "internal" / "tool" / "tool.go").write_text('package tool\n\nvar Version = "dev"\n')
+        (verify / "cmd" / "sum-verify" / "main.go").write_text('package main\n\nimport "github.com/douglasjarquin/sum/tools/verify/internal/tool"\n\nvar _ = tool.Version\n\nfunc main() {}\n')
+        subprocess.run(["git", "add", "tools/verify"], cwd=self.repo, env=self.git_env, check=True)
+        subprocess.run(["git", "commit", "-m", "minimal verify module"], cwd=self.repo, env=self.git_env, check=True, capture_output=True)
+        self.env["FAKE_VCS_REVISION"] = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, env=self.git_env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        for name, cwd in (("root", self.repo), ("subdirectory", self.repo / "caller")):
+            with self.subTest(location=name):
+                cwd.mkdir(exist_ok=True)
+                relative = f"{name} out"
+                output = cwd / relative
+                result = subprocess.run(
+                    ["mise", "run", "-q", "build-sum-verify-release", "--", "1.2.3", relative],
+                    cwd=cwd, env={**self.env, "FAKE_OUT_DIR": str(output)}, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(len(result.stdout.splitlines()), len(TARGETS), result.stdout)
+                for target in TARGETS:
+                    self.assertIn(f"sum-verify-{target}: go{self.pin}", result.stdout)
+                    self.assertTrue((output / f"sum-verify-{target}").exists())
+                self.assertTrue((output / "checksums.txt").exists())
+                if output != self.repo / relative:
+                    self.assertFalse((self.repo / relative).exists())
+                shutil.rmtree(output)
 
     def test_in_tree_output_is_not_created_until_every_target_builds(self):
         out = self.repo / "dist"
@@ -422,7 +479,7 @@ exec {shlex.quote(real_cp)} "$@"
 
     def test_empty_output_path_is_refused(self):
         result = subprocess.run(
-            ["bash", str(self.repo / "scripts" / SCRIPT.name), "1.2.3", ""],
+            ["bash", str(self.repo / "mise-tasks" / SCRIPT.name), "1.2.3", ""],
             env=self.env, cwd=self.tmp, capture_output=True, text=True,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -510,7 +567,8 @@ exec {shlex.quote(real_cp)} "$@"
 
     def test_release_workflow_builds_through_the_guarded_script(self):
         workflow = WORKFLOW.read_text()
-        self.assertIn("scripts/build-sum-verify-release.sh", workflow)
+        self.assertIn("mise run -q build-sum-verify-release --", workflow)
+        self.assertNotIn("scripts/build-sum-verify-release.sh", workflow)
         self.assertNotIn("go build", workflow)
         self.assertNotIn("mise current", workflow)
 
