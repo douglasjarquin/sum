@@ -1254,7 +1254,10 @@ def canonical_executable(path):
             except OSError:
                 return None
             try:
-                resolved = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytearray(1024))
+                try:
+                    resolved = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytearray(1024))
+                except TypeError:
+                    resolved = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024))
             except OSError:
                 return None
             finally:
