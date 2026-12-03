@@ -73,6 +73,7 @@ The discovery tests cover:
 - replayed explicit-pin selected and refused replies failing closed for unpinned `select` and `explain --json`, while genuine fixed-helper template and argv pins remain valid;
 - fixed-helper template receipts binding to the actual `--helpers` file, requested role, configured pin, and template or launch identity for both `select` and `explain --json` in selected and refused outcomes;
 - genuine fixed-template refusals preserving exit 3 semantics while forged fixed-template replies without a matching helpers pin fail closed;
+- genuine standing-policy selected and refused decisions passing bounded validation for both `select` and `explain --json`;
 - control-character reservation identities failing `check-reservations`, discovery, and exact-ID bounded reads together for both `U+001C` alone and `U+001C` followed by `U+2003`;
 - valid missing-absolute-executable inspect diagnostics passing bounded validation, while omitted executable keys fail closed;
 - blank required reservation identity fields failing `check-reservations`, bounded authoritative reads, and discovery together;
@@ -126,7 +127,7 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 238 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 239 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
 `mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:03d2cd22d36fdefd50f8692e267674a65275a774a038d2e0c979f9dd8ca5b351`.
 New reservation records larger than 32 KiB are rejected before any reservation file is written.
 Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.

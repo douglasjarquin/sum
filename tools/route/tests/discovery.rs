@@ -2812,3 +2812,82 @@ fn control_character_reservation_identity_fails_preflight_discovery_and_exact_re
         assert_eq!(result["output"], Value::Null);
     }
 }
+
+#[test]
+fn genuine_policy_success_and_refusal_pass_bounded_validation_for_both_verbs() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let codex = templates.parent().unwrap().join("bin/codex");
+    fs::write(
+        templates.join("worker.md"),
+        format!(
+            "---\ndescription: test\ncommand: '{}' '--no-daemon' '--model' 'x' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'\nsubmit: enter\n---\nbody\n",
+            codex.display()
+        ),
+    )
+    .unwrap();
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let inspect = Command::new(&lab.artifact)
+        .args(["inspect", "worker", "--templates-dir", &templates_arg])
+        .output()
+        .unwrap();
+    assert_eq!(inspect.status.code(), Some(0));
+    let facts: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    let write_policy = |name: &str, min_quality: u32| {
+        let path = lab.root.join(name);
+        fs::write(
+            &path,
+            serde_json::json!({
+                "version": 1,
+                "templates": {
+                    "worker": {
+                        "capabilities": [],
+                        "quality": 0,
+                        "approved": {
+                            "executable": facts["executable"],
+                            "env_wrapper": facts["env_wrapper"],
+                            "permission": facts["permission"],
+                            "launch_digest": facts["launch_digest"]
+                        }
+                    }
+                },
+                "roles": {"dev": {"preference": ["worker"], "min_quality": min_quality}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let success_policy = write_policy("routing-success.json", 0);
+    let refusal_policy = write_policy("routing-refusal.json", 1);
+    for command in ["select", "explain"] {
+        for (policy, expected_exit, expected_state) in [
+            (&success_policy, 0, "completed"),
+            (&refusal_policy, 3, "no-eligible"),
+        ] {
+            let mut args = vec![
+                command,
+                "--role",
+                "dev",
+                "--templates-dir",
+                &templates_arg,
+                "--policy",
+                policy,
+            ];
+            if command == "explain" {
+                args.push("--json");
+            }
+            let output = lab.invoke_output(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(expected_exit),
+                "stdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["state"], expected_state);
+            assert_eq!(result["output"]["source"], "policy");
+        }
+    }
+}
