@@ -255,7 +255,7 @@ delegate()
         self.assertTrue((output / "checksums.txt").exists())
         shutil.rmtree(output)
 
-    def test_mise_run_relative_output_uses_the_callers_directory(self):
+    def prepare_real_mise_build(self):
         # Some mise environments put the pinned real Go before the stand-in on PATH.
         # Give the disposable repository a minimal module so either implementation can build it.
         verify = self.repo / "tools" / "verify"
@@ -269,6 +269,9 @@ delegate()
         self.env["FAKE_VCS_REVISION"] = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=self.repo, env=self.git_env, check=True, capture_output=True, text=True,
         ).stdout.strip()
+
+    def test_mise_run_relative_output_uses_the_callers_directory(self):
+        self.prepare_real_mise_build()
         for name, cwd in (("root", self.repo), ("subdirectory", self.repo / "caller")):
             with self.subTest(location=name):
                 cwd.mkdir(exist_ok=True)
@@ -288,6 +291,35 @@ delegate()
                 if output != self.repo / relative:
                     self.assertFalse((self.repo / relative).exists())
                 shutil.rmtree(output)
+
+    def test_foreign_same_named_mise_task_cannot_redirect_output(self):
+        self.prepare_real_mise_build()
+        sibling = self.tmp / "sibling"
+        (sibling / "mise-tasks").mkdir(parents=True)
+        (sibling / "mise.toml").write_text("")
+        task = sibling / "mise-tasks" / SCRIPT.name
+        task.write_text("#!/bin/bash\nset -eu\ncd \"$1\"\nexec ./mise-tasks/build-sum-verify-release 1.2.3 review-out\n")
+        task.chmod(0o755)
+        output = self.repo / "review-out"
+        foreign_output = sibling / "review-out"
+        result = subprocess.run(
+            ["mise", "run", "-q", "build-sum-verify-release", "--", str(self.repo)],
+            cwd=sibling,
+            env={
+                **self.env,
+                "FAKE_OUT_DIR": str(output),
+                "MISE_TRUSTED_CONFIG_PATHS": f"{self.repo}{os.pathsep}{sibling}",
+            },
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(len(result.stdout.splitlines()), len(TARGETS), result.stdout)
+        for target in TARGETS:
+            self.assertIn(f"sum-verify-{target}: go{self.pin}", result.stdout)
+            self.assertTrue((output / f"sum-verify-{target}").exists())
+        self.assertTrue((output / "checksums.txt").exists())
+        self.assertFalse(foreign_output.exists())
 
     def test_in_tree_output_is_not_created_until_every_target_builds(self):
         out = self.repo / "dist"
