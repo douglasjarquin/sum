@@ -964,7 +964,7 @@ fn contract_json_numbers_depth_and_output_are_strictly_bounded() {
         "{stdout}"
     );
 
-    for depth in [70, 1_800, 12_000] {
+    for depth in [64, 70, 1_800, 12_000] {
         let mut deep = String::from("{\"schema\":");
         for _ in 0..depth {
             deep.push('[');
@@ -1126,4 +1126,405 @@ fn select_previous_fifo_fails_immediately_through_the_bounded_invocation() {
     assert_eq!(output.status.code(), Some(2));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["state"], "failed");
+}
+
+fn strict_launch_json(template: &str) -> Value {
+    serde_json::json!({
+        "template": template,
+        "template_revision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "executable_spec": "echo",
+        "executable": "/bin/echo",
+        "launch_executable": "/bin/echo",
+        "executable_source": "path",
+        "env_wrapper": null,
+        "harness": "echo",
+        "env_keys": [],
+        "permission": "inherited",
+        "no_daemon": false,
+        "submit": null
+    })
+}
+
+fn strict_decision_json(role: &str, outcome: &str) -> String {
+    let mut value = serde_json::json!({
+        "schema": "sum-route-decision-v1",
+        "role": role,
+        "outcome": outcome,
+        "source": if outcome == "selected" { "user-pin" } else { "none" },
+        "template": if outcome == "selected" { Value::from("worker") } else { Value::Null },
+        "requested_pin": "worker",
+        "argv_executable": null,
+        "reasons": if outcome == "selected" { serde_json::json!(["user-pin"]) } else { serde_json::json!(["machine-unverified"]) },
+        "observations": [],
+        "machine": null,
+        "project": null,
+        "context": null,
+        "require": [],
+        "min_quality": null,
+        "prefer_template": null,
+        "prefer_machine": null,
+        "effective_require": [],
+        "effective_min_quality": 0,
+        "argv_digest": null,
+        "policy_revision": null,
+        "facts_revision": null,
+        "launch": Value::Null,
+        "candidates": []
+    });
+    if outcome == "selected" {
+        value["launch"] = strict_launch_json("worker");
+    }
+    value.to_string()
+}
+
+fn install_branching_script(lab: &Lab, branches: &[(&str, String, i32)]) {
+    let contract = valid_contract_json();
+    let mut script = format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\n",
+        contract
+    );
+    for (command, output, status) in branches {
+        script.push_str(&format!(
+            "if [ \"$1\" = {command} ]; then printf '%s\\n' '{}'; exit {status}; fi\n",
+            output
+        ));
+    }
+    script.push_str("printf 'unexpected\\n'\nexit 9\n");
+    lab.install_script(&script);
+}
+
+#[test]
+fn invocation_outputs_are_bound_to_requested_operation_identity_and_schema() {
+    let lab = Lab::new();
+    install_branching_script(
+        &lab,
+        &[("select", strict_decision_json("different", "selected"), 0)],
+    );
+    let output = lab.invoke_output(&["select", "--role", "dev"]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "malformed-output");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "helper-output-schema-mismatch")
+    );
+
+    install_branching_script(
+        &lab,
+        &[(
+            "select",
+            strict_decision_json("different", "no-eligible-route"),
+            3,
+        )],
+    );
+    let output = lab.invoke_output(&["select", "--role", "dev"]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "malformed-output");
+
+    install_branching_script(
+        &lab,
+        &[("inspect", strict_launch_json("unrelated").to_string(), 0)],
+    );
+    let templates = lab.root.join("templates");
+    fs::create_dir_all(&templates).unwrap();
+    let output = lab.invoke_output(&[
+        "inspect",
+        "--templates-dir",
+        templates.to_str().unwrap(),
+        "worker",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "malformed-output");
+
+    let invalid_reservation = serde_json::json!({
+        "schema":"sum-route-reservation-v1",
+        "reservation_id":"",
+        "task_id":"task",
+        "assignment_id":"attempt",
+        "role":"dev",
+        "template":"worker",
+        "state":"nonsense"
+    })
+    .to_string();
+    install_branching_script(&lab, &[("reserve", invalid_reservation, 0)]);
+    let output = lab.invoke_output(&[
+        "reserve",
+        "--coordination-dir",
+        lab.root.join("coordination").to_str().unwrap(),
+        "--task-id",
+        "task",
+        "--assignment-id",
+        "attempt",
+        "--role",
+        "dev",
+        "--template",
+        "worker",
+        "--policy-revision",
+        "policy",
+        "--template-revision",
+        "template",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "malformed-output");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "reservation-effect-uncertain-reconcile-required")
+    );
+}
+
+#[test]
+fn check_reservations_preflight_output_is_parsed_not_trusted_by_status_alone() {
+    let lab = Lab::new();
+    install_branching_script(&lab, &[("check-reservations", "not json".to_string(), 0)]);
+    let coordination = lab.root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = lab.discover(&["--coordination-dir", coordination.to_str().unwrap()]);
+    assert_eq!(state(&result), "inaccessible-reservation");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "reservation-check-malformed-output")
+    );
+}
+
+#[test]
+fn artifact_replacement_after_contract_is_detected_and_invoke_never_executes_it() {
+    let lab = Lab::new();
+    let marker = lab.root.join("replacement-ran");
+    let replacement = lab.root.join("replacement.sh");
+    fs::write(
+        &replacement,
+        format!("#!/bin/sh\nprintf x > '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let contract = valid_contract_json();
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then cp '{}' \"$0.tmp\"; chmod 755 \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; printf '%s\\n' '{}'; exit 0; fi\nprintf 'unexpected\\n'\n",
+        replacement.display(), contract
+    ));
+    let output = lab.invoke_output(&["select", "--role", "dev"]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "incompatible");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "artifact-changed-during-verification")
+    );
+    assert!(!marker.exists(), "the replacement artifact was executed");
+}
+
+#[test]
+fn zero_timeout_is_a_clean_usage_error_and_oversized_decimals_fail_closed() {
+    let lab = Lab::new();
+    let output = lab.discover_output_with_env(&["--timeout-ms", "0"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--timeout-ms"), "{stderr}");
+    assert!(!stderr.contains("Traceback"), "{stderr}");
+
+    let contract = valid_contract_json().replace(
+        "\"source_digest_algorithm\"",
+        "\"future\":1e999999999999999999999,\"source_digest_algorithm\"",
+    );
+    install_branching_script(&lab, &[]);
+    lab.install_script(&format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", contract));
+    let output = lab.discover_output_with_env(&[], &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state(&result), "malformed-output");
+}
+
+#[test]
+fn valid_reservation_receipt_and_filtered_read_pass_strict_invocation_validation() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let coordination = lab.root.join("coordination");
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+    let output = lab.invoke_output(&[
+        "reserve",
+        "--coordination-dir",
+        &coordination_arg,
+        "--task-id",
+        "task",
+        "--assignment-id",
+        "attempt",
+        "--role",
+        "dev",
+        "--template",
+        "worker",
+        "--policy-revision",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--template-revision",
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "completed");
+    let id = result["output"]["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let output = lab.invoke_output(&[
+        "reservations",
+        "--coordination-dir",
+        &coordination_arg,
+        "--reservation-id",
+        &id,
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "completed");
+    assert_eq!(result["output"].as_array().unwrap().len(), 1);
+    assert_eq!(result["output"][0]["reservation_id"], id);
+}
+
+fn valid_reservation_json_with_padding(padding: usize) -> String {
+    let mut value = serde_json::json!({
+        "schema":"sum-route-reservation-v1",
+        "reservation_id":"rsv_valid",
+        "task_id":"task",
+        "assignment_id":"attempt",
+        "role":"dev",
+        "template":"worker",
+        "pool_key":"pool",
+        "pool_keys":["pool"],
+        "policy_revision":"policy",
+        "template_revision":"template",
+        "state":"reserved",
+        "estimate":null,
+        "repository":null,
+        "checkout":null,
+        "limits":{"total":null,"per_repository":null,"per_pool":null,"per_checkout":null},
+        "created_at":"2026-01-01T00:00:00Z",
+        "updated_at":"2026-01-01T00:00:00Z"
+    });
+    if padding > 0 {
+        value["future_padding"] = Value::from("x".repeat(padding));
+    }
+    value.to_string()
+}
+
+fn reserve_invocation_args(lab: &Lab) -> Vec<String> {
+    [
+        "reserve",
+        "--coordination-dir",
+        lab.root.join("coordination").to_str().unwrap(),
+        "--task-id",
+        "task",
+        "--assignment-id",
+        "attempt",
+        "--role",
+        "dev",
+        "--template",
+        "worker",
+        "--policy-revision",
+        "policy",
+        "--template-revision",
+        "template",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+#[test]
+fn mutating_output_loss_and_envelope_fallback_carry_uncertain_effect_evidence() {
+    let lab = Lab::new();
+    let oversized = valid_reservation_json_with_padding(70_000);
+    install_branching_script(&lab, &[("reserve", oversized, 0)]);
+    let args = reserve_invocation_args(&lab);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = lab.invoke_output(&refs);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "malformed-output");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "helper-output-oversized")
+    );
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "reservation-effect-uncertain-reconcile-required")
+    );
+
+    let base = valid_reservation_json_with_padding(0).len();
+    let receipt = valid_reservation_json_with_padding(65_400 - base);
+    assert!(
+        receipt.len() < 65_536,
+        "receipt fixture must pass the input byte bound"
+    );
+    install_branching_script(&lab, &[("reserve", receipt, 0)]);
+    let output = lab.invoke_output(&refs);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output.stdout.len() <= 65_536,
+        "fallback envelope exceeded the byte bound"
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["schema"], "sum-route-invocation-v1");
+    assert_eq!(result["state"], "malformed-output");
+    assert_eq!(result["output"], Value::Null);
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "json-output-oversized-or-unserializable")
+    );
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "reservation-effect-uncertain-reconcile-required")
+    );
+}
+
+#[test]
+fn utf16_contract_bytes_are_rejected_as_wire_format_not_decoded_as_json() {
+    let lab = Lab::new();
+    let encoder = lab.root.join("utf16-contract.py");
+    let contract = valid_contract_json();
+    fs::write(
+        &encoder,
+        format!(
+            "import sys\nsys.stdout.buffer.write('{}'.encode('utf-16'))\n",
+            contract
+        ),
+    )
+    .unwrap();
+    lab.install_script(&format!("#!/bin/sh\npython3 '{}'\n", encoder.display()));
+    let output = lab.discover_output_with_env(&[], &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Traceback"));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state(&result), "malformed-output");
 }

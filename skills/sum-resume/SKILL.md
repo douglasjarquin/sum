@@ -129,6 +129,7 @@ Reconcile what actually exists before launching or sending anything:
 - An uncertain launch, push, publication, or send may have succeeded; inspect native state, Git refs, publication receipts, output, and reports instead of blind duplication.
 - An absent, incompatible, failed, timed-out, malformed, or inaccessible `sum-route` response is helper unavailability under [the routing fallback contract](../../docs/routing.md#helper-states-and-usable-fallback), never evidence that no worker exists or that an admission can be released.
 - When a compatible helper is needed to inspect routing or admission state during resume, use the same bounded canonical invocation contract in [template routing](../../docs/routing.md#bounded-helper-invocation); never resolve or invoke another `sum-route` path.
+  Query one exact attempt with `reservations --reservation-id`, or use deterministic `--after`/`--limit` paging for a larger store, rather than depending on an unbounded aggregate response.
   Reconcile the actual reservation files, terminal, report, and remote effects before capacity accounting or retry.
 - A message wake may precede actual incoming input; wait for the input rather than scraping it from the wait result.
 - A timeout, busy/blocked status, or returned shell is not success or a reason to force input through a dialog.

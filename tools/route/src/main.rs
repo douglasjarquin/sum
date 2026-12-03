@@ -28,7 +28,7 @@ usage:
   sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [limits]
   sum-route release --coordination-dir DIR --reservation-id ID
   sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
-  sum-route reservations --coordination-dir DIR
+  sum-route reservations --coordination-dir DIR [--reservation-id ID | --task-id ID | --assignment-id ID | --state STATE] [--limit N] [--after ID]
   sum-route check-reservations --coordination-dir DIR
 
 options:
@@ -356,6 +356,15 @@ fn run(args: Args) -> Result<ExitCode, String> {
     })
 }
 
+fn reservation_state_name(reservation: &sum_route::admission::Reservation) -> &'static str {
+    match reservation.state {
+        sum_route::admission::ReservationState::Reserved => "reserved",
+        sum_route::admission::ReservationState::Active => "active",
+        sum_route::admission::ReservationState::Uncertain => "uncertain",
+        sum_route::admission::ReservationState::Released => "released",
+    }
+}
+
 fn admission_options(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut options = BTreeMap::new();
     let mut index = 0;
@@ -451,7 +460,19 @@ fn validate_admission_keys(
             .copied()
             .chain(["--reservation-id", "--evidence"])
             .collect(),
-        "reservations" | "check-reservations" => common.to_vec(),
+        "reservations" => common
+            .iter()
+            .copied()
+            .chain([
+                "--reservation-id",
+                "--task-id",
+                "--assignment-id",
+                "--state",
+                "--limit",
+                "--after",
+            ])
+            .collect(),
+        "check-reservations" => common.to_vec(),
         _ => return Err(format!("unknown command {command}")),
     };
     for key in options.keys() {
@@ -500,7 +521,11 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
         println!("{}", serde_json::json!({"state": "compatible"}));
         return Ok(ExitCode::SUCCESS);
     }
-    let store = admission_store(&options)?;
+    let store = if command == "reservations" {
+        Store::open_read_only(required(&options, "--coordination-dir")?)?
+    } else {
+        admission_store(&options)?
+    };
     let result = match command.as_str() {
         "reserve" => {
             let estimate = match (
@@ -555,7 +580,33 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
         )?)
         .expect("reservation serializes"),
         "reservations" => {
-            serde_json::to_value(store.reservations()?).expect("reservations serialize")
+            let mut records = store.reservations_read_only()?;
+            if let Some(id) = options.get("--reservation-id") {
+                records.retain(|record| &record.reservation_id == id);
+            }
+            if let Some(task_id) = options.get("--task-id") {
+                records.retain(|record| &record.task_id == task_id);
+            }
+            if let Some(assignment_id) = options.get("--assignment-id") {
+                records.retain(|record| &record.assignment_id == assignment_id);
+            }
+            if let Some(state) = options.get("--state") {
+                if !matches!(
+                    state.as_str(),
+                    "reserved" | "active" | "settled" | "failed" | "released" | "uncertain"
+                ) {
+                    return Err("invalid --state".into());
+                }
+                records.retain(|record| reservation_state_name(record) == state);
+            }
+            if let Some(after) = options.get("--after") {
+                records.retain(|record| &record.reservation_id > after);
+            }
+            if let Some(limit) = options.get("--limit") {
+                let limit: usize = limit.parse().map_err(|_| "invalid --limit".to_string())?;
+                records.truncate(limit);
+            }
+            serde_json::to_value(records).expect("reservations serialize")
         }
         _ => return Err(format!("unknown command {command}")),
     };

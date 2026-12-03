@@ -630,3 +630,162 @@ fn multi_key_pool_occupancy_is_counted_independently_per_key() {
     assert!(third_a.2.contains("pool-limit-full"), "{third_a:?}");
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn read_only_reservations_creates_nothing_and_fifo_child_never_blocks() {
+    let (root, _dir) = lab();
+    let absent = root.join("absent-coordination");
+    let args = vec![
+        "reservations".into(),
+        "--coordination-dir".into(),
+        absent.to_string_lossy().into_owned(),
+    ];
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!([])
+    );
+    assert!(!absent.exists());
+
+    let coordination = root.join("empty-coordination");
+    fs::create_dir(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    let args = vec![
+        "reservations".into(),
+        "--coordination-dir".into(),
+        coordination.to_string_lossy().into_owned(),
+    ];
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!([])
+    );
+    assert!(!coordination.join("reservations").exists());
+    assert!(!coordination.join("lock").exists());
+
+    assert!(
+        Command::new("mkfifo")
+            .arg(coordination.join("reservations"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = run_bounded(&args, 3_000);
+    assert_eq!(result.0, 2);
+    assert!(
+        result.2.contains("cannot inspect reservations directory"),
+        "{}",
+        result.2
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn reservation_query_filters_limit_and_cursor_are_authoritative_and_bounded() {
+    let (root, dir) = lab();
+    for (assignment, key) in [("one", "A"), ("two", "B")] {
+        let result = run(&pool_only_args(&dir, assignment, &[key]));
+        assert_eq!(result.0, 0, "{}: {}", assignment, result.2);
+    }
+    let base = vec![
+        "reservations".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+    ];
+    let all = run(&base);
+    assert_eq!(all.0, 0, "{}", all.2);
+    let records = serde_json::from_str::<serde_json::Value>(&all.1).unwrap();
+    let first = records[0]["reservation_id"].as_str().unwrap().to_string();
+    let second = records[1]["reservation_id"].as_str().unwrap().to_string();
+
+    let mut query = base.clone();
+    query.extend(["--reservation-id".into(), first.clone()]);
+    let result = run(&query);
+    let filtered = serde_json::from_str::<serde_json::Value>(&result.1).unwrap();
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["reservation_id"], first);
+
+    let mut query = base.clone();
+    query.extend(["--task-id".into(), "one".into()]);
+    let result = run(&query);
+    let filtered = serde_json::from_str::<serde_json::Value>(&result.1).unwrap();
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["task_id"], "one");
+
+    let mut query = base.clone();
+    query.extend([
+        "--state".into(),
+        "reserved".into(),
+        "--limit".into(),
+        "1".into(),
+    ]);
+    let result = run(&query);
+    let filtered = serde_json::from_str::<serde_json::Value>(&result.1).unwrap();
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["reservation_id"], first);
+
+    let mut query = base.clone();
+    query.extend([
+        "--after".into(),
+        first.clone(),
+        "--limit".into(),
+        "10".into(),
+    ]);
+    let result = run(&query);
+    let filtered = serde_json::from_str::<serde_json::Value>(&result.1).unwrap();
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["reservation_id"], second);
+
+    let mut query = base.clone();
+    query.extend(["--state".into(), "settled".into()]);
+    let result = run(&query);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&result.1).unwrap(),
+        serde_json::json!([])
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn oversized_reservation_record_is_rejected_before_any_record_is_written() {
+    let (_root, dir) = lab();
+    let keys: Vec<String> = (0..145)
+        .map(|index| format!("{:03}-{}", index, "x".repeat(497)))
+        .collect();
+    let mut args = vec![
+        "reserve".to_string(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "oversize".into(),
+        "--assignment-id".into(),
+        "oversize".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+    ];
+    for key in &keys {
+        args.push("--pool-key".into());
+        args.push(key.clone());
+    }
+    let result = run(&args);
+    assert_eq!(result.0, 2);
+    assert!(
+        result.2.contains("reservation-record-oversized"),
+        "{}",
+        result.2
+    );
+    let records = fs::read_dir(dir.join("reservations"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|x| x.to_str()) == Some("json"))
+        .count();
+    assert_eq!(records, 0, "oversized admission left an orphan record");
+}

@@ -45,6 +45,7 @@ Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-ver
 | Website | `aube -C web install --frozen-lockfile`, `aube -C web run check`, `aube -C web run test:unit`, `aube -C web run build`, route assertions | Dependency lock, Astro/type checks, URL helper tests, static routes under /sum/ |
 | Bounded judgments | `cargo test --manifest-path tools/judge/Cargo.toml` when Cargo is available, otherwise a documented skip | Optional typed judgment contract, loopback Jev adapter behavior, application guards, redaction, deadlines, cancellation, and fallback without live TypeSafe access |
 
+The optional `tools/route/discover.py` probe tests in the routing-helper lane require Python 3.11 or newer on `PATH` (or `SUM_ROUTE_PYTHON`); `mise run test` supplies the repository's pinned Python automatically, while standalone Cargo invocation needs that interpreter already available.
 `mise run lint` checks formatting and vets the `sum-verify` module and the standalone Go test module; when Cargo, rustfmt, or clippy is available it also checks the optional Rust helpers.
 `mise run test` runs retained Go/Python suites for iteration and runs the routing-helper and bounded-judgment tests when Cargo is available.
 `mise run web:test` runs website unit and Playwright E2E checks; `mise run web:deps` installs its optional Chromium browser once.

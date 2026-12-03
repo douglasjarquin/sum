@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import os
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from pathlib import Path
 import re
 import selectors
@@ -148,7 +148,10 @@ def reject_non_finite_constant(_value):
 
 
 def strict_float(raw):
-    value = Decimal(raw)
+    try:
+        value = Decimal(raw)
+    except DecimalException as error:
+        raise ValueError("unsupported JSON number") from error
     if not value.is_finite():
         raise ValueError("non-finite JSON number")
     return value
@@ -180,9 +183,16 @@ def check_json_depth(data, maximum=MAX_JSON_DEPTH):
 def parse_json(data):
     if len(data) > MAX_CONTRACT_BYTES:
         raise ValueError("JSON input exceeds the discovery byte bound")
-    check_json_depth(data)
+    # Helper output is UTF-8 JSON. Python's bytes decoder otherwise silently
+    # accepts UTF-16/32, whose NUL bytes would bypass the raw structural scan.
+    text = data.decode("utf-8", "strict")
+    if text.startswith("\ufeff"):
+        raise UnicodeDecodeError("utf-8", data, 0, 1, "byte-order mark is not part of the wire format")
+    # One enclosing discovery/invocation level is added before emission, so
+    # accepted helper payloads must leave room for that frame within depth 64.
+    check_json_depth(data, MAX_JSON_DEPTH - 1)
     return json.loads(
-        data,
+        text,
         object_pairs_hook=reject_duplicate_keys,
         parse_constant=reject_non_finite_constant,
         parse_float=strict_float,
@@ -228,21 +238,63 @@ def strict_json_dumps(value):
     raise ValueError(f"unsupported JSON value type {type(value).__name__}")
 
 
-def emit_result(result):
+def json_depth(value):
+    if type(value) is list:
+        return 1 + max((json_depth(item) for item in value), default=0)
+    if type(value) is dict:
+        return 1 + max((json_depth(item) for item in value.values()), default=0)
+    return 0
+
+
+def invocation_fallback(result, diagnostic):
+    return {
+        "schema": INVOCATION_SCHEMA,
+        "state": "malformed-output",
+        "available": bool(result.get("available")),
+        "artifact": result.get("artifact"),
+        "exit_code": result.get("exit_code"),
+        "output": None,
+        "diagnostics": [diagnostic],
+    }
+
+
+def emit_result(result, mutation_uncertain=False):
+    """Emit one UTF-8 frame whose newline-inclusive bytes and depth are bounded.
+
+    Return False when the requested result could not be represented and a
+    malformed-output fallback was emitted instead.
+    """
     try:
         output = strict_json_dumps(result).encode("utf-8")
+        representable = bool(output) and json_depth(result) <= MAX_JSON_DEPTH
     except (ValueError, TypeError, RecursionError, MemoryError):
         output = b""
-    if len(output) > MAX_CONTRACT_BYTES or not output:
-        fallback = {
-            "schema": result.get("schema", DISCOVERY_SCHEMA),
-            "state": "malformed-output",
-            "available": False,
-            "artifact": result.get("artifact"),
-            "diagnostics": ["json-output-oversized-or-unserializable"],
-        }
+        representable = False
+    if not representable or len(output) + 1 > MAX_CONTRACT_BYTES:
+        diagnostic = "json-output-oversized-or-unserializable"
+        if result.get("schema") == INVOCATION_SCHEMA:
+            fallback = invocation_fallback(result, diagnostic)
+            if mutation_uncertain:
+                fallback["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
+        else:
+            fallback = {
+                "schema": result.get("schema", DISCOVERY_SCHEMA),
+                "state": "malformed-output",
+                "available": False,
+                "artifact": result.get("artifact"),
+                "diagnostics": [diagnostic],
+            }
         output = strict_json_dumps(fallback).encode("utf-8")
-    print(output.decode("utf-8"))
+        if len(output) + 1 > MAX_CONTRACT_BYTES or json_depth(fallback) > MAX_JSON_DEPTH:
+            # Path lengths on supported platforms are far below this bound; if a
+            # future hostile path ever violates it, drop the path rather than
+            # emitting an unbounded frame.
+            fallback["artifact"] = None
+            output = strict_json_dumps(fallback).encode("utf-8")
+        sys.stdout.write(output.decode("utf-8") + "\n")
+        return False
+    sys.stdout.write(output.decode("utf-8") + "\n")
+    return True
 
 
 def kill_process_group(process):
@@ -483,6 +535,51 @@ def canonical_artifact(checkout):
     return canonical, "present", None
 
 
+def artifact_identity(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise UsageError(f"canonical artifact cannot be opened safely: {error}") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise UsageError("canonical artifact is not a regular file")
+        if not (info.st_mode & 0o111):
+            raise UsageError("canonical artifact is not executable")
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return {
+            "dev": info.st_dev,
+            "ino": info.st_ino,
+            "size": info.st_size,
+            "mtime_ns": info.st_mtime_ns,
+            "sha256": digest.hexdigest(),
+        }
+    finally:
+        os.close(fd)
+
+
+def artifact_changed(path, expected):
+    try:
+        return artifact_identity(path) != expected
+    except UsageError:
+        return True
+
+
+def verify_artifact_unchanged(path, expected):
+    if artifact_changed(path, expected):
+        raise SourceUnsupportedError("artifact-changed-during-verification")
+
+
 def contract_valid(contract):
     if type(contract) is not dict:
         return "contract-root-malformed"
@@ -554,6 +651,12 @@ def reservation_compatibility(artifact, coordination, timeout_ms):
     if completed["output_limited"]:
         return "incompatible", ["reservation-check-output-oversized"]
     if completed["exit_code"] == 0:
+        try:
+            output = parse_json(completed["stdout"])
+        except (ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError):
+            return "incompatible", ["reservation-check-malformed-output"]
+        if not valid_check_reservations_output(output):
+            return "incompatible", ["reservation-check-malformed-output"]
         return "compatible", []
     return "incompatible", [classify_reservation_error(completed["stderr"])]
 
@@ -581,20 +684,32 @@ def probe(args):
     result["target"] = str(target)
     result["sum_checkout"] = str(checkout)
     result["routing_policy"] = args.routing_policy
+    identity = None
     if not args.routing_policy:
         result["state"] = "explicitly-disabled"
         result["diagnostics"] = ["routing-policy-not-configured"]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     if artifact_state == "absent":
         result["state"] = "absent"
         result["diagnostics"] = [artifact_diagnostic]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     if artifact_state == "unsafe":
         result["state"] = "incompatible"
         result["diagnostics"] = [artifact_diagnostic]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
+
+    try:
+        identity = artifact_identity(artifact)
+    except UsageError as error:
+        result["state"] = "incompatible"
+        result["diagnostics"] = [f"canonical-artifact-uninspectable:{type(error).__name__}"]
+        return result, artifact, checkout, None
 
     completed = run_bounded([str(artifact), "contract"], args.timeout_ms)
+    if artifact_changed(artifact, identity):
+        result["state"] = "incompatible"
+        result["diagnostics"] = ["artifact-changed-during-verification"]
+        return result, artifact, checkout, None
     result["helper"] = {
         "exit_code": completed["exit_code"],
         "elapsed_ms": completed["elapsed_ms"],
@@ -603,41 +718,46 @@ def probe(args):
     if completed["timed_out"]:
         result["state"] = "timed-out"
         result["diagnostics"] = ["contract-probe-timed-out"]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     if completed["output_limited"] or len(completed["stdout"]) > MAX_CONTRACT_BYTES:
         result["state"] = "malformed-output"
         result["diagnostics"] = ["contract-output-oversized"]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     if completed["exit_code"] != 0:
         result["state"] = "failed"
         result["diagnostics"] = ["contract-probe-nonzero-exit"]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     try:
         contract = parse_json(completed["stdout"])
     except (ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError) as error:
         result["state"] = "malformed-output"
         result["diagnostics"] = [f"contract-json-malformed:{type(error).__name__}"]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     result["contract"] = contract
     invalid = contract_valid(contract)
     if invalid:
         result["state"] = "malformed-output" if invalid.endswith("-malformed") else "incompatible"
         result["diagnostics"] = [invalid]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     if contract["package_version"] != package_version:
         result["state"] = "incompatible"
         result["diagnostics"] = ["contract-package-version-mismatch"]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     try:
         digest = source_digest(checkout)
     except (SourceUnsupportedError, OSError) as error:
         result["state"] = "incompatible"
         result["diagnostics"] = [f"sum-checkout-unsupported-source:{type(error).__name__}"]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
     if contract["source_digest"] != digest:
         result["state"] = "incompatible"
         result["diagnostics"] = ["contract-source-digest-mismatch"]
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
+
+    if artifact_changed(artifact, identity):
+        result["state"] = "incompatible"
+        result["diagnostics"] = ["artifact-changed-during-verification"]
+        return result, artifact, checkout, None
 
     reservation_state = "not-requested"
     reservation_diagnostics = []
@@ -649,53 +769,294 @@ def probe(args):
     if reservation_state == "incompatible":
         result["state"] = "inaccessible-reservation"
         result["diagnostics"] = reservation_diagnostics
-        return result, artifact, checkout
+        return result, artifact, checkout, identity
+    if artifact_changed(artifact, identity):
+        result["state"] = "incompatible"
+        result["diagnostics"] = ["artifact-changed-during-verification"]
+        return result, artifact, checkout, None
     result["state"] = "available"
     result["available"] = True
     result["diagnostics"] = []
-    return result, artifact, checkout
+    return result, artifact, checkout, identity
 
 
 def strings_only(value):
     return type(value) is list and all(type(item) is str for item in value)
 
 
-def valid_reservation_output(value):
+def nonempty_string(value):
+    return type(value) is str and bool(value) and "\x00" not in value
+
+
+def absolute_path_string(value):
+    return nonempty_string(value) and value.startswith("/") and "\x00" not in value
+
+
+def option_value(argv, name):
+    for index in range(len(argv) - 2, -1, -1):
+        if argv[index] == name:
+            return argv[index + 1]
+    return None
+
+
+def valid_digest_string(value):
+    return type(value) is str and bool(DIGEST_RE.fullmatch(value))
+
+
+def valid_permission(value):
+    return nonempty_string(value) and len(value) <= 256
+
+
+def valid_env_wrapper(value):
+    return value is None or nonempty_string(value)
+
+
+def valid_launch_facts(launch, template=None):
+    if type(launch) is not dict:
+        return False
+    if not nonempty_string(launch.get("template")):
+        return False
+    if template is not None and launch.get("template") != template:
+        return False
+    if not valid_digest_string(launch.get("template_revision")):
+        return False
+    if not valid_digest_string(launch.get("launch_digest")):
+        return False
+    if not absolute_path_string(launch.get("executable")):
+        return False
+    if not nonempty_string(launch.get("executable_spec")):
+        return False
+    if launch.get("executable_source") not in {"absolute", "path"}:
+        return False
+    if not valid_env_wrapper(launch.get("env_wrapper")):
+        return False
+    if launch.get("env_wrapper") is not None and not absolute_path_string(launch.get("env_wrapper")):
+        return False
+    if launch.get("launch_executable") is not None and not nonempty_string(launch.get("launch_executable")):
+        return False
+    if not nonempty_string(launch.get("harness")):
+        return False
+    if not strings_only(launch.get("env_keys")):
+        return False
+    if not valid_permission(launch.get("permission")):
+        return False
+    if type(launch.get("no_daemon")) is not bool:
+        return False
+    if launch.get("submit") is not None and type(launch.get("submit")) is not str:
+        return False
+    return True
+
+
+def valid_candidate(value):
     return (
         type(value) is dict
-        and value.get("schema") == RESERVATION_SCHEMA
-        and type(value.get("reservation_id")) is str
-        and type(value.get("state")) is str
+        and nonempty_string(value.get("template"))
+        and type(value.get("preference")) is int
+        and type(value.get("eligible")) is bool
+        and value.get("quota") in {"available", "low", "exhausted", "unknown"}
+        and strings_only(value.get("reasons"))
     )
+
+
+def optional_string(value):
+    return value is None or type(value) is str
+
+
+def optional_digest(value):
+    return value is None or valid_digest_string(value)
+
+
+def optional_nonnegative_int(value):
+    return value is None or (type(value) is int and value >= 0)
+
+
+def valid_decision_output(command, argv, output, exit_code):
+    if type(output) is not dict or output.get("schema") != DECISION_SCHEMA:
+        return False
+    requested_role = option_value(argv, "--role")
+    if not requested_role or output.get("role") != requested_role:
+        return False
+    if output.get("outcome") not in {"selected", "no-eligible-route"}:
+        return False
+    if output.get("source") not in {"user-pin", "helpers-pin", "policy", "none"}:
+        return False
+    if not all(optional_string(output.get(key)) for key in ("template", "requested_pin", "argv_executable", "machine", "project", "context", "prefer_template", "prefer_machine")):
+        return False
+    if not optional_digest(output.get("argv_digest")):
+        return False
+    if not optional_digest(output.get("policy_revision")) or not optional_digest(output.get("facts_revision")):
+        return False
+    if not strings_only(output.get("require")) or not strings_only(output.get("effective_require")):
+        return False
+    if not optional_nonnegative_int(output.get("min_quality")) or type(output.get("effective_min_quality")) is not int or output["effective_min_quality"] < 0:
+        return False
+    if output.get("launch") is not None and type(output.get("launch")) is not dict:
+        return False
+    if not strings_only(output.get("reasons")) or not strings_only(output.get("observations")):
+        return False
+    if type(output.get("candidates")) is not list or not all(valid_candidate(item) for item in output["candidates"]):
+        return False
+    if exit_code == 3:
+        return output.get("outcome") == "no-eligible-route" and bool(output["reasons"])
+    if exit_code != 0 or output.get("outcome") != "selected":
+        return False
+    if output.get("source") == "none":
+        return False
+    launch = output.get("launch")
+    named_template = nonempty_string(output.get("template"))
+    fixed_argv = nonempty_string(output.get("argv_executable")) or valid_digest_string(output.get("argv_digest"))
+    if named_template == fixed_argv:
+        return False
+    if named_template:
+        return valid_launch_facts(launch, output["template"])
+    return (
+        nonempty_string(output.get("argv_executable"))
+        and valid_digest_string(output.get("argv_digest"))
+        and valid_launch_facts(launch)
+    )
+
+
+def valid_inspect_output(argv, output):
+    if type(output) is not dict:
+        return False
+    positional = []
+    index = 1
+    end_of_options = False
+    while index < len(argv):
+        item = argv[index]
+        if not end_of_options and item == "--":
+            end_of_options = True
+        elif not end_of_options and item == "--templates-dir":
+            index += 1
+        elif end_of_options or not item.startswith("--"):
+            positional.append(item)
+        index += 1
+    template = positional[-1] if positional else None
+    if not template or output.get("template") != template:
+        return False
+    return valid_launch_facts(output, template)
+
+
+def valid_reservation_state(value):
+    return value in {"reserved", "active", "settled", "failed", "released", "uncertain"}
+
+
+def valid_json_amount(value):
+    if type(value) is int:
+        return value >= 0
+    if type(value) is float:
+        return math.isfinite(value) and value >= 0
+    if type(value) is Decimal:
+        return value.is_finite() and value >= 0
+    return False
+
+
+def valid_estimate(value):
+    return (
+        value is None
+        or (
+            type(value) is dict
+            and valid_json_amount(value.get("amount"))
+            and nonempty_string(value.get("unit"))
+            and len(value["unit"]) <= 64
+        )
+    )
+
+
+def valid_limits(value):
+    return type(value) is dict and all(
+        optional_nonnegative_int(value.get(key))
+        for key in ("total", "per_repository", "per_pool", "per_checkout")
+    )
+
+
+def valid_reservation_output(value):
+    if type(value) is not dict:
+        return False
+    reservation_id = value.get("reservation_id")
+    return (
+        value.get("schema") == RESERVATION_SCHEMA
+        and nonempty_string(reservation_id)
+        and len(reservation_id) <= 128
+        and all(c.isascii() and (c.isalnum() or c in "_-") for c in reservation_id)
+        and valid_reservation_state(value.get("state"))
+        and nonempty_string(value.get("task_id"))
+        and nonempty_string(value.get("assignment_id"))
+        and nonempty_string(value.get("role"))
+        and nonempty_string(value.get("template"))
+        and type(value.get("pool_key")) is str
+        and strings_only(value.get("pool_keys"))
+        and all(nonempty_string(item) for item in value["pool_keys"])
+        and nonempty_string(value.get("policy_revision"))
+        and nonempty_string(value.get("template_revision"))
+        and valid_estimate(value.get("estimate"))
+        and optional_string(value.get("repository"))
+        and optional_string(value.get("checkout"))
+        and valid_limits(value.get("limits"))
+        and nonempty_string(value.get("created_at"))
+        and nonempty_string(value.get("updated_at"))
+    )
+
+
+def valid_check_reservations_output(output):
+    return type(output) is dict and output.get("state") == "compatible"
 
 
 def validate_invocation_output(command, argv, output, exit_code):
     if command in {"reserve", "commit", "release", "reconcile"}:
-        return valid_reservation_output(output)
+        if not valid_reservation_output(output):
+            return False
+        expected_state = {"reserve": "reserved", "commit": "active", "release": "released"}.get(command)
+        if expected_state is not None and output.get("state") != expected_state:
+            return False
+        requested = option_value(argv, "--reservation-id")
+        if command != "reserve" and requested is not None and output.get("reservation_id") != requested:
+            return False
+        if command == "reserve":
+            for flag, key in (
+                ("--task-id", "task_id"),
+                ("--assignment-id", "assignment_id"),
+                ("--role", "role"),
+                ("--template", "template"),
+                ("--policy-revision", "policy_revision"),
+                ("--template-revision", "template_revision"),
+            ):
+                requested_value = option_value(argv, flag)
+                if requested_value is not None and output.get(key) != requested_value:
+                    return False
+        return True
     if command == "reservations":
-        return type(output) is list and all(valid_reservation_output(item) for item in output)
+        if type(output) is not list or not all(valid_reservation_output(item) for item in output):
+            return False
+        for flag, key in (
+            ("--reservation-id", "reservation_id"),
+            ("--task-id", "task_id"),
+            ("--assignment-id", "assignment_id"),
+            ("--state", "state"),
+        ):
+            requested_value = option_value(argv, flag)
+            if requested_value is not None and any(item.get(key) != requested_value for item in output):
+                return False
+        after = option_value(argv, "--after")
+        if after is not None and any(item["reservation_id"] <= after for item in output):
+            return False
+        limit = option_value(argv, "--limit")
+        if limit is not None:
+            try:
+                if len(output) > int(limit):
+                    return False
+            except ValueError:
+                return False
+        ids = [item["reservation_id"] for item in output]
+        return ids == sorted(ids)
     if command == "check-reservations":
-        return type(output) is dict and output.get("state") == "compatible"
+        return valid_check_reservations_output(output)
     if command == "inspect":
-        return (
-            type(output) is dict
-            and type(output.get("template")) is str
-            and type(output.get("template_revision")) is str
-            and type(output.get("launch_digest")) is str
-        )
+        return valid_inspect_output(argv, output)
     if command in {"explain", "select"}:
         if "--json" not in argv and command == "explain":
             return False
-        if type(output) is not dict or output.get("schema") != DECISION_SCHEMA:
-            return False
-        if type(output.get("role")) is not str or type(output.get("outcome")) is not str:
-            return False
-        if not strings_only(output.get("reasons")) or not strings_only(output.get("observations")):
-            return False
-        if exit_code == 0:
-            return output.get("outcome") == "selected"
-        if exit_code == 3:
-            return output.get("outcome") == "no-eligible-route"
+        return valid_decision_output(command, argv, output, exit_code)
     return type(output) is dict
 
 
@@ -711,7 +1072,16 @@ def invocation_fallback_state(discovery):
     }
 
 
-def invoke(args, artifact, discovery):
+def mutating(command):
+    return command in {"reserve", "commit", "release", "reconcile"}
+
+
+def add_uncertainty(result, command):
+    if mutating(command) and "reservation-effect-uncertain-reconcile-required" not in result["diagnostics"]:
+        result["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
+
+
+def invoke(args, artifact, discovery, identity):
     argv = list(args.invoke_args)
     command = argv[0] if argv else ""
     allowed = {
@@ -728,30 +1098,43 @@ def invoke(args, artifact, discovery):
     if command not in allowed:
         raise UsageError("--invoke needs an inspect, explain, select, or admission subcommand")
     if not discovery["available"]:
-        return invocation_fallback_state(discovery), 0
-    completed = run_bounded([str(artifact)] + argv, args.timeout_ms)
+        status = 2 if "artifact-changed-during-verification" in discovery["diagnostics"] else 0
+        return invocation_fallback_state(discovery), status
     result = {
         "schema": INVOCATION_SCHEMA,
         "state": "failed",
         "available": True,
         "artifact": str(artifact),
-        "exit_code": completed["exit_code"],
+        "exit_code": None,
         "output": None,
         "diagnostics": [],
     }
+    if identity is None or artifact_changed(artifact, identity):
+        result["state"] = "incompatible"
+        result["diagnostics"] = ["artifact-changed-during-verification"]
+        return result, 2
+    completed = run_bounded([str(artifact)] + argv, args.timeout_ms)
+    result["exit_code"] = completed["exit_code"]
+    changed_after_spawn = artifact_changed(artifact, identity)
+    if changed_after_spawn:
+        result["state"] = "incompatible"
+        result["diagnostics"] = ["artifact-changed-during-verification"]
+        add_uncertainty(result, command)
+        return result, 2
     if completed["timed_out"]:
         result["state"] = "timed-out"
         result["diagnostics"] = ["helper-invocation-timed-out"]
-        if command in {"reserve", "commit", "release", "reconcile"}:
-            result["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
+        add_uncertainty(result, command)
         return result, 2
     if completed["exit_code"] is None:
         result["state"] = "failed"
         result["diagnostics"] = ["helper-invocation-spawn-failed"]
+        add_uncertainty(result, command)
         return result, 2
     if completed["output_limited"] or len(completed["stdout"]) > MAX_CONTRACT_BYTES:
         result["state"] = "malformed-output"
         result["diagnostics"] = ["helper-output-oversized"]
+        add_uncertainty(result, command)
         return result, 2
     structured_status = completed["exit_code"] == 0 or (
         command in {"explain", "select"} and completed["exit_code"] == 3
@@ -759,16 +1142,19 @@ def invoke(args, artifact, discovery):
     if not structured_status:
         stderr = completed["stderr"].decode("utf-8", "replace").strip()
         result["diagnostics"] = ["helper-invocation-failed" + (f":{stderr[:160]}" if stderr else "")]
+        add_uncertainty(result, command)
         return result, 2
     try:
         output = parse_json(completed["stdout"])
     except (ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError) as error:
         result["state"] = "malformed-output"
         result["diagnostics"] = [f"helper-json-malformed:{type(error).__name__}"]
+        add_uncertainty(result, command)
         return result, 2
     if not validate_invocation_output(command, argv, output, completed["exit_code"]):
         result["state"] = "malformed-output"
         result["diagnostics"] = ["helper-output-schema-mismatch"]
+        add_uncertainty(result, command)
         return result, 2
     result["output"] = output
     if completed["exit_code"] == 0:
@@ -780,6 +1166,7 @@ def invoke(args, artifact, discovery):
     result["state"] = "failed"
     stderr = completed["stderr"].decode("utf-8", "replace").strip()
     result["diagnostics"] = ["helper-invocation-failed" + (f":{stderr[:160]}" if stderr else "")]
+    add_uncertainty(result, command)
     return result, 2
 
 
@@ -813,20 +1200,25 @@ def parse_args(argv):
 
 
 def main(argv=None):
-    args = parse_args(sys.argv[1:] if argv is None else argv)
-    if tomllib is None:
-        print(
-            "sum-route discovery requires Python 3.11 or newer for tomllib; use a Python 3.11+ interpreter",
-            file=sys.stderr,
-        )
-        return 2
     try:
-        discovery, artifact, _checkout = probe(args)
+        args = parse_args(sys.argv[1:] if argv is None else argv)
+        if tomllib is None:
+            print(
+                "sum-route discovery requires Python 3.11 or newer for tomllib; use a Python 3.11+ interpreter",
+                file=sys.stderr,
+            )
+            return 2
+        discovery, artifact, _checkout, identity = probe(args)
         if args.invoke_args is None:
             emit_result(discovery)
-            return 0
-        invocation, status = invoke(args, artifact, discovery)
-        emit_result(invocation)
+            return 2 if "artifact-changed-during-verification" in discovery["diagnostics"] else 0
+        invocation, status = invoke(args, artifact, discovery, identity)
+        mutation_uncertain = bool(args.invoke_args) and mutating(args.invoke_args[0])
+        represented = emit_result(invocation, mutation_uncertain)
+        if not represented and status == 0:
+            return 2
+        if not represented and invocation.get("state") == "malformed-output":
+            return 2
         return status
     except UsageError as error:
         print(f"sum-route discovery: {error}", file=sys.stderr)

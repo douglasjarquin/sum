@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::digest;
 
+const MAX_RESERVATION_RECORD_BYTES: usize = 32 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReservationState {
@@ -128,6 +130,26 @@ impl Store {
             .map_err(|e| format!("cannot create coordination directory: {e}"))?;
         validate_private_dir(&root, "coordination directory")?;
         validate_private_dir(&root.join("reservations"), "reservations directory")?;
+        Ok(Store { root })
+    }
+
+    /// Open coordination state for read-only inspection. Nothing is created:
+    /// an absent coordination directory or reservations child is simply empty.
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self, String> {
+        let root = root.as_ref().to_path_buf();
+        if root.as_os_str().is_empty() {
+            return Err("coordination directory is empty".into());
+        }
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("coordination directory must not be a symlink".into());
+                }
+                validate_private_dir(&root, "coordination directory")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect coordination directory: {error}")),
+        }
         Ok(Store { root })
     }
 
@@ -388,6 +410,60 @@ impl Store {
         self.read_all_locked()
     }
 
+    fn lock_existing(&self) -> Result<Option<Lock>, String> {
+        let path = self.root.join("lock");
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("cannot lock reservations: {error}")),
+        };
+        validate_file_metadata(
+            &file.metadata().map_err(|e| e.to_string())?,
+            "reservation lock",
+        )?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "cannot lock reservations: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Some(Lock { _file: file }))
+    }
+
+    /// Read reservations without creating the coordination directory,
+    /// reservations child, or lock. Existing state is still validated and a
+    /// present lock is held while records are read.
+    pub fn reservations_read_only(&self) -> Result<Vec<Reservation>, String> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("coordination directory must not be a symlink".into());
+                }
+                validate_private_dir(&self.root, "coordination directory")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("cannot inspect coordination directory: {error}")),
+        }
+        let _lock = self.lock_existing()?;
+        let reservations = self.root.join("reservations");
+        match fs::symlink_metadata(&reservations) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("reservations directory must not be a symlink".into());
+                }
+                validate_private_dir(&reservations, "reservations directory")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("cannot inspect reservations directory: {error}")),
+        }
+        self.read_all_locked()
+    }
+
     fn path(&self, id: &str) -> PathBuf {
         self.root.join("reservations").join(format!("{id}.json"))
     }
@@ -438,6 +514,9 @@ impl Store {
             return Err("invalid reservation id".into());
         }
         let bytes = serde_json::to_vec_pretty(reservation).expect("reservation serializes");
+        if bytes.len() > MAX_RESERVATION_RECORD_BYTES {
+            return Err("reservation-record-oversized".into());
+        }
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -466,7 +545,7 @@ impl Store {
         temporary_guard.disarm();
         let directory = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(self.root.join("reservations"))
             .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
         validate_dir_metadata(
@@ -610,7 +689,7 @@ fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> 
 fn validate_private_dir(path: &Path, what: &str) -> Result<(), String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| format!("cannot inspect {what}: {e}"))?;
     validate_dir_metadata(&file.metadata().map_err(|e| e.to_string())?, what)

@@ -50,6 +50,9 @@ python3 "$SUM_CHECKOUT/tools/route/discover.py" \
 `discover.py` is a self-contained Python standard-library probe and requires Python 3.11 or newer because it uses `tomllib`.
 On an older interpreter, `--help` still works and every probe exits 2 with an actionable Python-version diagnostic; use a Python 3.11+ interpreter or the repository's mise-provided Python.
 It canonicalizes `--target`, scrubs Git repository-selection environment variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_PREFIX`, `GIT_SUPER_PREFIX`, `GIT_CEILING_DIRECTORIES`, and `GIT_DISCOVERY_ACROSS_FILESYSTEM`), validates that the target is inside the canonical worktree reported by `git rev-parse --show-toplevel`, derives or validates the explicit Sum checkout reference, requires the exact canonical artifact path, invokes `sum-route contract` once with a bounded timeout, and prints strict `sum-route-discovery-v1` JSON.
+Before running `contract`, the resolver opens the canonical artifact with `O_RDONLY|O_NOFOLLOW`, verifies through `fstat` that the open descriptor is a regular executable file, and records its device, inode, size, nanosecond modification time, and SHA-256 content digest.
+It rechecks that path-chain-safe identity and content digest immediately after `contract`, before admission preflight, immediately before a requested `--invoke` operation, and after that operation.
+Any replacement or content change fails closed as `incompatible` with `artifact-changed-during-verification` and exit 2; if a mutating admission command had already been spawned, the invocation also carries `reservation-effect-uncertain-reconcile-required`.
 Discovery itself never builds, installs, downloads, registers, or writes anything; only an explicit mutating admission subcommand passed through `--invoke` writes caller-owned admission state.
 A `--routing-policy` argument is the explicit opt-in used by the probe; omitting it returns `explicitly-disabled` without invoking the helper.
 When the caller intends to use explicit local admission for the assignment, also pass that caller-owned directory as `--coordination-dir` so the probe can classify unreadable, unsafe, corrupt, or locked admission state without creating or modifying it.
@@ -65,7 +68,8 @@ Relative path components are joined with forward slashes without rewriting liter
 A binary built before a source edit is therefore stale and incompatible even when its package version did not change.
 The trusted-checkout boundary is the canonical applicable checkout plus the lexical canonical artifact path `tools/route/target/release/sum-route` beneath it.
 Every artifact path component below that checkout must be a real directory or regular file, never a symlink; a symlinked artifact or parent is `incompatible` even when its target has matching bytes.
-Contract and invocation JSON is bounded to 65536 input bytes and 64 nesting levels, rejects duplicate keys and non-strict or non-finite values, preserves additive numeric extension values without serializing `Infinity` or `NaN`, and is emitted as bounded strict JSON.
+Contract and invocation JSON is bounded to 65536 input bytes including the final newline, rejects duplicate keys and non-strict or non-finite values, preserves additive numeric extension values without serializing `Infinity` or `NaN`, and is emitted as bounded strict JSON.
+Helper payloads are accepted only when the complete emitted discovery or invocation envelope remains within 64 nesting levels; unsupported wire encodings, arithmetic outside the parser's exact decimal range, oversized envelopes, and unserializable values fail closed as `malformed-output` rather than producing tracebacks or lossy JSON.
 The required contract fields are `schema`, `package`, `package_version`, `cli_contract_version`, `output_schema_version`, `decision_schema`, `reservation_schema`, `source_digest_algorithm`, and `source_digest`.
 The required discovery fields are `schema`, `target`, `sum_checkout`, `artifact`, `routing_policy`, `state`, `available`, `contract`, `reservation`, and `diagnostics`.
 Unknown additive fields in either JSON document are opaque extension data and are never interpreted.
@@ -98,8 +102,10 @@ python3 "$SUM_CHECKOUT/tools/route/discover.py" \
 ```
 
 The invocation mode emits strict `sum-route-invocation-v1` JSON with `state`, `available`, `artifact`, `exit_code`, parsed `output`, and `diagnostics`.
+The owner validates the parsed response for the exact requested operation and role/template/reservation identity before trusting it, while unknown additive response fields remain opaque.
 A valid exit-0 helper result is `completed` and exits 0.
-A valid `select` exit-3 decision is `no-eligible` and exits 3, distinctly from helper crashes, invalid input, timeouts, oversized output, malformed JSON, and schema mismatches.
+A valid `select` exit-3 decision is `no-eligible` and exits 3, distinctly from helper crashes, invalid input, timeouts, oversized output, malformed JSON, schema mismatches, and artifact replacement.
+Every failure after a mutating admission command is spawned carries `reservation-effect-uncertain-reconcile-required`; reconcile the exact attempt before release, retry, or capacity accounting.
 `explain` invocations must pass `--json` so the bounded owner can validate machine-readable output.
 When discovery is not `available`, invocation emits the structured helper-unavailability state without invoking the artifact.
 The subcommands below define the helper CLI semantics; operational callers invoke them through this bounded contract rather than launching an unverified path directly.
@@ -347,7 +353,7 @@ route_invoke reserve --coordination-dir "$PRIVATE/reservations" --task-id TASK -
 route_invoke commit --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --policy-revision REV --template-revision REV
 route_invoke release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV
 route_invoke reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence live|settled|failed|uncertain
-route_invoke reservations --coordination-dir "$PRIVATE/reservations"
+route_invoke reservations --coordination-dir "$PRIVATE/reservations" [--reservation-id RSV | --task-id TASK | --assignment-id ATTEMPT | --state STATE] [--limit N] [--after RSV]
 ```
 
 `--repository-limit` requires `--repository` in the same reservation; omitting repository identity is invalid rather than silently skipping that cap.
@@ -368,7 +374,11 @@ If that recheck fails, leave the reservation counted and reconcile or release it
 `release` is for a definitive failed launch or settled attempt.
 `reconcile uncertain` keeps possibly-live work counted; elapsed time alone never expires a reservation.
 All mutating and read-only admission subcommands print JSON on success, use exit 0 for success and exit 2 for input/store/admission failure, reject unknown flags and positional arguments, and reject non-finite or negative estimates.
+A mutation receipt is a bounded reservation record; records whose serialized receipt would exceed 32 KiB are rejected before any reservation file is written, so an admitted mutation always has a retrievable receipt.
+`reservations` is read-only and never creates the coordination directory, reservations child, lock, or records: an absent directory or child is an empty result.
+Use `--reservation-id`, `--task-id`, `--assignment-id`, or `--state` for exact bounded inspection and deterministic `--after`/`--limit` paging when a store is large.
 `check-reservations` is the read-only validation command used by discovery: it creates nothing, validates an existing lock even when the reservations child is absent, rejects linked or unsafe lock files, holds a present lock while applying the same record and metadata validation as admission, and exits 2 rather than treating corrupt or locked state as capacity truth.
+Read-only directory inspection opens directories with descriptor-only `O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NONBLOCK` semantics plus no-follow, so a FIFO or unsafe special file cannot block or satisfy validation.
 
 The lock and files are local workspace/core coordination only, not distributed cross-machine locking or provider-side global capping.
 
