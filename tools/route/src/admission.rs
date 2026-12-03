@@ -653,9 +653,12 @@ fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
         &request.assignment_id,
         &request.role,
         &request.template,
-        &request.policy_revision,
-        &request.template_revision,
     ] {
+        if value.trim().is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+            return Err("invalid reservation identity".into());
+        }
+    }
+    for value in [&request.policy_revision, &request.template_revision] {
         if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
             return Err("invalid reservation identity".into());
         }
@@ -681,6 +684,10 @@ fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
 fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> {
     if reservation.schema != "sum-route-reservation-v1"
         || !valid_id(&reservation.reservation_id)
+        || reservation.task_id.trim().is_empty()
+        || reservation.assignment_id.trim().is_empty()
+        || reservation.role.trim().is_empty()
+        || reservation.template.trim().is_empty()
         || reservation.task_id.len() > 512
         || reservation.assignment_id.len() > 512
         || reservation.pool_key.len() > 512

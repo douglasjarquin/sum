@@ -833,6 +833,10 @@ def nonempty_string(value):
     return type(value) is str and bool(value) and "\x00" not in value
 
 
+def nonblank_string(value):
+    return nonempty_string(value) and bool(value.strip())
+
+
 def absolute_path_string(value):
     return nonempty_string(value) and value.startswith("/") and "\x00" not in value
 
@@ -929,7 +933,13 @@ def valid_launch_facts(launch, template=None, allow_missing=False):
         return False
     executable_source = launch.get("executable_source")
     if executable_source == "missing":
-        if not allow_missing or launch.get("executable") is not None or launch.get("launch_executable") is not None:
+        if (
+            not allow_missing
+            or "executable" not in launch
+            or launch.get("executable") is not None
+            or "launch_executable" not in launch
+            or launch.get("launch_executable") is not None
+        ):
             return False
     else:
         if not absolute_path_string(launch.get("executable")):
@@ -994,6 +1004,11 @@ def valid_decision_output(command, argv, output, exit_code):
         if exit_code == 0 and (
             output.get("source") != "user-pin" or output.get("template") != requested_pin
         ):
+            return False
+    else:
+        if output.get("source") == "user-pin":
+            return False
+        if output.get("requested_pin") is not None and output.get("source") != "helpers-pin":
             return False
     if type(output.get("outcome")) is not str or output["outcome"] not in {"selected", "no-eligible-route"}:
         return False
@@ -1116,10 +1131,10 @@ def valid_reservation_output(value):
         and len(reservation_id) <= 128
         and all(c.isascii() and (c.isalnum() or c in "_-") for c in reservation_id)
         and valid_reservation_state(value.get("state"))
-        and nonempty_string(value.get("task_id"))
-        and nonempty_string(value.get("assignment_id"))
-        and nonempty_string(value.get("role"))
-        and nonempty_string(value.get("template"))
+        and nonblank_string(value.get("task_id"))
+        and nonblank_string(value.get("assignment_id"))
+        and nonblank_string(value.get("role"))
+        and nonblank_string(value.get("template"))
         and type(value.get("pool_key")) is str
         and valid_pool_keys_receipt(value)
         and nonempty_string(value.get("policy_revision"))
@@ -1141,9 +1156,13 @@ def validate_invocation_output(command, argv, output, exit_code):
     if command in {"reserve", "commit", "release", "reconcile"}:
         if not valid_reservation_output(output):
             return False
-        expected_state = {"reserve": "reserved", "commit": "active", "release": "released"}.get(command)
-        if expected_state is not None and output.get("state") != expected_state:
-            return False
+        if command == "release":
+            if output.get("state") not in {"released", "settled", "failed"}:
+                return False
+        else:
+            expected_state = {"reserve": "reserved", "commit": "active"}.get(command)
+            if expected_state is not None and output.get("state") != expected_state:
+                return False
         requested = option_value(argv, "--reservation-id")
         if command != "reserve" and requested is not None and output.get("reservation_id") != requested:
             return False
@@ -1172,8 +1191,8 @@ def validate_invocation_output(command, argv, output, exit_code):
             terminal = {"released", "settled", "failed"}
             allowed = {
                 "live": {"active"} | terminal,
-                "settled": {"settled", "released"},
-                "failed": {"failed", "released"},
+                "settled": {"settled"} | terminal,
+                "failed": {"failed"} | terminal,
                 "uncertain": {"uncertain"} | terminal,
             }.get(evidence)
             if allowed is None or output.get("state") not in allowed:
