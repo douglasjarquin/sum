@@ -55,7 +55,7 @@ The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` w
 
 A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
 The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
-It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:0fddcaadc612a442bb2984e717baaa7880777649895496e5d5cdd1f912e78fa5`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:81c4aaf90eae674ef351e71a6a13654b2b53b2feb2d1e99991ee63662b89cc94`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
 The temporary directory was removed after the observation.
 This was local non-destructive evidence only; no HC worker was launched.
