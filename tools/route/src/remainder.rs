@@ -2891,8 +2891,8 @@ fn explicit_applicability_decision(
 
 fn provider_default_copy_applicable(provider: &str, id: &str, scope: &str, unit: &str) -> bool {
     match provider {
-        "codex" => scope == "account",
-        "devin" => scope == "account" && matches!(id, "daily" | "weekly"),
+        "codex" => scope == "account" && unit == "percent",
+        "devin" => scope == "account" && unit == "percent" && matches!(id, "daily" | "weekly"),
         "grok" => id == "credits" && scope == "account" && unit == "percent",
         _ => false,
     }

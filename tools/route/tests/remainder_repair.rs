@@ -3647,8 +3647,15 @@ fn cli_equal_time_standalone_v1_execution_unknown_daily_is_not_hidden_by_weekly_
     }
 }
 
-fn tagged_devin_daily_capture(lab: &Lab, name: &str, amount: u32, state: &str) -> PathBuf {
+fn tagged_devin_daily_capture(
+    lab: &Lab,
+    name: &str,
+    amount: u32,
+    state: &str,
+    unit: &str,
+) -> PathBuf {
     let mut tagged = observation("devin");
+    tagged["windows"][0]["unit"] = serde_json::json!(unit);
     tagged["windows"][0]["limits"][0]["state"] = serde_json::json!(state);
     tagged["windows"][0]["limits"][0]["amount"] = serde_json::json!(amount);
     let metadata = serde_json::json!({
@@ -3672,6 +3679,7 @@ fn cli_tagged_devin_account_unknown_execution_uses_provider_default_daily() {
             &format!("r14-tagged-devin-daily-{amount}.json"),
             amount,
             state,
+            "percent",
         );
         let files = [
             "--remainder-file".into(),
@@ -3714,6 +3722,63 @@ fn cli_tagged_devin_account_unknown_execution_uses_provider_default_daily() {
             );
         }
     }
+}
+
+#[test]
+fn cli_tagged_devin_daily_acu_unit_is_not_provider_default_allowance() {
+    let mut lab = Lab::new();
+    lab.template("devin", "devin", &[], serde_json::Value::Null);
+
+    let capture = tagged_devin_daily_capture(
+        &lab,
+        "r15-tagged-devin-daily-acu-75.json",
+        75,
+        "defined",
+        "acu",
+    );
+    let deny_policy = lab.policy(&["devin"], "next", "deny");
+    let (code, decision, stderr) = lab.select(
+        &deny_policy,
+        &[
+            "--remainder-file".into(),
+            capture.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{stderr}: {decision}");
+    assert_ne!(decision["template"], "devin", "{decision}");
+    let result = candidate(&decision, "devin");
+    assert_ne!(result["allowance"]["value"], "defined", "{decision}");
+    assert!(
+        result["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "quota-unknown-denied" || reason == "allowance-unknown-denied"),
+        "{decision}"
+    );
+
+    let capture =
+        tagged_devin_daily_capture(&lab, "r15-tagged-devin-daily-acu-0.json", 0, "zero", "acu");
+    let allow_policy = lab.policy(&["devin"], "next", "allow");
+    let (code, decision, stderr) = lab.select(
+        &allow_policy,
+        &[
+            "--remainder-file".into(),
+            capture.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    let result = candidate(&decision, "devin");
+    let value = result["allowance"]["value"].as_str().unwrap();
+    assert!(matches!(value, "unknown" | "not-applicable"), "{decision}");
+    assert!(
+        !result["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "allowance-zero"),
+        "{decision}"
+    );
 }
 
 fn forward_compat_capture(lab: &Lab, name: &str, extension: bool) -> PathBuf {
