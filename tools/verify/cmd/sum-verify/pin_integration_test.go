@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package main
 
 import (
@@ -10,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -123,6 +126,31 @@ func TestPinFailuresExitOne(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNonPinFailureExitsTwoWhilePinFailureExitsOne(t *testing.T) {
+	asset, err := os.ReadFile(builtSumVerify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, env := pinLab(t, true, asset, "", false)
+	wrapper := filepath.Join(repo, ".agents/skills/verify/scripts/sum-verify")
+
+	code, stdout, stderr := runCommand(t, env, repo, wrapper, "run", "--check")
+	if code != 2 {
+		t.Fatalf("unpinned run --check exit = %d, want the blocked-run status 2\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("unpinned run --check wrote stdout:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "no pinned version") {
+		t.Fatalf("unpinned run --check stderr = %q, want the missing-pin diagnostic", stderr)
+	}
+
+	code, _, stderr = runPin(t, env, repo, "not-a-version")
+	if code != 1 {
+		t.Fatalf("invalid pin exit = %d, want 1\nstderr:\n%s", code, stderr)
 	}
 }
 
@@ -376,6 +404,111 @@ func TestPinSignalStopsScaffoldChild(t *testing.T) {
 			time.Sleep(1200 * time.Millisecond)
 			if got := provenanceToolVersion(t, repo); got != beforeProvenance {
 				t.Fatalf("provenance tool version changed to %q after pin exited; scaffold child survived %s", got, tc.signal)
+			}
+		})
+	}
+}
+
+func TestPinSignalStopsColdDownload(t *testing.T) {
+	asset, err := os.ReadFile(builtSumVerify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name         string
+		signal       syscall.Signal
+		wantExit     int
+		processGroup bool
+	}{
+		{name: "sigterm", signal: syscall.SIGTERM, wantExit: 143},
+		{name: "sigint", signal: syscall.SIGINT, wantExit: 130},
+		{name: "sighup", signal: syscall.SIGHUP, wantExit: 129},
+		{name: "pty-sigint", signal: syscall.SIGINT, wantExit: 130, processGroup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, env := pinLab(t, true, asset, "", false)
+			beforeProvenance := makeProvenanceStale(t, repo)
+			base := filepath.Dir(repo)
+			started := filepath.Join(base, "download-started-"+tc.name)
+			completed := filepath.Join(base, "download-completed-"+tc.name)
+			pgidFile := filepath.Join(base, "download-pgid-"+tc.name)
+			env = append(env,
+				"FAKE_CURL_DOWNLOAD_DELAY=2",
+				"FAKE_CURL_DOWNLOAD_MARKER="+started,
+				"FAKE_CURL_COMPLETED_MARKER="+completed,
+				"FAKE_CURL_PGID_FILE="+pgidFile,
+			)
+
+			wrapper := filepath.Join(repo, ".agents/skills/verify/scripts/sum-verify")
+			cmd := exec.Command(wrapper, "pin", "9.9.9")
+			cmd.Dir = repo
+			cmd.Env = env
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitResult := make(chan error, 1)
+			go func() { waitResult <- cmd.Wait() }()
+
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if _, err := os.Stat(started); err == nil {
+					break
+				}
+				select {
+				case err := <-waitResult:
+					t.Fatalf("pin exited before the download started: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+				default:
+				}
+				if time.Now().After(deadline) {
+					_ = cmd.Process.Kill()
+					select {
+					case <-waitResult:
+					case <-time.After(time.Second):
+					}
+					t.Fatalf("pin did not reach the delayed download\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			var signalErr error
+			if tc.processGroup {
+				signalErr = syscall.Kill(-cmd.Process.Pid, tc.signal)
+			} else {
+				signalErr = cmd.Process.Signal(tc.signal)
+			}
+			if signalErr != nil {
+				t.Fatalf("send %s to pin: %v", tc.signal, signalErr)
+			}
+			var waitErr error
+			select {
+			case waitErr = <-waitResult:
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Kill()
+				select {
+				case <-waitResult:
+				case <-time.After(time.Second):
+				}
+				t.Fatalf("pin did not exit promptly after %s\nstdout:\n%s\nstderr:\n%s", tc.signal, stdout.String(), stderr.String())
+			}
+			exit, ok := waitErr.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("pin wait error = %v, want exit %d", waitErr, tc.wantExit)
+			}
+			if exit.ExitCode() != tc.wantExit {
+				t.Fatalf("pin exit = %d, want %d\nstdout:\n%s\nstderr:\n%s", exit.ExitCode(), tc.wantExit, stdout.String(), stderr.String())
+			}
+
+			assertProcessGroupGone(t, pgidFile)
+			time.Sleep(2200 * time.Millisecond)
+			if _, err := os.Stat(completed); !os.IsNotExist(err) {
+				t.Fatalf("delayed download completed after %s; stat error = %v", tc.signal, err)
+			}
+			if got := provenanceToolVersion(t, repo); got != beforeProvenance {
+				t.Fatalf("provenance tool version changed to %q after pin exited; download child survived %s", got, tc.signal)
 			}
 		})
 	}
@@ -667,6 +800,32 @@ func provenanceToolVersion(t *testing.T, repo string) string {
 	return record.ToolVersion
 }
 
+func assertProcessGroupGone(t *testing.T, pgidFile string) {
+	t.Helper()
+	data, err := os.ReadFile(pgidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pgid <= 0 {
+		t.Fatalf("download process group file contains %q: %v", strings.TrimSpace(string(data)), err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(-pgid, 0)
+		if err == syscall.ESRCH {
+			return
+		}
+		if err != nil && err != syscall.EPERM {
+			t.Fatalf("probe download process group %d: %v", pgid, err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("download process group %d still has a process after pin exited", pgid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func writeExecutable(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
@@ -744,6 +903,14 @@ case "$url" in
   */sum-verify-*)
     asset="${url##*/}"
     [ -f "$FAKE_RELEASES/$asset" ] || exit 22
+    if [ -n "${FAKE_CURL_DOWNLOAD_DELAY:-}" ]; then
+      if [ -n "${FAKE_CURL_PGID_FILE:-}" ]; then
+        ps -o pgid= -p $$ | tr -d '[:space:]' >"$FAKE_CURL_PGID_FILE"
+      fi
+      [ -z "${FAKE_CURL_DOWNLOAD_MARKER:-}" ] || : >"$FAKE_CURL_DOWNLOAD_MARKER"
+      sleep "$FAKE_CURL_DOWNLOAD_DELAY"
+      [ -z "${FAKE_CURL_COMPLETED_MARKER:-}" ] || : >"$FAKE_CURL_COMPLETED_MARKER"
+    fi
     cat "$FAKE_RELEASES/$asset" >"$out"
     ;;
   *)
