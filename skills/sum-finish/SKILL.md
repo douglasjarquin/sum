@@ -46,6 +46,26 @@ Claim completion only for a `complete` candidate:
 
 A required result that failed, is missing, or was cancelled withholds its mark unless the user explicitly changes that requirement.
 
+
+### Optional bounded judgment feedback
+
+When `TYPESAFE_API_KEY` is non-empty, the optional `sum-judge` helper described in [Bounded judgments](../../docs/judgments.md) is installed, and Jev is not explicitly disabled, Finish automatically uses only the eligible correction-retention and output-readability consumers below as bounded advice.
+No separate task-policy enablement ceremony is required.
+Its absence, incompatibility, disablement, abstention, failure, cancellation, staleness, or revocation never blocks or changes the ordinary finish procedure.
+Before applying any positive continuation, recheck current revisions, eligibility, revocation, cancellation, and deadline through `sum-judge consumer-apply` or the equivalent `apply_consumer_report` library gate.
+
+For a repeated correction that appears to encode a standing working preference, keep full current instructions and existing repair lessons local for comparison and supply only the bounded policy-permitted correction facts, summaries, counts, destination, scope, and revision needed by the consumer.
+Treat its result as a scoped proposal unless existing explicit user write authority already covers the particular standing direction, destination, and scope, or the applicable persistence policy already covers that write.
+The current-file revision is caller-verified state rather than separate user approval; the native caller must bind and verify it before writing, fail closed when it is stale, perform the write itself, and read back the result.
+Missing destination, scope, or revision invalidates authorized persistence; a proposal must still carry its explicit scope and concrete destination.
+Ambiguous, one-off, task-specific, product-behavior, duplicate, uncertain, or failed outcomes persist nothing silently.
+This does not replace or duplicate the required review-repair lesson capture below.
+
+Use output-readability feedback only when explicitly requested or when a demonstrated readability gap makes it useful; it is not a default pass over every message.
+Accept at most one bounded revision suggestion for the same draft.
+Never let it alter technical findings, hide limitations or unrun checks, change completion or approval state, delay required reporting, or substitute for independent review.
+Uncertainty or failure keeps the original draft.
+
 ### Capture lessons from review repairs
 
 The worker assigned to repair an independent finding proves the fix against an identified stable snapshot while the replacement worktree remains in editing.

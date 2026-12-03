@@ -37,3 +37,11 @@ The coordinator does not build, investigate failures, or wait for tests or CI in
 
 Treat each new wake and each native completion message as a reason to reconcile current evidence.
 The operator can inspect the named coordinator and its notes without reconstructing a prior conversation.
+
+### Optional routine relevance screening
+
+During ordinary reconciliation passes, when `TYPESAFE_API_KEY` is non-empty, the `sum-judge` helper is installed, Jev is not explicitly disabled, and the enrolled owner profile already defines a relevance condition, `routine_event_relevance` may screen only optional routine events at the user-facing digest boundary.
+Run the typed consumer before composing that digest, then pass the exact original invocation and report with current authority and the bound original deadline through `sum-judge consumer-apply` before using any positive continuation.
+An answered and reapplied `unrelated` may suppress only that optional event with a compact suppression reason after the caller's current-authority recheck.
+A missing condition, absent/disabled/failed/uncertain helper, stale or revoked state, or any required obligation passes the event through unchanged.
+Required obligations, including factory reconciliation, direct user instructions, pending permission questions, authority revocations, worker failures, quota blockers, required check evidence, and required review evidence, are never suppressed or hidden by screening.
