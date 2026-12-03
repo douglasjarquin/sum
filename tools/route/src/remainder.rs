@@ -1175,6 +1175,9 @@ pub struct AllowanceAssessment {
     #[serde(default)]
     pub pool_keys: Vec<String>,
     pub account_binding: String,
+    /// Redacted supported account identity, distinct from the binding status word.
+    #[serde(default)]
+    pub account_identity: Option<String>,
     /// Redacted source identity: an exact opaque sbv1 reference when available,
     /// otherwise only a digest of the local source identity.
     pub source_context: String,
@@ -2241,6 +2244,8 @@ pub fn assess_at(
     assessment.pool_keys = pool_keys;
     assessment.pool_key = primary_pool.or_else(|| assessment.pool_keys.first().cloned());
     assessment.account_binding = observation.account.binding.clone();
+    assessment.account_identity = (!observation.account.last_observed.is_empty())
+        .then(|| redacted_opaque(&observation.account.last_observed));
     assessment.source_context = source_context(observation);
     assessment.windows = window_names;
     assessment.unit = unit.as_deref().map(safe_unit);
@@ -2333,6 +2338,7 @@ fn absent_assessment(
         pool_key: None,
         pool_keys: Vec::new(),
         account_binding: "unknown".into(),
+        account_identity: None,
         source_context: "unknown".into(),
         windows: Vec::new(),
         unit: None,

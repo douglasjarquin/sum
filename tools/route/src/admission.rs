@@ -102,6 +102,14 @@ pub struct ReserveRequest {
     pub limits: Limits,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseIdentity {
+    pub assignment_id: Option<String>,
+    pub role: Option<String>,
+    pub template: Option<String>,
+    pub task_id: Option<String>,
+}
+
 pub struct Store {
     root: PathBuf,
 }
@@ -306,10 +314,39 @@ impl Store {
         reservation_id: &str,
         expected_state: ReservationState,
     ) -> Result<Reservation, String> {
+        self.release_with_identity(reservation_id, expected_state, &ReleaseIdentity::default())
+    }
+
+    /// Atomically release only the exact expected state and assignment identity.
+    pub fn release_with_identity(
+        &self,
+        reservation_id: &str,
+        expected_state: ReservationState,
+        identity: &ReleaseIdentity,
+    ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
         if reservation.state != expected_state {
             return Err("reservation-state-changed".into());
+        }
+        if identity
+            .assignment_id
+            .as_ref()
+            .is_some_and(|expected| *expected != reservation.assignment_id)
+            || identity
+                .role
+                .as_ref()
+                .is_some_and(|expected| *expected != reservation.role)
+            || identity
+                .template
+                .as_ref()
+                .is_some_and(|expected| *expected != reservation.template)
+            || identity
+                .task_id
+                .as_ref()
+                .is_some_and(|expected| *expected != reservation.task_id)
+        {
+            return Err("reservation-identity-mismatch".into());
         }
         if matches!(
             reservation.state,
@@ -345,6 +382,23 @@ impl Store {
         reservation.updated_at = now();
         self.write_atomic_locked(&reservation)?;
         Ok(reservation)
+    }
+
+    /// Read an existing initialized store without creating directories or taking the lock file.
+    pub fn reservations_readonly(root: impl AsRef<Path>) -> Result<Vec<Reservation>, String> {
+        let root = root.as_ref().to_path_buf();
+        let metadata =
+            fs::symlink_metadata(&root).map_err(|_| "coordination-store-missing".to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err("coordination directory must not be a symlink".into());
+        }
+        if !metadata.is_dir() {
+            return Err("coordination-store-missing".into());
+        }
+        validate_private_dir(&root, "coordination directory")?;
+        validate_private_dir(&root.join("reservations"), "reservations directory")?;
+        let store = Store { root };
+        store.read_all_locked()
     }
 
     pub fn reservations(&self) -> Result<Vec<Reservation>, String> {

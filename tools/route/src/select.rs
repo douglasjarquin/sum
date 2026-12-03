@@ -41,6 +41,17 @@ pub struct Request {
 pub struct SelectionFilter {
     pub rejected_templates: BTreeSet<String>,
     pub pool_cooldowns: Vec<PoolCooldownFilter>,
+    /// Explicit authorized fallback subset. Absent means no subset restriction.
+    pub allowed_templates: Option<BTreeSet<String>>,
+    pub authority: Option<SelectionAuthority>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SelectionAuthority {
+    pub allowed_accounts: BTreeSet<String>,
+    pub allowed_permissions: BTreeSet<String>,
+    pub allowed_contexts: BTreeSet<String>,
+    pub paid_allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,7 +260,7 @@ pub fn decide_filtered(
         return decision.refuse(&["machine-unverified"]);
     }
     if let Some(pin) = &request.pin {
-        return pinned(request, inputs, Source::UserPin, pin, None);
+        return pinned(request, inputs, Source::UserPin, pin, None, recovery_filter);
     }
     if let Some(helpers) = inputs.helpers {
         let Some(entry) = helpers.get(&request.role) else {
@@ -262,10 +273,11 @@ pub fn decide_filtered(
                 Source::HelpersPin,
                 name,
                 entry.argv.as_deref(),
+                recovery_filter,
             );
         }
         if let Some(argv) = &entry.argv {
-            return argv_pin(request, inputs, argv);
+            return argv_pin(request, inputs, argv, recovery_filter);
         }
         if !entry.auto {
             return Decision::new(request, inputs, Source::None)
@@ -375,6 +387,7 @@ fn pinned(
     source: Source,
     name: &str,
     argv: Option<&[String]>,
+    recovery_filter: Option<&SelectionFilter>,
 ) -> Decision {
     let mut decision = Decision::new(request, inputs, source);
     decision.requested_pin = Some(name.to_string());
@@ -397,6 +410,7 @@ fn pinned(
         }
     }
     decision.template = Some(name.to_string());
+    problems.extend(fixed_authority_problems(request, &facts, recovery_filter));
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-template-unavailable".into());
@@ -408,7 +422,12 @@ fn pinned(
     decision
 }
 
-fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
+fn argv_pin(
+    request: &Request,
+    inputs: &Inputs,
+    argv: &[String],
+    recovery_filter: Option<&SelectionFilter>,
+) -> Decision {
     let mut decision = Decision::new(request, inputs, Source::HelpersPin);
     let mut canonical = Vec::new();
     digest::append_length_prefixed(&mut canonical, b"sum-route-argv-v2");
@@ -426,7 +445,8 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
     decision
         .observations
         .push(format!("argv@{}", digest::short(&facts.template_revision)));
-    let problems = launch_problems(&facts);
+    let mut problems = launch_problems(&facts);
+    problems.extend(fixed_authority_problems(request, &facts, recovery_filter));
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-argv-unavailable".into());
@@ -438,6 +458,35 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
         .reasons
         .extend(["helpers-pin".into(), "argv".into()]);
     decision
+}
+
+fn fixed_authority_problems(
+    request: &Request,
+    facts: &LaunchFacts,
+    filter: Option<&SelectionFilter>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(authority) = filter.and_then(|filter| filter.authority.as_ref()) else {
+        return problems;
+    };
+    if !authority.allowed_permissions.is_empty()
+        && !authority.allowed_permissions.contains(&facts.permission)
+    {
+        problems.push("permission-profile-changed".into());
+    }
+    if !authority.allowed_contexts.is_empty() {
+        match &request.context {
+            Some(context) if authority.allowed_contexts.contains(context) => {}
+            Some(_) => problems.push("context-changed".into()),
+            None => problems.push("context-unknown".into()),
+        }
+    }
+    // Fixed manual launches do not carry policy account or spend assessments.
+    // Recovery therefore cannot prove those boundaries for them.
+    if !authority.allowed_accounts.is_empty() {
+        problems.push("account-identity-unproven-for-fixed-route".into());
+    }
+    problems
 }
 
 /// Problems that make a template unusable regardless of policy.
@@ -723,6 +772,40 @@ fn by_policy(
             reasons.push("saved-reset-redemption-pending".into());
         }
         if let Some(filter) = recovery_filter {
+            if let Some(allowed) = &filter.allowed_templates
+                && !allowed.contains(name)
+            {
+                reasons.push("not-authorized-pin-or-explicit-pin-fallback".into());
+            }
+            if let Some(authority) = &filter.authority {
+                if !authority.allowed_permissions.is_empty() {
+                    match launch.as_ref().ok().map(|facts| &facts.permission) {
+                        Some(permission) if authority.allowed_permissions.contains(permission) => {}
+                        Some(_) => reasons.push("permission-profile-changed".into()),
+                        None => reasons.push("permission-profile-unknown".into()),
+                    }
+                }
+                if !authority.allowed_contexts.is_empty() {
+                    match &request.context {
+                        Some(context) if authority.allowed_contexts.contains(context) => {}
+                        Some(_) => reasons.push("context-changed".into()),
+                        None => reasons.push("context-unknown".into()),
+                    }
+                }
+                if !authority.allowed_accounts.is_empty() {
+                    match allowance_assessment
+                        .as_ref()
+                        .and_then(|assessment| assessment.account_identity.as_ref())
+                    {
+                        Some(account) if authority.allowed_accounts.contains(account) => {}
+                        Some(_) => reasons.push("account-identity-changed".into()),
+                        None => reasons.push("account-identity-unknown".into()),
+                    }
+                }
+                if !authority.paid_allowed && spend_route == SpendRoute::Paid {
+                    reasons.push("paid-route-not-within-standing-authorization".into());
+                }
+            }
             if filter.rejected_templates.contains(name) {
                 reasons.push("route-rejected-in-attempt-chain".into());
             }

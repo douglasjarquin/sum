@@ -145,7 +145,7 @@ When the selected route has no pool evidence and only total, repository, or chec
 Never fabricate a pool key.
 When an effective per-pool limit applies and pool identity is unestablished because `pool_keys` is empty, fail closed with `pool-key-required` rather than inventing a synthetic key or using `--pool-limit` without a nonempty key.
 A reservation with empty `pool_keys` remains valid when no per-pool limit applies and only total, repository, or checkout limits are configured.
-Before commit, independently reread the current policy bytes and recompute their digest, rerun `sum-route inspect` for the selected template, and use those current revisions rather than stale placeholders; commit only after the launch is accepted and those freshly read revisions and persisted limits still match, release on definitive launch failure or settlement, and reconcile uncertain possibly-live attempts only from explicit evidence.
+Before commit, independently reread the current policy bytes and recompute their digest, rerun `sum-route inspect` for the selected template, and use those current revisions rather than stale placeholders; commit only after the launch is accepted and those freshly read revisions and persisted limits still match, release only a confirmed unused pre-launch reservation, use `reconcile --evidence settled` after post-launch settlement, and reconcile uncertain possibly-live attempts only from explicit evidence.
 Follow the named-template verification and reselection boundary in [template routing](../../docs/routing.md#commands-and-records); native HC does not bind a launch to the selected template digest.
 For that named-template handoff, compare `sum-route inspect --templates-dir <dir> -- <template>` `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper` immediately before launch.
 After launch and before relying on the worker, reconcile `hc get <addr> --json` `template` with the selected launch, privately compare every element and the count of the returned `argv` with the complete command parsed from the revision-verified template bytes (including `env` wrapper assignments and harness arguments), and re-check those four inspected template fields.
@@ -180,7 +180,7 @@ Remainder collection failure alone is `unavailable-meter`; it is not native exha
 An authentication or trust gate is `auth-or-trust-problem` and returns to the operator rather than bypassing the gate or switching account/profile.
 
 For a `definitive-pre-launch-failure`, freeze typed attempt evidence, admission reservation state, authority, pool keys, and backoff/reset evidence into `sum-route-recovery-input-v1`, then evaluate `sum-route recover --input FILE` with the same policy, helpers, facts, remainder, template-directory, pin, machine, project, context, capability, and quality inputs used for selection.
-When it returns `release-allowed`, run explicit `sum-route release --expect-state reserved` for that exact confirmed unused reservation before reserving the replacement.
+When it returns `release-allowed`, run explicit `sum-route release --expect-state reserved` with `--expect-assignment-id`, `--expect-role`, `--expect-template`, and `--expect-task-id` when present for that exact confirmed unused reservation before reserving the replacement.
 When it returns `select`, reserve and launch the selected replacement under the same policy and authority without asking the user to choose again.
 When it returns `wait` or `blocked`, record the exact timestamp or blocker and continue unrelated authorized work.
 `reconcile-required` transfers control to [Resume](../sum-resume/SKILL.md) before any second launch or reservation release.
@@ -189,7 +189,7 @@ A lost launch response or uncertain `first_message.sent` is `ambiguous-launch`, 
 Inspect the exact native address, status, report, and worktree under Resume before retrying, replacing, releasing, or replaying an externally visible action.
 Elapsed time and a missing notification never prove non-start or completion.
 
-For every replacement record fallback provenance in the existing task note: previous attempt and template, typed outcome, evidence category, why the route changed, remaining work assigned, replacement's exact selected account/context when known, pool keys, reservation transitions, and candidate head preserved for handoff.
+For every replacement record fallback provenance in the existing task note: previous attempt and template, typed outcome, evidence category, why the route changed, remaining work assigned, the planned replacement route/account/context from the selector, separately labeled as planned rather than observed runtime identity, pool keys, reservation transitions, and candidate head preserved for handoff.
 Preserve explicit pins and fixed helper entries; only a pin's explicitly authorized fallback list may substitute.
 A quota event never authorizes another account, a more permissive permission profile, a paid route outside standing authorization, a merge, or a deployment.
 

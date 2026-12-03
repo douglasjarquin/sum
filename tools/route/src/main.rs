@@ -471,23 +471,6 @@ fn parse_recovery_args(raw: Vec<String>) -> Result<RecoveryArgs, String> {
     })
 }
 
-fn uses_real_selector(args: &Args) -> bool {
-    args.policy.is_some()
-        || args.helpers.is_some()
-        || args.facts.is_some()
-        || !args.remainder_files.is_empty()
-        || !args.remainder_live.is_empty()
-        || args.request.pin.is_some()
-        || args.request.machine.is_some()
-        || args.request.project.is_some()
-        || args.request.context.is_some()
-        || !args.request.require.is_empty()
-        || args.request.min_quality.is_some()
-        || args.request.prefer_template.is_some()
-        || args.request.prefer_machine.is_some()
-        || args.templates_dir.is_some()
-}
-
 fn clone_args(args: &Args) -> Args {
     Args {
         command: args.command.clone(),
@@ -514,10 +497,50 @@ fn recovery_exit(action: recovery::RecoveryAction) -> ExitCode {
     }
 }
 
+fn helper_fixed_label(args: &Args, role: &str) -> Result<Option<String>, String> {
+    let Some(path) = &args.helpers else {
+        return Ok(None);
+    };
+    let document = policy::HelpersDocument::parse(&read(path)?)?;
+    let Some(entry) = document.helper_for_role(role)? else {
+        return Ok(None);
+    };
+    if let Some(template) = entry.template {
+        return Ok(Some(template));
+    }
+    if entry.argv.is_some() {
+        return Ok(Some("argv".into()));
+    }
+    Ok(None)
+}
+
+fn effective_recovery_pin(
+    input: &recovery::RecoveryInput,
+    args: &Args,
+) -> Result<Option<String>, String> {
+    let mut labels = BTreeSet::new();
+    if let Some(pin) = &args.request.pin {
+        labels.insert(pin.clone());
+    }
+    if let Some(label) = helper_fixed_label(args, &input.role)? {
+        labels.insert(label);
+    }
+    if let Some(pin) = &input.pin {
+        labels.insert(pin.template.clone().unwrap_or_else(|| "argv".into()));
+    }
+    if labels.len() > 1 {
+        return Err("conflicting recovery pins".into());
+    }
+    Ok(labels.into_iter().next())
+}
+
 fn real_recovery_decision(
     input: &recovery::RecoveryInput,
     selection_args: &Args,
 ) -> Result<recovery::RecoveryDecision, String> {
+    if !selection_args.request.role.is_empty() && selection_args.request.role != input.role {
+        return Err("recovery role does not match --role".into());
+    }
     let (attempts, gate) = recovery::preflight(input)?;
     if let Some(marker) = &gate
         && marker.action != recovery::RecoveryAction::Select
@@ -528,7 +551,12 @@ fn real_recovery_decision(
     if args.request.role.is_empty() {
         args.request.role = input.role.clone();
     }
-    let rejected = recovery::rejected_templates(&attempts);
+    if args.request.context.is_none() && input.authority.contexts.len() == 1 {
+        args.request.context = Some(input.authority.contexts[0].clone());
+    }
+    // Rejected-route history is a union over the immutable attempt chain, not
+    // only the latest folded observation for each assignment.
+    let rejected = recovery::rejected_templates(&input.attempts);
     let cooldowns: Vec<select::PoolCooldownFilter> = recovery::pool_cooldowns(input, &attempts)
         .into_iter()
         .map(|cooldown| select::PoolCooldownFilter {
@@ -537,45 +565,58 @@ fn real_recovery_decision(
             wait_until: cooldown.wait_until,
         })
         .collect();
-    let filter = select::SelectionFilter {
+    let authority = select::SelectionAuthority {
+        allowed_accounts: input.authority.allowed_accounts.iter().cloned().collect(),
+        allowed_permissions: input
+            .authority
+            .permission_profiles
+            .iter()
+            .cloned()
+            .collect(),
+        allowed_contexts: input.authority.contexts.iter().cloned().collect(),
+        paid_allowed: input.authority.paid_authorization == policy::SpendAuthorization::Standing,
+    };
+    let mut filter = select::SelectionFilter {
         rejected_templates: rejected.clone(),
-        pool_cooldowns: cooldowns.clone(),
+        pool_cooldowns: cooldowns,
+        allowed_templates: None,
+        authority: Some(authority),
     };
 
-    let explicit_pin = args
-        .request
+    let pin_label = effective_recovery_pin(input, &args)?;
+    let pin_rejected = pin_label
+        .as_ref()
+        .is_some_and(|label| rejected.contains(label));
+    let fallbacks: BTreeSet<String> = input
         .pin
-        .clone()
-        .or_else(|| input.pin.as_ref().and_then(|pin| pin.template.clone()));
-    let mut decision = if explicit_pin
-        .as_deref()
-        .is_some_and(|template| rejected.contains(template))
+        .as_ref()
+        .map(|pin| pin.authorized_fallbacks.iter().cloned().collect())
+        .unwrap_or_default();
+    let use_authorized_fallbacks = pin_rejected && !fallbacks.is_empty();
+
+    let mut fixed_pin_unavailable = pin_rejected && fallbacks.is_empty();
+    if pin_label.as_deref() == Some("argv") && args.helpers.is_none() && args.request.pin.is_none()
     {
+        fixed_pin_unavailable = true;
+    }
+    let decision = if fixed_pin_unavailable {
         Decision::new_for_recovery(&args.request)
     } else {
+        if use_authorized_fallbacks {
+            // A fallback is a subset restriction on automatic standing-policy
+            // selection, never a manual pin bypass.
+            args.request.pin = None;
+            args.helpers = None;
+            filter.allowed_templates = Some(fallbacks);
+        } else if let Some(label) = &pin_label
+            && args.request.pin.is_none()
+            && args.helpers.is_none()
+            && label != "argv"
+        {
+            args.request.pin = Some(label.clone());
+        }
         compute_decision(&args, Some(&filter))?
     };
-
-    if decision.outcome == Outcome::NoEligibleRoute
-        && let Some(pin) = &input.pin
-    {
-        for fallback in &pin.fallback_templates {
-            if rejected.contains(fallback) {
-                continue;
-            }
-            let mut fallback_args = clone_args(&args);
-            fallback_args.request.pin = Some(fallback.clone());
-            fallback_args.helpers = None;
-            let candidate = compute_decision(&fallback_args, Some(&filter))?;
-            if candidate.outcome == Outcome::Selected {
-                decision = candidate;
-                break;
-            }
-            if decision.outcome == Outcome::NoEligibleRoute && decision.template.is_none() {
-                decision = candidate;
-            }
-        }
-    }
 
     let mut output = if let Some(marker) = gate {
         marker
@@ -601,6 +642,9 @@ fn real_recovery_decision(
             .and_then(|candidate| candidate.allowance.as_ref())
             .map(|allowance| allowance.account_binding.clone())
             .filter(|binding| !binding.is_empty());
+        output.selected_account_identity = chosen
+            .and_then(|candidate| candidate.allowance.as_ref())
+            .and_then(|allowance| allowance.account_identity.clone());
         output.selected_pool_keys = chosen
             .and_then(|candidate| candidate.allowance.as_ref())
             .map(|allowance| allowance.pool_keys.clone())
@@ -627,24 +671,61 @@ fn real_recovery_decision(
             .last()
             .and_then(|attempt| attempt.candidate_head.clone());
     } else {
-        let waiting: Vec<String> = filter
-            .pool_cooldowns
-            .iter()
-            .filter_map(|cooldown| cooldown.wait_until.clone())
-            .collect();
-        let wait_only = decision.candidates.iter().any(|candidate| {
-            !filter.rejected_templates.contains(&candidate.template)
-                && !candidate.reasons.is_empty()
+        let mut wait_candidates = Vec::new();
+        for candidate in &decision.candidates {
+            let wait_only = !candidate.reasons.is_empty()
                 && candidate
                     .reasons
                     .iter()
-                    .all(|reason| reason == "route-backoff-or-reset-pending")
-        });
-        if wait_only && !waiting.is_empty() {
-            if let Some(wait) = waiting.iter().min().cloned() {
-                output.action = recovery::RecoveryAction::Wait;
-                output.wait_until = Some(wait);
+                    .all(|reason| reason == "route-backoff-or-reset-pending");
+            if !wait_only {
+                continue;
             }
+            let pools: BTreeSet<&str> = candidate
+                .allowance
+                .as_ref()
+                .map(|assessment| {
+                    assessment
+                        .pool_keys
+                        .iter()
+                        .map(String::as_str)
+                        .chain(assessment.pool_key.as_deref())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let applicable: Vec<String> = filter
+                .pool_cooldowns
+                .iter()
+                .filter(|cooldown| {
+                    cooldown
+                        .pool_keys
+                        .iter()
+                        .any(|key| pools.contains(key.as_str()))
+                })
+                .filter_map(|cooldown| cooldown.wait_until.clone())
+                .collect();
+            let unblock_at = applicable
+                .into_iter()
+                .filter_map(|value| remainder::parse_time_precise(&value).map(|time| (time, value)))
+                .max_by_key(|(time, _)| *time)
+                .map(|(_, value)| value);
+            if let Some(unblock_at) = unblock_at {
+                wait_candidates.push(recovery::WaitCandidate {
+                    template: candidate.template.clone(),
+                    unblock_at,
+                    pool_keys: pools.iter().map(|key| (*key).to_string()).collect(),
+                });
+            }
+        }
+        wait_candidates.sort_by(|left, right| {
+            left.unblock_at
+                .cmp(&right.unblock_at)
+                .then(left.template.cmp(&right.template))
+        });
+        if let Some(first) = wait_candidates.first() {
+            output.action = recovery::RecoveryAction::Wait;
+            output.wait_until = Some(first.unblock_at.clone());
+            output.wait_candidates = wait_candidates;
         } else {
             output.action = recovery::RecoveryAction::Blocked;
         }
@@ -661,12 +742,31 @@ fn real_recovery_decision(
             until: None,
         })
         .collect();
+    let pin_allowed = |selected: Option<&str>| {
+        if output.action != recovery::RecoveryAction::Select {
+            return true;
+        }
+        if let Some(pin) = &input.pin {
+            return selected.is_some_and(|selected| {
+                pin.template.as_deref() == Some(selected)
+                    || pin
+                        .authorized_fallbacks
+                        .iter()
+                        .any(|fallback| fallback == selected)
+            }) || (pin_label.as_deref() == Some("argv") && selected.is_none());
+        }
+        match pin_label.as_deref() {
+            None => true,
+            Some("argv") => selected.is_none(),
+            Some(label) => selected == Some(label),
+        }
+    };
     output.permission_boundary = recovery::PermissionBoundary {
-        account_preserved: input.authority.account_bindings.is_empty()
+        account_preserved: input.authority.allowed_accounts.is_empty()
             || output
-                .selected_account_binding
+                .selected_account_identity
                 .as_ref()
-                .is_some_and(|actual| input.authority.account_bindings.contains(actual)),
+                .is_some_and(|actual| input.authority.allowed_accounts.contains(actual)),
         permission_profile_preserved: input.authority.permission_profiles.is_empty()
             || output
                 .selected_permission_profile
@@ -680,18 +780,25 @@ fn real_recovery_decision(
         paid_route_within_standing_authorization: output.selected_spend_route
             != Some(select::SpendRoute::Paid)
             || input.authority.paid_authorization == policy::SpendAuthorization::Standing,
-        pin_preserved: input.pin.as_ref().is_none_or(|pin| {
-            output.selected_template.as_deref().is_none_or(|selected| {
-                pin.template.as_deref() == Some(selected)
-                    || pin
-                        .fallback_templates
-                        .iter()
-                        .any(|fallback| fallback == selected)
-            })
-        }),
+        pin_preserved: pin_allowed(output.selected_template.as_deref()),
         merge_authorization_changed: false,
         deployment_authorization_changed: false,
     };
+    if output.action == recovery::RecoveryAction::Select
+        && (!output.permission_boundary.account_preserved
+            || !output.permission_boundary.permission_profile_preserved
+            || !output.permission_boundary.context_preserved
+            || !output
+                .permission_boundary
+                .paid_route_within_standing_authorization
+            || !output.permission_boundary.pin_preserved)
+    {
+        output.action = recovery::RecoveryAction::Blocked;
+        output.selected_template = None;
+        output
+            .blockers
+            .push("authority-boundary-not-preserved".into());
+    }
     Ok(output)
 }
 
@@ -699,25 +806,54 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
     let args = parse_recovery_args(raw)?;
     let bytes = read_recovery_input(&args.input)?;
     let mut input = recovery::parse_input(&bytes)?;
+    if !args.selection.request.role.is_empty() && args.selection.request.role != input.role {
+        return Err("recovery role does not match --role".into());
+    }
+    let has_selector_authority = args.selection.policy.is_some()
+        || args.selection.helpers.is_some()
+        || args.selection.request.pin.is_some()
+        || input.pin.is_some();
+    if !has_selector_authority {
+        return Err(
+            "recovery requires inspected selector authority (--policy, --helpers, or --pin)".into(),
+        );
+    }
+
+    let mut forced_decision = None;
     if let Some(dir) = &args.coordination_dir {
-        let store = Store::new(dir)?;
-        let reservations = store.reservations()?;
-        for attempt in &mut input.attempts {
-            if let Some(id) = &attempt.reservation_id {
-                let Some(current) = reservations
-                    .iter()
-                    .find(|reservation| reservation.reservation_id == *id)
-                else {
-                    return Err(format!("reservation {id} not present in admission store"));
-                };
-                attempt.reservation_state = Some(current.state.clone());
+        let needs_lookup = input
+            .attempts
+            .iter()
+            .any(|attempt| attempt.reservation_id.is_some());
+        if needs_lookup {
+            let reservations = Store::reservations_readonly(dir)?;
+            for attempt in &mut input.attempts {
+                if let Some(id) = &attempt.reservation_id {
+                    let Some(current) = reservations
+                        .iter()
+                        .find(|reservation| reservation.reservation_id == *id)
+                    else {
+                        return Err(format!("reservation {id} not present in admission store"));
+                    };
+                    let identity_matches = current.assignment_id == attempt.assignment_id
+                        && current.role == input.role
+                        && current.template == attempt.template
+                        && input
+                            .task_id
+                            .as_ref()
+                            .is_none_or(|task_id| *task_id == current.task_id);
+                    if !identity_matches {
+                        forced_decision = Some(recovery::reservation_identity_mismatch(&input));
+                        break;
+                    }
+                    attempt.reservation_state = Some(current.state.clone());
+                }
             }
         }
     }
-    let decision = if uses_real_selector(&args.selection) {
-        real_recovery_decision(&input, &args.selection)?
-    } else {
-        recovery::evaluate(&input)
+    let decision = match forced_decision {
+        Some(decision) => decision,
+        None => real_recovery_decision(&input, &args.selection)?,
     };
     println!(
         "{}",
@@ -818,7 +954,14 @@ fn validate_admission_keys(
         "release" => common
             .iter()
             .copied()
-            .chain(["--reservation-id", "--expect-state"])
+            .chain([
+                "--reservation-id",
+                "--expect-state",
+                "--expect-assignment-id",
+                "--expect-role",
+                "--expect-template",
+                "--expect-task-id",
+            ])
             .collect(),
         "reconcile" => common
             .iter()
@@ -928,8 +1071,18 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                     );
                 }
             };
-            serde_json::to_value(store.release(required(&options, "--reservation-id")?, state)?)
-                .expect("reservation serializes")
+            let identity = sum_route::admission::ReleaseIdentity {
+                assignment_id: options.get("--expect-assignment-id").cloned(),
+                role: options.get("--expect-role").cloned(),
+                template: options.get("--expect-template").cloned(),
+                task_id: options.get("--expect-task-id").cloned(),
+            };
+            serde_json::to_value(store.release_with_identity(
+                required(&options, "--reservation-id")?,
+                state,
+                &identity,
+            )?)
+            .expect("reservation serializes")
         }
         "reconcile" => serde_json::to_value(store.reconcile(
             required(&options, "--reservation-id")?,

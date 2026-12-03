@@ -236,9 +236,10 @@ Recovery adds rejected-route and demonstrated shared-pool cooldown exclusions be
 It never treats self-attested route eligibility, template existence, executable identity, permission posture, quota, account binding, or paid authorization as proof.
 A successful decision embeds the complete real `select` record in `launch_decision`, including its policy revision, template revision, launch digest, executable facts, candidate reasons, allowance assessment, and spend decision.
 A fixed argv-only helper pin remains argv-only.
-Recovery never invents a template name for it, and fallback from any pin is limited to templates explicitly listed in the recovery record's `pin.fallback_templates`.
+Recovery never invents a template name for it, and fallback from any pin is limited to templates explicitly listed in the recovery record's `pin.authorized_fallbacks`.
 
-With `--coordination-dir`, recovery also reads the explicit admission store and replaces self-attested reservation states with the stored states for the named reservations.
+With `--coordination-dir`, recovery uses a strictly read-only admission-store lookup and replaces self-attested reservation states only when reservation, assignment, role, template, and available task identity match.
+A missing or uninitialized store is reported without creating the coordination directory, `reservations/`, or `lock`.
 The command otherwise remains read-only: it does not inspect terminals, read provider credentials, launch a replacement, write checkpoints, or mutate reservation files.
 A launcher applies any resulting reservation transition through the explicit `release` or `reconcile` subcommand after performing the reconciliation required by [Resume](../skills/sum-resume/SKILL.md).
 This separation keeps reservation mutation explicit and auditable while making route fallback deterministic.
@@ -250,12 +251,13 @@ Unknown extension fields are accepted only as opaque data and never change class
 The required top-level fields are `schema`, `role`, positive `max_attempts`, RFC 3339 `evaluated_at`, and the required `attempts` array.
 Omitting `attempts` is malformed input.
 Legacy flattened `routes` may be supplied to the pure evaluator, but they are not selection evidence for the real recovery command.
-`authority` records the standing authorized account bindings, permission profiles, contexts, and `paid_authorization` copied from the current approved routing decision and explicit operator constraints.
+`authority` records the standing authorized redacted account identities in `allowed_accounts`, permission profiles, contexts, and `paid_authorization` copied from the current approved routing decision and explicit operator constraints.
 `pin` records an explicit user pin or fixed `helpers.json` launch choice plus any fallback templates that pin explicitly authorizes.
 An argv-only fixed helper omits `pin.template`.
 
 Each attempt carries a stable nonempty `assignment_id`, template or fixed-launch label, typed outcome, typed `evidence_source`, optional structured native launch receipt, observed time, known pool keys, reset/retry evidence, optional admission reservation identity/state, writer/checkpoint/external-action facts, and candidate head.
 `launch_receipt.started` and `launch_receipt.first_message_sent` are `true`, `false`, or `"unknown"`.
+Every dispatchable post-launch outcome requires coherent native delivery evidence and its outcome-specific typed evidence source.
 `worktree_changes` is `confirmed-none`, `partial-work`, or `unknown`; it never conflates confirmed absence, partial changes, and uninspected state.
 A `reservation_id` and `reservation_state` must appear together.
 Empty pool keys, invalid timestamps, invalid commit-shaped candidate heads, missing assignment identities, and contradictory live admission observations are invalid or require reconciliation.
@@ -288,8 +290,8 @@ The typed outcomes are:
 
 Outcome labels never override contradictory native evidence.
 A dispatchable outcome with `first_message_sent: false`, missing launch delivery evidence without completed settlement reconciliation, a non-native quota evidence source, or a pre-launch label contradicted by startup or worktree evidence is `reconcile-required` rather than a replacement trigger.
-Repeated rows for one `assignment_id` fold into one attempt for the finite retry budget.
-No possibly-live earlier attempt may be hidden by a later row.
+Repeated rows for one `assignment_id` fold into one attempt for the finite retry budget only while template and reservation identity remain immutable.
+No possibly-live earlier attempt may be hidden by a later row without an explicit matching verified reconciliation receipt.
 
 The output schema is `sum-route-recovery-decision-v1`.
 Its `action` is `select`, `wait`, `blocked`, or `reconcile-required`.
@@ -305,7 +307,7 @@ A confirmed quota refusal with known pool keys also cooldowns untried routes sha
 A reset/retry timestamp earlier than or equal to the refusal establishes nothing.
 A demonstrated shared pool with no usable post-refusal timing blocks same-pool replacements as `shared-pool-exhausted-no-reset` for the chain.
 Without pool keys the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.
-A route-level future `reset_at` or `backoff_until` produces a `wait` decision with the earliest supported timestamp when waiting is the only remaining blocker.
+For each otherwise authorized timed candidate, recovery first takes the latest applicable future cooldown on that candidate and then chooses the earliest of those per-candidate unblock times as the outer `wait_until`; `wait_candidates` records the supporting template, pools, and unblock time.
 Elapsed time alone never settles an ambiguous launch, a reservation, a checkpoint, a worker, or an externally visible action.
 
 A pin can recover only to the pin itself or to templates named in its explicit `fallback_templates` list.

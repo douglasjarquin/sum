@@ -150,7 +150,8 @@ If those facts cannot be established, keep the dependent step blocked and contin
 
 Launch a replacement only from a fresh bounded brief grounded in the checkpoint and actual repository state.
 Preserve the immediate parent, independent reviewer boundary, permission boundary, authorized account/context constraints, report route, and user merge/adoption authority.
-Record the replacement only from the embedded real selector decision returned by recovery, with unknown account/context identity remaining unknown rather than invented.
+Record planned route/account/context from the embedded real selector decision separately from observed replacement launch or runtime identity.
+Never copy planned selector values into observed facts; unknown observed account/context identity remains unknown rather than invented.
 Recheck prior pushes, PR edits, comments, deployments, or other externally visible actions before replaying any of them.
 Record why the route changed and exactly which remaining work was assigned.
 

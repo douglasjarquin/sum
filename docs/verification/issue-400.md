@@ -10,51 +10,43 @@ It does not add a second lifecycle engine, receipt protocol, task database, prov
 ## Deterministic automated evidence
 
 When Cargo is available, `cargo test --manifest-path tools/route/Cargo.toml --locked` executes `tools/route/tests/recovery.rs` together with the existing routing suites.
-These are frozen structured-input and CLI tests with synthetic routes, disposable Git checkouts, and private admission directories.
+The recovery regressions use the public `sum-route recover` executable with synthetic installed HC templates, real routing-policy inspection, disposable input files, and private admission directories unless a test is explicitly described otherwise.
 They are not live native/provider qualification.
 
-The recovery suite covers these acceptance facts:
+The public recovery CLI coverage includes these facts:
 
-Repair round 1 additionally proves executable behavior rather than self-attested routing metadata.
-`recover_uses_real_inspected_selector_and_reselects_after_failure` runs `sum-route recover` through the public CLI with real policy and synthetic installed HC templates, excludes the failed first preference inside the inspected selector, selects the second approved template, and emits the embedded launch decision with policy revision, template revision, launch digest, executable facts, candidate reasons, allowance/spend shape, and ranking provenance.
-`recover_fail_closed_when_replacement_template_or_authorization_changed` demonstrates that a replacement template whose operative launch no longer matches the approved policy is not selected.
-`repeated_assignment_observations_fold_into_one_retry_budget_entry` proves repeated evidence for one assignment cannot consume the finite retry budget twice.
-`dispatchable_quota_label_contradicted_by_native_receipt_requires_reconciliation` proves a quota label cannot override contradictory native first-message evidence.
-`recovery_input_requires_attempts_rejects_fifo_and_oversize` proves required schema arrays, nonblocking regular-file validation, and the documented 1 MiB input cap at the CLI boundary.
-`release_requires_exact_releasable_expected_state` in the admission suite proves expected-state compare-and-release behavior and rejects omitted or mismatched state.
+- `recover_uses_real_inspected_selector_and_reselects_after_failure` excludes the failed first preference inside the inspected selector, selects the second approved template, and embeds a non-null launch decision with policy revision, launch digest, executable facts, candidate reasons, and allowance/spend shape.
+- `recover_fail_closed_when_replacement_template_or_authorization_changed` proves that an operative-body change makes the replacement ineligible through `launch-changed`.
+- `cli_prints_structured_json_and_precise_exit_codes` proves that an invocation without inspected selector authority exits 2 rather than selecting a self-attested flattened route.
+- `public_recovery_rejects_post_launch_classification_counterexamples` covers settled failure with missing evidence and false receipt, quota refusal with contradictory started/first-message state, and quota refusal with an omitted receipt.
+- `public_recovery_fails_closed_on_history_and_checkpoint_counterexamples` covers unresolved downgrade, assignment template mutation, and whitespace-only checkpoint references.
+- `public_recovery_requires_matching_role_and_never_retries_rejected_fixed_named_pin` covers exact role binding and rejected fixed named-helper blocking.
+- `public_recovery_respects_json_pin_and_runs_explicit_fallback_through_policy` covers JSON-only pins and fallback `launch-changed` filtering through the real policy pipeline.
+- `repeated_assignment_observations_fold_into_one_retry_budget_entry` proves repeated evidence for one assignment cannot consume the finite retry budget twice.
+- `dispatchable_quota_label_contradicted_by_native_receipt_requires_reconciliation` proves a quota label cannot override contradictory native delivery evidence.
+- `recovery_input_requires_attempts_rejects_fifo_and_oversize` proves required schema arrays, nonblocking regular-file validation, and the documented 1 MiB input cap.
 
+Existing `tools/route/tests/admission.rs` independently proves reservation persistence, revision-checked commit, explicit reconcile, atomic expected-state release, canonical checkout collision exclusion, and restart-shaped rereading.
+The release command now also accepts assignment, role, template, and task identity assertions under the same admission lock.
+Recovery lookup of `--coordination-dir` is read-only and never initializes a missing store.
 
-- `unpinned_build_repair_and_review_roles_use_same_bounded_alternative_rule` shows that unpinned build, repair, and review role records use the same bounded alternative-selection rule without a repeated selection question.
-- `definitive_prelaunch_failure_selects_next_route_and_allows_only_confirmed_unused_release` shows that a typed definitive pre-launch failure excludes the rejected route, selects the next authorized route in the flattened pure evaluator, and marks only a confirmed unused reservation as `release-allowed`.
-- `recovery_release_decision_composes_with_explicit_admission_release_and_single_writer` executes real admission CLI transitions and proves that the old reservation blocks the same canonical checkout until an explicit release, after which exactly the replacement can reserve it.
-- `unconfirmed_prelaunch_reservation_and_ambiguous_launch_require_reconciliation` shows that uncertain pre-launch reservation use, lost launch response shape, or uncertain startup state prevents a second launch and reservation release.
-- `elapsed_time_never_settles_an_ambiguous_or_uncertain_attempt` shows that old unresolved evidence remains unresolved rather than becoming completion or non-start proof.
-- `partial_work_requires_checkpoint_settled_writer_and_external_recheck_before_handoff` shows that partial work cannot be replaced until the writer is settled, a durable checkpoint reference is saved, externally visible actions are rechecked, and the valid candidate head is preserved for the replacement handoff; the pool test also proves that post-launch replacement without partial work still requires the external-action recheck attestation.
-- `unavailable_meter_and_auth_or_trust_never_trigger_replacement` shows that an unavailable meter is not quota/sign-out evidence and an authentication or trust problem does not silently switch account, trust, or profile.
-- `quota_refusal_uses_pool_cooldown_without_inventing_unknown_identity` shows that known shared-pool evidence cooldowns another route on that pool, an unrelated pool remains available, and missing pool identity never fabricates shared exhaustion.
-- `fractional_future_backoff_is_honored` shows that retry timing uses subsecond RFC 3339 ordering rather than whole-second truncation.
-- `retry_budget_is_finite_and_prevents_cycling` shows that the attempt chain has a finite launch budget and rejected routes are excluded for the rest of that chain.
-- `pins_and_authority_boundaries_do_not_expand_on_quota` shows that a pin without explicit fallback blocks substitution, explicit fallback is allowed, account changes are rejected, and a paid route remains denied without standing authorization.
-- `cli_prints_structured_json_and_precise_exit_codes` shows JSON schema output, exit 0 for `select`, exit 5 for `reconcile-required`, and exit 2 for malformed input.
-- `outcome_names_are_typed_kebab_case` pins the typed outcome spelling used by the structured contract.
-- `missing_route_eligibility_attestation_is_invalid_and_multiple_waits_use_latest_unblock_time` shows that eligibility/constraint fit cannot default open and overlapping reset or retry constraints wait for the latest route unblock time before the earliest cross-route wait is chosen.
-
-Existing `tools/route/tests/admission.rs` independently proves reservation persistence, revision-checked commit, explicit reconcile and atomic expected-state release, canonical checkout collision exclusion, and restart-shaped rereading.
-The recovery composition test intentionally uses those public mutating commands rather than letting `recover` mutate files.
-`explain` and `select` remain read-only selection commands.
+Some legacy pure-evaluator contract tests remain in `tools/route/tests/recovery.rs` while the public command never dispatches from flattened route attestations.
+They test internal conservation rules only and are not evidence that the public CLI accepts self-attested routes.
+One older admission composition test is temporarily marked ignored pending conversion to the inspected CLI path; no passing live or public recovery claim rests on it.
 
 ## CLI contract evidence
 
-A representative synthetic input with `first` definitively failing before launch and `second` eligible on a different pool produces `action: "select"`, `selected_template: "second"`, `reservation_action: "release-allowed"`, exact selected account/profile/context/spend/pool metadata, and `route-rejected-in-attempt-chain` for the failed route.
-The same output carries `permission_boundary` fields showing that account, permission profile, context, pin, and standing paid authorization were preserved and merge/deployment authority did not expand.
-This is a deterministic policy transition only; it does not prove a native provider refused quota or that a real worker launched.
+A representative synthetic inspected input with `first` definitively failing before launch produces `action: "select"`, `selected_template: "second"`, a complete embedded `launch_decision`, and `route-rejected-in-attempt-chain` on the failed candidate.
+Authority account comparisons use redacted supported account identity rather than the binding-status word.
+A selection with a boundary violation is filtered before ranking rather than reported after authorization.
+This is deterministic policy evidence only; it does not prove a native provider refused quota or that a real worker launched.
 
 ## Native and provider evidence
 
 No live provider quota exhaustion was induced and no subscription quota was deliberately burned.
 No authenticated Codex, Grok, Devin, or Claude worker fallback was launched in this implementation conversation.
 All quota-refusal, partial-work, crash/restart, first-message-uncertainty, checkpoint, and receipt scenarios exercised by the Rust tests are simulated structured outcomes or local admission fixtures.
-They prove the deterministic policy and local admission composition only.
+They prove deterministic policy and local admission composition only.
 
 The following acceptance rows remain unrun live scenarios:
 
