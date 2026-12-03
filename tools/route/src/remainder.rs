@@ -2447,6 +2447,10 @@ pub fn verified_fresh_account_for_launch(
     }
     let profile = launch_profile.unwrap_or("default");
     let unscoped_allowed = unscoped_outcome_allowed(&provider, policy, launch_env_keys);
+    let exact_scope =
+        scoped_context_outcome_key(&provider, profile, collection_context.unwrap_or_default());
+    let live_attempted =
+        collection_context.is_some() && evidence.attempted_live_scopes.contains(&exact_scope);
     let scoped_unavailable = collection_context.is_some_and(|context| {
         evidence
             .scoped_account_failures
@@ -2459,7 +2463,7 @@ pub fn verified_fresh_account_for_launch(
         })
         .map(String::as_str)
         .or_else(|| {
-            unscoped_allowed.then_some(())?;
+            (!live_attempted && unscoped_allowed).then_some(())?;
             evidence
                 .scoped_outcomes
                 .get(&scoped_outcome_key(&provider, profile))
@@ -2467,15 +2471,12 @@ pub fn verified_fresh_account_for_launch(
         })
         == Some("unavailable");
     // A failed same-scope refresh is newer authority than any pre-refresh
-    // captured identity for that scope. Never fall back across it; unrelated
-    // provider/profile/context keys remain isolated by the scoped maps.
+    // captured identity for that scope. Once live collection was attempted,
+    // unscoped captured outcomes and observations never substitute for the live
+    // result; unrelated provider/profile/context keys remain isolated.
     if scoped_unavailable {
         return LaunchAccountEvidence::Unusable;
     }
-    let exact_scope =
-        scoped_context_outcome_key(&provider, profile, collection_context.unwrap_or_default());
-    let live_attempted =
-        collection_context.is_some() && evidence.attempted_live_scopes.contains(&exact_scope);
     let observations: Vec<_> = evidence
         .for_provider(&provider)
         .into_iter()
@@ -2495,6 +2496,22 @@ pub fn verified_fresh_account_for_launch(
                 )
         })
         .collect();
+    if live_attempted {
+        let accounts: BTreeSet<&str> = observations
+            .iter()
+            .filter(|observation| {
+                observation.outcome == "complete"
+                    && observation.freshness == "fresh"
+                    && observation.account.binding == "verified"
+                    && !observation.account.disputed
+                    && !observation.account.last_observed.is_empty()
+            })
+            .map(|observation| observation.account.last_observed.as_str())
+            .collect();
+        if accounts.len() > 1 {
+            return LaunchAccountEvidence::Unusable;
+        }
+    }
     let Some(newest_time) = observations
         .first()
         .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))

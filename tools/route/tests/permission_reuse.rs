@@ -1873,6 +1873,60 @@ fn write_layer_config(dir: &Path) {
     fs::write(dir.join(".codex/config.toml"), complete_workspace_config()).unwrap();
 }
 
+fn write_read_only_layer_config(dir: &Path) {
+    fs::create_dir_all(dir.join(".codex")).unwrap();
+    fs::write(
+        dir.join(".codex/config.toml"),
+        "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"disabled\"\n",
+    )
+    .unwrap();
+}
+
+fn danger_home_trusting(repo: &Path) -> String {
+    trusted_project_base(repo).replace(
+        "sandbox_mode = \"read-only\"",
+        "sandbox_mode = \"danger-full-access\"",
+    )
+}
+
+fn select_inherited_boundary(
+    lab: &Lab,
+    cwd: &Path,
+    facts: &template::LaunchFacts,
+) -> std::process::Output {
+    let mut policy = lab.policy();
+    policy["templates"]["codex-inherited"] =
+        lab.candidate_from_facts("codex-inherited", facts.clone());
+    policy["roles"]["build"]["preference"] = json!(["codex-inherited"]);
+    let policy_path = lab.root.join("boundary-routing.json");
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let machine = local_machine();
+    Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "select",
+            "--role",
+            "build",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--machine",
+            &machine,
+            "--project",
+            "example/app",
+            "--context",
+            "work",
+            "--operation",
+            "implement",
+            "--launch-cwd",
+            cwd.to_str().unwrap(),
+            "--require-technical-boundary",
+            "read-only-fs",
+        ])
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn codex_project_markers_and_exact_layer_trust_follow_native_discovery() {
     let lab = Lab::new();
@@ -2034,20 +2088,12 @@ fn codex_real_worktree_registration_is_required_for_repository_trust() {
 fn codex_separate_git_dir_linked_worktree_inherits_main_checkout_trust() {
     let lab = Lab::new();
     lab.inventory();
-    let gitdir = lab.root.join("separate-gitdir");
     let main = lab.root.join("separate-main");
+    let gitdir = main.join("separate-gitdir");
     let linked = lab.root.join("separate-linked");
     let status = Command::new("git")
         .args(["init", "--quiet", "--separate-git-dir"])
         .arg(&gitdir)
-        .arg(&main)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&main)
-        .args(["config", "core.worktree"])
         .arg(&main)
         .status()
         .unwrap();
@@ -2077,17 +2123,92 @@ fn codex_separate_git_dir_linked_worktree_inherits_main_checkout_trust() {
         .status()
         .unwrap();
     assert!(status.success());
-    write_layer_config(&linked);
-    let home = write_codex_home(&lab, Some(&trusted_project_base(&main)));
+    write_read_only_layer_config(&linked);
+    let home = write_codex_home(&lab, Some(&danger_home_trusting(&main)));
     inherited_codex(&lab, &home);
     let facts = inspect_at(&lab, "codex-inherited", &linked);
     assert_eq!(facts.permission_posture, PermissionPosture::Observed);
     assert!(
         facts
             .effective_permission
-            .contains("sandbox_mode=workspace-write"),
+            .contains("sandbox_mode=read-only"),
         "{}",
         facts.effective_permission
+    );
+    let output = select_inherited_boundary(&lab, &linked, &facts);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn codex_sibling_common_git_dir_never_inherits_core_worktree_trust() {
+    let lab = Lab::new();
+    lab.inventory();
+    let gitdir = lab.root.join("sibling-gitdir");
+    let main = lab.root.join("sibling-main");
+    let linked = lab.root.join("sibling-linked");
+    fs::create_dir_all(&main).unwrap();
+    let status = Command::new("git")
+        .args(["init", "--quiet", "--separate-git-dir"])
+        .arg(&gitdir)
+        .arg(&main)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["config", "core.worktree", "../sibling-main"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "add", "--quiet", "-b", "sibling-wt"])
+        .arg(&linked)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    write_read_only_layer_config(&linked);
+    let home = write_codex_home(&lab, Some(&danger_home_trusting(&main)));
+    inherited_codex(&lab, &home);
+    let facts = inspect_at(&lab, "codex-inherited", &linked);
+    assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
+    let output = select_inherited_boundary(&lab, &linked, &facts);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("technical-boundary-unknown:read-only-fs"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -2561,34 +2682,70 @@ printf '%s\n' "{\"schema_version\":\"v1\",\"provider\":\"devin\",\"profile\":\"d
 }
 
 fn live_v2_script(provider: &str, account: &str, observed_at: &str) -> String {
-    let observation = json!({
-        "schema_version": "v1",
-        "provider": provider,
-        "profile": "default",
-        "account": {"last_observed": account, "binding": "verified"},
-        "source": {"kind": "test", "name": "test"},
-        "observed_at": observed_at,
-        "freshness": "fresh",
-        "outcome": "complete",
-        "windows": []
-    });
+    live_v2_script_observations(provider, &[(account, observed_at)])
+}
+
+fn live_v2_script_observations(provider: &str, entries: &[(&str, &str)]) -> String {
+    let observations: Vec<Value> = entries
+        .iter()
+        .map(|(account, observed_at)| {
+            json!({
+                "schema_version": "v1",
+                "provider": provider,
+                "profile": "default",
+                "account": {"last_observed": account, "binding": "verified"},
+                "source": {"kind": "test", "name": "test"},
+                "observed_at": observed_at,
+                "freshness": "fresh",
+                "outcome": "complete",
+                "windows": []
+            })
+        })
+        .collect();
+    let metadata: Vec<Value> = observations
+        .iter()
+        .map(|observation| {
+            json!({
+                "provider": observation["provider"],
+                "profile": observation["profile"],
+                "observed_at": observation["observed_at"],
+                "source_binding": {
+                    "status": "established",
+                    "reference": "sbv1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "windows": {}
+            })
+        })
+        .collect();
     let envelope = json!({
         "schema_version": "v2",
         "outcome": "complete",
-        "observations": [observation.clone()],
-        "observation_metadata": [{
-            "provider": observation["provider"],
-            "profile": observation["profile"],
-            "observed_at": observation["observed_at"],
-            "source_binding": {
-                "status": "established",
-                "reference": "sbv1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            },
-            "windows": []
-        }],
+        "observations": observations,
+        "observation_metadata": metadata,
         "diagnostics": []
     });
-    format!("printf '%s\\n' '{}'\\n", envelope)
+    format!("printf '%s\\n' '{}'\n", envelope)
+}
+
+fn legacy_fallback_account_script(account: &str) -> String {
+    format!(
+        r#"format=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--format" ]; then
+        format="$2"
+        shift 2
+    else
+        shift
+    fi
+done
+if [ "$format" = "json-v2" ]; then
+    echo 'unsupported format "json-v2"' >&2
+    exit 2
+fi
+observed=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
+printf '%s\n' "{{\"schema_version\":\"v1\",\"provider\":\"devin\",\"profile\":\"default\",\"account\":{{\"last_observed\":\"{account}\",\"binding\":\"verified\"}},\"source\":{{\"kind\":\"test\",\"name\":\"test\"}},\"observed_at\":\"${{observed}}\",\"freshness\":\"fresh\",\"outcome\":\"complete\",\"windows\":[]}}"
+"#
+    )
 }
 
 #[test]
@@ -2630,6 +2787,121 @@ fn cli_attempted_live_v2_refresh_supersedes_same_scope_capture() {
                 "fixed={fixed} seconds_older={seconds_older}"
             );
         }
+    }
+}
+
+#[test]
+fn cli_live_v2_matching_account_authorizes() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (base, _) = exact_cli_args(&lab, fixed);
+        let body = live_v2_script(
+            "devin",
+            "account:test",
+            &sum_route::remainder::current_time(),
+        );
+        let (bin, count) = counting_remainder(&lab, &body);
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "fixed={fixed}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&count).unwrap().lines().count(),
+            1,
+            "fixed={fixed}"
+        );
+    }
+}
+
+#[test]
+fn cli_legacy_fallback_live_refresh_supersedes_pre_refresh_unavailable_capture() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (base, _) = exact_cli_args(&lab, fixed);
+        let unavailable = unavailable_file(&lab, "pre-refresh-unavailable.json", "devin");
+        let (bin, count) =
+            counting_remainder(&lab, &legacy_fallback_account_script("account:test"));
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-file".into(),
+                unavailable.to_string_lossy().into_owned(),
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "fixed={fixed}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&count).unwrap().lines().count(),
+            2,
+            "fixed={fixed}"
+        );
+    }
+}
+
+#[test]
+fn cli_live_v2_conflicting_accounts_across_timestamps_refuse() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (base, _) = exact_cli_args(&lab, fixed);
+        let newer_at = sum_route::remainder::current_time();
+        let older_at = sum_route::remainder::format_time(
+            sum_route::remainder::parse_time(&newer_at).unwrap() - 2,
+        );
+        let body = live_v2_script_observations(
+            "devin",
+            &[("account:other", &older_at), ("account:test", &newer_at)],
+        );
+        let (bin, count) = counting_remainder(&lab, &body);
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "fixed={fixed}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("account-unverified"),
+            "fixed={fixed}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(&count).unwrap().lines().count(),
+            1,
+            "fixed={fixed}"
+        );
     }
 }
 
