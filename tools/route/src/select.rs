@@ -699,9 +699,9 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 });
             if candidate.spend.as_ref().is_some_and(|spend| {
                 matches!(spend.route, SpendRoute::Paid | SpendRoute::SavedReset)
-            }) && (allowance.0 >= 3
+            }) && (allowance.1 >= 3
                 || blocked_with_alternate
-                || !matches!(allowance.1, 0 | 1)
+                || !matches!(allowance.0, 0 | 1)
                 || matches!(
                     candidate.allowance.as_ref().map(|a| a.value),
                     Some(remainder::AllowanceValue::Zero)

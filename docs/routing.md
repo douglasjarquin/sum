@@ -159,7 +159,8 @@ Collection contexts come only from one frozen approved template inspection set t
 The same frozen inspection set is used for live collection and the final decision; `fallback: "none"` never collects a later preference's account.
 Validated `env` assignments and explicit unsets are applied to the child without exposing values in decisions.
 `PROFILE` and the provider credential context are derived independently from the current approved templates for the selected role; the ambient default profile is used only when that role's template uses the default context.
-The credential context digest covers the supported Remainder selectors `CODEX_HOME`, `GROK_HOME`, `GROK_AUTH_JSON`, `GROK_AUTH_PATH`, `DEVIN_CREDENTIALS`, `DEVIN_HOME`, `XDG_DATA_HOME`, and `HOME`, including explicit assignments and explicit unsets.
+The credential context digest covers the supported Remainder selectors `CODEX_HOME`, `GROK_HOME`, `GROK_AUTH`, `GROK_AUTH_JSON`, `GROK_AUTH_PATH`, `DEVIN_CREDENTIALS`, `DEVIN_HOME`, `XDG_DATA_HOME`, and `HOME`, including explicit assignments and explicit unsets.
+Path-valued credential selectors must be absolute in both approved wrappers and the inherited collection environment; a relative or empty value is rejected so collection cannot depend on the caller's working directory.
 The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2, empty stdout, and the producer's exact quoted unsupported-format diagnostic for `"json-v2"` on stderr.
 When exit 1, 2, 3, or 130 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.
 The subprocess is bounded by a ten-second deadline, evidence input is capped at 2 MiB, and stderr is never copied into routing records.
@@ -171,10 +172,12 @@ Established `source_binding.reference` values are opaque `sbv1_...` strings; onl
 Applicability execution remains provider-unknown unless the producer proves it, so exact role or capability equality with a provider product label is not applicability evidence.
 `default` names the harness default context, while an exact `sbv1_...` value binds to that established source reference.
 A custom operator label is only a mapping hint, never credential identity.
-Live evidence is tagged internally with the exact collection-context digest; a wrong digest never matches an ambient, custom-label, or exact-source mapping, and custom-label or exact-source mappings never accept untagged captured evidence.
+Live evidence is tagged internally in Rust with the exact collection-context digest; a wrong digest never matches an ambient, custom-label, or exact-source mapping, and custom-label or exact-source mappings never accept untagged captured evidence.
+A producer-controlled `sum_route_collection_context` field in captured JSON is only untrusted file data and is never live provenance.
 Live collection failure outcomes are scoped to the same provider, profile, and collection-context digest, while untagged file outcomes can apply only to ambient default mappings.
 Ambient default mappings may use untagged captured evidence only because no credential override is part of the approved launch.
 Pool keys are redacted digests over provider plus verified/historical account identity or established source binding and demonstrated account-window or provider-window semantics; template names and template-local operator product labels are not pool identity.
+When neither principal identity is established, `pool_key` and `pool_keys` remain empty rather than fabricating a generic key, so an explicit pool cap fails closed as `pool-key-required`.
 `allowance.pool_key` is the primary compatibility key, while `allowance.pool_keys` is the sorted complete set of demonstrated constrained pools for the route.
 
 Collection/freshness and value state are separate axes.
@@ -186,9 +189,10 @@ Producer diagnostics, retry deadlines, availability-control states, provider ide
 Paid, prepaid, metered, and credit-family windows are excluded before conservative or manual applicability.
 Positive balances, `availability_controls`, Codex Fast hints, and provider identifiers never create spending permission.
 Manual `allowance.windows` is an explicit operator applicability assertion, not a way to reclassify paid windows as included allowance.
-A missing manual or jointly linked constraint keeps effective allowance unknown unless another present included constraint is already definitively zero.
-A jointly linked paid, prepaid, metered, or credit-family window stays on the spend path and never zeroes included allowance.
-Configured percentage and amount reserves are evaluated against every applicable same-unit included window before a representative scalar is chosen.
+A missing manual or jointly linked constraint, or any present included window without a usable remaining reading, keeps effective allowance unknown.
+A jointly linked paid, prepaid, metered, spend-class, or credit-family window stays on the spend path and never zeroes included allowance, including a paid or metered percentage-shaped Grok window.
+Configured percentage and amount reserves are evaluated independently against every fresh usable applicable same-unit included window before aggregate defined or unknown state is decided.
+Under headroom ranking, demonstrably usable known included allowance ranks ahead of unknown allowance; collection quality then prefers fresh over partial among otherwise comparable usable readings.
 Finite same-unit included windows are ranked by reset time, positive uniform-pace reserve (unused-at-risk allowance first), and amount only when the eligible candidates are comparable; mixed units fall back to policy preference.
 `quota: "ignore"` always means configured preference order only, including when Remainder evidence exists.
 
@@ -218,7 +222,7 @@ sum-route reservations --coordination-dir "$PRIVATE/reservations"
 `--repository-limit` requires `--repository` in the same reservation; omitting repository identity is invalid rather than silently skipping that cap.
 Checkout paths must exist inside a Git worktree and are canonicalized to the enclosing worktree root before comparison, so symlink, `.`/`..`, root, and subdirectory aliases cannot duplicate a writer.
 `--checkout-limit` requires `--checkout`, including a zero limit.
-Repeat `--pool-key` for every `allowance.pool_keys` value emitted by the selected route; all keys are checked and held atomically under the same admission lock.
+Repeat `--pool-key` for every `allowance.pool_keys` value emitted by the selected route; all keys are checked and held atomically under the same admission lock, with occupancy counted independently per key at both reserve and commit.
 A route with no pool evidence may reserve without `--pool-key` when only total, repository, or checkout limits apply, and the record stores `pool_keys: []` rather than fabricating identity.
 `--pool-limit` fails closed when no nonempty `--pool-key` is supplied.
 The coordination directory and its reservations directory must be real private owner-owned directories (`0700`); reservation and lock files are private owner-owned files, symlink-free, staged uniquely, synced, atomically renamed, and directory-synced where the platform supports it.

@@ -3092,6 +3092,31 @@ fn evidence_set(json: &str) -> sum_route::remainder::EvidenceSet {
     sum_route::remainder::EvidenceSet::parse(json.as_bytes(), "fixture")
 }
 
+fn live_evidence_set(
+    json: &str,
+    provider: &str,
+    context: &str,
+) -> sum_route::remainder::EvidenceSet {
+    let mut set = evidence_set(json);
+    for observation in &mut set.observations {
+        if observation.provider == provider {
+            observation
+                .extra
+                .remove(sum_route::remainder::COLLECTION_CONTEXT_KEY);
+            observation.collection_context = Some(context.to_string());
+        }
+    }
+    set
+}
+
+fn approved_grok_context() -> String {
+    sum_route::remainder::collection_context_id(
+        "grok",
+        "default",
+        &[("GROK_HOME".to_string(), Some("/synthetic".to_string()))],
+    )
+}
+
 fn decide_with_evidence(
     lab: &Lab,
     policy_text: &str,
@@ -3179,7 +3204,11 @@ fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct
             Some(50.0),
             "2999-03-10T00:00:00Z",
         );
-        let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
+        let evidence = live_evidence_set(
+            &format!("{{\"observations\":[{devin},{grok}]}}"),
+            "grok",
+            &approved_grok_context(),
+        );
         assert!(
             evidence.diagnostics.is_empty(),
             "{:?}",
@@ -3247,7 +3276,11 @@ fn remainder_expiring_included_allowance_and_shared_pool_are_explained() {
         Some(80.0),
         "2999-03-10T00:00:00Z",
     );
-    let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
+    let evidence = live_evidence_set(
+        &format!("{{\"observations\":[{devin},{grok}]}}"),
+        "grok",
+        &approved_grok_context(),
+    );
     let decision = decide_with_evidence(&lab, &policy, &evidence);
     assert_eq!(decision.template.as_deref(), Some("devin-swe21-high"));
     let devin_result = decision
@@ -3424,7 +3457,11 @@ fn usable_partial_included_route_outranks_fresh_zero_paid_fallback() {
     let grok =
         approved_grok_collection_fixture("verified", "defined", Some(50.0), "2999-03-10T00:00:00Z")
             .replace(r#""outcome":"complete""#, r#""outcome":"partial""#);
-    let evidence = evidence_set(&format!("{{\"observations\":[{devin},{grok}]}}"));
+    let evidence = live_evidence_set(
+        &format!("{{\"observations\":[{devin},{grok}]}}"),
+        "grok",
+        &approved_grok_context(),
+    );
     let decision = decide_with_evidence(&lab, &policy, &evidence);
     assert_eq!(
         decision.template.as_deref(),
@@ -3698,9 +3735,9 @@ fn custom_home_requires_exact_approved_collection_context_and_profile() {
             "2999-03-10T00:00:00Z",
         );
         let mut value: serde_json::Value = serde_json::from_str(&grok).unwrap();
-        value[sum_route::remainder::COLLECTION_CONTEXT_KEY] = tag.into();
+        value[sum_route::remainder::COLLECTION_CONTEXT_KEY] = tag.clone().into();
         value["profile"] = profile.into();
-        let evidence = evidence_set(&value.to_string());
+        let evidence = live_evidence_set(&value.to_string(), "grok", &tag);
         let decision = decide_with_evidence(&lab, &policy, &evidence);
         let candidate = decision
             .candidates

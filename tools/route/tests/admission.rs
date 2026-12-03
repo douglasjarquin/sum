@@ -552,3 +552,54 @@ fn trailing_space_checkout_identity_is_preserved_and_distinct() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+fn pool_only_args(dir: &Path, assignment: &str, keys: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        assignment.into(),
+        "--assignment-id".into(),
+        assignment.into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-limit".into(),
+        "2".into(),
+    ];
+    for key in keys {
+        args.push("--pool-key".into());
+        args.push((*key).into());
+    }
+    args
+}
+
+#[test]
+fn multi_key_pool_occupancy_is_counted_independently_per_key() {
+    let (_root, dir) = lab();
+    for (assignment, keys) in [("one", vec!["A"]), ("two", vec!["A"])] {
+        let result = run(&pool_only_args(&dir, assignment, &keys));
+        assert_eq!(result.0, 0, "{}: {}", assignment, result.2);
+    }
+    let disjoint = run(&pool_only_args(&dir, "three", &["B"]));
+    assert_eq!(disjoint.0, 0, "{disjoint:?}");
+    let capped = run(&pool_only_args(&dir, "four", &["A", "B"]));
+    assert_eq!(capped.0, 2);
+    assert!(capped.2.contains("pool-limit-full"), "{capped:?}");
+
+    let (root, dir) = lab();
+    let shared = run(&pool_only_args(&dir, "shared", &["A", "B"]));
+    assert_eq!(shared.0, 0, "{shared:?}");
+    let second_a = run(&pool_only_args(&dir, "second-a", &["A"]));
+    assert_eq!(second_a.0, 0, "{second_a:?}");
+    let third_a = run(&pool_only_args(&dir, "third-a", &["A"]));
+    assert_eq!(third_a.0, 2);
+    assert!(third_a.2.contains("pool-limit-full"), "{third_a:?}");
+    let _ = fs::remove_dir_all(root);
+}

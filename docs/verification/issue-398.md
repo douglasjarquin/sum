@@ -110,6 +110,10 @@ Automated CLI regression coverage in `tools/route/tests/remainder_repair.rs` cov
 - `cli_only_exact_json_v2_unsupported_format_retries_legacy_json` and `cli_exact_json_v2_usage_error_retries_legacy_json_once` for exact fallback-token behavior.
 - `cli_foreign_provider_mapping_and_every_unit_reserve_fail_closed` for foreign provider mappings and every-unit reserve enforcement.
 - `cli_overlapping_product_pool_keys_reserve_atomically` for overlapping product-pool reservation exclusion.
+- `cli_producer_collection_context_field_is_never_live_provenance` for spoofed producer provenance and `GROK_AUTH`-sensitive collection digests.
+- `cli_reserve_missing_readings_and_spend_links_fail_closed_independently` for reserves before aggregation, missing linked readings, and percentage-shaped spend links.
+- `cli_unestablished_legacy_identity_has_no_pool_key_and_partial_known_outranks_unknown` for unresolved legacy pool identity and usable-known headroom ranking.
+- `cli_unrelated_rejected_format_never_retries_legacy_json` for exact `json-v2` fallback-operand matching.
 
 ## Local admission coverage
 
@@ -123,6 +127,7 @@ It covers:
 - `trailing_space_checkout_identity_is_preserved_and_distinct` for side-by-side `repo` and `repo ` checkout identities.
 - `non_pool_limits_do_not_fabricate_pool_identity_and_pool_cap_requires_a_key` for pool-free total/checkout reservations and fail-closed pool caps.
 - `commit_revision_guards_fail_closed_and_persist_reserved_state` for independent policy/template revision mismatches, persisted `reserved` state after each failed guard, and successful commit only with matching revisions.
+- `multi_key_pool_occupancy_is_counted_independently_per_key` for per-key multi-pool occupancy without union overcounting or same-key double counting.
 
 Reservation files are private owner-owned descriptor-validated files written through unique temporary files, synced, atomically renamed, directory-synced with explicit durability errors, and protected by a process-failure-safe `flock` descriptor.
 The coordination store remains local workspace/core coordination only, not distributed cross-machine locking or provider-side global capping.

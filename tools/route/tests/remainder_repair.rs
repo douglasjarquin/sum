@@ -749,3 +749,233 @@ fn cli_exact_json_v2_usage_error_retries_legacy_json_once() {
         "fresh"
     );
 }
+
+#[test]
+fn cli_producer_collection_context_field_is_never_live_provenance() {
+    let mut lab = Lab::new();
+    lab.template(
+        "exact",
+        "grok",
+        &[("GROK_HOME", "/fixture/exact")],
+        serde_json::json!({"context": REFERENCE}),
+    );
+    let mut tagged = envelope(
+        Some(&observation("grok")),
+        "complete",
+        serde_json::json!({}),
+    );
+    let context = sum_route::remainder::collection_context_id(
+        "grok",
+        "default",
+        &[("GROK_HOME".into(), Some("/fixture/exact".into()))],
+    );
+    tagged["observations"][0][sum_route::remainder::COLLECTION_CONTEXT_KEY] = context.into();
+    let spoofed = lab.write_json("spoofed-context.json", tagged);
+    let policy = lab.policy(&["exact"], "next", "deny");
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            spoofed.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    assert_eq!(
+        candidate(&decision, "exact")["allowance"]["status"],
+        "unknown"
+    );
+
+    let base = sum_route::remainder::collection_context_id(
+        "grok",
+        "default",
+        &[("GROK_HOME".into(), Some("/fixture/custom".into()))],
+    );
+    let unset_inline = sum_route::remainder::collection_context_id(
+        "grok",
+        "default",
+        &[
+            ("GROK_HOME".into(), Some("/fixture/custom".into())),
+            ("GROK_AUTH".into(), None),
+        ],
+    );
+    assert!(sum_route::remainder::credential_selector(
+        "grok",
+        "GROK_AUTH"
+    ));
+    assert_ne!(base, unset_inline);
+}
+
+#[test]
+fn cli_reserve_missing_readings_and_spend_links_fail_closed_independently() {
+    let mut lab = Lab::new();
+    lab.template(
+        "devin",
+        "devin",
+        &[],
+        serde_json::json!({"windows": ["daily"], "reserve_percent": 25.0}),
+    );
+    let mut low = observation("devin");
+    low["windows"][0]["limits"][0]["amount"] = serde_json::json!(10);
+    let meta = serde_json::json!({
+        "daily": {"pool": {"status": "established", "jointly_limits": ["weekly"]}}
+    });
+    let missing = lab.write_json(
+        "reserve-missing-link.json",
+        envelope(Some(&low), "complete", meta.clone()),
+    );
+    let policy_path = lab.policy(&["devin"], "next", "allow");
+    let (code, decision, _) = lab.select(
+        &policy_path,
+        &[
+            "--remainder-file".into(),
+            missing.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    let result = candidate(&decision, "devin");
+    assert_eq!(result["allowance"]["value"], "unknown");
+    assert_eq!(result["allowance"]["reserve_blocked"], true);
+    assert!(
+        result["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "allowance-reserve-blocked")
+    );
+
+    let mut no_reading = low.clone();
+    no_reading["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "weekly",
+            "scope": "account",
+            "unit": "percent",
+            "limits": []
+        }));
+    let no_reading = lab.write_json(
+        "linked-no-reading.json",
+        envelope(Some(&no_reading), "complete", meta),
+    );
+    let policy_path = lab.policy(&["devin"], "next", "deny");
+    let (code, decision, _) = lab.select(
+        &policy_path,
+        &[
+            "--remainder-file".into(),
+            no_reading.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    assert_eq!(
+        candidate(&decision, "devin")["allowance"]["value"],
+        "unknown"
+    );
+
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    let mut grok = observation("grok");
+    grok["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "paid_metered",
+            "scope": "account",
+            "unit": "percent",
+            "limits": [{"id": "remaining", "field": "remaining", "state": "zero", "amount": 0}]
+        }));
+    let paid_meta = serde_json::json!({
+        "credits": {"pool": {"status": "established", "jointly_limits": ["paid_metered"]}},
+        "paid_metered": {"category": "balance", "provider_identifier": "paid_metered"}
+    });
+    let paid = lab.write_json(
+        "paid-metered-percent.json",
+        envelope(Some(&grok), "complete", paid_meta),
+    );
+    let policy = lab.policy(&["ambient"], "next", "deny");
+    let (code, decision, stderr) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            paid.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["value"],
+        "defined"
+    );
+}
+
+#[test]
+fn cli_unestablished_legacy_identity_has_no_pool_key_and_partial_known_outranks_unknown() {
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    let mut unknown = observation("grok");
+    unknown["account"] = serde_json::json!({"binding": "unknown"});
+    let legacy = lab.write_json("legacy-unknown-account.json", unknown);
+    let policy = lab.policy(&["ambient"], "next", "allow");
+    let (code, decision, stderr) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            legacy.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    let allowance = &candidate(&decision, "ambient")["allowance"];
+    assert_eq!(allowance["pool_key"], serde_json::Value::Null);
+    assert_eq!(allowance["pool_keys"], serde_json::json!([]));
+
+    let mut lab = Lab::new();
+    lab.template("devin", "devin", &[], serde_json::Value::Null);
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    let mut partial = observation("devin");
+    partial["outcome"] = "partial".into();
+    let partial = lab.write_json("partial-known.json", partial);
+    let mut fresh_unknown = observation("grok");
+    fresh_unknown["windows"][0]["limits"] = serde_json::json!([
+        {"id": "remaining", "field": "remaining", "state": "unknown"}
+    ]);
+    let fresh_unknown = lab.write_json("fresh-unknown.json", fresh_unknown);
+    let policy_path = lab.policy(&["devin", "ambient"], "next", "allow");
+    let mut policy: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&policy_path).unwrap()).unwrap();
+    policy["roles"]["build"]["quota"] = "prefer-headroom".into();
+    fs::write(&policy_path, serde_json::to_string(&policy).unwrap()).unwrap();
+    let (code, decision, stderr) = lab.select(
+        &policy_path,
+        &[
+            "--remainder-file".into(),
+            fresh_unknown.to_string_lossy().into_owned(),
+            "--remainder-file".into(),
+            partial.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(decision["template"], "devin", "{decision}");
+}
+
+#[test]
+fn cli_unrelated_rejected_format_never_retries_legacy_json() {
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    let legacy = lab.write_json("legacy.json", observation("grok"));
+    let calls = lab.root.join("formats");
+    let fake = lab.producer(&format!(
+        "printf '%s\\n' \"$6\" >> '{}'\nif [ \"$6\" = json-v2 ]; then printf '%s\\n' 'remainder: invalid command usage: unsupported format \"json-v30\"; requested format was \"json-v2\"' >&2; exit 2; fi\ncat '{}'\n",
+        calls.display(),
+        legacy.display()
+    ));
+    let policy = lab.policy(&["ambient"], "next", "deny");
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-live".into(),
+            "grok".into(),
+            "--remainder-bin".into(),
+            fake.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "json-v2\n");
+}

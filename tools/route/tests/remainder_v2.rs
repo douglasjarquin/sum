@@ -485,10 +485,7 @@ fn exact_source_reference_still_requires_exact_launch_profile() {
     assert_eq!(untagged.status, AllowanceStatus::Unknown);
     let context = sum_route::remainder::collection_context_id("codex", "default", &[]);
     for observation in &mut set.observations {
-        observation.extra.insert(
-            sum_route::remainder::COLLECTION_CONTEXT_KEY.to_string(),
-            serde_json::Value::String(context.clone()),
-        );
+        observation.collection_context = Some(context.clone());
     }
     let matched = sum_route::remainder::assess_for_launch(
         &set,

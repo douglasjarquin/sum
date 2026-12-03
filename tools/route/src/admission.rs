@@ -465,15 +465,14 @@ fn check_limits(
     {
         return Err("repository-limit-full".into());
     }
-    if limits.per_pool.is_some_and(|limit| {
-        live.iter()
-            .filter(|reservation| {
-                let held = reservation_pool_keys(reservation);
-                held.iter().any(|key| pool_keys.contains(key))
-            })
-            .count() as u32
-            >= limit
-    }) {
+    if let Some(limit) = limits.per_pool
+        && pool_keys.iter().any(|key| {
+            live.iter()
+                .filter(|reservation| reservation_pool_keys(reservation).contains(key))
+                .count() as u32
+                >= limit
+        })
+    {
         return Err("pool-limit-full".into());
     }
     if let (Some(limit), Some(checkout)) = (limits.per_checkout, checkout)

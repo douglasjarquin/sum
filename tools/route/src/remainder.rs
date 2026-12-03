@@ -46,6 +46,10 @@ pub struct Observation {
     /// observation remains authoritative for values, timestamps, and outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_metadata: Option<ObservationMetadata>,
+    /// Internal live-collection provenance. This Rust-only field is never
+    /// deserialized from producer-controlled evidence.
+    #[serde(skip)]
+    pub collection_context: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -727,6 +731,52 @@ pub fn invoke(provider: &str, remainder_bin: &Path) -> EvidenceSet {
     invoke_with_context(provider, remainder_bin, "default", &[])
 }
 
+fn credential_path_key(key: &str) -> bool {
+    matches!(
+        key,
+        "HOME"
+            | "XDG_DATA_HOME"
+            | "CODEX_HOME"
+            | "GROK_HOME"
+            | "GROK_AUTH_JSON"
+            | "GROK_AUTH_PATH"
+            | "DEVIN_CREDENTIALS"
+            | "DEVIN_HOME"
+    )
+}
+
+fn credential_paths_absolute(provider: &str, credential_env: &[(String, Option<String>)]) -> bool {
+    credential_env
+        .iter()
+        .filter(|(key, _)| credential_selector(provider, key) && credential_path_key(key))
+        .all(|(_key, value)| {
+            value
+                .as_ref()
+                .is_none_or(|path| !path.is_empty() && Path::new(path).is_absolute())
+        })
+        && [
+            "HOME",
+            "XDG_DATA_HOME",
+            "CODEX_HOME",
+            "GROK_HOME",
+            "GROK_AUTH_JSON",
+            "GROK_AUTH_PATH",
+            "DEVIN_CREDENTIALS",
+            "DEVIN_HOME",
+        ]
+        .into_iter()
+        .filter(|key| credential_selector(provider, key))
+        .filter(|key| {
+            !credential_env
+                .iter()
+                .any(|(override_key, _)| override_key == key)
+        })
+        .all(|key| {
+            std::env::var_os(key)
+                .is_none_or(|path| !path.is_empty() && Path::new(&path).is_absolute())
+        })
+}
+
 pub fn invoke_with_context(
     provider: &str,
     remainder_bin: &Path,
@@ -735,6 +785,14 @@ pub fn invoke_with_context(
 ) -> EvidenceSet {
     if !matches!(provider, "codex" | "grok" | "devin") {
         return invocation_failure(provider, profile, "invalid-provider", credential_env);
+    }
+    if !credential_paths_absolute(provider, credential_env) {
+        return invocation_failure(
+            provider,
+            profile,
+            "credential-path-relative",
+            credential_env,
+        );
     }
     match invoke_format(provider, remainder_bin, "json-v2", profile, credential_env) {
         Ok(set) => set,
@@ -766,7 +824,10 @@ pub fn credential_selector(provider: &str, key: &str) -> bool {
     matches!(key, "HOME" | "XDG_DATA_HOME")
         || match provider {
             "codex" => key == "CODEX_HOME",
-            "grok" => matches!(key, "GROK_HOME" | "GROK_AUTH_JSON" | "GROK_AUTH_PATH"),
+            "grok" => matches!(
+                key,
+                "GROK_HOME" | "GROK_AUTH" | "GROK_AUTH_JSON" | "GROK_AUTH_PATH"
+            ),
             "devin" => matches!(key, "DEVIN_CREDENTIALS" | "DEVIN_HOME"),
             _ => false,
         }
@@ -785,6 +846,28 @@ pub fn collection_context_id(
             None => format!("unset:{key}"),
         })
         .collect();
+    for key in [
+        "HOME",
+        "XDG_DATA_HOME",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "GROK_AUTH",
+        "GROK_AUTH_JSON",
+        "GROK_AUTH_PATH",
+        "DEVIN_CREDENTIALS",
+        "DEVIN_HOME",
+    ] {
+        if !credential_selector(provider, key)
+            || credential_env
+                .iter()
+                .any(|(override_key, _)| override_key == key)
+        {
+            continue;
+        }
+        if let Some(value) = std::env::var_os(key) {
+            parts.push(format!("set:{key}={}", value.to_string_lossy()));
+        }
+    }
     parts.sort();
     let mut canonical = Vec::new();
     digest::append_length_prefixed(&mut canonical, b"sum-route-credential-context-v1");
@@ -823,6 +906,20 @@ fn invocation_failure(
         }],
         ..EvidenceSet::default()
     }
+}
+
+fn rejected_format_operand(text: &str) -> Option<&str> {
+    let start = text
+        .find("unsupported format")
+        .map(|index| index + "unsupported format".len())
+        .or_else(|| {
+            text.find("invalid format")
+                .map(|index| index + "invalid format".len())
+        })?;
+    let rest = text.get(start..)?.trim_start();
+    let quoted = rest.strip_prefix('"')?;
+    let end = quoted.find('"')?;
+    Some(&quoted[..end])
 }
 
 fn invoke_format(
@@ -913,9 +1010,7 @@ fn invoke_format(
     }
     if code == 2 && stdout.is_empty() {
         let text = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
-        let unsupported_format = (text.contains("unsupported format")
-            || text.contains("invalid format"))
-            && text.contains("\"json-v2\"");
+        let unsupported_format = rejected_format_operand(&text) == Some("json-v2");
         return Err((2, unsupported_format));
     }
     let mut set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
@@ -927,10 +1022,7 @@ fn invoke_format(
         );
     }
     for observation in &mut set.observations {
-        observation.extra.insert(
-            COLLECTION_CONTEXT_KEY.to_string(),
-            Value::String(context.clone()),
-        );
+        observation.collection_context = Some(context.clone());
     }
     if set.observations.is_empty()
         && set.typed_diagnostics.is_empty()
@@ -1189,14 +1281,15 @@ pub fn assess_at(
     if matches!(
         status,
         AllowanceStatus::Fresh | AllowanceStatus::FreshHistoricalBinding | AllowanceStatus::Partial
-    ) && value == AllowanceValue::Defined
-        && let Some(policy) = policy
+    ) && let Some(policy) = policy
     {
         for window in &windows {
             let Some(amount) = window
                 .limits
                 .iter()
-                .find(|limit| limit.field == "remaining")
+                .find(|limit| {
+                    limit.field == "remaining" && matches!(limit.state.as_str(), "defined" | "zero")
+                })
                 .and_then(|limit| limit.amount.as_ref())
                 .and_then(Number::as_f64)
                 .filter(|amount| amount.is_finite())
@@ -1399,10 +1492,7 @@ fn template_context_matches(
         .filter(|metadata| metadata.source_binding.status == "established")
         .and_then(|metadata| metadata.source_binding.reference.as_deref());
     let effective_profile = launch_profile.unwrap_or("default");
-    let observed_context = observation
-        .extra
-        .get(COLLECTION_CONTEXT_KEY)
-        .and_then(Value::as_str);
+    let observed_context = observation.collection_context.as_deref();
     // Live collection is tagged with the exact approved credential-environment
     // digest. A tag from another home is never interchangeable with ambient or
     // custom evidence. Untagged captured evidence is usable only for an ambient
@@ -1516,7 +1606,7 @@ fn constraint_value(windows: &[&Window], remaining: Option<f64>) -> AllowanceVal
                 .map(|limit| (window, limit))
         })
         .collect();
-    if remaining_limits.is_empty() {
+    if remaining_limits.is_empty() || remaining_limits.len() != windows.len() {
         return AllowanceValue::Unknown;
     }
     if remaining_limits.iter().any(|(_, limit)| {
@@ -1653,7 +1743,7 @@ fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>,
     {
         format!("source-binding:{reference}")
     } else {
-        "source-context-unestablished".into()
+        return (None, Vec::new());
     };
     // Account-scope windows share one account-level constraint. Every other
     // demonstrated window keeps its own provider restriction identity, so two
@@ -1747,9 +1837,38 @@ fn demonstrated_applicable(
 
 fn is_paid_window(observation: &Observation, window: &Window) -> bool {
     if observation.provider == "grok" {
-        // Remainder's Grok `credits` window is the shared included percentage;
-        // only the separate prepaid balance and credit-denominated balances are spend.
-        return window.id == "prepaid" || window.unit == "credits";
+        if window.id == "credits" && window.unit == "percent" {
+            // Remainder's Grok `credits` percentage is the shared included allowance.
+            return false;
+        }
+        if window.unit == "credits" {
+            return true;
+        }
+        let id = window.id.to_ascii_lowercase();
+        if id.contains("prepaid") || id.contains("paid") {
+            return true;
+        }
+        let Some(metadata) = metadata_for_window(observation, window) else {
+            return false;
+        };
+        let mut terms = Vec::new();
+        if let Some(identifier) = &metadata.provider_identifier {
+            terms.push(identifier.as_str());
+        }
+        terms.extend(
+            metadata
+                .provider_identifiers
+                .iter()
+                .map(|id| id.value.as_str()),
+        );
+        return metadata.category == "balance"
+            || terms.iter().any(|value| {
+                let lower = value.to_ascii_lowercase();
+                lower.contains("credit")
+                    || lower.contains("paid")
+                    || lower.contains("metered")
+                    || lower.contains("spend")
+            });
     }
     if window.unit == "credits" {
         return true;
@@ -1802,8 +1921,8 @@ pub fn rank_key(assessment: &AllowanceAssessment) -> (u8, u8, String, String, i6
         .map(reset_rank_key)
         .unwrap_or_else(|| "~missing-reset".into());
     (
-        collection,
         value,
+        collection,
         reset,
         assessment.unit.clone().unwrap_or_default(),
         pace_rank(assessment),
