@@ -202,6 +202,75 @@ fn fixed_launch_facts(
     template::inspect_argv("argv", &revision, &revision, argv, None).ok()
 }
 
+fn fixed_permanently_ineligible(
+    args: &Args,
+    templates_dir: &std::path::Path,
+    helpers: Option<&policy::Helpers>,
+    policy: Option<&Policy>,
+    facts: &template::LaunchFacts,
+) -> bool {
+    if facts.executable.is_none() || (facts.harness == "codex" && !facts.no_daemon) {
+        return true;
+    }
+    if let Some(policy) = policy
+        && let Some(candidate) = policy.templates.get(&facts.template)
+    {
+        let approved = &candidate.approved;
+        if facts.executable.as_ref() != Some(&approved.executable)
+            || facts.env_wrapper != approved.env_wrapper
+            || facts.permission != approved.permission
+            || facts.launch_digest != approved.launch_digest
+        {
+            return true;
+        }
+        if candidate
+            .allowance
+            .as_ref()
+            .and_then(|allowance| allowance.provider.as_deref())
+            .is_some_and(|provider| provider != facts.harness)
+        {
+            return true;
+        }
+        if let Some(rule) = policy.roles.get(&args.request.role) {
+            let floor = rule.min_quality.max(args.request.min_quality.unwrap_or(0));
+            if candidate.quality < floor
+                || rule
+                    .require
+                    .iter()
+                    .chain(&args.request.require)
+                    .any(|required| !candidate.capabilities.contains(required))
+            {
+                return true;
+            }
+        }
+        let restricted = |allowed: &Option<BTreeSet<String>>, actual: &Option<String>| {
+            allowed
+                .as_ref()
+                .is_some_and(|allowed| actual.as_ref().is_none_or(|value| !allowed.contains(value)))
+        };
+        if restricted(&candidate.machines, &args.request.machine)
+            || restricted(&candidate.projects, &args.request.project)
+            || restricted(&candidate.contexts, &args.request.context)
+        {
+            return true;
+        }
+    }
+    if let Some(entry) = helpers.and_then(|helpers| helpers.get(&args.request.role))
+        && entry.template.as_deref() == Some(facts.template.as_str())
+        && let Some(argv) = &entry.argv
+    {
+        let command = template::load(templates_dir, &facts.template)
+            .ok()
+            .map(|template| {
+                template::split_command(&template.frontmatter["command"]).unwrap_or_default()
+            });
+        if command.as_ref() != Some(argv) {
+            return true;
+        }
+    }
+    false
+}
+
 fn compute_decision(
     args: &Args,
     recovery_filter: Option<&select::SelectionFilter>,
@@ -276,6 +345,7 @@ fn compute_decision(
         facts: facts.as_ref().map(|(f, rev)| (f, rev.clone())),
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &templates_dir,
         inspected_machine: inspected_machine.as_deref(),
     };
@@ -318,6 +388,13 @@ fn compute_decision(
             }
             if let Some(facts) = &fixed_launch
                 && facts.harness == *provider
+                && !fixed_permanently_ineligible(
+                    args,
+                    &templates_dir,
+                    helpers.as_ref(),
+                    policy.as_ref().map(|(policy, _)| policy),
+                    facts,
+                )
             {
                 let profile = facts
                     .credential_profile
@@ -347,6 +424,7 @@ fn compute_decision(
         facts: facts.as_ref().map(|(f, rev)| (f, rev.clone())),
         remainder: remainder_evidence.as_ref(),
         prequota: prequota.as_ref(),
+        fixed_launch: fixed_launch.as_ref(),
         templates_dir: &templates_dir,
         inspected_machine: inspected_machine.as_deref(),
     };
@@ -620,15 +698,14 @@ fn real_recovery_decision(
     // Rejected-route history is a union over the immutable attempt chain, not
     // only the latest folded observation for each assignment.
     let rejected = recovery::rejected_templates(&input.attempts);
-    let cooldowns: Vec<select::PoolCooldownFilter> =
-        recovery::pool_cooldowns(input, &input.attempts)
-            .into_iter()
-            .map(|cooldown| select::PoolCooldownFilter {
-                pool_keys: cooldown.pool_keys,
-                usable_timing: cooldown.usable_timing,
-                wait_until: cooldown.wait_until,
-            })
-            .collect();
+    let cooldowns: Vec<select::PoolCooldownFilter> = recovery::pool_cooldowns(input, &attempts)
+        .into_iter()
+        .map(|cooldown| select::PoolCooldownFilter {
+            pool_keys: cooldown.pool_keys,
+            usable_timing: cooldown.usable_timing,
+            wait_until: cooldown.wait_until,
+        })
+        .collect();
     let authority = select::SelectionAuthority {
         allowed_accounts: input.authority.allowed_accounts.iter().cloned().collect(),
         allowed_permissions: input

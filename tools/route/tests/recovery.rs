@@ -1997,3 +1997,230 @@ fn fixed_recovery_rejects_foreign_allowance_provider_mapping() {
         "{decision}"
     );
 }
+
+fn unresolved_attempt(assignment: &str, observed: &str, terminal: &str) -> Value {
+    json!({
+        "assignment_id":assignment,
+        "template":"first",
+        "outcome":"definitive-pre-launch-failure",
+        "evidence_source":"native-launch-error",
+        "observed_at":observed,
+        "launch_receipt":{"started":true,"first_message_sent":"unknown","native_address":terminal},
+        "worktree_changes":"confirmed-none"
+    })
+}
+
+#[test]
+fn older_receipt_resolves_only_matching_observation_in_either_input_order() {
+    let lab = SelectorLab::new();
+    let older = unresolved_attempt("assignment-1", "2026-12-03T01:59:10Z", "t900");
+    let middle = unresolved_attempt("assignment-1", "2026-12-03T01:59:20Z", "t901");
+    let mut clean = prelaunch_attempt();
+    clean["observed_at"] = json!("2026-12-03T01:59:30Z");
+    clean["reconciliation_receipt"] = json!({
+        "assignment_id":"assignment-1",
+        "disposition":"verified",
+        "prior_outcome":"definitive-pre-launch-failure",
+        "prior_observed_at":"2026-12-03T01:59:10Z"
+    });
+    for attempts in [
+        json!([older.clone(), middle.clone(), clean.clone()]),
+        json!([clean, middle, older]),
+    ] {
+        let input = lab.recovery_input(attempts);
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{stderr}; {decision}");
+        assert_eq!(decision["action"], "reconcile-required");
+        assert_eq!(
+            decision["reconciliation_assignment_ids"],
+            json!(["assignment-1"])
+        );
+    }
+}
+
+#[test]
+fn fixed_paid_route_requires_recovery_paid_authorization() {
+    let lab = SelectorLab::new();
+    let policy = lab.write_policy();
+    let mut value: Value = serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+    value["templates"]["second"]["spend"] = json!({
+        "prefer_included":false,
+        "paid":{"authorization":"standing","enforcement":"estimate-only"}
+    });
+    fs::write(&policy, serde_json::to_string(&value).unwrap()).unwrap();
+    let helpers = lab.root.join("helpers-paid.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    for (authorization, expected, spend) in
+        [("denied", 4, Value::Null), ("standing", 0, json!("paid"))]
+    {
+        let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
+        let mut input: Value =
+            serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+        input["authority"] = json!({"paid_authorization":authorization});
+        fs::write(&input_path, serde_json::to_string(&input).unwrap()).unwrap();
+        let (code, decision, stderr) =
+            recover_with_extra(&lab, &input_path, &["--helpers", helpers.to_str().unwrap()]);
+        assert_eq!(code, expected, "{authorization}: {stderr}; {decision}");
+        if expected == 0 {
+            assert_eq!(decision["selected_spend_route"], spend);
+        } else {
+            assert!(
+                decision["launch_decision"]["candidates"][0]["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("paid-route-not-within-standing-authorization"))
+            );
+        }
+    }
+}
+
+#[test]
+fn reconciled_non_native_quota_label_creates_no_shared_pool_cooldown() {
+    let lab = SelectorLab::new();
+    let evidence_path = lab.root.join("remainder-reconciled-quota.json");
+    fs::write(
+        &evidence_path,
+        devin_remainder_evidence("verified", "fresh", None),
+    )
+    .unwrap();
+    let helpers = lab.root.join("helpers-reconciled-quota.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    let assessment = assessed_devin(&fs::read_to_string(&evidence_path).unwrap());
+    let pool = assessment.pool_keys.first().unwrap();
+    let mut quota = quota_attempt_with_pool(pool, "2026-12-03T03:00:00Z");
+    quota["evidence_source"] = json!("terminal-prose");
+    quota["launch_receipt"] = json!({"started":false,"first_message_sent":false});
+    let mut reconciled = settled_partial_attempt("assignment-1", "2026-12-03T01:59:30Z");
+    reconciled["worktree_changes"] = json!("confirmed-none");
+    reconciled.as_object_mut().unwrap().remove("checkpoint_ref");
+    reconciled.as_object_mut().unwrap().remove("candidate_head");
+    reconciled["reconciliation_receipt"] = json!({
+        "assignment_id":"assignment-1",
+        "disposition":"verified",
+        "prior_outcome":"confirmed-native-quota-refusal",
+        "prior_observed_at":"2026-12-03T01:59:00Z"
+    });
+    let input = lab.recovery_input(json!([quota, reconciled]));
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-file",
+            evidence_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_ne!(decision["action"], "wait");
+    assert!(
+        !decision["launch_decision"]["candidates"][0]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("route-backoff-or-reset-pending"))
+    );
+}
+
+#[test]
+fn store_gated_reconciliation_is_canonical_and_typed_across_input_order() {
+    let lab = SelectorLab::new();
+    let mut reserved = prelaunch_attempt();
+    reserved["assignment_id"] = json!("assignment-reserved");
+    reserved["observed_at"] = json!("2026-12-03T01:59:10Z");
+    reserved["reservation_id"] = json!("rsv-earlier");
+    reserved["reservation_state"] = json!("reserved");
+    reserved["unused_reservation_confirmed"] = json!(true);
+    let mut settled = settled_partial_attempt("assignment-next", "2026-12-03T01:59:30Z");
+    settled["template"] = json!("second");
+    settled["worktree_changes"] = json!("confirmed-none");
+    settled.as_object_mut().unwrap().remove("checkpoint_ref");
+    settled.as_object_mut().unwrap().remove("candidate_head");
+    let forward = lab.recovery_input(json!([reserved.clone(), settled.clone()]));
+    let reverse = lab.recovery_input(json!([settled, reserved]));
+    let (forward_code, forward, forward_stderr) = lab.recover(&forward);
+    let (reverse_code, reverse, reverse_stderr) = lab.recover(&reverse);
+    assert_eq!(forward_code, 5, "{forward_stderr}; {forward}");
+    assert_eq!(reverse_code, 5, "{reverse_stderr}; {reverse}");
+    assert_eq!(forward, reverse);
+    assert_eq!(forward["outcome"], "settled-worker-failure");
+    assert_eq!(forward["reservation_id"], "rsv-earlier");
+    assert_eq!(
+        forward["reconciliation_reservations"],
+        json!([{"assignment_id":"assignment-reserved","reservation_id":"rsv-earlier"}])
+    );
+}
+
+#[test]
+fn fixed_live_collection_uses_frozen_launch_and_skips_permanent_foreign_mapping() {
+    let lab = SelectorLab::new();
+    let before = lab.launch_digest("second");
+    let fixture = fs::read_to_string("tests/fixtures/json-v2-complete.json")
+        .unwrap()
+        .replace("\"provider\":\"codex\"", "\"provider\":\"devin\"")
+        .replace("\"provider\": \"codex\"", "\"provider\": \"devin\"");
+    let mutating = lab.root.join("remainder-mutating");
+    fs::write(
+        &mutating,
+        format!(
+            "#!/bin/sh\necho mutation >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
+            lab.root.join("templates/second.md").display(),
+            fixture
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mutating, fs::Permissions::from_mode(0o755)).unwrap();
+    let helpers = lab.root.join("helpers-frozen.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            mutating.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(
+        decision["launch_decision"]["launch"]["launch_digest"],
+        before
+    );
+
+    let lab = SelectorLab::new();
+    let policy = lab.write_policy();
+    let mut value: Value = serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+    value["templates"]["second"]["allowance"] = json!({"provider":"grok"});
+    fs::write(&policy, serde_json::to_string(&value).unwrap()).unwrap();
+    let calls = lab.root.join("foreign-calls");
+    let stub = lab.root.join("remainder-foreign-stub");
+    fs::write(
+        &stub,
+        format!("#!/bin/sh\necho called >> '{}'\nexit 1\n", calls.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let helpers = lab.root.join("helpers-foreign-live.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            stub.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 4, "{stderr}; {decision}");
+    assert!(
+        !calls.exists(),
+        "permanently foreign fixed launch reached live collection"
+    );
+}

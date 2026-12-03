@@ -193,6 +193,7 @@ impl Lab {
             facts: facts.as_ref().map(|(f, r)| (f, r.clone())),
             remainder: None,
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -392,6 +393,7 @@ fn policy_preference_missing_template_fails_closed_without_panicking() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -495,6 +497,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -510,6 +513,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -524,6 +528,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -1610,6 +1615,7 @@ fn hc_template_rejections_are_never_selected() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -3273,6 +3279,7 @@ fn decide_request_with_evidence(
         facts: None,
         remainder: Some(evidence),
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -3544,6 +3551,7 @@ fn fresh_unknown_effective_quota_is_denied_after_spend_evaluation() {
             facts: None,
             remainder: Some(&evidence),
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -3595,6 +3603,7 @@ fn fresh_non_default_profile_cannot_admit_default_template() {
             facts: None,
             remainder: Some(&evidence),
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };

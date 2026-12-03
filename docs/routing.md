@@ -238,6 +238,8 @@ Pass the ordinary selection inputs with `--role`, `--policy`, `--helpers`, `--fa
 Recovery adds rejected-route and demonstrated shared-pool cooldown exclusions before ranking inside that selector.
 It never treats self-attested route eligibility, template existence, executable identity, permission posture, quota, account binding, or paid authorization as proof.
 A successful decision embeds the complete real `select` record in `launch_decision`, including its policy revision, template revision, launch digest, executable facts, candidate reasons, allowance assessment, and spend decision.
+For a fixed pin that collects live allowance evidence, the fixed launch is inspected once before collection and that frozen inspection is the launch identity used by the final decision.
+A fixed launch already permanently ineligible because of executable, wrapper, argv, digest, static policy, or foreign allowance-provider evidence never reaches live collection.
 A fixed argv-only helper pin remains argv-only.
 Recovery never invents a template name for it, and fallback from any pin is limited to templates explicitly listed in the recovery record's `pin.authorized_fallbacks`.
 
@@ -301,6 +303,7 @@ No possibly-live earlier attempt, unknown worktree state, classification contrad
 Duplicate-observation equality uses material typed state only; unknown extension data on an attempt or nested receipt neither makes duplicates distinct nor reconciles a difference.
 A reconciliation receipt carries typed `assignment_id`, `disposition`, `prior_outcome`, and `prior_observed_at` fields.
 Only `verified`, `verified-resolved`, `resolved`, or `reconciled` dispositions can reconcile history, and the prior outcome plus parsed UTC observation instant must match the exact older observation.
+A receipt clears only that matching observation; materially distinct intervening unresolved observations for the same assignment remain open and require reconciliation.
 Receipt-shaped keys left in unknown extension data have no effect.
 
 The output schema is `sum-route-recovery-decision-v1`.
@@ -309,11 +312,14 @@ Its `action` is `select`, `wait`, `blocked`, or `reconcile-required`.
 That release recommendation is evaluated independently of retry-budget exhaustion, while the replacement launch remains blocked when the budget is exhausted.
 A `select` decision names the selected template when one exists and copies identity provenance available from the embedded real launch decision.
 `replacement_reason`, `preserved_candidate_head`, checkpoint/external-action flags, blockers, and exclusion reasons provide fallback provenance.
+`reconciliation_reservations` is a typed array of `{assignment_id, reservation_id}` entries for reconciled assignments that carry reservations.
+The scalar `reservation_id` is populated only when that reservation belongs to the single reconciled assignment; it is null when absent or ambiguous across multiple assignments.
 `permission_boundary` states whether the replacement stayed inside the recorded account, permission profile, context, pin, and standing paid authorization; merge and deployment authority are never expanded.
 
 Retries are finite because `max_attempts` counts distinct launch assignments in one attempt chain.
 Every route rejected by a definitive pre-launch failure, confirmed quota refusal, or settled worker failure is excluded for the rest of that chain, so recovery cannot cycle back to it.
 A confirmed quota refusal with known pool keys also cooldowns untried automatic or fixed routes sharing those demonstrated keys only when a `reset_at` or `retry_at` strictly after the observed refusal establishes clearing or future backoff.
+Only surviving native-confirmed quota evidence creates that cooldown; once the quota-labeled observation is reconciled to another outcome, its pool keys impose no shared-pool exclusion.
 A reset/retry timestamp earlier than or equal to the refusal establishes nothing.
 A demonstrated shared pool with no usable post-refusal timing blocks same-pool replacements as `shared-pool-exhausted-no-reset` for the chain.
 Without pool keys the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.
