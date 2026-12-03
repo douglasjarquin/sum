@@ -2875,6 +2875,13 @@ fn genuine_policy_success_and_refusal_pass_bounded_validation_for_both_verbs() {
     };
     let success_policy = write_policy("routing-success.json", 0);
     let refusal_policy = write_policy("routing-refusal.json", 1);
+    let automatic_helpers = lab.root.join("helpers-automatic-policy.json");
+    fs::write(
+        &automatic_helpers,
+        serde_json::json!({"dev": {"auto": true}}).to_string(),
+    )
+    .unwrap();
+    let automatic_helpers_arg = automatic_helpers.to_string_lossy().into_owned();
     for command in ["select", "explain"] {
         for (policy, expected_exit, expected_state) in [
             (&success_policy, 0, "completed"),
@@ -2897,6 +2904,18 @@ fn genuine_policy_success_and_refusal_pass_bounded_validation_for_both_verbs() {
                 output.status.code(),
                 Some(expected_exit),
                 "stdout: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["state"], expected_state);
+            assert_eq!(result["output"]["source"], "policy");
+
+            args.extend(["--helpers", &automatic_helpers_arg]);
+            let output = lab.invoke_output(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(expected_exit),
+                "automatic helpers stdout: {}",
                 String::from_utf8_lossy(&output.stdout)
             );
             let result: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -2937,10 +2956,19 @@ fn versioned_helpers_documents_are_role_local_through_bounded_verbs() {
     )
     .unwrap();
 
+    let legacy = lab.root.join("helpers-legacy-role-local.json");
+    fs::write(
+        &legacy,
+        r#"{"dev":{"template":"worker"},"sibling":{"template":"a","template":"b","bad":1}}"#,
+    )
+    .unwrap();
+
     for command in ["select", "explain"] {
         let selected = helpers_template_decision_json("selected", "worker", Some("worker"));
-        let result = invoke_decision_receipt(&lab, command, &selected, 0, Some(&valid));
-        assert_eq!(result["state"], "completed", "{command}: {result}");
+        for helpers in [&valid, &legacy] {
+            let result = invoke_decision_receipt(&lab, command, &selected, 0, Some(helpers));
+            assert_eq!(result["state"], "completed", "{command}: {result}");
+        }
 
         let refusal = helpers_template_decision_json("no-eligible-route", "missing", None);
         let unavailable = lab
@@ -3067,6 +3095,45 @@ fn fixed_helper_entries_take_precedence_over_policy_receipts() {
         );
         assert_eq!(result["state"], "no-eligible", "{command}: {result}");
         assert_eq!(result["output"]["source"], "none");
+    }
+
+    let real_lab = Lab::new();
+    real_lab.install_real_binary();
+    let templates = install_selecting_template(&real_lab);
+    let real_helpers = real_lab.root.join("helpers-fixed-template.json");
+    fs::write(
+        &real_helpers,
+        serde_json::json!({"dev": {"template": "worker"}}).to_string(),
+    )
+    .unwrap();
+    for command in ["select", "explain"] {
+        let mut args = vec![
+            command,
+            "--role",
+            "dev",
+            "--machine",
+            "unverified-remote",
+            "--templates-dir",
+            templates.to_str().unwrap(),
+            "--helpers",
+            real_helpers.to_str().unwrap(),
+        ];
+        if command == "explain" {
+            args.push("--json");
+        }
+        let output = real_lab.invoke_output(&args);
+        assert_eq!(output.status.code(), Some(3), "{command}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "no-eligible", "{command}: {result}");
+        assert_eq!(result["output"]["source"], "none");
+        assert!(
+            result["output"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "machine-unverified"),
+            "{command}: {result}"
+        );
     }
 }
 
