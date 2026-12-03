@@ -1285,6 +1285,33 @@ fn settled_partial_attempt(assignment: &str, observed: &str) -> Value {
     })
 }
 
+fn settled_tie_attempt(
+    checkpoint: Option<&str>,
+    candidate_head: Option<&str>,
+    worktree_changes: &str,
+) -> Value {
+    json!({
+        "assignment_id":"assignment-1",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:59:00Z",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":worktree_changes,
+        "writer_settled":true,
+        "external_actions_rechecked":true,
+        "candidate_head":candidate_head,
+        "checkpoint_ref":checkpoint
+    })
+}
+
+fn add_opaque_tie_extensions(attempt: &mut Value) {
+    attempt["future_attempt_extension"] = json!({
+        "partial_work_detail": {"producer_note":"opaque attempt metadata"}
+    });
+    attempt["launch_receipt"]["producer_note"] = json!("opaque receipt metadata");
+}
+
 #[test]
 fn public_recovery_carries_valid_partial_handoff_across_intervening_prelaunch_failure() {
     let lab = SelectorLab::new();
@@ -1304,6 +1331,70 @@ fn public_recovery_carries_valid_partial_handoff_across_intervening_prelaunch_fa
         decision["handoff"]["preserved_candidate_head"],
         "0123456789abcdef"
     );
+}
+
+#[test]
+fn opaque_extensions_never_change_equal_time_partial_handoff_tie_breaks() {
+    let lab = SelectorLab::new();
+    for opaque_a in [false, true] {
+        for opaque_b in [false, true] {
+            let mut checkpoint_a =
+                settled_tie_attempt(Some("checkpoint-a"), Some("1111111"), "partial-work");
+            let mut checkpoint_b =
+                settled_tie_attempt(Some("checkpoint-b"), Some("2222222"), "partial-work");
+            if opaque_a {
+                add_opaque_tie_extensions(&mut checkpoint_a);
+            }
+            if opaque_b {
+                add_opaque_tie_extensions(&mut checkpoint_b);
+            }
+            for reversed in [false, true] {
+                let attempts = if reversed {
+                    json!([checkpoint_b.clone(), checkpoint_a.clone()])
+                } else {
+                    json!([checkpoint_a.clone(), checkpoint_b.clone()])
+                };
+                let input = lab.recovery_input(attempts);
+                let (code, decision, stderr) = lab.recover(&input);
+                assert_eq!(code, 0, "{stderr}; {decision}");
+                assert_eq!(decision["action"], "select");
+                assert_eq!(decision["handoff"]["checkpoint_ref"], "checkpoint-b");
+                assert_eq!(decision["handoff"]["preserved_candidate_head"], "2222222");
+            }
+        }
+    }
+}
+
+#[test]
+fn opaque_extensions_never_change_equal_time_clean_partial_reconciliation() {
+    let lab = SelectorLab::new();
+    for opaque in [false, true] {
+        let clean = settled_tie_attempt(None, None, "confirmed-none");
+        let mut partial =
+            settled_tie_attempt(Some("checkpoint-b"), Some("2222222"), "partial-work");
+        if opaque {
+            add_opaque_tie_extensions(&mut partial);
+        }
+        for reversed in [false, true] {
+            let attempts = if reversed {
+                json!([partial.clone(), clean.clone()])
+            } else {
+                json!([clean.clone(), partial.clone()])
+            };
+            let input = lab.recovery_input(attempts);
+            let (code, decision, stderr) = lab.recover(&input);
+            assert_eq!(code, 0, "{stderr}; {decision}");
+            assert_eq!(decision["action"], "select");
+            assert_eq!(decision["reconciliation_assignment_ids"], json!([]));
+            assert!(
+                !decision["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("partial-work-erased-without-reconciliation")),
+                "{decision}"
+            );
+        }
+    }
 }
 
 #[test]

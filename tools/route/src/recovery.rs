@@ -3,6 +3,7 @@
 //! The evaluator consumes typed, reconciled evidence. Unknown JSON fields are
 //! carried only as opaque extension data and never gain meaning here.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -948,17 +949,98 @@ fn observation_time_key(attempt: &Attempt) -> (i64, u32) {
     attempt_time(attempt).unwrap_or((i64::MIN, 0))
 }
 
+#[derive(Serialize)]
+struct LaunchReceiptKey<'a> {
+    started: Option<EvidenceBool>,
+    first_message_sent: Option<EvidenceBool>,
+    native_address: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ReconciliationReceiptKey<'a> {
+    assignment_id: &'a str,
+    disposition: &'a str,
+    prior_outcome: Option<AttemptOutcome>,
+    prior_observed_at: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AttemptKey<'a> {
+    assignment_id: &'a str,
+    template: &'a str,
+    launch_kind: Option<LaunchKind>,
+    outcome: &'a AttemptOutcome,
+    evidence_source: &'a EvidenceSource,
+    launch_receipt: Option<LaunchReceiptKey<'a>>,
+    reconciliation_receipt: Option<ReconciliationReceiptKey<'a>>,
+    observed_at: Option<&'a str>,
+    evidence: Option<&'a str>,
+    pool_keys: &'a [String],
+    reset_at: Option<&'a str>,
+    retry_at: Option<&'a str>,
+    reservation_id: Option<&'a str>,
+    reservation_state: Option<&'a ReservationState>,
+    unused_reservation_confirmed: bool,
+    writer_settled: bool,
+    partial_work: bool,
+    worktree_changes: WorktreeChanges,
+    checkpoint_saved: bool,
+    checkpoint_ref: Option<&'a str>,
+    candidate_head: Option<&'a str>,
+    external_actions_rechecked: bool,
+}
+
 fn attempt_content_key(attempt: &Attempt) -> String {
-    serde_json::to_string(attempt).expect("attempt serializes deterministically")
+    let key = AttemptKey {
+        assignment_id: &attempt.assignment_id,
+        template: &attempt.template,
+        launch_kind: attempt.launch_kind,
+        outcome: &attempt.outcome,
+        evidence_source: &attempt.evidence_source,
+        launch_receipt: attempt
+            .launch_receipt
+            .as_ref()
+            .map(|receipt| LaunchReceiptKey {
+                started: receipt.started,
+                first_message_sent: receipt.first_message_sent,
+                native_address: receipt.native_address.as_deref(),
+            }),
+        reconciliation_receipt: attempt.reconciliation_receipt.as_ref().map(|receipt| {
+            ReconciliationReceiptKey {
+                assignment_id: &receipt.assignment_id,
+                disposition: &receipt.disposition,
+                prior_outcome: receipt.prior_outcome,
+                prior_observed_at: receipt.prior_observed_at.as_deref(),
+            }
+        }),
+        observed_at: attempt.observed_at.as_deref(),
+        evidence: attempt.evidence.as_deref(),
+        pool_keys: attempt.pool_keys.as_slice(),
+        reset_at: attempt.reset_at.as_deref(),
+        retry_at: attempt.retry_at.as_deref(),
+        reservation_id: attempt.reservation_id.as_deref(),
+        reservation_state: attempt.reservation_state.as_ref(),
+        unused_reservation_confirmed: attempt.unused_reservation_confirmed,
+        writer_settled: attempt.writer_settled,
+        partial_work: attempt.partial_work,
+        worktree_changes: attempt.worktree_changes,
+        checkpoint_saved: attempt.checkpoint_saved,
+        checkpoint_ref: attempt.checkpoint_ref.as_deref(),
+        candidate_head: attempt.candidate_head.as_deref(),
+        external_actions_rechecked: attempt.external_actions_rechecked,
+    };
+    serde_json::to_string(&key).expect("typed attempt key serializes deterministically")
+}
+
+fn compare_attempts_chronologically(left: &Attempt, right: &Attempt) -> Ordering {
+    observation_time_key(left)
+        .cmp(&observation_time_key(right))
+        .then_with(|| attempt_content_key(left).cmp(&attempt_content_key(right)))
 }
 
 fn chronological_attempts(attempts: &[Attempt]) -> Vec<Attempt> {
     let mut ordered: Vec<&Attempt> = attempts.iter().collect();
-    ordered.sort_by(|left, right| {
-        observation_time_key(left)
-            .cmp(&observation_time_key(right))
-            .then_with(|| attempt_content_key(left).cmp(&attempt_content_key(right)))
-    });
+    ordered.sort_by(|left, right| compare_attempts_chronologically(left, right));
     ordered.into_iter().cloned().collect()
 }
 
@@ -1104,7 +1186,7 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
         .into_iter()
         .filter_map(|id| folded.get(&id).cloned())
         .collect();
-    attempts.sort_by_key(observation_time_key);
+    attempts.sort_by(compare_attempts_chronologically);
     Ok((attempts, open_unresolved))
 }
 

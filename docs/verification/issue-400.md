@@ -40,6 +40,7 @@ The public recovery CLI coverage includes these facts:
 - `contradictory_prelaunch_evidence_cannot_be_folded_away` covers standalone, forward-folded, and reverse-folded contradictory pre-launch evidence all requiring reconciliation for the exact assignment.
 - `earlier_reserved_checkout_remains_in_recovery_gate` covers an earlier still-reserved checkout remaining in the recovery gate after a newer independent pre-launch failure.
 - `opaque_extensions_do_not_change_duplicate_observation_equality` covers additive unknown attempt and nested receipt extensions preserving the same reconciliation decision.
+- `opaque_extensions_never_change_equal_time_partial_handoff_tie_breaks` and `opaque_extensions_never_change_equal_time_clean_partial_reconciliation` cover equal-time partial-work handoff selection and clean/partial reconciliation invariance across opaque attempt and launch-receipt extensions in both input orders.
 - `fixed_recovery_collects_live_allowance_for_fixed_context` covers nonzero bounded live collection for a fixed recovery launch context, while `fixed_recovery_rejects_foreign_allowance_provider_mapping` covers provider-mapping validation.
 - `rejected_argv_only_explicit_fallback_does_not_require_helper_file` covers argv-only rejection recovering only through explicit authorized fallback without requiring the rejected helper file.
 - `fixed_recovery_pin_unknown_or_partial_freshness_never_preserves_account_boundary` covers complete and partial unknown-freshness evidence failing closed for fixed replacement account boundaries.
