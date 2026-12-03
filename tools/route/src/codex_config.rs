@@ -354,14 +354,15 @@ fn load_layer(label: &'static str, path: PathBuf) -> Result<Layer, CodexConfigEr
         let text = std::str::from_utf8(bytes).map_err(|_| CodexConfigError::Invalid)?;
         let value: toml::Value = toml::from_str(text).map_err(|_| CodexConfigError::Invalid)?;
         let table = value.as_table().ok_or(CodexConfigError::Invalid)?;
-        let base_dir = path.parent().unwrap_or_else(|| Path::new("/"));
+        let base_dir = std::fs::canonicalize(path.parent().unwrap_or_else(|| Path::new("/")))
+            .map_err(|_| CodexConfigError::Invalid)?;
         if unmodeled_permission_syntax(&value)
             || table.contains_key("project_root_markers")
-            || !validate_profiles(table, base_dir)
+            || !validate_profiles(table, &base_dir)
         {
             return Err(CodexConfigError::Invalid);
         }
-        settings = extract_settings(table, base_dir).ok_or(CodexConfigError::Invalid)?;
+        settings = extract_settings(table, &base_dir).ok_or(CodexConfigError::Invalid)?;
         legacy_profiles = table
             .get("profiles")
             .and_then(toml::Value::as_table)

@@ -2805,6 +2805,79 @@ fn inherited_writable_roots_resolve_against_contributing_file_or_fail_closed() {
 }
 
 #[test]
+fn inherited_writable_roots_use_physical_symlinked_codex_home() {
+    let lab = Lab::new();
+    lab.inventory();
+    let physical_home = lab.root.join("physical-codex-home");
+    fs::create_dir_all(&physical_home).unwrap();
+    let config =
+        complete_workspace_config().replace("writable_roots = []", "writable_roots = [\"out\"]");
+    fs::write(physical_home.join("config.toml"), config).unwrap();
+    let alias = lab.root.join("codex-home-alias");
+    std::os::unix::fs::symlink(&physical_home, &alias).unwrap();
+    inherited_codex(&lab, &alias);
+    let facts = lab.facts("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+
+    let physical = digest_strings(&[fs::canonicalize(&physical_home)
+        .unwrap()
+        .join("out")
+        .to_string_lossy()
+        .into_owned()]);
+    let symlink_spelling = digest_strings(&[alias.join("out").to_string_lossy().into_owned()]);
+    assert_ne!(physical, symlink_spelling);
+    assert!(
+        facts.effective_permission.contains(&physical),
+        "{} missing {physical}",
+        facts.effective_permission
+    );
+    assert!(
+        !facts.effective_permission.contains(&symlink_spelling),
+        "{} unexpectedly contains {symlink_spelling}",
+        facts.effective_permission
+    );
+}
+
+#[test]
+fn inherited_writable_roots_use_physical_parent_after_symlink_dotdot_codex_home() {
+    let lab = Lab::new();
+    lab.inventory();
+    let container = lab.root.join("codex-home-container");
+    let symlink_target = container.join("subdir");
+    let physical_home = container.join("home");
+    fs::create_dir_all(&symlink_target).unwrap();
+    fs::create_dir_all(&physical_home).unwrap();
+    let config =
+        complete_workspace_config().replace("writable_roots = []", "writable_roots = [\"out\"]");
+    fs::write(physical_home.join("config.toml"), config).unwrap();
+    let link = lab.root.join("codex-home-parent-link");
+    std::os::unix::fs::symlink(&symlink_target, &link).unwrap();
+    let spelled_home = link.join("..").join("home");
+    inherited_codex(&lab, &spelled_home);
+    let facts = lab.facts("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+
+    let physical = digest_strings(&[physical_home.join("out").to_string_lossy().into_owned()]);
+    let lexical_parent = digest_strings(&[lab
+        .root
+        .join("home")
+        .join("out")
+        .to_string_lossy()
+        .into_owned()]);
+    assert_ne!(physical, lexical_parent);
+    assert!(
+        facts.effective_permission.contains(&physical),
+        "{} missing {physical}",
+        facts.effective_permission
+    );
+    assert!(
+        !facts.effective_permission.contains(&lexical_parent),
+        "{} unexpectedly contains {lexical_parent}",
+        facts.effective_permission
+    );
+}
+
+#[test]
 fn writable_roots_resolve_symlink_dotdot_lexically() {
     let lab = Lab::new();
     lab.inventory();
