@@ -5,18 +5,60 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 HOUSE_RULES = "compound-packs/house-rules/development.md"
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]\n]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+MARKDOWN_LINK = re.compile(
+    r"(?<!!)(?<!\\)(?:\\\\)*\[(?:\\.|[^\]\n])*?(?<!\\)(?:\\\\)*\]"
+    r"\(([^)\s]+)(?:\s+\"[^\"]*\")?\)"
+)
 NEGATION = re.compile(
     r"\b(?:do not|don't|never|must not|avoid(?:ing)?|prohibit(?:s|ed|ing)?|forbid(?:s|den|ding)?|refrain from)\b"
 )
 POSITIVE_ACTION = re.compile(
     r"\b(?:use|add|define|standardize|standardise|make|keep|choose|prefer|write|author|create|configure|support|run|place|put|default|require|must)\b"
 )
+TYPESCRIPT_ACTION = re.compile(
+    r"(?:\b(?:use|choose|prefer|author|create|define|standardize|standardise|make|require|support)\s+(?:on\s+|as\s+|to\s+)?typescript\b"
+    r"|\buse\s+typescript\b"
+    r"|\bdefault(?:s|ed|ing)?\s+to\s+typescript\b"
+    r"|\bmake\s+typescript\s+(?:the\s+)?default\b"
+    r"|\btypescript\s+(?:is|as|remains|stays)\s+(?:the\s+)?default\b"
+    r"|\bwrite\b[^.]*\bin\s+typescript\b)"
+)
+JAVASCRIPT_ACTION = re.compile(
+    r"(?:\b(?:use|choose|prefer|author|create|define|standardize|standardise|make|require|support)\s+(?:on\s+|as\s+|to\s+)?javascript\b"
+    r"|\buse\s+javascript\b"
+    r"|\bdefault(?:s|ed|ing)?\s+to\s+javascript\b"
+    r"|\bjavascript\s+(?:is|as|remains|stays)\s+(?:the\s+)?default\b)"
+)
+JAVASCRIPT_WRITE_ACTION = re.compile(r"\bwrite\b[^.]*\bin\s+javascript\b")
+MJS_PROHIBITION_ACTION = re.compile(
+    r"(?:\b(?:do not|don't|never|must not|avoid|forbid|prohibit)\s+"
+    r"(?:add|adding|write|writing|create|creating|introduce|introducing|author|authoring)\b"
+    r"|\bno\s+new\b)"
+)
+MJS_DOUBLE_NEGATION = re.compile(
+    r"\b(?:do not|don't|never|must not)\s+(?:prohibit|forbid|ban|bar|block|prevent|disallow|stop|avoid)\b"
+)
 APPROVAL_GATE = re.compile(
-    r"(?:\b(?:obtain|get|seek|require|requires|required|need|needs|ask)\b[^.]*\b(?:approval|authorization|permission)\b"
-    r"|\b(?:approval|authorization|permission)\b[^.]*\b(?:before|required|necessary)\b"
+    r"(?:\b(?:obtain|get|seek|secure)\b[^.]*\b(?:approval|authorization|permission)\b"
+    r"|\bask\s+for\b[^.]*\b(?:approval|authorization|permission)\b"
+    r"|\b(?:need|needs|require|requires)\b[^.]*\b(?:approval|authorization|permission)\b"
+    r"|\bmust\s+(?:obtain|get|seek|secure|ask\s+for)\b[^.]*\b(?:approval|authorization|permission)\b"
+    r"|\b(?:approval|authorization|permission)\b[^.]*\b(?:required|necessary|mandatory)\b"
     r"|\bunless\b[^.]*\b(?:approved|authorized|permitted)\b"
+    r"|\bonly\b[^.]*\b(?:with|after|following)\b[^.]*\b(?:approval|authorization|permission)\b"
     r"|\bonly\b[^.]*\b(?:approved|authorized|permitted)\b)"
+)
+APPROVAL_WAIVER = re.compile(
+    r"(?:\b(?:do not|don't|never)\s+(?:need|require|obtain|get|seek|secure)\b[^.]*\b(?:approval|authorization|permission)\b"
+    r"|\b(?:do not|don't|never)\s+ask\s+for\b[^.]*\b(?:approval|authorization|permission)\b"
+    r"|\bno\s+(?:approval|authorization|permission)\s+(?:is\s+)?(?:needed|required|necessary)\b"
+    r"|\b(?:approval|authorization|permission)\s+is\s+(?:not|never)\s+(?:needed|required|necessary)\b"
+    r"|\bmay\s+(?:be\s+)?(?:edit|edited|change|changed|modify|modified)[^.]*\bwithout\s+(?:approval|authorization|permission)\b)"
+)
+WITHOUT_APPROVAL = re.compile(r"\bwithout\s+(?:approval|authorization|permission)\b")
+PROHIBITED_EDIT = re.compile(
+    r"\b(?:do not|don't|never|must not)\s+"
+    r"(?:edit|edits|editing|change|changes|changing|modify|modifying|touch|touching|migrate|migrating)\b"
 )
 EDIT_WORD = re.compile(
     r"\b(?:edits?|editing|edited|changes?|changing|changed|modifications?|modify|modifying|modified|touch|touching|touched|migrate|migrating|migration)\b"
@@ -62,6 +104,61 @@ def strip_fenced_code_blocks(text):
         if closing and closing.group(1)[0] == fence_char and len(closing.group(1)) >= fence_length:
             fence_char = None
             fence_length = 0
+    return "".join(output)
+
+
+def markdown_indent(line):
+    column = 0
+    for character in line:
+        if character == " ":
+            column += 1
+        elif character == "\t":
+            column += 4 - (column % 4)
+        else:
+            break
+    return column
+
+
+def list_marker(line):
+    return re.match(r"^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)", line)
+
+
+def strip_indented_code_blocks(text):
+    output = []
+    in_code = False
+    at_block_start = True
+    list_indents = []
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        blank = not content.strip()
+        indent = markdown_indent(content)
+        if in_code:
+            if blank or indent >= 4:
+                continue
+            in_code = False
+        if blank:
+            output.append(line)
+            at_block_start = True
+            continue
+        marker = list_marker(content)
+        if marker:
+            marker_indent = len(marker.group(1))
+            content_indent = marker_indent + len(marker.group(2)) + len(marker.group(3))
+            while list_indents and marker_indent < list_indents[-1]:
+                list_indents.pop()
+            if content_indent not in list_indents:
+                list_indents.append(content_indent)
+            output.append(line)
+            at_block_start = False
+            continue
+        while list_indents and indent < list_indents[-1]:
+            list_indents.pop()
+        in_list = bool(list_indents and indent >= list_indents[-1])
+        if indent >= 4 and at_block_start and not in_list:
+            in_code = True
+            continue
+        output.append(line)
+        at_block_start = False
     return "".join(output)
 
 
@@ -114,7 +211,7 @@ def unwrap_inline_code_spans(text):
 
 
 def visible_markdown(text, *, strip_inline=False):
-    active = strip_fenced_code_blocks(HTML_COMMENT.sub("", text))
+    active = strip_indented_code_blocks(strip_fenced_code_blocks(HTML_COMMENT.sub("", text)))
     if strip_inline:
         return strip_inline_code_spans(active)
     return unwrap_inline_code_spans(active)
@@ -190,9 +287,18 @@ def has_reusable_implementation_guidance(text):
     )
 
 
+def selects_javascript(clause):
+    if JAVASCRIPT_ACTION.search(clause):
+        return True
+    write_match = JAVASCRIPT_WRITE_ACTION.search(clause)
+    return bool(write_match and "otherwise" not in clause[: write_match.start()])
+
+
 def has_typescript_default(text):
     return any(
         is_positive_requirement(clause)
+        and TYPESCRIPT_ACTION.search(clause)
+        and not selects_javascript(clause)
         and contains_all(clause, r"\btypescript\b", r"\bnew\b", r"\bjavascript(?:-family)?\b", r"\bcode\b")
         for clause in policy_clauses(text)
     )
@@ -200,7 +306,9 @@ def has_typescript_default(text):
 
 def has_handwritten_mjs_prohibition(text):
     return any(
-        is_negated(clause) and contains_all(clause, re.escape(".mjs"), r"\bhand-written\b")
+        MJS_PROHIBITION_ACTION.search(clause)
+        and not MJS_DOUBLE_NEGATION.search(clause)
+        and contains_all(clause, re.escape(".mjs"), r"\bhand-written\b")
         for clause in policy_clauses(text)
     )
 
@@ -219,9 +327,17 @@ def has_typescript_tooling_support(text):
     )
 
 
+def clause_has_approval_gate(clause):
+    if APPROVAL_WAIVER.search(clause):
+        return False
+    if APPROVAL_GATE.search(clause):
+        return True
+    return bool(WITHOUT_APPROVAL.search(clause) and PROHIBITED_EDIT.search(clause))
+
+
 def has_mjs_edit_approval_gate(text):
     return any(
-        ".mjs" in clause and APPROVAL_GATE.search(clause) and EDIT_WORD.search(clause)
+        ".mjs" in clause and clause_has_approval_gate(clause) and EDIT_WORD.search(clause)
         for clause in policy_clauses(text)
     )
 
@@ -250,6 +366,18 @@ class HouseRulesTest(unittest.TestCase):
             with self.subTest(hidden=hidden):
                 self.assertEqual(markdown_link_targets(hidden), [])
                 self.assertEqual(markdown_link_targets(hidden + "\n[shown](visible.md)"), ["visible.md"])
+
+    def test_visible_markdown_link_helper_ignores_indented_code_and_escaped_links(self):
+        indented = "Before.\n\n    [hidden](compound-packs/house-rules/development.md)\n\nAfter."
+        self.assertEqual(markdown_link_targets(indented), [])
+        self.assertEqual(markdown_link_targets(indented + "\n[shown](visible.md)"), ["visible.md"])
+
+        escaped = r"\[hidden](compound-packs/house-rules/development.md)"
+        self.assertEqual(markdown_link_targets(escaped), [])
+        self.assertEqual(markdown_link_targets(escaped + "\n[shown](visible.md)"), ["visible.md"])
+
+        list_continuation = "- item\n\n    [shown](visible.md)\n"
+        self.assertEqual(markdown_link_targets(list_continuation), ["visible.md"])
 
     def test_mise_file_tasks_are_the_command_standard(self):
         text = (ROOT / HOUSE_RULES).read_text()
@@ -284,6 +412,21 @@ class HouseRulesTest(unittest.TestCase):
             "Never use TypeScript for new code.",
         )
         self.assertFalse(has_typescript_default(reversed_typescript))
+
+    def test_typescript_predicates_bind_actions_to_subjects(self):
+        reversed_typescript = replace_required(
+            DEVELOPMENT_POLICY,
+            TYPESCRIPT_LINE,
+            "Use JavaScript for new code you would otherwise write in TypeScript, including scripts, tests, and tooling.",
+        )
+        self.assertFalse(has_typescript_default(reversed_typescript))
+
+        double_negation = replace_required(
+            DEVELOPMENT_POLICY,
+            "Do not add hand-written `.mjs` files.",
+            "Do not prohibit adding hand-written `.mjs` files.",
+        )
+        self.assertFalse(has_handwritten_mjs_prohibition(double_negation))
 
     def test_policy_predicates_reject_hidden_requirements(self):
         hidden_command = replace_required(
@@ -341,6 +484,27 @@ class HouseRulesTest(unittest.TestCase):
             "Existing `.mjs` files may be edited unless separately approved.",
         )
         self.assertTrue(has_mjs_edit_approval_gate(conditional_gate))
+
+        may_only_gate = replace_required(
+            WEBSITE_POLICY,
+            MIGRATION_LINE,
+            "Existing `.mjs` files may only be edited with explicit approval.",
+        )
+        self.assertTrue(has_mjs_edit_approval_gate(may_only_gate))
+
+        without_approval_gate = replace_required(
+            WEBSITE_POLICY,
+            MIGRATION_LINE,
+            "Do not edit existing `.mjs` files without approval.",
+        )
+        self.assertTrue(has_mjs_edit_approval_gate(without_approval_gate))
+
+        explicit_waiver = replace_required(
+            WEBSITE_POLICY,
+            MIGRATION_LINE,
+            "You do not need approval before editing existing `.mjs` files.",
+        )
+        self.assertFalse(has_mjs_edit_approval_gate(explicit_waiver))
 
     def test_repository_workers_load_house_rules(self):
         expected = (ROOT / HOUSE_RULES).resolve()
