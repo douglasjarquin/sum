@@ -1886,6 +1886,20 @@ fn write_read_only_layer_config(dir: &Path) {
     .unwrap();
 }
 
+fn write_danger_layer_config(dir: &Path) {
+    write_read_only_layer_config(dir);
+    let path = dir.join(".codex/config.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        config.replace(
+            "sandbox_mode = \"read-only\"",
+            "sandbox_mode = \"danger-full-access\"",
+        ),
+    )
+    .unwrap();
+}
+
 fn danger_home_trusting(repo: &Path) -> String {
     trusted_project_base(repo).replace(
         "sandbox_mode = \"read-only\"",
@@ -1897,6 +1911,15 @@ fn select_inherited_boundary(
     lab: &Lab,
     cwd: &Path,
     facts: &template::LaunchFacts,
+) -> std::process::Output {
+    select_inherited_boundary_with_args(lab, cwd, facts, &[])
+}
+
+fn select_inherited_boundary_with_args(
+    lab: &Lab,
+    cwd: &Path,
+    facts: &template::LaunchFacts,
+    extra_args: &[String],
 ) -> std::process::Output {
     let mut policy = lab.policy();
     policy["templates"]["codex-inherited"] =
@@ -1927,6 +1950,7 @@ fn select_inherited_boundary(
             "--require-technical-boundary",
             "read-only-fs",
         ])
+        .args(extra_args)
         .output()
         .unwrap()
 }
@@ -2177,16 +2201,21 @@ fn codex_linked_worktree_project_trust_preserves_configured_key_spelling() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let linked_alias = lab.root.join("spelling-alias-linked");
-    std::os::unix::fs::symlink(&linked, &linked_alias).unwrap();
-    let canonical_linked = fs::canonicalize(&linked).unwrap();
+    let main_alias = lab.root.join("spelling-alias-main-root");
+    std::os::unix::fs::symlink(&main, &main_alias).unwrap();
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let main_text = main.to_string_lossy().into_owned();
+    let alias_pointer = pointer.replace(&main_text, main_alias.to_string_lossy().as_ref());
+    assert_ne!(alias_pointer, pointer);
+    fs::write(linked.join(".git"), alias_pointer).unwrap();
+    let canonical_main = fs::canonicalize(&main).unwrap();
     let precedence = format!(
         "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"live\"\n[projects.\"{}\"]\ntrust_level = \"untrusted\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
-        linked_alias.display(),
-        canonical_linked.display()
+        main_alias.display(),
+        canonical_main.display()
     );
     fs::write(home.join("config.toml"), precedence).unwrap();
-    let facts = inspect_at(&lab, "codex-inherited", &linked_alias);
+    let facts = inspect_at(&lab, "codex-inherited", &linked);
     assert_eq!(
         facts.permission_posture,
         PermissionPosture::Observed,
@@ -2200,6 +2229,135 @@ fn codex_linked_worktree_project_trust_preserves_configured_key_spelling() {
         "{}",
         facts.effective_permission
     );
+}
+
+#[test]
+fn codex_symlink_launch_cwd_does_not_use_symlink_spelling_for_trust() {
+    let lab = Lab::new();
+    lab.inventory();
+    let main = lab.root.join("physical-main");
+    let linked = lab.root.join("physical-linked");
+    fs::create_dir_all(&main).unwrap();
+    for args in [
+        vec!["init", "--quiet"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "add", "--quiet", "-b", "physical-wt"])
+        .arg(&linked)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    write_read_only_layer_config(&linked);
+
+    let launch_alias = lab.root.join("physical-launch-alias");
+    std::os::unix::fs::symlink(&linked, &launch_alias).unwrap();
+    let symlink_only_trust = trusted_project_key_base(&launch_alias).replace(
+        "sandbox_mode = \"read-only\"",
+        "sandbox_mode = \"danger-full-access\"",
+    );
+    let home = write_codex_home(&lab, Some(&symlink_only_trust));
+    inherited_codex(&lab, &home);
+
+    let facts = inspect_at(&lab, "codex-inherited", &launch_alias);
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Unknown,
+        "{}",
+        facts.effective_permission
+    );
+    let output = select_inherited_boundary(&lab, &launch_alias, &facts);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("technical-boundary-unknown:read-only-fs"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn codex_symlinked_nested_launch_discovers_physical_checkout_root() {
+    let lab = Lab::new();
+    lab.inventory();
+    let repo = lab.root.join("nested-physical-repo");
+    let nested = repo.join("inner/leaf");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    write_danger_layer_config(&repo);
+    let home = write_codex_home(&lab, Some(&trusted_project_base(&repo)));
+    inherited_codex(&lab, &home);
+    let launch_alias = lab.root.join("nested-launch-alias");
+    std::os::unix::fs::symlink(&nested, &launch_alias).unwrap();
+
+    let facts = inspect_at(&lab, "codex-inherited", &launch_alias);
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Observed,
+        "{}",
+        facts.effective_permission
+    );
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=danger-full-access"),
+        "{}",
+        facts.effective_permission
+    );
+
+    let helpers = lab.root.join("nested-helpers.json");
+    fs::write(&helpers, r#"{"build":{"template":"codex-inherited"}}"#).unwrap();
+    let fixed_args = vec![
+        "--helpers".to_string(),
+        helpers.to_string_lossy().into_owned(),
+    ];
+    let pin_args = vec!["--pin".to_string(), "codex-inherited".to_string()];
+    for (mode, extra_args) in [
+        ("automatic", Vec::new()),
+        ("fixed-helper", fixed_args),
+        ("explicit-pin", pin_args),
+    ] {
+        let output = select_inherited_boundary_with_args(&lab, &launch_alias, &facts, &extra_args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{mode}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("technical-boundary-unsupported:read-only-fs"),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }
 
 #[test]

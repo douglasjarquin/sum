@@ -773,7 +773,7 @@ fn inspect_with_managed_path(
                 .join(launch_cwd),
         )
     };
-    std::fs::canonicalize(&launch_cwd).map_err(|_| CodexConfigError::Invalid)?;
+    let launch_cwd = std::fs::canonicalize(&launch_cwd).map_err(|_| CodexConfigError::Invalid)?;
     unmodeled_input_present(&home)?;
     // Codex 0.173.0 orders system below user, selected v2 profile, trusted
     // project layers, and CLI runtime input. The legacy managed layer is above
