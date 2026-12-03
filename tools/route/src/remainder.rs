@@ -89,8 +89,17 @@ pub struct Window {
     pub metadata: Option<Value>,
     #[serde(skip)]
     pub demonstrated_semantics: BTreeSet<(String, String)>,
+    #[serde(skip)]
+    pub demonstrated_applicability_copies: Vec<WindowApplicabilityCopy>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowApplicabilityCopy {
+    pub scope: String,
+    pub unit: String,
+    pub applicability: Option<Applicability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,8 +149,19 @@ pub struct Applicability {
     pub subject: Option<String>,
     #[serde(default)]
     pub execution: String,
+    #[serde(skip)]
+    pub present: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+fn deserialize_applicability_presence<'de, D>(deserializer: D) -> Result<Applicability, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut applicability = Applicability::deserialize(deserializer)?;
+    applicability.present = true;
+    Ok(applicability)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,7 +198,7 @@ pub struct WindowMetadata {
     pub provider_identifiers: Vec<ProviderIdentifier>,
     #[serde(default)]
     pub category: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_applicability_presence")]
     pub applicability: Applicability,
     #[serde(default)]
     pub pool: Pool,
@@ -212,6 +232,7 @@ impl Default for Applicability {
             kind: "unknown".into(),
             subject: None,
             execution: "unknown".into(),
+            present: false,
             extra: BTreeMap::new(),
         }
     }
@@ -1255,20 +1276,30 @@ fn reconcile_optional_json(
     }
 }
 
-fn reconcile_window_copies(copies: &[&Window]) -> Window {
+fn reconcile_window_copies(copies: &[(&Window, Option<Applicability>)]) -> Window {
     let mut ordered = copies.to_vec();
-    ordered.sort_by_key(|window| canonical_window_key(window));
-    let mut merged = ordered[0].clone();
+    ordered.sort_by_key(|(window, _)| canonical_window_key(window));
+    let mut merged = ordered[0].0.clone();
     merged.demonstrated_semantics = ordered
         .iter()
-        .map(|window| (window.scope.clone(), window.unit.clone()))
+        .map(|(window, _)| (window.scope.clone(), window.unit.clone()))
         .collect();
-    let scope_values_differ = ordered.iter().any(|window| window.scope != merged.scope);
-    let unit_values_differ = ordered.iter().any(|window| window.unit != merged.unit);
+    merged.demonstrated_applicability_copies = ordered
+        .iter()
+        .map(|(window, applicability)| WindowApplicabilityCopy {
+            scope: window.scope.clone(),
+            unit: window.unit.clone(),
+            applicability: applicability.clone(),
+        })
+        .collect();
+    let scope_values_differ = ordered
+        .iter()
+        .any(|(window, _)| window.scope != merged.scope);
+    let unit_values_differ = ordered.iter().any(|(window, _)| window.unit != merged.unit);
     let (reconciled_scope, scope_disputed) =
-        reconcile_informative(ordered.iter().map(|window| window.scope.clone()));
+        reconcile_informative(ordered.iter().map(|(window, _)| window.scope.clone()));
     let (reconciled_unit, unit_disputed) =
-        reconcile_informative(ordered.iter().map(|window| window.unit.clone()));
+        reconcile_informative(ordered.iter().map(|(window, _)| window.unit.clone()));
     if scope_values_differ {
         merged.scope = reconciled_scope.unwrap_or_else(|| "unknown".into());
     }
@@ -1277,16 +1308,16 @@ fn reconcile_window_copies(copies: &[&Window]) -> Window {
     }
     let signatures: BTreeSet<_> = ordered
         .iter()
-        .map(|window| window_reading_signature(window))
+        .map(|(window, _)| window_reading_signature(window))
         .collect();
     let resets: BTreeSet<_> = ordered
         .iter()
-        .map(|window| resolved_reset_at(window))
+        .map(|(window, _)| resolved_reset_at(window))
         .collect();
-    let (pace, _) = reconcile_optional_json(ordered.iter().map(|window| window.pace.clone()));
+    let (pace, _) = reconcile_optional_json(ordered.iter().map(|(window, _)| window.pace.clone()));
     let (embedded_metadata, _) =
-        reconcile_optional_json(ordered.iter().map(|window| window.metadata.clone()));
-    let (extra, _) = merge_extra_fields(ordered.iter().map(|window| &window.extra));
+        reconcile_optional_json(ordered.iter().map(|(window, _)| window.metadata.clone()));
+    let (extra, _) = merge_extra_fields(ordered.iter().map(|(window, _)| &window.extra));
     if !scope_disputed && !unit_disputed && resets.len() == 1 && signatures.len() == 1 {
         merged.pace = pace;
         merged.metadata = embedded_metadata;
@@ -1314,6 +1345,21 @@ fn reconcile_window_copies(copies: &[&Window]) -> Window {
     merged
 }
 
+fn original_explicit_applicability(
+    observation: &Observation,
+    window_id: &str,
+) -> Option<Applicability> {
+    observation
+        .observation_metadata
+        .as_ref()?
+        .windows
+        .get(window_id)
+        .and_then(|metadata| {
+            carries_explicit_typed_applicability(&metadata.applicability)
+                .then(|| metadata.applicability.clone())
+        })
+}
+
 fn reconcile_windows(observations: &[&Observation]) -> Vec<Window> {
     let ids: BTreeSet<_> = observations
         .iter()
@@ -1323,7 +1369,13 @@ fn reconcile_windows(observations: &[&Observation]) -> Vec<Window> {
         .map(|id| {
             let copies: Vec<_> = observations
                 .iter()
-                .filter_map(|observation| observation.windows.iter().find(|window| window.id == id))
+                .filter_map(|observation| {
+                    observation
+                        .windows
+                        .iter()
+                        .find(|window| window.id == id)
+                        .map(|window| (window, original_explicit_applicability(observation, id)))
+                })
                 .collect();
             reconcile_window_copies(&copies)
         })
@@ -1366,6 +1418,7 @@ fn merge_applicability_fields<'a>(
             kind: kind.unwrap_or_else(|| "unknown".into()),
             subject,
             execution: execution.unwrap_or_else(|| "unknown".into()),
+            present: false,
             extra,
         },
         kind_disputed || subject_disputed || execution_disputed || extra_disputed,
@@ -1387,13 +1440,22 @@ fn merge_applicability(entries: &[&WindowMetadata]) -> (Applicability, bool) {
     )
 }
 
+fn carries_explicit_typed_applicability(applicability: &Applicability) -> bool {
+    applicability.present
+        && (!uninformative(&applicability.kind)
+            || applicability
+                .subject
+                .as_deref()
+                .is_some_and(|subject| !uninformative(subject))
+            || !uninformative(&applicability.execution)
+            || applicability
+                .extra
+                .values()
+                .any(|value| !uninformative_json(value)))
+}
+
 fn applicability_informative(applicability: &Applicability) -> bool {
-    !uninformative(&applicability.kind)
-        || applicability
-            .subject
-            .as_deref()
-            .is_some_and(|subject| !uninformative(subject))
-        || !uninformative(&applicability.execution)
+    !uninformative(&applicability.execution)
         || applicability
             .extra
             .values()
@@ -1447,10 +1509,13 @@ fn merge_window_metadata(
         .iter()
         .filter(|metadata| applicability_informative(&metadata.applicability))
         .count();
-    let uninformative_entries = entries.len() - informative_entries;
+    let missing_applicability_entries = entries
+        .iter()
+        .filter(|metadata| !carries_explicit_typed_applicability(&metadata.applicability))
+        .count();
     let missing_entries = demonstrated_copies.saturating_sub(entries.len());
     let applicability_omitted =
-        informative_entries > 0 && missing_entries + uninformative_entries > 0;
+        informative_entries > 0 && missing_entries + missing_applicability_entries > 0;
     if entries.len() == 1 && !applicability_omitted {
         let mut metadata = entries[0].clone();
         metadata.demonstrated_applicabilities = demonstrated_applicabilities;
@@ -1490,7 +1555,7 @@ fn merge_window_metadata(
             .filter_map(|metadata| metadata.provider_identifier.clone())
             .filter(|value| !uninformative(value)),
     );
-    let (applicability, applicability_disputed) = merge_applicability(entries);
+    let (applicability, _) = merge_applicability(entries);
     let established_pools: Vec<_> = entries
         .iter()
         .filter(|metadata| metadata.pool.status == "established")
@@ -1547,7 +1612,6 @@ fn merge_window_metadata(
             || category_disputed
             || provider_identifier_disputed
             || provider_identifiers_disputed
-            || applicability_disputed
             || pool_extra_disputed
             || extra_disputed,
         extra,
@@ -1703,7 +1767,16 @@ fn reconcile_observation_metadata(
     result.windows = window_ids
         .into_iter()
         .map(|window_id| {
-            let copies_with_window: Vec<_> = metadata_observations
+            let copy_count = observations
+                .iter()
+                .filter(|observation| {
+                    observation
+                        .windows
+                        .iter()
+                        .any(|window| window.id == window_id)
+                })
+                .count();
+            let entries: Vec<_> = metadata_observations
                 .iter()
                 .copied()
                 .filter(|(observation, _)| {
@@ -1712,15 +1785,9 @@ fn reconcile_observation_metadata(
                         .iter()
                         .any(|window| window.id == window_id)
                 })
-                .collect();
-            let entries: Vec<_> = copies_with_window
-                .iter()
                 .filter_map(|(_, metadata)| metadata.windows.get(&window_id))
                 .collect();
-            (
-                window_id,
-                merge_window_metadata(&entries, copies_with_window.len()),
-            )
+            (window_id, merge_window_metadata(&entries, copy_count))
         })
         .collect();
     (Some(result), availability_disputed)
@@ -2372,15 +2439,20 @@ fn spend_class_id(provider: &str, id: &str) -> bool {
 }
 
 fn positive_included_evidence(metadata: &WindowMetadata) -> bool {
-    let typed_applicability = matches!(
-        metadata.applicability.kind.as_str(),
-        "account" | "product" | "feature"
-    );
     metadata.category == "quota"
-        || (metadata.applicability.execution == "true" && typed_applicability)
-        || (metadata.category == "restriction"
-            && metadata.applicability.execution == "unknown"
-            && typed_applicability)
+        || metadata
+            .demonstrated_applicabilities
+            .iter()
+            .any(|applicability| {
+                let typed_applicability = matches!(
+                    applicability.kind.as_str(),
+                    "account" | "product" | "feature"
+                );
+                (applicability.execution == "true" && typed_applicability)
+                    || (metadata.category == "restriction"
+                        && applicability.execution == "unknown"
+                        && typed_applicability)
+            })
 }
 
 enum LinkedClass {
@@ -2477,11 +2549,20 @@ fn included_constraint_windows<'a>(
             break;
         }
     }
-    let windows = observation
+    let windows: Vec<_> = observation
         .windows
         .iter()
         .filter(|window| linked.contains(window.id.as_str()))
         .collect();
+    for window in &windows {
+        let manually_asserted = policy.is_some_and(|policy| {
+            !policy.windows.is_empty() && policy.windows.iter().any(|id| id == &window.id)
+        });
+        if !manually_asserted {
+            unresolved |=
+                evaluate_window_applicability(observation, window, policy, role, require).1;
+        }
+    }
     ConstraintWindows {
         windows,
         unresolved,
@@ -2771,6 +2852,113 @@ fn relevant_windows<'a>(
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyApplicability {
+    Applicable,
+    NotApplicable,
+    Uncertain,
+}
+
+fn applicability_subject_matches(
+    subject: &str,
+    policy: Option<&AllowancePolicy>,
+    role: &str,
+    require: &BTreeSet<String>,
+) -> bool {
+    policy.and_then(|policy| policy.product.as_deref()) == Some(subject)
+        || subject == role
+        || require.contains(subject)
+}
+
+fn explicit_applicability_decision(
+    applicability: &Applicability,
+    policy: Option<&AllowancePolicy>,
+    role: &str,
+    require: &BTreeSet<String>,
+) -> CopyApplicability {
+    if applicability.execution == "false" {
+        return CopyApplicability::NotApplicable;
+    }
+    if applicability.execution != "true" {
+        return CopyApplicability::Uncertain;
+    }
+    match applicability.kind.as_str() {
+        "account" => CopyApplicability::Applicable,
+        "product" | "feature" => match applicability.subject.as_deref() {
+            Some(subject) if !uninformative(subject) => {
+                if applicability_subject_matches(subject, policy, role, require) {
+                    CopyApplicability::Applicable
+                } else {
+                    CopyApplicability::NotApplicable
+                }
+            }
+            _ => CopyApplicability::Uncertain,
+        },
+        "" | "unknown" => CopyApplicability::Uncertain,
+        _ => CopyApplicability::NotApplicable,
+    }
+}
+
+fn provider_default_copy_applicable(provider: &str, id: &str, scope: &str, unit: &str) -> bool {
+    match provider {
+        "codex" => scope == "account",
+        "devin" => scope == "account" && matches!(id, "daily" | "weekly"),
+        "grok" => id == "credits" && scope == "account" && unit == "percent",
+        _ => false,
+    }
+}
+
+fn copy_applicability_decision(
+    observation: &Observation,
+    window: &Window,
+    copy: &WindowApplicabilityCopy,
+    policy: Option<&AllowancePolicy>,
+    role: &str,
+    require: &BTreeSet<String>,
+) -> CopyApplicability {
+    if let Some(applicability) = &copy.applicability {
+        explicit_applicability_decision(applicability, policy, role, require)
+    } else if provider_default_copy_applicable(
+        &observation.provider,
+        &window.id,
+        &copy.scope,
+        &copy.unit,
+    ) {
+        CopyApplicability::Applicable
+    } else {
+        CopyApplicability::NotApplicable
+    }
+}
+
+fn evaluate_window_applicability(
+    observation: &Observation,
+    window: &Window,
+    policy: Option<&AllowancePolicy>,
+    role: &str,
+    require: &BTreeSet<String>,
+) -> (bool, bool) {
+    let fallback;
+    let copies = if window.demonstrated_applicability_copies.is_empty() {
+        fallback = vec![WindowApplicabilityCopy {
+            scope: window.scope.clone(),
+            unit: window.unit.clone(),
+            applicability: None,
+        }];
+        &fallback
+    } else {
+        &window.demonstrated_applicability_copies
+    };
+    let mut applicable = false;
+    let mut negative = false;
+    for copy in copies {
+        match copy_applicability_decision(observation, window, copy, policy, role, require) {
+            CopyApplicability::Applicable => applicable = true,
+            CopyApplicability::NotApplicable | CopyApplicability::Uncertain => negative = true,
+        }
+    }
+    (applicable, applicable && negative)
+}
+
 fn demonstrated_applicable(
     observation: &Observation,
     window: &Window,
@@ -2778,52 +2966,7 @@ fn demonstrated_applicable(
     role: &str,
     require: &BTreeSet<String>,
 ) -> bool {
-    if let Some(metadata) = metadata_for_window(observation, window) {
-        let mut explicit = false;
-        for applicability in metadata
-            .demonstrated_applicabilities
-            .iter()
-            .chain(std::iter::once(&metadata.applicability))
-        {
-            match applicability.kind.as_str() {
-                "account" => return true,
-                "product" | "feature" => {
-                    explicit = true;
-                    if applicability.execution == "true"
-                        && applicability.subject.as_deref().is_some_and(|subject| {
-                            policy.and_then(|p| p.product.as_deref()) == Some(subject)
-                                || subject == role
-                                || require.contains(subject)
-                        })
-                    {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if explicit {
-            return false;
-        }
-    }
-    // Conservative included-account allowances demonstrated by the provider's
-    // stable v1 shapes. Model/product meters and review-specific meters require
-    // typed v2 metadata or an operator window list.
-    let semantics = demonstrated_semantics(window);
-    match observation.provider.as_str() {
-        "codex" => semantics.iter().any(|(scope, _)| *scope == "account"),
-        "devin" => {
-            semantics.iter().any(|(scope, _)| *scope == "account")
-                && matches!(window.id.as_str(), "daily" | "weekly")
-        }
-        "grok" => {
-            window.id == "credits"
-                && semantics
-                    .iter()
-                    .any(|(scope, unit)| *scope == "account" && *unit == "percent")
-        }
-        _ => false,
-    }
+    evaluate_window_applicability(observation, window, policy, role, require).0
 }
 
 fn is_paid_window(observation: &Observation, window: &Window) -> bool {

@@ -3425,3 +3425,307 @@ fn cli_equal_time_omitted_applicability_preserves_positive_evidence_as_unknown()
         }
     }
 }
+
+fn assert_equal_time_conflict_preserves_held_pool(
+    lab: &Lab,
+    first_capture: &Path,
+    second_capture: &Path,
+    held_keys: &[String],
+    label: &str,
+) {
+    for reverse in [false, true] {
+        let coordination = lab.root.join(format!("{label}-coordination-{reverse}"));
+        fs::create_dir_all(&coordination).unwrap();
+        fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+        let first_checkout = lab.root.join(format!("{label}-first-checkout-{reverse}"));
+        let second_checkout = lab.root.join(format!("{label}-second-checkout-{reverse}"));
+        git_checkout(&first_checkout);
+        git_checkout(&second_checkout);
+        let held = reserve_constrained(&coordination, "held", held_keys, &first_checkout);
+        assert_eq!(held.0, 0, "{}", held.2);
+
+        let (first_file, second_file) = if reverse {
+            (second_capture, first_capture)
+        } else {
+            (first_capture, second_capture)
+        };
+        let files = [
+            "--remainder-file".to_string(),
+            first_file.to_string_lossy().into_owned(),
+            "--remainder-file".to_string(),
+            second_file.to_string_lossy().into_owned(),
+        ];
+        let allow_policy = lab.policy(&["devin"], "next", "allow");
+        let (code, decision, stderr) = lab.select(&allow_policy, &files);
+        assert_eq!(code, 0, "{label} reverse={reverse} {stderr}: {decision}");
+        let allowance = &candidate(&decision, "devin")["allowance"];
+        assert_eq!(allowance["value"], "unknown", "{decision}");
+        let merged_keys = allowance_pool_keys(&decision, "devin");
+        assert!(
+            held_keys.iter().all(|key| merged_keys.contains(key)),
+            "held={held_keys:?} merged={merged_keys:?}"
+        );
+        let second = reserve_constrained(&coordination, "second", &merged_keys, &second_checkout);
+        assert_eq!(second.0, 2, "{} {}", second.1, second.2);
+        assert!(second.2.contains("pool-limit-full"), "{}", second.2);
+
+        let deny_policy = lab.policy(&["devin"], "next", "deny");
+        let (code, denied, stderr) = lab.select(&deny_policy, &files);
+        assert_eq!(code, 3, "{label} reverse={reverse} {stderr}: {denied}");
+        let denied_candidate = candidate(&denied, "devin");
+        assert_eq!(
+            denied_candidate["allowance"]["value"], "unknown",
+            "{denied}"
+        );
+        assert!(
+            denied_candidate["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "quota-unknown-denied"),
+            "{denied}"
+        );
+    }
+}
+
+fn conflicting_product_capture(lab: &Lab, name: &str, timestamp: &str) -> PathBuf {
+    let mut complete = observation("devin");
+    complete["observed_at"] = serde_json::json!(timestamp);
+    complete["windows"][0]["scope"] = serde_json::json!("product");
+    complete["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "additional-product",
+            "scope": "product",
+            "unit": "percent",
+            "limits": [{"id": "product_remaining", "field": "remaining", "state": "defined", "amount": 90}]
+        }));
+    let metadata = serde_json::json!({
+        "daily": {
+            "category": "restriction",
+            "applicability": {"kind": "product", "subject": "unrelated", "execution": "true"},
+            "pool": {"status": "established"}
+        },
+        "additional-product": {
+            "category": "restriction",
+            "applicability": {"kind": "product", "subject": "build", "execution": "true"},
+            "pool": {"status": "established", "id": "fixture-product-pool"}
+        }
+    });
+    lab.write_json(name, envelope(Some(&complete), "complete", metadata))
+}
+
+#[test]
+fn cli_equal_time_metadata_free_daily_and_nonmatching_typed_copy_preserve_held_pool() {
+    let mut lab = Lab::new();
+    lab.template("devin", "devin", &[], serde_json::Value::Null);
+    let timestamp = sum_route::remainder::current_time();
+    let mut partial = observation("devin");
+    partial["observed_at"] = serde_json::json!(timestamp);
+    partial["outcome"] = serde_json::json!("partial");
+    let partial = lab.write_json(
+        "r13-metadata-free-partial.json",
+        envelope(Some(&partial), "partial", serde_json::json!({})),
+    );
+    let conflicting =
+        conflicting_product_capture(&lab, "r13-metadata-free-conflicting.json", &timestamp);
+    let allow_policy = lab.policy(&["devin"], "next", "allow");
+    let (code, held_decision, stderr) = lab.select(
+        &allow_policy,
+        &[
+            "--remainder-file".into(),
+            partial.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {held_decision}");
+    let held_keys = allowance_pool_keys(&held_decision, "devin");
+    assert!(!held_keys.is_empty(), "{held_decision}");
+    assert_equal_time_conflict_preserves_held_pool(
+        &lab,
+        &partial,
+        &conflicting,
+        &held_keys,
+        "r13-v2-v2",
+    );
+}
+
+#[test]
+fn cli_equal_time_standalone_v1_and_nonmatching_typed_copy_preserve_held_pool() {
+    let mut lab = Lab::new();
+    lab.template("devin", "devin", &[], serde_json::Value::Null);
+    let timestamp = sum_route::remainder::current_time();
+    let mut standalone = observation("devin");
+    standalone["observed_at"] = serde_json::json!(timestamp);
+    let standalone = lab.write_json("r13-standalone-v1.json", standalone);
+    let conflicting =
+        conflicting_product_capture(&lab, "r13-standalone-conflicting.json", &timestamp);
+    let allow_policy = lab.policy(&["devin"], "next", "allow");
+    let (code, held_decision, stderr) = lab.select(
+        &allow_policy,
+        &[
+            "--remainder-file".into(),
+            standalone.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {held_decision}");
+    let held_keys = allowance_pool_keys(&held_decision, "devin");
+    assert!(!held_keys.is_empty(), "{held_decision}");
+    assert_equal_time_conflict_preserves_held_pool(
+        &lab,
+        &standalone,
+        &conflicting,
+        &held_keys,
+        "r13-v1-v2",
+    );
+}
+
+#[test]
+fn cli_equal_time_standalone_v1_execution_unknown_daily_is_not_hidden_by_weekly_defined() {
+    let mut lab = Lab::new();
+    lab.template("devin", "devin", &[], serde_json::Value::Null);
+    let timestamp = sum_route::remainder::current_time();
+    let mut standalone = observation("devin");
+    standalone["observed_at"] = serde_json::json!(timestamp);
+    let standalone = lab.write_json("r13-weekly-standalone.json", standalone);
+
+    let mut v2 = observation("devin");
+    v2["observed_at"] = serde_json::json!(timestamp);
+    v2["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "weekly",
+            "scope": "account",
+            "unit": "percent",
+            "limits": [{"id": "weekly_remaining", "field": "remaining", "state": "defined", "amount": 90}]
+        }));
+    let metadata = serde_json::json!({
+        "daily": {
+            "category": "restriction",
+            "applicability": {"kind": "account", "execution": "unknown"},
+            "pool": {"status": "established"}
+        },
+        "weekly": {
+            "category": "restriction",
+            "applicability": {"kind": "account", "execution": "true"},
+            "pool": {"status": "established"}
+        }
+    });
+    let v2 = lab.write_json(
+        "r13-weekly-execution-unknown.json",
+        envelope(Some(&v2), "complete", metadata),
+    );
+
+    for reverse in [false, true] {
+        let (first, second) = if reverse {
+            (&v2, &standalone)
+        } else {
+            (&standalone, &v2)
+        };
+        let deny_policy = lab.policy(&["devin"], "next", "deny");
+        let (code, decision, stderr) = lab.select(
+            &deny_policy,
+            &[
+                "--remainder-file".into(),
+                first.to_string_lossy().into_owned(),
+                "--remainder-file".into(),
+                second.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 3, "reverse={reverse} {stderr}: {decision}");
+        let result = candidate(&decision, "devin");
+        assert_eq!(result["allowance"]["value"], "unknown", "{decision}");
+        assert!(
+            result["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "quota-unknown-denied"),
+            "{decision}"
+        );
+    }
+}
+
+#[test]
+fn cli_equal_time_complementary_partial_applicability_never_fabricates_positive_or_zero() {
+    for (amount, state) in [(75, "defined"), (0, "zero")] {
+        let mut lab = Lab::new();
+        lab.template("devin", "devin", &[], serde_json::Value::Null);
+        let timestamp = sum_route::remainder::current_time();
+        let mut first_observation = observation("devin");
+        first_observation["observed_at"] = serde_json::json!(timestamp);
+        first_observation["windows"] = serde_json::json!([{
+            "id": "disputed-product",
+            "scope": "product",
+            "unit": "percent",
+            "limits": [{"id": "product_remaining", "field": "remaining", "state": state, "amount": amount}]
+        }]);
+        let first_metadata = serde_json::json!({
+            "disputed-product": {
+                "category": "restriction",
+                "applicability": {"kind": "product", "subject": "build", "execution": "unknown"},
+                "pool": {"status": "established"}
+            }
+        });
+        let first = lab.write_json(
+            &format!("r13-partial-first-{amount}.json"),
+            envelope(Some(&first_observation), "complete", first_metadata),
+        );
+
+        let mut second_observation = first_observation.clone();
+        second_observation["windows"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "additional-product",
+                "scope": "product",
+                "unit": "percent",
+                "limits": [{"id": "additional_remaining", "field": "remaining", "state": "defined", "amount": 90}]
+            }));
+        let second_metadata = serde_json::json!({
+            "disputed-product": {
+                "category": "restriction",
+                "applicability": {"kind": "product", "execution": "true"},
+                "pool": {"status": "established"}
+            },
+            "additional-product": {
+                "category": "restriction",
+                "applicability": {"kind": "product", "subject": "build", "execution": "true"},
+                "pool": {"status": "established"}
+            }
+        });
+        let second = lab.write_json(
+            &format!("r13-partial-second-{amount}.json"),
+            envelope(Some(&second_observation), "complete", second_metadata),
+        );
+
+        for reverse in [false, true] {
+            let (first_file, second_file) = if reverse {
+                (&second, &first)
+            } else {
+                (&first, &second)
+            };
+            let deny_policy = lab.policy(&["devin"], "next", "deny");
+            let (code, decision, stderr) = lab.select(
+                &deny_policy,
+                &[
+                    "--remainder-file".into(),
+                    first_file.to_string_lossy().into_owned(),
+                    "--remainder-file".into(),
+                    second_file.to_string_lossy().into_owned(),
+                ],
+            );
+            assert_eq!(
+                code, 0,
+                "amount={amount} reverse={reverse} {stderr}: {decision}"
+            );
+            assert_eq!(decision["template"], "devin", "{decision}");
+            let allowance = &candidate(&decision, "devin")["allowance"];
+            assert_eq!(allowance["value"], "defined", "{decision}");
+            assert_eq!(allowance["remaining"], 90.0, "{decision}");
+            let windows = allowance["windows"].as_array().unwrap();
+            assert_eq!(windows.len(), 1, "{decision}");
+        }
+    }
+}
