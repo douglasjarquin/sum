@@ -328,15 +328,23 @@ def migrate_decisions_table(markdown):
     return markdown[:scan.table_start] + replacement_text + markdown[scan.table_end:]
 
 
+def read_note_file(path):
+    return Path(path).read_bytes().decode("utf-8")
+
+
+def write_note_file(path, content):
+    Path(path).write_bytes(content.encode("utf-8"))
+
+
 def replace_text_atomically(path, content):
     target = Path(path)
     temporary = target.with_name(target.name + ".replacement")
-    temporary.write_text(content)
+    write_note_file(temporary, content)
     os.replace(temporary, target)
 
 
 def migrate_note_file(path):
-    original = Path(path).read_text()
+    original = read_note_file(path)
     migrated = migrate_decisions_table(original)
     replace_text_atomically(path, migrated)
     return migrated
@@ -757,8 +765,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
                 conflicted = replace(self.decision(), presentation=state, evidence=evidence)
                 with tempfile.TemporaryDirectory() as directory:
                     note_path = Path(directory) / "task.md"
-                    note_path.write_text(render_decisions_note([conflicted]))
-                    reloaded = parse_decisions(note_path.read_text())[0]
+                    write_note_file(note_path, render_decisions_note([conflicted]))
+                    reloaded = parse_decisions(read_note_file(note_path))[0]
                 result = evaluate([reloaded], at(2026, 3, 9, 5))
                 self.assertEqual(result["reminders"], [])
                 self.assertEqual(result["uncertain"], [])
@@ -770,8 +778,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         conflicted = replace(self.decision(), presentation="uncertain", evidence=evidence)
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(render_decisions_note([conflicted]))
-            reloaded = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([conflicted]))
+            reloaded = parse_decisions(read_note_file(note_path))[0]
         result = evaluate([reloaded], at(2026, 3, 9, 5))
         self.assertEqual(result["reminders"], [])
         self.assertEqual(result["uncertain"], [])
@@ -783,24 +791,24 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         stale = replace(self.decision(), presentation="pending", evidence="O1 presented: original-output")
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(render_decisions_note([stale]))
-            reloaded = parse_decisions(note_path.read_text())[0]
-            before_writer = note_path.read_text()
+            write_note_file(note_path, render_decisions_note([stale]))
+            reloaded = parse_decisions(read_note_file(note_path))[0]
+            before_writer = read_note_file(note_path)
             result = evaluate([reloaded], at(2026, 3, 9, 5))
             self.assertEqual(result["reminders"], [])
             self.assertEqual(result["attention"], [(reloaded, ["stale-pending-presented"])])
             self.assertEqual(result["pending_inventory"], [reloaded])
             with self.assertRaisesRegex(ValueError, "confirmed presentation"):
                 begin_presentation(reloaded, "duplicate-output")
-            self.assertEqual(note_path.read_text(), before_writer)
+            self.assertEqual(read_note_file(note_path), before_writer)
 
     def test_stale_pending_unresolved_uncertain_evidence_requires_reconciliation(self):
         stale = replace(self.decision(), presentation="pending", evidence="O1 uncertain: interrupted-output")
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(render_decisions_note([stale]))
-            reloaded = parse_decisions(note_path.read_text())[0]
-            before_writer = note_path.read_text()
+            write_note_file(note_path, render_decisions_note([stale]))
+            reloaded = parse_decisions(read_note_file(note_path))[0]
+            before_writer = read_note_file(note_path)
             result = evaluate([reloaded], at(2026, 3, 9, 5))
             self.assertEqual(result["reminders"], [])
             self.assertEqual(result["uncertain"], [])
@@ -808,14 +816,14 @@ class DatedDecisionDeferralTest(unittest.TestCase):
             self.assertEqual(result["pending_inventory"], [reloaded])
             with self.assertRaisesRegex(ValueError, "unresolved presentation"):
                 begin_presentation(reloaded, "fresh-output")
-            self.assertEqual(note_path.read_text(), before_writer)
+            self.assertEqual(read_note_file(note_path), before_writer)
 
     def test_pending_with_only_absent_evidence_allows_fresh_retry_with_distinct_locator(self):
         settled = replace(self.decision(), presentation="pending", evidence="O1 absent: pass-1")
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(render_decisions_note([settled]))
-            reloaded = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([settled]))
+            reloaded = parse_decisions(read_note_file(note_path))[0]
             result = evaluate([reloaded], at(2026, 3, 9, 5))
             self.assertEqual(result["reminders"], [reloaded])
             self.assertEqual(result["attention"], [])
@@ -843,10 +851,10 @@ class DatedDecisionDeferralTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(persisted)
+            write_note_file(note_path, persisted)
 
             def emit_visible_output():
-                on_disk = parse_decisions(note_path.read_text())[0]
+                on_disk = parse_decisions(read_note_file(note_path))[0]
                 self.assertEqual(on_disk.presentation, "uncertain")
                 self.assertIn(f"O1 uncertain: {locator}", on_disk.evidence)
                 events.append("verified-persisted-uncertain-before-output")
@@ -857,7 +865,7 @@ class DatedDecisionDeferralTest(unittest.TestCase):
             self.assertEqual(events, [
                 "verified-persisted-uncertain-before-output", "visible-output", "crash-before-presented-write",
             ])
-            reloaded = parse_decisions(note_path.read_text())[0]
+            reloaded = parse_decisions(read_note_file(note_path))[0]
         self.assertEqual(reloaded.presentation, "uncertain")
         self.assertIn(f"O1 uncertain: {locator}", reloaded.evidence)
         after_crash = evaluate([reloaded], at(2026, 3, 9, 6))
@@ -893,18 +901,18 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         first = begin_presentation(self.decision(), first_locator)
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(render_decisions_note([first]))
-            interrupted_first = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([first]))
+            interrupted_first = parse_decisions(read_note_file(note_path))[0]
             settled = reconcile_uncertain(interrupted_first, {first_locator: "absent"})
             self.assertEqual(settled.presentation, "pending")
             self.assertIn(f"O1 absent: {first_locator}", settled.evidence)
             self.assertNotIn(f"O1 uncertain: {first_locator}", settled.evidence)
 
-            note_path.write_text(render_decisions_note([settled]))
-            settled_reload = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([settled]))
+            settled_reload = parse_decisions(read_note_file(note_path))[0]
             retry = begin_presentation(settled_reload, second_locator)
-            note_path.write_text(render_decisions_note([retry]))
-            interrupted_second = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([retry]))
+            interrupted_second = parse_decisions(read_note_file(note_path))[0]
             self.assertEqual(interrupted_second.presentation, "uncertain")
 
             recovered = reconcile_uncertain(interrupted_second, {second_locator: "absent"})
@@ -921,28 +929,28 @@ class DatedDecisionDeferralTest(unittest.TestCase):
             note_path = Path(directory) / "task.md"
             transcript_path = Path(directory) / "transcript.txt"
             first = begin_presentation(self.decision(), first_locator)
-            note_path.write_text(render_decisions_note([first]))
-            interrupted_first = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([first]))
+            interrupted_first = parse_decisions(read_note_file(note_path))[0]
             settled = reconcile_uncertain(interrupted_first, {first_locator: "absent"})
-            note_path.write_text(render_decisions_note([settled]))
-            settled_reload = parse_decisions(note_path.read_text())[0]
-            before_rejected_retry = note_path.read_text()
+            write_note_file(note_path, render_decisions_note([settled]))
+            settled_reload = parse_decisions(read_note_file(note_path))[0]
+            before_rejected_retry = read_note_file(note_path)
 
             with self.assertRaisesRegex(ValueError, "already recorded"):
                 begin_presentation(settled_reload, first_locator)
-            self.assertEqual(note_path.read_text(), before_rejected_retry)
+            self.assertEqual(read_note_file(note_path), before_rejected_retry)
             self.assertFalse(transcript_path.exists())
             self.assertEqual(settled_reload.presentation, "pending")
             self.assertEqual(occurrence_evidence(settled_reload, "absent"), [first_locator])
 
             retry = begin_presentation(settled_reload, second_locator)
-            note_path.write_text(render_decisions_note([retry]))
-            interrupted_retry = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([retry]))
+            interrupted_retry = parse_decisions(read_note_file(note_path))[0]
             with transcript_path.open("a") as transcript:
                 transcript.write("Ship the migration?\n")
             recovered = reconcile_uncertain(interrupted_retry, {second_locator: "visible"})
-            note_path.write_text(render_decisions_note([recovered]))
-            confirmed_reload = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([recovered]))
+            confirmed_reload = parse_decisions(read_note_file(note_path))[0]
             transcript_text = transcript_path.read_text()
 
         self.assertEqual(transcript_text, "Ship the migration?\n")
@@ -966,19 +974,19 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(render_decisions_note([first]))
-            interrupted_first = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([first]))
+            interrupted_first = parse_decisions(read_note_file(note_path))[0]
             self.assertIn(f"O1 uncertain:  {first_locator}", interrupted_first.evidence)
             settled = reconcile_uncertain(interrupted_first, {first_locator: "absent"})
             self.assertEqual(settled.presentation, "pending")
             self.assertEqual(occurrence_evidence(settled, "absent"), [first_locator])
             self.assertEqual(occurrence_evidence(settled, "uncertain"), [])
 
-            note_path.write_text(render_decisions_note([settled]))
-            settled_reload = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([settled]))
+            settled_reload = parse_decisions(read_note_file(note_path))[0]
             retry = begin_presentation(settled_reload, second_locator)
-            note_path.write_text(render_decisions_note([retry]))
-            interrupted_second = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, render_decisions_note([retry]))
+            interrupted_second = parse_decisions(read_note_file(note_path))[0]
             recovered = reconcile_uncertain(interrupted_second, {second_locator: "absent"})
             self.assertEqual(recovered.presentation, "pending")
             self.assertEqual(occurrence_evidence(recovered, "absent"), [first_locator, second_locator])
@@ -990,8 +998,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         persisted = render_decisions_note([prepared])
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(persisted)
-            reloaded = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, persisted)
+            reloaded = parse_decisions(read_note_file(note_path))[0]
         self.assertEqual(reloaded, prepared)
         self.assertEqual(occurrence_evidence(reloaded, "uncertain"), [locator])
 
@@ -1013,8 +1021,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
                 persisted = render_decisions_note([prepared])
                 with tempfile.TemporaryDirectory() as directory:
                     note_path = Path(directory) / "task.md"
-                    note_path.write_text(persisted)
-                    reloaded = parse_decisions(note_path.read_text())[0]
+                    write_note_file(note_path, persisted)
+                    reloaded = parse_decisions(read_note_file(note_path))[0]
                 self.assertEqual(occurrence_evidence(reloaded, "uncertain"), [locator])
 
                 direct = confirm_presentation(reloaded, locator)
@@ -1033,8 +1041,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
                 prepared = begin_presentation(self.decision(), locator)
                 with tempfile.TemporaryDirectory() as directory:
                     note_path = Path(directory) / "task.md"
-                    note_path.write_text(render_decisions_note([prepared]))
-                    reloaded = parse_decisions(note_path.read_text())[0]
+                    write_note_file(note_path, render_decisions_note([prepared]))
+                    reloaded = parse_decisions(read_note_file(note_path))[0]
                     self.assertEqual(reloaded, prepared)
                     self.assertEqual(occurrence_evidence(reloaded, "uncertain"), [locator])
 
@@ -1042,8 +1050,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
                     visible = reconcile_uncertain(reloaded, {locator: "visible"})
                     absent = reconcile_uncertain(reloaded, {locator: "absent"})
                     for candidate, state in ((direct, "presented"), (visible, "presented"), (absent, "absent")):
-                        note_path.write_text(render_decisions_note([candidate]))
-                        persisted_reload = parse_decisions(note_path.read_text())[0]
+                        write_note_file(note_path, render_decisions_note([candidate]))
+                        persisted_reload = parse_decisions(read_note_file(note_path))[0]
                         self.assertEqual(persisted_reload, candidate)
                         self.assertEqual(occurrence_evidence(persisted_reload, state), [locator])
                 self.assertEqual(direct.presentation, "presented")
@@ -1058,8 +1066,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
                 prepared = begin_presentation(self.decision(), locator)
                 with tempfile.TemporaryDirectory() as directory:
                     note_path = Path(directory) / "task.md"
-                    note_path.write_text(render_decisions_note([prepared]))
-                    reloaded = parse_decisions(note_path.read_text())[0]
+                    write_note_file(note_path, render_decisions_note([prepared]))
+                    reloaded = parse_decisions(read_note_file(note_path))[0]
                 self.assertEqual(reloaded, prepared)
                 self.assertEqual(occurrence_evidence(reloaded, "uncertain"), [locator])
                 confirmed_reload = parse_decisions(render_decisions_note([confirm_presentation(reloaded, locator)]))[0]
@@ -1127,8 +1135,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
                 decision = self.decision(question=question)
                 with tempfile.TemporaryDirectory() as directory:
                     note_path = Path(directory) / "task.md"
-                    note_path.write_text(render_decisions_note([decision]))
-                    reloaded = parse_decisions(note_path.read_text())[0]
+                    write_note_file(note_path, render_decisions_note([decision]))
+                    reloaded = parse_decisions(read_note_file(note_path))[0]
                     self.assertEqual(reloaded.question, question)
                     result = evaluate([reloaded], at(2026, 3, 9, 5))
                     self.assertEqual(result["reminders"], [reloaded])
@@ -1144,8 +1152,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         persisted = render_decisions_note([malformed, valid])
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(persisted)
-            reloaded = parse_decisions(note_path.read_text())
+            write_note_file(note_path, persisted)
+            reloaded = parse_decisions(read_note_file(note_path))
         self.assertEqual(len(reloaded), 2)
         malformed_reload, valid_reload = reloaded
         self.assertEqual(malformed_reload.occurrence_raw, "one")
@@ -1255,8 +1263,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(sum(1 for line in split_markdown_lines(persisted) if line.text.startswith("| D1 |")), 1)
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(persisted)
-            reloaded = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, persisted)
+            reloaded = parse_decisions(read_note_file(note_path))[0]
         self.assertEqual(reloaded.instruction, wording)
         self.assertEqual(reloaded, decision)
 
@@ -1266,8 +1274,8 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         persisted = render_decisions_note([decision])
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
-            note_path.write_text(persisted)
-            reloaded = parse_decisions(note_path.read_text())[0]
+            write_note_file(note_path, persisted)
+            reloaded = parse_decisions(read_note_file(note_path))[0]
         self.assertEqual(reloaded.instruction, instruction)
         self.assertEqual(reloaded, decision)
 
@@ -1288,10 +1296,10 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         original = self.legacy_note(legacy_rows)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "task.md"
-            path.write_text(original)
+            write_note_file(path, original)
             migrated = migrate_note_file(path)
             self.assertNotEqual(migrated, original)
-            self.assertEqual(path.read_text(), migrated)
+            self.assertEqual(read_note_file(path), migrated)
 
         self.assertIn("| Decision ID | Question | Actual answer and source | Disposition | Application evidence |", migrated)
         self.assertIn("## Remaining work", migrated)
@@ -1323,9 +1331,9 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         ])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "task.md"
-            path.write_text(original)
+            write_note_file(path, original)
             migrated = migrate_note_file(path)
-            self.assertEqual(path.read_text(), migrated)
+            self.assertEqual(read_note_file(path), migrated)
 
         decisions = parse_decisions(migrated)
         self.assertEqual(len(decisions), 1)
@@ -1338,18 +1346,37 @@ class DatedDecisionDeferralTest(unittest.TestCase):
 
     def test_legacy_migration_splices_table_and_preserves_outside_bytes_and_line_endings(self):
         original = (
-            "# Task\r\n\r\n## Decisions\r\n\r\n"
+            "# Task\u2028before\r\n"
+            "\r\n"
+            "## Decisions\r"
+            "\r"
             "| Question | Actual answer and source | Open / answered / applied | Application evidence |\n"
             "| --- | --- | --- | --- |\n"
             "| Ship migration? | user: yes, ship it | answered |  |\n"
-            "\r\n## Remaining work\r\n\r\nkeep\u2028this\nafter\u2029that\r"
+            "\r\n"
+            "## Remaining work\r\n"
+            "\r\n"
+            "keep\u2028this\nafter\u2029that\r"
         )
         scan = scan_decisions_table(original)
         prefix = original[:scan.table_start]
         suffix = original[scan.table_end:]
-        migrated = migrate_decisions_table(original)
+        migrated_in_memory = migrate_decisions_table(original)
+        self.assertEqual(migrated_in_memory[:len(prefix)], prefix)
+        self.assertTrue(migrated_in_memory.endswith(suffix))
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "task.md"
+            path.write_bytes(original.encode("utf-8"))
+            migrated = migrate_note_file(path)
+            after = path.read_bytes()
+
+        self.assertTrue(after.startswith(prefix.encode("utf-8")))
+        self.assertTrue(after.endswith(suffix.encode("utf-8")))
+        self.assertEqual(after.count("\u2028".encode("utf-8")), 2)
+        self.assertEqual(migrated.encode("utf-8"), after)
         self.assertEqual(migrated[:len(prefix)], prefix)
-        self.assertEqual(migrated[len(migrated) - len(suffix):], suffix)
+        self.assertTrue(migrated.endswith(suffix))
         decisions = parse_decisions(migrated)
         self.assertEqual(len(decisions), 1)
         self.assertEqual(decisions[0].question, "Ship migration?")
@@ -1368,10 +1395,10 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         original = self.legacy_note(["| broken row |"])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "task.md"
-            path.write_text(original)
+            write_note_file(path, original)
             with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
                 migrate_note_file(path)
-            self.assertEqual(path.read_text(), original)
+            self.assertEqual(read_note_file(path), original)
 
         mixed = self.legacy_note([render_row(self.decision())])
         self.assertIn("| Question | Actual answer and source | Open / answered / applied |", mixed)
@@ -1383,10 +1410,10 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         original = self.legacy_note([row])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "task.md"
-            path.write_text(original)
+            write_note_file(path, original)
             migrated = migrate_note_file(path)
-            self.assertEqual(path.read_text(), migrated)
-            reloaded = parse_decisions(path.read_text())
+            self.assertEqual(read_note_file(path), migrated)
+            reloaded = parse_decisions(read_note_file(path))
         self.assertEqual(len(reloaded), 1)
         self.assertEqual(reloaded[0].question, r"Preserve cache\new?")
         self.assertEqual(reloaded[0].answer, r"user: use cache\release")
@@ -1415,10 +1442,10 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for index, original in enumerate((current, legacy)):
                 path = Path(directory) / f"task-{index}.md"
-                path.write_text(original)
+                write_note_file(path, original)
                 with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
                     migrate_note_file(path)
-                self.assertEqual(path.read_text(), original)
+                self.assertEqual(read_note_file(path), original)
 
     def test_legacy_migration_refuses_blank_line_separated_row_without_changing_bytes(self):
         original = self.legacy_note([
@@ -1428,10 +1455,10 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         ])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "task.md"
-            path.write_text(original)
+            write_note_file(path, original)
             with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
                 migrate_note_file(path)
-            self.assertEqual(path.read_text(), original)
+            self.assertEqual(read_note_file(path), original)
 
     def test_legacy_migration_refuses_unbordered_row_without_changing_bytes(self):
         original = self.legacy_note([
@@ -1440,10 +1467,10 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         ])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "task.md"
-            path.write_text(original)
+            write_note_file(path, original)
             with self.assertRaisesRegex(ValueError, "corrupt or unreadable"):
                 migrate_note_file(path)
-            self.assertEqual(path.read_text(), original)
+            self.assertEqual(read_note_file(path), original)
 
     def test_arriving_date_has_no_authority_or_completion_effect(self):
         decision = self.decision()
