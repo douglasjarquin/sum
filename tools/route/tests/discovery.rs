@@ -2700,6 +2700,20 @@ fn helpers_template_receipts_are_bound_to_the_requested_role_and_helpers_file() 
             "malformed-output"
         );
 
+        let invalid = lab
+            .root
+            .join(format!("helpers-template-null-{command}.json"));
+        fs::write(
+            &invalid,
+            serde_json::json!({"dev": {"template": "worker", "argv": null}}).to_string(),
+        )
+        .unwrap();
+        let invalid_arg = invalid.to_string_lossy().into_owned();
+        assert_eq!(
+            invoke(&selected, 0, Some(&invalid_arg))["state"],
+            "malformed-output"
+        );
+
         let refusal = helpers_template_decision_json("no-eligible-route", "worker", None);
         assert_eq!(invoke(&refusal, 3, None)["state"], "malformed-output");
         assert_eq!(

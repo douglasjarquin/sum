@@ -1024,14 +1024,15 @@ def configured_helper_pin(argv, role):
     allowed = {"template", "argv", "auto"}
     if any(key not in allowed for key in entry):
         return None
-    template = entry.get("template")
-    argv_pin = entry.get("argv")
-    auto = entry.get("auto", False)
+    template = entry.get("template") if "template" in entry else None
+    argv_pin = entry.get("argv") if "argv" in entry else None
+    auto = entry.get("auto") if "auto" in entry else False
+    if ("template" in entry and type(template) is not str) or ("argv" in entry and type(argv_pin) is not list):
+        return None
     if template is not None and not valid_template_name(template):
         return None
     if argv_pin is not None and (
-        type(argv_pin) is not list
-        or not argv_pin
+        not argv_pin
         or not all(type(item) is str for item in argv_pin)
         or not argv_pin[0].startswith("/")
     ):
