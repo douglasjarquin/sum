@@ -145,24 +145,6 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     normalized
 }
 
-fn resolve_config_path(raw: &str, base_dir: &Path, home: Option<&Path>) -> Option<String> {
-    let path = if let Some(rest) = raw.strip_prefix("~/") {
-        home?.join(rest)
-    } else {
-        let path = PathBuf::from(raw);
-        if path.is_absolute() {
-            path
-        } else {
-            base_dir.join(path)
-        }
-    };
-    let normalized = lexical_normalize(&path);
-    let canonical = canonicalize_allow_missing(&normalized)?;
-    canonical
-        .is_absolute()
-        .then(|| canonical.to_string_lossy().into_owned())
-}
-
 fn resolve_writable_root(raw: &str, base_dir: &Path) -> Option<String> {
     if raw == "~" || raw.starts_with("~/") {
         return None;
@@ -373,11 +355,7 @@ fn unmodeled_permission_syntax(value: &toml::Value) -> bool {
     }
 }
 
-fn load_layer(
-    label: &'static str,
-    path: PathBuf,
-    home: Option<&Path>,
-) -> Result<Layer, CodexConfigError> {
+fn load_layer(label: &'static str, path: PathBuf) -> Result<Layer, CodexConfigError> {
     let bytes = read_regular(&path)?;
     let mut settings = BTreeMap::new();
     let mut legacy_profiles = None;
@@ -404,11 +382,7 @@ fn load_layer(
                     return Err(CodexConfigError::Invalid);
                 };
                 if let Some(trust) = project.get("trust_level").and_then(toml::Value::as_str) {
-                    let path = resolve_config_path(key, base_dir, home)
-                        .ok_or(CodexConfigError::Invalid)?;
-                    let canonical =
-                        std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
-                    projects.insert(canonical.to_string_lossy().into_owned(), trust.to_string());
+                    projects.insert(key.clone(), trust.to_string());
                 }
             }
         }
@@ -481,8 +455,8 @@ fn gitdir_pointer_value(path: &Path, base: &Path) -> Result<PathBuf, CodexConfig
 
 fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, CodexConfigError> {
     regular_metadata(pointer)?;
-    let gitdir = gitdir_pointer_value(pointer, marker_dir)?;
-    let gitdir = canonicalize_directory_rejecting_leaf_symlink(&gitdir)?;
+    let raw_gitdir = lexical_normalize(&gitdir_pointer_value(pointer, marker_dir)?);
+    let gitdir = canonicalize_directory_rejecting_leaf_symlink(&raw_gitdir)?;
     let head_path = gitdir.join("HEAD");
     let backlink_path = gitdir.join("gitdir");
     let commondir_path = gitdir.join("commondir");
@@ -537,11 +511,12 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     if gitdir.parent() != Some(common.join("worktrees").as_path()) {
         return Err(CodexConfigError::Invalid);
     }
-    let main_root = common
+    let main_root = raw_gitdir
         .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
         .ok_or(CodexConfigError::Invalid)?
         .to_path_buf();
-    directory_metadata(&main_root)?;
     let main_marker = main_root.join(".git");
     let main_metadata =
         std::fs::symlink_metadata(&main_marker).map_err(|_| CodexConfigError::Invalid)?;
@@ -563,11 +538,11 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     } else {
         return Err(CodexConfigError::Invalid);
     }
-    Ok(main_root.to_path_buf())
+    Ok(main_root)
 }
 
 fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
-    let cwd = std::fs::canonicalize(cwd).map_err(|_| CodexConfigError::Invalid)?;
+    let cwd = lexical_normalize(cwd);
     for ancestor in cwd.ancestors() {
         let marker = ancestor.join(".git");
         let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
@@ -600,7 +575,7 @@ fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
 }
 
 fn project_paths(cwd: &Path) -> Result<(ProjectDiscovery, Vec<PathBuf>), CodexConfigError> {
-    let cwd = std::fs::canonicalize(cwd).map_err(|_| CodexConfigError::Invalid)?;
+    let cwd = lexical_normalize(cwd);
     let discovery = discover_project(&cwd)?;
     let mut dirs = Vec::new();
     for ancestor in cwd.ancestors() {
@@ -620,19 +595,60 @@ fn project_paths(cwd: &Path) -> Result<(ProjectDiscovery, Vec<PathBuf>), CodexCo
     Ok((discovery, paths))
 }
 
+fn normalize_project_trust_lookup_key(key: String) -> String {
+    if cfg!(windows) {
+        key.to_ascii_lowercase()
+    } else {
+        key
+    }
+}
+
+fn normalized_project_trust_keys(path: &Path) -> Vec<String> {
+    let original = normalize_project_trust_lookup_key(path.to_string_lossy().into_owned());
+    let canonical = normalize_project_trust_lookup_key(
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned(),
+    );
+    if original == canonical {
+        vec![canonical]
+    } else {
+        vec![canonical, original]
+    }
+}
+
+fn project_trust_for_lookup_key<'a>(
+    trust: &'a BTreeMap<String, String>,
+    lookup_key: &str,
+) -> Option<&'a str> {
+    if let Some(level) = trust.get(lookup_key) {
+        return Some(level.as_str());
+    }
+    #[cfg(windows)]
+    return trust
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(lookup_key))
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, level)| level.as_str());
+    #[cfg(not(windows))]
+    None
+}
+
 fn project_trust<'a>(
     trust: &'a BTreeMap<String, String>,
     dir: &Path,
     discovery: &ProjectDiscovery,
 ) -> Option<&'a str> {
-    let lookup = |path: &Path| {
-        trust
-            .get(&path.to_string_lossy().into_owned())
-            .map(String::as_str)
-    };
-    lookup(dir)
-        .or_else(|| lookup(&discovery.root))
-        .or_else(|| discovery.repository_root.as_deref().and_then(lookup))
+    let mut keys = normalized_project_trust_keys(dir);
+    keys.extend(normalized_project_trust_keys(&discovery.root));
+    if let Some(repository_root) = &discovery.repository_root {
+        keys.extend(normalized_project_trust_keys(repository_root));
+    }
+    let mut seen = BTreeSet::new();
+    keys.iter()
+        .filter(|key| seen.insert((*key).clone()))
+        .find_map(|key| project_trust_for_lookup_key(trust, key))
 }
 
 #[cfg(target_os = "macos")]
@@ -748,27 +764,23 @@ fn inspect_with_managed_path(
 ) -> Result<CodexConfigEvidence, CodexConfigError> {
     let home = codex_home(env_overrides).ok_or(CodexConfigError::HomeUnavailable)?;
     let launch_cwd = launch_cwd.ok_or(CodexConfigError::LaunchCwdMissing)?;
-    let launch_cwd = std::fs::canonicalize(launch_cwd).map_err(|_| CodexConfigError::Invalid)?;
-    unmodeled_input_present(&home)?;
-    let home_for_values = if let Some(value) = override_value(env_overrides, "HOME") {
-        absolute_env_path(value.as_ref())
+    let launch_cwd = if launch_cwd.is_absolute() {
+        lexical_normalize(launch_cwd)
     } else {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
+        lexical_normalize(
+            &std::env::current_dir()
+                .map_err(|_| CodexConfigError::Invalid)?
+                .join(launch_cwd),
+        )
     };
-    let value_home = home_for_values.as_deref();
-
+    std::fs::canonicalize(&launch_cwd).map_err(|_| CodexConfigError::Invalid)?;
+    unmodeled_input_present(&home)?;
     // Codex 0.173.0 orders system below user, selected v2 profile, trusted
     // project layers, and CLI runtime input. The legacy managed layer is above
     // those runtime layers and is therefore merged last below.
-    let system = load_layer(
-        "system",
-        PathBuf::from("/etc/codex/config.toml"),
-        value_home,
-    )?;
-    let user = load_layer("user", home.join("config.toml"), value_home)?;
-    let managed = load_layer("managed", managed_path.to_path_buf(), value_home)?;
+    let system = load_layer("system", PathBuf::from("/etc/codex/config.toml"))?;
+    let user = load_layer("user", home.join("config.toml"))?;
+    let managed = load_layer("managed", managed_path.to_path_buf())?;
 
     let mut merged = BTreeMap::new();
     merge_settings(&mut merged, &system.settings);
@@ -804,7 +816,7 @@ fn inspect_with_managed_path(
         if !profile_exists {
             return Err(CodexConfigError::Invalid);
         }
-        let layer = load_layer("profile", profile_path, value_home)?;
+        let layer = load_layer("profile", profile_path)?;
         merge_settings(&mut merged, &layer.settings);
         for (key, value) in &layer.projects {
             project_trust_entries.insert(key.clone(), value.clone());
@@ -819,7 +831,7 @@ fn inspect_with_managed_path(
     let mut rule_dirs = vec![PathBuf::from("/etc/codex/rules"), home.join("rules")];
     let (discovery, project_layer_paths) = project_paths(&launch_cwd)?;
     for path in project_layer_paths {
-        let layer = load_layer("project", path.clone(), value_home)?;
+        let layer = load_layer("project", path.clone())?;
         let dir = path
             .parent()
             .and_then(Path::parent)

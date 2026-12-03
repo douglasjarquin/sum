@@ -2432,6 +2432,21 @@ pub enum LaunchAccountEvidence {
     Fresh(String),
 }
 
+fn replay_time_eligible(observation: &Observation, now: i64) -> bool {
+    let Some(observed) = parse_time(&observation.observed_at) else {
+        return false;
+    };
+    let source_observed = observation
+        .source_at
+        .as_deref()
+        .and_then(parse_time)
+        .unwrap_or(observed);
+    let evidence_time = observed.min(source_observed);
+    observed <= now + 60
+        && source_observed <= now + 60
+        && now.saturating_sub(evidence_time) <= REPLAY_MAX_AGE_SECONDS
+}
+
 pub fn verified_fresh_account_for_launch(
     evidence: &EvidenceSet,
     harness: &str,
@@ -2496,8 +2511,18 @@ pub fn verified_fresh_account_for_launch(
                 )
         })
         .collect();
+    let now = unix_now();
+    let current_observations: Vec<_> = if live_attempted {
+        observations
+            .iter()
+            .copied()
+            .filter(|observation| replay_time_eligible(observation, now))
+            .collect()
+    } else {
+        observations.clone()
+    };
     if live_attempted {
-        let accounts: BTreeSet<&str> = observations
+        let accounts: BTreeSet<&str> = current_observations
             .iter()
             .filter(|observation| {
                 observation.outcome == "complete"
@@ -2512,7 +2537,7 @@ pub fn verified_fresh_account_for_launch(
             return LaunchAccountEvidence::Unusable;
         }
     }
-    let Some(newest_time) = observations
+    let Some(newest_time) = current_observations
         .first()
         .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
     else {
@@ -2539,7 +2564,7 @@ pub fn verified_fresh_account_for_launch(
             LaunchAccountEvidence::Absent
         };
     };
-    let newest: Vec<_> = observations
+    let newest: Vec<_> = current_observations
         .into_iter()
         .filter(|observation| {
             parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)) == newest_time
@@ -2555,19 +2580,7 @@ pub fn verified_fresh_account_for_launch(
         return LaunchAccountEvidence::Unusable;
     }
     let now = unix_now();
-    let Some(observed) = parse_time(&observation.observed_at) else {
-        return LaunchAccountEvidence::Unusable;
-    };
-    let source_observed = observation
-        .source_at
-        .as_deref()
-        .and_then(parse_time)
-        .unwrap_or(observed);
-    let evidence_time = observed.min(source_observed);
-    if observed > now + 60
-        || source_observed > now + 60
-        || now.saturating_sub(evidence_time) > REPLAY_MAX_AGE_SECONDS
-    {
+    if !replay_time_eligible(&observation, now) {
         return LaunchAccountEvidence::Unusable;
     }
     LaunchAccountEvidence::Fresh(observation.account.last_observed)

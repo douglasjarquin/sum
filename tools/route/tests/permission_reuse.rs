@@ -1861,11 +1861,15 @@ fn inspect_at(lab: &Lab, name: &str, cwd: &Path) -> template::LaunchFacts {
     .unwrap()
 }
 
-fn trusted_project_base(repo: &Path) -> String {
+fn trusted_project_key_base(key: &Path) -> String {
     format!(
         "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"disabled\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
-        fs::canonicalize(repo).unwrap().display()
+        key.display()
     )
+}
+
+fn trusted_project_base(repo: &Path) -> String {
+    trusted_project_key_base(&fs::canonicalize(repo).unwrap())
 }
 
 fn write_layer_config(dir: &Path) {
@@ -2082,6 +2086,120 @@ fn codex_real_worktree_registration_is_required_for_repository_trust() {
     write_layer_config(&symlinked);
     let symlinked = inspect_at(&lab, "codex-inherited", &symlinked);
     assert_eq!(symlinked.permission_posture, PermissionPosture::Unknown);
+}
+
+#[test]
+fn codex_linked_worktree_project_trust_preserves_configured_key_spelling() {
+    let lab = Lab::new();
+    lab.inventory();
+    let main = lab.root.join("spelling-main");
+    let linked = lab.root.join("spelling-linked");
+    fs::create_dir_all(&main).unwrap();
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["init", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "add", "--quiet", "-b", "spelling-wt"])
+        .arg(&linked)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    write_read_only_layer_config(&linked);
+
+    let alias = lab.root.join("spelling-alias-main");
+    std::os::unix::fs::symlink(&main, &alias).unwrap();
+    let aliased = trusted_project_key_base(&alias).replace(
+        "sandbox_mode = \"read-only\"",
+        "sandbox_mode = \"danger-full-access\"",
+    );
+    let home = write_codex_home(&lab, Some(&aliased));
+    inherited_codex(&lab, &home);
+    let facts = inspect_at(&lab, "codex-inherited", &linked);
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Unknown,
+        "{}",
+        facts.effective_permission
+    );
+    let output = select_inherited_boundary(&lab, &linked, &facts);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("technical-boundary-unknown:read-only-fs"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    fs::write(home.join("config.toml"), danger_home_trusting(&main)).unwrap();
+    let facts = inspect_at(&lab, "codex-inherited", &linked);
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=read-only"),
+        "{}",
+        facts.effective_permission
+    );
+    let output = select_inherited_boundary(&lab, &linked, &facts);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let linked_alias = lab.root.join("spelling-alias-linked");
+    std::os::unix::fs::symlink(&linked, &linked_alias).unwrap();
+    let canonical_linked = fs::canonicalize(&linked).unwrap();
+    let precedence = format!(
+        "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"live\"\n[projects.\"{}\"]\ntrust_level = \"untrusted\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+        linked_alias.display(),
+        canonical_linked.display()
+    );
+    fs::write(home.join("config.toml"), precedence).unwrap();
+    let facts = inspect_at(&lab, "codex-inherited", &linked_alias);
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Observed,
+        "{}",
+        facts.effective_permission
+    );
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=read-only"),
+        "{}",
+        facts.effective_permission
+    );
 }
 
 #[test]
@@ -2686,10 +2804,21 @@ fn live_v2_script(provider: &str, account: &str, observed_at: &str) -> String {
 }
 
 fn live_v2_script_observations(provider: &str, entries: &[(&str, &str)]) -> String {
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(account, observed_at)| (*account, *observed_at, None))
+        .collect();
+    live_v2_script_observations_with_source_at(provider, &entries)
+}
+
+fn live_v2_script_observations_with_source_at(
+    provider: &str,
+    entries: &[(&str, &str, Option<&str>)],
+) -> String {
     let observations: Vec<Value> = entries
         .iter()
-        .map(|(account, observed_at)| {
-            json!({
+        .map(|(account, observed_at, source_at)| {
+            let mut observation = json!({
                 "schema_version": "v1",
                 "provider": provider,
                 "profile": "default",
@@ -2699,7 +2828,11 @@ fn live_v2_script_observations(provider: &str, entries: &[(&str, &str)]) -> Stri
                 "freshness": "fresh",
                 "outcome": "complete",
                 "windows": []
-            })
+            });
+            if let Some(source_at) = source_at {
+                observation["source_at"] = json!(source_at);
+            }
+            observation
         })
         .collect();
     let metadata: Vec<Value> = observations
@@ -2858,6 +2991,59 @@ fn cli_legacy_fallback_live_refresh_supersedes_pre_refresh_unavailable_capture()
             2,
             "fixed={fixed}"
         );
+    }
+}
+
+#[test]
+fn cli_live_v2_expired_rows_do_not_veto_current_matching_account() {
+    for fixed in [false, true] {
+        for expired_source in [false, true] {
+            let lab = Lab::new();
+            lab.inventory();
+            let (base, _) = exact_cli_args(&lab, fixed);
+            let current_at = sum_route::remainder::current_time();
+            let current_seconds = sum_route::remainder::parse_time(&current_at).unwrap();
+            let old_at = sum_route::remainder::format_time(current_seconds - 600);
+            let older_observed_at = sum_route::remainder::format_time(current_seconds - 2);
+            let entries = if expired_source {
+                vec![
+                    ("account:test", current_at.as_str(), None),
+                    (
+                        "account:other",
+                        older_observed_at.as_str(),
+                        Some(old_at.as_str()),
+                    ),
+                ]
+            } else {
+                vec![
+                    ("account:test", current_at.as_str(), None),
+                    ("account:other", old_at.as_str(), None),
+                ]
+            };
+            let body = live_v2_script_observations_with_source_at("devin", &entries);
+            let (bin, count) = counting_remainder(&lab, &body);
+            let output = run_cli(
+                base,
+                &[
+                    "--remainder-live".into(),
+                    "devin".into(),
+                    "--remainder-bin".into(),
+                    bin.to_string_lossy().into_owned(),
+                ],
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "fixed={fixed} expired_source={expired_source}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(&count).unwrap().lines().count(),
+                1,
+                "fixed={fixed} expired_source={expired_source}"
+            );
+        }
     }
 }
 
