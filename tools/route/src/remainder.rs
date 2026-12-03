@@ -3212,10 +3212,10 @@ pub fn format_time(seconds: i64) -> String {
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
     let day = doy - (153 * mp + 2) / 5 + 1;
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
@@ -3223,6 +3223,24 @@ pub fn format_time(seconds: i64) -> String {
         day_seconds % 3600 / 60,
         day_seconds % 60
     )
+}
+
+/// Format one precise instant canonically in UTC. Fractional seconds are
+/// derived from the parsed nanosecond value, not from the input's spelling:
+/// trailing zeros are stripped and a zero fraction is omitted.
+pub fn format_instant(seconds: i64, nanos: u32) -> String {
+    let mut formatted = format_time(seconds);
+    if nanos != 0 {
+        let mut fraction = format!("{nanos:09}");
+        while fraction.ends_with('0') {
+            fraction.pop();
+        }
+        formatted.pop();
+        formatted.push('.');
+        formatted.push_str(&fraction);
+        formatted.push('Z');
+    }
+    formatted
 }
 
 pub fn current_time() -> String {

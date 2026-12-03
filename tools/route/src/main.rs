@@ -208,16 +208,12 @@ fn fixed_permanently_ineligible(
     policy: Option<&Policy>,
     facts: &template::LaunchFacts,
     recovery_filter: Option<&select::SelectionFilter>,
+    inspected_machine: Option<&str>,
 ) -> bool {
     if facts.executable.is_none() || (facts.harness == "codex" && !facts.no_daemon) {
         return true;
     }
-    if args
-        .request
-        .machine
-        .as_deref()
-        .is_some_and(|machine| local_machine().as_deref() != Some(machine))
-    {
+    if inspected_machine.is_none_or(|local| args.request.machine.as_deref() != Some(local)) {
         return true;
     }
     if let Some(authority) = recovery_filter.and_then(|filter| filter.authority.as_ref()) {
@@ -299,6 +295,15 @@ fn compute_decision(
     recovery_filter: Option<&select::SelectionFilter>,
 ) -> Result<Decision, String> {
     let inspected_machine = local_machine();
+    compute_decision_with_machine(args, recovery_filter, inspected_machine.as_deref())
+}
+
+fn compute_decision_with_machine(
+    args: &Args,
+    recovery_filter: Option<&select::SelectionFilter>,
+    inspected_machine: Option<&str>,
+) -> Result<Decision, String> {
+    let inspected_machine = inspected_machine.map(str::to_string);
     let normalized_args = if args.request.machine.is_none() && inspected_machine.is_some() {
         let mut normalized = clone_args(args);
         normalized.request.machine = inspected_machine.clone();
@@ -425,6 +430,7 @@ fn compute_decision(
                     policy.as_ref().map(|(policy, _)| policy),
                     facts,
                     recovery_filter,
+                    inspected_machine.as_deref(),
                 )
             {
                 let profile = facts
@@ -1497,6 +1503,98 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("sum-route: {message}");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEST: AtomicUsize = AtomicUsize::new(0);
+
+    fn machine_test_args() -> (Args, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "sum-route-machine-unit-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("templates")).unwrap();
+        let devin = root.join("devin");
+        fs::write(&devin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&devin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let remainder = root.join("remainder-stub");
+        let calls = root.join("collector-calls");
+        fs::write(
+            &remainder,
+            format!(
+                "#!/bin/sh\nprintf 'called\\n' >> '{}'\nprintf '%s\\n' '{{\"not-valid-remainder\":true}}'\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(
+            &remainder,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let helpers = root.join("helpers.json");
+        fs::write(
+            &helpers,
+            format!(
+                r#"{{"build":{{"argv":["{}","--permission-mode","dangerous"]}}}}"#,
+                devin.display()
+            ),
+        )
+        .unwrap();
+        let mut args = empty_args("select");
+        args.request.role = "build".into();
+        args.helpers = Some(helpers);
+        args.remainder_live = vec!["devin".into()];
+        args.remainder_bin = remainder;
+        args.templates_dir = Some(root.join("templates"));
+        (args, root, calls)
+    }
+
+    #[test]
+    fn fixed_collection_uses_only_the_captured_machine_verdict() {
+        let filter = select::SelectionFilter::default();
+        for (requested, inspected) in [
+            (None, None),
+            (Some("local"), None),
+            (Some("local"), Some("other")),
+        ] {
+            let (mut args, root, calls) = machine_test_args();
+            args.request.machine = requested.map(str::to_string);
+            let decision = compute_decision_with_machine(&args, Some(&filter), inspected).unwrap();
+            assert!(
+                decision.reasons.contains(&"machine-unverified".to_string()),
+                "requested={requested:?} inspected={inspected:?}: {decision:?}"
+            );
+            assert!(
+                !calls.exists(),
+                "unverified machine reached the fixed live collector"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        for requested in [None, Some("local")] {
+            let (mut args, root, calls) = machine_test_args();
+            args.request.machine = requested.map(str::to_string);
+            let decision =
+                compute_decision_with_machine(&args, Some(&filter), Some("local")).unwrap();
+            assert!(
+                !decision.reasons.contains(&"machine-unverified".to_string()),
+                "verified fixed route was rejected before inspection: {decision:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap().lines().count(),
+                1,
+                "verified fixed live collector call count"
+            );
+            let _ = fs::remove_dir_all(root);
         }
     }
 }

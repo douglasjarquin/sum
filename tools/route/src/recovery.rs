@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission::ReservationState;
 use crate::policy::SpendAuthorization;
-use crate::remainder::{format_time, parse_time, parse_time_precise};
+use crate::remainder::{format_instant, parse_time, parse_time_precise};
 use crate::select::SpendRoute;
 
 pub const INPUT_SCHEMA: &str = "sum-route-recovery-input-v1";
@@ -480,49 +480,32 @@ fn future(value: &Option<String>, now: (i64, u32)) -> bool {
         .is_some_and(|time| time > now)
 }
 
-fn canonical_instant(value: &str) -> Option<((i64, u32), String)> {
-    let time = parse_time_precise(value)?;
-    let bytes = value.as_bytes();
-    let fraction = if bytes.get(19) == Some(&b'.') {
-        let mut end = 20;
-        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-            end += 1;
+fn choose_instant(values: impl IntoIterator<Item = String>, latest: bool) -> Option<String> {
+    let mut chosen: Option<(i64, u32)> = None;
+    for value in values {
+        let Some(time) = parse_time_precise(&value) else {
+            continue;
+        };
+        let replace = chosen.is_none_or(|current| {
+            if latest {
+                time > current
+            } else {
+                time < current
+            }
+        });
+        if replace {
+            chosen = Some(time);
         }
-        Some(&value[20..end])
-    } else {
-        None
-    };
-    let mut formatted = format_time(time.0);
-    if let Some(fraction) = fraction {
-        formatted.pop();
-        formatted.push('.');
-        formatted.push_str(fraction);
-        formatted.push('Z');
     }
-    Some((time, formatted))
+    chosen.map(|(seconds, nanos)| format_instant(seconds, nanos))
 }
+
 fn earliest(values: impl IntoIterator<Item = String>) -> Option<String> {
-    values
-        .into_iter()
-        .filter_map(|value| canonical_instant(&value))
-        .min_by(|(left_time, left_value), (right_time, right_value)| {
-            left_time
-                .cmp(right_time)
-                .then_with(|| left_value.cmp(right_value))
-        })
-        .map(|(_, value)| value)
+    choose_instant(values, false)
 }
 
 fn latest_time(values: impl IntoIterator<Item = String>) -> Option<String> {
-    values
-        .into_iter()
-        .filter_map(|value| canonical_instant(&value))
-        .max_by(|(left_time, left_value), (right_time, right_value)| {
-            left_time
-                .cmp(right_time)
-                .then_with(|| left_value.cmp(right_value))
-        })
-        .map(|(_, value)| value)
+    choose_instant(values, true)
 }
 
 fn boundary(input: &RecoveryInput, selected: Option<&Route>) -> PermissionBoundary {
@@ -1412,24 +1395,6 @@ fn preflight_inner(
     }
 
     let latest = attempts.last().expect("nonempty attempts");
-    match latest.outcome {
-        AttemptOutcome::UnavailableMeter => {
-            let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
-            decision
-                .blockers
-                .push("meter-unavailable-not-quota-or-auth-evidence".into());
-            return Ok((attempts, Some(decision)));
-        }
-        AttemptOutcome::AuthOrTrustProblem => {
-            let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
-            decision
-                .blockers
-                .push("authentication-or-trust-requires-operator".into());
-            return Ok((attempts, Some(decision)));
-        }
-        _ => {}
-    }
-
     let state = worktree_state(latest);
     let post_launch = latest.outcome != AttemptOutcome::DefinitivePreLaunchFailure;
     if state == WorktreeChanges::Unknown {
@@ -1544,6 +1509,24 @@ fn preflight_inner(
             mark_reconciliation(&mut decision, &attempt.assignment_id);
         }
         return Ok((attempts, Some(decision)));
+    }
+
+    match latest.outcome {
+        AttemptOutcome::UnavailableMeter => {
+            let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
+            decision
+                .blockers
+                .push("meter-unavailable-not-quota-or-auth-evidence".into());
+            return Ok((attempts, Some(decision)));
+        }
+        AttemptOutcome::AuthOrTrustProblem => {
+            let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
+            decision
+                .blockers
+                .push("authentication-or-trust-requires-operator".into());
+            return Ok((attempts, Some(decision)));
+        }
+        _ => {}
     }
 
     let release_marker = reservation_gate(input, &attempts);
@@ -1700,13 +1683,13 @@ pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCo
         .filter(|attempt| !attempt.pool_keys.is_empty())
         .map(|attempt| {
             let observed = attempt.observed_at.as_deref().and_then(parse_time_precise);
-            let mut valid_times: Vec<String> = [&attempt.reset_at, &attempt.retry_at]
+            let mut valid_times: Vec<(i64, u32)> = [&attempt.reset_at, &attempt.retry_at]
                 .into_iter()
                 .flatten()
                 .filter_map(|time| {
                     let timing = parse_time_precise(time)?;
                     if observed.is_some_and(|seen| timing > seen) {
-                        canonical_instant(time).map(|(_, canonical)| canonical)
+                        Some(timing)
                     } else {
                         None
                     }
@@ -1714,12 +1697,11 @@ pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCo
                 .collect();
             valid_times.sort();
             valid_times.dedup();
-            let wait_until = latest_time(
-                valid_times
-                    .iter()
-                    .filter(|time| future(&Some((*time).clone()), now))
-                    .cloned(),
-            );
+            let wait_until = valid_times
+                .iter()
+                .filter(|timing| **timing > now)
+                .max()
+                .map(|(seconds, nanos)| format_instant(*seconds, *nanos));
             PoolCooldown {
                 pool_keys: attempt.pool_keys.iter().cloned().collect(),
                 usable_timing: !valid_times.is_empty(),

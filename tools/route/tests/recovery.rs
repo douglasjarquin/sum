@@ -196,7 +196,12 @@ fn unavailable_meter_and_auth_or_trust_never_trigger_replacement() {
         ),
     ] {
         let mut value = input();
-        value["attempts"] = json!([{"template":"first", "outcome": outcome}]);
+        value["attempts"] = json!([{
+            "template":"first",
+            "outcome": outcome,
+            "writer_settled": true,
+            "external_actions_rechecked": true
+        }]);
         let decision = evaluate(&value);
         assert_eq!(decision.action, RecoveryAction::Blocked);
         assert_eq!(decision.selected_template, None);
@@ -423,7 +428,7 @@ fn fractional_future_backoff_is_honored() {
     assert_eq!(decision.action, RecoveryAction::Wait);
     assert_eq!(
         decision.wait_until.as_deref(),
-        Some("2026-12-03T02:00:00.500Z")
+        Some("2026-12-03T02:00:00.5Z")
     );
 }
 
@@ -1617,8 +1622,8 @@ fn finding1_public_cli_regressions_cover_unknown_delivery_writer_and_ids() {
     newer_same["observed_at"] = json!("2026-12-03T01:59:30Z");
     let input = lab.recovery_input(json!([trust, newer_same]));
     let (code, decision, stderr) = lab.recover(&input);
-    assert_eq!(code, 4, "{stderr}; {decision}");
-    assert_eq!(decision["action"], "blocked");
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "reconcile-required");
 
     let mut unknown = prelaunch_attempt();
     unknown["worktree_changes"] = json!("unknown");
@@ -2779,8 +2784,7 @@ fn local_hostname() -> String {
     panic!("local hostname unavailable");
 }
 
-fn machine_allowlisted_live_fresh(explicit_machine: bool) {
-    let lab = SelectorLab::new();
+fn machine_live_fixture(lab: &SelectorLab) -> (PathBuf, PathBuf, Vec<String>) {
     let hostname = local_hostname();
     let policy = lab.write_policy();
     let mut policy_value: Value =
@@ -2813,18 +2817,29 @@ fn machine_allowlisted_live_fresh(explicit_machine: bool) {
     input["authority"] = json!({"allowed_accounts":[account]});
     fs::write(&input_path, serde_json::to_string(&input).unwrap()).unwrap();
 
-    let mut extra = vec![
-        "--helpers",
-        helpers.to_str().unwrap(),
-        "--remainder-live",
-        "devin",
-        "--remainder-bin",
-        stub.to_str().unwrap(),
-    ];
+    (
+        input_path,
+        calls,
+        vec![
+            "--helpers".into(),
+            helpers.to_string_lossy().into_owned(),
+            "--remainder-live".into(),
+            "devin".into(),
+            "--remainder-bin".into(),
+            stub.to_string_lossy().into_owned(),
+        ],
+    )
+}
+
+fn machine_allowlisted_live_fresh(explicit_machine: bool) {
+    let lab = SelectorLab::new();
+    let hostname = local_hostname();
+    let (input_path, calls, mut extra) = machine_live_fixture(&lab);
     if explicit_machine {
-        extra.push("--machine");
-        extra.push(&hostname);
+        extra.push("--machine".into());
+        extra.push(hostname.clone());
     }
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
     let (code, decision, stderr) = recover_with_extra(&lab, &input_path, &extra);
     assert_eq!(code, 0, "{stderr}; {decision}");
     assert_eq!(decision["action"], "select");
@@ -2845,6 +2860,28 @@ fn machine_default_allowlisted_live_fresh() {
 #[test]
 fn machine_explicit_allowlisted_live_fresh() {
     machine_allowlisted_live_fresh(true);
+}
+
+#[test]
+fn omitted_and_explicit_matching_machine_decisions_are_identical_when_verified() {
+    let lab = SelectorLab::new();
+    let hostname = local_hostname();
+    let (input_path, calls, base) = machine_live_fixture(&lab);
+    let omitted: Vec<&str> = base.iter().map(String::as_str).collect();
+    let mut explicit_values = base.clone();
+    explicit_values.push("--machine".into());
+    explicit_values.push(hostname);
+    let explicit: Vec<&str> = explicit_values.iter().map(String::as_str).collect();
+
+    let omitted_result = recover_with_extra(&lab, &input_path, &omitted);
+    let explicit_result = recover_with_extra(&lab, &input_path, &explicit);
+    assert_eq!(omitted_result, explicit_result);
+    assert_eq!(omitted_result.0, 0, "{omitted_result:?}");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap().lines().count(),
+        2,
+        "verified omitted and explicit fixed collections"
+    );
 }
 
 fn reserve_test_reservation(coordination: &Path, assignment: &str) -> String {
@@ -3070,4 +3107,146 @@ fn cooldown_mixed() {
             );
         }
     }
+}
+
+#[test]
+fn utc_cooldown_cli_regressions_cover_months_leap_rollover_order_and_fractions() {
+    for fixed in [false, true] {
+        for month in 1..=12 {
+            let day = if month == 1 { 3 } else { 15 };
+            let reset = format!("2027-{month:02}-{day:02}T03:00:00Z");
+            let evidence = devin_remainder_evidence("verified", "fresh", None);
+            let pool = assessed_devin(&evidence)
+                .pool_keys
+                .first()
+                .expect("pool key")
+                .clone();
+            let quota = quota_attempt_with_pool(&pool, &reset);
+            let settled = clean_settled_attempt();
+            let ((forward_code, forward), (reverse_code, reverse)) =
+                cooldown_forward_reverse_decisions(
+                    json!([quota.clone(), settled.clone()]),
+                    json!([settled, quota]),
+                    fixed,
+                );
+            assert_eq!((forward_code, &forward), (reverse_code, &reverse));
+            assert_eq!(forward_code, 3, "fixed={fixed} month={month}: {forward}");
+            assert_eq!(forward["wait_until"], json!(reset), "fixed={fixed}");
+        }
+    }
+
+    for (reset, expected) in [
+        ("2028-02-29T12:34:56Z", "2028-02-29T12:34:56Z"),
+        ("2028-03-01T00:30:00+01:00", "2028-02-29T23:30:00Z"),
+        ("2027-03-01T00:15:00+01:00", "2027-02-28T23:15:00Z"),
+        ("2027-01-01T00:30:00+01:00", "2026-12-31T23:30:00Z"),
+        ("2027-01-15T03:00:00.1Z", "2027-01-15T03:00:00.1Z"),
+        ("2027-01-15T04:00:00.100+01:00", "2027-01-15T03:00:00.1Z"),
+    ] {
+        for fixed in [false, true] {
+            let evidence = devin_remainder_evidence("verified", "fresh", None);
+            let pool = assessed_devin(&evidence)
+                .pool_keys
+                .first()
+                .expect("pool key")
+                .clone();
+            let quota = quota_attempt_with_pool(&pool, reset);
+            let settled = clean_settled_attempt();
+            let ((forward_code, forward), (reverse_code, reverse)) =
+                cooldown_forward_reverse_decisions(
+                    json!([quota.clone(), settled.clone()]),
+                    json!([settled, quota]),
+                    fixed,
+                );
+            assert_eq!((forward_code, &forward), (reverse_code, &reverse));
+            assert_eq!(forward_code, 3, "reset={reset} fixed={fixed}: {forward}");
+            assert_eq!(forward["wait_until"], json!(expected));
+        }
+    }
+
+    let mut fractional_waits = Vec::new();
+    for reset in ["2027-01-15T03:00:00.1Z", "2027-01-15T04:00:00.100+01:00"] {
+        for fixed in [false, true] {
+            let evidence = devin_remainder_evidence("verified", "fresh", None);
+            let pool = assessed_devin(&evidence)
+                .pool_keys
+                .first()
+                .expect("pool key")
+                .clone();
+            let quota = quota_attempt_with_pool(&pool, reset);
+            let settled = clean_settled_attempt();
+            let ((forward_code, forward), (reverse_code, reverse)) =
+                cooldown_forward_reverse_decisions(
+                    json!([quota.clone(), settled.clone()]),
+                    json!([settled, quota]),
+                    fixed,
+                );
+            assert_eq!((forward_code, &forward), (reverse_code, &reverse));
+            assert_eq!(forward_code, 3, "reset={reset} fixed={fixed}: {forward}");
+            fractional_waits.push(forward["wait_until"].clone());
+        }
+    }
+    assert!(
+        fractional_waits
+            .iter()
+            .all(|wait| *wait == json!("2027-01-15T03:00:00.1Z")),
+        "fractional spellings did not canonicalize identically: {fractional_waits:?}"
+    );
+}
+
+#[test]
+fn ambiguous_auth_receipt_precedes_generic_auth_blocker_in_both_input_orders() {
+    let lab = SelectorLab::new();
+    let mut first = equal_time_auth_observation(json!("unknown"), "t900");
+    first["writer_settled"] = json!(true);
+    first["external_actions_rechecked"] = json!(true);
+    let mut second = equal_time_auth_observation(json!(false), "t901");
+    second["writer_settled"] = json!(true);
+    second["external_actions_rechecked"] = json!(true);
+    let mut receipt_auth = equal_time_auth_observation(json!("unknown"), "t902");
+    receipt_auth["writer_settled"] = json!(true);
+    receipt_auth["external_actions_rechecked"] = json!(true);
+    receipt_auth["observed_at"] = json!("2026-12-03T01:59:30Z");
+    receipt_auth["reconciliation_receipt"] = equal_time_receipt();
+    for attempts in [
+        json!([first.clone(), second.clone(), receipt_auth.clone()]),
+        json!([receipt_auth, second, first]),
+    ] {
+        let input = lab.recovery_input(attempts);
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{stderr}; {decision}");
+        assert!(
+            decision["blockers"].as_array().unwrap().contains(&json!(
+                "unresolved-launch-or-admission-record-requires-reconciliation"
+            )),
+            "{decision}"
+        );
+        assert!(
+            !decision["blockers"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("authentication-or-trust-requires-operator")),
+            "{decision}"
+        );
+        assert_eq!(
+            decision["reconciliation_assignment_ids"],
+            json!(["assignment-1"]),
+            "{decision}"
+        );
+        assert_eq!(decision["writer_reconciliation_required"], json!(true));
+    }
+
+    let mut resolved = equal_time_auth_observation(json!(true), "t900");
+    resolved["writer_settled"] = json!(true);
+    resolved["external_actions_rechecked"] = json!(true);
+    let input = lab.recovery_input(json!([resolved]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 4, "{stderr}; {decision}");
+    assert!(
+        decision["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("authentication-or-trust-requires-operator")),
+        "{decision}"
+    );
 }

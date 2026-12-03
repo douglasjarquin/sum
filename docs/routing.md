@@ -307,6 +307,7 @@ A reconciliation receipt carries typed `assignment_id`, `disposition`, `prior_ou
 Only `verified`, `verified-resolved`, `resolved`, or `reconciled` dispositions can reconcile history, and the prior outcome plus parsed UTC observation instant must match the exact older observation.
 A receipt clears exactly one matching observation; materially distinct intervening unresolved observations for the same assignment remain open and require reconciliation.
 When two materially distinct unresolved observations anywhere in the complete attempt history share the targeted outcome and parsed observation instant, every receipt targeting that key is ambiguous, clears nothing, and remains `reconcile-required`.
+Open unresolved observations and ambiguous receipt targets take precedence over generic unavailable-meter and authentication-or-trust blockers.
 Replaying an identical receipt after it already cleared its target is a strict no-op and never clears another observation.
 Receipt-shaped keys left in unknown extension data have no effect.
 

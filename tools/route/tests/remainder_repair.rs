@@ -3975,3 +3975,56 @@ fn cli_equal_time_complementary_partial_applicability_never_fabricates_positive_
         }
     }
 }
+
+#[test]
+fn utc_formatting_roundtrips_every_month_leap_dates_and_canonical_fractions() {
+    for month in 1..=12 {
+        for day in [1, 28] {
+            let value = format!("2027-{month:02}-{day:02}T23:59:58Z");
+            let seconds = sum_route::remainder::parse_time(&value).unwrap();
+            assert_eq!(sum_route::remainder::format_time(seconds), value);
+        }
+    }
+    for value in [
+        "2027-01-01T00:00:00Z",
+        "2027-02-28T23:59:59Z",
+        "2028-02-29T23:59:59Z",
+        "2028-03-01T00:00:00Z",
+        "2027-12-31T23:59:59Z",
+    ] {
+        let seconds = sum_route::remainder::parse_time(value).unwrap();
+        assert_eq!(sum_route::remainder::format_time(seconds), value);
+    }
+    let rollover = sum_route::remainder::parse_time("2027-03-01T00:15:00+01:00").unwrap();
+    assert_eq!(
+        sum_route::remainder::format_time(rollover),
+        "2027-02-28T23:15:00Z"
+    );
+    assert!(sum_route::remainder::parse_time("2027-02-29T00:00:00Z").is_none());
+
+    for (left, right, canonical) in [
+        (
+            "2027-01-15T03:00:00.1Z",
+            "2027-01-15T04:00:00.100+01:00",
+            "2027-01-15T03:00:00.1Z",
+        ),
+        (
+            "2027-02-15T03:00:00.000000001Z",
+            "2027-02-15T04:00:00.000000001+01:00",
+            "2027-02-15T03:00:00.000000001Z",
+        ),
+        (
+            "2027-03-15T03:00:00.000Z",
+            "2027-03-15T04:00:00+01:00",
+            "2027-03-15T03:00:00Z",
+        ),
+    ] {
+        let left = sum_route::remainder::parse_time_precise(left).unwrap();
+        let right = sum_route::remainder::parse_time_precise(right).unwrap();
+        assert_eq!(left, right);
+        assert_eq!(
+            sum_route::remainder::format_instant(left.0, left.1),
+            canonical
+        );
+    }
+}
