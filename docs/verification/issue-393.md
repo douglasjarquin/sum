@@ -10,9 +10,10 @@ The excluded Grok Bot product remains outside this implementation and unchanged.
 
 ## Automated contract evidence
 
-`python3 -m unittest tests.test_native_catchup` checks active documentation links and anchors, the discoverable four-section contract, the read-only boundary for plain catch-up/status answers, and section-scoped placement in these walkthrough fixtures.
+`python3 -m unittest tests.test_native_catchup` checks active documentation links and anchors, the discoverable four-section structure, legacy/current fixture separation, and section-scoped placement in these walkthrough fixtures.
 `python3 -m unittest tests.test_instruction_package` also checks that this file's local documentation links resolve and that package discovery still uses the existing skills without a runtime installation.
 These are static and offline contract checks, not proof that an authenticated agent followed the instructions or produced the natural-language behavior.
+They do not test read-only policy enforcement or runtime natural-language behavior; those remain walkthrough/manual evidence and authenticated live qualification.
 
 ## Saved-recap walkthrough fixture
 

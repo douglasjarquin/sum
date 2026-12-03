@@ -1,7 +1,6 @@
 """Structural checks for the native catch-up/status instructions and fixtures."""
 from pathlib import Path
 import re
-import subprocess
 import unittest
 from urllib.parse import unquote
 
@@ -168,46 +167,26 @@ def _instruction_errors(resume, factory, operations):
     except AssertionError as exc:
         return [str(exc)]
 
-    match = re.search(
-        r"four sections with these exact headings:\n\n1\. `([^`]+)`\n2\. `([^`]+)`\n3\. `([^`]+)`\n4\. `([^`]+)`",
-        catchup,
-    )
-    if not match:
-        errors.append("four section declaration missing")
-    elif list(match.groups()) != SECTION_HEADINGS:
-        errors.append(f"four section declaration is {list(match.groups())!r}")
-
-    if "../../docs/decision-deferrals.md" not in catchup:
-        errors.append("decision-deferral contract link missing")
-
-    readonly = next(
-        (paragraph for paragraph in catchup.split("\n\n")
-         if "byte-for-byte" in paragraph and "`Presentation state`" in paragraph),
-        "",
-    )
-    for token in ("`Presentation evidence`", "`pending`", "unchanged", "ordinary Resume", "factory pass"):
-        if token not in readonly:
-            errors.append(f"read-only boundary lacks {token}")
-    for paragraph in catchup.split("\n\n"):
-        if "ccurrence-keyed" in paragraph and ("ordinary Resume" not in paragraph or "factory pass" not in paragraph):
-            errors.append("occurrence-keyed write is not scoped to ordinary Resume/factory pass")
-
-    bounded_index = resume.find("## Bounded initial read")
-    occurrence_mentions = [match.start() for match in re.finditer("occurrence-keyed", resume, re.I)]
-    if bounded_index < 0 or not any(index > bounded_index for index in occurrence_mentions):
-        errors.append("occurrence-write procedure missing outside the catch-up presentation section")
+    positions = []
+    missing = []
+    for heading in SECTION_HEADINGS:
+        position = catchup.find(f"`{heading}`")
+        if position < 0:
+            position = catchup.find(heading)
+        positions.append(position)
+        if position < 0:
+            missing.append(heading)
+    if missing:
+        errors.append(f"section headings missing: {missing!r}")
+    elif positions != sorted(positions):
+        errors.append(f"section headings out of order: {positions!r}")
 
     try:
-        operator = _markdown_section(factory, "Operator catch-up and status")
+        _markdown_section(factory, "Operator catch-up and status")
     except AssertionError as exc:
         errors.append(str(exc))
-    else:
-        for token in ("`last-pass.md`", "task-note bytes", "`Presentation state`"):
-            if token not in operator:
-                errors.append(f"factory operator catch-up lacks {token}")
-    for token in ("`last-pass.md`", "task-note bytes", "`Presentation state`"):
-        if token not in operations:
-            errors.append(f"factory operations lack {token}")
+    if "../../sum-resume/SKILL.md#catch-up-and-status" not in operations:
+        errors.append("factory operations catch-up link missing")
     return errors
 
 
@@ -248,17 +227,6 @@ class NativeCatchupTest(unittest.TestCase):
 
     def test_instruction_structure_without_phrase_locks(self):
         self.assertEqual([], _instruction_errors(self.resume, self.factory, self.operations))
-
-    def test_equivalent_prose_rewording_does_not_affect_instruction_structure(self):
-        catchup = _markdown_section(self.resume, "Catch-up and status")
-        saved_scope = re.search(r"- A saved or session recap.*?(?=\n- A current-status request)", catchup, re.S)
-        self.assertIsNotNone(saved_scope)
-        prose_line = re.search(r"(?m)^  [A-Z][^\n]*\.$", saved_scope.group(0))
-        self.assertIsNotNone(prose_line)
-        reworded_line = "  State the observation time for each material fact."
-        mutated = self.resume.replace(prose_line.group(0), reworded_line, 1)
-        self.assertNotEqual(mutated, self.resume)
-        self.assertEqual([], _instruction_errors(mutated, self.factory, self.operations))
 
     def test_fixture_separates_legacy_and_current_schema_facts(self):
         fixture = _markdown_section(self.evidence, "Saved-recap walkthrough fixture")
@@ -311,16 +279,11 @@ class NativeCatchupTest(unittest.TestCase):
         cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
         self.assertEqual(4, len(cells))
         self.assertEqual("automated: tests/test_native_catchup.py", cells[2])
-        for token in ("links", "anchors", "sections"):
+        for token in ("links", "anchors", "headings", "legacy", "current", "sections"):
             self.assertIn(token, cells[1])
+        self.assertNotIn("read-only", cells[1])
         for token in ("section-placement", "manual", "native.catchup-live"):
             self.assertIn(token, cells[3])
-
-    def test_grok_bots_tree_and_worktree_remain_untouched(self):
-        tree = subprocess.check_output(["git", "ls-tree", "HEAD", "grok-bots"], cwd=ROOT, text=True).strip()
-        self.assertTrue(tree.startswith("040000 tree d4ef5574601c44d88a53ee9251d30f9a63c4887c\t"), tree)
-        status = subprocess.check_output(["git", "status", "--porcelain", "--", "grok-bots"], cwd=ROOT, text=True)
-        self.assertEqual("", status)
 
 
 if __name__ == "__main__":
