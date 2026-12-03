@@ -3,7 +3,8 @@
 Static Astro site deployed to GitHub Pages at `https://douglasjarquin.github.io/sum/` by `.github/workflows/deploy.yml`.
 The design contract is `DESIGN.md`; page copy is a snapshot of the design source, synced by hand.
 The repository-level guidance in `../AGENTS.md` still applies here.
-Use TypeScript for new JavaScript-family code, do not add hand-written `.mjs` files, and leave existing `.mjs` files unchanged unless separately approved.
+Use TypeScript for new JavaScript-family code and do not add hand-written `.mjs` files.
+Existing `.mjs` files do not need proactive migration.
 
 ## Conventions
 
