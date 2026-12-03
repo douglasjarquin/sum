@@ -393,20 +393,6 @@ fn valid_env_name(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
 
-fn credential_path_key(key: &str) -> bool {
-    matches!(
-        key,
-        "HOME"
-            | "XDG_DATA_HOME"
-            | "CODEX_HOME"
-            | "GROK_HOME"
-            | "GROK_AUTH_JSON"
-            | "GROK_AUTH_PATH"
-            | "DEVIN_CREDENTIALS"
-            | "DEVIN_HOME"
-    )
-}
-
 fn analyze_argv(argv: &[String]) -> Result<ArgvAnalysis, String> {
     let is_env = Path::new(&argv[0]).file_name().is_some_and(|n| n == "env");
     if !is_env {
@@ -465,9 +451,6 @@ fn analyze_argv(argv: &[String]) -> Result<ArgvAnalysis, String> {
             }
             if hc_identity_key(key) {
                 return Err("env wrapper strips required HC identity".into());
-            }
-            if credential_path_key(key) && (value.is_empty() || !Path::new(value).is_absolute()) {
-                return Err("credential path must be absolute".into());
             }
             assignments = true;
             if key == "PATH" {
@@ -1439,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_paths_in_env_wrappers_must_be_absolute() {
+    fn credential_paths_in_env_wrappers_are_deferred_to_allowance_binding() {
         let (_, claude) = fake_program("claude");
         for key in [
             "HOME",
@@ -1451,22 +1434,16 @@ mod tests {
             "DEVIN_CREDENTIALS",
             "DEVIN_HOME",
         ] {
-            let relative = tpl(
-                &format!(
-                    "'/usr/bin/env' '{key}=relative/path' '{claude}' '--permission-mode' 'bypassPermissions'"
-                ),
-                "",
-                "",
-            );
-            assert!(inspect(&relative).is_err(), "{key}");
-            let absolute = tpl(
-                &format!(
-                    "'/usr/bin/env' '{key}=/absolute/path' '{claude}' '--permission-mode' 'bypassPermissions'"
-                ),
-                "",
-                "",
-            );
-            assert!(inspect(&absolute).is_ok(), "{key}");
+            for value in ["relative/path", "/absolute/path"] {
+                let template = tpl(
+                    &format!(
+                        "'/usr/bin/env' '{key}={value}' '{claude}' '--permission-mode' 'bypassPermissions'"
+                    ),
+                    "",
+                    "",
+                );
+                assert!(inspect(&template).is_ok(), "{key}={value}");
+            }
         }
     }
 

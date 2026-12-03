@@ -1431,3 +1431,202 @@ fn cli_v1_and_v2_product_pool_keys_collide_across_reservation_transition() {
         assert!(second.2.contains("pool-limit-full"), "{}", second.2);
     }
 }
+
+#[test]
+fn cli_explicit_shared_pool_key_links_account_and_product_windows_in_both_orders() {
+    let mut lab = Lab::new();
+    lab.template(
+        "account-window",
+        "grok",
+        &[],
+        serde_json::json!({"windows": ["credits"]}),
+    );
+    lab.template(
+        "product-window",
+        "grok",
+        &[],
+        serde_json::json!({"windows": ["product:api"], "product": "api"}),
+    );
+    let mut shared = observation("grok");
+    shared["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "product:api",
+            "scope": "product",
+            "unit": "percent",
+            "limits": [{"id": "remaining", "field": "remaining", "state": "defined", "amount": 60}]
+        }));
+    let metadata = serde_json::json!({
+        "credits": {
+            "category": "restriction",
+            "applicability": {"kind": "account", "execution": "unknown"},
+            "pool": {"status": "established", "id": "shared-explicit"}
+        },
+        "product:api": {
+            "category": "restriction",
+            "applicability": {"kind": "product", "subject": "api", "execution": "unknown"},
+            "pool": {"status": "established", "id": "shared-explicit"}
+        }
+    });
+    let evidence = lab.write_json(
+        "explicit-shared-pool.json",
+        envelope(Some(&shared), "complete", metadata),
+    );
+    let policy = lab.policy(&["account-window", "product-window"], "next", "deny");
+    let (code, decision, stderr) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            evidence.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    let keys_for = |name: &str| {
+        candidate(&decision, name)["allowance"]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let account_keys = keys_for("account-window");
+    let product_keys = keys_for("product-window");
+    assert!(
+        account_keys.iter().any(|key| product_keys.contains(key)),
+        "{account_keys:?} {product_keys:?}"
+    );
+
+    for reverse in [false, true] {
+        let (first_keys, second_keys) = if reverse {
+            (&product_keys, &account_keys)
+        } else {
+            (&account_keys, &product_keys)
+        };
+        let dir = lab.root.join(format!("coordination-explicit-{reverse}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let first = reserve(&dir, "first", first_keys);
+        assert_eq!(first.0, 0, "{}", first.2);
+        let second = reserve(&dir, "second", second_keys);
+        assert_eq!(second.0, 2, "{} {}", second.1, second.2);
+        assert!(second.2.contains("pool-limit-full"), "{}", second.2);
+    }
+}
+
+#[test]
+fn cli_v060_restriction_metadata_links_weekly_zero_and_reserve() {
+    let mut lab = Lab::new();
+    lab.template(
+        "devin",
+        "devin",
+        &[],
+        serde_json::json!({"windows": ["daily"], "reserve_percent": 25.0}),
+    );
+    let metadata = serde_json::json!({
+        "daily": {
+            "category": "restriction",
+            "applicability": {"kind": "account", "execution": "unknown"},
+            "pool": {"status": "established", "jointly_limits": ["weekly"]}
+        },
+        "weekly": {
+            "category": "restriction",
+            "applicability": {"kind": "account", "execution": "unknown"},
+            "pool": {"status": "established"}
+        }
+    });
+
+    for (amount, state, reason, blocked) in [
+        (0, "zero", "allowance-zero", false),
+        (10, "defined", "allowance-reserve-blocked", true),
+    ] {
+        let mut current = observation("devin");
+        current["windows"][0]["limits"] = serde_json::json!([
+            {"id": "daily-remaining", "field": "remaining", "state": "defined", "amount": 80, "reset_at": "2999-01-01T00:00:00Z"}
+        ]);
+        current["windows"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "weekly",
+                "scope": "account",
+                "unit": "percent",
+                "limits": [{"id": "weekly-remaining", "field": "remaining", "state": state, "amount": amount, "reset_at": "2999-01-02T00:00:00Z"}]
+            }));
+        let file = lab.write_json(
+            &format!("producer-shaped-{amount}.json"),
+            envelope(Some(&current), "complete", metadata.clone()),
+        );
+        let policy = lab.policy(&["devin"], "next", "allow");
+        let (code, decision, stderr) = lab.select(
+            &policy,
+            &[
+                "--remainder-file".into(),
+                file.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 3, "{stderr}: {decision}");
+        let result = candidate(&decision, "devin");
+        if blocked {
+            assert_eq!(result["allowance"]["reserve_blocked"], true);
+        }
+        assert!(
+            result["allowance"]["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|window| window.as_str() == Some("weekly")),
+            "{result}"
+        );
+        assert!(
+            result["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|candidate_reason| candidate_reason == reason),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn cli_fixed_pin_inline_unrelated_relative_credential_path_selects_without_remainder() {
+    let lab = Lab::new();
+    let claude = lab.root.join("claude");
+    fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let command = format!(
+        "'/usr/bin/env' 'GROK_AUTH_JSON=fixture/relative.json' '{}' '--permission-mode' 'bypassPermissions'",
+        claude.to_string_lossy()
+    );
+    fs::write(
+        lab.templates.join("claude-fixture.md"),
+        format!("---\ncommand: {command}\nsubmit: enter\n---\nSynthetic fixture.\n"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "select".to_string(),
+            "--role".into(),
+            "build".into(),
+            "--templates-dir".into(),
+            lab.templates.to_string_lossy().into_owned(),
+            "--pin".into(),
+            "claude-fixture".into(),
+        ])
+        .output()
+        .unwrap();
+    let code = output.status.code().unwrap();
+    let decision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(decision["template"], "claude-fixture");
+    assert!(
+        decision["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "user-pin"),
+        "{decision}"
+    );
+}

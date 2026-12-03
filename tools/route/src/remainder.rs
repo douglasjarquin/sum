@@ -1619,12 +1619,15 @@ fn spend_class_id(provider: &str, id: &str) -> bool {
 }
 
 fn positive_included_evidence(metadata: &WindowMetadata) -> bool {
+    let typed_applicability = matches!(
+        metadata.applicability.kind.as_str(),
+        "account" | "product" | "feature"
+    );
     metadata.category == "quota"
-        || (metadata.applicability.execution == "true"
-            && matches!(
-                metadata.applicability.kind.as_str(),
-                "account" | "product" | "feature"
-            ))
+        || (metadata.applicability.execution == "true" && typed_applicability)
+        || (metadata.category == "restriction"
+            && metadata.applicability.execution == "unknown"
+            && typed_applicability)
 }
 
 enum LinkedClass {
@@ -1932,12 +1935,12 @@ fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>,
                 "window:{}:{}:{}",
                 window.scope, window.id, window.unit
             ));
-            if let Some(id) = metadata_for_window(observation, window)
-                .filter(|metadata| metadata.pool.status == "established")
-                .and_then(|metadata| metadata.pool.id.as_deref())
-            {
-                identities.insert(format!("pool:{id}"));
-            }
+        }
+        if let Some(id) = metadata_for_window(observation, window)
+            .filter(|metadata| metadata.pool.status == "established")
+            .and_then(|metadata| metadata.pool.id.as_deref())
+        {
+            identities.insert(format!("pool:{id}"));
         }
     }
     let mut primary = None;

@@ -6,10 +6,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-c")
+        .arg("commit.gpgsign=false")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 fn git_repo(path: &Path, commit: bool) {
     fs::create_dir_all(path).unwrap();
     assert!(
-        Command::new("git")
+        git_command()
             .args(["init", "-q"])
             .arg(path)
             .status()
@@ -19,7 +41,7 @@ fn git_repo(path: &Path, commit: bool) {
     if commit {
         fs::write(path.join("tracked"), "x").unwrap();
         assert!(
-            Command::new("git")
+            git_command()
                 .arg("-C")
                 .arg(path)
                 .args(["add", "tracked"])
@@ -28,7 +50,7 @@ fn git_repo(path: &Path, commit: bool) {
                 .success()
         );
         assert!(
-            Command::new("git")
+            git_command()
                 .arg("-C")
                 .arg(path)
                 .args([
@@ -311,10 +333,15 @@ fn separate_process_reserve_race_and_canonical_checkout_collision_are_excluded()
 fn checkout_subdirectory_collides_with_enclosing_worktree_root_and_zero_limit_requires_identity() {
     let (root, dir) = lab();
     let repo = root.join("repo");
-    fs::create_dir_all(repo.join(".git")).unwrap();
+    git_repo(&repo, false);
     fs::create_dir_all(repo.join("src")).unwrap();
     let first = run(&reserve_args(&dir, repo.to_str().unwrap(), "root"));
     assert_eq!(first.0, 0, "{}", first.2);
+    let reservation: serde_json::Value = serde_json::from_str(&first.1).unwrap();
+    assert_eq!(
+        reservation["checkout"].as_str().unwrap(),
+        fs::canonicalize(&repo).unwrap().to_string_lossy()
+    );
     let nested = run(&reserve_args(
         &dir,
         repo.join("src").to_str().unwrap(),
@@ -368,7 +395,7 @@ fn stray_git_directory_does_not_shadow_real_worktree_and_fifo_never_blocks() {
     }
     let linked = root.join("linked");
     assert!(
-        Command::new("git")
+        git_command()
             .arg("-C")
             .arg(&repo)
             .args(["worktree", "add", "--detach", "-q"])
