@@ -1,9 +1,55 @@
-"""Native catch-up/status instructions preserve scope, provenance, and decision boundaries."""
+"""Structural checks for the native catch-up/status instructions and fixtures."""
 from pathlib import Path
 import re
+import subprocess
 import unittest
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
+SECTION_HEADINGS = ["Needs your decision", "Finished", "In progress", "Next / deferred"]
+DISCOVERY_DOCUMENTS = [
+    "AGENTS.md",
+    "docs/architecture.md",
+    "skills/sum-resume/SKILL.md",
+    "skills/sum-project-factory/SKILL.md",
+    "skills/sum-project-factory/references/operations.md",
+    "docs/features/native.md",
+    "docs/ACCEPTANCE.md",
+    "docs/verification/README.md",
+    "docs/verification/issue-393.md",
+]
+EXPECTED_LINKS = {
+    "AGENTS.md": {
+        "skills/sum-resume/SKILL.md",
+    },
+    "docs/architecture.md": {
+        "../skills/sum-resume/SKILL.md#catch-up-and-status",
+    },
+    "skills/sum-resume/SKILL.md": {
+        "../../docs/decision-deferrals.md",
+    },
+    "skills/sum-project-factory/SKILL.md": {
+        "../sum-resume/SKILL.md#catch-up-and-status",
+    },
+    "skills/sum-project-factory/references/operations.md": {
+        "../../sum-resume/SKILL.md#catch-up-and-status",
+    },
+    "docs/features/native.md": {
+        "../verification/issue-393.md",
+    },
+    "docs/ACCEPTANCE.md": {
+        "verification/issue-393.md#saved-recap-walkthrough-fixture",
+        "verification/issue-393.md#current-status-walkthrough-fixture",
+        "verification/issue-393.md#optional-decision-clearing-walkthrough",
+    },
+    "docs/verification/README.md": {
+        "issue-393.md",
+    },
+    "docs/verification/issue-393.md": {
+        "../ACCEPTANCE.md",
+        "../features/native.md",
+    },
+}
 
 
 def _markdown_section(text, heading):
@@ -17,156 +63,264 @@ def _fenced_blocks(text, language="markdown"):
     return re.findall(rf"```{language}\n(.*?)\n```", text, re.S)
 
 
+def _markdown_links(text):
+    return re.findall(r"(?<!!)\[[^]\n]+\]\(([^)\s]+)(?:\s+[^)]*)?\)", text)
+
+
+def _plain_heading(title):
+    title = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", title)
+    return title.replace("`", "").strip()
+
+
+def _anchors(text):
+    anchors = set()
+    counts = {}
+    for match in re.finditer(r"^#{1,6}\s+(.+?)\s*#*$", text, re.M):
+        title = _plain_heading(match.group(1)).lower()
+        slug = re.sub(r"[^\w\s-]", "", title, flags=re.UNICODE)
+        slug = re.sub(r"\s+", "-", slug.strip())
+        index = counts.get(slug, 0)
+        counts[slug] = index + 1
+        if index:
+            slug = f"{slug}-{index}"
+        anchors.add(slug)
+    return anchors
+
+
+def _walkthrough_sections(block):
+    matches = list(re.finditer(r"^### (.+)$", block, re.M))
+    headings = [match.group(1) for match in matches]
+    if headings != SECTION_HEADINGS:
+        raise AssertionError(f"walkthrough headings are {headings!r}")
+    sections = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(block)
+        sections[match.group(1)] = block[match.end():end]
+    return sections
+
+
+def _walkthroughs(evidence):
+    blocks = _fenced_blocks(evidence)
+    with_sections = []
+    for block in blocks:
+        if re.search(r"^### ", block, re.M):
+            with_sections.append(block)
+    if len(with_sections) != 2:
+        raise AssertionError(f"expected two sectioned walkthroughs, found {len(with_sections)}")
+    current = [block for block in with_sections if block.lstrip().startswith("Refreshed:")]
+    saved = [block for block in with_sections if not block.lstrip().startswith("Refreshed:")]
+    if len(current) != 1 or len(saved) != 1:
+        raise AssertionError("could not distinguish saved and current walkthroughs")
+    return saved[0], current[0]
+
+
+def _placement_errors(sections, *, saved):
+    errors = []
+
+    def require(section, token):
+        if token not in sections[section]:
+            errors.append(f"{token} missing from {section}")
+
+    def forbid(section, token):
+        if token in sections[section]:
+            errors.append(f"{token} incorrectly present in {section}")
+
+    needs = "Needs your decision"
+    finished = "Finished"
+    progress = "In progress"
+    deferred = "Next / deferred"
+
+    for token in ("`D1`", "`D4`", "`D5`", "`D7`", "publication decision"):
+        require(needs, token)
+    for token in ("`D3`", "`D6`"):
+        forbid(needs, token)
+        forbid(finished, token)
+        require(deferred, token)
+    forbid(progress, "`D3`")
+
+    require(progress, "pull/120")
+    require(progress, "`t-builder`")
+    forbid(finished, "pull/120")
+
+    if saved:
+        require(finished, "pull/119")
+    else:
+        require(progress, "check")
+        require(progress, "pending")
+    return errors
+
+
+def _bullet_item(section_text, marker):
+    lines = section_text.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("- ") and marker in line:
+            end = index + 1
+            while end < len(lines) and not lines[end].startswith("- ") and not lines[end].startswith("### "):
+                end += 1
+            return "\n".join(lines[index:end])
+    raise AssertionError(f"missing bullet containing {marker}")
+
+
+def _instruction_errors(resume, factory, operations):
+    errors = []
+    try:
+        catchup = _markdown_section(resume, "Catch-up and status")
+    except AssertionError as exc:
+        return [str(exc)]
+
+    match = re.search(
+        r"four sections with these exact headings:\n\n1\. `([^`]+)`\n2\. `([^`]+)`\n3\. `([^`]+)`\n4\. `([^`]+)`",
+        catchup,
+    )
+    if not match:
+        errors.append("four section declaration missing")
+    elif list(match.groups()) != SECTION_HEADINGS:
+        errors.append(f"four section declaration is {list(match.groups())!r}")
+
+    if "../../docs/decision-deferrals.md" not in catchup:
+        errors.append("decision-deferral contract link missing")
+
+    readonly = next(
+        (paragraph for paragraph in catchup.split("\n\n")
+         if "byte-for-byte" in paragraph and "`Presentation state`" in paragraph),
+        "",
+    )
+    for token in ("`Presentation evidence`", "`pending`", "unchanged", "ordinary Resume", "factory pass"):
+        if token not in readonly:
+            errors.append(f"read-only boundary lacks {token}")
+    for paragraph in catchup.split("\n\n"):
+        if "ccurrence-keyed" in paragraph and ("ordinary Resume" not in paragraph or "factory pass" not in paragraph):
+            errors.append("occurrence-keyed write is not scoped to ordinary Resume/factory pass")
+
+    bounded_index = resume.find("## Bounded initial read")
+    occurrence_mentions = [match.start() for match in re.finditer("occurrence-keyed", resume, re.I)]
+    if bounded_index < 0 or not any(index > bounded_index for index in occurrence_mentions):
+        errors.append("occurrence-write procedure missing outside the catch-up presentation section")
+
+    try:
+        operator = _markdown_section(factory, "Operator catch-up and status")
+    except AssertionError as exc:
+        errors.append(str(exc))
+    else:
+        for token in ("`last-pass.md`", "task-note bytes", "`Presentation state`"):
+            if token not in operator:
+                errors.append(f"factory operator catch-up lacks {token}")
+    for token in ("`last-pass.md`", "task-note bytes", "`Presentation state`"):
+        if token not in operations:
+            errors.append(f"factory operations lack {token}")
+    return errors
+
+
 class NativeCatchupTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.resume = (ROOT / "skills/sum-resume/SKILL.md").read_text()
-        cls.catchup = _markdown_section(cls.resume, "Catch-up and status")
         cls.factory = (ROOT / "skills/sum-project-factory/SKILL.md").read_text()
         cls.operations = (ROOT / "skills/sum-project-factory/references/operations.md").read_text()
         cls.evidence = (ROOT / "docs/verification/issue-393.md").read_text()
         cls.feature_map = (ROOT / "docs/features/native.md").read_text()
-        cls.acceptance = (ROOT / "docs/ACCEPTANCE.md").read_text()
+        cls.saved, cls.current = _walkthroughs(cls.evidence)
+        cls.saved_sections = _walkthrough_sections(cls.saved)
+        cls.current_sections = _walkthrough_sections(cls.current)
 
-    def test_natural_language_mode_is_discoverable_without_a_new_surface(self):
-        for phrase in ("where are we?", "catch me up", "recap", "current status", "clear decisions", "let's clear pending decisions"):
-            self.assertIn(phrase, self.catchup)
-        self.assertIn("not a new command family", self.catchup)
-        for forbidden in ("dashboard", "service", "task store", "inbox", "reminder ledger", "action engine", "automatic notification service", "presentation framework"):
-            self.assertIn(forbidden, self.catchup)
-        agents = (ROOT / "AGENTS.md").read_text()
-        self.assertIn("catch-up or status", agents)
-        self.assertIn("../sum-resume/SKILL.md#catch-up-and-status", self.factory)
-        self.assertIn("../../sum-resume/SKILL.md#catch-up-and-status", self.operations)
-        self.assertIn("native.catchup-contract", self.feature_map)
-        self.assertIn("native.catchup-live", self.feature_map)
-        self.assertIn("tests/test_native_catchup.py", self.feature_map)
+    def test_discovery_documents_have_resolving_links_and_anchors(self):
+        anchor_cache = {}
 
-    def test_output_sections_are_exactly_ordered(self):
-        match = re.search(
-            r"four sections with these exact headings:\n\n1\. `([^`]+)`\n2\. `([^`]+)`\n3\. `([^`]+)`\n4\. `([^`]+)`",
-            self.catchup,
-        )
+        def anchors_for(path):
+            if path not in anchor_cache:
+                anchor_cache[path] = _anchors(path.read_text()) if path.suffix == ".md" else set()
+            return anchor_cache[path]
+
+        for relative in DISCOVERY_DOCUMENTS:
+            document = ROOT / relative
+            text = document.read_text()
+            targets = set(_markdown_links(text))
+            for expected in EXPECTED_LINKS[relative]:
+                self.assertIn(expected, targets, (relative, expected))
+            for target in targets:
+                if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):
+                    continue
+                path_part, separator, fragment = target.partition("#")
+                resolved = (document.parent / unquote(path_part)).resolve() if path_part else document.resolve()
+                self.assertTrue(resolved.is_file(), (relative, target))
+                if separator:
+                    self.assertIn(unquote(fragment), anchors_for(resolved), (relative, target))
+
+    def test_instruction_structure_without_phrase_locks(self):
+        self.assertEqual([], _instruction_errors(self.resume, self.factory, self.operations))
+
+    def test_equivalent_prose_rewording_does_not_affect_instruction_structure(self):
+        catchup = _markdown_section(self.resume, "Catch-up and status")
+        saved_scope = re.search(r"- A saved or session recap.*?(?=\n- A current-status request)", catchup, re.S)
+        self.assertIsNotNone(saved_scope)
+        prose_line = re.search(r"(?m)^  [A-Z][^\n]*\.$", saved_scope.group(0))
+        self.assertIsNotNone(prose_line)
+        reworded_line = "  State the observation time for each material fact."
+        mutated = self.resume.replace(prose_line.group(0), reworded_line, 1)
+        self.assertNotEqual(mutated, self.resume)
+        self.assertEqual([], _instruction_errors(mutated, self.factory, self.operations))
+
+    def test_fixture_separates_legacy_and_current_schema_facts(self):
+        fixture = _markdown_section(self.evidence, "Saved-recap walkthrough fixture")
+        beta = _bullet_item(fixture, "`beta.md` is a legacy")
+        self.assertIn("legacy four-column", beta)
+        self.assertIn("no `Decision ID`", beta)
+        self.assertIn("deferral columns", beta)
+        self.assertNotIn("`D5`", beta)
+        self.assertNotIn("`D7`", beta)
+        alpha_schema = _bullet_item(fixture, "`alpha.md` is a current")
+        alpha_presented = _bullet_item(fixture, "`D4`")
+        alpha_uncertain = _bullet_item(fixture, "`D5`")
+        alpha_pending = _bullet_item(fixture, "`D7`")
+        self.assertIn("twelve-column", alpha_schema)
+        for item in (alpha_presented, alpha_uncertain, alpha_pending):
+            self.assertIn("`alpha.md`", item)
+        self.assertIn("presented", alpha_presented)
+        self.assertIn("uncertain", alpha_uncertain)
+        self.assertIn("pending", alpha_pending)
+
+    def test_saved_walkthrough_section_placement(self):
+        self.assertEqual([], _placement_errors(self.saved_sections, saved=True))
+        d7_item = _bullet_item(self.saved_sections["Needs your decision"], "`D7`")
+        self.assertIn("pending", d7_item)
+        self.assertIn("unchanged", d7_item)
+
+    def test_current_walkthrough_section_placement(self):
+        self.assertEqual([], _placement_errors(self.current_sections, saved=False))
+
+    def test_wrong_section_placement_is_rejected(self):
+        sections = dict(self.saved_sections)
+        next_text = sections["Next / deferred"]
+        match = re.search(r"(?m)^- `D3`[^\n]*\n", next_text)
         self.assertIsNotNone(match)
-        self.assertEqual(
-            list(match.groups()),
-            ["Needs your decision", "Finished", "In progress", "Next / deferred"],
-        )
+        d3_item = match.group(0)
+        sections["Next / deferred"] = next_text.replace(d3_item, "", 1)
+        sections["Needs your decision"] = sections["Needs your decision"].rstrip() + "\n" + d3_item
+        errors = _placement_errors(sections, saved=True)
+        self.assertTrue(any("`D3` incorrectly present in Needs your decision" in error for error in errors), errors)
 
-    def test_saved_and_current_scopes_have_distinct_source_boundaries(self):
-        saved = re.search(r"- A saved or session recap.*?(?=- A current-status request)", self.catchup, re.S)
-        current = re.search(r"- A current-status request.*?(?=- Both scopes)", self.catchup, re.S)
-        both = re.search(r"- Both scopes are strictly observational\.\n(.*?)\n\nA plain recap", self.catchup, re.S)
-        self.assertIsNotNone(saved)
-        self.assertIsNotNone(current)
-        self.assertIsNotNone(both)
-        for token in ("Label when each material fact was observed", "Do not silently poll", "never \"is running now\""):
-            self.assertIn(token, saved.group(0))
-        for token in ("Refresh only the relevant authorized sources", "Identify which sources were refreshed", "unverified, missing, stale, or unavailable"):
-            self.assertIn(token, current.group(0))
-        for token in ("never authorize unrelated work", "mutations", "worker dispatches", "never block already-authorized independent work"):
-            self.assertIn(token, both.group(0))
-        self.assertIn("does not mutate task notes merely to construct the view", self.catchup)
+    def test_current_walkthrough_binds_hc_identity_before_using_busy_state(self):
+        current_fixture = _markdown_section(self.evidence, "Current-status walkthrough fixture")
+        for token in ("`factory-builder`", "`t-coordinator`", "`beta-pr120-builder`"):
+            self.assertIn(token, current_fixture)
+            self.assertIn(token, self.current)
+        self.assertIn("`t-builder`", self.current_sections["In progress"])
 
-    def test_provenance_and_coverage_uncertainty_are_explicit(self):
-        for token in (
-            "worker claim",
-            "checked candidate",
-            "ready PR",
-            "merged outcome",
-            "Never describe a ready PR as merged",
-            "full PR URL",
-            "missing or lost report",
-            "compacted-away recap boundary",
-            "false empty state",
-            "Disclose omitted coverage",
-        ):
-            self.assertIn(token, self.catchup)
+    def test_feature_map_row_matches_automated_scope(self):
+        row = next(line for line in self.feature_map.splitlines() if line.startswith("| `native.catchup-contract`"))
+        cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+        self.assertEqual(4, len(cells))
+        self.assertEqual("automated: tests/test_native_catchup.py", cells[2])
+        for token in ("links", "anchors", "sections"):
+            self.assertIn(token, cells[1])
+        for token in ("section-placement", "manual", "native.catchup-live"):
+            self.assertIn(token, cells[3])
 
-    def test_decision_inventory_preserves_identity_and_application_boundaries(self):
-        for token in (
-            "unrelated later user message",
-            "completed investigation never silently settles",
-            "`Decision ID` and task identity",
-            "exactly once",
-            "distinct questions remain distinct",
-            "Never invent missing answers",
-            "answered-but-unapplied",
-            "`Application evidence` empty",
-            "Never equate a recorded answer with proof of application",
-        ):
-            self.assertIn(token, self.catchup)
-
-    def test_deferral_consumption_does_not_create_a_second_policy_owner(self):
-        self.assertIn("[the decision-deferral contract](../../docs/decision-deferrals.md)", self.catchup)
-        self.assertIn("do not implement another date parser or reminder policy", self.catchup)
-        future = self.catchup.index("Future-deferred decisions belong under `Next / deferred`")
-        due = self.catchup.index("Due unresolved decisions belong under `Needs your decision`")
-        self.assertLess(future, due)
-        for token in ("Already-presented unanswered decisions remain discoverable", "legacy four-column task note", "occurrence-keyed presentation writes"):
-            self.assertIn(token, self.catchup)
-
-    def test_decision_clearing_is_optional_and_one_at_a_time(self):
-        self.assertIn("never becomes a mandatory blocking interview", self.catchup)
-        self.assertIn("Only when the user explicitly asks for help clearing decisions", self.catchup)
-        self.assertIn("one consequential decision at a time", self.catchup)
-        context = self.catchup.index("context, options, and recommendation")
-        wait = self.catchup.index("wait for the user's answer")
-        record = self.catchup.index("Record the actual answer and source")
-        self.assertLess(context, wait)
-        self.assertLess(wait, record)
-        self.assertIn("never perform an unauthorized action", self.catchup)
-
-    def test_factory_status_uses_last_pass_without_extra_effects(self):
-        operator = _markdown_section(self.factory, "Operator catch-up and status")
-        for token in ("`last-pass.md` as the concise pass index", "do not start an extra pass", "dispatch workers", "write board or PR state", "one-at-a-time"):
-            self.assertIn(token, operator)
-        self.assertIn("distinguish its recorded completion time from freshly refreshed sources", self.operations)
-        self.assertIn("rather than expanding `last-pass.md` into a second task ledger", self.operations)
-
-    def test_saved_recap_walkthrough_demonstrates_required_placement_and_provenance(self):
-        blocks = _fenced_blocks(self.evidence)
-        self.assertGreaterEqual(len(blocks), 3)
-        saved = blocks[0]
-        headings = re.findall(r"^### (.+)$", saved, re.M)
-        self.assertEqual(headings, ["Needs your decision", "Finished", "In progress", "Next / deferred"])
-        self.assertEqual(len(re.findall(r"^- `D1`", saved, re.M)), 1)
-        self.assertIn("unrelated request", self.evidence)
-        self.assertIn("legacy note", saved)
-        self.assertIn("deferred until 2026-12-10", saved)
-        self.assertIn("already presented once", saved)
-        self.assertIn("uncertain whether its latest presentation became visible", saved)
-        ready_line = next(line for line in saved.splitlines() if "pull/120" in line)
-        self.assertIn("ready", ready_line)
-        self.assertIn("not known to be merged", ready_line)
-        merged_line = next(line for line in saved.splitlines() if "pull/119" in line)
-        self.assertIn("observed merged", merged_line)
-        self.assertIn("does not prove it is running now", saved)
-        self.assertIn("application evidence", saved)
-        coverage = blocks[1]
-        for token in ("not inspected", "exact pre-compaction recap boundary is unavailable", "omitted rather than treated as settled"):
-            self.assertIn(token, coverage)
-
-    def test_current_status_and_clearing_walkthroughs_show_authority_boundaries(self):
-        blocks = _fenced_blocks(self.evidence)
-        current = blocks[2]
-        self.assertIn("Refreshed: exact HC address", current)
-        self.assertIn("exact PR https://github.com/example/project/pull/120", current)
-        self.assertIn("Not refreshed or unavailable", current)
-        self.assertIn("one required check pending", current)
-        self.assertIn("not merged", current)
-        self.assertIn("outcome of its work remains unverified", current)
-        self.assertIn("No worker is dispatched, no board or PR write is made", self.evidence)
-        self.assertIn("one consequential decision", self.evidence)
-        self.assertIn("leaves application evidence empty", self.evidence)
-        self.assertIn("not treated as application evidence", self.evidence)
-
-    def test_acceptance_and_live_evidence_remain_honestly_unrun(self):
-        for row in ("Saved catch-up recap", "Current-status refresh", "Optional decision clearing"):
-            self.assertIn(row, self.acceptance)
-        self.assertIn("Not run in this change", self.evidence)
-        self.assertIn("no `HC_TERMINAL_ID`", self.evidence)
-        self.assertIn("remain unrun", self.evidence)
+    def test_grok_bots_tree_and_worktree_remain_untouched(self):
+        tree = subprocess.check_output(["git", "ls-tree", "HEAD", "grok-bots"], cwd=ROOT, text=True).strip()
+        self.assertTrue(tree.startswith("040000 tree d4ef5574601c44d88a53ee9251d30f9a63c4887c\t"), tree)
+        status = subprocess.check_output(["git", "status", "--porcelain", "--", "grok-bots"], cwd=ROOT, text=True)
+        self.assertEqual("", status)
 
 
 if __name__ == "__main__":

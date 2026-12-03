@@ -24,6 +24,7 @@ Use `last-pass.md` as the concise pass index, then follow its exact pointers onl
 A saved recap reports recorded outcomes and their observation times without silently polling workers, terminals, or GitHub.
 A current-status request refreshes only the relevant enrolled and authorized sources under the factory's existing rules, identifies those refreshed sources, and marks missing, stale, or unverified coverage explicitly.
 Both answers remain observational: they do not start an extra pass, dispatch workers, write board or PR state, expand permissions, or interrupt already-authorized independent work.
+They also leave enrolled task-note bytes and every `Presentation state` unchanged, including when they report a due, open, unpresented `pending` occurrence.
 Decision clearing remains optional and follows Resume's one-at-a-time procedure against the enrolled task notes.
 
 ## One pass

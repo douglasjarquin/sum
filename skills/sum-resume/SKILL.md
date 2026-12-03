@@ -29,9 +29,11 @@ Choose the scope from the user's words:
 - Both scopes are strictly observational.
   They never authorize unrelated work, mutations, worker dispatches, factory enrollment, or expanded permissions, and they never block already-authorized independent work.
 
-A plain recap or status answer does not mutate task notes merely to construct the view.
-When the answer itself is the visible presentation of a due deferral, use only the occurrence-keyed presentation writes already required by [the decision-deferral contract](../../docs/decision-deferrals.md).
-Apart from those presentation writes, an explicit decision-clearing request authorizes only the decision-record update described below.
+A plain recap or status answer leaves every task note byte-for-byte unchanged, including every `Presentation state` and `Presentation evidence` field.
+This read-only boundary holds even when the answer visibly includes a due, open, unpresented `pending` occurrence.
+The answer may report that occurrence as data, but the report neither consumes nor confirms the ordinary reminder.
+Occurrence-keyed `uncertain` and `presented` writes belong only to a separately authorized ordinary Resume or factory pass under [the decision-deferral contract](../../docs/decision-deferrals.md).
+An explicit decision-clearing request authorizes only the decision-record update described below.
 
 Keep the answer concise and bounded in four sections with these exact headings:
 
@@ -64,13 +66,16 @@ If context compaction or loss removed the exact recap boundary, state that uncer
 Consume dated deferral fields as data owned by [the decision-deferral contract](../../docs/decision-deferrals.md); do not implement another date parser or reminder policy here.
 Future-deferred decisions belong under `Next / deferred`.
 Due unresolved decisions belong under `Needs your decision` with their context, original deferral details, and options.
+A due occurrence still in `pending` is included there as recorded while its note bytes and presentation state remain unchanged in a plain catch-up/status answer.
 Already-presented unanswered decisions remain discoverable without claiming they were answered, while following the contract's duplicate-suppression and `uncertain` or corrupt reconciliation rules.
 Uncertain or corrupt presentation state remains visible for reconciliation rather than being silently dropped.
 A legacy four-column task note without deferral columns remains fully usable.
 
 A plain catch-up or status request stays a concise answer and never becomes a mandatory blocking interview.
-Only when the user explicitly asks for help clearing decisions, such as "let's clear pending decisions" or "walk me through open decisions", present one consequential decision at a time with its context, options, and recommendation, then wait for the user's answer before moving to the next.
-Record the actual answer and source using the existing rules: update `Actual answer and source`, set `Disposition: answered`, and leave `Application evidence` empty until real application is confirmed.
+Only when the user explicitly asks for help clearing decisions, such as "let's clear pending decisions" or "walk me through open decisions", present one eligible unresolved choice at a time with its context, options, and recommendation, then wait for the user's answer before moving to the next.
+Future deferrals stay deferred during that clearing session.
+Offer `uncertain` presentations for reconciliation through [the decision-deferral contract](../../docs/decision-deferrals.md) before deciding whether the underlying question is eligible for a fresh presentation.
+Only the task-note owner may record an actual answer under the ownership rule below: update `Actual answer and source`, set `Disposition: answered`, and leave `Application evidence` empty until real application is confirmed.
 Never equate a recorded answer with proof of application, and never perform an unauthorized action merely because an answer was recorded.
 
 ## Bounded initial read
@@ -92,9 +97,9 @@ There is no token-budget engine.
 
 Recover the approved scope through that bounded read before taking action.
 Inspect actual Git branch/worktree/status and candidate content, saved reports, required command output, open questions, actual answers, and whether each answer was applied.
-Evaluate dated decision deferrals in the decision rows using [the decision-deferral contract](../../docs/decision-deferrals.md).
+Evaluate dated decision deferrals in the decision rows using [the decision-deferral contract](../../docs/decision-deferrals.md) during ordinary Resume recovery rather than a plain catch-up/status answer.
 Keep future deferrals out of immediate attention, surface eligible open decisions with their underlying question, context, original deferral details, and options, suppress only confirmed duplicate presentation of the same occurrence, treat a due `pending` row with current-occurrence `presented` or unresolved `uncertain` evidence as reconciliation rather than a fresh reminder, and preserve uncertain or corrupt presentation state for reconciliation.
-Before surfacing an eligible open decision with no such current-occurrence evidence, atomically record an occurrence-keyed `uncertain` attempt and evidence locator in the task note, with the locator unique to that attempt within the occurrence (for example an attempt fragment in a shared transcript); after confirmed visible output, atomically update that occurrence to `presented` with the same locator.
+Before surfacing an eligible open decision with no such current-occurrence evidence in that ordinary recovery, atomically record an occurrence-keyed `uncertain` attempt and evidence locator in the task note, with the locator unique to that attempt within the occurrence (for example an attempt fragment in a shared transcript); after confirmed visible output, atomically update that occurrence to `presented` with the same locator.
 When resuming into an `uncertain` occurrence, reconcile that locator before retrying: confirmed visibility upgrades to `presented`, conclusive non-visibility settles that attempt as occurrence-qualified `absent` evidence and returns the occurrence to `pending`, and inconclusive evidence remains visibly uncertain without a repeated reminder.
 A deferral never supplies an answer, application evidence, authority, or completion.
 Preserve all unfinished work.
