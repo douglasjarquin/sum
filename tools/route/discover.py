@@ -280,7 +280,7 @@ def valid_reservation(value):
             return False
         if (
             not isinstance(estimate["unit"], str)
-            or not 1 <= len(estimate["unit"]) <= 64
+            or not 1 <= len(estimate["unit"].encode("utf-8")) <= 64
             or any(unicodedata.category(char) == "Cc" for char in estimate["unit"])
         ):
             return False
