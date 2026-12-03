@@ -44,7 +44,7 @@ Read [Develop](skills/sum-develop/SKILL.md) for maintenance; these four procedur
 - [Work](skills/sum-work/SKILL.md): brief, launch, receive reports, and steer.
 - [Review](skills/sum-review/SKILL.md): independently inspect a stable candidate and report to the immediate parent.
 - [Finish](skills/sum-finish/SKILL.md): account for required checks and findings, deliver within authority, and clean up conservatively.
-- [Resume](skills/sum-resume/SKILL.md): inspect actual work and recipients before continuing.
+- [Resume](skills/sum-resume/SKILL.md): inspect actual work and recipients before continuing, and answer observational catch-up or status requests.
 
 Use [GitHub Projects factory](skills/sum-project-factory/SKILL.md) for an explicitly enrolled factory and its scheduled native workflow.
 

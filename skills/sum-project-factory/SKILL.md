@@ -17,6 +17,16 @@ Builders, reviewers, and repair workers run in separate native assignments under
 Read the operator's [private helper settings](references/operations.md#helper-launch) for each role before dispatch.
 The coordinator does not build, investigate failures, or wait for tests or CI in its own turn.
 
+## Operator catch-up and status
+
+When the operator asks "where are we?", "catch me up", "recap", or for current factory status, use [Resume's catch-up and status mode](../sum-resume/SKILL.md#catch-up-and-status).
+Use `last-pass.md` as the concise pass index, then follow its exact pointers only as far as the requested bounded answer requires.
+A saved recap reports recorded outcomes and their observation times without silently polling workers, terminals, or GitHub.
+A current-status request refreshes only the relevant enrolled and authorized sources under the factory's existing rules, identifies those refreshed sources, and marks missing, stale, or unverified coverage explicitly.
+Both answers remain observational: they do not start an extra pass, dispatch workers, write board or PR state, expand permissions, or interrupt already-authorized independent work.
+They also leave enrolled task-note bytes and every `Presentation state` unchanged, including when they report a due, open, unpresented `pending` occurrence.
+Decision clearing remains optional and follows Resume's one-at-a-time procedure against the enrolled task notes.
+
 ## One pass
 
 1. Verify the enrolled board, repository allowlist, limits, and previously qualified workflow settings.
@@ -33,7 +43,7 @@ The coordinator does not build, investigate failures, or wait for tests or CI in
    Pick open `Ready` issues in board query order.
 4. With a frozen candidate, hand off to an independent [Review](../sum-review/SKILL.md) reviewer and publish the current [Finish](../sum-finish/SKILL.md) evidence.
    Follow the factory promotion and regression rules in [operations](references/operations.md).
-5. Save the pass time, lane accounting, PR dispositions, and concrete blockers with their next actions.
+5. Save the pass completion time, lane accounting, PR dispositions, and concrete blockers with their next actions in `last-pass.md`.
    Leave the session available for native reports or another wake.
    If the coordinator exits, preserve its task notes and reconcile the prior attempts from the next qualified session.
 

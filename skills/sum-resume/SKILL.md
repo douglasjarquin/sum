@@ -1,6 +1,6 @@
 ---
 name: sum-resume
-description: Inspect the task checkpoint, actual source, reports, and native recipients before continuing interrupted work.
+description: Inspect the task checkpoint, actual source, reports, and native recipients before continuing interrupted work, and give an observational catch-up or current-status view with pending decisions.
 ---
 # Resume
 
@@ -8,6 +8,75 @@ Recover the approved role with the task, preserving explicit bounded helper assi
 Sum maintainers resume through [Develop](../sum-develop/SKILL.md), using the current environment's supported tools and helper/reporting routes without initializing coordination or requiring HC identity.
 An available HC installation does not change maintainer mode; an explicit new user task or role instruction can.
 The source, report, evidence, and publication reconciliation below applies to every role; native-address inspection applies only to actual HC resources.
+
+## Catch-up and status
+
+Use this mode when the user asks "where are we?", "catch me up", "recap", "current status", or a similar question about existing work, including when they ask to "clear decisions".
+It is a presentation of the existing recovery records, not a new command family, dashboard, service, task store, inbox, reminder ledger, action engine, automatic notification service, presentation framework, or authority path.
+Keep the approved role exactly as recovered.
+
+Choose the scope from the user's words:
+
+- A saved or session recap is the default for "where are we?", "catch me up", and "recap".
+  Use the compact recovery checkpoint, the relevant task-note details, factory `last-pass.md` when present, saved reports and evidence, and supported visible conversation.
+  Label when each material fact was observed.
+  Do not silently poll workers, terminals, GitHub, or other live sources for this scope.
+  A note that recorded a worker as running earlier supports only "recorded as running at that time", never "is running now".
+- A current-status request is a request to refresh status, using words such as "current", "live", "refresh", or "status" in context.
+  Refresh only the relevant authorized sources through the existing role and HC rules, such as exact saved HC addresses with `hc get` or authorized PR and branch state when applicable.
+  Maintainer mode uses the current environment without HC prerequisites; actual HC resources still use Work's native prerequisite before inspection or follow-up.
+  Identify which sources were refreshed, and mark every unverified, missing, stale, or unavailable portion explicitly.
+- Both scopes are strictly observational.
+  They never authorize unrelated work, mutations, worker dispatches, factory enrollment, or expanded permissions, and they never block already-authorized independent work.
+
+A plain recap or status answer leaves every task note byte-for-byte unchanged, including every `Presentation state` and `Presentation evidence` field.
+This read-only boundary holds even when the answer visibly includes a due, open, unpresented `pending` occurrence.
+The answer may report that occurrence as data, but the report neither consumes nor confirms the ordinary reminder.
+Occurrence-keyed `uncertain` and `presented` writes belong only to a separately authorized ordinary Resume or factory pass under [the decision-deferral contract](../../docs/decision-deferrals.md).
+An explicit decision-clearing request authorizes only the decision-record update described below.
+
+Keep the answer concise and bounded in four sections with these exact headings:
+
+1. `Needs your decision`
+2. `Finished`
+3. `In progress`
+4. `Next / deferred`
+
+Under `Needs your decision`, include unresolved choices, approvals, due unresolved deferrals, and blockers that actually require the user.
+Under `Finished`, include completed outcomes with relevant full PR URLs or report links and accurate delivery state.
+Under `In progress`, include active work with its freshly checked state when available or its last-confirmed state and observation timestamp.
+Under `Next / deferred`, include eligible next work and items waiting on a dependency or future revisit date.
+Use a meaningful empty state such as "nothing needs your decision" only when the inspected coverage supports it.
+Missing files, stale or unavailable sources, incomplete board coverage, and a compacted-away recap boundary produce explicit uncertainty instead of a false empty state.
+Disclose omitted coverage with exact pointers rather than bulk-loading all history.
+
+Preserve provenance in every section.
+Distinguish a worker claim, a checked candidate, a ready PR, and a merged outcome.
+Never describe a ready PR as merged, and never describe an incomplete review, incomplete check, or missing or lost report as completed work.
+Include the relevant full PR URL when known.
+Missing or stale files, incomplete board coverage, and unavailable live observations remain explicit unknowns.
+
+Build the decision inventory from existing explicit task-note and factory records plus supported visible conversation.
+An unrelated later user message or a completed investigation never silently settles an older unanswered question.
+Deduplicate repeated references to the same decision by `Decision ID` and task identity when available so one unanswered decision appears exactly once, while distinct questions remain distinct.
+Never invent missing answers or resolve contradictions by presentation; surface contradictions honestly.
+Keep an answered-but-unapplied decision in remaining application work under `In progress` or `Next / deferred`, never as a repeated question under `Needs your decision`.
+If context compaction or loss removed the exact recap boundary, state that uncertainty and summarize only supported facts.
+
+Consume dated deferral fields as data owned by [the decision-deferral contract](../../docs/decision-deferrals.md); do not implement another date parser or reminder policy here.
+Future-deferred decisions belong under `Next / deferred`.
+Due unresolved decisions belong under `Needs your decision` with their context, original deferral details, and options.
+A due occurrence still in `pending` is included there as recorded while its note bytes and presentation state remain unchanged in a plain catch-up/status answer.
+Already-presented unanswered decisions remain discoverable without claiming they were answered, while following the contract's duplicate-suppression and `uncertain` or corrupt reconciliation rules.
+Uncertain or corrupt presentation state remains visible for reconciliation rather than being silently dropped.
+A legacy four-column task note without deferral columns remains fully usable.
+
+A plain catch-up or status request stays a concise answer and never becomes a mandatory blocking interview.
+Only when the user explicitly asks for help clearing decisions, such as "let's clear pending decisions" or "walk me through open decisions", present one eligible unresolved choice at a time with its context, options, and recommendation, then wait for the user's answer before moving to the next.
+Future deferrals stay deferred during that clearing session.
+Offer `uncertain` presentations for reconciliation through [the decision-deferral contract](../../docs/decision-deferrals.md) before deciding whether the underlying question is eligible for a fresh presentation.
+Only the task-note owner may record an actual answer under the ownership rule below: update `Actual answer and source`, set `Disposition: answered`, and leave `Application evidence` empty until real application is confirmed.
+Never equate a recorded answer with proof of application, and never perform an unauthorized action merely because an answer was recorded.
 
 ## Bounded initial read
 
@@ -28,9 +97,9 @@ There is no token-budget engine.
 
 Recover the approved scope through that bounded read before taking action.
 Inspect actual Git branch/worktree/status and candidate content, saved reports, required command output, open questions, actual answers, and whether each answer was applied.
-Evaluate dated decision deferrals in the decision rows using [the decision-deferral contract](../../docs/decision-deferrals.md).
+Evaluate dated decision deferrals in the decision rows using [the decision-deferral contract](../../docs/decision-deferrals.md) during ordinary Resume recovery rather than a plain catch-up/status answer.
 Keep future deferrals out of immediate attention, surface eligible open decisions with their underlying question, context, original deferral details, and options, suppress only confirmed duplicate presentation of the same occurrence, treat a due `pending` row with current-occurrence `presented` or unresolved `uncertain` evidence as reconciliation rather than a fresh reminder, and preserve uncertain or corrupt presentation state for reconciliation.
-Before surfacing an eligible open decision with no such current-occurrence evidence, atomically record an occurrence-keyed `uncertain` attempt and evidence locator in the task note, with the locator unique to that attempt within the occurrence (for example an attempt fragment in a shared transcript); after confirmed visible output, atomically update that occurrence to `presented` with the same locator.
+Before surfacing an eligible open decision with no such current-occurrence evidence in that ordinary recovery, atomically record an occurrence-keyed `uncertain` attempt and evidence locator in the task note, with the locator unique to that attempt within the occurrence (for example an attempt fragment in a shared transcript); after confirmed visible output, atomically update that occurrence to `presented` with the same locator.
 When resuming into an `uncertain` occurrence, reconcile that locator before retrying: confirmed visibility upgrades to `presented`, conclusive non-visibility settles that attempt as occurrence-qualified `absent` evidence and returns the occurrence to `pending`, and inconclusive evidence remains visibly uncertain without a repeated reminder.
 A deferral never supplies an answer, application evidence, authority, or completion.
 Preserve all unfinished work.
