@@ -6,6 +6,7 @@
 pub mod admission;
 pub mod digest;
 pub mod policy;
+pub mod recovery;
 pub mod remainder;
 pub mod select;
 pub mod template;

@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use sum_route::admission::{Estimate, Limits, ReserveRequest, Store};
 use sum_route::digest;
 use sum_route::policy::{self, Facts, Policy};
+use sum_route::recovery;
 use sum_route::remainder;
 use sum_route::select::{self, Decision, Inputs, Outcome, Request};
 use sum_route::template;
@@ -24,6 +25,7 @@ usage:
   sum-route release --coordination-dir DIR --reservation-id ID
   sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
   sum-route reservations --coordination-dir DIR
+  sum-route recover --input FILE|-
 
 options:
   --policy FILE        private routing policy (version 1)
@@ -44,7 +46,10 @@ options:
 
 All commands only read their inputs. explain and select return the same decision;
 select prints the JSON record for the task note. Exit 0 selected, 3 no eligible route,
-2 invalid input.";
+2 invalid input.
+
+recover evaluates a frozen recovery input without mutation and prints JSON.
+Its exits are 0 select, 3 wait, 4 blocked, 5 reconciliation required, 2 invalid input.";
 
 struct Args {
     command: String,
@@ -325,6 +330,34 @@ fn run(args: Args) -> Result<ExitCode, String> {
     })
 }
 
+fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
+    if raw.len() != 3 || raw[1] != "--input" {
+        return Err("recover needs exactly --input FILE".into());
+    }
+    let bytes = if raw[2] == "-" {
+        use std::io::Read;
+        let mut input = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut input)
+            .map_err(|e| format!("stdin: {e}"))?;
+        input
+    } else {
+        fs::read(&raw[2]).map_err(|e| format!("{}: {e}", raw[2]))?
+    };
+    let input = recovery::parse_input(&bytes)?;
+    let decision = recovery::evaluate(&input);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&decision).expect("recovery decision serializes")
+    );
+    Ok(match decision.action {
+        recovery::RecoveryAction::Select => ExitCode::SUCCESS,
+        recovery::RecoveryAction::Wait => ExitCode::from(3),
+        recovery::RecoveryAction::Blocked => ExitCode::from(4),
+        recovery::RecoveryAction::ReconcileRequired => ExitCode::from(5),
+    })
+}
+
 fn admission_options(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut options = BTreeMap::new();
     let mut index = 0;
@@ -532,6 +565,15 @@ fn main() -> ExitCode {
     if raw.is_empty() {
         println!("{USAGE}");
         return ExitCode::from(2);
+    }
+    if raw.first().map(String::as_str) == Some("recover") {
+        return match run_recovery(raw) {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("sum-route: {message}");
+                ExitCode::from(2)
+            }
+        };
     }
     if matches!(
         raw.first().map(String::as_str),

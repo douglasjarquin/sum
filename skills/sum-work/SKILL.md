@@ -172,6 +172,27 @@ Record exact returned addresses; names aid discovery but do not establish owners
 Put the assignment in the launch where supported.
 For template launches read `first_message.sent`.
 
+### Recover a failed or exhausted helper launch
+
+Classify only documented evidence into the recovery outcomes in [template routing](../../docs/routing.md#worker-recovery-evaluation).
+Never classify arbitrary terminal prose as a provider quota event.
+Remainder collection failure alone is `unavailable-meter`; it is not native exhaustion, sign-out, or replacement evidence.
+An authentication or trust gate is `auth-or-trust-problem` and returns to the operator rather than bypassing the gate or switching account/profile.
+
+For a `definitive-pre-launch-failure`, freeze the selected decision, attempt history, admission reservation state, authority, pool keys, backoff/reset evidence, and authorized routes into `sum-route-recovery-input-v1` and evaluate `sum-route recover --input FILE`.
+When it returns `release-allowed`, run the explicit `sum-route release` for that exact confirmed unused reservation before reserving the replacement.
+When it returns `select`, reserve and launch the selected replacement under the same policy and authority without asking the user to choose again.
+When it returns `wait` or `blocked`, record the exact timestamp or blocker and continue unrelated authorized work.
+`reconcile-required` transfers control to [Resume](../sum-resume/SKILL.md) before any second launch or reservation release.
+
+A lost launch response or uncertain `first_message.sent` is `ambiguous-launch`, not failure or success.
+Inspect the exact native address, status, report, and worktree under Resume before retrying, replacing, releasing, or replaying an externally visible action.
+Elapsed time and a missing notification never prove non-start or completion.
+
+For every replacement record fallback provenance in the existing task note: previous attempt and template, typed outcome, evidence category, why the route changed, remaining work assigned, replacement's exact selected account/context when known, pool keys, reservation transitions, and candidate head preserved for handoff.
+Preserve explicit pins and fixed helper entries; only a pin's explicitly authorized fallback list may substitute.
+A quota event never authorizes another account, a more permissive permission profile, a paid route outside standing authorization, a merge, or a deployment.
+
 ## Receive reports and steer
 
 Ordinary commands use HC's native exit notifications and captured output.

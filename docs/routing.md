@@ -222,6 +222,114 @@ Eligibility-preserving caller hints still apply before configured preference ord
 `ref` is an opaque, non-secret observation reference echoed in the result.
 Remainder evidence, when explicitly supplied, supersedes these coarse quota labels for allowance ranking while `active` still supplies local occupancy facts.
 
+## Worker recovery evaluation
+
+`sum-route recover --input FILE` evaluates one frozen recovery record and prints a typed JSON decision.
+Use `--input -` to read the record from standard input.
+The command is read-only: it does not inspect terminals, read provider credentials, launch a replacement, write checkpoints, or mutate reservation files.
+A launcher applies any resulting reservation transition through the explicit `release` or `reconcile` subcommand after performing the reconciliation required by [Resume](../skills/sum-resume/SKILL.md).
+This separation keeps reservation mutation explicit and auditable while making route fallback deterministic.
+
+Exit status is 0 for `select`, 3 for `wait`, 4 for `blocked`, 5 for `reconcile-required`, and 2 for malformed input or an invalid recovery schema.
+
+The input schema is `sum-route-recovery-input-v1`.
+Unknown extension fields are accepted only as opaque data and never change classification or eligibility.
+The required top-level fields are `schema`, `role`, positive `max_attempts`, RFC 3339 `evaluated_at`, `routes`, and `attempts`.
+`authority` records the standing authorized account bindings, permission profiles, contexts, and `paid_authorization` copied from the current approved routing decision and explicit operator constraints.
+`pin` records an explicit user pin or fixed `helpers.json` launch choice plus any fallback templates that pin explicitly authorizes.
+Each route carries its template, explicit eligibility and explicit-constraint-fit attestations, exact account/profile/context identity, typed spend route (`included-allowance`, `paid`, `saved-reset`, or `none`), known pool keys, and optional `reset_at` or `backoff_until` timestamps.
+Each attempt carries its template, typed outcome, evidence label, known pool keys, reset/retry evidence, optional admission reservation identity/state, writer/checkpoint/external-action facts, and candidate head.
+Null selected identity means unknown; recovery never invents account, context, pool, or permission identity.
+
+A minimal input has this shape:
+
+```json
+{
+  "schema": "sum-route-recovery-input-v1",
+  "role": "build",
+  "max_attempts": 3,
+  "evaluated_at": "2026-12-03T02:00:00Z",
+  "authority": {
+    "account_bindings": ["acct-primary"],
+    "permission_profiles": ["permission-mode=dangerous"],
+    "contexts": ["work"],
+    "paid_authorization": "denied"
+  },
+  "pin": {"template": "first", "fallback_templates": ["second"]},
+  "routes": [
+    {
+      "template": "first",
+      "eligible": true,
+      "constraints_match": true,
+      "account_binding": "acct-primary",
+      "permission_profile": "permission-mode=dangerous",
+      "context": "work",
+      "spend_route": "included-allowance",
+      "pool_keys": ["pool-a"]
+    },
+    {
+      "template": "second",
+      "eligible": true,
+      "constraints_match": true,
+      "account_binding": "acct-primary",
+      "permission_profile": "permission-mode=dangerous",
+      "context": "work",
+      "spend_route": "included-allowance",
+      "pool_keys": ["pool-b"]
+    }
+  ],
+  "attempts": [
+    {
+      "template": "first",
+      "outcome": "definitive-pre-launch-failure",
+      "evidence": "native-exit-before-start",
+      "reservation_id": "rsv-example",
+      "reservation_state": "reserved",
+      "unused_reservation_confirmed": true
+    }
+  ]
+}
+```
+
+The corresponding successful output begins with `schema: "sum-route-recovery-decision-v1"`, `action: "select"`, `selected_template: "second"`, `reservation_action: "release-allowed"`, and exact selected identity fields.
+It then carries `attempts_used`, `max_attempts`, route exclusions, blockers, handoff facts, and `permission_boundary` metadata.
+Field presence and nullability are defined by the Rust types in `tools/route/src/recovery.rs`; this document does not create a second schema.
+
+The typed attempt outcomes are:
+
+| Outcome | Recovery meaning |
+| --- | --- |
+| `definitive-pre-launch-failure` | The worker definitively never started. A reservation marked `unused_reservation_confirmed` may be explicitly released, then the next eligible route may be selected. |
+| `confirmed-native-quota-refusal` | Documented native/provider evidence refused the specific route for quota. Arbitrary terminal prose and Remainder collection failure never create this outcome. |
+| `unavailable-meter` | A meter or Remainder collection was unavailable. This is not quota exhaustion, sign-out, or replacement evidence by itself. |
+| `auth-or-trust-problem` | Authentication or a trust gate requires operator resolution. Recovery neither bypasses it nor switches account/profile silently. |
+| `ambiguous-launch` | The launch response, reservation transition, or `first_message.sent` state is uncertain. The existing native address, status, report, and worktree must be reconciled before any retry or release. |
+| `settled-worker-failure` | The worker ran and is confirmed settled/quiescent with no remaining writer. Replacement still requires checkpoint preservation and external-action recheck when partial work exists. |
+
+The output schema is `sum-route-recovery-decision-v1`.
+Its `action` is `select`, `wait`, `blocked`, or `reconcile-required`.
+`reservation_action` is `release-allowed` only for a confirmed unused pre-launch reservation, `reconcile-required` when admission evidence is unresolved, or `none`.
+A `select` decision names the selected template and copies its exact account binding, permission profile, context, spend route, and pool keys for the task note.
+`replacement_reason`, `preserved_candidate_head`, checkpoint/external-action flags, blockers, and per-route exclusion reasons provide fallback provenance.
+`permission_boundary` states whether the replacement stayed inside the recorded account, permission profile, context, pin, and standing paid authorization; merge and deployment authority are never expanded.
+
+Retries are finite because `max_attempts` counts the original launch and all replacements in one attempt chain.
+Every route rejected by a definitive pre-launch failure, confirmed quota refusal, or settled worker failure is excluded for the rest of that chain, so recovery cannot cycle back to it.
+A confirmed quota refusal with known pool keys also cooldowns untried routes sharing those keys until the supplied `reset_at` or `retry_at` time.
+Without pool keys or timing evidence the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.
+A route-level future `reset_at` or `backoff_until` produces a `wait` decision with the earliest supported timestamp when waiting is the only remaining blocker.
+Elapsed time alone never settles an ambiguous launch, a reservation, a checkpoint, a worker, or an externally visible action.
+
+A pin can recover only to the pin itself or to templates named in its explicit `fallback_templates` list.
+A fixed helper entry is represented the same way because it is also a pin.
+Recovery enforces the authority exactly when standing account bindings, permission profiles, or contexts are present: a replacement outside that authorized set, or one with unknown identity, is ineligible.
+A `paid` spend route is eligible only when `paid_authorization` is `standing`.
+Recovery never authorizes a different account, a more permissive permission profile, a paid route, a merge, or a deployment merely because quota was refused.
+
+Before replacing a post-launch attempt, the input must attest that externally visible actions were rechecked; when partial work exists, it must also attest that the old writer is settled and the compact checkpoint or durable task note is saved.
+Until those facts exist the output is `reconcile-required` or `blocked`, while unrelated authorized work can continue.
+When a reservation is still live or uncertain after any post-launch outcome, recovery requires explicit admission reconciliation/release before replacement rather than bypassing the one-writer checkout invariant.
+
 ## Local admission reservations
 
 Automatic launchers may coordinate concurrent admissions with the reservation subcommands:
@@ -250,6 +358,7 @@ Before calling `commit`, the operator or coordinator independently re-reads the 
 Supplying a different non-omitted limit at commit is a mismatch error; omitting limit flags at commit never weakens the stored policy.
 If that recheck fails, leave the reservation counted and reconcile or release it only from explicit evidence after inspecting policy/template input provenance.
 `release` is for a definitive failed launch or settled attempt.
+When recovery returns `release-allowed`, the caller still invokes this subcommand explicitly for the exact confirmed unused reservation before reserving a replacement.
 `reconcile uncertain` keeps possibly-live work counted; elapsed time alone never expires a reservation.
 All five subcommands print JSON on success, use exit 0 for success and exit 2 for input/store/admission failure, reject unknown flags and positional arguments, and reject non-finite or negative estimates.
 
@@ -305,6 +414,7 @@ Compound Engineering work-engine and cross-model defaults stay off, as declared 
 
 ## Qualification
 
-Fixture tests in `tools/route/tests/` prove policy, allowance-evidence, and reservation behavior only.
+Fixture tests in `tools/route/tests/` prove policy, allowance-evidence, reservation, and recovery-policy behavior only.
 Live Remainder qualification is separate; see [issue 398 evidence](verification/issue-398.md).
+Worker recovery proof is deterministic fixture/admission proof only; see [issue 400 evidence](verification/issue-400.md).
 Each harness claimed as supported still needs an actual native launch recorded under [issue 397 evidence](verification/issue-397.md).
