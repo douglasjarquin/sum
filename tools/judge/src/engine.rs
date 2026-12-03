@@ -38,6 +38,7 @@ impl Default for CancellationToken {
 pub struct Deadline {
     start: Instant,
     budget: Duration,
+    original_budget: Duration,
 }
 
 impl Deadline {
@@ -49,6 +50,7 @@ impl Deadline {
         Self {
             start,
             budget: duration_from_ms(deadline_ms),
+            original_budget: duration_from_ms(deadline_ms),
         }
     }
 
@@ -69,7 +71,11 @@ impl Deadline {
     /// application rechecks; in-process callers should retain and pass the
     /// original monotonic `Deadline` instead.
     pub fn at_elapsed(elapsed_ms: u64, deadline_ms: u64) -> Self {
-        Self::start(deadline_ms.saturating_sub(elapsed_ms))
+        Self {
+            start: Instant::now(),
+            budget: duration_from_ms(deadline_ms.saturating_sub(elapsed_ms)),
+            original_budget: duration_from_ms(deadline_ms),
+        }
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -78,6 +84,10 @@ impl Deadline {
 
     pub fn budget_ms(&self) -> u64 {
         self.budget.as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn original_budget_ms(&self) -> u64 {
+        self.original_budget.as_millis().min(u128::from(u64::MAX)) as u64
     }
 }
 
@@ -124,9 +134,11 @@ impl JudgmentEngine {
         deadline: &Deadline,
         cancellation: &CancellationToken,
     ) -> JudgmentResult {
+        let effective_budget = deadline.budget.min(duration_from_ms(request.deadline_ms));
         let effective_deadline = Deadline {
             start: deadline.start,
-            budget: deadline.budget.min(duration_from_ms(request.deadline_ms)),
+            budget: effective_budget,
+            original_budget: effective_budget,
         };
         let deadline = &effective_deadline;
         if let Err(failure) = validate_executable_request(request) {

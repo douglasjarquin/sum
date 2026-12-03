@@ -61,10 +61,14 @@ No separate task-policy enablement ceremony is required.
 If the key, helper, relevant vocabulary/options, or certainty is absent, or the helper is disabled, invalid, stale, revoked, cancelled, or fails, keep the ordinary native path exactly as before.
 The helper never changes role, scope, credentials, authority, worker ownership, review independence, or launch permission.
 Before applying any positive continuation, recheck current task/policy/consumer revisions, eligibility, revocation, cancellation, and deadline through `sum-judge consumer-apply` or the equivalent `apply_consumer_report` library gate.
+The concrete handoff is: construct the typed invocation locally, run `sum-judge consumer`, pass the exact original invocation and report with current authority and the bound original deadline to `sum-judge consumer-apply`, and consume only the reapplied continuation.
+A report is bound to the complete invocation digest and original `deadline_ms`; never substitute options, route mappings, targets, or a larger apply budget.
 
 - Work kind: when no explicit user route constraint applies, a `work_kind` judgment may choose only among the fixed `plan`, `research`, `retrieval`, `reproduce`, `implement`, `fix`, and `chore` values that already have caller-approved routes; otherwise use the declared ordinary route.
 - Tags: only when the project already has an explicit approved tag vocabulary and authorized artifact, a `tags` judgment may return one current tag for the caller to apply; otherwise record no positive tag.
 - Reviewer and computer preferences: provide only currently eligible options to the approved selector or placement decision; a judgment may express a preference inside that set but cannot override pins, authority, independent-review requirements, identity, trust, readiness, permission checks, or exclusions for extra provider hops.
+  When the option identifies an approved route template or machine, pass the reapplied preference to `sum-route select` or `explain` as `--prefer-template <id>` or `--prefer-machine <id>`.
+  Those flags only order already eligible candidates and must be omitted whenever the option is not currently eligible or the pin/fixed-entry path applies.
 - `saved_reset` and `inside_approved_job` remain unavailable because no qualified provider-reset or enforcing permission-hook capability exists; do not invoke those consumers as if the capability were present.
 
 Record only compact optional `work_kind`/tag/preference outcomes in the existing task note fields; do not create a second judgment store or disturb the checkpoint format.
@@ -122,6 +126,7 @@ When the user names a template for this assignment, that pin wins.
 When the user constrains the harness, account, model, or permission mode without naming a template, use a matching explicit `--pin` only after inspecting that the template satisfies every constraint; if no installed template can express and verify the constraint, use the existing manual launch path instead.
 Never let standing routing policy substitute for or override an explicit user choice.
 Only when no such explicit constraint applies and the operator has enabled [template routing](../../docs/routing.md), run `sum-route select` for the role immediately before launch and use the selected template without asking again.
+If a current-authority `consumer-apply` reviewer or computer continuation produced an eligible preference for this launch, include its `--prefer-template` or `--prefer-machine` hint in that selector invocation; the hint remains only a tie-breaker inside the already eligible candidate set.
 Follow the named-template verification and reselection boundary in [template routing](../../docs/routing.md#commands-and-records); native HC does not bind a launch to the selected template digest.
 For that named-template handoff, compare `sum-route inspect --templates-dir <dir> -- <template>` `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper` immediately before launch.
 After launch and before relying on the worker, reconcile `hc get <addr> --json` `template` with the selected launch, privately compare every element and the count of the returned `argv` with the complete command parsed from the revision-verified template bytes (including `env` wrapper assignments and harness arguments), and re-check those four inspected template fields.

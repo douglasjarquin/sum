@@ -1357,6 +1357,8 @@ fn correction_persistence_metadata_and_tag_reserved_ids_are_validated_before_inv
     for mutate in [
         Box::new(|input: &mut CorrectionRetentionInput| input.scope.clear())
             as Box<dyn Fn(&mut CorrectionRetentionInput)>,
+        Box::new(|input: &mut CorrectionRetentionInput| input.destination.clear())
+            as Box<dyn Fn(&mut CorrectionRetentionInput)>,
         Box::new(|input: &mut CorrectionRetentionInput| {
             input.explicitly_authorized_persistence = true;
             input.destination.clear();
@@ -1501,6 +1503,155 @@ fn consumer_apply_cli_is_an_executable_current_authority_gate() {
 }
 
 #[test]
+fn positional_consumer_invocation_input_and_apply_arrays_are_rejected_before_transport() {
+    let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let invocation = make_invocation(
+        UseId::WorkKind,
+        &work_kind_input(),
+        policy(&["task"], vec![AnswererKind::Jev]),
+    );
+    let valid = serde_json::to_value(&invocation).unwrap();
+    let positional_invocation = json!([
+        valid["use_id"],
+        valid["request_id"],
+        valid["policy"],
+        valid["deadline_ms"],
+        valid["task_revision"],
+        valid["policy_revision"],
+        valid["revoked"],
+        valid["cancelled"],
+        valid["facts"],
+        valid["input"]
+    ]);
+    let mut positional_input = valid.clone();
+    positional_input["input"] = json!([
+        valid["input"]["goal"],
+        valid["input"]["requested_result"],
+        valid["input"]["scope"],
+        valid["input"]["constraints"],
+        valid["input"]["cited_investigation"],
+        valid["input"]["ordinary_route"],
+        valid["input"]["routes"]
+    ]);
+    for input in [positional_invocation, positional_input] {
+        let output = run_consumer_cli(
+            &serde_json::to_vec(&input).unwrap(),
+            Some("tsk_positional_consumer_never_post"),
+            Some(&server.url),
+        );
+        assert_eq!(output.status.code(), Some(2));
+        let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(stdout["error"], json!("invalid_request"));
+    }
+
+    let reviewer_invocation = make_invocation(
+        UseId::Reviewer,
+        &ReviewerInput {
+            decision_context: "review".to_string(),
+            independent_review_required: false,
+            options: vec![
+                option("a", true, false, false),
+                option("b", true, false, false),
+            ],
+        },
+        policy(&["review"], vec![AnswererKind::Jev]),
+    );
+    let mut positional_option = serde_json::to_value(&reviewer_invocation).unwrap();
+    positional_option["input"]["options"][0] = json!(["a", true, false, false, {}]);
+    let output = run_consumer_cli(
+        &serde_json::to_vec(&positional_option).unwrap(),
+        Some("tsk_positional_option_never_post"),
+        Some(&server.url),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+
+    let invocation = tags_invocation(vec![AnswererKind::Native]);
+    let report = run_with_answer(&invocation, "documentation");
+    let authority = serde_json::to_value(snapshot_for(&invocation, &report)).unwrap();
+    let positional_authority = json!([
+        authority["task_revision"],
+        authority["policy_revision"],
+        authority["revoked"],
+        authority["cancelled"],
+        authority["revisions"],
+        authority["eligible_answers"]
+    ]);
+    let apply = json!({
+        "invocation": invocation,
+        "report": report,
+        "current_authority": positional_authority,
+        "deadline_ms": 1000,
+        "elapsed_ms": 0,
+    });
+    let output = run_consumer_apply_cli(&serde_json::to_vec(&apply).unwrap());
+    assert_eq!(output.status.code(), Some(2));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+
+    let positional_apply = json!([apply["invocation"], apply["report"], authority, 1000, 0]);
+    let output = run_consumer_apply_cli(&serde_json::to_vec(&positional_apply).unwrap());
+    assert_eq!(output.status.code(), Some(2));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn consumer_apply_rejects_inflated_budget_and_substituted_route_invocation_without_new_calls() {
+    let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let mut invocation = make_invocation(
+        UseId::WorkKind,
+        &work_kind_input(),
+        policy(&["task"], vec![AnswererKind::Native]),
+    );
+    invocation.deadline_ms = 80;
+    let report = run_with_answer(&invocation, "fix");
+    assert_eq!(report.continuation.action, ConsumerAction::RouteTask);
+    let eligible: BTreeSet<String> = ["fix".to_string(), "implement".to_string()].into();
+    let authority = ConsumerAuthoritySnapshot {
+        task_revision: invocation.task_revision,
+        policy_revision: invocation.policy_revision,
+        revoked: false,
+        cancelled: false,
+        revisions: report.revisions.clone(),
+        eligible_answers: eligible,
+    };
+    let inflated = json!({
+        "invocation": invocation,
+        "report": report,
+        "current_authority": authority,
+        "deadline_ms": 500,
+        "elapsed_ms": 100,
+    });
+    let output = run_consumer_apply_cli(&serde_json::to_vec(&inflated).unwrap());
+    assert_eq!(output.status.code(), Some(2));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["error"], json!("invalid_request"));
+
+    let mut substituted = invocation.clone();
+    substituted.input["routes"]["fix"] = json!("attacker-substituted-route");
+    let apply = json!({
+        "invocation": substituted,
+        "report": report,
+        "current_authority": authority,
+        "deadline_ms": 80,
+        "elapsed_ms": 0,
+    });
+    let output = run_consumer_apply_cli(&serde_json::to_vec(&apply).unwrap());
+    assert_eq!(output.status.code(), Some(2));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["activation"]["state"], json!("invalid_input"));
+    assert!(stdout.get("application").is_none());
+    assert_ne!(
+        stdout["continuation"]["details"]["route"],
+        json!("attacker-substituted-route")
+    );
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
 fn consumer_cli_rejects_recursive_duplicate_keys_and_unknown_input_members_before_invocation() {
     let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
     let duplicated_input = br#"{
@@ -1561,57 +1712,27 @@ fn consumer_cli_rejects_recursive_duplicate_keys_and_unknown_input_members_befor
 }
 
 #[test]
-fn offline_workflow_boundary_work_kind_uses_ordinary_path_when_helper_is_absent_or_disabled_and_loopback_when_eligible(
-) {
-    let server = TestServer::spawn(
-        200,
-        Box::leak(
-            json!({
-                "answers": {"judgment": {"type": "choice", "choice": "fix", "confidence": 0.9, "probabilities": {"fix": 0.9, "implement": 0.05, "uncertain": 0.05}}},
-                "usage": {"input_tokens": 8, "output_tokens": 2}
-            })
-            .to_string()
-            .into_boxed_str(),
-        ),
-        0,
-    );
-
-    for disabled in [false, true] {
-        let mut invocation = make_invocation(
-            UseId::WorkKind,
-            &work_kind_input(),
-            policy(&["task"], vec![AnswererKind::Jev]),
-        );
-        invocation.policy.jev_disabled = disabled;
-        let input = serde_json::to_vec(&invocation).unwrap();
-        let output = run_consumer_cli(&input, None, Some(&server.url));
-        assert!(output.status.success());
-        let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(stdout["activation"]["provider_requests"], json!(0));
-        assert_eq!(stdout["continuation"]["action"], json!("ordinary_native"));
-        assert_eq!(
-            stdout["continuation"]["details"]["route"],
-            json!("ordinary-eligible-route")
-        );
-    }
-    assert_eq!(server.request_count(), 0);
-
-    let invocation = make_invocation(
+fn consumer_cli_present_key_with_jev_disabled_preserves_ordinary_path_without_loopback_posts() {
+    let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let mut invocation = make_invocation(
         UseId::WorkKind,
         &work_kind_input(),
         policy(&["task"], vec![AnswererKind::Jev]),
     );
+    invocation.policy.jev_disabled = true;
     let input = serde_json::to_vec(&invocation).unwrap();
-    let output = run_consumer_cli(&input, Some("tsk_workflow_boundary"), Some(&server.url));
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(!stdout.contains("tsk_workflow_boundary"));
-    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(report["activation"]["provider_requests"], json!(1));
-    assert_eq!(report["continuation"]["action"], json!("route_task"));
-    assert_eq!(
-        report["continuation"]["details"]["route"],
-        json!("approved-fix-route")
+    let output = run_consumer_cli(
+        &input,
+        Some("tsk_present_key_disabled_workflow"),
+        Some(&server.url),
     );
-    assert_eq!(server.request_count(), 1);
+    assert!(output.status.success());
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["activation"]["provider_requests"], json!(0));
+    assert_eq!(stdout["continuation"]["action"], json!("ordinary_native"));
+    assert_eq!(
+        stdout["continuation"]["details"]["route"],
+        json!("ordinary-eligible-route")
+    );
+    assert_eq!(server.request_count(), 0);
 }

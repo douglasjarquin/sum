@@ -54,9 +54,9 @@ No separate task-policy enablement ceremony is required.
 Its absence, incompatibility, disablement, abstention, failure, cancellation, staleness, or revocation never blocks or changes the ordinary finish procedure.
 Before applying any positive continuation, recheck current revisions, eligibility, revocation, cancellation, and deadline through `sum-judge consumer-apply` or the equivalent `apply_consumer_report` library gate.
 
-For a repeated correction that appears to encode a standing working preference, use the correction-retention consumer only with current instructions and existing repair lessons supplied as bounded facts.
+For a repeated correction that appears to encode a standing working preference, keep full current instructions and existing repair lessons local for comparison and supply only the bounded policy-permitted correction facts, summaries, counts, destination, scope, and revision needed by the consumer.
 Treat its result as a scoped proposal unless the user already explicitly authorized that exact standing direction, destination, scope, and current-file revision.
-Missing destination, scope, or revision invalidates authorized persistence; a proposal must still carry its explicit scope.
+Missing destination, scope, or revision invalidates authorized persistence; a proposal must still carry its explicit scope and concrete destination.
 An authorized persistence plan still requires the native caller to verify the current file revision, perform the write itself, and read back the result.
 Ambiguous, one-off, task-specific, product-behavior, duplicate, uncertain, or failed outcomes persist nothing silently.
 This does not replace or duplicate the required review-repair lesson capture below.

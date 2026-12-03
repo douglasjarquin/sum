@@ -76,6 +76,7 @@ impl ConsumerInvocation {
     }
 
     fn decode<T: DeserializeOwned>(&self) -> Result<T, String> {
+        crate::ensure_consumer_input_shape(self.use_id, &self.input)?;
         serde_json::from_value(self.input.clone())
             .map_err(|error| format!("invalid {} input: {error}", consumer_name(self.use_id)))
     }
@@ -315,6 +316,10 @@ impl ConsumerContinuation {
 pub struct ConsumerReport {
     pub use_id: UseId,
     pub request_id: String,
+    /// Canonical digest of the complete invocation that produced this report.
+    pub invocation_digest: String,
+    /// Original caller-owned deadline budget bound to this report.
+    pub deadline_ms: u64,
     pub activation: ConsumerActivation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judgment: Option<JudgmentResult>,
@@ -369,6 +374,21 @@ impl ConsumerAuthoritySnapshot {
     }
 }
 
+/// Canonical deterministic digest of a complete consumer invocation.
+///
+/// Structured serialization is deterministic here because struct field order is fixed
+/// and serde_json's default object representation is ordered. FNV-1a is sufficient for
+/// this fail-closed provenance check and avoids a new dependency in this small tool.
+pub fn consumer_invocation_digest(invocation: &ConsumerInvocation) -> String {
+    let bytes = serde_json::to_vec(invocation).expect("consumer invocation serializes");
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("fnv1a64:{hash:016x}")
+}
+
 /// Reapply a saved consumer report against current caller authority.
 ///
 /// This gate performs no answerer invocation. It reconstructs the typed
@@ -384,6 +404,17 @@ pub fn apply_consumer_report(
     current_authority: &ConsumerAuthoritySnapshot,
     deadline: &Deadline,
 ) -> ConsumerReport {
+    if report.invocation_digest != consumer_invocation_digest(invocation)
+        || report.deadline_ms != invocation.deadline_ms
+        || deadline.original_budget_ms() != report.deadline_ms
+    {
+        return blocked_report(
+            invocation,
+            ActivationState::InvalidInput,
+            "consumer report is not bound to the exact supplied invocation and deadline"
+                .to_string(),
+        );
+    }
     if report.use_id != invocation.use_id || report.request_id != invocation.request_id {
         return blocked_report(
             invocation,
@@ -446,6 +477,8 @@ pub fn apply_consumer_report(
     ConsumerReport {
         use_id: invocation.use_id,
         request_id: invocation.request_id.clone(),
+        invocation_digest: consumer_invocation_digest(invocation),
+        deadline_ms: invocation.deadline_ms,
         activation: ConsumerActivation {
             state: ActivationState::Judged,
             reason: "consumer report reapplied against current caller authority without a new answerer invocation".to_string(),
@@ -571,6 +604,8 @@ pub fn run_consumer_with_deadline(
     ConsumerReport {
         use_id: invocation.use_id,
         request_id: invocation.request_id.clone(),
+        invocation_digest: consumer_invocation_digest(invocation),
+        deadline_ms: invocation.deadline_ms,
         activation: ConsumerActivation {
             state: ActivationState::Judged,
             reason: "eligible consumer invoked the configured judgment chain".to_string(),
@@ -620,7 +655,7 @@ fn exact_inside_job_grant(invocation: &ConsumerInvocation) -> Option<ConsumerRep
     if invocation.use_id != UseId::InsideApprovedJob {
         return None;
     }
-    let input = serde_json::from_value::<InsideApprovedJobInput>(invocation.input.clone()).ok()?;
+    let input = invocation.decode::<InsideApprovedJobInput>().ok()?;
     if !input.exact_grant_matches {
         return None;
     }
@@ -631,6 +666,8 @@ fn exact_inside_job_grant(invocation: &ConsumerInvocation) -> Option<ConsumerRep
     Some(ConsumerReport {
         use_id: invocation.use_id,
         request_id: invocation.request_id.clone(),
+        invocation_digest: consumer_invocation_digest(invocation),
+        deadline_ms: invocation.deadline_ms,
         activation: ConsumerActivation {
             state: ActivationState::NotApplicable,
             reason: "an exact existing grant matches before semantic classification".to_string(),
@@ -674,6 +711,8 @@ fn blocked_report(
     ConsumerReport {
         use_id: invocation.use_id,
         request_id: invocation.request_id.clone(),
+        invocation_digest: consumer_invocation_digest(invocation),
+        deadline_ms: invocation.deadline_ms,
         activation: ConsumerActivation {
             state,
             reason,
@@ -694,6 +733,8 @@ fn not_applicable_report(
     ConsumerReport {
         use_id: invocation.use_id,
         request_id: invocation.request_id.clone(),
+        invocation_digest: consumer_invocation_digest(invocation),
+        deadline_ms: invocation.deadline_ms,
         activation: ConsumerActivation {
             state: ActivationState::NotApplicable,
             reason,
@@ -874,17 +915,15 @@ fn prepare_correction(invocation: &ConsumerInvocation) -> Preparation {
             "correction_retention requires a correction reference and text".to_string(),
         );
     }
-    if input.scope.trim().is_empty() {
+    if input.scope.trim().is_empty() || input.destination.trim().is_empty() {
         return Preparation::InvalidInput(
-            "correction_retention requires an explicit proposal scope".to_string(),
+            "correction_retention requires an explicit proposal scope and concrete destination"
+                .to_string(),
         );
     }
-    if input.explicitly_authorized_persistence
-        && (input.destination.trim().is_empty() || input.instructions_revision == 0)
-    {
+    if input.explicitly_authorized_persistence && input.instructions_revision == 0 {
         return Preparation::InvalidInput(
-            "authorized correction persistence requires a concrete destination and current-file revision"
-                .to_string(),
+            "authorized correction persistence requires a current-file revision".to_string(),
         );
     }
     let normalized = normalize_instruction(&input.correction_text);

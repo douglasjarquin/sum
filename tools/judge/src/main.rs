@@ -1,9 +1,11 @@
 use serde::Deserialize;
 use std::io::{self, Read, Write};
 use sum_judge::{
-    apply_consumer_report, parse_strict_json, run_consumer, validate_request, ActivationState,
-    CancellationToken, ConsumerAuthoritySnapshot, ConsumerInvocation, ConsumerReport, Deadline,
-    InputErrorEnvelope, JudgmentEngine, JudgmentRequest, MAX_REQUEST_BYTES,
+    apply_consumer_report, ensure_consumer_apply_shape, ensure_consumer_invocation_shape,
+    ensure_judgment_request_shape, parse_strict_json, run_consumer, validate_request,
+    ActivationState, CancellationToken, ConsumerAuthoritySnapshot, ConsumerInvocation,
+    ConsumerReport, Deadline, InputErrorEnvelope, JudgmentEngine, JudgmentRequest,
+    MAX_REQUEST_BYTES,
 };
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +51,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(error) = ensure_judgment_request_shape(&value) {
+        write_invalid(format!(
+            "request does not use object-shaped judgment JSON: {error}"
+        ));
+        std::process::exit(2);
+    }
     let request: JudgmentRequest = match serde_json::from_value(value) {
         Ok(request) => request,
         Err(error) => {
@@ -100,6 +108,12 @@ fn run_consumer_cli(input: &[u8]) {
             std::process::exit(2);
         }
     };
+    if let Err(error) = ensure_consumer_invocation_shape(&value) {
+        write_invalid(format!(
+            "request does not use object-shaped consumer invocation JSON: {error}"
+        ));
+        std::process::exit(2);
+    }
     let invocation: ConsumerInvocation = match serde_json::from_value(value) {
         Ok(invocation) => invocation,
         Err(error) => {
@@ -137,6 +151,12 @@ fn run_consumer_apply_cli(input: &[u8]) {
             std::process::exit(2);
         }
     };
+    if let Err(error) = ensure_consumer_apply_shape(&value) {
+        write_invalid(format!(
+            "request does not use object-shaped consumer application JSON: {error}"
+        ));
+        std::process::exit(2);
+    }
     let apply: ConsumerApplyInput = match serde_json::from_value(value) {
         Ok(apply) => apply,
         Err(error) => {
@@ -150,6 +170,13 @@ fn run_consumer_apply_cli(input: &[u8]) {
         write_invalid("consumer application deadline_ms must be between 1 and 30000".to_string());
         std::process::exit(2);
     }
+    if apply.deadline_ms != apply.report.deadline_ms {
+        write_invalid(
+            "consumer application deadline_ms must exactly match the bound report deadline_ms"
+                .to_string(),
+        );
+        std::process::exit(2);
+    }
     let deadline = Deadline::at_elapsed(apply.elapsed_ms, apply.deadline_ms);
     let report = apply_consumer_report(
         &apply.invocation,
@@ -157,6 +184,7 @@ fn run_consumer_apply_cli(input: &[u8]) {
         &apply.current_authority,
         &deadline,
     );
+    let invalid_input = report.activation.state == ActivationState::InvalidInput;
     match serde_json::to_string(&report) {
         Ok(encoded) => println!("{encoded}"),
         Err(error) => {
@@ -165,6 +193,9 @@ fn run_consumer_apply_cli(input: &[u8]) {
             ));
             std::process::exit(2);
         }
+    }
+    if invalid_input {
+        std::process::exit(2);
     }
 }
 

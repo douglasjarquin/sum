@@ -224,6 +224,71 @@ fn reasons_for<'a>(decision: &'a Decision, template: &str) -> &'a [String] {
 }
 
 #[test]
+fn caller_preferences_only_order_already_eligible_candidates() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+
+    let mut preferred = request("build");
+    preferred.prefer_template = Some("grok-4-7-high-worker".into());
+    let decision = lab.decide(&preferred, Some(&policy), None);
+    assert_eq!(decision.outcome, Outcome::Selected);
+    assert_eq!(decision.template.as_deref(), Some("grok-4-7-high-worker"));
+    assert!(decision.reasons.contains(&"caller-preference".to_string()));
+
+    let mut machine_preferred = request("build");
+    machine_preferred.prefer_machine = Some("studio".into());
+    let decision = lab.decide(&machine_preferred, Some(&policy), None);
+    assert_eq!(decision.template.as_deref(), Some("grok-4-7-high-worker"));
+
+    let mut ineligible = request("build");
+    ineligible.min_quality = Some(3);
+    ineligible.prefer_template = Some("devin-swe2-high".into());
+    let decision = lab.decide(&ineligible, Some(&policy), None);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe21-high"));
+    assert!(reasons_for(&decision, "devin-swe2-high").contains(&"below-quality-floor".to_string()));
+
+    let mut pinned = request("build");
+    pinned.pin = Some("devin-swe2-high".into());
+    pinned.prefer_template = Some("grok-4-7-high-worker".into());
+    let decision = lab.decide(&pinned, Some(&policy), None);
+    assert_eq!(decision.source, Source::UserPin);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe2-high"));
+}
+
+#[test]
+fn select_cli_accepts_preference_hints_without_weakening_eligibility() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.root.join("routing.json");
+    fs::write(&policy, lab.policy_json()).unwrap();
+    let templates = lab.root.join("templates");
+    let machine = local_machine();
+    let (code, stdout, stderr) = cli_full(
+        &lab,
+        &[
+            "select",
+            "--role",
+            "build",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--machine",
+            &machine,
+            "--prefer-template",
+            "devin-swe2-high",
+            "--min-quality",
+            "3",
+            "--templates-dir",
+            templates.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let decision: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(decision["template"], "devin-swe21-high");
+    assert_eq!(decision["prefer_template"], "devin-swe2-high");
+}
+
+#[test]
 fn unpinned_role_selects_most_preferred_eligible_template() {
     let lab = Lab::new();
     lab.inventory();

@@ -36,7 +36,7 @@ This gap does not authorize a custom transport; issue Phase 1 permits implementa
 The optional helper documented in [Bounded judgments](judgments.md) is not required by any native acceptance row above.
 A row must never require Rust, Cargo, Jev, or `TYPESAFE_API_KEY` to demonstrate ordinary native Work, Review, Finish, or Resume.
 The offline instructions now wire eligible consumers into Work, Project Factory, and Finish, but authenticated native adoption still requires real-caller qualification of disabled, unapproved, key-absent, abstained, fallback, revoked, stale, cancelled, and deadline-expired behavior before that integration can be claimed.
-Loopback fixtures prove the helper and workflow fallback boundary; they do not prove live TypeSafe behavior, authenticated adoption, or production latency/cost.
+Loopback fixtures prove the helper, strict input boundary, exact report/deadline binding, selector preference handoff, and workflow fallback boundary; they do not prove live TypeSafe behavior, authenticated adoption, or production latency/cost.
 
 Issue #402 adds offline consumer-helper acceptance for the nine native workflow consumers in [Bounded judgments](judgments.md).
 The observable offline result is the typed consumer continuation: work-kind routes stay caller-approved, missing tag vocabularies and single execution contexts make zero calls, correction output remains a proposal or caller-executed authorized persistence plan, required routine obligations pass through, readability remains advisory, reviewer/computer output remains a preference, and capability-gated reset/job uses stay unavailable without qualified hooks.

@@ -500,6 +500,110 @@ fn cli_invalid_authorization_header_makes_zero_loopback_posts_and_does_not_leak(
 }
 
 #[test]
+fn positional_generic_request_and_policy_arrays_are_rejected_before_transport() {
+    let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let mut request = base_request(UseId::Tags);
+    request.policy.fallback_order = vec![AnswererKind::Jev];
+    let valid = serde_json::to_value(&request).unwrap();
+    let positional_request = json!([
+        valid["use_id"],
+        valid["request_id"],
+        valid["question_id"],
+        valid["question_version"],
+        valid["question"],
+        valid["facts"],
+        valid["allowed_answers"],
+        valid["abstention_value"],
+        valid["policy"],
+        valid["deadline_ms"],
+        valid["task_revision"],
+        valid["policy_revision"],
+        valid["eligible_answers"]
+    ]);
+    let mut positional_policy = valid.clone();
+    positional_policy["policy"] = json!([
+        valid["policy"]["enabled"],
+        valid["policy"]["approved"],
+        valid["policy"]["allowed_answerers"],
+        valid["policy"]["fallback_order"],
+        valid["policy"]["permitted_data_categories"],
+        valid["policy"]["account_context"],
+        valid["policy"]["usage_cap"],
+        valid["policy"]["jev_disabled"],
+        valid["policy"]["qualified_capabilities"]
+    ]);
+    for input in [positional_request, positional_policy] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sum-judge"))
+            .env("TYPESAFE_API_KEY", "tsk_positional_never_post")
+            .env("SUM_JEV_ENDPOINT", server.url.clone())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sum-judge");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(&serde_json::to_vec(&input).unwrap())
+            .expect("write request");
+        let output = child.wait_with_output().expect("wait for sum-judge");
+        assert_eq!(output.status.code(), Some(2));
+        let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(stdout["error"], json!("invalid_request"));
+    }
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn non_ascii_authorization_key_is_rejected_before_transport_without_counting_or_leaking() {
+    let canary = "canary-é";
+    let server = TestServer::spawn(200, r#"{"answers":{}}"#, 0);
+    let (env, _, _) = counting_env(Some(canary), server.url.clone());
+    let jev = JevAnswerer::with_env_reader(env);
+    let engine = JudgmentEngine::new(vec![Box::new(jev)]);
+    let mut request = base_request(UseId::Tags);
+    request.policy.fallback_order = vec![AnswererKind::Jev];
+    let result = engine.judge(&request, &CancellationToken::new());
+    assert_eq!(server.request_count(), 0);
+    assert!(!result.attempts[0].provider_request);
+    assert_eq!(
+        result.attempts[0].failure.as_ref().unwrap().kind,
+        FailureKind::InvalidRequest
+    );
+    assert!(!serde_json::to_string(&result).unwrap().contains(canary));
+
+    let input = serde_json::to_vec(&request).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sum-judge"))
+        .env("TYPESAFE_API_KEY", canary)
+        .env("SUM_JEV_ENDPOINT", server.url.clone())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sum-judge");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&input)
+        .expect("write request");
+    let output = child.wait_with_output().expect("wait for sum-judge");
+    assert!(output.status.success());
+    assert_eq!(server.request_count(), 0);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stdout.contains(canary));
+    assert!(!stderr.contains(canary));
+    let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["attempts"][0]["provider_request"], json!(false));
+    assert_eq!(
+        result["attempts"][0]["failure"]["kind"],
+        json!("invalid_request")
+    );
+}
+
+#[test]
 fn cli_rejects_recursive_duplicate_keys_and_unknown_request_members_before_schema_use() {
     let duplicated_fact = br#"{
       "use_id":"tags","request_id":"req","question_id":"q","question_version":1,"question":"q?",

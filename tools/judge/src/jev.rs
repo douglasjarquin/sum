@@ -85,7 +85,7 @@ impl Answerer for JevAnswerer {
                 ExtraUsage::Unknown,
             );
         };
-        if key.chars().any(char::is_control) {
+        if key.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
             return AnswererAttempt::failed(
                 FailureDetail::new(
                     FailureKind::InvalidRequest,
@@ -112,6 +112,7 @@ impl Answerer for JevAnswerer {
             .timeout_connect(remaining)
             .timeout_read(remaining)
             .redirects(0)
+            .max_idle_connections(0)
             .build();
         let response = agent
             .post(endpoint.as_str())

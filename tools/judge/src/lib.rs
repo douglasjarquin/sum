@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 pub mod consumers;
 pub mod engine;
 pub mod jev;
+pub mod shape;
 
 pub use consumers::{
     apply_consumer_report, run_consumer, run_consumer_with_deadline, ActivationState,
@@ -25,6 +26,10 @@ pub use engine::{
     judgment_batch, BatchJudgment, CancellationToken, Deadline, JudgmentEngine, SharedBudget,
 };
 pub use jev::{JevAnswerer, NativeAnswerer, ProviderAnswerer};
+pub use shape::{
+    ensure_consumer_apply_shape, ensure_consumer_input_shape, ensure_consumer_invocation_shape,
+    ensure_judgment_request_shape,
+};
 
 pub const MAX_FACTS: usize = 16;
 pub const MAX_FACT_BYTES: usize = 4 * 1024;

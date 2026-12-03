@@ -20,6 +20,9 @@ if cargo --version >/dev/null 2>&1; then
   cargo_status=0
   cargo test --manifest-path tools/judge/Cargo.toml || cargo_status=$?
   cargo test --locked --manifest-path tools/route/Cargo.toml || cargo_status=$?
+  if [ "$cargo_status" -eq 0 ]; then
+    python3 tests/workflow_judgment_integration.py || cargo_status=$?
+  fi
   record_cargo_lane executed
   if [ "$cargo_status" -ne 0 ]; then
     exit "$cargo_status"

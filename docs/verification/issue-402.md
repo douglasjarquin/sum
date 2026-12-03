@@ -7,7 +7,7 @@ Issue [#404](https://github.com/douglasjarquin/sum/issues/404) reconciles activa
 The merge base is `c9f56571713cfb122207658d11370809e1122ddf`, which already contains the issue #401 bounded-judgment boundary.
 The final PR head identifies the committed candidate for this change.
 
-The implementation adds `tools/judge/src/consumers.rs`, a `sum-judge consumer` CLI mode, provider-request accounting on answerer attempts, consumer documentation in [Bounded judgments](../judgments.md), feature coverage in [the judgments feature map](../features/judgments.md), and Finish guidance for optional correction-retention/readability advice.
+The implementation adds `tools/judge/src/consumers.rs`, `sum-judge consumer` and `consumer-apply` CLI modes, provider-request accounting on answerer attempts, strict object-shaped CLI preflight, exact consumer-report invocation/deadline binding, printable-ASCII key preflight, eligibility-safe `sum-route` preference hints, consumer documentation in [Bounded judgments](../judgments.md), feature coverage in [the judgments feature map](../features/judgments.md), and Finish guidance for optional correction-retention/readability advice.
 It adds no Cargo dependency, daemon, watcher, database, UI, credential reader, provider reset path, permission mutation path, automatic bootstrap, or native startup requirement.
 
 ## Automated offline coverage
@@ -41,7 +41,8 @@ The consumer suite covers:
 - already revoked or cancelled consumer authority producing zero invocation, while retained authority tests reject revoked, cancelled, late, or stale results before application;
 - stale task revisions and stale consumer vocabulary revisions preventing positive continuations;
 - executable `consumer-apply` current-authority rechecks downgrading positive continuations after revocation, stale vocabulary, or other current-state rejection without a new answerer invocation;
-- recursive duplicate keys, unknown input members, whitespace route values, reserved tag answer collisions, incomplete correction-persistence metadata, prohibited inside-job extra facts, and invalid authorization headers failing closed before invocation or transport.
+- exact report binding to the complete canonical invocation digest and original deadline, with substituted route mappings and inflated application budgets rejected before use;
+- recursive duplicate keys, unknown input members, positional arrays at typed-object boundaries in all three CLI modes, whitespace route values, reserved tag answer collisions, missing correction destination/scope or persistence revision, prohibited inside-job extra facts, and invalid printable-ASCII authorization headers failing closed before invocation or transport.
 
 The activation suite covers:
 
@@ -52,14 +53,14 @@ The activation suite covers:
 - unavailable native/provider adapters recording no provider request before any call exists;
 - CLI consumer invocation emitting no key material on stdout or stderr;
 - malformed consumer CLI input returning the typed invalid-request envelope or invalid-input consumer report nonzero;
-- absent/disabled helper paths preserving the ordinary work-kind route while an eligible loopback helper selects only the approved mapped route.
+- absent/disabled helper paths preserving the ordinary native route, a non-empty key with explicit disablement producing zero loopback POSTs, and an eligible loopback helper continuing through `consumer-apply` into `sum-route select --prefer-template` without allowing an ineligible preference to bypass selector eligibility.
 
 The retained issue #401 suite continues to cover generic request bounds, fact shape validation, duplicate JSON keys, endpoint validation, redirect refusal, malformed/out-of-range Jev responses, authentication failure redaction, closed answer sets, fallback ordering, invocation caps, application authority, revision/revocation/cancellation/lateness guards, cancellation, and shared batch deadlines.
 
 ## Workflow documentation coverage
 
-[Bounded judgments](../judgments.md) now documents the consumer invocation schema, data categories, zero-call gates, caller-owned consequences, uncertainty behavior, provider-request accounting, and revision checks for each of the nine consumers.
-[Work](../../skills/sum-work/SKILL.md), [Project Factory](../../skills/sum-project-factory/SKILL.md), [Finish](../../skills/sum-finish/SKILL.md), and [the task template](../../templates/task.md) document automatic eligible activation, deterministic fallback, compact note fields, and current-authority application gates without making the helper a native prerequisite or duplicating the existing repair-lesson capture procedure.
+[Bounded judgments](../judgments.md) now documents the consumer invocation schema, strict object-only CLI JSON, data categories, zero-call gates, caller-owned consequences, uncertainty behavior, printable-ASCII key preflight, exact invocation-digest/deadline binding, and revision checks for each of the nine consumers.
+[Work](../../skills/sum-work/SKILL.md), [Project Factory](../../skills/sum-project-factory/SKILL.md), [Finish](../../skills/sum-finish/SKILL.md), and [the task template](../../templates/task.md) document automatic eligible activation, deterministic fallback, compact note fields, current-authority application gates, and the `sum-route` preference handoff without making the helper a native prerequisite or duplicating the existing repair-lesson capture procedure.
 The feature map marks live Jev, authenticated native adoption, and real provider-hook scenarios as manual/not run.
 
 ## Non-claims and unrun scenarios

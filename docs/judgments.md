@@ -57,8 +57,9 @@ It never installs, builds, bootstraps, daemonizes, watches files, writes instruc
 A consumer invocation contains the use identity, request identity, judgment policy, deadline, task and policy revisions, revocation and cancellation state, caller-supplied bounded facts, and a consumer-specific `input` object.
 The runner validates applicability before constructing the engine call.
 When the use is disabled, unapproved, unauthorized, unqualified, invalid, already revoked, already cancelled, or otherwise not applicable, no judgment or fallback answerer is invoked and no credential variable needs to be read.
-The report contains the activation state, provider-request count, optional typed judgment and application decision, caller-owned continuation, and consumer revisions.
+The report contains a canonical digest of the complete invocation, the original deadline budget, activation state, provider-request count, optional typed judgment and application decision, caller-owned continuation, and consumer revisions.
 `provider_requests` counts attempts that actually attempted external provider egress.
+The key is validated before transport as printable ASCII bytes `0x21..=0x7e`, matching the HTTP header representation; control characters and non-ASCII bytes fail pre-call.
 Pre-call key absence, invalid authorization-header values, endpoint rejection, cancellation, helper unavailability, and policy denial record `provider_request: false`; a failed, timed-out, malformed-response, or eligible-set-rejected HTTP attempt records `provider_request: true` rather than falsely claiming zero provider requests.
 
 The applicable data categories are part of the explicit policy boundary.
@@ -71,7 +72,7 @@ If any required category is not permitted, the consumer preserves ordinary nativ
 | --- | --- | --- | --- |
 | `work_kind` | No approved route mapping exists, or the mapping leaves the fixed `plan`, `research`, `retrieval`, `reproduce`, `implement`, `fix`, `chore` vocabulary. | Choose only the mapped caller-approved route for the answered kind; role, scope, credentials, and authority do not change. | Keep the standing policy's ordinary eligible route. |
 | `tags` | The explicit project vocabulary or authorized target artifact is missing. | Return one in-vocabulary tag for the caller to apply after checking current task and vocabulary revisions. | Apply no positive tag. |
-| `correction_retention` | The correction text is empty or exactly duplicates an existing rule or repair lesson after whitespace/case normalization. | Return a scoped proposal, or an authorized-persistence plan only when the caller already had explicit standing-direction authority; the helper writes nothing and requires current-file revision verification and readback. | Do not silently persist an ambiguous, one-off, task-specific, product-behavior, or uncertain correction. |
+| `correction_retention` | The correction text, scope, or destination is empty, or the correction exactly duplicates an existing rule or repair lesson after whitespace/case normalization. | Return a scoped proposal, or an authorized-persistence plan only when the caller already had explicit standing-direction authority; the helper writes nothing and requires current-file revision verification and readback. | Do not silently persist an ambiguous, one-off, task-specific, product-behavior, or uncertain correction. |
 | `routine_event_relevance` | No owner-defined relevance condition exists, or the event is required, non-optional, or carries any required operational obligation. | Only an answered `unrelated` suppresses that optional event with a compact suppression reason. | Pass the event through normally. |
 | `output_readability` | Neither explicit invocation nor a demonstrated useful readability gap exists. | Return at most one bounded revision suggestion for the same draft. | Keep the draft unchanged. |
 | `reviewer` | A pin exists or at most one currently eligible reviewer remains. | Return a preference inside the already eligible set. | Use ordinary reviewer selection. |
@@ -82,6 +83,8 @@ If any required category is not permitted, the consumer preserves ordinary nativ
 Reviewer and computer answers are preferences, not selections.
 They cannot override pins, authority, independent-review requirements, identity, trust, readiness, permission checks, or exclusions for extra hidden provider hops.
 A single-context computer workflow makes zero placement judgment calls.
+When a preference names an approved launch template or machine, Work may pass the reapplied identifier to `sum-route select` or `explain` as `--prefer-template` or `--prefer-machine`.
+Those selector hints only order already eligible candidates at the same ranking tier; they never override explicit pins, fixed helper entries, capability or quality floors, machine/project/context restrictions, quota rules, concurrency limits, or independent-review requirements.
 
 Routine screening never suppresses required factory reconciliation, direct user instructions, pending permission questions, authority revocations, worker failures, quota blockers, required check evidence, or required review evidence.
 The consumer treats every entry in `required_obligations` conservatively as required and performs no judgment call for that event.
@@ -109,14 +112,18 @@ Consumer-specific input is intentionally small and explicit:
 - `inside_approved_job`: exact-grant and qualified-hook markers, `ordinary_add` or `ordinary_change` action shape, same-task/account/connection/action-family markers, self-serving-justification marker, original approved reason, and typed request target.
 
 The typed Rust structs in `tools/judge/src/consumers.rs` are the canonical schema.
-At the CLI trust boundary, JSON is parsed with recursive duplicate-object-key rejection before typed deserialization, and unknown input members, wrong types, empty work-kind route values, reserved tag answer identifiers (`no_tag`, `abstain`, and `uncertain`), missing correction scope, missing authorized-persistence destination or current-file revision, prohibited extra inside-job facts, and empty hook-supplied inside-job reason/target fields fail closed before answerer invocation.
+At every CLI trust boundary, JSON is parsed with recursive duplicate-object-key rejection and then explicitly checked for object-shaped typed structs before serde deserialization.
+Positional arrays are invalid for the generic request, policy, consumer invocation, consumer-specific input, preference options, consumer-apply envelope, report, judgment result, attempts, failure details, continuation, and current-authority snapshot; arrays remain valid only for genuinely list-valued fields.
+Unknown input members, wrong types, empty work-kind route values, reserved tag answer identifiers (`no_tag`, `abstain`, and `uncertain`), missing correction scope or destination, missing authorized-persistence current-file revision, prohibited extra inside-job facts, and empty hook-supplied inside-job reason/target fields fail closed before answerer invocation.
 Preference option attributes are carried only in the explicit `attributes` object.
 
 ### Consumer revisions and application
 
 `run_consumer` refuses already revoked or cancelled authority before invocation and evaluates answered results through `evaluate_application` before producing an initial continuation.
 That initial evaluation is not authority to apply a saved positive consequence later.
-Immediately before application, the caller must use `apply_consumer_report` with the original invocation, retained caller-owned monotonic `Deadline`, and a post-call `ConsumerAuthoritySnapshot`, or use the `sum-judge consumer-apply` CLI transport with the original deadline budget and elapsed milliseconds.
+Immediately before application, the caller must use `apply_consumer_report` with the exact original invocation, retained caller-owned monotonic `Deadline`, and a post-call `ConsumerAuthoritySnapshot`, or use the `sum-judge consumer-apply` CLI transport with the original deadline budget and elapsed milliseconds.
+The report's `invocation_digest` must match the canonical digest recomputed over the complete supplied invocation, including route mappings, options, targets, revisions, and deadline fields.
+The report's `deadline_ms`, the invocation's `deadline_ms`, and the caller-supplied application budget must be exactly equal; an inflated or mismatched budget fails closed before use.
 The application gate reconstructs the typed request without invoking an answerer, reruns `evaluate_application` against current task/policy revisions, revocation, cancellation, deadline, and eligible answers, checks consumer-owned revisions such as `tag_vocabulary`, `instructions`, and `provider_inventory`, and recomputes the continuation.
 A legitimate unanswered or failed judgment is rejected as `not_answered`; `invalid_result` is reserved for malformed result provenance.
 The helper intentionally does not mutate the target artifact itself, so a stale report can never apply a tag, write an instruction, suppress an event, reset a provider, or widen permission authority by itself.
