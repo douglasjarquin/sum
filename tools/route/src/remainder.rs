@@ -368,6 +368,10 @@ pub struct EvidenceSet {
     /// Exact live refresh scopes that did not prove a fresh verified account.
     /// This account-only verdict must not alter independent allowance evidence.
     pub scoped_account_failures: BTreeSet<String>,
+    /// Exact live refresh scopes attempted by this routing decision. Once a live
+    /// refresh was attempted, pre-refresh captured account evidence cannot substitute
+    /// for that exact current-account scope.
+    pub attempted_live_scopes: BTreeSet<String>,
 }
 
 pub fn scoped_outcome_key(provider: &str, profile: &str) -> String {
@@ -804,6 +808,9 @@ pub fn merge(sets: impl IntoIterator<Item = EvidenceSet>) -> EvidenceSet {
         merged
             .scoped_account_failures
             .append(&mut set.scoped_account_failures);
+        merged
+            .attempted_live_scopes
+            .append(&mut set.attempted_live_scopes);
         if merged.envelope_outcome.is_none() {
             merged.envelope_outcome = set.envelope_outcome;
         } else if set.envelope_outcome.is_some() {
@@ -1005,6 +1012,9 @@ fn invocation_failure(
 ) -> EvidenceSet {
     let context = collection_context_id(provider, profile, credential_env);
     EvidenceSet {
+        attempted_live_scopes: BTreeSet::from([scoped_context_outcome_key(
+            provider, profile, &context,
+        )]),
         scoped_context_outcomes: BTreeMap::from([(
             scoped_context_outcome_key(provider, profile, &context),
             "unavailable".to_string(),
@@ -1134,6 +1144,8 @@ fn invoke_format(
     }
     let mut set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
     let context = collection_context_id(provider, profile, credential_env);
+    set.attempted_live_scopes
+        .insert(scoped_context_outcome_key(provider, profile, &context));
     let scoped_outcome = set
         .scoped_outcomes
         .get(&scoped_outcome_key(provider, profile))
@@ -2460,25 +2472,36 @@ pub fn verified_fresh_account_for_launch(
     if scoped_unavailable {
         return LaunchAccountEvidence::Unusable;
     }
+    let exact_scope =
+        scoped_context_outcome_key(&provider, profile, collection_context.unwrap_or_default());
+    let live_attempted =
+        collection_context.is_some() && evidence.attempted_live_scopes.contains(&exact_scope);
     let observations: Vec<_> = evidence
         .for_provider(&provider)
         .into_iter()
         .filter(|observation| {
-            template_context_matches(
-                &provider,
-                observation,
-                policy,
-                launch_env_keys,
-                launch_profile,
-                collection_context,
-                true,
-            )
+            (!live_attempted
+                || collection_context.is_some_and(|context| {
+                    observation.collection_context.as_deref() == Some(context)
+                }))
+                && template_context_matches(
+                    &provider,
+                    observation,
+                    policy,
+                    launch_env_keys,
+                    launch_profile,
+                    collection_context,
+                    true,
+                )
         })
         .collect();
     let Some(newest_time) = observations
         .first()
         .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
     else {
+        if live_attempted {
+            return LaunchAccountEvidence::Unusable;
+        }
         let scoped = collection_context
             .and_then(|context| {
                 evidence

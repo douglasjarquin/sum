@@ -353,15 +353,41 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
         .as_ref()
         .is_some_and(|(policy, _)| explicit_pin_consumes_remainder(&args.request, policy));
     let fixed_needs_remainder = fixed_helper
-        && policy.as_ref().is_some_and(|(policy, _)| {
-            helpers
-                .as_ref()
-                .and_then(|helpers| helpers.get(&args.request.role))
-                .and_then(|entry| entry.template.as_deref())
-                .is_some_and(|template| {
-                    exact_grant_consumes_remainder(&args.request, policy, template)
-                })
-        });
+        && helpers
+            .as_ref()
+            .and_then(|helpers| helpers.get(&args.request.role))
+            .and_then(|entry| entry.template.as_deref())
+            .is_some_and(|template| {
+                let Some((fixed_policy, _)) = policy.as_ref() else {
+                    return false;
+                };
+                if !exact_grant_consumes_remainder(&args.request, fixed_policy, template) {
+                    return false;
+                }
+                let facts = template::load(&templates_dir, template).and_then(|template_file| {
+                    template::inspect_with_cwd_and_enforcement(
+                        &template_file,
+                        args.request.launch_cwd.as_deref(),
+                        !args.request.technical_boundaries.is_empty(),
+                    )
+                });
+                let Ok(facts) = facts else {
+                    return false;
+                };
+                // Non-account fixed-pin restrictions are inputs to this decision, not
+                // damage a remainder capture can repair. Evaluate them before opening
+                // optional evidence files so a refused pin never consumes missing input.
+                let preflight = Inputs {
+                    policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
+                    helpers: helpers.as_ref(),
+                    facts: None,
+                    remainder: None,
+                    prequota: None,
+                    templates_dir: &templates_dir,
+                    inspected_machine: inspected_machine.as_deref(),
+                };
+                select::fixed_live_collectible(&args.request, &preflight, template, &facts)
+            });
     let skip_remainder_files = (args.request.pin.is_some() && !pin_needs_remainder)
         || (fixed_helper && !fixed_needs_remainder);
     let mut remainder_sets = Vec::new();

@@ -349,6 +349,8 @@ If either inspection fails, the executable is missing, the terminal's observable
 When routing is enabled and a fixed `helpers.json` entry is argv-only, a successful decision validates that exact argv but intentionally records only its digest and executable.
 Before launch, copy the private `helpers.json` once to a per-launch private snapshot, set that snapshot read-only, and treat it as immutable for that launch.
 When routing is enabled, pass the snapshot to `sum-route select --helpers` together with the enrolled `--policy` and the same scoped inputs used for named fixed entries and automatic roles: exact `--task-id`, `--project`, `--operation`, trusted `--launch-cwd` when required, fresh Remainder evidence for exact account-bound grants, and every explicit `--require-technical-boundary`.
+An applicable named-template task grant unconditionally refuses an argv-only fixed entry with `task-grant-required` because argv-only has no named template identity to match.
+When exact grant reuse is required, use a matching named helper checked under the enrolled policy.
 When routing is disabled or `sum-route` is absent, do not invoke the selector; parse the same snapshot as the routing-disabled `--helpers`-only fixed path and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
 Never launch an unverified reread of the mutable source `helpers.json`; if the snapshot is edited or replaced before launch, discard any decision based on it and begin again from a new snapshot.
 Do not reconstruct the argv from a redacted routing decision or substitute a template for an argv-only entry.

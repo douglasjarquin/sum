@@ -957,6 +957,14 @@ fn fixed_template_problems(
         &candidate.operations,
         &request.operation,
     ));
+    if candidate
+        .allowance
+        .as_ref()
+        .and_then(|allowance| allowance.provider.as_deref())
+        .is_some_and(|provider| provider != facts.harness)
+    {
+        problems.push("allowance-provider-foreign".into());
+    }
     if !grants.is_empty() {
         // A task grant narrows standing approval; it never widens or bypasses
         // the approved launch facts for a persistent fixed helper default.

@@ -479,6 +479,47 @@ fn gitdir_pointer_value(path: &Path, base: &Path) -> Result<PathBuf, CodexConfig
     })
 }
 
+fn core_worktree(common: &Path) -> Result<Option<PathBuf>, CodexConfigError> {
+    let Some(bytes) = read_regular_no_follow(&common.join("config"))? else {
+        return Err(CodexConfigError::Invalid);
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| CodexConfigError::Invalid)?;
+    let mut core = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            core = line.eq_ignore_ascii_case("[core]");
+            continue;
+        }
+        if !core || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("worktree") {
+            continue;
+        }
+        let mut value = value.trim();
+        if let Some(comment) = value.find(['#', ';']) {
+            value = value[..comment].trim();
+        }
+        if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+            value = &value[1..value.len() - 1];
+        }
+        if value.is_empty() || value.contains('\0') {
+            return Err(CodexConfigError::Invalid);
+        }
+        let raw = PathBuf::from(value);
+        return Ok(Some(if raw.is_absolute() {
+            raw
+        } else {
+            common.join(raw)
+        }));
+    }
+    Ok(None)
+}
+
 fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, CodexConfigError> {
     regular_metadata(pointer)?;
     let gitdir = gitdir_pointer_value(pointer, marker_dir)?;
@@ -534,12 +575,18 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     };
     let common = canonicalize_directory_rejecting_leaf_symlink(&common)?;
     read_regular_no_follow(&common.join("HEAD"))?.ok_or(CodexConfigError::Invalid)?;
-    if common.file_name().and_then(|name| name.to_str()) != Some(".git")
-        || gitdir.parent() != Some(common.join("worktrees").as_path())
-    {
+    if gitdir.parent() != Some(common.join("worktrees").as_path()) {
         return Err(CodexConfigError::Invalid);
     }
-    let main_root = common.parent().ok_or(CodexConfigError::Invalid)?;
+    let main_root = if common.file_name().and_then(|name| name.to_str()) == Some(".git") {
+        common
+            .parent()
+            .ok_or(CodexConfigError::Invalid)?
+            .to_path_buf()
+    } else {
+        let worktree = core_worktree(&common)?.ok_or(CodexConfigError::Invalid)?;
+        canonicalize_directory_rejecting_leaf_symlink(&worktree)?
+    };
     let main_marker = main_root.join(".git");
     let main_metadata =
         std::fs::symlink_metadata(&main_marker).map_err(|_| CodexConfigError::Invalid)?;
@@ -553,7 +600,7 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
             return Err(CodexConfigError::Invalid);
         }
     } else if main_metadata.file_type().is_file() {
-        let main_git_dir = gitdir_pointer_value(&main_marker, main_root)?;
+        let main_git_dir = gitdir_pointer_value(&main_marker, &main_root)?;
         let main_git_dir = canonicalize_directory_rejecting_leaf_symlink(&main_git_dir)?;
         if main_git_dir != common {
             return Err(CodexConfigError::Invalid);

@@ -2031,6 +2031,67 @@ fn codex_real_worktree_registration_is_required_for_repository_trust() {
 }
 
 #[test]
+fn codex_separate_git_dir_linked_worktree_inherits_main_checkout_trust() {
+    let lab = Lab::new();
+    lab.inventory();
+    let gitdir = lab.root.join("separate-gitdir");
+    let main = lab.root.join("separate-main");
+    let linked = lab.root.join("separate-linked");
+    let status = Command::new("git")
+        .args(["init", "--quiet", "--separate-git-dir"])
+        .arg(&gitdir)
+        .arg(&main)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["config", "core.worktree"])
+        .arg(&main)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "add", "--quiet", "-b", "separate-wt"])
+        .arg(&linked)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    write_layer_config(&linked);
+    let home = write_codex_home(&lab, Some(&trusted_project_base(&main)));
+    inherited_codex(&lab, &home);
+    let facts = inspect_at(&lab, "codex-inherited", &linked);
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+    assert!(
+        facts
+            .effective_permission
+            .contains("sandbox_mode=workspace-write"),
+        "{}",
+        facts.effective_permission
+    );
+}
+
+#[test]
 fn inherited_writable_roots_resolve_against_contributing_file_or_fail_closed() {
     let lab = Lab::new();
     lab.inventory();
@@ -2404,17 +2465,32 @@ fn exact_cli_args(lab: &Lab, fixed: bool) -> (Vec<String>, PathBuf) {
     (args, policy_path)
 }
 
-fn capture_file(lab: &Lab, name: &str, provider: &str, account: &str) -> PathBuf {
+fn capture_file_at(
+    lab: &Lab,
+    name: &str,
+    provider: &str,
+    account: &str,
+    observed_at: &str,
+) -> PathBuf {
     let path = lab.root.join(name);
     fs::write(
         &path,
         format!(
-            r#"{{"schema_version":"v1","provider":"{provider}","profile":"default","account":{{"last_observed":"{account}","binding":"verified"}},"source":{{"kind":"test","name":"test"}},"observed_at":"{}","freshness":"fresh","outcome":"complete","windows":[]}}"#,
-            sum_route::remainder::current_time()
+            r#"{{"schema_version":"v1","provider":"{provider}","profile":"default","account":{{"last_observed":"{account}","binding":"verified"}},"source":{{"kind":"test","name":"test"}},"observed_at":"{observed_at}","freshness":"fresh","outcome":"complete","windows":[]}}"#
         ),
     )
     .unwrap();
     path
+}
+
+fn capture_file(lab: &Lab, name: &str, provider: &str, account: &str) -> PathBuf {
+    capture_file_at(
+        lab,
+        name,
+        provider,
+        account,
+        &sum_route::remainder::current_time(),
+    )
 }
 
 fn unavailable_file(lab: &Lab, name: &str, provider: &str) -> PathBuf {
@@ -2482,6 +2558,181 @@ printf '%s\n' "{\"schema_version\":\"v1\",\"provider\":\"devin\",\"profile\":\"d
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 1);
+}
+
+fn live_v2_script(provider: &str, account: &str, observed_at: &str) -> String {
+    let observation = json!({
+        "schema_version": "v1",
+        "provider": provider,
+        "profile": "default",
+        "account": {"last_observed": account, "binding": "verified"},
+        "source": {"kind": "test", "name": "test"},
+        "observed_at": observed_at,
+        "freshness": "fresh",
+        "outcome": "complete",
+        "windows": []
+    });
+    let envelope = json!({
+        "schema_version": "v2",
+        "outcome": "complete",
+        "observations": [observation.clone()],
+        "observation_metadata": [{
+            "provider": observation["provider"],
+            "profile": observation["profile"],
+            "observed_at": observation["observed_at"],
+            "source_binding": {
+                "status": "established",
+                "reference": "sbv1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "windows": []
+        }],
+        "diagnostics": []
+    });
+    format!("printf '%s\\n' '{}'\\n", envelope)
+}
+
+#[test]
+fn cli_attempted_live_v2_refresh_supersedes_same_scope_capture() {
+    for fixed in [false, true] {
+        for seconds_older in [600_i64, 2_i64] {
+            let lab = Lab::new();
+            lab.inventory();
+            let (base, _) = exact_cli_args(&lab, fixed);
+            let captured_at = sum_route::remainder::current_time();
+            let captured =
+                capture_file_at(&lab, "captured.json", "devin", "account:test", &captured_at);
+            let live_at = sum_route::remainder::format_time(
+                sum_route::remainder::parse_time(&captured_at).unwrap() - seconds_older,
+            );
+            let body = live_v2_script("devin", "account:other", &live_at);
+            let (bin, count) = counting_remainder(&lab, &body);
+            let output = run_cli(
+                base,
+                &[
+                    "--remainder-file".into(),
+                    captured.to_string_lossy().into_owned(),
+                    "--remainder-live".into(),
+                    "devin".into(),
+                    "--remainder-bin".into(),
+                    bin.to_string_lossy().into_owned(),
+                ],
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "fixed={fixed} seconds_older={seconds_older}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(&count).unwrap().lines().count(),
+                1,
+                "fixed={fixed} seconds_older={seconds_older}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_attempted_live_scope_does_not_poison_unrelated_capture() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (base, policy_path) = exact_cli_args(&lab, false);
+    let base = without_option(base, "--account-evidence");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut grok_grant = lab.grant("grok-bypass");
+    grok_grant["machine"] = json!(local_machine());
+    grok_grant["expires_at"] = json!(now + 120);
+    policy["task_grants"]["g2"] = grok_grant;
+    policy["templates"]["grok-bypass"]["account_context"] = json!("operator-account");
+    policy["roles"]["build"]["preference"] = json!(["devin-dangerous", "grok-bypass"]);
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let captured = capture_file(&lab, "grok-captured.json", "grok", "account:test");
+    let body = live_v2_script(
+        "devin",
+        "account:other",
+        &sum_route::remainder::current_time(),
+    );
+    let (bin, count) = counting_remainder(&lab, &body);
+    let output = run_cli(
+        base,
+        &[
+            "--remainder-file".into(),
+            captured.to_string_lossy().into_owned(),
+            "--remainder-live".into(),
+            "devin".into(),
+            "--remainder-bin".into(),
+            bin.to_string_lossy().into_owned(),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        stdout,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let decision: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(decision["template"], "grok-bypass");
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn cli_fixed_foreign_allowance_provider_refuses_before_live_collection() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (base, policy_path) = exact_cli_args(&lab, true);
+    let mut policy: Value = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+    policy["templates"]["devin-dangerous"]["allowance"] = json!({"provider": "codex"});
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let (bin, count) = counting_remainder(&lab, "exit 0\n");
+    let output = run_cli(
+        base,
+        &[
+            "--remainder-live".into(),
+            "devin".into(),
+            "--remainder-bin".into(),
+            bin.to_string_lossy().into_owned(),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+    assert!(stdout.contains("allowance-provider-foreign"), "{stdout}");
+    assert!(!count.exists());
+}
+
+#[test]
+fn cli_fixed_revoked_grant_refuses_before_opening_missing_capture() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (base, policy_path) = exact_cli_args(&lab, true);
+    let mut policy: Value = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+    policy["task_grants"]["g1"]["revoked"] = json!(true);
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let output = run_cli(
+        base,
+        &[
+            "--remainder-file".into(),
+            lab.root
+                .join("missing-capture.json")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        stdout,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("task-grant-revoked"), "{stdout}");
 }
 
 #[test]
