@@ -1466,6 +1466,24 @@ fn relative_workspace_writable_roots_are_launch_cwd_bound_or_unknown() {
     assert_ne!(a.effective_permission, b.effective_permission);
     assert!(!a.effective_permission.contains("[\"out\"]"));
 
+    let file_cwd = lab.root.join("file-cwd");
+    fs::write(&file_cwd, "not a directory\n").unwrap();
+    let file =
+        template::inspect_argv_with_cwd("argv", "rev", "launch", &argv, None, Some(&file_cwd))
+            .unwrap();
+    assert_eq!(file.permission_posture, PermissionPosture::Unknown);
+    let missing_parent = cwd_a.join("missing/..");
+    let missing = template::inspect_argv_with_cwd(
+        "argv",
+        "rev",
+        "launch",
+        &argv,
+        None,
+        Some(&missing_parent),
+    )
+    .unwrap();
+    assert_eq!(missing.permission_posture, PermissionPosture::Unknown);
+
     let mut tilde_argv = argv.clone();
     tilde_argv[13] = "sandbox_workspace_write.writable_roots=[\"~/out\"]".into();
     let tilde =
@@ -2221,6 +2239,26 @@ fn codex_linked_worktree_project_trust_preserves_configured_key_spelling() {
     let alias_pointer = pointer.replace(&main_text, main_alias.to_string_lossy().as_ref());
     assert_ne!(alias_pointer, pointer);
     fs::write(linked.join(".git"), alias_pointer).unwrap();
+    let original_only = trusted_project_key_base(&main_alias).replace(
+        "sandbox_mode = \"read-only\"",
+        "sandbox_mode = \"danger-full-access\"",
+    );
+    fs::write(home.join("config.toml"), original_only).unwrap();
+    let facts = inspect_at(&lab, "codex-inherited", &linked);
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Observed,
+        "{}",
+        facts.effective_permission
+    );
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=read-only"),
+        "{}",
+        facts.effective_permission
+    );
+
     let canonical_main = fs::canonicalize(&main).unwrap();
     let precedence = format!(
         "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"live\"\n[projects.\"{}\"]\ntrust_level = \"untrusted\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
@@ -2763,6 +2801,86 @@ fn inherited_writable_roots_resolve_against_contributing_file_or_fail_closed() {
     assert_eq!(
         lab.facts("codex-inherited").permission_posture,
         PermissionPosture::Unknown
+    );
+}
+
+#[test]
+fn writable_roots_resolve_symlink_dotdot_lexically() {
+    let lab = Lab::new();
+    lab.inventory();
+    let target_parent = lab.root.join("writable-target-parent");
+    let target = target_parent.join("target");
+    fs::create_dir_all(&target).unwrap();
+
+    let home = write_codex_home(&lab, None);
+    std::os::unix::fs::symlink(&target, home.join("alias")).unwrap();
+    let config = complete_workspace_config()
+        .replace("writable_roots = []", "writable_roots = [\"alias/..\"]");
+    fs::write(home.join("config.toml"), config).unwrap();
+    inherited_codex(&lab, &home);
+    let facts = lab.facts("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+    let lexical_inherited = digest_strings(&[home.to_string_lossy().into_owned()]);
+    let physical = digest_strings(&[fs::canonicalize(home.join("alias/.."))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()]);
+    assert_ne!(lexical_inherited, physical);
+    assert!(
+        facts.effective_permission.contains(&lexical_inherited),
+        "{} missing {lexical_inherited}",
+        facts.effective_permission
+    );
+    assert!(
+        !facts.effective_permission.contains(&physical),
+        "{} unexpectedly contains {physical}",
+        facts.effective_permission
+    );
+
+    let physical_cwd = lab.root.join("cwd");
+    std::os::unix::fs::symlink(&target, physical_cwd.join("cli-alias")).unwrap();
+    let launch_alias = lab.root.join("writable-launch-alias");
+    std::os::unix::fs::symlink(&physical_cwd, &launch_alias).unwrap();
+    let argv = vec![
+        lab.bin("codex"),
+        "--no-daemon".into(),
+        "-s".into(),
+        "workspace-write".into(),
+        "-a".into(),
+        "never".into(),
+        "-c".into(),
+        "approvals_reviewer=\"user\"".into(),
+        "-c".into(),
+        "web_search=\"disabled\"".into(),
+        "-c".into(),
+        "sandbox_workspace_write.network_access=false".into(),
+        "-c".into(),
+        "sandbox_workspace_write.writable_roots=[\"cli-alias/..\"]".into(),
+        "-c".into(),
+        "sandbox_workspace_write.exclude_tmpdir_env_var=false".into(),
+        "-c".into(),
+        "sandbox_workspace_write.exclude_slash_tmp=false".into(),
+    ];
+    let cli =
+        template::inspect_argv_with_cwd("argv", "rev", "launch", &argv, None, Some(&launch_alias))
+            .unwrap();
+    assert_eq!(cli.permission_posture, PermissionPosture::Requested);
+    let lexical_cli = digest_strings(&[physical_cwd.to_string_lossy().into_owned()]);
+    let launch_spelling = digest_strings(&[launch_alias.to_string_lossy().into_owned()]);
+    assert!(
+        cli.effective_permission.contains(&lexical_cli),
+        "{} missing {lexical_cli}",
+        cli.effective_permission
+    );
+    assert!(
+        !cli.effective_permission.contains(&physical),
+        "{} unexpectedly contains {physical}",
+        cli.effective_permission
+    );
+    assert!(
+        !cli.effective_permission.contains(&launch_spelling),
+        "{} unexpectedly contains {launch_spelling}",
+        cli.effective_permission
     );
 }
 
@@ -4114,6 +4232,80 @@ fn cli_fixed_without_applicable_grant_skips_missing_optional_capture() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn codex_symlinked_worktree_admin_directory_rejects_decorated_spellings() {
+    for suffix in ["", "/", "/.", "///."] {
+        let lab = Lab::new();
+        lab.inventory();
+        let main = lab.root.join("decorated-main");
+        let linked = lab.root.join("decorated-linked");
+        fs::create_dir_all(&main).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&main)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .args(["worktree", "add", "--quiet", "-b", "decorated-wt"])
+            .arg(&linked)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+        let raw_gitdir = PathBuf::from(pointer.strip_prefix("gitdir:").unwrap().trim());
+        let alias = lab.root.join("decorated-admin-alias");
+        std::os::unix::fs::symlink(&raw_gitdir, &alias).unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}{suffix}\n", alias.display()),
+        )
+        .unwrap();
+        write_read_only_layer_config(&linked);
+        let home = write_codex_home(&lab, Some(&danger_home_trusting(&main)));
+        inherited_codex(&lab, &home);
+        let facts = inspect_at(&lab, "codex-inherited", &linked);
+        assert_eq!(
+            facts.permission_posture,
+            PermissionPosture::Unknown,
+            "suffix={suffix:?}: {}",
+            facts.effective_permission
+        );
+        let output = select_inherited_boundary(&lab, &linked, &facts);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "suffix={suffix:?}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("technical-boundary-unknown:read-only-fs"),
+            "suffix={suffix:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }
 
 #[test]

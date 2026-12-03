@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::digest;
 
@@ -109,8 +109,17 @@ fn read_regular_no_follow(path: &Path) -> Result<Option<Vec<u8>>, CodexConfigErr
     read_regular_with_flags(path, true)
 }
 
+fn terminal_entry_path(path: &Path) -> PathBuf {
+    let mut terminal = PathBuf::new();
+    for component in path.components() {
+        terminal.push(component.as_os_str());
+    }
+    terminal
+}
+
 fn regular_metadata(path: &Path) -> Result<(), CodexConfigError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| CodexConfigError::Invalid)?;
+    let metadata = std::fs::symlink_metadata(terminal_entry_path(path))
+        .map_err(|_| CodexConfigError::Invalid)?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
         return Err(CodexConfigError::Invalid);
     }
@@ -118,7 +127,8 @@ fn regular_metadata(path: &Path) -> Result<(), CodexConfigError> {
 }
 
 fn directory_metadata(path: &Path) -> Result<(), CodexConfigError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| CodexConfigError::Invalid)?;
+    let metadata = std::fs::symlink_metadata(terminal_entry_path(path))
+        .map_err(|_| CodexConfigError::Invalid)?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
         return Err(CodexConfigError::Invalid);
     }
@@ -140,31 +150,27 @@ fn resolve_writable_root(raw: &str, base_dir: &Path) -> Option<String> {
     } else {
         base_dir.join(path)
     };
-    let canonical = canonicalize_allow_missing(&path)?;
-    canonical
+    let normalized = normalize_lexically(&path);
+    normalized
         .is_absolute()
-        .then(|| canonical.to_string_lossy().into_owned())
+        .then(|| normalized.to_string_lossy().into_owned())
 }
 
-fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return Some(canonical);
-    }
-    let mut missing = Vec::new();
-    let mut cursor = path.to_path_buf();
-    while let Some(name) = cursor.file_name().map(std::ffi::OsStr::to_os_string) {
-        missing.push(name);
-        if !cursor.pop() {
-            return None;
-        }
-        if let Ok(mut canonical) = std::fs::canonicalize(&cursor) {
-            for component in missing.iter().rev() {
-                canonical.push(component);
+pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
             }
-            return Some(canonical);
+            _ => normalized.push(component.as_os_str()),
         }
     }
-    None
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
 }
 
 fn digest_strings(values: &[String]) -> String {
@@ -412,6 +418,7 @@ fn rule_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, CodexConfigError> {
 struct ProjectDiscovery {
     root: PathBuf,
     repository_root: Option<PathBuf>,
+    repository_root_alias: Option<PathBuf>,
 }
 
 fn gitdir_pointer_value(path: &Path, base: &Path) -> Result<PathBuf, CodexConfigError> {
@@ -437,7 +444,10 @@ fn gitdir_pointer_value(path: &Path, base: &Path) -> Result<PathBuf, CodexConfig
     })
 }
 
-fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, CodexConfigError> {
+fn linked_repository_root(
+    marker_dir: &Path,
+    pointer: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), CodexConfigError> {
     regular_metadata(pointer)?;
     let raw_gitdir = gitdir_pointer_value(pointer, marker_dir)?;
     let gitdir = canonicalize_directory_rejecting_leaf_symlink(&raw_gitdir)?;
@@ -501,9 +511,27 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
         .and_then(Path::parent)
         .ok_or(CodexConfigError::Invalid)?
         .to_path_buf();
+    validate_main_checkout(&main_root, &common)?;
+    let original_main_root = raw_gitdir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent);
+    let original_main_root = original_main_root.and_then(|root| {
+        (root != main_root)
+            .then(|| {
+                validate_main_checkout(root, &common)
+                    .ok()
+                    .map(|_| root.to_path_buf())
+            })
+            .flatten()
+    });
+    Ok((main_root, original_main_root))
+}
+
+fn validate_main_checkout(main_root: &Path, common: &Path) -> Result<(), CodexConfigError> {
     let main_marker = main_root.join(".git");
-    let main_metadata =
-        std::fs::symlink_metadata(&main_marker).map_err(|_| CodexConfigError::Invalid)?;
+    let main_metadata = std::fs::symlink_metadata(terminal_entry_path(&main_marker))
+        .map_err(|_| CodexConfigError::Invalid)?;
     if main_metadata.file_type().is_symlink() {
         return Err(CodexConfigError::Invalid);
     }
@@ -514,7 +542,7 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
             return Err(CodexConfigError::Invalid);
         }
     } else if main_metadata.file_type().is_file() {
-        let main_git_dir = gitdir_pointer_value(&main_marker, &main_root)?;
+        let main_git_dir = gitdir_pointer_value(&main_marker, main_root)?;
         let main_git_dir = canonicalize_directory_rejecting_leaf_symlink(&main_git_dir)?;
         if main_git_dir != common {
             return Err(CodexConfigError::Invalid);
@@ -522,13 +550,13 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     } else {
         return Err(CodexConfigError::Invalid);
     }
-    Ok(main_root)
+    Ok(())
 }
 
 fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
     for ancestor in cwd.ancestors() {
         let marker = ancestor.join(".git");
-        let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
+        let Ok(metadata) = std::fs::symlink_metadata(terminal_entry_path(&marker)) else {
             continue;
         };
         if metadata.file_type().is_symlink() {
@@ -539,14 +567,18 @@ fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
                 return Ok(ProjectDiscovery {
                     root: ancestor.to_path_buf(),
                     repository_root: None,
+                    repository_root_alias: None,
                 });
             }
             continue;
         }
         if metadata.is_file() {
+            let (repository_root, repository_root_alias) =
+                linked_repository_root(ancestor, &marker)?;
             return Ok(ProjectDiscovery {
                 root: ancestor.to_path_buf(),
-                repository_root: Some(linked_repository_root(ancestor, &marker)?),
+                repository_root: Some(repository_root),
+                repository_root_alias,
             });
         }
         return Err(CodexConfigError::Invalid);
@@ -554,6 +586,7 @@ fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
     Ok(ProjectDiscovery {
         root: cwd.to_path_buf(),
         repository_root: None,
+        repository_root_alias: None,
     })
 }
 
@@ -626,6 +659,9 @@ fn project_trust<'a>(
     keys.extend(normalized_project_trust_keys(&discovery.root));
     if let Some(repository_root) = &discovery.repository_root {
         keys.extend(normalized_project_trust_keys(repository_root));
+    }
+    if let Some(alias) = &discovery.repository_root_alias {
+        keys.extend(normalized_project_trust_keys(alias));
     }
     let mut seen = BTreeSet::new();
     keys.iter()
@@ -892,6 +928,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::canonicalize(root).unwrap()
+    }
+
+    #[test]
+    fn terminal_entry_spelling_preserves_parent_traversal() {
+        assert_eq!(terminal_entry_path(Path::new("foo")), Path::new("foo"));
+        assert_eq!(terminal_entry_path(Path::new("foo/")), Path::new("foo"));
+        assert_eq!(terminal_entry_path(Path::new("foo/.")), Path::new("foo"));
+        assert_eq!(terminal_entry_path(Path::new("foo///.")), Path::new("foo"));
+        assert_eq!(
+            terminal_entry_path(Path::new("foo/../.")),
+            Path::new("foo").join("..")
+        );
+        assert_eq!(
+            terminal_entry_path(Path::new("foo/../..")),
+            Path::new("foo").join("..").join("..")
+        );
+    }
+
+    #[test]
+    fn lexical_normalization_resolves_parent_components_without_filesystem() {
+        assert_eq!(
+            normalize_lexically(Path::new("/a/b/../c")),
+            Path::new("/a/c")
+        );
+        assert_eq!(
+            normalize_lexically(Path::new("/a/../../c")),
+            Path::new("/c")
+        );
+        assert_eq!(normalize_lexically(Path::new("/../a")), Path::new("/a"));
     }
 
     #[test]
