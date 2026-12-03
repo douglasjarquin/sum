@@ -685,6 +685,24 @@ fn ambient_git_repository_environment_never_selects_or_hides_the_target_worktree
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(state(&result), "available");
+
+    let nested = linked.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let output = lab.discover_output_with_env(
+        &["--target", nested.to_str().unwrap()],
+        &[(
+            "GIT_CEILING_DIRECTORIES",
+            linked.to_string_lossy().into_owned(),
+        )],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state(&result), "available");
 }
 
 #[test]

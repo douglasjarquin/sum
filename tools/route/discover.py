@@ -9,6 +9,7 @@ import os
 from decimal import Decimal
 from pathlib import Path
 import re
+import selectors
 import signal
 import stat
 import subprocess
@@ -42,6 +43,8 @@ GIT_REPOSITORY_ENVIRONMENT = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_PREFIX",
     "GIT_SUPER_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
 )
 JSON_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?\Z")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -242,6 +245,18 @@ def emit_result(result):
     print(output.decode("utf-8"))
 
 
+def kill_process_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+
+
 def run_bounded(command, timeout_ms):
     started = time.monotonic()
     try:
@@ -261,25 +276,69 @@ def run_bounded(command, timeout_ms):
             "elapsed_ms": int((time.monotonic() - started) * 1000),
             "output_limited": False,
         }
+
+    deadline = started + timeout_ms / 1000.0
+    stdout = bytearray()
+    stderr = bytearray()
     output_limited = False
     timed_out = False
+    selector = selectors.DefaultSelector()
+    streams = ((process.stdout, stdout), (process.stderr, stderr))
     try:
-        stdout, stderr = process.communicate(timeout=timeout_ms / 1000.0)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        stdout, stderr = process.communicate()
-    stdout = bytearray(stdout)
-    stderr = bytearray(stderr)
-    if len(stdout) > MAX_CONTRACT_BYTES:
-        stdout = stdout[:MAX_CONTRACT_BYTES]
-        output_limited = True
-    if len(stderr) > MAX_CONTRACT_BYTES:
-        stderr = stderr[:MAX_CONTRACT_BYTES]
-        output_limited = True
+        for stream, _buffer in streams:
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream.fileno(), selectors.EVENT_READ, stream)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                kill_process_group(process)
+                break
+            events = selector.select(remaining)
+            if not events:
+                timed_out = True
+                kill_process_group(process)
+                break
+            for key, _mask in events:
+                stream = key.data
+                buffer = stdout if stream is process.stdout else stderr
+                allowance = MAX_CONTRACT_BYTES + 1 - len(buffer)
+                if allowance <= 0:
+                    output_limited = True
+                    continue
+                try:
+                    chunk = os.read(key.fd, min(65536, allowance))
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    buffer.extend(chunk)
+                    if len(buffer) > MAX_CONTRACT_BYTES:
+                        output_limited = True
+                else:
+                    try:
+                        selector.unregister(key.fd)
+                    except KeyError:
+                        pass
+            if output_limited:
+                kill_process_group(process)
+                break
+
+        if not timed_out and not output_limited:
+            remaining = deadline - time.monotonic()
+            try:
+                process.wait(timeout=max(remaining, 0))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_process_group(process)
+        if timed_out or output_limited:
+            process.wait()
+    finally:
+        selector.close()
+
+    stdout = stdout[:MAX_CONTRACT_BYTES]
+    stderr = stderr[:MAX_CONTRACT_BYTES]
     return {
         "timed_out": timed_out,
         "exit_code": process.returncode,
@@ -545,13 +604,13 @@ def probe(args):
         result["state"] = "timed-out"
         result["diagnostics"] = ["contract-probe-timed-out"]
         return result, artifact, checkout
-    if completed["exit_code"] != 0:
-        result["state"] = "failed"
-        result["diagnostics"] = ["contract-probe-nonzero-exit"]
-        return result, artifact, checkout
     if completed["output_limited"] or len(completed["stdout"]) > MAX_CONTRACT_BYTES:
         result["state"] = "malformed-output"
         result["diagnostics"] = ["contract-output-oversized"]
+        return result, artifact, checkout
+    if completed["exit_code"] != 0:
+        result["state"] = "failed"
+        result["diagnostics"] = ["contract-probe-nonzero-exit"]
         return result, artifact, checkout
     try:
         contract = parse_json(completed["stdout"])
