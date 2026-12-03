@@ -1,0 +1,1 @@
+{"schema_version":"v2","outcome":"unavailable","observations":[],"diagnostics":[{"category":"future_provider_hint","origin":"provider","scope":"collection","provider":"codex","profile":"default","message":"future diagnostic category","future_optional_field":"consumer must ignore me too"}],"future_envelope_field":"consumer must ignore me"}

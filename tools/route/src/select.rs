@@ -3,13 +3,17 @@
 //! `decide` only reads its inputs. Explain and select share it, so a preview and a
 //! committed selection agree whenever the inspected inputs are unchanged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::digest;
-use crate::policy::{Facts, Fallback, Helpers, Policy, Quota, QuotaUse, UnknownQuota};
+use crate::policy::{
+    Facts, Fallback, Helpers, PaidSpend, Policy, Quota, QuotaUse, SavedResetCapability,
+    SavedResetSpend, SpendAuthorization, SpendEnforcement, UnknownQuota,
+};
+use crate::remainder::{self, AllowanceAssessment, AllowanceStatus, EvidenceSet};
 use crate::template::{self, LaunchFacts};
 
 pub const DECISION_SCHEMA: &str = "sum-route-decision-v1";
@@ -35,6 +39,12 @@ pub struct Inputs<'a> {
     pub policy: Option<(&'a Policy, String)>,
     pub helpers: Option<&'a Helpers>,
     pub facts: Option<(&'a Facts, String)>,
+    /// Pre-captured or freshly collected Remainder evidence. This optional input
+    /// supersedes coarse quota facts for allowance ranking when present.
+    pub remainder: Option<&'a EvidenceSet>,
+    /// Frozen pre-quota template inspections used for both live collection and
+    /// final assessment when automatic selection collected or consumed evidence.
+    pub prequota: Option<&'a PrequotaInspection>,
     pub templates_dir: &'a Path,
     /// Machine whose templates and executable search path were inspected.
     /// A named remote machine is never treated as locally verified.
@@ -57,7 +67,7 @@ pub enum Source {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     pub schema: String,
     pub role: String,
@@ -93,13 +103,40 @@ pub struct Decision {
     pub candidates: Vec<CandidateResult>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandidateResult {
     pub template: String,
     pub preference: usize,
     pub eligible: bool,
     pub quota: Quota,
+    #[serde(default)]
+    pub allowance: Option<AllowanceAssessment>,
+    #[serde(default)]
+    pub spend: Option<SpendDecision>,
     pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendDecision {
+    pub route: SpendRoute,
+    pub included_preferred: bool,
+    pub paid_authorization: SpendAuthorization,
+    pub paid_enforcement: SpendEnforcement,
+    pub paid_estimate: Option<crate::policy::SpendEstimate>,
+    pub saved_reset_capability: SavedResetCapability,
+    pub saved_reset_authorization: SpendAuthorization,
+    /// Non-dispatchable spend work that must be completed before launch.
+    #[serde(default)]
+    pub pending_action: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpendRoute {
+    IncludedAllowance,
+    Paid,
+    SavedReset,
+    None,
 }
 
 impl Decision {
@@ -182,6 +219,91 @@ pub fn decide(request: &Request, inputs: &Inputs) -> Decision {
         }
     }
     by_policy(request, inputs)
+}
+
+/// Frozen template inspections and the pre-quota-approved live collection set.
+pub struct PrequotaInspection {
+    pub launches: BTreeMap<String, Result<LaunchFacts, template::TemplateError>>,
+    pub live_templates: BTreeSet<String>,
+}
+
+/// Inspect every policy template once and determine which approved candidates
+/// may collect live allowance evidence. Quota state is deliberately excluded;
+/// `fallback: none` never permits later preferences into the live set.
+pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaInspection> {
+    let mut effective = request.clone();
+    if effective.machine.is_none() {
+        effective.machine = inputs.inspected_machine.map(str::to_string);
+    }
+    let request = &effective;
+    if !machine_verified(request, inputs) {
+        return None;
+    }
+    let (policy, _) = inputs.policy.as_ref()?;
+    let rule = policy.roles.get(&request.role)?;
+    let floor = rule.min_quality.max(request.min_quality.unwrap_or(0));
+    let required: BTreeSet<&String> = rule.require.iter().chain(&request.require).collect();
+    let mut launches = BTreeMap::new();
+    let mut live_templates = BTreeSet::new();
+    for (index, name) in rule.preference.iter().enumerate() {
+        let launch = template::load(inputs.templates_dir, name)
+            .and_then(|template| template::inspect(&template));
+        let Some(candidate) = policy.templates.get(name) else {
+            launches.insert(name.clone(), launch);
+            continue;
+        };
+        if let Ok(facts) = &launch {
+            let approved = &candidate.approved;
+            let approved_launch = facts
+                .executable
+                .as_ref()
+                .is_some_and(|executable| *executable == approved.executable)
+                && facts.env_wrapper == approved.env_wrapper
+                && facts.permission == approved.permission
+                && approved.launch_digest == facts.launch_digest;
+            let capabilities = required
+                .iter()
+                .all(|capability| candidate.capabilities.contains(*capability))
+                && candidate.quality >= floor;
+            let unrestricted = restricted(&candidate.machines, &request.machine, "machine")
+                .is_none()
+                && restricted(&candidate.projects, &request.project, "project").is_none()
+                && restricted(&candidate.contexts, &request.context, "context").is_none();
+            let observed = inputs
+                .facts
+                .as_ref()
+                .and_then(|(facts, _)| facts.templates.get(name))
+                .cloned()
+                .unwrap_or_default();
+            let concurrency = match candidate.max_concurrent {
+                None => true,
+                Some(0) => false,
+                Some(limit) => observed.active.is_some_and(|active| active < limit),
+            };
+            let foreign_provider = candidate
+                .allowance
+                .as_ref()
+                .and_then(|allowance| allowance.provider.as_deref())
+                .is_some_and(|provider| provider != facts.harness);
+            let fallback_permitted = rule.fallback != crate::policy::Fallback::None || index == 0;
+            if fallback_permitted
+                && launch_problems(facts).is_empty()
+                && !permission_unverifiable(facts)
+                && approved_launch
+                && capabilities
+                && unrestricted
+                && concurrency
+                && !foreign_provider
+            {
+                live_templates.insert(name.clone());
+            }
+        }
+        launches.insert(name.clone(), launch);
+    }
+    Some(PrequotaInspection {
+        launches,
+        live_templates,
+    })
 }
 
 fn observe_template(decision: &mut Decision, facts: &LaunchFacts) {
@@ -305,6 +427,23 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             .observations
             .push(format!("facts@{}", digest::short(facts_revision)));
     }
+    if let Some(evidence) = inputs.remainder {
+        for observation in &evidence.observations {
+            decision.observations.push(format!(
+                "remainder:{}:{}:{}:{}",
+                observation.provider,
+                observation.outcome,
+                observation.freshness,
+                observation.account.binding
+            ));
+        }
+        if !evidence.diagnostics.is_empty() {
+            decision.observations.push(format!(
+                "remainder-diagnostics:{}",
+                evidence.diagnostics.len()
+            ));
+        }
+    }
     let floor = rule.min_quality.max(request.min_quality.unwrap_or(0));
     let required: BTreeSet<&String> = rule.require.iter().chain(&request.require).collect();
     decision.effective_require = required
@@ -321,6 +460,8 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 preference: index + 1,
                 eligible: false,
                 quota: Quota::Unknown,
+                allowance: None,
+                spend: None,
                 reasons: vec!["policy-template-missing".into()],
             });
             return decision.refuse(&["policy-invalid"]);
@@ -333,7 +474,13 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             .unwrap_or_default();
         let mut reasons = Vec::new();
 
-        let launch = template::load(inputs.templates_dir, name).and_then(|t| template::inspect(&t));
+        let launch = inputs
+            .prequota
+            .and_then(|prequota| prequota.launches.get(name))
+            .cloned()
+            .unwrap_or_else(|| {
+                template::load(inputs.templates_dir, name).and_then(|t| template::inspect(&t))
+            });
         match &launch {
             Err(err) => reasons.push(err.code().to_string()),
             Ok(facts) => {
@@ -364,6 +511,15 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 }
             }
         }
+        if let Ok(facts) = &launch
+            && candidate
+                .allowance
+                .as_ref()
+                .and_then(|allowance| allowance.provider.as_deref())
+                .is_some_and(|provider| provider != facts.harness)
+        {
+            reasons.push("allowance-provider-foreign".into());
+        }
         for capability in &required {
             if !candidate.capabilities.contains(*capability) {
                 reasons.push(format!("capability-missing:{capability}"));
@@ -383,12 +539,130 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 _ => {}
             }
         }
-        match observed.quota {
-            Quota::Exhausted => reasons.push("quota-exhausted".into()),
-            Quota::Unknown if rule.unknown_quota == UnknownQuota::Deny => {
-                reasons.push("quota-unknown-denied".into());
+        let harness = launch
+            .as_ref()
+            .ok()
+            .map(|facts| facts.harness.clone())
+            .unwrap_or_else(|| name.clone());
+        let allowance_assessment = inputs.remainder.map(|evidence| {
+            let facts = launch.as_ref().ok();
+            let mut env_keys: Vec<String> =
+                facts.map_or_else(Vec::new, |facts| facts.env_keys.clone());
+            if let Some(facts) = facts {
+                for (key, value) in &facts.env_overrides {
+                    if value.is_none() && !env_keys.contains(key) {
+                        env_keys.push(key.clone());
+                    }
+                }
             }
-            _ => {}
+            let profile = facts.and_then(|facts| facts.credential_profile.as_deref());
+            let context = facts.map(|facts| {
+                remainder::collection_context_id(
+                    &harness,
+                    profile.unwrap_or("default"),
+                    &facts.env_overrides,
+                )
+            });
+            let empty = remainder::EvidenceSet::default();
+            let selector_paths_absolute = facts.is_some_and(|facts| {
+                remainder::credential_paths_absolute(&harness, &facts.env_overrides)
+            });
+            // Captured ambient evidence is authorized only for the exact launch
+            // credential selectors. A relative inherited path is unresolved in
+            // the same way for file evidence as it is for live collection.
+            let evidence = if selector_paths_absolute {
+                evidence
+            } else {
+                &empty
+            };
+            remainder::assess_for_launch(
+                evidence,
+                &harness,
+                candidate.allowance.as_ref(),
+                &request.role,
+                &decision.effective_require,
+                (&env_keys, profile, context.as_deref()),
+            )
+        });
+        let mut effective_quota = observed.quota;
+        if let Some(assessment) = &allowance_assessment {
+            effective_quota = match (assessment.status, assessment.value) {
+                _ if assessment.current_zero => Quota::Exhausted,
+                (
+                    AllowanceStatus::Fresh
+                    | AllowanceStatus::FreshHistoricalBinding
+                    | AllowanceStatus::Partial,
+                    remainder::AllowanceValue::Zero,
+                ) => Quota::Exhausted,
+                (
+                    AllowanceStatus::Fresh
+                    | AllowanceStatus::FreshHistoricalBinding
+                    | AllowanceStatus::Partial,
+                    remainder::AllowanceValue::Defined | remainder::AllowanceValue::Unlimited,
+                ) => Quota::Available,
+                _ => Quota::Unknown,
+            };
+        }
+        let spend = Some(spend_decision(
+            effective_quota,
+            allowance_assessment.as_ref(),
+            candidate.spend.prefer_included,
+            &candidate.spend.paid,
+            &candidate.spend.saved_reset,
+        ));
+        let spend_route = spend.as_ref().expect("spend decision").route;
+        let alternate_spend = matches!(spend_route, SpendRoute::Paid | SpendRoute::SavedReset);
+        if let Some(assessment) = &allowance_assessment {
+            if assessment.reserve_blocked && !alternate_spend {
+                reasons.push("allowance-reserve-blocked".into());
+            }
+            match (assessment.status, assessment.value) {
+                _ if assessment.current_zero && !alternate_spend => {
+                    reasons.push("allowance-zero".into())
+                }
+                (
+                    AllowanceStatus::Fresh
+                    | AllowanceStatus::FreshHistoricalBinding
+                    | AllowanceStatus::Partial,
+                    remainder::AllowanceValue::Zero,
+                ) if !alternate_spend => reasons.push("allowance-zero".into()),
+                (AllowanceStatus::Stale, _)
+                    if rule.unknown_quota == UnknownQuota::Deny && !alternate_spend =>
+                {
+                    reasons.push("allowance-stale-denied".into());
+                }
+                (AllowanceStatus::Unavailable, _)
+                    if rule.unknown_quota == UnknownQuota::Deny && !alternate_spend =>
+                {
+                    reasons.push("allowance-unavailable-denied".into());
+                }
+                (AllowanceStatus::Unknown, _)
+                    if rule.unknown_quota == UnknownQuota::Deny && !alternate_spend =>
+                {
+                    reasons.push("allowance-unknown-denied".into());
+                }
+                _ => {}
+            }
+        } else {
+            match effective_quota {
+                Quota::Exhausted if !alternate_spend => reasons.push("quota-exhausted".into()),
+                Quota::Unknown if rule.unknown_quota == UnknownQuota::Deny && !alternate_spend => {
+                    reasons.push("quota-unknown-denied".into());
+                }
+                _ => {}
+            }
+        }
+        if effective_quota == Quota::Unknown
+            && rule.unknown_quota == UnknownQuota::Deny
+            && !alternate_spend
+            && !reasons
+                .iter()
+                .any(|reason| reason.ends_with("-unknown-denied"))
+        {
+            reasons.push("quota-unknown-denied".into());
+        }
+        if matches!(spend_route, SpendRoute::SavedReset) {
+            reasons.push("saved-reset-redemption-pending".into());
         }
         if let Some(reference) = &observed.reference {
             decision
@@ -399,7 +673,9 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             template: name.clone(),
             preference: index + 1,
             eligible: reasons.is_empty(),
-            quota: observed.quota,
+            quota: effective_quota,
+            allowance: allowance_assessment.clone(),
+            spend,
             reasons,
         });
         launches.push(launch.ok());
@@ -432,7 +708,90 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                         .is_some_and(|machines| machines.contains(machine))
             })
     };
-    eligible.sort_by_key(|&i| (tier(decision.candidates[i].quota), !preferred(i), i));
+    let allowance_rank =
+        |candidate: &CandidateResult| {
+            let mut allowance = candidate
+                .allowance
+                .as_ref()
+                .map(remainder::rank_key)
+                .unwrap_or((9, 9, String::new(), String::new(), 9, 9));
+            let blocked_with_alternate = candidate
+                .allowance
+                .as_ref()
+                .is_some_and(|assessment| assessment.reserve_blocked)
+                && candidate.spend.as_ref().is_some_and(|spend| {
+                    matches!(spend.route, SpendRoute::Paid | SpendRoute::SavedReset)
+                });
+            if candidate.spend.as_ref().is_some_and(|spend| {
+                matches!(spend.route, SpendRoute::Paid | SpendRoute::SavedReset)
+            }) && (allowance.1 >= 3
+                || blocked_with_alternate
+                || !matches!(allowance.0, 0 | 1)
+                || matches!(
+                    candidate.allowance.as_ref().map(|a| a.value),
+                    Some(remainder::AllowanceValue::Zero)
+                ))
+            {
+                allowance = (2, 1, String::new(), String::new(), 0, 1_000_000_000);
+            }
+            allowance
+        };
+    let remainder_ranking = inputs.remainder.is_some() && rule.quota != QuotaUse::Ignore;
+    let pre_hint_rank = |i: usize| {
+        if remainder_ranking {
+            let allowance = allowance_rank(&decision.candidates[i]);
+            (allowance.0, allowance.1)
+        } else {
+            (tier(decision.candidates[i].quota), 0)
+        }
+    };
+    if remainder_ranking {
+        // Numeric constraint details are meaningful only inside one unit. When
+        // eligible evidence mixes units or incomparable pools, explicit caller
+        // preference and configured preference are the only safe tie-breaks.
+        let units: BTreeSet<_> = eligible
+            .iter()
+            .filter_map(|&i| {
+                decision.candidates[i]
+                    .allowance
+                    .as_ref()
+                    .and_then(|assessment| assessment.unit.clone())
+            })
+            .collect();
+        let comparable_units = units.len() <= 1;
+        eligible.sort_by_key(|&i| {
+            let candidate = &decision.candidates[i];
+            let allowance = allowance_rank(candidate);
+            let pre_hint = pre_hint_rank(i);
+            if !comparable_units {
+                (
+                    pre_hint.0,
+                    pre_hint.1,
+                    !preferred(i),
+                    String::new(),
+                    String::new(),
+                    0,
+                    1_000_000_000,
+                    tier(candidate.quota),
+                    i,
+                )
+            } else {
+                (
+                    pre_hint.0,
+                    pre_hint.1,
+                    !preferred(i),
+                    allowance.2,
+                    allowance.3,
+                    allowance.4,
+                    allowance.5,
+                    tier(candidate.quota),
+                    i,
+                )
+            }
+        });
+    } else {
+        eligible.sort_by_key(|&i| (pre_hint_rank(i).0, !preferred(i), i));
+    }
     let Some(&winner) = eligible.first() else {
         return decision.refuse(&["no-eligible-candidate"]);
     };
@@ -443,21 +802,34 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
         format!("preference-{}", chosen.preference),
     ];
     if winner > 0 {
-        reasons.push(
-            if preferred(winner)
-                && decision.candidates[..winner]
-                    .iter()
-                    .any(|c| c.eligible && tier(c.quota) == tier(chosen.quota))
-            {
-                "caller-preference".to_string()
-            } else if decision.candidates[..winner].iter().any(|c| c.eligible) {
-                "headroom".to_string()
-            } else {
-                "fallback".to_string()
-            },
-        );
+        let hint_decided = preferred(winner) && {
+            let winner_pre_hint = pre_hint_rank(winner);
+            (0..winner)
+                .any(|i| decision.candidates[i].eligible && pre_hint_rank(i) == winner_pre_hint)
+        };
+        reasons.push(if hint_decided {
+            "caller-preference".to_string()
+        } else if decision.candidates[..winner].iter().any(|c| c.eligible) {
+            "headroom".to_string()
+        } else {
+            "fallback".to_string()
+        });
     }
     reasons.push(format!("quota-{}", quota_label(chosen.quota)));
+    if let Some(assessment) = &chosen.allowance {
+        reasons.push(format!(
+            "allowance-{}",
+            remainder::status_label(assessment.status)
+        ));
+        if assessment.reserve_blocked {
+            reasons.push("allowance-reserved".into());
+        }
+    }
+    if let Some(spend) = &chosen.spend
+        && matches!(spend.route, SpendRoute::Paid | SpendRoute::SavedReset)
+    {
+        reasons.push(format!("spend-{}", spend_route_label(spend.route)));
+    }
     decision.template = Some(chosen.template.clone());
     let facts = launches[winner]
         .clone()
@@ -467,6 +839,62 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
     decision.reasons = reasons;
     decision.outcome = Outcome::Selected;
     decision
+}
+
+fn spend_decision(
+    quota: Quota,
+    allowance: Option<&AllowanceAssessment>,
+    prefer_included: bool,
+    paid: &PaidSpend,
+    saved_reset: &SavedResetSpend,
+) -> SpendDecision {
+    let included_usable = match allowance {
+        Some(assessment) => {
+            matches!(
+                assessment.status,
+                AllowanceStatus::Fresh
+                    | AllowanceStatus::FreshHistoricalBinding
+                    | AllowanceStatus::Partial
+            ) && matches!(
+                assessment.value,
+                remainder::AllowanceValue::Defined | remainder::AllowanceValue::Unlimited
+            ) && !assessment.reserve_blocked
+        }
+        None => quota != Quota::Exhausted,
+    };
+    let route = if prefer_included && included_usable {
+        SpendRoute::IncludedAllowance
+    } else if paid.authorization == SpendAuthorization::Standing {
+        SpendRoute::Paid
+    } else if saved_reset.capability == SavedResetCapability::Supported
+        && saved_reset.authorization == SpendAuthorization::Standing
+    {
+        SpendRoute::SavedReset
+    } else if included_usable {
+        SpendRoute::IncludedAllowance
+    } else {
+        SpendRoute::None
+    };
+    SpendDecision {
+        route,
+        included_preferred: prefer_included,
+        paid_authorization: paid.authorization,
+        paid_enforcement: paid.enforcement,
+        paid_estimate: paid.estimate.clone(),
+        saved_reset_capability: saved_reset.capability,
+        saved_reset_authorization: saved_reset.authorization,
+        pending_action: (route == SpendRoute::SavedReset)
+            .then(|| "saved-reset-redemption-required".to_string()),
+    }
+}
+
+fn spend_route_label(route: SpendRoute) -> &'static str {
+    match route {
+        SpendRoute::IncludedAllowance => "included-allowance",
+        SpendRoute::Paid => "paid",
+        SpendRoute::SavedReset => "saved-reset",
+        SpendRoute::None => "none",
+    }
 }
 
 /// Whether the launch leaves any part of the effective permission posture to
@@ -671,6 +1099,38 @@ pub fn render(decision: &Decision) -> String {
             c.template,
             quota_label(c.quota)
         ));
+        if let Some(allowance) = &c.allowance {
+            out.push_str(&format!(
+                "     allowance {} ({}) windows {} pool {} applicability {}\n",
+                remainder::status_label(allowance.status),
+                allowance.account_binding,
+                if allowance.windows.is_empty() {
+                    "none".into()
+                } else {
+                    allowance.windows.join("+")
+                },
+                allowance.pool_key.as_deref().unwrap_or("none"),
+                allowance.applicability,
+            ));
+        }
+        if let Some(spend) = &c.spend {
+            out.push_str(&format!(
+                "     spend {}: paid={}/{} saved-reset={}/{}\n",
+                spend_route_label(spend.route),
+                serde_json::to_string(&spend.paid_authorization)
+                    .expect("enum")
+                    .trim_matches('"'),
+                serde_json::to_string(&spend.paid_enforcement)
+                    .expect("enum")
+                    .trim_matches('"'),
+                serde_json::to_string(&spend.saved_reset_authorization)
+                    .expect("enum")
+                    .trim_matches('"'),
+                serde_json::to_string(&spend.saved_reset_capability)
+                    .expect("enum")
+                    .trim_matches('"'),
+            ));
+        }
     }
     out
 }

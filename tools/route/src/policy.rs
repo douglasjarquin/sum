@@ -10,6 +10,7 @@ use std::fmt;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::remainder::AllowancePolicy;
 use crate::template::valid_name;
 
 pub const POLICY_VERSION: u32 = 1;
@@ -39,6 +40,14 @@ pub struct Candidate {
     pub contexts: Option<BTreeSet<String>>,
     pub max_concurrent: Option<u32>,
     pub approved: Approval,
+    /// Optional Remainder applicability mapping. Without it the selector uses
+    /// the harness provider and conservative provider-included windows only.
+    #[serde(default)]
+    pub allowance: Option<AllowancePolicy>,
+    /// Standing spend decisions. These are explicit operator authorizations,
+    /// never inferred from balances or fast/slow product switches.
+    #[serde(default)]
+    pub spend: SpendPolicy,
 }
 
 /// Launch facts the operator approved. A template that drifts from them is ineligible.
@@ -91,6 +100,89 @@ pub enum UnknownQuota {
     Deny,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendPolicy {
+    /// Included allowance is the preferred route when it is usable.
+    #[serde(default = "default_true")]
+    pub prefer_included: bool,
+    #[serde(default)]
+    pub paid: PaidSpend,
+    #[serde(default)]
+    pub saved_reset: SavedResetSpend,
+}
+
+impl Default for SpendPolicy {
+    fn default() -> Self {
+        Self {
+            prefer_included: true,
+            paid: PaidSpend::default(),
+            saved_reset: SavedResetSpend::default(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaidSpend {
+    #[serde(default)]
+    pub authorization: SpendAuthorization,
+    /// Honest enforcement classification. Estimates are budgets for comparison,
+    /// never represented as hard provider caps.
+    #[serde(default)]
+    pub enforcement: SpendEnforcement,
+    #[serde(default)]
+    pub estimate: Option<SpendEstimate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendEstimate {
+    pub amount: f64,
+    pub unit: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedResetSpend {
+    #[serde(default)]
+    pub capability: SavedResetCapability,
+    #[serde(default)]
+    pub authorization: SpendAuthorization,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpendAuthorization {
+    #[default]
+    Denied,
+    Standing,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpendEnforcement {
+    #[serde(rename = "provider-enforced")]
+    ProviderEnforcedCap,
+    #[serde(rename = "estimate-only")]
+    EstimateOnly,
+    #[serde(rename = "none")]
+    #[default]
+    NoEnforceableCap,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SavedResetCapability {
+    #[default]
+    Unsupported,
+    Supported,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum QuotaUse {
@@ -136,6 +228,37 @@ impl Policy {
                 return Err(format!(
                     "routing policy: {name} approved.permission is empty"
                 ));
+            }
+            if let Some(allowance) = &candidate.allowance {
+                if allowance
+                    .provider
+                    .as_deref()
+                    .is_some_and(|provider| !matches!(provider, "codex" | "grok" | "devin"))
+                {
+                    return Err(format!(
+                        "routing policy: {name} allowance.provider is unsupported"
+                    ));
+                }
+                for value in [allowance.reserve_percent, allowance.reserve_amount]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !value.is_finite() || value < 0.0 {
+                        return Err(format!(
+                            "routing policy: {name} allowance reserve is invalid"
+                        ));
+                    }
+                }
+                if allowance.windows.iter().any(|window| window.is_empty()) {
+                    return Err(format!("routing policy: {name} allowance window is empty"));
+                }
+            }
+            if let Some(estimate) = &candidate.spend.paid.estimate
+                && (!estimate.amount.is_finite()
+                    || estimate.amount < 0.0
+                    || estimate.unit.is_empty())
+            {
+                return Err(format!("routing policy: {name} paid estimate is invalid"));
             }
             let digest = &candidate.approved.launch_digest;
             let hex = digest.strip_prefix("sha256:").unwrap_or("");

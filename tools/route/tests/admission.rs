@@ -1,0 +1,632 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-c")
+        .arg("commit.gpgsign=false")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+fn git_repo(path: &Path, commit: bool) {
+    fs::create_dir_all(path).unwrap();
+    assert!(
+        git_command()
+            .args(["init", "-q"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    if commit {
+        fs::write(path.join("tracked"), "x").unwrap();
+        assert!(
+            git_command()
+                .arg("-C")
+                .arg(path)
+                .args(["add", "tracked"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            git_command()
+                .arg("-C")
+                .arg(path)
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qm",
+                    "init"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+fn lab() -> (PathBuf, PathBuf) {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "admission-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let coordination = root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    git_repo(&root.join("checkout"), false);
+    (root, coordination)
+}
+
+fn run(args: &[String]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn run_bounded(args: &[String], milliseconds: u64) -> (i32, String, String) {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_end(&mut stdout)
+                .unwrap();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_end(&mut stderr)
+                .unwrap();
+            return (
+                status.code().unwrap(),
+                String::from_utf8(stdout).unwrap(),
+                String::from_utf8(stderr).unwrap(),
+            );
+        }
+        if start.elapsed() > Duration::from_millis(milliseconds) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("sum-route did not finish within {milliseconds}ms");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn reserve_args(dir: &Path, checkout: &str, assignment: &str) -> Vec<String> {
+    [
+        "reserve",
+        "--coordination-dir",
+        dir.to_str().unwrap(),
+        "--task-id",
+        "task",
+        "--assignment-id",
+        assignment,
+        "--role",
+        "build",
+        "--template",
+        "template",
+        "--pool-key",
+        "pool",
+        "--policy-revision",
+        "policy",
+        "--template-revision",
+        "template",
+        "--estimate-amount",
+        "1.5",
+        "--estimate-unit",
+        "percent",
+        "--repository",
+        "owner/repo",
+        "--repository-limit",
+        "3",
+        "--pool-limit",
+        "2",
+        "--total-limit",
+        "8",
+        "--checkout",
+        checkout,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+#[test]
+fn lifecycle_json_errors_limits_and_restart_recovery_work() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let bad_flags = vec![
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--wat".into(),
+        "x".into(),
+    ];
+    assert_eq!(run(&bad_flags).0, 2);
+    let mut bad_estimate = reserve_args(&dir, &checkout, "bad-estimate");
+    let pos = bad_estimate.iter().position(|x| x == "1.5").unwrap();
+    bad_estimate[pos] = "NaN".into();
+    assert_eq!(run(&bad_estimate).0, 2);
+
+    let (code, stdout, stderr) = run(&reserve_args(&dir, &checkout, "a"));
+    assert_eq!(code, 0, "{stderr}");
+    let reservation: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let id = reservation["reservation_id"].as_str().unwrap().to_string();
+    assert_eq!(reservation["state"], "reserved");
+    assert_eq!(reservation["limits"]["per_pool"], 2);
+
+    let duplicate = run(&reserve_args(&dir, &checkout, "a"));
+    assert_eq!(duplicate.0, 2);
+    assert!(
+        duplicate.2.contains("assignment-active") || duplicate.2.contains("checkout-writer-active")
+    );
+
+    for (subcommand, extra, want) in [
+        (
+            "commit",
+            vec![
+                "--policy-revision",
+                "policy",
+                "--template-revision",
+                "template",
+                "--pool-limit",
+                "2",
+            ],
+            "active",
+        ),
+        ("reconcile", vec!["--evidence", "uncertain"], "uncertain"),
+        ("reconcile", vec!["--evidence", "settled"], "released"),
+    ] {
+        let mut args = vec![
+            subcommand.into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+            "--reservation-id".into(),
+            id.clone(),
+        ];
+        args.extend(extra.into_iter().map(str::to_string));
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(code, 0, "{subcommand}: {stderr}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["state"],
+            want
+        );
+    }
+    let args = vec![
+        "reservations".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+    ];
+    let (code, stdout, _) = run(&args);
+    assert_eq!(code, 0);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A new process/store observes the same records after restart.
+    assert_eq!(run(&args).0, 0);
+    let release = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+    ];
+    assert_eq!(run(&release).0, 0);
+    let missing = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        "rsv_missing".into(),
+    ];
+    assert_eq!(run(&missing).0, 2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn separate_process_reserve_race_and_canonical_checkout_collision_are_excluded() {
+    let (root, dir) = lab();
+    let real = root.join("checkout");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let first = run(&reserve_args(&dir, real.to_str().unwrap(), "first"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let collided = run(&reserve_args(&dir, alias.to_str().unwrap(), "second"));
+    assert_eq!(collided.0, 2);
+    assert!(
+        collided.2.contains("checkout-writer-active"),
+        "{}",
+        collided.2
+    );
+
+    // Release the collision fixture, then race independent checkouts across
+    // separate OS processes. Exactly the pool cap may be admitted.
+    let id = serde_json::from_str::<serde_json::Value>(&first.1).unwrap()["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let release = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+    ];
+    assert_eq!(run(&release).0, 0);
+    let mut children = Vec::new();
+    for index in 0..8 {
+        let checkout = root.join(format!("race-{index}"));
+        git_repo(&checkout, false);
+        children.push(
+            Command::new(env!("CARGO_BIN_EXE_sum-route"))
+                .args(reserve_args(
+                    &dir,
+                    checkout.to_str().unwrap(),
+                    &format!("race-{index}"),
+                ))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    let successes = children
+        .into_iter()
+        .filter_map(|mut child| child.wait().ok().map(|status| status.success()))
+        .filter(|ok| *ok)
+        .count();
+    assert_eq!(successes, 2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn checkout_subdirectory_collides_with_enclosing_worktree_root_and_zero_limit_requires_identity() {
+    let (root, dir) = lab();
+    let repo = root.join("repo");
+    git_repo(&repo, false);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let first = run(&reserve_args(&dir, repo.to_str().unwrap(), "root"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let reservation: serde_json::Value = serde_json::from_str(&first.1).unwrap();
+    assert_eq!(
+        reservation["checkout"].as_str().unwrap(),
+        fs::canonicalize(&repo).unwrap().to_string_lossy()
+    );
+    let nested = run(&reserve_args(
+        &dir,
+        repo.join("src").to_str().unwrap(),
+        "nested",
+    ));
+    assert_eq!(nested.0, 2);
+    assert!(nested.2.contains("checkout-writer-active"), "{}", nested.2);
+
+    let other = root.join("other");
+    git_repo(&other, false);
+    let mut missing_identity = reserve_args(&dir, other.to_str().unwrap(), "missing-identity");
+    let task_position = missing_identity
+        .iter()
+        .position(|arg| arg == "task")
+        .unwrap();
+    missing_identity[task_position] = "task-missing-identity".into();
+    let position = missing_identity
+        .iter()
+        .position(|arg| arg == "--checkout")
+        .unwrap();
+    missing_identity.truncate(position);
+    missing_identity.push("--checkout-limit".into());
+    missing_identity.push("0".into());
+    let result = run(&missing_identity);
+    assert_eq!(result.0, 2);
+    assert!(
+        result.2.contains("checkout-identity-required"),
+        "{}",
+        result.2
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn stray_git_directory_does_not_shadow_real_worktree_and_fifo_never_blocks() {
+    let (root, dir) = lab();
+    let repo = root.join("repo");
+    git_repo(&repo, true);
+    fs::create_dir_all(repo.join("nested/.git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let first = run(&reserve_args(&dir, repo.to_str().unwrap(), "root"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    for (path, assignment) in [(repo.join("src"), "subdir"), (repo.join("nested"), "stray")] {
+        let collided = run(&reserve_args(&dir, path.to_str().unwrap(), assignment));
+        assert_eq!(collided.0, 2);
+        assert!(
+            collided.2.contains("checkout-writer-active"),
+            "{}",
+            collided.2
+        );
+    }
+    let linked = root.join("linked");
+    assert!(
+        git_command()
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "add", "--detach", "-q"])
+            .arg(&linked)
+            .arg("HEAD")
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The primary and linked worktrees are distinct checkouts. Both writers may
+    // be held simultaneously; neither may collapse into the other's identity.
+    let separate = run(&reserve_args(&dir, linked.to_str().unwrap(), "linked"));
+    assert_eq!(separate.0, 0, "{}", separate.2);
+
+    let fifo = dir.join("reservations/fifo.json");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let list = run_bounded(
+        &[
+            "reservations".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+        ],
+        3_000,
+    );
+    assert_eq!(list.0, 2);
+    assert!(list.2.contains("regular file"), "{}", list.2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn commit_revision_guards_fail_closed_and_persist_reserved_state() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let first = run(&reserve_args(&dir, &checkout, "guarded"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let id = serde_json::from_str::<serde_json::Value>(&first.1).unwrap()["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (flag, changed, want) in [
+        (
+            "--policy-revision",
+            "changed-policy",
+            "policy-revision-changed",
+        ),
+        (
+            "--template-revision",
+            "changed-template",
+            "template-revision-changed",
+        ),
+    ] {
+        let args = vec![
+            "commit".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+            "--reservation-id".into(),
+            id.clone(),
+            flag.into(),
+            changed.into(),
+            if flag == "--policy-revision" {
+                "--template-revision".into()
+            } else {
+                "--policy-revision".into()
+            },
+            if flag == "--policy-revision" {
+                "template".into()
+            } else {
+                "policy".into()
+            },
+        ];
+        let result = run(&args);
+        assert_eq!(result.0, 2, "{args:?}");
+        assert!(result.2.contains(want), "{}", result.2);
+        let list = run(&[
+            "reservations".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(list.0, 0);
+        let records = serde_json::from_str::<serde_json::Value>(&list.1).unwrap();
+        assert_eq!(records[0]["state"], "reserved");
+    }
+    let commit = run(&[
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+    ]);
+    assert_eq!(commit.0, 0, "{}", commit.2);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&commit.1).unwrap()["state"],
+        "active"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+fn reserve_without_pool(dir: &Path, assignment: &str, extra: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "reserve".to_string(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "task".into(),
+        "--assignment-id".into(),
+        assignment.into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+    ];
+    args.extend(extra.iter().map(|value| value.to_string()));
+    args
+}
+
+#[test]
+fn non_pool_limits_do_not_fabricate_pool_identity_and_pool_cap_requires_a_key() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout");
+    let args = reserve_without_pool(
+        &dir,
+        "no-pool",
+        &[
+            "--total-limit",
+            "1",
+            "--checkout",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "{stderr}");
+    let reservation: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(reservation["pool_key"], "");
+    assert_eq!(reservation["pool_keys"], serde_json::json!([]));
+
+    let denied = reserve_without_pool(&dir, "pool-cap", &["--pool-limit", "1"]);
+    let result = run(&denied);
+    assert_eq!(result.0, 2);
+    assert!(result.2.contains("pool-key-required"), "{}", result.2);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn trailing_space_checkout_identity_is_preserved_and_distinct() {
+    let (root, dir) = lab();
+    for name in ["repo", "repo "] {
+        git_repo(&root.join(name), false);
+    }
+    let spaced = root.join("repo ");
+    let first = run(&reserve_args(&dir, spaced.to_str().unwrap(), "spaced"));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let reservation: serde_json::Value = serde_json::from_str(&first.1).unwrap();
+    let recorded = reservation["checkout"].as_str().unwrap();
+    assert_eq!(
+        recorded,
+        fs::canonicalize(&spaced).unwrap().to_string_lossy()
+    );
+    assert!(recorded.ends_with(' '), "{recorded}");
+
+    let plain = root.join("repo");
+    let second = run(&reserve_args(&dir, plain.to_str().unwrap(), "plain"));
+    assert_eq!(second.0, 0, "{}", second.2);
+    let second_record: serde_json::Value = serde_json::from_str(&second.1).unwrap();
+    assert_eq!(
+        second_record["checkout"].as_str().unwrap(),
+        fs::canonicalize(&plain).unwrap().to_string_lossy()
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+fn pool_only_args(dir: &Path, assignment: &str, keys: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        assignment.into(),
+        "--assignment-id".into(),
+        assignment.into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-limit".into(),
+        "2".into(),
+    ];
+    for key in keys {
+        args.push("--pool-key".into());
+        args.push((*key).into());
+    }
+    args
+}
+
+#[test]
+fn multi_key_pool_occupancy_is_counted_independently_per_key() {
+    let (_root, dir) = lab();
+    for (assignment, keys) in [("one", vec!["A"]), ("two", vec!["A"])] {
+        let result = run(&pool_only_args(&dir, assignment, &keys));
+        assert_eq!(result.0, 0, "{}: {}", assignment, result.2);
+    }
+    let disjoint = run(&pool_only_args(&dir, "three", &["B"]));
+    assert_eq!(disjoint.0, 0, "{disjoint:?}");
+    let capped = run(&pool_only_args(&dir, "four", &["A", "B"]));
+    assert_eq!(capped.0, 2);
+    assert!(capped.2.contains("pool-limit-full"), "{capped:?}");
+
+    let (root, dir) = lab();
+    let shared = run(&pool_only_args(&dir, "shared", &["A", "B"]));
+    assert_eq!(shared.0, 0, "{shared:?}");
+    let second_a = run(&pool_only_args(&dir, "second-a", &["A"]));
+    assert_eq!(second_a.0, 0, "{second_a:?}");
+    let third_a = run(&pool_only_args(&dir, "third-a", &["A"]));
+    assert_eq!(third_a.0, 2);
+    assert!(third_a.2.contains("pool-limit-full"), "{third_a:?}");
+    let _ = fs::remove_dir_all(root);
+}
