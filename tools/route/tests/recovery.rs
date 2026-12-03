@@ -3649,6 +3649,11 @@ fn helper_allowance_is_rejected_outside_argv_only_or_when_malformed() {
             "wrong-type",
             r#"{"argv":["/bin/devin"],"allowance":{"reserve_percent":"20"}}"#,
         ),
+        ("array-empty", r#"{"argv":["/bin/devin"],"allowance":[]}"#),
+        (
+            "array-positional",
+            r#"{"argv":["/bin/devin"],"allowance":[null,null,null,["daily"],20,null]}"#,
+        ),
     ] {
         let lab = SelectorLab::new();
         let helpers = lab
@@ -3773,4 +3778,154 @@ fn recovery_pin_conflicts_still_fail_closed() {
         recover_with_extra(&lab, &input_path, &["--helpers", helpers.to_str().unwrap()]);
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("conflicting recovery pins"), "{stderr}");
+}
+
+fn write_home_template(lab: &SelectorLab, name: &str, home: &str) {
+    fs::write(
+        lab.root.join("templates").join(format!("{name}.md")),
+        format!(
+            "---\ncommand: '/usr/bin/env' 'DEVIN_HOME={home}' '{}' '--permission-mode' 'dangerous'\nsubmit: enter\n---\n{home} body.\n",
+            lab.devin()
+        ),
+    )
+    .unwrap();
+}
+
+fn write_three_home_policy(lab: &SelectorLab) {
+    for (name, home) in [
+        ("first", "/tmp/sum-home-first"),
+        ("second", "/tmp/sum-home-second"),
+        ("third", "/tmp/sum-home-third"),
+    ] {
+        write_home_template(lab, name, home);
+    }
+    let first = lab.launch_digest("first");
+    let second = lab.launch_digest("second");
+    let third = lab.launch_digest("third");
+    let devin = lab.devin();
+    fs::write(
+        lab.root.join("policy.json"),
+        format!(
+            r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","launch_digest":"{second}"}}}},"third":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","launch_digest":"{third}"}}}}}},"roles":{{"build":{{"preference":["first","second","third"]}}}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+fn write_calling_remainder_stub(lab: &SelectorLab, name: &str) -> (PathBuf, PathBuf) {
+    let calls = lab.root.join(format!("{name}-calls"));
+    let stub = lab.root.join(name);
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{DEVIN_HOME:-unset}}\" >> '{}'\ncat <<'EOF'\n{evidence}\nEOF\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    (stub, calls)
+}
+
+#[test]
+fn recovery_frozen_copy_of_helper_pin_preserves_helper_argv_validation() {
+    let lab = SelectorLab::new();
+    let helpers = lab.root.join("helpers-frozen-pin.json");
+    fs::write(
+        &helpers,
+        format!(
+            r#"{{"build":{{"template":"second","argv":["{}","--permission-mode","normal"]}}}}"#,
+            lab.devin()
+        ),
+    )
+    .unwrap();
+    let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
+    let mut input_value: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    input_value["pin"] = json!({"template":"second","authorized_fallbacks":[]});
+    fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+    let (stub, calls) = write_calling_remainder_stub(&lab, "remainder-frozen-helper-pin");
+    let extra = [
+        "--helpers",
+        helpers.to_str().unwrap(),
+        "--remainder-live",
+        "devin",
+        "--remainder-bin",
+        stub.to_str().unwrap(),
+    ];
+    let (code, decision, stderr) = recover_with_extra(&lab, &input_path, &extra);
+    assert_eq!(code, 4, "{stderr}; {decision}");
+    assert_eq!(decision["launch_decision"]["source"], "helpers-pin");
+    assert!(
+        decision["launch_decision"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("helpers-argv-mismatch")),
+        "{decision}"
+    );
+    assert!(!calls.exists(), "mismatched helper reached live collection");
+
+    let mut explicit = extra.to_vec();
+    explicit.extend(["--pin", "second"]);
+    let (code, decision, stderr) = recover_with_extra(&lab, &input_path, &explicit);
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["selected_template"], "second");
+    assert_eq!(decision["launch_decision"]["source"], "user-pin");
+}
+
+#[test]
+fn recovery_live_collection_waits_for_deterministic_fallback_filtering() {
+    let lab = SelectorLab::new();
+    write_three_home_policy(&lab);
+    let mut attempt = prelaunch_attempt();
+    attempt["template"] = json!("second");
+    let input_path = lab.recovery_input(json!([attempt]));
+    let mut input_value: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    input_value["pin"] = json!({"template":"second","authorized_fallbacks":["third"]});
+    fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+    let (stub, calls) = write_calling_remainder_stub(&lab, "remainder-filtered-fallback");
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input_path,
+        &[
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            stub.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["selected_template"], "third", "{decision}");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "/tmp/sum-home-third\n",
+        "collector contexts"
+    );
+}
+
+#[test]
+fn recovery_permission_exclusions_prevent_all_live_collection() {
+    let lab = SelectorLab::new();
+    write_three_home_policy(&lab);
+    let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
+    let mut input_value: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    input_value["authority"] = json!({"permission_profiles":["permission-mode=normal"]});
+    fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+    let (stub, calls) = write_calling_remainder_stub(&lab, "remainder-permission-excluded");
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input_path,
+        &[
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            stub.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 4, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "blocked", "{decision}");
+    assert!(!calls.exists(), "excluded routes reached live collection");
 }

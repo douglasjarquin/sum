@@ -321,7 +321,11 @@ pub struct PrequotaInspection {
 /// Inspect every policy template once and determine which approved candidates
 /// may collect live allowance evidence. Quota state is deliberately excluded;
 /// `fallback: none` never permits later preferences into the live set.
-pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaInspection> {
+pub fn inspect_prequota(
+    request: &Request,
+    inputs: &Inputs,
+    recovery_filter: Option<&SelectionFilter>,
+) -> Option<PrequotaInspection> {
     let mut effective = request.clone();
     if effective.machine.is_none() {
         effective.machine = inputs.inspected_machine.map(str::to_string);
@@ -377,7 +381,23 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
                 .and_then(|allowance| allowance.provider.as_deref())
                 .is_some_and(|provider| provider != facts.harness);
             let fallback_permitted = rule.fallback != crate::policy::Fallback::None || index == 0;
+            let recovery_excluded = recovery_filter.is_some_and(|filter| {
+                filter
+                    .allowed_templates
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(name))
+                    || filter.rejected_templates.contains(name)
+                    || filter.authority.as_ref().is_some_and(|authority| {
+                        (!authority.allowed_permissions.is_empty()
+                            && !authority.allowed_permissions.contains(&facts.permission))
+                            || (!authority.allowed_contexts.is_empty()
+                                && request.context.as_ref().is_none_or(|context| {
+                                    !authority.allowed_contexts.contains(context)
+                                }))
+                    })
+            });
             if fallback_permitted
+                && !recovery_excluded
                 && launch_problems(facts).is_empty()
                 && !permission_unverifiable(facts)
                 && approved_launch

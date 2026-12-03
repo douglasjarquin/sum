@@ -728,6 +728,11 @@ fn helper_entry_from_shape(role: &str, raw: &JsonShape) -> Result<HelperEntry, S
                 auto = *value;
             }
             "allowance" => {
+                if !matches!(value, JsonShape::Object(_)) {
+                    return Err(format!(
+                        "helpers.json: role {role} field allowance must be an object"
+                    ));
+                }
                 let raw = json_shape_value(value)
                     .map_err(|err| format!("helpers.json: role {role} field allowance {err}"))?;
                 allowance = Some(serde_json::from_value(raw).map_err(|err| {

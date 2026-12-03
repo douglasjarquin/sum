@@ -406,7 +406,7 @@ fn compute_decision_with_machine(
         inspected_machine: inspected_machine.as_deref(),
     };
     let prequota = if automatic {
-        select::inspect_prequota(&args.request, &preflight_inputs)
+        select::inspect_prequota(&args.request, &preflight_inputs, recovery_filter)
     } else {
         None
     };
@@ -796,16 +796,8 @@ fn real_recovery_decision(
     } else {
         None
     };
-    let input_pin = input.pin.as_ref().map(|pin| {
-        pin.template
-            .clone()
-            .map(RecoveryPin::Named)
-            .unwrap_or(RecoveryPin::ArgvOnly)
-    });
-    let helper_only_pin = pin_label.is_some()
-        && pin_label == helper_pin
-        && args.request.pin.is_none()
-        && input_pin.is_none();
+    let helper_only_pin =
+        pin_label.is_some() && pin_label == helper_pin && args.request.pin.is_none();
     let rejected_argv_only = recovery::rejected_argv_only(&input.attempts);
     let pin_rejected = match pin_label.as_ref() {
         Some(RecoveryPin::Named(label)) => rejected.contains(label),
