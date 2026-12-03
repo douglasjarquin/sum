@@ -23,6 +23,7 @@ Use the pinned tools with `mise install go python node aube` for repository deve
 Automatic `test`/`lint`/`verify` uses Rust `1.100.0` when Cargo is installed, either as `cargo` on PATH or as CI's `rust@1.100.0`; when Cargo is absent those tasks skip the optional Rust lane.
 Explicitly invoking `mise run route:build` or `mise run judge:build` requires Cargo and builds inside the checkout.
 `mise run route:install` and `mise run judge:install` copy those locked release binaries into `${SUM_BIN_DIR:-$HOME/.local/bin}`.
+A custom `SUM_BIN_DIR` must be an absolute path.
 `mise run verify`, `mise run test`, and ordinary Sum startup do not run the install tasks.
 Hosted CI installs pinned Rust `1.100.0` with `rustfmt` and `clippy`.
 No Sum runtime is built or installed.

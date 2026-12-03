@@ -5,6 +5,7 @@ It is not part of ordinary Sum startup and is not required by native Work, Revie
 Those procedures remain fully usable when Rust, Cargo, the helper, Jev, and `TYPESAFE_API_KEY` are absent.
 To put the helper on `PATH`, run `mise run judge:install`.
 That optional task builds a locked release of `tools/judge` and copies `sum-judge` into `${SUM_BIN_DIR:-$HOME/.local/bin}`.
+A custom `SUM_BIN_DIR` must be an absolute path.
 `mise run judge:build` builds the same binary in the checkout and leaves installation to you.
 Ordinary native Sum never requires Rust, Cargo, or an installed helper.
 

@@ -5,7 +5,7 @@ description: Fast-forward a clean Sum instruction checkout between sessions and 
 
 # Update
 
-Use this procedure between sessions to fast-forward a Sum instruction checkout and refresh optional helpers that are already installed.
+Use this procedure between sessions to fast-forward a Sum instruction checkout and refresh optional helpers that are already installed or explicitly requested.
 Ordinary native Sum needs no build, setup, initialization, service, Rust, Cargo, Jev, or `TYPESAFE_API_KEY`.
 This procedure leaves a serving legacy installation, its accounts, Herdr core, and running sessions alone.
 Read [Independent adoption and updates](../../docs/update.md) and the [legacy boundary](../../docs/legacy.md) before changing a checkout.
@@ -47,6 +47,9 @@ For each opted-in helper, rebuild and reinstall only that helper.
 `SUM_BIN_DIR` is the directory that receives the binary.
 Use the directory that already holds the installed binary, or the directory the user named for this update.
 When `SUM_BIN_DIR` is unset, the install task uses `$HOME/.local/bin`.
+A custom `SUM_BIN_DIR` must be an absolute path.
+A custom `CARGO_TARGET_DIR` must be an absolute path.
+A relative value exits before Cargo runs and creates no directories.
 
 - `sum-judge`: `SUM_BIN_DIR=<directory> mise run judge:install`
 - `sum-route`: `SUM_BIN_DIR=<directory> mise run route:install`

@@ -12,6 +12,7 @@ Without it, or with no policy configured, the existing manual and fixed-template
 Build it with `mise run route:build`.
 The default binary path is `tools/route/target/release/sum-route` in that checkout.
 Install that locked release binary onto `PATH` with `mise run route:install`, which copies it into `${SUM_BIN_DIR:-$HOME/.local/bin}`.
+A custom `SUM_BIN_DIR` must be an absolute path.
 Call the checkout binary by absolute path when you have not installed it.
 Ordinary native Sum never requires Rust, Cargo, or an installed helper.
 Write the private policy described below and keep it outside any repository, with mode `0600`.

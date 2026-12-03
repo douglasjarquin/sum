@@ -170,34 +170,79 @@ class OptionalHelperTasksTest(unittest.TestCase):
                 self.assertIn(f"--target-dir {target}", args)
             self.assertFalse((home / ".local/bin").exists())
 
-    def test_relative_sum_bin_dir_resolves_from_the_caller(self):
+    def test_relative_overrides_fail_closed_on_direct_invocation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             caller = root / "caller"
             caller.mkdir()
             home = root / "home"
             home.mkdir()
-            target = root / "cargo-target"
             log = root / "cargo-args"
-            env = self._env(home, None, target, log, cargo=True)
-            env["SUM_BIN_DIR"] = "relbin"
+            abs_target = root / "cargo-target"
+            abs_dest = root / "custom-bin"
+            install = str(SCRIPTS["sum-judge"]["install"])
+            cases = (
+                (
+                    install,
+                    {"SUM_BIN_DIR": "relbin", "CARGO_TARGET_DIR": str(abs_target)},
+                    "SUM_BIN_DIR must be an absolute path.",
+                ),
+                (
+                    install,
+                    {"SUM_BIN_DIR": str(abs_dest), "CARGO_TARGET_DIR": "cargotarget"},
+                    "CARGO_TARGET_DIR must be an absolute path.",
+                ),
+                (
+                    str(SCRIPTS["sum-judge"]["build"]),
+                    {"CARGO_TARGET_DIR": "cargotarget"},
+                    "CARGO_TARGET_DIR must be an absolute path.",
+                ),
+            )
+            for command, overrides, needle in cases:
+                if log.exists():
+                    log.unlink()
+                env = self._env(home, None, abs_target, log, cargo=True)
+                env.pop("SUM_BIN_DIR", None)
+                env.update(overrides)
+                result = subprocess.run(
+                    [command],
+                    cwd=caller,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self._assert_relative_refusal(result, needle, log, home, caller, root)
+            env = self._env(home, None, abs_target, log, cargo=True)
+            env.pop("SUM_BIN_DIR", None)
+            env["HOME"] = "relative-home"
+            env["CARGO_TARGET_DIR"] = str(abs_target)
+            if log.exists():
+                log.unlink()
             result = subprocess.run(
-                [str(SCRIPTS["sum-judge"]["install"])],
+                [install],
                 cwd=caller,
                 capture_output=True,
                 text=True,
                 env=env,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            installed = caller / "relbin" / "sum-judge"
-            self.assertEqual(Path(result.stdout.strip()).resolve(), installed.resolve())
-            self.assertEqual(installed.read_text(), "fake sum-judge\n")
+            self._assert_relative_refusal(
+                result,
+                "HOME must be an absolute path.",
+                log,
+                home,
+                caller,
+                root,
+            )
+            self.assertFalse((caller / "relative-home").exists())
 
-    def test_mise_run_resolves_relative_dirs_from_the_invoking_directory(self):
+    def test_mise_run_accepts_absolute_dirs_and_rejects_relative_ones(self):
         mise = shutil.which("mise")
         self.assertIsNotNone(mise)
         accidental = (ROOT / "relbin", ROOT / "cargotarget")
         self.assertFalse(any(path.exists() for path in accidental))
+        judge_bin = ROOT / "tools/judge/target/release/sum-judge"
+        judge_existed = judge_bin.exists()
+        judge_bytes = judge_bin.read_bytes() if judge_existed else None
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             caller = root / "caller"
@@ -205,34 +250,24 @@ class OptionalHelperTasksTest(unittest.TestCase):
             home = root / "home"
             home.mkdir()
             log = root / "cargo-args"
+            abs_dest = root / "custom-bin"
+            abs_target = root / "cargo-target"
             bin_dir = home / "fake-bin"
             bin_dir.mkdir()
             cargo = bin_dir / "cargo"
             cargo.write_text(FAKE_CARGO)
             cargo.chmod(0o755)
-            env = os.environ.copy()
-            for key in (
-                "MISE_ORIGINAL_CWD",
-                "MISE_TASK_NAME",
-                "MISE_TASK_FILE",
-                "MISE_TASK_DIR",
-                "SUM_BIN_DIR",
-                "CARGO_TARGET_DIR",
-            ):
-                env.pop(key, None)
-            env.update(
-                {
-                    "HOME": str(home),
-                    "TMPDIR": str(root),
-                    "PATH": os.pathsep.join(
-                        (str(bin_dir), str(Path(mise).parent), "/usr/bin", "/bin")
-                    ),
-                    "SUM_BIN_DIR": "relbin",
-                    "CARGO_TARGET_DIR": "cargotarget",
-                    "CARGO_ARGS_LOG": str(log),
-                }
-            )
             try:
+                env = self._mise_env(
+                    mise,
+                    home,
+                    log,
+                    bin_dir,
+                    {
+                        "SUM_BIN_DIR": str(abs_dest),
+                        "CARGO_TARGET_DIR": str(abs_target),
+                    },
+                )
                 result = subprocess.run(
                     [mise, "--cd", str(ROOT), "run", "judge:install"],
                     cwd=caller,
@@ -241,29 +276,49 @@ class OptionalHelperTasksTest(unittest.TestCase):
                     env=env,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                installed = caller / "relbin" / "sum-judge"
-                self.assertTrue(installed.is_file(), result.stdout)
+                installed = abs_dest / "sum-judge"
                 self.assertEqual(installed.read_text(), "fake sum-judge\n")
-                printed = [
-                    line
-                    for line in result.stdout.splitlines()
-                    if line.endswith(f"{os.sep}relbin{os.sep}sum-judge")
-                ]
-                self.assertEqual(len(printed), 1, result.stdout)
-                self.assertEqual(Path(printed[0]).resolve(), installed.resolve())
-                self.assertNotEqual(installed.resolve(), (ROOT / "relbin" / "sum-judge").resolve())
-                target = (caller / "cargotarget").resolve()
-                self.assertTrue((target / "release" / "sum-judge").is_file())
-                logged = log.read_text()
-                self.assertIn(f"--target-dir {target}", logged)
-                self.assertNotIn(str((ROOT / "cargotarget").resolve()), logged)
-                self.assertFalse((ROOT / "relbin").exists())
-                self.assertFalse((ROOT / "cargotarget").exists())
+                self.assertIn(str(installed), result.stdout)
+                self.assertIn(f"--target-dir {abs_target}", log.read_text())
                 self.assertFalse((home / ".local" / "bin").exists())
+                self._assert_checkout_untouched(accidental, judge_bin, judge_existed, judge_bytes)
+                self.assertFalse((caller / "relbin").exists())
+                self.assertFalse((caller / "cargotarget").exists())
+
+                refusals = (
+                    (
+                        {"SUM_BIN_DIR": "relbin", "CARGO_TARGET_DIR": str(abs_target)},
+                        "SUM_BIN_DIR must be an absolute path.",
+                    ),
+                    (
+                        {"SUM_BIN_DIR": str(abs_dest), "CARGO_TARGET_DIR": "cargotarget"},
+                        "CARGO_TARGET_DIR must be an absolute path.",
+                    ),
+                )
+                for overrides, needle in refusals:
+                    if log.exists():
+                        log.unlink()
+                    env = self._mise_env(mise, home, log, bin_dir, overrides)
+                    result = subprocess.run(
+                        [mise, "--cd", str(ROOT), "run", "judge:install"],
+                        cwd=caller,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                    )
+                    self._assert_relative_refusal(result, needle, log, home, caller, root)
+                    self._assert_checkout_untouched(
+                        accidental, judge_bin, judge_existed, judge_bytes
+                    )
             finally:
                 for path in accidental:
                     if path.exists():
                         shutil.rmtree(path)
+                if judge_existed:
+                    judge_bin.parent.mkdir(parents=True, exist_ok=True)
+                    judge_bin.write_bytes(judge_bytes)
+                elif judge_bin.exists() and judge_bin.read_bytes() == b"fake sum-judge\n":
+                    judge_bin.unlink()
 
     def test_default_destination_is_home_local_bin(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -324,6 +379,48 @@ class OptionalHelperTasksTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(current.read_text(), "fake sum-judge\n")
             self.assertFalse(any(path.name.startswith(".sum-judge.") for path in dest.iterdir()))
+
+    def _assert_relative_refusal(self, result, needle, log, home, caller, root):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(needle, result.stderr)
+        self.assertIn("absolute path", result.stderr)
+        self.assertFalse(log.exists())
+        self.assertFalse((home / ".local" / "bin").exists())
+        for base in (ROOT, caller, root, home):
+            self.assertFalse((base / "relbin").exists(), base)
+            self.assertFalse((base / "cargotarget").exists(), base)
+
+    def _assert_checkout_untouched(self, accidental, judge_bin, judge_existed, judge_bytes):
+        for path in accidental:
+            self.assertFalse(path.exists(), path)
+        if judge_existed:
+            self.assertEqual(judge_bin.read_bytes(), judge_bytes)
+        else:
+            self.assertFalse(judge_bin.exists())
+
+    def _mise_env(self, mise, home, log, bin_dir, overrides):
+        env = os.environ.copy()
+        for key in (
+            "MISE_ORIGINAL_CWD",
+            "MISE_TASK_NAME",
+            "MISE_TASK_FILE",
+            "MISE_TASK_DIR",
+            "SUM_BIN_DIR",
+            "CARGO_TARGET_DIR",
+        ):
+            env.pop(key, None)
+        env.update(
+            {
+                "HOME": str(home),
+                "TMPDIR": str(home.parent),
+                "PATH": os.pathsep.join(
+                    (str(bin_dir), str(Path(mise).parent), "/usr/bin", "/bin")
+                ),
+                "CARGO_ARGS_LOG": str(log),
+            }
+        )
+        env.update(overrides)
+        return env
 
     def _env(self, home, dest, target, log, cargo):
         path = "/usr/bin:/bin"

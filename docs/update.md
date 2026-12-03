@@ -15,6 +15,7 @@ The between-session procedure is [Update](../skills/sum-update/SKILL.md).
 On a clean tracking branch it fast-forwards with `git pull --ff-only`.
 After that fast-forward it refreshes `sum-judge` or `sum-route` only when that helper is already on `PATH` or the user asked to install it in this update.
 The refresh uses the optional tasks `mise run judge:install` and `mise run route:install`.
+A custom `SUM_BIN_DIR` must be an absolute path.
 When neither helper is opted in, the update does no Cargo or Rust work.
 Ordinary native Sum still needs no helper build.
 
