@@ -2905,3 +2905,301 @@ fn genuine_policy_success_and_refusal_pass_bounded_validation_for_both_verbs() {
         }
     }
 }
+
+fn invoke_decision_receipt(
+    lab: &Lab,
+    command: &str,
+    receipt: &str,
+    exit_code: i32,
+    helpers: Option<&Path>,
+) -> Value {
+    install_branching_script(lab, &[(command, receipt.to_string(), exit_code)]);
+    let mut args = vec![command, "--role", "dev"];
+    if command == "explain" {
+        args.push("--json");
+    }
+    let helpers_arg;
+    if let Some(path) = helpers {
+        helpers_arg = path.to_string_lossy().into_owned();
+        args.extend(["--helpers", &helpers_arg]);
+    }
+    let output = lab.invoke_output(&args);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn versioned_helpers_documents_are_role_local_through_bounded_verbs() {
+    let lab = Lab::new();
+    let valid = lab.root.join("helpers-versioned.json");
+    fs::write(
+        &valid,
+        r#"{"version":1,"roles":{"dev":{"template":"worker"},"sibling":{"template":"a","template":"b","bad":1}}}"#,
+    )
+    .unwrap();
+
+    for command in ["select", "explain"] {
+        let selected = helpers_template_decision_json("selected", "worker", Some("worker"));
+        let result = invoke_decision_receipt(&lab, command, &selected, 0, Some(&valid));
+        assert_eq!(result["state"], "completed", "{command}: {result}");
+
+        let refusal = helpers_template_decision_json("no-eligible-route", "missing", None);
+        let unavailable = lab
+            .root
+            .join(format!("helpers-versioned-missing-{command}.json"));
+        fs::write(
+            &unavailable,
+            r#"{"version":1,"roles":{"dev":{"template":"missing"}}}"#,
+        )
+        .unwrap();
+        let result = invoke_decision_receipt(&lab, command, &refusal, 3, Some(&unavailable));
+        assert_eq!(result["state"], "no-eligible", "{command}: {result}");
+
+        for (name, document) in [
+            (
+                "missing-version",
+                r#"{"roles":{"dev":{"template":"worker"}}}"#,
+            ),
+            (
+                "mixed-legacy",
+                r#"{"version":1,"roles":{"dev":{"template":"worker"}},"legacy":{"template":"worker"}}"#,
+            ),
+            (
+                "duplicate-envelope",
+                r#"{"version":1,"version":1,"roles":{"dev":{"template":"worker"}}}"#,
+            ),
+            (
+                "duplicate-requested-field",
+                r#"{"version":1,"roles":{"dev":{"template":"worker","template":"worker"}}}"#,
+            ),
+            (
+                "malformed-requested-role",
+                r#"{"version":1,"roles":{"dev":{"template":"worker","argv":null}}}"#,
+            ),
+        ] {
+            let path = lab.root.join(format!("helpers-{name}-{command}.json"));
+            fs::write(&path, document).unwrap();
+            let result = invoke_decision_receipt(&lab, command, &selected, 0, Some(&path));
+            assert_eq!(
+                result["state"], "malformed-output",
+                "{command} {name}: {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn versioned_fixed_argv_selection_uses_the_complete_configured_argv_digest() {
+    let lab = Lab::new();
+    let helpers = lab.root.join("helpers-versioned-argv.json");
+    fs::write(
+        &helpers,
+        r#"{"version":1,"roles":{"dev":{"argv":["/bin/echo"]}}}"#,
+    )
+    .unwrap();
+    for command in ["select", "explain"] {
+        let receipt = fixed_argv_decision_json("helpers-pin", "argv", true);
+        let result = invoke_decision_receipt(&lab, command, &receipt, 0, Some(&helpers));
+        assert_eq!(result["state"], "completed", "{command}: {result}");
+    }
+}
+
+#[test]
+fn fixed_helper_entries_take_precedence_over_policy_receipts() {
+    let lab = Lab::new();
+    let fixed_template = lab.root.join("helpers-fixed-template.json");
+    fs::write(
+        &fixed_template,
+        serde_json::json!({"dev": {"template": "worker"}}).to_string(),
+    )
+    .unwrap();
+    let fixed_argv = lab.root.join("helpers-fixed-argv.json");
+    fs::write(
+        &fixed_argv,
+        serde_json::json!({"dev": {"argv": ["/bin/echo"]}}).to_string(),
+    )
+    .unwrap();
+    let automatic = lab.root.join("helpers-automatic.json");
+    fs::write(
+        &automatic,
+        serde_json::json!({"dev": {"auto": true}}).to_string(),
+    )
+    .unwrap();
+
+    let mut policy_selection: Value =
+        serde_json::from_str(&strict_decision_json("dev", "selected")).unwrap();
+    policy_selection["source"] = "policy".into();
+    policy_selection["requested_pin"] = Value::Null;
+    let mut policy_refusal: Value =
+        serde_json::from_str(&strict_decision_json("dev", "no-eligible-route")).unwrap();
+    policy_refusal["source"] = "policy".into();
+    policy_refusal["requested_pin"] = Value::Null;
+    let mut machine_refusal: Value =
+        serde_json::from_str(&strict_decision_json("dev", "no-eligible-route")).unwrap();
+    machine_refusal["requested_pin"] = Value::Null;
+
+    for command in ["select", "explain"] {
+        for (receipt, exit_code) in [(&policy_selection, 0), (&policy_refusal, 3)] {
+            for helpers in [&fixed_template, &fixed_argv] {
+                let result = invoke_decision_receipt(
+                    &lab,
+                    command,
+                    &receipt.to_string(),
+                    exit_code,
+                    Some(helpers),
+                );
+                assert_eq!(result["state"], "malformed-output", "{command}: {result}");
+            }
+            let result = invoke_decision_receipt(
+                &lab,
+                command,
+                &receipt.to_string(),
+                exit_code,
+                Some(&automatic),
+            );
+            assert_ne!(result["state"], "malformed-output", "{command}: {result}");
+        }
+        let result = invoke_decision_receipt(
+            &lab,
+            command,
+            &machine_refusal.to_string(),
+            3,
+            Some(&fixed_template),
+        );
+        assert_eq!(result["state"], "no-eligible", "{command}: {result}");
+        assert_eq!(result["output"]["source"], "none");
+    }
+}
+
+#[test]
+fn genuine_wrapped_fixed_argv_selection_and_missing_executable_refusal_pass() {
+    for missing in [false, true] {
+        let lab = Lab::new();
+        lab.install_real_binary();
+        let templates = install_selecting_template(&lab);
+        let codex = if missing {
+            lab.root.join("missing-bin/codex")
+        } else {
+            templates.parent().unwrap().join("bin/codex")
+        };
+        let helpers = lab.root.join("helpers-wrapped-argv.json");
+        fs::write(
+            &helpers,
+            serde_json::json!({
+                "version": 1,
+                "roles": {
+                    "dev": {"argv": ["/usr/bin/env", "SUM_ROUTE_TEST=1", codex.to_string_lossy(), "--no-daemon"]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for command in ["select", "explain"] {
+            let mut args = vec![
+                command,
+                "--role",
+                "dev",
+                "--templates-dir",
+                templates.to_str().unwrap(),
+                "--helpers",
+                helpers.to_str().unwrap(),
+            ];
+            if command == "explain" {
+                args.push("--json");
+            }
+            let output = lab.invoke_output(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(if missing { 3 } else { 0 }),
+                "{command} missing={missing} stdout: {} stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                result["state"],
+                if missing { "no-eligible" } else { "completed" },
+                "{command}: {result}"
+            );
+            assert_eq!(result["output"]["source"], "helpers-pin");
+            assert_eq!(
+                result["output"]["argv_executable"],
+                codex.to_string_lossy().as_ref()
+            );
+            let wrapper = fs::canonicalize("/usr/bin/env").unwrap();
+            assert_eq!(
+                result["output"]["launch"]["env_wrapper"],
+                wrapper.to_string_lossy().as_ref()
+            );
+        }
+    }
+}
+
+#[test]
+fn fixed_argv_refusals_validate_supplied_identity_but_allow_real_inspection_failure_omissions() {
+    let lab = Lab::new();
+    let helpers = lab.root.join("helpers-fixed-argv-refusal.json");
+    fs::write(
+        &helpers,
+        serde_json::json!({"dev": {"argv": ["/bin/echo"]}}).to_string(),
+    )
+    .unwrap();
+
+    let mut omitted: Value =
+        serde_json::from_str(&fixed_argv_decision_json("helpers-pin", "argv", true)).unwrap();
+    omitted["outcome"] = "no-eligible-route".into();
+    omitted["argv_executable"] = Value::Null;
+    omitted["launch"] = Value::Null;
+    omitted["reasons"] = serde_json::json!(["pinned-argv-unavailable", "template-malformed"]);
+
+    let mut wrong_launch = omitted.clone();
+    wrong_launch["argv_executable"] = "/bin/echo".into();
+    wrong_launch["launch"] = strict_launch_json("worker");
+    wrong_launch["launch"]["executable_spec"] = "/bin/echo".into();
+    wrong_launch["launch"]["template_revision"] = omitted["argv_digest"].clone();
+    wrong_launch["launch"]["launch_digest"] = omitted["argv_digest"].clone();
+
+    let mut wrong_executable = omitted.clone();
+    wrong_executable["argv_executable"] = "/bin/false".into();
+
+    let mut wrong_top_level = omitted.clone();
+    wrong_top_level["template"] = "worker".into();
+
+    for command in ["select", "explain"] {
+        let result =
+            invoke_decision_receipt(&lab, command, &omitted.to_string(), 3, Some(&helpers));
+        assert_eq!(result["state"], "no-eligible", "{command}: {result}");
+        for contradictory in [&wrong_launch, &wrong_executable, &wrong_top_level] {
+            let result = invoke_decision_receipt(
+                &lab,
+                command,
+                &contradictory.to_string(),
+                3,
+                Some(&helpers),
+            );
+            assert_eq!(result["state"], "malformed-output", "{command}: {result}");
+        }
+    }
+}
+
+#[test]
+fn reservation_identity_bound_is_exactly_512_utf8_bytes() {
+    let lab = Lab::new();
+    for (name, assignment, expected_exit, expected_state) in [
+        ("exact", "é".repeat(256), 0, "completed"),
+        ("over", "é".repeat(257), 2, "malformed-output"),
+    ] {
+        let mut receipt: Value =
+            serde_json::from_str(&valid_reservation_json_with_padding(0)).unwrap();
+        receipt["assignment_id"] = assignment.clone().into();
+        install_branching_script(&lab, &[("reserve", receipt.to_string(), 0)]);
+        let mut args = reserve_invocation_args(&lab);
+        if let Some(index) = args.iter().position(|value| value == "--assignment-id") {
+            args[index + 1] = assignment.clone();
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = lab.invoke_output(&refs);
+        assert_eq!(output.status.code(), Some(expected_exit), "{name}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], expected_state, "{name}: {result}");
+    }
+}

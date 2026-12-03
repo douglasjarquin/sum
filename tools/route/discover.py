@@ -200,6 +200,27 @@ def parse_json(data, maximum=MAX_CONTRACT_BYTES):
     )
 
 
+class ShapeObject:
+    def __init__(self, pairs):
+        self.pairs = pairs
+
+
+def parse_json_shape(data, maximum=MAX_CONTRACT_BYTES):
+    if len(data) > maximum:
+        raise ValueError("JSON input exceeds the discovery byte bound")
+    text = data.decode("utf-8", "strict")
+    if text.startswith("\ufeff"):
+        raise UnicodeDecodeError("utf-8", data, 0, 1, "byte-order mark is not part of the wire format")
+    check_json_depth(data, MAX_JSON_DEPTH - 1)
+    return json.loads(
+        text,
+        object_pairs_hook=ShapeObject,
+        parse_constant=reject_non_finite_constant,
+        parse_float=strict_float,
+        parse_int=int,
+    )
+
+
 def decimal_json_lexeme(value):
     if not value.is_finite():
         raise ValueError("non-finite decimal")
@@ -837,6 +858,7 @@ def nonblank_string(value):
     return (
         nonempty_string(value)
         and bool(value.strip())
+        and len(value.encode("utf-8")) <= 512
         and not any(ord(c) <= 0x1F or 0x7F <= ord(c) <= 0x9F for c in value)
     )
 
@@ -1006,40 +1028,94 @@ def read_helpers_document(path):
             data = file.read(16 * 1024 * 1024 + 1)
             if len(data) > 16 * 1024 * 1024:
                 return None
-        return parse_json(data, 16 * 1024 * 1024)
+        return parse_json_shape(data, 16 * 1024 * 1024)
     except (OSError, ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError):
         return None
+
+
+def helper_role_shape(document, role):
+    if type(document) is not ShapeObject:
+        return None
+    envelope_keys = set()
+    legacy_roles = {}
+    version = None
+    versioned_roles = None
+    has_version = False
+    has_roles = False
+    for key, value in document.pairs:
+        if key in envelope_keys:
+            return None
+        envelope_keys.add(key)
+        if key == "version":
+            has_version = True
+            version = value
+        elif key == "roles":
+            has_roles = True
+            versioned_roles = value
+        else:
+            legacy_roles[key] = value
+    if has_version or has_roles:
+        if legacy_roles or not has_version or not has_roles:
+            return None
+        if type(version) is not int or version != 1:
+            return None
+        if type(versioned_roles) is not ShapeObject:
+            return None
+        roles = {}
+        for name, entry in versioned_roles.pairs:
+            if name in roles:
+                return None
+            roles[name] = entry
+        return roles.get(role)
+    return legacy_roles.get(role)
+
+
+def helper_entry_from_shape(raw):
+    if type(raw) is not ShapeObject:
+        return None
+    seen = set()
+    template = None
+    argv_pin = None
+    auto = False
+    for field, value in raw.pairs:
+        if field in seen:
+            return None
+        seen.add(field)
+        if field == "template":
+            if type(value) is not str:
+                return None
+            template = value
+        elif field == "argv":
+            if type(value) is not list or not all(type(item) is str for item in value):
+                return None
+            argv_pin = value
+        elif field == "auto":
+            if type(value) is not bool:
+                return None
+            auto = value
+        else:
+            return None
+    return {"template": template, "argv": argv_pin, "auto": auto}
 
 
 def configured_helper_pin(argv, role):
     path = option_value(argv, "--helpers")
     if path is None or not role:
         return None
-    data = read_helpers_document(path)
-    if type(data) is not dict or role not in data:
+    raw = helper_role_shape(read_helpers_document(path), role)
+    entry = helper_entry_from_shape(raw)
+    if entry is None:
         return None
-    entry = data[role]
-    if type(entry) is not dict:
+    template = entry["template"]
+    argv_pin = entry["argv"]
+    auto = entry["auto"]
+    if auto and (template is not None or argv_pin is not None):
         return None
-    allowed = {"template", "argv", "auto"}
-    if any(key not in allowed for key in entry):
-        return None
-    template = entry.get("template") if "template" in entry else None
-    argv_pin = entry.get("argv") if "argv" in entry else None
-    auto = entry.get("auto") if "auto" in entry else False
-    if ("template" in entry and type(template) is not str) or ("argv" in entry and type(argv_pin) is not list):
+    if not auto and template is None and argv_pin is None:
         return None
     if template is not None and not valid_template_name(template):
         return None
-    if argv_pin is not None and (
-        not argv_pin
-        or not all(type(item) is str for item in argv_pin)
-        or not argv_pin[0].startswith("/")
-    ):
-        return None
-    if type(auto) is not bool or (auto and (template is not None or argv_pin is not None)):
-        return None
-    if not auto and template is None and argv_pin is None:
+    if argv_pin is not None and (not argv_pin or not argv_pin[0].startswith("/")):
         return None
     if argv_pin is not None:
         try:
@@ -1054,6 +1130,85 @@ def configured_helper_pin(argv, role):
         argv_digest = None
     return {"template": template, "argv": argv_pin, "argv_digest": argv_digest, "auto": auto}
 
+
+def valid_env_name(key):
+    return bool(key) and "=" not in key and "\x00" not in key
+
+
+def executable_file(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def fixed_argv_shape(argv_pin):
+    if os.path.basename(argv_pin[0]) != "env":
+        return {"program": argv_pin[0], "wrapper": None, "env_keys": []}
+    if not executable_file(argv_pin[0]):
+        return None
+    try:
+        wrapper = os.path.realpath(argv_pin[0], strict=True)
+    except OSError:
+        return None
+    if os.path.basename(wrapper) != "env":
+        return None
+    keys = []
+    assignments = False
+    index = 1
+    while index < len(argv_pin):
+        arg = argv_pin[index]
+        if not assignments:
+            if arg in {"-i", "-"}:
+                return None
+            if arg == "-u":
+                if index + 1 >= len(argv_pin):
+                    return None
+                key = argv_pin[index + 1]
+                if not valid_env_name(key) or key in {"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"}:
+                    return None
+                index += 2
+                continue
+            if arg.startswith("-"):
+                return None
+        if "=" in arg:
+            key, _value = arg.split("=", 1)
+            if not valid_env_name(key) or key in {"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"}:
+                return None
+            assignments = True
+            keys.append(key)
+            index += 1
+            continue
+        if assignments and arg.startswith("-"):
+            return None
+        return {"program": arg, "wrapper": wrapper, "env_keys": sorted(set(keys))}
+    return None
+
+
+def fixed_argv_receipt_matches(output, configured, allow_missing=False):
+    if output.get("template") is not None or output.get("requested_pin") is not None:
+        return False
+    if output.get("argv_digest") != configured["argv_digest"]:
+        return False
+    shape = fixed_argv_shape(configured["argv"])
+    argv_executable = output.get("argv_executable")
+    launch = output.get("launch")
+    if argv_executable is None and launch is None:
+        return True
+    if argv_executable is None or type(launch) is not dict or shape is None:
+        return False
+    if argv_executable != shape["program"]:
+        return False
+    if not valid_launch_facts(launch, "argv", allow_missing=allow_missing):
+        return False
+    if launch.get("executable_spec") != argv_executable:
+        return False
+    if launch.get("template_revision") != configured["argv_digest"] or launch.get("launch_digest") != configured["argv_digest"]:
+        return False
+    if launch.get("env_wrapper") != shape["wrapper"] or launch.get("env_keys") != shape["env_keys"]:
+        return False
+    if "argv_digest" in launch and launch.get("argv_digest") != configured["argv_digest"]:
+        return False
+    if "argv" in launch and launch.get("argv") != configured["argv"]:
+        return False
+    return True
 
 def optional_string(value):
     return value is None or type(value) is str
@@ -1094,10 +1249,16 @@ def valid_decision_output(command, argv, output, exit_code):
         launch = output.get("launch")
         if type(launch) is not dict or launch.get("template") != requested_pin:
             return False
+    configured = configured_helper_pin(argv, requested_role) if requested_pin is None else None
+    fixed_configured = (
+        configured is not None
+        and (configured["template"] is not None or configured["argv"] is not None)
+    )
+    if fixed_configured and output.get("source") == "policy":
+        return False
     if output.get("source") == "helpers-pin":
         if requested_pin is not None:
             return False
-        configured = configured_helper_pin(argv, requested_role)
         if configured is None:
             return False
         if configured["template"] is not None:
@@ -1113,9 +1274,7 @@ def valid_decision_output(command, argv, output, exit_code):
             ):
                 return False
         elif configured["argv"] is not None:
-            if output.get("requested_pin") is not None or output.get("argv_digest") != configured["argv_digest"]:
-                return False
-            if output.get("argv_executable") is not None and output.get("argv_executable") != configured["argv"][0]:
+            if not fixed_argv_receipt_matches(output, configured, allow_missing=exit_code == 3):
                 return False
         else:
             return False

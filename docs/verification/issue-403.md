@@ -30,7 +30,7 @@ Post-spawn mutating admission failures carry `reservation-effect-uncertain-recon
 
 ## Automated controlled evidence
 
-`tools/route/tests/discovery.rs` contains forty-eight controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
+`tools/route/tests/discovery.rs` contains fifty-eight controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
 `tools/route/tests/admission.rs` contains controlled read-only, filtering, paging, nonblocking-special-file, and oversized-record tests.
 The discovery tests cover:
 
@@ -74,9 +74,15 @@ The discovery tests cover:
 - fixed-helper template receipts binding to the actual `--helpers` file, requested role, configured pin, and template or launch identity for both `select` and `explain --json` in selected and refused outcomes;
 - genuine fixed-template refusals preserving exit 3 semantics while forged fixed-template replies without a matching helpers pin fail closed;
 - genuine standing-policy selected and refused decisions passing bounded validation for both `select` and `explain --json`;
+- versioned helper documents selecting fixed templates and fixed argv through both bounded verbs while envelope misuse, duplicate envelope keys, and requested-role errors fail closed;
+- malformed or duplicate fields in unrelated sibling helper roles remaining isolated from the requested role;
+- fixed helper template or argv entries taking precedence over replayed policy selected and refused receipts while automatic helper entries and early machine-unverified refusals remain valid;
+- genuine wrapped fixed-argv selections and missing-inner-executable refusals passing bounded validation with the inner harness and resolved `env` wrapper bound to the complete configured argv digest;
+- supplied fixed-argv refusal identities failing closed when they contradict the configured argv, while genuinely omitted launch facts from inspection failures remain valid;
 - control-character reservation identities failing `check-reservations`, discovery, and exact-ID bounded reads together for both `U+001C` alone and `U+001C` followed by `U+2003`;
 - valid missing-absolute-executable inspect diagnostics passing bounded validation, while omitted executable keys fail closed;
 - blank required reservation identity fields failing `check-reservations`, bounded authoritative reads, and discovery together;
+- reservation identity fields accepting exactly 512 UTF-8 bytes and rejecting 514 UTF-8 bytes;
 - artifact identity replacement during failed reservation preflight taking precedence over lock classification;
 - clean exit-2 usage handling for `--timeout-ms 0` without a Python traceback.
 
@@ -127,7 +133,7 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 239 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 245 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
 `mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:03d2cd22d36fdefd50f8692e267674a65275a774a038d2e0c979f9dd8ca5b351`.
 New reservation records larger than 32 KiB are rejected before any reservation file is written.
 Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.
