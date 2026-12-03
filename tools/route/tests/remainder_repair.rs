@@ -3647,6 +3647,187 @@ fn cli_equal_time_standalone_v1_execution_unknown_daily_is_not_hidden_by_weekly_
     }
 }
 
+fn tagged_devin_daily_capture(lab: &Lab, name: &str, amount: u32, state: &str) -> PathBuf {
+    let mut tagged = observation("devin");
+    tagged["windows"][0]["limits"][0]["state"] = serde_json::json!(state);
+    tagged["windows"][0]["limits"][0]["amount"] = serde_json::json!(amount);
+    let metadata = serde_json::json!({
+        "daily": {
+            "category": "restriction",
+            "applicability": {"kind": "account", "execution": "unknown"},
+            "pool": {"status": "unknown"},
+            "source_identifiers": ["userStatus.planStatus.dailyQuotaRemainingPercent"]
+        }
+    });
+    lab.write_json(name, envelope(Some(&tagged), "complete", metadata))
+}
+
+#[test]
+fn cli_tagged_devin_account_unknown_execution_uses_provider_default_daily() {
+    for (amount, state) in [(75, "defined"), (0, "zero")] {
+        let mut lab = Lab::new();
+        lab.template("devin", "devin", &[], serde_json::Value::Null);
+        let capture = tagged_devin_daily_capture(
+            &lab,
+            &format!("r14-tagged-devin-daily-{amount}.json"),
+            amount,
+            state,
+        );
+        let files = [
+            "--remainder-file".into(),
+            capture.to_string_lossy().into_owned(),
+        ];
+        for unknown_quota in ["allow", "deny"] {
+            let policy = lab.policy(&["devin"], "next", unknown_quota);
+            let (code, decision, stderr) = lab.select(&policy, &files);
+            let result = candidate(&decision, "devin");
+            let allowance = &result["allowance"];
+            if amount == 75 {
+                assert_eq!(code, 0, "{unknown_quota} {stderr}: {decision}");
+                assert_eq!(decision["template"], "devin", "{decision}");
+                assert_eq!(allowance["value"], "defined", "{decision}");
+            } else {
+                assert_eq!(code, 3, "{unknown_quota} {stderr}: {decision}");
+                assert_eq!(allowance["value"], "zero", "{decision}");
+                assert!(
+                    result["reasons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|reason| reason == "allowance-zero"),
+                    "{decision}"
+                );
+            }
+            assert_eq!(allowance["remaining"], amount as f64, "{decision}");
+            assert!(
+                allowance["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|window| window == "daily"),
+                "{decision}"
+            );
+            assert_eq!(
+                allowance["pool_keys"].as_array().unwrap().len(),
+                2,
+                "{decision}"
+            );
+        }
+    }
+}
+
+fn forward_compat_capture(lab: &Lab, name: &str, extension: bool) -> PathBuf {
+    let mut capture = observation("devin");
+    capture["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "build-limits",
+            "scope": "product",
+            "unit": "percent",
+            "limits": [{"id": "build-limits_remaining", "field": "remaining", "state": "defined", "amount": 90}]
+        }));
+    let mut daily_applicability = serde_json::json!({"kind": "unknown", "execution": "unknown"});
+    if extension {
+        daily_applicability["future_producer_field"] = serde_json::json!("opaque");
+    }
+    let metadata = serde_json::json!({
+        "build-limits": {
+            "category": "restriction",
+            "applicability": {"kind": "product", "execution": "true", "subject": "build"},
+            "pool": {"status": "established", "id": "build-limit-pool"}
+        },
+        "daily": {
+            "category": "restriction",
+            "applicability": daily_applicability,
+            "pool": {"status": "established"}
+        }
+    });
+    lab.write_json(name, envelope(Some(&capture), "complete", metadata))
+}
+
+#[test]
+fn cli_unknown_applicability_extension_is_opaque_for_cap_one_pool() {
+    let mut lab = Lab::new();
+    lab.template("devin", "devin", &[], serde_json::Value::Null);
+    let before_metadata = serde_json::json!({
+        "daily": {
+            "category": "restriction",
+            "applicability": {"kind": "unknown", "execution": "unknown"},
+            "pool": {"status": "established"}
+        }
+    });
+    let before = lab.write_json(
+        "r14-forward-compat-before.json",
+        envelope(Some(&observation("devin")), "complete", before_metadata),
+    );
+    let allow_policy = lab.policy(&["devin"], "next", "allow");
+    let (code, held_decision, stderr) = lab.select(
+        &allow_policy,
+        &[
+            "--remainder-file".into(),
+            before.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}: {held_decision}");
+    let held_keys = allowance_pool_keys(&held_decision, "devin");
+    assert_eq!(held_keys.len(), 2, "{held_decision}");
+
+    for unknown_quota in ["allow", "deny"] {
+        let policy = lab.policy(&["devin"], "next", unknown_quota);
+        let mut control_keys = Vec::new();
+        for extension in [false, true] {
+            let label = format!("r14-forward-compat-{unknown_quota}-{extension}");
+            let capture = forward_compat_capture(&lab, &format!("{label}.json"), extension);
+            let coordination = lab.root.join(format!("{label}-coordination"));
+            fs::create_dir_all(&coordination).unwrap();
+            fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+            let first_checkout = lab.root.join(format!("{label}-first-checkout"));
+            let second_checkout = lab.root.join(format!("{label}-second-checkout"));
+            git_checkout(&first_checkout);
+            git_checkout(&second_checkout);
+            let held = reserve_constrained(&coordination, "held", &held_keys, &first_checkout);
+            assert_eq!(held.0, 0, "{}", held.2);
+
+            let (code, decision, stderr) = lab.select(
+                &policy,
+                &[
+                    "--remainder-file".into(),
+                    capture.to_string_lossy().into_owned(),
+                ],
+            );
+            assert_eq!(
+                code, 0,
+                "{unknown_quota} extension={extension} {stderr}: {decision}"
+            );
+            let allowance = &candidate(&decision, "devin")["allowance"];
+            assert_eq!(allowance["value"], "defined", "{decision}");
+            assert_eq!(allowance["remaining"], 75.0, "{decision}");
+            assert!(
+                allowance["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|window| window == "daily"),
+                "{decision}"
+            );
+            let keys = allowance_pool_keys(&decision, "devin");
+            assert!(
+                held_keys.iter().all(|key| keys.contains(key)),
+                "held={held_keys:?} emitted={keys:?}"
+            );
+            if extension {
+                assert_eq!(keys, control_keys, "{decision}");
+            } else {
+                control_keys = keys.clone();
+            }
+            let second = reserve_constrained(&coordination, "second", &keys, &second_checkout);
+            assert_eq!(second.0, 2, "{} {}", second.1, second.2);
+            assert!(second.2.contains("pool-limit-full"), "{}", second.2);
+        }
+    }
+}
+
 #[test]
 fn cli_equal_time_complementary_partial_applicability_never_fabricates_positive_or_zero() {
     for (amount, state) in [(75, "defined"), (0, "zero")] {
