@@ -346,13 +346,17 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
             let grants = task_grants(policy, request);
             let (grant, grant_reasons) =
                 task_grant_assessment(&grants, name, candidate, facts, request, None);
-            let grant_authorized = grants.is_empty() || grant.is_some();
+            let non_account_grant_failure = grant_reasons
+                .iter()
+                .any(|reason| reason != "account-unverified");
+            let grant_authorized =
+                grants.is_empty() || grant.is_some() || !non_account_grant_failure;
             let unrestricted = restricted(&candidate.machines, &request.machine, "machine")
                 .is_none()
                 && restricted(&candidate.projects, &request.project, "project").is_none()
                 && restricted(&candidate.contexts, &request.context, "context").is_none()
                 && operation_restriction(&candidate.operations, &request.operation).is_none()
-                && grant_reasons.is_empty()
+                && !non_account_grant_failure
                 && request
                     .technical_boundaries
                     .iter()
@@ -444,33 +448,6 @@ fn valid_account_attestation(attestation: &str, facts: &LaunchFacts, request: &R
         return false;
     }
     account_attestation(facts, launch_cwd, account).as_deref() == Some(attestation)
-}
-
-fn valid_attested_account<'a>(
-    attestation: &'a str,
-    facts: &LaunchFacts,
-    request: &Request,
-) -> Option<&'a str> {
-    let mut parts = attestation.splitn(3, ':');
-    if parts.next() != Some("acct1") {
-        return None;
-    }
-    parts.next()?;
-    let account = parts.next()?;
-    valid_account_attestation(attestation, facts, request).then_some(account)
-}
-
-fn structural_attested_account(attestation: &str) -> Option<&str> {
-    let mut parts = attestation.splitn(3, ':');
-    if parts.next() != Some("acct1") {
-        return None;
-    }
-    let binding = parts.next()?;
-    if binding.len() != 64 || !binding.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let account = parts.next()?;
-    (!account.is_empty()).then_some(account)
 }
 
 fn authorization(
@@ -715,22 +692,6 @@ fn grant_mismatches(
     if grant.context != request.context {
         reasons.push("context-scope-exceeded".into());
     }
-    let structural_accounts: Vec<&str> = request
-        .account_evidence
-        .iter()
-        .filter_map(|evidence| structural_attested_account(evidence))
-        .collect();
-    let unique_structural: BTreeSet<&str> = structural_accounts.iter().copied().collect();
-    let attested_accounts: BTreeSet<&str> = request
-        .account_evidence
-        .iter()
-        .filter_map(|evidence| valid_attested_account(evidence, facts, request))
-        .collect();
-    let manually_verified = attested_accounts.len() == 1
-        && grant.account_ref.as_ref().is_some_and(|expected| {
-            request.account_evidence.contains(expected)
-                && valid_account_attestation(expected, facts, request)
-        });
     let freshly_verified = fresh_account
         .and_then(|account| account)
         .is_some_and(|account| {
@@ -743,14 +704,15 @@ fn grant_mismatches(
                     == Some(expected)
             })
         });
-    // When fresh same-context Remainder identity is available it is authoritative
-    // for current-account reuse; an older copied attestation cannot outvote it.
-    let account_verified = unique_structural.len() == structural_accounts.len()
-        && if fresh_account.is_some() {
-            freshly_verified
-        } else {
-            manually_verified
-        };
+    // A copied attestation is only corroborating input. Exact account-bound
+    // grants always require fresh verified same-context Remainder evidence, and
+    // every supplied static token must be a valid non-contradicting copy of the
+    // grant reference for this exact launch.
+    let static_corroborated = request.account_evidence.iter().all(|evidence| {
+        Some(evidence) == grant.account_ref.as_ref()
+            && valid_account_attestation(evidence, facts, request)
+    });
+    let account_verified = freshly_verified && static_corroborated;
     if !account_verified {
         reasons.push("account-unverified".into());
     }

@@ -2053,6 +2053,7 @@ pub fn assess_at(
                     launch_env_keys,
                     launch_profile,
                     collection_context,
+                    false,
                 )
             })
             .collect()
@@ -2415,6 +2416,7 @@ pub fn verified_fresh_account_for_launch(
                 launch_env_keys,
                 launch_profile,
                 collection_context,
+                true,
             )
         })
         .collect();
@@ -2422,7 +2424,27 @@ pub fn verified_fresh_account_for_launch(
         .first()
         .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
     else {
-        return LaunchAccountEvidence::Absent;
+        let profile = launch_profile.unwrap_or("default");
+        let unscoped_allowed = unscoped_outcome_allowed(&provider, policy, launch_env_keys);
+        let scoped = collection_context
+            .and_then(|context| {
+                evidence
+                    .scoped_context_outcomes
+                    .get(&scoped_context_outcome_key(&provider, profile, context))
+            })
+            .map(String::as_str)
+            .or_else(|| {
+                unscoped_allowed.then_some(())?;
+                evidence
+                    .scoped_outcomes
+                    .get(&scoped_outcome_key(&provider, profile))
+                    .map(String::as_str)
+            });
+        return if scoped == Some("unavailable") {
+            LaunchAccountEvidence::Unusable
+        } else {
+            LaunchAccountEvidence::Absent
+        };
     };
     let newest: Vec<_> = observations
         .into_iter()
@@ -2465,6 +2487,7 @@ fn template_context_matches(
     launch_env_keys: &[String],
     launch_profile: Option<&str>,
     collection_context: Option<&str>,
+    include_mismatch: bool,
 ) -> bool {
     let custom_context = launch_env_keys
         .iter()
@@ -2487,7 +2510,7 @@ fn template_context_matches(
     };
     if !provenance_matches
         || observation.profile != effective_profile
-        || observation.account.binding == "mismatch"
+        || (!include_mismatch && observation.account.binding == "mismatch")
     {
         return false;
     }

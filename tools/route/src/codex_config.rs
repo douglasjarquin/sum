@@ -288,7 +288,7 @@ fn validate_profiles(table: &toml::map::Map<String, toml::Value>, writable_base:
         }
     }
     if let Some(store) = table.get("cli_auth_credentials_store")
-        && string_enum(store, &["file", "keyring"]).is_none()
+        && string_enum(store, &["file", "keyring", "auto", "ephemeral"]).is_none()
     {
         return false;
     }
@@ -437,27 +437,53 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
         marker_dir.join(raw)
     };
     let gitdir = std::fs::canonicalize(gitdir).map_err(|_| CodexConfigError::Invalid)?;
-    if !gitdir.join("HEAD").is_file() {
+    let backlink_path = gitdir.join("gitdir");
+    let commondir_path = gitdir.join("commondir");
+    if !gitdir.join("HEAD").is_file() || !backlink_path.is_file() || !commondir_path.is_file() {
         return Err(CodexConfigError::Invalid);
     }
-    let commondir = gitdir.join("commondir");
-    let common = if commondir.is_file() {
-        let bytes = read_regular(&commondir)?.ok_or(CodexConfigError::Invalid)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| CodexConfigError::Invalid)?;
-        let value = text.trim();
-        if value.is_empty() || value.contains('\0') {
-            return Err(CodexConfigError::Invalid);
-        }
-        let raw = PathBuf::from(value);
-        let path = if raw.is_absolute() {
-            raw
-        } else {
-            gitdir.join(raw)
-        };
-        std::fs::canonicalize(path).map_err(|_| CodexConfigError::Invalid)?
+
+    // A linked worktree is registered only when its metadata points back at the
+    // exact checkout marker being inspected. Without that backlink, copied or
+    // foreign worktree metadata must not borrow the main checkout's trust.
+    let backlink_bytes = read_regular(&backlink_path)?.ok_or(CodexConfigError::Invalid)?;
+    let backlink_text =
+        std::str::from_utf8(&backlink_bytes).map_err(|_| CodexConfigError::Invalid)?;
+    let backlink_value = backlink_text.trim();
+    if backlink_value.is_empty() || backlink_value.contains('\0') {
+        return Err(CodexConfigError::Invalid);
+    }
+    let raw = PathBuf::from(backlink_value);
+    let backlink = if raw.is_absolute() {
+        raw
     } else {
-        gitdir
+        gitdir.join(raw)
     };
+    let backlink = std::fs::canonicalize(backlink).map_err(|_| CodexConfigError::Invalid)?;
+    let pointer = std::fs::canonicalize(pointer).map_err(|_| CodexConfigError::Invalid)?;
+    if backlink != pointer {
+        return Err(CodexConfigError::Invalid);
+    }
+
+    let common_bytes = read_regular(&commondir_path)?.ok_or(CodexConfigError::Invalid)?;
+    let common_text = std::str::from_utf8(&common_bytes).map_err(|_| CodexConfigError::Invalid)?;
+    let common_value = common_text.trim();
+    if common_value.is_empty() || common_value.contains('\0') {
+        return Err(CodexConfigError::Invalid);
+    }
+    let raw = PathBuf::from(common_value);
+    let common = if raw.is_absolute() {
+        raw
+    } else {
+        gitdir.join(raw)
+    };
+    let common = std::fs::canonicalize(common).map_err(|_| CodexConfigError::Invalid)?;
+    if !common.join("HEAD").is_file()
+        || common.file_name().and_then(|name| name.to_str()) != Some(".git")
+        || gitdir.parent() != Some(common.join("worktrees").as_path())
+    {
+        return Err(CodexConfigError::Invalid);
+    }
     common
         .parent()
         .map(Path::to_path_buf)
@@ -583,6 +609,7 @@ fn unmodeled_input_present(home: &Path) -> Result<(), CodexConfigError> {
         home.join("cloud-requirements.toml"),
         home.join("cloud_requirements.toml"),
         home.join("managed_requirements.toml"),
+        home.join("cloud-config-bundle-cache.json"),
         home.join("cloud").join("config.toml"),
         home.join("cloud").join("requirements.toml"),
     ] {
@@ -592,6 +619,26 @@ fn unmodeled_input_present(home: &Path) -> Result<(), CodexConfigError> {
         if path_present(&path)? {
             return Err(CodexConfigError::Invalid);
         }
+    }
+    match std::fs::read_dir(home) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|_| CodexConfigError::Invalid)?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if let Some(namespace) = name
+                    .strip_prefix("managed-config-")
+                    .and_then(|rest| rest.strip_suffix(".json"))
+                    && !namespace.is_empty()
+                {
+                    return Err(CodexConfigError::Invalid);
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(CodexConfigError::Invalid),
     }
     Ok(())
 }

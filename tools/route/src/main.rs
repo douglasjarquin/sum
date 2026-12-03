@@ -297,11 +297,17 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
         None => None,
     };
     let inspected_machine = local_machine();
+    let mut remainder_sets = Vec::new();
+    for path in &args.remainder_files {
+        remainder_sets.push(remainder::read_file(path));
+    }
+    let file_remainder =
+        (!remainder_sets.is_empty()).then(|| remainder::merge(remainder_sets.iter().cloned()));
     let preflight_inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),
         facts: facts.as_ref().map(|(f, rev)| (f, rev.clone())),
-        remainder: None,
+        remainder: file_remainder.as_ref(),
         prequota: None,
         templates_dir: &templates_dir,
         inspected_machine: inspected_machine.as_deref(),
@@ -311,14 +317,10 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
     } else {
         None
     };
-    let remainder_evidence =
-        if automatic && (!args.remainder_files.is_empty() || !args.remainder_live.is_empty()) {
-            let mut sets = Vec::new();
-            for path in &args.remainder_files {
-                sets.push(remainder::read_file(path));
-            }
-            for provider in &args.remainder_live {
-                let mut contexts: Vec<(String, CredentialOverrides)> = Vec::new();
+    if !args.remainder_live.is_empty() {
+        for provider in &args.remainder_live {
+            let mut contexts: Vec<(String, CredentialOverrides)> = Vec::new();
+            if automatic {
                 if let Some(prequota) = &prequota {
                     for name in &prequota.live_templates {
                         let Some(Ok(facts)) = prequota.launches.get(name) else {
@@ -337,19 +339,55 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
                         }
                     }
                 }
-                for (profile, credential_env) in contexts {
-                    sets.push(remainder::invoke_with_context(
-                        provider,
-                        &args.remainder_bin,
-                        &profile,
-                        &credential_env,
-                    ));
+            } else if fixed_helper
+                && let Some(entry) = helpers
+                    .as_ref()
+                    .and_then(|helpers| helpers.get(&args.request.role))
+                && entry.template.is_some()
+            {
+                // Probe the fixed pin once with any file evidence already supplied.
+                // Live collection is bounded to a pin whose only blocker is exact
+                // current-account evidence; unrelated authorization failures never
+                // trigger provider access.
+                let probe = select::decide(&args.request, &preflight_inputs);
+                let non_account_failure = probe.reasons.iter().any(|reason| {
+                    reason != "account-unverified" && reason != "pinned-template-unavailable"
+                });
+                let needs_account = policy.as_ref().is_some_and(|(policy, _)| {
+                    policy.task_grants.values().any(|grant| {
+                        grant.task_id.as_str()
+                            == args.request.task_id.as_deref().unwrap_or_default()
+                            && grant.role == args.request.role
+                            && Some(&grant.template) == entry.template.as_ref()
+                            && grant.account_ref.is_some()
+                    })
+                });
+                if !non_account_failure
+                    && needs_account
+                    && let Some(facts) = &probe.launch
+                    && facts.harness == *provider
+                {
+                    let profile = facts
+                        .credential_profile
+                        .clone()
+                        .unwrap_or_else(|| "default".into());
+                    let context = (profile, facts.env_overrides.clone());
+                    if !contexts.contains(&context) {
+                        contexts.push(context);
+                    }
                 }
             }
-            Some(remainder::merge(sets))
-        } else {
-            None
-        };
+            for (profile, credential_env) in contexts {
+                remainder_sets.push(remainder::invoke_with_context(
+                    provider,
+                    &args.remainder_bin,
+                    &profile,
+                    &credential_env,
+                ));
+            }
+        }
+    }
+    let remainder_evidence = (!remainder_sets.is_empty()).then(|| remainder::merge(remainder_sets));
     let inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),

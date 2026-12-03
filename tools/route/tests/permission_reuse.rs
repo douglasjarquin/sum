@@ -281,7 +281,16 @@ fn exact_task_grant_narrows_standing_policy_and_is_recorded_redacted() {
     lab.inventory();
     let mut policy = lab.policy();
     add_grant(&mut policy, &lab, "devin-dangerous");
-    let decision = lab.decide(&request(), &policy);
+    let evidence = fresh_evidence("account:test", "verified", "fresh", "complete");
+    let mut req = request();
+    req.account_evidence.clear();
+    req.account_evidence.insert(
+        policy["task_grants"]["g1"]["account_ref"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    let decision = decide_with_evidence(&lab, &policy, &req, &evidence);
     assert_eq!(decision.outcome, Outcome::Selected);
     assert_eq!(decision.template.as_deref(), Some("devin-dangerous"));
     let authorization = decision.authorization.as_ref().unwrap();
@@ -554,6 +563,44 @@ sandbox_mode = \"read-only\"
         lab.facts("codex-inherited").permission_posture,
         PermissionPosture::Unknown
     );
+
+    fs::remove_file(authed.join("cloud_config.toml")).unwrap();
+    for cache in [
+        "cloud-config-bundle-cache.json",
+        "managed-config-local.json",
+    ] {
+        fs::write(authed.join(cache), "{}").unwrap();
+        inherited_codex(&lab, &authed);
+        assert_eq!(
+            lab.facts("codex-inherited").permission_posture,
+            PermissionPosture::Unknown,
+            "{cache}"
+        );
+        fs::remove_file(authed.join(cache)).unwrap();
+    }
+    for store in ["auto", "ephemeral", "file", "keyring"] {
+        fs::write(
+            authed.join("config.toml"),
+            format!("{complete}\ncli_auth_credentials_store = \"{store}\"\n"),
+        )
+        .unwrap();
+        inherited_codex(&lab, &authed);
+        assert_eq!(
+            lab.facts("codex-inherited").permission_posture,
+            PermissionPosture::Observed,
+            "{store}"
+        );
+    }
+    fs::write(
+        authed.join("config.toml"),
+        format!("{complete}\ncli_auth_credentials_store = 1\n"),
+    )
+    .unwrap();
+    inherited_codex(&lab, &authed);
+    assert_eq!(
+        lab.facts("codex-inherited").permission_posture,
+        PermissionPosture::Unknown
+    );
 }
 
 #[test]
@@ -693,6 +740,20 @@ fn local_machine() -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
+fn write_fresh_remainder(lab: &Lab) -> PathBuf {
+    let fake = lab.root.join("bin").join("remainder");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+observed=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
+printf '%s\n' "{\"schema_version\":\"v1\",\"provider\":\"${2}\",\"profile\":\"default\",\"account\":{\"last_observed\":\"account:test\",\"binding\":\"verified\"},\"source\":{\"kind\":\"test\",\"name\":\"test\"},\"observed_at\":\"${observed}\",\"freshness\":\"fresh\",\"outcome\":\"complete\",\"windows\":[]}"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fake
+}
+
 #[test]
 fn cli_no_route_is_precise_nonzero_and_redacts_account_context() {
     let lab = Lab::new();
@@ -766,6 +827,10 @@ fn cli_exact_task_grant_reuse_reports_authorization_without_secret_context() {
             lab.root.join("cwd").to_str().unwrap(),
             "--account-evidence",
             policy["task_grants"]["g1"]["account_ref"].as_str().unwrap(),
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            write_fresh_remainder(&lab).to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -818,7 +883,12 @@ fn decide_fixed_helper(
         policy: Some((&parsed_policy, revision)),
         helpers: Some(&parsed_helpers),
         facts: None,
-        remainder: None,
+        remainder: Some(&fresh_evidence(
+            "account:test",
+            "verified",
+            "fresh",
+            "complete",
+        )),
         prequota: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
@@ -1527,6 +1597,7 @@ fn cli_scoped_recheck_matches_unchanged_grant_and_detects_revocation_or_expiry()
     inherited_codex(&lab, &home);
     let mut policy = lab.policy();
     policy["templates"]["codex-inherited"] = lab.candidate("codex-inherited");
+    policy["templates"]["codex-inherited"]["allowance"] = json!({"context": "custom"});
     add_grant(&mut policy, &lab, "codex-inherited");
     policy["roles"]["build"]["preference"] = json!(["codex-inherited"]);
     policy["task_grants"]["g1"]["machine"] = json!(local_machine());
@@ -1535,6 +1606,7 @@ fn cli_scoped_recheck_matches_unchanged_grant_and_detects_revocation_or_expiry()
         .as_str()
         .unwrap()
         .to_string();
+    let remainder_bin = write_fresh_remainder(&lab);
     let policy_path = lab.root.join("routing.json");
     let previous_path = lab.root.join("previous.json");
     let run = |policy: &Value, previous: bool| {
@@ -1561,6 +1633,10 @@ fn cli_scoped_recheck_matches_unchanged_grant_and_detects_revocation_or_expiry()
             lab.root.join("cwd").to_string_lossy().into_owned(),
             "--account-evidence".into(),
             attestation.clone(),
+            "--remainder-live".into(),
+            "codex".into(),
+            "--remainder-bin".into(),
+            remainder_bin.to_string_lossy().into_owned(),
         ];
         if previous {
             args.push("--previous".into());
@@ -1578,7 +1654,7 @@ fn cli_scoped_recheck_matches_unchanged_grant_and_detects_revocation_or_expiry()
     };
 
     let (code, stdout, stderr) = run(&policy, false);
-    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(code, Some(0), "{stderr}\n{stdout}");
     fs::write(&previous_path, &stdout).unwrap();
     let (code, stdout, stderr) = run(&policy, true);
     assert_eq!(code, Some(0), "{stderr}");
@@ -1865,6 +1941,11 @@ fn codex_linked_worktree_uses_resolved_repository_root_and_malformed_pointer_fai
     fs::write(gitdir.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
     fs::write(gitdir.join("commondir"), "../..\n").unwrap();
     fs::write(
+        gitdir.join("gitdir"),
+        format!("{}\n", worktree.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(
         worktree.join(".git"),
         format!("gitdir: {}\n", gitdir.display()),
     )
@@ -1882,6 +1963,64 @@ fn codex_linked_worktree_uses_resolved_repository_root_and_malformed_pointer_fai
     fs::write(worktree.join(".git"), "not-a-gitdir\n").unwrap();
     let malformed = inspect_at(&lab, "codex-inherited", &nested);
     assert_eq!(malformed.permission_posture, PermissionPosture::Unknown);
+}
+
+#[test]
+fn codex_real_worktree_registration_is_required_for_repository_trust() {
+    let lab = Lab::new();
+    lab.inventory();
+    let main = lab.root.join("real-main");
+    let linked = lab.root.join("real-linked");
+    fs::create_dir_all(&main).unwrap();
+    for args in [
+        vec!["init", "--quiet"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&main)
+        .args(["worktree", "add", "--quiet", "-b", "wt"])
+        .arg(&linked)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    write_layer_config(&linked);
+    let home = write_codex_home(&lab, Some(&trusted_project_base(&main)));
+    inherited_codex(&lab, &home);
+    let genuine = inspect_at(&lab, "codex-inherited", &linked);
+    assert!(
+        genuine
+            .effective_permission
+            .contains("sandbox_mode=workspace-write"),
+        "{}",
+        genuine.effective_permission
+    );
+
+    let spoof = lab.root.join("spoofed-checkout");
+    fs::create_dir_all(&spoof).unwrap();
+    let metadata = fs::read_to_string(linked.join(".git")).unwrap();
+    fs::write(spoof.join(".git"), metadata).unwrap();
+    write_layer_config(&spoof);
+    let spoofed = inspect_at(&lab, "codex-inherited", &spoof);
+    assert_eq!(spoofed.permission_posture, PermissionPosture::Unknown);
 }
 
 #[test]
@@ -1987,6 +2126,125 @@ fn fresh_same_context_remainder_identity_authorizes_and_contradiction_fails_clos
             candidate(&decision, "devin-dangerous")
                 .reasons
                 .contains(&"account-unverified".into())
+        );
+    }
+}
+
+#[test]
+fn cli_copied_attestation_never_substitutes_for_current_remainder_evidence() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let mut policy = lab.policy();
+        add_grant(&mut policy, &lab, "devin-dangerous");
+        policy["roles"]["build"]["preference"] = json!(["devin-dangerous"]);
+        policy["task_grants"]["g1"]["expires_at"] = json!(4_000_000_000_u64);
+        policy["task_grants"]["g1"]["machine"] = json!(local_machine());
+        let attestation = policy["task_grants"]["g1"]["account_ref"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let policy_path = lab.root.join("routing.json");
+        fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+        let mut base = vec![
+            "select".to_string(),
+            "--role".into(),
+            "build".into(),
+            "--policy".into(),
+            policy_path.to_string_lossy().into_owned(),
+            "--templates-dir".into(),
+            lab.root.join("templates").to_string_lossy().into_owned(),
+            "--machine".into(),
+            local_machine(),
+            "--project".into(),
+            "example/app".into(),
+            "--context".into(),
+            "work".into(),
+            "--task-id".into(),
+            "sum-399".into(),
+            "--operation".into(),
+            "implement".into(),
+            "--launch-cwd".into(),
+            lab.root.join("cwd").to_string_lossy().into_owned(),
+            "--account-evidence".into(),
+            attestation,
+        ];
+        if fixed {
+            let helpers = lab.root.join("helpers.json");
+            fs::write(&helpers, r#"{"build":{"template":"devin-dangerous"}}"#).unwrap();
+            base.push("--helpers".into());
+            base.push(helpers.to_string_lossy().into_owned());
+        }
+        let run = |extra: &[String]| {
+            let mut args = base.clone();
+            args.extend(extra.iter().cloned());
+            Command::new(env!("CARGO_BIN_EXE_sum-route"))
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let output = run(&[]);
+        assert_eq!(output.status.code(), Some(3), "fixed={fixed}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("account-unverified"),
+            "fixed={fixed}"
+        );
+
+        let date = Command::new("/bin/date")
+            .arg("-u")
+            .arg("+%Y-%m-%dT%H:%M:%SZ")
+            .output()
+            .unwrap();
+        let observed_at = String::from_utf8(date.stdout).unwrap().trim().to_string();
+        let mismatch = lab.root.join("mismatch.json");
+        fs::write(&mismatch, format!(
+            r#"{{"schema_version":"v1","provider":"devin","profile":"default","account":{{"last_observed":"account:test","binding":"mismatch"}},"source":{{"kind":"test","name":"test"}},"observed_at":"{observed_at}","freshness":"fresh","outcome":"complete","windows":[]}}"#
+        )).unwrap();
+        for evidence in [mismatch.clone(), {
+            let unavailable = lab.root.join("unavailable.json");
+            fs::write(&unavailable, r#"{"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[{"category":"quota_collection_failure","origin":"producer","scope":"collection","provider":"devin","profile":"default","message":"bounded collection failed"}]}"#).unwrap();
+            unavailable
+        }] {
+            let output = run(&[
+                "--remainder-file".into(),
+                evidence.to_string_lossy().into_owned(),
+            ]);
+            assert_eq!(output.status.code(), Some(3), "fixed={fixed}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("account-unverified"),
+                "fixed={fixed}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+
+        let fresh = lab.root.join("fresh.json");
+        fs::write(&fresh, format!(
+            r#"{{"schema_version":"v1","provider":"devin","profile":"default","account":{{"last_observed":"account:test","binding":"verified"}},"source":{{"kind":"test","name":"test"}},"observed_at":"{observed_at}","freshness":"fresh","outcome":"complete","windows":[]}}"#
+        )).unwrap();
+        let output = run(&[
+            "--remainder-file".into(),
+            fresh.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "fixed={fixed}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let output = run(&[
+            "--remainder-live".into(),
+            "devin".into(),
+            "--remainder-bin".into(),
+            write_fresh_remainder(&lab).to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "fixed={fixed}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
