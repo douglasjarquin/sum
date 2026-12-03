@@ -4001,6 +4001,23 @@ fn utc_formatting_roundtrips_every_month_leap_dates_and_canonical_fractions() {
         "2027-02-28T23:15:00Z"
     );
     assert!(sum_route::remainder::parse_time("2027-02-29T00:00:00Z").is_none());
+    for value in [
+        "0000-01-01T00:00:00Z",
+        "9999-12-31T23:59:59Z",
+        "9999-12-31T23:59:59.999999999Z",
+    ] {
+        let precise = sum_route::remainder::parse_time_precise(value).unwrap();
+        assert_eq!(
+            sum_route::remainder::format_instant(precise.0, precise.1),
+            value
+        );
+    }
+    for value in ["9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"] {
+        assert!(
+            sum_route::remainder::parse_time(value).is_none(),
+            "out-of-range normalized timestamp accepted: {value}"
+        );
+    }
 
     for (left, right, canonical) in [
         (

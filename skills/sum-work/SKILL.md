@@ -178,6 +178,8 @@ Classify only documented evidence into the recovery outcomes in [template routin
 Never classify arbitrary terminal prose as a provider quota event.
 Remainder collection failure alone is `unavailable-meter`; it is not native exhaustion, sign-out, or replacement evidence.
 An authentication or trust gate is `auth-or-trust-problem` and returns to the operator rather than bypassing the gate or switching account/profile.
+A launch receipt that verifies both `started: false` and `first_message_sent: false` is confirmed non-start evidence.
+Unknown, started-without-delivery, or contradictory receipt fields remain reconciliation evidence.
 
 For a `definitive-pre-launch-failure`, freeze typed attempt evidence, admission reservation state, authority, pool keys, and backoff/reset evidence into `sum-route-recovery-input-v1`, then evaluate `sum-route recover --input FILE` with the same policy, helpers, facts, remainder, template-directory, pin, machine, project, context, capability, and quality inputs used for selection.
 When any attempt carries a reservation identity, pass that admission store with `--coordination-dir`; JSON reservation assertions alone never authorize release.

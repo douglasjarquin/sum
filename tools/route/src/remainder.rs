@@ -3309,8 +3309,7 @@ pub fn parse_time(value: &str) -> Option<i64> {
         30,
         31,
     ];
-    if year == 0
-        || !(1..=12).contains(&month)
+    if !(1..=12).contains(&month)
         || day == 0
         || day > i64::from(days_in_month[(month - 1) as usize])
         || hour > 23
@@ -3354,7 +3353,10 @@ pub fn parse_time(value: &str) -> Option<i64> {
         return None;
     }
     let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
+    let minimum = days_from_civil(0, 1, 1) * 86_400;
+    let maximum = days_from_civil(9999, 12, 31) * 86_400 + 86_399;
+    (minimum..=maximum).contains(&seconds).then_some(seconds)
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {

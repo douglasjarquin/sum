@@ -223,6 +223,7 @@ Eligibility-preserving caller hints still apply before configured preference ord
 
 `quota` is `available`, `low`, `exhausted`, or `unknown`; a missing file, template, or field is unknown.
 `active` counts live assignments against `max_concurrent`; a zero limit is always full, and a positive limit with unknown occupancy is ineligible as `concurrency-unknown` rather than silently unlimited.
+Recovery-filtered fixed named pins apply the same concurrency verdict before live allowance collection and again in final eligibility.
 `ref` is an opaque, non-secret observation reference echoed in the result.
 Remainder evidence, when explicitly supplied, supersedes these coarse quota labels for allowance ranking while `active` still supplies local occupancy facts.
 
@@ -333,6 +334,7 @@ A demonstrated shared pool with no usable post-refusal timing blocks same-pool r
 Without pool keys the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.
 Cooldown evidence is evaluated in canonical attempt order, independent of input array order.
 Reset and retry deadlines are emitted in canonical UTC RFC 3339 form, equal parsed instants have deterministic tie-breaking, and repeated cooldown reasons are deduplicated.
+Timestamps are valid only when their normalized UTC instant remains representable with a four-digit year from `0000` through `9999`.
 For each otherwise authorized timed candidate, recovery first takes the latest applicable future cooldown on that candidate and then chooses the earliest of those per-candidate unblock times as the outer `wait_until`; `wait_candidates` records the supporting template, unblock time, and only the candidate pool keys intersecting active timed cooldowns.
 Elapsed time alone never settles an ambiguous launch, a reservation, a checkpoint, a worker, or an externally visible action.
 

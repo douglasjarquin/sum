@@ -206,6 +206,7 @@ fn fixed_permanently_ineligible(
     args: &Args,
     helpers: Option<&policy::Helpers>,
     policy: Option<&Policy>,
+    capacity_facts: Option<&Facts>,
     facts: &template::LaunchFacts,
     recovery_filter: Option<&select::SelectionFilter>,
     inspected_machine: Option<&str>,
@@ -239,6 +240,18 @@ fn fixed_permanently_ineligible(
         && let Some(policy) = policy
         && let Some(candidate) = policy.templates.get(&facts.template)
     {
+        if let Some(limit) = candidate.max_concurrent {
+            let observed = capacity_facts
+                .and_then(|observed_facts| observed_facts.templates.get(&facts.template))
+                .cloned()
+                .unwrap_or_default();
+            match observed.active {
+                _ if limit == 0 => return true,
+                Some(active) if active >= limit => return true,
+                None => return true,
+                _ => {}
+            }
+        }
         let approved = &candidate.approved;
         if facts.executable.as_ref() != Some(&approved.executable)
             || facts.env_wrapper != approved.env_wrapper
@@ -375,6 +388,7 @@ fn compute_decision_with_machine(
     } else {
         None
     };
+    let capacity_facts = facts.as_ref().map(|(facts, _)| facts);
     let preflight_inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),
@@ -428,6 +442,7 @@ fn compute_decision_with_machine(
                     args,
                     helpers.as_ref(),
                     policy.as_ref().map(|(policy, _)| policy),
+                    capacity_facts,
                     facts,
                     recovery_filter,
                     inspected_machine.as_deref(),
@@ -655,16 +670,8 @@ fn clone_args(args: &Args) -> Args {
     }
 }
 
-fn latest_time_value(values: impl IntoIterator<Item = String>) -> Option<String> {
-    values
-        .into_iter()
-        .filter_map(|value| remainder::parse_time_precise(&value).map(|time| (time, value)))
-        .max_by(|(left_time, left_value), (right_time, right_value)| {
-            left_time
-                .cmp(right_time)
-                .then_with(|| left_value.cmp(right_value))
-        })
-        .map(|(_, value)| value)
+fn latest_instant(values: impl IntoIterator<Item = (i64, u32)>) -> Option<(i64, u32)> {
+    values.into_iter().max()
 }
 
 fn recovery_exit(action: recovery::RecoveryAction) -> ExitCode {
@@ -754,6 +761,7 @@ fn real_recovery_decision(
                 pool_keys: cooldown.pool_keys,
                 usable_timing: cooldown.usable_timing,
                 wait_until: cooldown.wait_until,
+                wait_instant: cooldown.wait_instant,
             })
             .collect();
     let authority = select::SelectionAuthority {
@@ -904,26 +912,29 @@ fn real_recovery_decision(
                     .map(|rule| rule.fallback == policy::Fallback::None)
             })
             .unwrap_or(false);
-        let mut wait_candidates = Vec::new();
+        let mut wait_candidates: Vec<((i64, u32), recovery::WaitCandidate)> = Vec::new();
         if decision.candidates.is_empty()
             && decision
                 .reasons
                 .iter()
                 .any(|reason| reason == "route-backoff-or-reset-pending")
         {
-            let waits: Vec<String> = filter
+            let waits: Vec<(i64, u32)> = filter
                 .pool_cooldowns
                 .iter()
-                .filter_map(|cooldown| cooldown.wait_until.clone())
+                .filter_map(|cooldown| cooldown.wait_instant)
                 .collect();
-            if let Some(unblock_at) = latest_time_value(waits)
+            if let Some(instant) = latest_instant(waits)
                 && let Some(template) = decision.template.clone()
             {
-                wait_candidates.push(recovery::WaitCandidate {
-                    template,
-                    unblock_at,
-                    pool_keys: Vec::new(),
-                });
+                wait_candidates.push((
+                    instant,
+                    recovery::WaitCandidate {
+                        template,
+                        unblock_at: remainder::format_instant(instant.0, instant.1),
+                        pool_keys: Vec::new(),
+                    },
+                ));
             }
         }
         for candidate in &decision.candidates {
@@ -951,7 +962,7 @@ fn real_recovery_decision(
                 })
                 .unwrap_or_default();
             let mut timed_pool_keys = BTreeSet::new();
-            let applicable: Vec<String> = filter
+            let applicable: Vec<(i64, u32)> = filter
                 .pool_cooldowns
                 .iter()
                 .filter(|cooldown| {
@@ -961,7 +972,7 @@ fn real_recovery_decision(
                         .any(|key| pools.contains(key.as_str()))
                 })
                 .filter_map(|cooldown| {
-                    if cooldown.wait_until.is_some() {
+                    if cooldown.wait_instant.is_some() {
                         timed_pool_keys.extend(
                             cooldown
                                 .pool_keys
@@ -970,31 +981,32 @@ fn real_recovery_decision(
                                 .cloned(),
                         );
                     }
-                    cooldown.wait_until.clone()
+                    cooldown.wait_instant
                 })
                 .collect();
-            let unblock_at = latest_time_value(applicable);
-            if let Some(unblock_at) = unblock_at {
-                wait_candidates.push(recovery::WaitCandidate {
-                    template: candidate.template.clone(),
-                    unblock_at,
-                    pool_keys: timed_pool_keys.into_iter().collect(),
-                });
+            if let Some(instant) = latest_instant(applicable) {
+                wait_candidates.push((
+                    instant,
+                    recovery::WaitCandidate {
+                        template: candidate.template.clone(),
+                        unblock_at: remainder::format_instant(instant.0, instant.1),
+                        pool_keys: timed_pool_keys.into_iter().collect(),
+                    },
+                ));
             }
         }
-        wait_candidates.sort_by(|left, right| {
-            remainder::parse_time_precise(&left.unblock_at)
-                .unwrap_or((i64::MAX, u32::MAX))
-                .cmp(
-                    &remainder::parse_time_precise(&right.unblock_at)
-                        .unwrap_or((i64::MAX, u32::MAX)),
-                )
+        wait_candidates.sort_by(|(left_instant, left), (right_instant, right)| {
+            left_instant
+                .cmp(right_instant)
                 .then(left.template.cmp(&right.template))
         });
-        if let Some(first) = wait_candidates.first() {
+        if let Some((_, first)) = wait_candidates.first() {
             output.action = recovery::RecoveryAction::Wait;
             output.wait_until = Some(first.unblock_at.clone());
-            output.wait_candidates = wait_candidates;
+            output.wait_candidates = wait_candidates
+                .into_iter()
+                .map(|(_, candidate)| candidate)
+                .collect();
         } else {
             output.action = recovery::RecoveryAction::Blocked;
         }

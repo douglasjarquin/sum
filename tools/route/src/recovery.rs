@@ -374,6 +374,7 @@ pub struct PoolCooldown {
     pub pool_keys: BTreeSet<String>,
     pub usable_timing: bool,
     pub wait_until: Option<String>,
+    pub wait_instant: Option<(i64, u32)>,
 }
 
 pub fn parse_input(bytes: &[u8]) -> Result<RecoveryInput, String> {
@@ -473,39 +474,12 @@ pub fn validate(input: &RecoveryInput) -> Result<(), String> {
     Ok(())
 }
 
-fn future(value: &Option<String>, now: (i64, u32)) -> bool {
-    value
-        .as_deref()
-        .and_then(parse_time_precise)
-        .is_some_and(|time| time > now)
+fn earliest_instant(values: impl IntoIterator<Item = (i64, u32)>) -> Option<(i64, u32)> {
+    values.into_iter().min()
 }
 
-fn choose_instant(values: impl IntoIterator<Item = String>, latest: bool) -> Option<String> {
-    let mut chosen: Option<(i64, u32)> = None;
-    for value in values {
-        let Some(time) = parse_time_precise(&value) else {
-            continue;
-        };
-        let replace = chosen.is_none_or(|current| {
-            if latest {
-                time > current
-            } else {
-                time < current
-            }
-        });
-        if replace {
-            chosen = Some(time);
-        }
-    }
-    chosen.map(|(seconds, nanos)| format_instant(seconds, nanos))
-}
-
-fn earliest(values: impl IntoIterator<Item = String>) -> Option<String> {
-    choose_instant(values, false)
-}
-
-fn latest_time(values: impl IntoIterator<Item = String>) -> Option<String> {
-    choose_instant(values, true)
+fn latest_instant(values: impl IntoIterator<Item = (i64, u32)>) -> Option<(i64, u32)> {
+    values.into_iter().max()
 }
 
 fn boundary(input: &RecoveryInput, selected: Option<&Route>) -> PermissionBoundary {
@@ -839,9 +813,12 @@ fn potentially_live_or_undelivered(attempt: &Attempt) -> bool {
     let receipt = attempt.launch_receipt.as_ref();
     let started = evidence_bool(receipt, true);
     let first_message = evidence_bool(receipt, false);
-    first_message != EvidenceBool::True
-        || (matches!(started, EvidenceBool::True | EvidenceBool::Unknown)
-            && (!attempt.writer_settled || !attempt.external_actions_rechecked))
+    match (started, first_message) {
+        (EvidenceBool::False, EvidenceBool::False) | (EvidenceBool::True, EvidenceBool::True) => {
+            !attempt.writer_settled || !attempt.external_actions_rechecked
+        }
+        _ => true,
+    }
 }
 
 fn partial_work_unresolved(attempt: &Attempt) -> bool {
@@ -1697,15 +1674,17 @@ pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCo
                 .collect();
             valid_times.sort();
             valid_times.dedup();
-            let wait_until = valid_times
+            let wait_instant = valid_times
                 .iter()
                 .filter(|timing| **timing > now)
                 .max()
-                .map(|(seconds, nanos)| format_instant(*seconds, *nanos));
+                .copied();
+            let wait_until = wait_instant.map(|(seconds, nanos)| format_instant(seconds, nanos));
             PoolCooldown {
                 pool_keys: attempt.pool_keys.iter().cloned().collect(),
                 usable_timing: !valid_times.is_empty(),
                 wait_until,
+                wait_instant,
             }
         })
         .collect();
@@ -1813,8 +1792,10 @@ fn finish_flattened(
             .into_iter()
             .flatten()
         {
-            if future(&Some(time.clone()), now) {
-                until_values.push(time.clone());
+            if let Some(instant) = parse_time_precise(time)
+                && instant > now
+            {
+                until_values.push(instant);
             }
         }
         let route_pools: BTreeSet<&String> = route.pool_keys.iter().collect();
@@ -1826,14 +1807,15 @@ fn finish_flattened(
             if shared {
                 if !cooldown.usable_timing {
                     permanent.push("shared-pool-exhausted-no-reset".to_string());
-                } else if let Some(wait) = &cooldown.wait_until {
-                    until_values.push(wait.clone());
+                } else if let Some(wait) = cooldown.wait_instant {
+                    until_values.push(wait);
                 }
             }
         }
 
         if !permanent.is_empty() || !until_values.is_empty() {
-            let until = latest_time(until_values);
+            let until_instant = latest_instant(until_values);
+            let until = until_instant.map(|(seconds, nanos)| format_instant(seconds, nanos));
             if until.is_none() || !permanent.is_empty() {
                 for reason in &permanent {
                     add_exclusion(
@@ -1852,9 +1834,9 @@ fn finish_flattened(
                 );
             }
             if permanent.is_empty()
-                && let Some(until) = until
+                && let Some(instant) = until_instant
             {
-                wait_candidates.push(until);
+                wait_candidates.push(instant);
             }
             continue;
         }
@@ -1888,9 +1870,9 @@ fn finish_flattened(
             .blockers
             .push("pin-has-no-explicit-authorized-fallback".into());
     }
-    if let Some(wait_until) = earliest(wait_candidates) {
+    if let Some((seconds, nanos)) = earliest_instant(wait_candidates) {
         decision.action = RecoveryAction::Wait;
-        decision.wait_until = Some(wait_until);
+        decision.wait_until = Some(format_instant(seconds, nanos));
         decision
             .blockers
             .push("eligible-routes-waiting-for-reset-or-backoff".into());

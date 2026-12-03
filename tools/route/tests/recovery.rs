@@ -210,6 +210,72 @@ fn unavailable_meter_and_auth_or_trust_never_trigger_replacement() {
 }
 
 #[test]
+fn cli_confirmed_nonstart_auth_and_meter_block_while_unknown_receipts_reconcile() {
+    let lab = SelectorLab::new();
+    for (outcome, source, blocker) in [
+        (
+            "auth-or-trust-problem",
+            "native-auth-or-trust",
+            "authentication-or-trust-requires-operator",
+        ),
+        (
+            "unavailable-meter",
+            "missing",
+            "meter-unavailable-not-quota-or-auth-evidence",
+        ),
+    ] {
+        let mut attempt = prelaunch_attempt();
+        attempt["outcome"] = json!(outcome);
+        attempt["evidence_source"] = json!(source);
+        attempt["writer_settled"] = json!(true);
+        attempt["external_actions_rechecked"] = json!(true);
+        let input = lab.recovery_input(json!([attempt]));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 4, "{stderr}; {decision}");
+        assert_eq!(decision["action"], "blocked");
+        assert!(
+            decision["blockers"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(blocker)),
+            "{decision}"
+        );
+        assert_eq!(decision["writer_reconciliation_required"], false);
+
+        for receipt in [
+            json!({"started":"unknown","first_message_sent":"unknown"}),
+            json!({"started":true,"first_message_sent":false}),
+        ] {
+            let mut attempt = prelaunch_attempt();
+            attempt["outcome"] = json!(outcome);
+            attempt["evidence_source"] = json!(source);
+            attempt["launch_receipt"] = receipt;
+            attempt["writer_settled"] = json!(true);
+            attempt["external_actions_rechecked"] = json!(true);
+            let input = lab.recovery_input(json!([attempt]));
+            let (code, decision, stderr) = lab.recover(&input);
+            assert_eq!(code, 5, "{stderr}; {decision}");
+            assert_eq!(decision["writer_reconciliation_required"], true);
+            assert_eq!(
+                decision["reconciliation_assignment_ids"],
+                json!(["assignment-1"])
+            );
+        }
+
+        let mut attempt = prelaunch_attempt();
+        attempt["outcome"] = json!(outcome);
+        attempt["evidence_source"] = json!(source);
+        attempt.as_object_mut().unwrap().remove("launch_receipt");
+        attempt["writer_settled"] = json!(true);
+        attempt["external_actions_rechecked"] = json!(true);
+        let input = lab.recovery_input(json!([attempt]));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "missing receipt: {stderr}; {decision}");
+        assert_eq!(decision["writer_reconciliation_required"], true);
+    }
+}
+
+#[test]
 fn quota_refusal_uses_pool_cooldown_without_inventing_unknown_identity() {
     let mut value = input();
     value["attempts"] = json!([{
@@ -1430,6 +1496,195 @@ fn fixed_recovery_argv_rejection_never_retries_argv_and_never_rejects_named_argv
     assert_eq!(code, 0, "{stderr}; {decision}");
     assert_eq!(decision["selected_template"], "argv");
     assert_eq!(decision["launch_decision"]["source"], "helpers-pin");
+}
+
+#[test]
+fn fixed_named_zero_capacity_matches_automatic_concurrency_and_skips_collection() {
+    for fixed in [false, true] {
+        let lab = SelectorLab::new();
+        let policy = lab.write_policy();
+        let mut policy_value: Value =
+            serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+        policy_value["templates"]["second"]["max_concurrent"] = json!(0);
+        fs::write(&policy, serde_json::to_string(&policy_value).unwrap()).unwrap();
+        let evidence = devin_remainder_evidence("verified", "fresh", None);
+        let calls = lab.root.join("capacity-collector-calls");
+        let stub = lab.root.join("remainder-capacity-stub");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho called >> '{}'\ncat <<'EOF'\n{evidence}\nEOF\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let helpers = lab.root.join("helpers-zero-capacity.json");
+        if fixed {
+            fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+        }
+        let input = lab.recovery_input(json!([prelaunch_attempt()]));
+        let mut extra = vec![
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            stub.to_str().unwrap(),
+        ];
+        if fixed {
+            extra.push("--helpers");
+            extra.push(helpers.to_str().unwrap());
+        }
+        let (code, decision, stderr) = recover_with_extra(&lab, &input, &extra);
+        assert_eq!(code, 4, "fixed={fixed}: {stderr}; {decision}");
+        assert!(
+            decision["launch_decision"]["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate["template"] == "second"
+                    && candidate["reasons"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("concurrency-full"))),
+            "{decision}"
+        );
+        if fixed {
+            assert!(
+                !calls.exists(),
+                "fixed zero-capacity route reached live collection: {decision}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fixed_argv_zero_allowance_blocks_without_named_policy_or_borrowed_argv_policy() {
+    for unrelated_named_policy in [false, true] {
+        let lab = SelectorLab::new();
+        if unrelated_named_policy {
+            let policy = lab.write_policy();
+            let mut policy_value: Value =
+                serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+            policy_value["templates"]["argv"] = json!({
+                "quality": 1,
+                "approved": policy_value["templates"]["second"]["approved"].clone(),
+                "allowance": {"provider": "grok"}
+            });
+            fs::write(&policy, serde_json::to_string(&policy_value).unwrap()).unwrap();
+        }
+        let mut evidence_value: Value =
+            serde_json::from_str(&devin_remainder_evidence("verified", "fresh", None)).unwrap();
+        evidence_value["windows"][0]["limits"][0]["amount"] = json!(0.0);
+        let evidence = evidence_value.to_string();
+        let stub = lab.root.join("remainder-zero-stub");
+        fs::write(&stub, format!("#!/bin/sh\ncat <<'EOF'\n{evidence}\nEOF\n")).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let helpers = lab.root.join("helpers-argv-zero.json");
+        fs::write(
+            &helpers,
+            format!(
+                r#"{{"build":{{"argv":["{}","--permission-mode","dangerous"]}}}}"#,
+                lab.devin()
+            ),
+        )
+        .unwrap();
+        let input = lab.recovery_input(json!([prelaunch_attempt()]));
+        let (code, decision, stderr) = recover_with_extra(
+            &lab,
+            &input,
+            &[
+                "--helpers",
+                helpers.to_str().unwrap(),
+                "--remainder-live",
+                "devin",
+                "--remainder-bin",
+                stub.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 4, "{unrelated_named_policy}: {stderr}; {decision}");
+        assert_eq!(decision["action"], "blocked");
+        assert!(
+            decision["launch_decision"]["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate["template"] == "argv"
+                    && candidate["reasons"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("allowance-zero"))),
+            "{decision}"
+        );
+    }
+
+    let lab = SelectorLab::new();
+    let mut evidence_value: Value =
+        serde_json::from_str(&devin_remainder_evidence("verified", "fresh", None)).unwrap();
+    evidence_value["windows"][0]["limits"][0]["amount"] = json!(0.0);
+    let evidence = evidence_value.to_string();
+    let stub = lab.root.join("remainder-named-zero-stub");
+    fs::write(&stub, format!("#!/bin/sh\ncat <<'EOF'\n{evidence}\nEOF\n")).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let helpers = lab.root.join("helpers-named-zero.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            stub.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 4, "named control: {stderr}; {decision}");
+    assert!(
+        decision["launch_decision"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate["template"] == "second"
+                && candidate["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("allowance-zero"))),
+        "{decision}"
+    );
+
+    let available = devin_remainder_evidence("verified", "fresh", None);
+    let available_stub = lab.root.join("remainder-argv-available-stub");
+    fs::write(
+        &available_stub,
+        format!("#!/bin/sh\ncat <<'EOF'\n{available}\nEOF\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&available_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let argv_helpers = lab.root.join("helpers-argv-available.json");
+    fs::write(
+        &argv_helpers,
+        format!(
+            r#"{{"build":{{"argv":["{}","--permission-mode","dangerous"]}}}}"#,
+            lab.devin()
+        ),
+    )
+    .unwrap();
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            argv_helpers.to_str().unwrap(),
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            available_stub.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "available argv control: {stderr}; {decision}");
+    assert_eq!(decision["action"], "select");
 }
 
 #[test]
@@ -3192,6 +3447,21 @@ fn utc_cooldown_cli_regressions_cover_months_leap_rollover_order_and_fractions()
             .all(|wait| *wait == json!("2027-01-15T03:00:00.1Z")),
         "fractional spellings did not canonicalize identically: {fractional_waits:?}"
     );
+}
+
+#[test]
+fn cli_rejects_timestamps_whose_normalized_utc_year_leaves_four_digits() {
+    let lab = SelectorLab::new();
+    for reset in ["9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"] {
+        let attempt = quota_attempt_with_pool("pool-a", reset);
+        let input = lab.recovery_input(json!([attempt]));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 2, "reset={reset}: {stderr}; {decision}");
+        assert!(
+            stderr.contains("invalid attempt.reset_at timestamp"),
+            "reset={reset}: {stderr}"
+        );
+    }
 }
 
 #[test]

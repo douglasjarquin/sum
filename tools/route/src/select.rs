@@ -59,6 +59,7 @@ pub struct PoolCooldownFilter {
     pub pool_keys: BTreeSet<String>,
     pub usable_timing: bool,
     pub wait_until: Option<String>,
+    pub wait_instant: Option<(i64, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,7 +526,10 @@ fn argv_pin(
             template: facts.template.clone(),
             preference: 1,
             eligible: problems.is_empty(),
-            quota: crate::policy::Quota::Unknown,
+            quota: effective_quota_with_allowance(
+                crate::policy::Quota::Unknown,
+                allowance.as_ref(),
+            ),
             allowance,
             spend: None,
             reasons: problems.clone(),
@@ -717,6 +721,20 @@ fn fixed_recovery_problems(
         problems.extend(restricted(&candidate.machines, &request.machine, "machine"));
         problems.extend(restricted(&candidate.projects, &request.project, "project"));
         problems.extend(restricted(&candidate.contexts, &request.context, "context"));
+        if let Some(limit) = candidate.max_concurrent {
+            let observed = inputs
+                .facts
+                .as_ref()
+                .and_then(|(observed_facts, _)| observed_facts.templates.get(&facts.template))
+                .cloned()
+                .unwrap_or_default();
+            match observed.active {
+                _ if limit == 0 => problems.push("concurrency-full".into()),
+                Some(active) if active >= limit => problems.push("concurrency-full".into()),
+                None => problems.push("concurrency-unknown".into()),
+                _ => {}
+            }
+        }
     }
     let fixed_allowance = fixed_allowance_assessment(inputs, facts, request, launch_kind);
     let pools: BTreeSet<&str> = fixed_allowance
@@ -745,6 +763,26 @@ fn fixed_recovery_problems(
     }
     if timed_shared_cooldown {
         problems.push("route-backoff-or-reset-pending".into());
+    }
+    if launch_kind == FixedLaunchKind::ArgvOnly
+        && let Some(assessment) = fixed_allowance.as_ref()
+    {
+        if assessment.reserve_blocked {
+            problems.push("allowance-reserve-blocked".into());
+        }
+        if assessment.current_zero
+            || matches!(
+                (assessment.status, assessment.value),
+                (
+                    crate::remainder::AllowanceStatus::Fresh
+                        | crate::remainder::AllowanceStatus::FreshHistoricalBinding
+                        | crate::remainder::AllowanceStatus::Partial,
+                    crate::remainder::AllowanceValue::Zero
+                )
+            )
+        {
+            problems.push("allowance-zero".into());
+        }
     }
     if let Some(spend) = fixed_spend_decision(inputs, facts, fixed_allowance.as_ref(), launch_kind)
     {
