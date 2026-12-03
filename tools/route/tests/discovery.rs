@@ -414,6 +414,26 @@ fn corrupt_or_locked_reservation_files_are_unavailable_not_capacity_truth() {
             .any(|item| item == "reservation-corrupt")
     );
 
+    fs::write(
+        coordination.join("reservations/rsv_bad.json"),
+        "{\"schema\":\"sum-route-reservation-v1\",\"reservation_id\":\"rsv_bad\"}",
+    )
+    .unwrap();
+    fs::set_permissions(
+        coordination.join("reservations/rsv_bad.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let result = lab.discover(&["--coordination-dir", &coordination_arg]);
+    assert_eq!(state(&result), "inaccessible-reservation");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-corrupt")
+    );
+
     fs::remove_file(coordination.join("reservations/rsv_bad.json")).unwrap();
     let lock_path = coordination.join("lock");
     let lock = fs::OpenOptions::new()

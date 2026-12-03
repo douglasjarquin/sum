@@ -9,6 +9,7 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import selectors
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import unicodedata
 
 try:
     import fcntl
@@ -210,6 +212,81 @@ def validate_contract(value, package_version, expected_digest):
     return not diagnostics, sorted(set(diagnostics)), value
 
 
+RESERVATION_FIELDS = {
+    "schema",
+    "reservation_id",
+    "task_id",
+    "assignment_id",
+    "role",
+    "template",
+    "pool_key",
+    "pool_keys",
+    "policy_revision",
+    "template_revision",
+    "state",
+    "estimate",
+    "repository",
+    "checkout",
+    "limits",
+    "created_at",
+    "updated_at",
+}
+REQUIRED_RESERVATION_STRINGS = {
+    "schema",
+    "reservation_id",
+    "task_id",
+    "assignment_id",
+    "role",
+    "template",
+    "pool_key",
+    "policy_revision",
+    "template_revision",
+    "state",
+    "created_at",
+    "updated_at",
+}
+RESERVATION_STATES = {"reserved", "active", "uncertain", "released"}
+LIMIT_FIELDS = {"total", "per_repository", "per_pool", "per_checkout"}
+
+
+def valid_reservation(value):
+    if not isinstance(value, dict) or not set(value).issubset(RESERVATION_FIELDS):
+        return False
+    if any(not isinstance(value.get(field), str) for field in REQUIRED_RESERVATION_STRINGS):
+        return False
+    if value["state"] not in RESERVATION_STATES:
+        return False
+    if "pool_keys" in value and (
+        not isinstance(value["pool_keys"], list)
+        or any(not isinstance(item, str) for item in value["pool_keys"])
+    ):
+        return False
+    for field in ("repository", "checkout"):
+        if field in value and value[field] is not None and not isinstance(value[field], str):
+            return False
+    if "limits" in value:
+        limits = value["limits"]
+        if not isinstance(limits, dict) or not set(limits).issubset(LIMIT_FIELDS):
+            return False
+        for limit in limits.values():
+            if limit is not None and (type(limit) is not int or not 0 <= limit <= 4294967295):
+                return False
+    if "estimate" in value and value["estimate"] is not None:
+        estimate = value["estimate"]
+        if not isinstance(estimate, dict) or set(estimate) != {"amount", "unit"}:
+            return False
+        amount = estimate["amount"]
+        if type(amount) not in (int, float) or not math.isfinite(amount) or amount < 0:
+            return False
+        if (
+            not isinstance(estimate["unit"], str)
+            or not 1 <= len(estimate["unit"]) <= 64
+            or any(unicodedata.category(char) == "Cc" for char in estimate["unit"])
+        ):
+            return False
+    return True
+
+
 def private_directory_problem(path):
     try:
         stat = path.lstat()
@@ -285,8 +362,8 @@ def reservation_probe(root):
             value = parse_json(path.read_bytes())
             if not isinstance(value, dict) or value.get("schema") != RESERVATION_SCHEMA:
                 raise ValueError("wrong reservation schema")
-            if value.get("reservation_id") != path.stem:
-                raise ValueError("reservation identity mismatch")
+            if value.get("reservation_id") != path.stem or not valid_reservation(value):
+                raise ValueError("invalid reservation")
         except (OSError, ValueError, UnicodeDecodeError):
             diagnostics.append("reservation-corrupt")
     if diagnostics:

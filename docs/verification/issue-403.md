@@ -39,7 +39,7 @@ They cover:
 - `malformed-output` for non-JSON, duplicate-keyed JSON, missing-required-field schema output, non-strict constants, and oversized output under the bounded capture;
 - unknown additive contract fields remaining opaque while a valid contract is `available`;
 - a not-yet-created coordination directory remaining compatible without the read-only probe creating it;
-- `inaccessible-reservation` for corrupt admission JSON, a locked admission lock file, and a reservation directory without the required private owner-writable mode.
+- `inaccessible-reservation` for corrupt or incomplete admission JSON, a locked admission lock file, and a reservation directory without the required private owner-writable mode.
 
 `tests/test_route_discovery.py` adds three Cargo-free controlled tests proving that the resolver still returns structured `absent` and `explicitly-disabled` fallback states when no Rust toolchain or helper binary is present, while a missing explicit checkout remains a usage error rather than a helper state.
 The tests prove controlled CLI, discovery, compatibility, and fault-handling behavior.
