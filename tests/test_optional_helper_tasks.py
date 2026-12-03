@@ -405,6 +405,11 @@ class OptionalHelperTasksTest(unittest.TestCase):
             "MISE_TASK_NAME",
             "MISE_TASK_FILE",
             "MISE_TASK_DIR",
+            "MISE_ENABLE_TOOLS",
+            "MISE_RUST_VERSION",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
             "SUM_BIN_DIR",
             "CARGO_TARGET_DIR",
         ):
@@ -413,6 +418,8 @@ class OptionalHelperTasksTest(unittest.TestCase):
             {
                 "HOME": str(home),
                 "TMPDIR": str(home.parent),
+                "MISE_DISABLE_TOOLS": "rust",
+                "MISE_TRUSTED_CONFIG_PATHS": str(ROOT),
                 "PATH": os.pathsep.join(
                     (str(bin_dir), str(Path(mise).parent), "/usr/bin", "/bin")
                 ),
