@@ -194,6 +194,42 @@ def _feature_map_row(feature_map, scenario):
     return cells
 
 
+def _list_item_label(item):
+    label = item.strip()
+    match = re.match(r"^(?:`([^`]+)`|\*\*([^*]+)\*\*)(?:\s*:\s*.*|\s+—\s+.*)?$", label)
+    if match:
+        return (match.group(1) or match.group(2)).strip()
+    label = re.sub(r"\s+—\s+.*$", "", label)
+    return re.sub(r":\s*.*$", "", label).strip()
+
+
+def _list_blocks(text):
+    blocks = []
+    current = []
+    fenced = False
+
+    def finish():
+        nonlocal current
+        if current:
+            blocks.append(current)
+            current = []
+
+    for line in text.splitlines():
+        if re.match(r"^\s*(```|~~~)", line):
+            finish()
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        item = re.match(r"^\s*(?:\d+\.|[-*])\s+(.+?)\s*$", line)
+        if item:
+            current.append(_list_item_label(item.group(1)))
+        else:
+            finish()
+    finish()
+    return blocks
+
+
 def _instruction_errors(resume, factory, operations):
     errors = []
     try:
@@ -201,24 +237,11 @@ def _instruction_errors(resume, factory, operations):
     except AssertionError as exc:
         return [str(exc)]
 
-    positions = []
-    missing = []
-    for heading in SECTION_HEADINGS:
-        position = catchup.find(f"`{heading}`")
-        if position < 0:
-            position = catchup.find(heading)
-        positions.append(position)
-        if position < 0:
-            missing.append(heading)
-    if missing:
-        errors.append(f"section headings missing: {missing!r}")
-    elif positions != sorted(positions):
-        errors.append(f"section headings out of order: {positions!r}")
-
-    try:
-        _markdown_section(factory, "Operator catch-up and status")
-    except AssertionError as exc:
-        errors.append(str(exc))
+    blocks = _list_blocks(catchup)
+    if SECTION_HEADINGS not in blocks:
+        errors.append(f"section headings are not an exact ordered list block: {blocks!r}")
+    if "../sum-resume/SKILL.md#catch-up-and-status" not in factory:
+        errors.append("factory catch-up link missing")
     if "../../sum-resume/SKILL.md#catch-up-and-status" not in operations:
         errors.append("factory operations catch-up link missing")
     return errors
