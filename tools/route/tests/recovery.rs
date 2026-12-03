@@ -4310,3 +4310,121 @@ fn equivalent_receipt_target_spellings_do_not_change_tie_break_order() {
         assert_eq!(forward, reverse);
     }
 }
+
+fn post_launch_duplicate_rows(outcome: &str, receipt: Option<Value>) -> Vec<Value> {
+    let source = if outcome == "confirmed-native-quota-refusal" {
+        "native-provider-refusal"
+    } else {
+        "native-worker-failure"
+    };
+    let first = json!({
+        "assignment_id":"attempt-receipt",
+        "template":"first",
+        "outcome":outcome,
+        "evidence_source":source,
+        "observed_at":"2026-12-03T01:58:00Z",
+        "worktree_changes":"confirmed-none",
+        "writer_settled":true,
+        "external_actions_rechecked":true
+    });
+    let mut second = first.clone();
+    if let Some(receipt) = receipt {
+        second["launch_receipt"] = receipt;
+    }
+    vec![first, second]
+}
+
+#[test]
+fn empty_and_opaque_only_post_launch_receipts_are_absent_in_both_input_orders() {
+    for outcome in ["settled-worker-failure", "confirmed-native-quota-refusal"] {
+        let lab = SelectorLab::new();
+        let baseline_rows = post_launch_duplicate_rows(outcome, None);
+        let (
+            (baseline_code, baseline, baseline_stderr),
+            (baseline_reverse_code, baseline_reverse, baseline_reverse_stderr),
+        ) = run_attempts_both_orders(&lab, baseline_rows);
+        assert_eq!(baseline_code, 5, "{baseline_stderr}; {baseline}");
+        assert_eq!(
+            baseline_reverse_code, 5,
+            "{baseline_reverse_stderr}; {baseline_reverse}"
+        );
+        assert_eq!(baseline, baseline_reverse);
+        assert_eq!(
+            baseline["blockers"],
+            json!(["native-launch-delivery-state-unresolved"])
+        );
+        for receipt in [json!({}), json!({"producer_note":"opaque"})] {
+            let rows = post_launch_duplicate_rows(outcome, Some(receipt));
+            let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+                run_attempts_both_orders(&lab, rows);
+            assert_eq!(forward_code, 5, "{forward_stderr}; {forward}");
+            assert_eq!(reverse_code, 5, "{reverse_stderr}; {reverse}");
+            assert_eq!(forward, reverse);
+            assert_eq!(forward, baseline);
+        }
+    }
+}
+
+fn leap_settlement(target: &str) -> Value {
+    let mut settlement = settled_partial_observation("checkpoint-leap", "3333333", None);
+    settlement["observed_at"] = json!("2017-01-01T00:00:01Z");
+    settlement["reconciliation_receipt"] = json!({
+        "assignment_id":"attempt-b",
+        "disposition":"verified",
+        "prior_outcome":"ambiguous-launch",
+        "prior_observed_at":target
+    });
+    settlement
+}
+
+fn leap_ambiguous(observed_at: &str) -> Value {
+    json!({
+        "assignment_id":"attempt-b",
+        "template":"first",
+        "outcome":"ambiguous-launch",
+        "evidence_source":"missing",
+        "observed_at":observed_at,
+        "worktree_changes":"confirmed-none"
+    })
+}
+
+#[test]
+fn leap_second_and_midnight_are_distinct_receipt_targets_in_both_input_orders() {
+    let lab = SelectorLab::new();
+    let rows = vec![
+        leap_ambiguous("2016-12-31T23:59:60Z"),
+        leap_ambiguous("2017-01-01T00:00:00Z"),
+        leap_settlement("2017-01-01T00:00:00Z"),
+    ];
+    let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+        run_attempts_both_orders(&lab, rows);
+    assert_eq!(forward_code, 5, "{forward_stderr}; {forward}");
+    assert_eq!(reverse_code, 5, "{reverse_stderr}; {reverse}");
+    assert_eq!(forward["action"], "reconcile-required");
+    assert_eq!(reverse["action"], "reconcile-required");
+    assert_eq!(forward, reverse);
+}
+
+#[test]
+fn midnight_receipt_does_not_reconcile_leap_second_observation() {
+    let lab = SelectorLab::new();
+    let input = lab.recovery_input(json!([
+        leap_ambiguous("2016-12-31T23:59:60Z"),
+        leap_settlement("2017-01-01T00:00:00Z")
+    ]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "reconcile-required");
+}
+
+#[test]
+fn offset_equivalent_leap_second_receipt_reconciles_leap_second_observation() {
+    let lab = SelectorLab::new();
+    let input = lab.recovery_input(json!([
+        leap_ambiguous("2016-12-31T23:59:60Z"),
+        leap_settlement("2017-01-01T00:59:60+01:00")
+    ]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "select");
+}

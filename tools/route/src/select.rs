@@ -13,7 +13,7 @@ use crate::policy::{
     Facts, Fallback, Helpers, PaidSpend, Policy, Quota, QuotaUse, SavedResetCapability,
     SavedResetSpend, SpendAuthorization, SpendEnforcement, UnknownQuota,
 };
-use crate::remainder::{self, AllowanceAssessment, AllowanceStatus, EvidenceSet};
+use crate::remainder::{self, AllowanceAssessment, AllowanceStatus, EvidenceSet, PreciseInstant};
 use crate::template::{self, LaunchFacts};
 
 pub const DECISION_SCHEMA: &str = "sum-route-decision-v1";
@@ -59,7 +59,7 @@ pub struct PoolCooldownFilter {
     pub pool_keys: BTreeSet<String>,
     pub usable_timing: bool,
     pub wait_until: Option<String>,
-    pub wait_instant: Option<(i64, u32)>,
+    pub wait_instant: Option<PreciseInstant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

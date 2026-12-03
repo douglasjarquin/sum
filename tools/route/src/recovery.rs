@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission::ReservationState;
 use crate::policy::SpendAuthorization;
-use crate::remainder::{format_instant, parse_time, parse_time_precise};
+use crate::remainder::{PreciseInstant, format_precise_instant, parse_time, parse_time_precise};
 use crate::select::SpendRoute;
 
 pub const INPUT_SCHEMA: &str = "sum-route-recovery-input-v1";
@@ -375,7 +375,7 @@ pub struct PoolCooldown {
     pub pool_keys: BTreeSet<String>,
     pub usable_timing: bool,
     pub wait_until: Option<String>,
-    pub wait_instant: Option<(i64, u32)>,
+    pub wait_instant: Option<PreciseInstant>,
 }
 
 pub fn parse_input(bytes: &[u8]) -> Result<RecoveryInput, String> {
@@ -475,11 +475,11 @@ pub fn validate(input: &RecoveryInput) -> Result<(), String> {
     Ok(())
 }
 
-fn earliest_instant(values: impl IntoIterator<Item = (i64, u32)>) -> Option<(i64, u32)> {
+fn earliest_instant(values: impl IntoIterator<Item = PreciseInstant>) -> Option<PreciseInstant> {
     values.into_iter().min()
 }
 
-fn latest_instant(values: impl IntoIterator<Item = (i64, u32)>) -> Option<(i64, u32)> {
+fn latest_instant(values: impl IntoIterator<Item = PreciseInstant>) -> Option<PreciseInstant> {
     values.into_iter().max()
 }
 
@@ -723,8 +723,11 @@ fn launch_receipt_has_typed_evidence(receipt: &LaunchReceipt) -> bool {
         || receipt.native_address.is_some()
 }
 
-fn launch_receipt_material(receipt: &LaunchReceipt) -> Option<&LaunchReceipt> {
-    launch_receipt_has_typed_evidence(receipt).then_some(receipt)
+fn effective_launch_receipt(attempt: &Attempt) -> Option<&LaunchReceipt> {
+    attempt
+        .launch_receipt
+        .as_ref()
+        .filter(|receipt| launch_receipt_has_typed_evidence(receipt))
 }
 
 fn reconciliation_material_eq(left: &ReconciliationReceipt, right: &ReconciliationReceipt) -> bool {
@@ -746,13 +749,8 @@ fn attempt_material_eq(left: &Attempt, right: &Attempt) -> bool {
         && left.outcome == right.outcome
         && left.evidence_source == right.evidence_source
         && match (
-            left.launch_receipt
-                .as_ref()
-                .and_then(launch_receipt_material),
-            right
-                .launch_receipt
-                .as_ref()
-                .and_then(launch_receipt_material),
+            effective_launch_receipt(left),
+            effective_launch_receipt(right),
         ) {
             (Some(left), Some(right)) => launch_receipt_material_eq(left, right),
             (None, None) => true,
@@ -780,7 +778,7 @@ fn attempt_material_eq(left: &Attempt, right: &Attempt) -> bool {
 }
 
 fn classification_contradicts_evidence(attempt: &Attempt) -> bool {
-    let receipt = attempt.launch_receipt.as_ref();
+    let receipt = effective_launch_receipt(attempt);
     let started = evidence_bool(receipt, true);
     let first_message = evidence_bool(receipt, false);
     if started == EvidenceBool::False && first_message == EvidenceBool::True {
@@ -810,7 +808,7 @@ fn classification_contradicts_evidence(attempt: &Attempt) -> bool {
 }
 
 fn delivery_proven(attempt: &Attempt) -> bool {
-    let receipt = attempt.launch_receipt.as_ref();
+    let receipt = effective_launch_receipt(attempt);
     evidence_bool(receipt, true) == EvidenceBool::True
         && evidence_bool(receipt, false) == EvidenceBool::True
 }
@@ -835,7 +833,7 @@ fn potentially_live_or_undelivered(attempt: &Attempt) -> bool {
     if attempt.outcome == AttemptOutcome::DefinitivePreLaunchFailure {
         return false;
     }
-    let receipt = attempt.launch_receipt.as_ref();
+    let receipt = effective_launch_receipt(attempt);
     let started = evidence_bool(receipt, true);
     let first_message = evidence_bool(receipt, false);
     match (started, first_message) {
@@ -965,12 +963,12 @@ fn finalize_reconciliation(decision: &mut RecoveryDecision, attempts: &[Attempt]
     };
 }
 
-fn attempt_time(attempt: &Attempt) -> Option<(i64, u32)> {
+fn attempt_time(attempt: &Attempt) -> Option<PreciseInstant> {
     attempt.observed_at.as_deref().and_then(parse_time_precise)
 }
 
-fn observation_time_key(attempt: &Attempt) -> (i64, u32) {
-    attempt_time(attempt).unwrap_or((i64::MIN, 0))
+fn observation_time_key(attempt: &Attempt) -> PreciseInstant {
+    attempt_time(attempt).unwrap_or((i64::MIN, false, 0))
 }
 
 #[derive(Serialize)]
@@ -985,7 +983,7 @@ struct ReconciliationReceiptKey<'a> {
     assignment_id: &'a str,
     disposition: &'a str,
     prior_outcome: Option<AttemptOutcome>,
-    prior_observed_at: Option<(i64, u32)>,
+    prior_observed_at: Option<PreciseInstant>,
 }
 
 #[derive(Serialize)]
@@ -997,10 +995,10 @@ struct AttemptKey<'a> {
     evidence_source: &'a EvidenceSource,
     launch_receipt: Option<LaunchReceiptKey<'a>>,
     reconciliation_receipt: Option<ReconciliationReceiptKey<'a>>,
-    observed_at: Option<(i64, u32)>,
+    observed_at: Option<PreciseInstant>,
     pool_keys: &'a [String],
-    reset_at: Option<(i64, u32)>,
-    retry_at: Option<(i64, u32)>,
+    reset_at: Option<PreciseInstant>,
+    retry_at: Option<PreciseInstant>,
     reservation_id: Option<&'a str>,
     reservation_state: Option<&'a ReservationState>,
     unused_reservation_confirmed: bool,
@@ -1020,15 +1018,11 @@ fn attempt_content_key(attempt: &Attempt) -> String {
         launch_kind: attempt.launch_kind,
         outcome: &attempt.outcome,
         evidence_source: &attempt.evidence_source,
-        launch_receipt: attempt
-            .launch_receipt
-            .as_ref()
-            .and_then(launch_receipt_material)
-            .map(|receipt| LaunchReceiptKey {
-                started: receipt.started,
-                first_message_sent: receipt.first_message_sent,
-                native_address: receipt.native_address.as_deref(),
-            }),
+        launch_receipt: effective_launch_receipt(attempt).map(|receipt| LaunchReceiptKey {
+            started: receipt.started,
+            first_message_sent: receipt.first_message_sent,
+            native_address: receipt.native_address.as_deref(),
+        }),
         reconciliation_receipt: attempt.reconciliation_receipt.as_ref().map(|receipt| {
             ReconciliationReceiptKey {
                 assignment_id: &receipt.assignment_id,
@@ -1161,7 +1155,13 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
                         let still_open = open_unresolved
                             .iter()
                             .any(|open| open.assignment_id == attempt.assignment_id);
-                        if !ever_matched || still_open {
+                        let exact_target_present = receipt.prior_outcome.is_some()
+                            && receipt
+                                .prior_observed_at
+                                .as_deref()
+                                .and_then(parse_time_precise)
+                                .is_some();
+                        if !exact_target_present && (!ever_matched || still_open) {
                             return Err("attempt-observation-contradicts-unresolved-history".into());
                         }
                     }
@@ -1243,7 +1243,7 @@ fn classification_error(input: &RecoveryInput, attempts: &[Attempt]) -> Option<R
         decision
     };
     for attempt in attempts {
-        let receipt = attempt.launch_receipt.as_ref();
+        let receipt = effective_launch_receipt(attempt);
         let started = evidence_bool(receipt, true);
         let first_message = evidence_bool(receipt, false);
         if started == EvidenceBool::False && first_message == EvidenceBool::True {
@@ -1755,20 +1755,20 @@ pub fn rejected_argv_only(attempts: &[Attempt]) -> bool {
 /// Validated quota cooldown facts. Timing is usable only when it postdates the
 /// observed refusal; a stale timestamp never clears and never waits validly.
 pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCooldown> {
-    let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, 0));
+    let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, false, 0));
     let canonical_attempts = chronological_attempts(attempts);
     let mut cooldowns: Vec<PoolCooldown> = canonical_attempts
         .iter()
         .filter(|attempt| attempt.outcome == AttemptOutcome::ConfirmedNativeQuotaRefusal)
         .filter(|attempt| attempt.evidence_source == EvidenceSource::NativeProviderRefusal)
         .filter(|attempt| {
-            evidence_bool(attempt.launch_receipt.as_ref(), true) == EvidenceBool::True
-                && evidence_bool(attempt.launch_receipt.as_ref(), false) == EvidenceBool::True
+            evidence_bool(effective_launch_receipt(attempt), true) == EvidenceBool::True
+                && evidence_bool(effective_launch_receipt(attempt), false) == EvidenceBool::True
         })
         .filter(|attempt| !attempt.pool_keys.is_empty())
         .map(|attempt| {
             let observed = attempt.observed_at.as_deref().and_then(parse_time_precise);
-            let mut valid_times: Vec<(i64, u32)> = [&attempt.reset_at, &attempt.retry_at]
+            let mut valid_times: Vec<PreciseInstant> = [&attempt.reset_at, &attempt.retry_at]
                 .into_iter()
                 .flatten()
                 .filter_map(|time| {
@@ -1787,7 +1787,7 @@ pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCo
                 .filter(|timing| **timing > now)
                 .max()
                 .copied();
-            let wait_until = wait_instant.map(|(seconds, nanos)| format_instant(seconds, nanos));
+            let wait_until = wait_instant.map(format_precise_instant);
             PoolCooldown {
                 pool_keys: attempt.pool_keys.iter().cloned().collect(),
                 usable_timing: !valid_times.is_empty(),
@@ -1837,7 +1837,7 @@ fn finish_flattened(
     mut decision: RecoveryDecision,
 ) -> RecoveryDecision {
     let latest = attempts.last().expect("nonempty attempts");
-    let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, 0));
+    let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, false, 0));
     let failed = rejected_templates(&input.attempts);
     let cooldowns = pool_cooldowns(input, &input.attempts);
 
@@ -1923,7 +1923,7 @@ fn finish_flattened(
 
         if !permanent.is_empty() || !until_values.is_empty() {
             let until_instant = latest_instant(until_values);
-            let until = until_instant.map(|(seconds, nanos)| format_instant(seconds, nanos));
+            let until = until_instant.map(format_precise_instant);
             if until.is_none() || !permanent.is_empty() {
                 for reason in &permanent {
                     add_exclusion(
@@ -1978,9 +1978,9 @@ fn finish_flattened(
             .blockers
             .push("pin-has-no-explicit-authorized-fallback".into());
     }
-    if let Some((seconds, nanos)) = earliest_instant(wait_candidates) {
+    if let Some(instant) = earliest_instant(wait_candidates) {
         decision.action = RecoveryAction::Wait;
-        decision.wait_until = Some(format_instant(seconds, nanos));
+        decision.wait_until = Some(format_precise_instant(instant));
         decision
             .blockers
             .push("eligible-routes-waiting-for-reset-or-backoff".into());

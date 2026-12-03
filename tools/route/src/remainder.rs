@@ -430,7 +430,11 @@ impl EvidenceSet {
             .filter(|observation| observation.provider == provider)
             .collect();
         found.sort_by_key(|observation| {
-            std::cmp::Reverse(parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
+            std::cmp::Reverse(parse_time_precise(&observation.observed_at).unwrap_or((
+                i64::MIN,
+                false,
+                0,
+            )))
         });
         found
     }
@@ -1916,7 +1920,9 @@ fn reconcile_equal_time_observations(observations: &[&Observation]) -> Observati
         ordered
             .iter()
             .filter_map(|observation| observation.source_at.as_deref())
-            .min_by_key(|source_at| parse_time_precise(source_at).unwrap_or((i64::MAX, u32::MAX)))
+            .min_by_key(|source_at| {
+                parse_time_precise(source_at).unwrap_or((i64::MAX, true, u32::MAX))
+            })
             .map(str::to_string)
     };
     merged.freshness = if ordered
@@ -2032,10 +2038,9 @@ pub fn assess_at(
             })
             .collect()
     };
-    let Some(newest_time) = observations
-        .first()
-        .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
-    else {
+    let Some(newest_time) = observations.first().map(|observation| {
+        parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, false, 0))
+    }) else {
         return absent_assessment(
             &provider,
             evidence,
@@ -2047,7 +2052,8 @@ pub fn assess_at(
     let newest_observations: Vec<_> = observations
         .into_iter()
         .filter(|observation| {
-            parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)) == newest_time
+            parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, false, 0))
+                == newest_time
         })
         .collect();
     let reconciled = reconcile_equal_time_observations(&newest_observations);
@@ -3225,11 +3231,17 @@ pub fn format_time(seconds: i64) -> String {
     )
 }
 
-/// Format one precise instant canonically in UTC. Fractional seconds are
-/// derived from the parsed nanosecond value, not from the input's spelling:
-/// trailing zeros are stripped and a zero fraction is omitted.
+pub type PreciseInstant = (i64, bool, u32);
+
 pub fn format_instant(seconds: i64, nanos: u32) -> String {
+    format_precise_instant((seconds, false, nanos))
+}
+
+pub fn format_precise_instant((seconds, leap_second, nanos): PreciseInstant) -> String {
     let mut formatted = format_time(seconds);
+    if leap_second {
+        formatted.replace_range(17..19, "60");
+    }
     if nanos != 0 {
         let mut fraction = format!("{nanos:09}");
         while fraction.ends_with('0') {
@@ -3247,25 +3259,15 @@ pub fn current_time() -> String {
     format_time(unix_now())
 }
 
-pub fn parse_time_precise(value: &str) -> Option<(i64, u32)> {
-    let seconds = parse_time(value)?;
-    let bytes = value.as_bytes();
-    if bytes.get(19) != Some(&b'.') {
-        return Some((seconds, 0));
-    }
-    let mut end = 20;
-    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-        end += 1;
-    }
-    let digits = std::str::from_utf8(&bytes[20..end]).ok()?;
-    let mut nanos = digits.parse::<u32>().ok()?;
-    for _ in digits.len()..9 {
-        nanos *= 10;
-    }
-    Some((seconds, nanos))
+pub fn parse_time_precise(value: &str) -> Option<PreciseInstant> {
+    parse_time_parts(value)
 }
 
 pub fn parse_time(value: &str) -> Option<i64> {
+    parse_time_parts(value).map(|(seconds, _, _)| seconds)
+}
+
+fn parse_time_parts(value: &str) -> Option<PreciseInstant> {
     let bytes = value.as_bytes();
     if bytes.len() < 20
         || bytes.get(4) != Some(&b'-')
@@ -3319,6 +3321,7 @@ pub fn parse_time(value: &str) -> Option<i64> {
         return None;
     }
     let mut index = 19;
+    let mut nanos = 0u32;
     if bytes.get(index) == Some(&b'.') {
         index += 1;
         let start = index;
@@ -3327,6 +3330,11 @@ pub fn parse_time(value: &str) -> Option<i64> {
         }
         if index == start || index - start > 9 {
             return None;
+        }
+        let digits = std::str::from_utf8(&bytes[start..index]).ok()?;
+        nanos = digits.parse::<u32>().ok()?;
+        for _ in digits.len()..9 {
+            nanos *= 10;
         }
     }
     let offset = if bytes.get(index) == Some(&b'Z') {
@@ -3352,11 +3360,15 @@ pub fn parse_time(value: &str) -> Option<i64> {
     if index != bytes.len() {
         return None;
     }
+    let leap_second = second == 60;
+    let effective_second = if leap_second { 59 } else { second };
     let days = days_from_civil(year, month, day);
-    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + effective_second - offset;
     let minimum = days_from_civil(0, 1, 1) * 86_400;
     let maximum = days_from_civil(9999, 12, 31) * 86_400 + 86_399;
-    (minimum..=maximum).contains(&seconds).then_some(seconds)
+    (minimum..=maximum)
+        .contains(&seconds)
+        .then_some((seconds, leap_second, nanos))
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {

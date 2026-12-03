@@ -676,7 +676,9 @@ fn clone_args(args: &Args) -> Args {
     }
 }
 
-fn latest_instant(values: impl IntoIterator<Item = (i64, u32)>) -> Option<(i64, u32)> {
+fn latest_instant(
+    values: impl IntoIterator<Item = remainder::PreciseInstant>,
+) -> Option<remainder::PreciseInstant> {
     values.into_iter().max()
 }
 
@@ -917,14 +919,15 @@ fn real_recovery_decision(
                     .map(|rule| rule.fallback == policy::Fallback::None)
             })
             .unwrap_or(false);
-        let mut wait_candidates: Vec<((i64, u32), recovery::WaitCandidate)> = Vec::new();
+        let mut wait_candidates: Vec<(remainder::PreciseInstant, recovery::WaitCandidate)> =
+            Vec::new();
         if decision.candidates.is_empty()
             && decision
                 .reasons
                 .iter()
                 .any(|reason| reason == "route-backoff-or-reset-pending")
         {
-            let waits: Vec<(i64, u32)> = filter
+            let waits: Vec<remainder::PreciseInstant> = filter
                 .pool_cooldowns
                 .iter()
                 .filter_map(|cooldown| cooldown.wait_instant)
@@ -936,7 +939,7 @@ fn real_recovery_decision(
                     instant,
                     recovery::WaitCandidate {
                         template,
-                        unblock_at: remainder::format_instant(instant.0, instant.1),
+                        unblock_at: remainder::format_precise_instant(instant),
                         pool_keys: Vec::new(),
                     },
                 ));
@@ -967,7 +970,7 @@ fn real_recovery_decision(
                 })
                 .unwrap_or_default();
             let mut timed_pool_keys = BTreeSet::new();
-            let applicable: Vec<(i64, u32)> = filter
+            let applicable: Vec<remainder::PreciseInstant> = filter
                 .pool_cooldowns
                 .iter()
                 .filter(|cooldown| {
@@ -994,7 +997,7 @@ fn real_recovery_decision(
                     instant,
                     recovery::WaitCandidate {
                         template: candidate.template.clone(),
-                        unblock_at: remainder::format_instant(instant.0, instant.1),
+                        unblock_at: remainder::format_precise_instant(instant),
                         pool_keys: timed_pool_keys.into_iter().collect(),
                     },
                 ));

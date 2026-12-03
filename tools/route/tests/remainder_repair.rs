@@ -4007,10 +4007,7 @@ fn utc_formatting_roundtrips_every_month_leap_dates_and_canonical_fractions() {
         "9999-12-31T23:59:59.999999999Z",
     ] {
         let precise = sum_route::remainder::parse_time_precise(value).unwrap();
-        assert_eq!(
-            sum_route::remainder::format_instant(precise.0, precise.1),
-            value
-        );
+        assert_eq!(sum_route::remainder::format_precise_instant(precise), value);
     }
     for value in ["9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"] {
         assert!(
@@ -4040,8 +4037,23 @@ fn utc_formatting_roundtrips_every_month_leap_dates_and_canonical_fractions() {
         let right = sum_route::remainder::parse_time_precise(right).unwrap();
         assert_eq!(left, right);
         assert_eq!(
-            sum_route::remainder::format_instant(left.0, left.1),
+            sum_route::remainder::format_precise_instant(left),
             canonical
         );
     }
+
+    let before_leap =
+        sum_route::remainder::parse_time_precise("2016-12-31T23:59:59.999999999Z").unwrap();
+    let leap = sum_route::remainder::parse_time_precise("2016-12-31T23:59:60Z").unwrap();
+    let midnight = sum_route::remainder::parse_time_precise("2017-01-01T00:00:00Z").unwrap();
+    assert!(before_leap < leap);
+    assert!(leap < midnight);
+    assert_eq!(
+        leap,
+        sum_route::remainder::parse_time_precise("2017-01-01T00:59:60+01:00").unwrap()
+    );
+    assert_eq!(
+        sum_route::remainder::format_precise_instant(leap),
+        "2016-12-31T23:59:60Z"
+    );
 }
