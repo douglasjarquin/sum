@@ -50,6 +50,8 @@ pub struct Observation {
     /// deserialized from producer-controlled evidence.
     #[serde(skip)]
     pub collection_context: Option<String>,
+    #[serde(skip)]
+    pub reconciliation_disputed: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -60,6 +62,8 @@ pub struct AccountIdentity {
     pub last_observed: String,
     #[serde(default)]
     pub binding: String,
+    #[serde(skip)]
+    pub disputed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +124,8 @@ pub struct SourceBinding {
     pub status: String,
     #[serde(default)]
     pub reference: Option<String>,
+    #[serde(skip)]
+    pub disputed: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -144,6 +150,10 @@ pub struct Pool {
     pub id: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub jointly_limits: Vec<String>,
+    #[serde(skip)]
+    pub demonstrated_ids: BTreeSet<String>,
+    #[serde(skip)]
+    pub disputed: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -205,6 +215,8 @@ impl Default for Pool {
             status: "unknown".into(),
             id: None,
             jointly_limits: Vec::new(),
+            demonstrated_ids: BTreeSet::new(),
+            disputed: false,
             extra: BTreeMap::new(),
         }
     }
@@ -260,6 +272,7 @@ impl Default for SourceBinding {
         Self {
             status: "unknown".into(),
             reference: None,
+            disputed: false,
             extra: BTreeMap::new(),
         }
     }
@@ -1339,19 +1352,31 @@ fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
         .iter()
         .map(|metadata| metadata.category.as_str())
         .collect();
-    let pool_statuses: BTreeSet<_> = entries
+    let established_pools: Vec<_> = entries
         .iter()
-        .map(|metadata| metadata.pool.status.as_str())
+        .filter(|metadata| metadata.pool.status == "established")
         .collect();
-    let pool_established = pool_statuses.len() == 1 && pool_statuses.contains("established");
-    let jointly_limits: BTreeSet<_> = if pool_established {
-        entries
-            .iter()
-            .flat_map(|metadata| metadata.pool.jointly_limits.iter().cloned())
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+    let pool_established = !established_pools.is_empty();
+    let demonstrated_ids: BTreeSet<_> = established_pools
+        .iter()
+        .filter_map(|metadata| metadata.pool.id.clone())
+        .collect();
+    let edge_sets: BTreeSet<_> = established_pools
+        .iter()
+        .map(|metadata| {
+            metadata
+                .pool
+                .jointly_limits
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        })
+        .collect();
+    let jointly_limits: BTreeSet<_> = established_pools
+        .iter()
+        .flat_map(|metadata| metadata.pool.jointly_limits.iter().cloned())
+        .collect();
+    let pool_disputed = demonstrated_ids.len() > 1 || edge_sets.len() > 1;
     WindowMetadata {
         source_identifiers: source_identifiers.into_iter().collect(),
         provider_identifier: single_non_none(
@@ -1372,12 +1397,14 @@ fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
             } else {
                 "unknown".into()
             },
-            id: if pool_established {
-                single_non_none(entries.iter().map(|metadata| metadata.pool.id.clone()))
+            id: if demonstrated_ids.len() == 1 {
+                demonstrated_ids.iter().next().cloned()
             } else {
                 None
             },
             jointly_limits: jointly_limits.into_iter().collect(),
+            demonstrated_ids,
+            disputed: pool_disputed,
             extra: BTreeMap::new(),
         },
         extra: BTreeMap::new(),
@@ -1400,14 +1427,7 @@ fn reconcile_observation_metadata(
     result.profile = merged.profile.clone();
     result.observed_at = merged.observed_at.clone();
     if metadatas.len() > 1 {
-        result.source_binding = if metadatas
-            .iter()
-            .all(|metadata| metadata.source_binding == result.source_binding)
-        {
-            result.source_binding.clone()
-        } else {
-            SourceBinding::default()
-        };
+        result.source_binding = reconcile_source_binding(&metadatas);
         result.availability_controls = if metadatas
             .iter()
             .all(|metadata| metadata.availability_controls == result.availability_controls)
@@ -1449,32 +1469,125 @@ fn reconcile_observation_metadata(
     Some(result)
 }
 
+fn account_binding_rank(binding: &str) -> u8 {
+    match binding {
+        "verified" => 3,
+        "historical" => 2,
+        "unknown" => 1,
+        _ => 0,
+    }
+}
+
+fn reconcile_account_identity(observations: &[&Observation]) -> AccountIdentity {
+    let identities: BTreeSet<_> = observations
+        .iter()
+        .map(|observation| observation.account.last_observed.as_str())
+        .filter(|identity| !identity.is_empty())
+        .collect();
+    if identities.len() > 1 {
+        return AccountIdentity {
+            last_observed: String::new(),
+            binding: "unknown".into(),
+            disputed: true,
+        };
+    }
+    let Some(identity) = identities.iter().next() else {
+        return AccountIdentity {
+            last_observed: String::new(),
+            binding: "unknown".into(),
+            disputed: false,
+        };
+    };
+    let binding = observations
+        .iter()
+        .filter(|observation| observation.account.last_observed == *identity)
+        .map(|observation| observation.account.binding.as_str())
+        .max_by_key(|binding| account_binding_rank(binding))
+        .unwrap_or("unknown");
+    AccountIdentity {
+        last_observed: (*identity).to_string(),
+        binding: if account_binding_rank(binding) > 0 {
+            binding.into()
+        } else {
+            "unknown".into()
+        },
+        disputed: false,
+    }
+}
+
+fn reconcile_source_identity(observations: &[&Observation]) -> (SourceIdentity, bool) {
+    let identities: BTreeSet<_> = observations
+        .iter()
+        .map(|observation| {
+            (
+                observation.source.kind.as_str(),
+                observation.source.name.as_str(),
+            )
+        })
+        .filter(|(kind, name)| !kind.is_empty() || !name.is_empty())
+        .collect();
+    if identities.len() > 1 {
+        return (
+            SourceIdentity {
+                kind: String::new(),
+                name: String::new(),
+            },
+            true,
+        );
+    }
+    if let Some((kind, name)) = identities.iter().next() {
+        (
+            SourceIdentity {
+                kind: (*kind).to_string(),
+                name: (*name).to_string(),
+            },
+            false,
+        )
+    } else {
+        (
+            SourceIdentity {
+                kind: String::new(),
+                name: String::new(),
+            },
+            false,
+        )
+    }
+}
+
+fn reconcile_source_binding(metadatas: &[&ObservationMetadata]) -> SourceBinding {
+    let established: Vec<_> = metadatas
+        .iter()
+        .map(|metadata| &metadata.source_binding)
+        .filter(|binding| binding.status == "established")
+        .collect();
+    if established.is_empty() {
+        return SourceBinding::default();
+    }
+    let references: BTreeSet<_> = established
+        .iter()
+        .filter_map(|binding| binding.reference.clone())
+        .collect();
+    if references.len() > 1 {
+        return SourceBinding {
+            disputed: true,
+            ..SourceBinding::default()
+        };
+    }
+    SourceBinding {
+        status: "established".into(),
+        reference: references.iter().next().cloned(),
+        disputed: false,
+        extra: BTreeMap::new(),
+    }
+}
+
 fn reconcile_equal_time_observations(observations: &[&Observation]) -> Observation {
     let mut ordered = observations.to_vec();
     ordered.sort_by_key(|observation| canonical_observation_key(observation));
     let mut merged = ordered[0].clone();
-    merged.account = if ordered
-        .iter()
-        .all(|observation| observation.account == merged.account)
-    {
-        merged.account.clone()
-    } else {
-        AccountIdentity {
-            last_observed: String::new(),
-            binding: "unknown".into(),
-        }
-    };
-    merged.source = if ordered
-        .iter()
-        .all(|observation| observation.source == merged.source)
-    {
-        merged.source.clone()
-    } else {
-        SourceIdentity {
-            kind: String::new(),
-            name: String::new(),
-        }
-    };
+    merged.account = reconcile_account_identity(&ordered);
+    let (source, source_disputed) = reconcile_source_identity(&ordered);
+    merged.source = source;
     merged.source_at = if ordered
         .iter()
         .all(|observation| observation.source_at == merged.source_at)
@@ -1535,6 +1648,15 @@ fn reconcile_equal_time_observations(observations: &[&Observation]) -> Observati
     merged.extra = BTreeMap::new();
     merged.windows = reconcile_windows(&ordered);
     merged.observation_metadata = reconcile_observation_metadata(&ordered, &merged);
+    let metadata_disputed = merged
+        .observation_metadata
+        .as_ref()
+        .is_some_and(|metadata| {
+            metadata.source_binding.disputed
+                || metadata.windows.values().any(|window| window.pool.disputed)
+        });
+    merged.reconciliation_disputed =
+        merged.account.disputed || source_disputed || metadata_disputed;
     merged
 }
 
@@ -1688,7 +1810,9 @@ pub fn assess_at(
         None => (None, None, None, None, None),
     };
     let mut value = constraint_value(&windows, remaining, now, include_expired);
-    if unresolved_constraints && value != AllowanceValue::Zero {
+    if (unresolved_constraints || observation.reconciliation_disputed)
+        && value != AllowanceValue::Zero
+    {
         value = AllowanceValue::Unknown;
     }
     let mut reserve_blocked = false;
@@ -2271,6 +2395,9 @@ fn metadata_for_window<'a>(
 }
 
 fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>, Vec<String>) {
+    if observation.account.disputed {
+        return (None, Vec::new());
+    }
     let principal = if !observation.account.last_observed.is_empty()
         && matches!(
             observation.account.binding.as_str(),
@@ -2301,11 +2428,16 @@ fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>,
                 window.scope, window.id, window.unit
             ));
         }
-        if let Some(id) = metadata_for_window(observation, window)
+        if let Some(pool) = metadata_for_window(observation, window)
             .filter(|metadata| metadata.pool.status == "established")
-            .and_then(|metadata| metadata.pool.id.as_deref())
+            .map(|metadata| &metadata.pool)
         {
-            identities.insert(format!("pool:{id}"));
+            if let Some(id) = pool.id.as_deref() {
+                identities.insert(format!("pool:{id}"));
+            }
+            for id in &pool.demonstrated_ids {
+                identities.insert(format!("pool:{id}"));
+            }
         }
     }
     let mut primary = None;
