@@ -282,6 +282,8 @@ pub struct EvidenceDiagnostic {
     #[serde(default)]
     pub provider_retry_at: Option<String>,
     pub message: String,
+    #[serde(skip)]
+    pub collection_context: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -328,6 +330,12 @@ pub fn scoped_outcome_key(provider: &str, profile: &str) -> String {
 
 fn scoped_context_outcome_key(provider: &str, profile: &str, context: &str) -> String {
     format!("{}\0{}", scoped_outcome_key(provider, profile), context)
+}
+
+fn insert_scoped_outcome(outcomes: &mut BTreeMap<String, String>, key: String, outcome: &str) {
+    if outcomes.get(&key).map(String::as_str) != Some("unavailable") {
+        outcomes.insert(key, outcome.to_string());
+    }
 }
 
 impl EvidenceSet {
@@ -397,6 +405,24 @@ impl EvidenceSet {
             })
             .collect()
     }
+
+    fn provider_diagnostics_for_launch<'a>(
+        &'a self,
+        provider: &str,
+        profile: &str,
+        collection_context: Option<&str>,
+        unscoped_allowed: bool,
+    ) -> Vec<&'a EvidenceDiagnostic> {
+        self.provider_diagnostics(provider, profile)
+            .into_iter()
+            .filter(
+                |diagnostic| match diagnostic.collection_context.as_deref() {
+                    Some(observed) => Some(observed) == collection_context,
+                    None => unscoped_allowed,
+                },
+            )
+            .collect()
+    }
 }
 
 fn parse_v2_envelope(value: Value, label: &str) -> EvidenceSet {
@@ -451,9 +477,10 @@ fn parse_v2_envelope(value: Value, label: &str) -> EvidenceSet {
     set.typed_diagnostics = envelope.diagnostics;
     set.envelope_outcome = Some(envelope.outcome.clone());
     for observation in &envelope.observations {
-        set.scoped_outcomes.insert(
+        insert_scoped_outcome(
+            &mut set.scoped_outcomes,
             scoped_outcome_key(&observation.provider, &observation.profile),
-            envelope.outcome.clone(),
+            &envelope.outcome,
         );
     }
     for diagnostic in &set.typed_diagnostics {
@@ -471,8 +498,11 @@ fn parse_v2_envelope(value: Value, label: &str) -> EvidenceSet {
             } else {
                 envelope.outcome.as_str()
             };
-            set.scoped_outcomes
-                .insert(scoped_outcome_key(provider, profile), outcome.to_string());
+            insert_scoped_outcome(
+                &mut set.scoped_outcomes,
+                scoped_outcome_key(provider, profile),
+                outcome,
+            );
         }
     }
     let metadata_present = !envelope.observation_metadata.is_empty();
@@ -902,6 +932,7 @@ fn invocation_failure(
             retry_at: None,
             provider_retry_at: None,
             message: kind.into(),
+            collection_context: Some(context.clone()),
             extra: BTreeMap::new(),
         }],
         ..EvidenceSet::default()
@@ -1015,11 +1046,21 @@ fn invoke_format(
     }
     let mut set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
     let context = collection_context_id(provider, profile, credential_env);
-    if let Some(outcome) = set.envelope_outcome.clone() {
-        set.scoped_context_outcomes.insert(
+    let scoped_outcome = set
+        .scoped_outcomes
+        .get(&scoped_outcome_key(provider, profile))
+        .cloned()
+        .or_else(|| set.envelope_outcome.clone());
+    if let Some(outcome) = scoped_outcome {
+        insert_scoped_outcome(
+            &mut set.scoped_context_outcomes,
             scoped_context_outcome_key(provider, profile, &context),
-            outcome,
+            &outcome,
         );
+    }
+    set.scoped_outcomes.clear();
+    for diagnostic in &mut set.typed_diagnostics {
+        diagnostic.collection_context = Some(context.clone());
     }
     for observation in &mut set.observations {
         observation.collection_context = Some(context.clone());
@@ -1349,7 +1390,13 @@ pub fn assess_at(
             .collect()
         })
         .unwrap_or_default();
-    let diagnostics = evidence.provider_diagnostics(&provider, &observation.profile);
+    let unscoped_allowed = unscoped_outcome_allowed(&provider, policy, launch_env_keys);
+    let diagnostics = evidence.provider_diagnostics_for_launch(
+        &provider,
+        &observation.profile,
+        collection_context,
+        unscoped_allowed,
+    );
     let mut categories: Vec<_> = diagnostics
         .iter()
         .map(|diagnostic| safe_token(&diagnostic.category))
@@ -1361,7 +1408,7 @@ pub fn assess_at(
         evidence,
         &observation.profile,
         collection_context,
-        unscoped_outcome_allowed(&provider, policy, launch_env_keys),
+        unscoped_allowed,
     );
     assessment.status = status;
     assessment.value = value;
@@ -1422,7 +1469,12 @@ fn absent_assessment(
     collection_context: Option<&str>,
     unscoped_allowed: bool,
 ) -> AllowanceAssessment {
-    let diagnostics = evidence.provider_diagnostics(provider, profile);
+    let diagnostics = evidence.provider_diagnostics_for_launch(
+        provider,
+        profile,
+        collection_context,
+        unscoped_allowed,
+    );
     let mut categories: Vec<_> = diagnostics
         .iter()
         .map(|diagnostic| safe_token(&diagnostic.category))

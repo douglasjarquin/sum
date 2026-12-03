@@ -555,6 +555,151 @@ fn cli_scoped_unavailable_outcomes_survive_file_live_and_mixed_merges() {
 }
 
 #[test]
+fn cli_live_mixed_v2_scoped_failure_stays_exact_and_does_not_leak_to_uninvoked_ambient() {
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    lab.template(
+        "custom",
+        "grok",
+        &[("GROK_HOME", "/fixture/custom")],
+        serde_json::json!({"context": "custom"}),
+    );
+    let mut mixed = envelope(
+        Some(&observation("devin")),
+        "partial",
+        serde_json::json!({}),
+    );
+    mixed["diagnostics"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "category": "quota_collection_failure",
+            "origin": "provider",
+            "scope": "collection",
+            "provider": "grok",
+            "profile": "default",
+            "failure_kind": "transient",
+            "retry_at": "2999-01-01T00:00:00Z",
+            "provider_retry_at": "2999-01-01T00:00:30Z",
+            "message": "synthetic unavailable provider"
+        }));
+    let evidence = lab.write_json("mixed-live.json", mixed);
+    let fake = lab.producer(&format!("cat '{}'\nexit 3\n", evidence.display()));
+    let policy = lab.policy(&["custom", "ambient"], "none", "deny");
+    let (code, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-live".into(),
+            "grok".into(),
+            "--remainder-bin".into(),
+            fake.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(code, 3, "{decision}");
+    let custom = candidate(&decision, "custom");
+    let ambient = candidate(&decision, "ambient");
+    assert_eq!(custom["allowance"]["status"], "unavailable", "{decision}");
+    assert_eq!(ambient["allowance"]["status"], "unknown", "{decision}");
+    assert!(
+        custom["allowance"]["diagnostic_categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|category| category == "quota_collection_failure"),
+        "{custom}"
+    );
+    assert_eq!(
+        ambient["allowance"]["diagnostic_categories"],
+        serde_json::json!([]),
+        "{ambient}"
+    );
+    assert!(ambient["allowance"]["retry_at"].is_null(), "{ambient}");
+    assert!(
+        ambient["allowance"]["provider_retry_at"].is_null(),
+        "{ambient}"
+    );
+}
+
+#[test]
+fn cli_scoped_unavailable_survives_later_cache_warning_in_file_live_and_merges() {
+    let mut lab = Lab::new();
+    lab.template("ambient", "grok", &[], serde_json::Value::Null);
+    let policy = lab.policy(&["ambient"], "next", "deny");
+    let failure = serde_json::json!({
+        "category": "quota_collection_failure",
+        "origin": "provider",
+        "scope": "collection",
+        "provider": "grok",
+        "profile": "default",
+        "message": "synthetic unavailable provider"
+    });
+    let warning = serde_json::json!({
+        "category": "cache_warning",
+        "origin": "cache",
+        "scope": "collection",
+        "provider": "grok",
+        "profile": "default",
+        "message": "synthetic non-fatal cache warning"
+    });
+    let mut failure_then_warning = envelope(None, "partial", serde_json::json!({}));
+    failure_then_warning["diagnostics"]
+        .as_array_mut()
+        .unwrap()
+        .extend([failure.clone(), warning.clone()]);
+    let failure_then_warning = lab.write_json("failure-then-warning.json", failure_then_warning);
+    let file_args = vec![
+        "--remainder-file".into(),
+        failure_then_warning.to_string_lossy().into_owned(),
+    ];
+    let (_, decision, _) = lab.select(&policy, &file_args);
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["status"],
+        "unavailable",
+        "{decision}"
+    );
+
+    let mut warning_only = envelope(None, "partial", serde_json::json!({}));
+    warning_only["diagnostics"]
+        .as_array_mut()
+        .unwrap()
+        .push(warning);
+    let warning_only = lab.write_json("warning-only.json", warning_only);
+    let (_, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-file".into(),
+            failure_then_warning.to_string_lossy().into_owned(),
+            "--remainder-file".into(),
+            warning_only.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["status"],
+        "unavailable",
+        "{decision}"
+    );
+
+    let fake = lab.producer(&format!(
+        "cat '{}'\nexit 3\n",
+        failure_then_warning.display()
+    ));
+    let (_, decision, _) = lab.select(
+        &policy,
+        &[
+            "--remainder-live".into(),
+            "grok".into(),
+            "--remainder-bin".into(),
+            fake.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(
+        candidate(&decision, "ambient")["allowance"]["status"],
+        "unavailable",
+        "{decision}"
+    );
+}
+
+#[test]
 fn cli_only_exact_json_v2_unsupported_format_retries_legacy_json() {
     let mut lab = Lab::new();
     lab.template("ambient", "grok", &[], serde_json::Value::Null);
