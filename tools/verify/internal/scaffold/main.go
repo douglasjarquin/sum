@@ -145,7 +145,10 @@ func scaffold(root string, opts options) (record, error) {
 			rec.Conflicts = append(rec.Conflicts, r)
 		}
 	}
-	if len(p.Commands) == 0 && !info.HasVerifyTask {
+	if info.Mise.Error != "" {
+		rec.Problems = append(rec.Problems, info.Mise.Error)
+	}
+	if len(p.Commands) == 0 && !info.HasVerifyTask && info.Mise.Error == "" {
 		rec.Problems = append(rec.Problems, "no existing check was found (no test/lint/check task, package script, make target, or test directory); VERIFY.md names no runnable entrypoint until you declare one. "+
 			"A `verify` task that merely succeeds is refused.")
 	}

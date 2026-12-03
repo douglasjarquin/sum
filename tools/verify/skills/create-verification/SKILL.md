@@ -73,6 +73,16 @@ A previously vendored file the new release no longer ships is reported `would-de
 Re-running the update for the same version writes nothing.
 Inspect and `--inspect` still write nothing and run no target command.
 
+`pin` exits 0 when the pin and update complete, including the new-adopter case where the update's only problem is that no reusable check exists yet.
+That scaffold guidance is printed as follow-up work, not as a pin failure.
+For the updated wrapper, the no-check exception applies only when the update exits 1 with empty stderr, no `conflict:` line, and exactly the canonical no-existing-check sentence as its only `problem:` line.
+`pin` exits 1 when the version is invalid, the lock cannot be written, the release or checksum cannot be fetched, the downloaded binary does not match the lock, or the update cannot be completed.
+A failed or invalid mise task listing is an update failure, not evidence that the repository has no check.
+Direct `sum-verify scaffold --update` keeps its own contract: exit 1 when the repository still has no runnable verification entrypoint.
+This exit-status contract belongs to the wrapper version performing the command.
+In that no-check case, a repository already vendoring an older wrapper still follows that older wrapper on the first upgrade pin: the run exits 1 after installing the updated wrapper, and subsequent pins use the updated contract.
+The same version-specific rule applies when pinning back to an older wrapper: the older contract takes effect only after the pin that installs it.
+
 The lifecycle is inspect, then a reviewed onboarding or update PR, then local and CI proof, then a human merge.
 New tasks see the adopted version.
 In-flight tasks keep the `verification_policy` snapshot recorded at prepare.
