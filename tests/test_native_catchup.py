@@ -51,19 +51,112 @@ EXPECTED_LINKS = {
 }
 
 
+def _fence_open(line):
+    match = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+    if not match:
+        return None
+    marker = match.group(1)
+    return marker[0], len(marker), match.group(2).strip()
+
+
+def _fence_close(line, fence):
+    match = re.match(r"^\s*(`{3,}|~{3,})\s*$", line)
+    return bool(match and match.group(1)[0] == fence[0] and len(match.group(1)) >= fence[1])
+
+
+def _markdown_views(text):
+    visible_lines = []
+    fence = None
+    commented = False
+    for line in text.splitlines(keepends=True):
+        newline = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if newline else line
+        if fence:
+            visible_lines.append(line)
+            if _fence_close(body, fence):
+                fence = None
+            continue
+        visible = []
+        index = 0
+        while index < len(body):
+            if commented:
+                end = body.find("-->", index)
+                if end < 0:
+                    visible.append(" " * (len(body) - index))
+                    index = len(body)
+                else:
+                    visible.append(" " * (end + 3 - index))
+                    index = end + 3
+                    commented = False
+            else:
+                start = body.find("<!--", index)
+                if start < 0:
+                    visible.append(body[index:])
+                    break
+                visible.append(body[index:start])
+                end = body.find("-->", start + 4)
+                if end < 0:
+                    visible.append(" " * (len(body) - start))
+                    commented = True
+                    break
+                visible.append(" " * (end + 3 - start))
+                index = end + 3
+        visible_body = "".join(visible)
+        visible_lines.append(visible_body + newline)
+        opened = _fence_open(visible_body)
+        if opened:
+            fence = opened[:2]
+    visible_text = "".join(visible_lines)
+
+    structure_lines = []
+    fence = None
+    for line in visible_text.splitlines(keepends=True):
+        newline = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if newline else line
+        if fence:
+            structure_lines.append(" " * len(body) + newline)
+            if _fence_close(body, fence):
+                fence = None
+            continue
+        opened = _fence_open(body)
+        if opened:
+            fence = opened[:2]
+        structure_lines.append(line)
+    return visible_text, "".join(structure_lines)
+
+
 def _markdown_section(text, heading):
-    match = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    visible, structure = _markdown_views(text)
+    match = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", structure, re.M | re.S)
     if not match:
         raise AssertionError(f"missing section {heading}")
-    return match.group(1)
+    return visible[match.start(1):match.end(1)]
 
 
 def _fenced_blocks(text, language="markdown"):
-    return re.findall(rf"```{language}\n(.*?)\n```", text, re.S)
+    visible, _ = _markdown_views(text)
+    blocks = []
+    fence = None
+    current = []
+    for line in visible.splitlines():
+        if fence:
+            if _fence_close(line, fence):
+                blocks.append("\n".join(current))
+                fence = None
+                current = []
+            else:
+                current.append(line)
+        else:
+            opened = _fence_open(line)
+            if opened and opened[2] == language:
+                fence = opened[:2]
+                current = []
+    return blocks
 
 
 def _markdown_links(text):
-    return re.findall(r"(?<!!)\[[^]\n]+\]\(([^)\s]+)(?:\s+[^)]*)?\)", text)
+    _, structure = _markdown_views(text)
+    return re.findall(r"(?<!!)\[[^]\n]+\]\(([^)\s]+)(?:\s+[^)]*)?\)", structure)
 
 
 def _plain_heading(title):
@@ -72,9 +165,10 @@ def _plain_heading(title):
 
 
 def _anchors(text):
+    _, structure = _markdown_views(text)
     anchors = set()
     counts = {}
-    for match in re.finditer(r"^#{1,6}\s+(.+?)\s*#*$", text, re.M):
+    for match in re.finditer(r"^#{1,6}\s+(.+?)\s*#*$", structure, re.M):
         title = _plain_heading(match.group(1)).lower()
         slug = re.sub(r"[^\w\s-]", "", title, flags=re.UNICODE)
         slug = re.sub(r"\s+", "-", slug.strip())
@@ -174,7 +268,8 @@ def _top_level_bullets(text):
 
 
 def _fixture_bullets(section_text):
-    return _top_level_bullets(section_text.split("```", 1)[0])
+    _, structure = _markdown_views(section_text)
+    return _top_level_bullets(structure)
 
 
 def _bullet_item(section_text, marker):
@@ -185,7 +280,8 @@ def _bullet_item(section_text, marker):
 
 
 def _feature_map_row(feature_map, scenario):
-    rows = [line for line in feature_map.splitlines() if line.startswith(f"| `{scenario}`")]
+    _, structure = _markdown_views(feature_map)
+    rows = [line for line in structure.splitlines() if line.startswith(f"| `{scenario}`")]
     if len(rows) != 1:
         raise AssertionError(f"expected one feature-map row for {scenario}, found {len(rows)}")
     cells = [cell.strip() for cell in rows[0].strip().strip("|").split("|")]
@@ -204,26 +300,33 @@ def _list_item_label(item):
 
 
 def _list_blocks(text):
+    _, structure = _markdown_views(text)
     blocks = []
     current = []
-    fenced = False
+    delimiter = None
 
     def finish():
-        nonlocal current
+        nonlocal current, delimiter
         if current:
             blocks.append(current)
             current = []
+        delimiter = None
 
-    for line in text.splitlines():
-        if re.match(r"^\s*(```|~~~)", line):
+    for line in structure.splitlines():
+        if re.match(r"^\s*(?:`{3,}|~{3,})", line):
             finish()
-            fenced = not fenced
             continue
-        if fenced:
-            continue
-        item = re.match(r"^\s*(?:\d+\.|[-*])\s+(.+?)\s*$", line)
+        item = re.match(r"^\s*(?:(\d{1,9})([.)])|([-+*]))\s+(.+?)\s*$", line)
         if item:
-            current.append(_list_item_label(item.group(1)))
+            marker = ("ordered", item.group(2)) if item.group(2) else ("bullet", item.group(3))
+            if delimiter != marker:
+                finish()
+                delimiter = marker
+            current.append(_list_item_label(item.group(4)))
+        elif not line.strip():
+            continue
+        elif current and line.startswith((" ", "\t")):
+            continue
         else:
             finish()
     finish()
