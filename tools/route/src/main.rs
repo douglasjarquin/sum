@@ -253,14 +253,25 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
     };
     let policy = match &args.policy {
         Some(path) => {
-            let bytes = read(path)?;
-            match Policy::parse(&bytes) {
-                Ok(parsed) => Some((parsed, digest::bytes(&bytes))),
-                // A fixed helper is still constrained by scoped policy and exact
-                // task grants, so malformed policy can never be discarded on that
-                // path. Only an explicit user pin outranks malformed automatic input.
-                Err(err) if automatic || fixed_helper => return Err(err),
-                Err(_) => None,
+            let bytes = match fs::read(path) {
+                Ok(bytes) => bytes,
+                // A genuine current-turn user pin outranks optional lower-priority
+                // automatic inputs. Persistent fixed helpers remain constrained by
+                // the enrolled policy file, so their missing input fails closed.
+                Err(_) if args.request.pin.is_some() => Vec::new(),
+                Err(err) => return Err(format!("{}: {err}", path.display())),
+            };
+            if bytes.is_empty() && args.request.pin.is_some() {
+                None
+            } else {
+                match Policy::parse(&bytes) {
+                    Ok(parsed) => Some((parsed, digest::bytes(&bytes))),
+                    // A fixed helper is still constrained by scoped policy and exact
+                    // task grants, so malformed policy can never be discarded on that
+                    // path. Only an explicit user pin outranks malformed automatic input.
+                    Err(err) if automatic || fixed_helper => return Err(err),
+                    Err(_) => None,
+                }
             }
         }
         None => None,

@@ -2381,6 +2381,83 @@ fn absent_assessment(
     }
 }
 
+/// Returns the current verified account identity for one exact launch credential
+/// context. Only complete, fresh, same-context evidence is identity proof; stale,
+/// unavailable, partial, historical, unknown, mismatched, or conflicting account
+/// evidence is not a fallback identity source.
+pub enum LaunchAccountEvidence {
+    Absent,
+    Unusable,
+    Fresh(String),
+}
+
+pub fn verified_fresh_account_for_launch(
+    evidence: &EvidenceSet,
+    harness: &str,
+    policy: Option<&AllowancePolicy>,
+    launch_context: (&[String], Option<&str>, Option<&str>),
+) -> LaunchAccountEvidence {
+    let (launch_env_keys, launch_profile, collection_context) = launch_context;
+    let provider = policy
+        .and_then(|policy| policy.provider.clone())
+        .unwrap_or_else(|| harness.to_string());
+    if provider != harness || !matches!(provider.as_str(), "codex" | "grok" | "devin") {
+        return LaunchAccountEvidence::Absent;
+    }
+    let observations: Vec<_> = evidence
+        .for_provider(&provider)
+        .into_iter()
+        .filter(|observation| {
+            template_context_matches(
+                &provider,
+                observation,
+                policy,
+                launch_env_keys,
+                launch_profile,
+                collection_context,
+            )
+        })
+        .collect();
+    let Some(newest_time) = observations
+        .first()
+        .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
+    else {
+        return LaunchAccountEvidence::Absent;
+    };
+    let newest: Vec<_> = observations
+        .into_iter()
+        .filter(|observation| {
+            parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)) == newest_time
+        })
+        .collect();
+    let observation = reconcile_equal_time_observations(&newest);
+    if observation.freshness != "fresh"
+        || observation.outcome != "complete"
+        || observation.account.binding != "verified"
+        || observation.account.disputed
+        || observation.account.last_observed.is_empty()
+    {
+        return LaunchAccountEvidence::Unusable;
+    }
+    let now = unix_now();
+    let Some(observed) = parse_time(&observation.observed_at) else {
+        return LaunchAccountEvidence::Unusable;
+    };
+    let source_observed = observation
+        .source_at
+        .as_deref()
+        .and_then(parse_time)
+        .unwrap_or(observed);
+    let evidence_time = observed.min(source_observed);
+    if observed > now + 60
+        || source_observed > now + 60
+        || now.saturating_sub(evidence_time) > REPLAY_MAX_AGE_SECONDS
+    {
+        return LaunchAccountEvidence::Unusable;
+    }
+    LaunchAccountEvidence::Fresh(observation.account.last_observed)
+}
+
 fn template_context_matches(
     provider: &str,
     observation: &Observation,

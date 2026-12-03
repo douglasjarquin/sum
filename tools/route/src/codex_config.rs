@@ -125,6 +125,23 @@ fn resolve_config_path(raw: &str, base_dir: &Path, home: Option<&Path>) -> Optio
         .then(|| canonical.to_string_lossy().into_owned())
 }
 
+fn resolve_writable_root(raw: &str, base_dir: &Path) -> Option<String> {
+    if raw == "~" || raw.starts_with("~/") {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        base_dir.join(path)
+    };
+    let normalized = lexical_normalize(&path);
+    let canonical = canonicalize_allow_missing(&normalized)?;
+    canonical
+        .is_absolute()
+        .then(|| canonical.to_string_lossy().into_owned())
+}
+
 fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return Some(canonical);
@@ -160,12 +177,7 @@ fn string_enum<'a>(value: &'a toml::Value, allowed: &[&str]) -> Option<&'a str> 
     allowed.contains(&value).then_some(value)
 }
 
-fn permission_value(
-    key: &str,
-    value: &toml::Value,
-    writable_base: &Path,
-    home: Option<&Path>,
-) -> Option<String> {
+fn permission_value(key: &str, value: &toml::Value, writable_base: &Path) -> Option<String> {
     match key {
         "approval_policy" => {
             string_enum(value, &["untrusted", "on-failure", "on-request", "never"])
@@ -191,7 +203,7 @@ fn permission_value(
             let values = value
                 .as_array()?
                 .iter()
-                .map(|value| resolve_config_path(value.as_str()?, writable_base, home))
+                .map(|value| resolve_writable_root(value.as_str()?, writable_base))
                 .collect::<Option<Vec<_>>>()?;
             if values.iter().any(|value| value.is_empty()) {
                 return None;
@@ -209,7 +221,6 @@ fn permission_value(
 fn extract_settings(
     table: &toml::map::Map<String, toml::Value>,
     writable_base: &Path,
-    home: Option<&Path>,
 ) -> Option<BTreeMap<String, String>> {
     let mut settings = BTreeMap::new();
     for key in [
@@ -221,7 +232,7 @@ fn extract_settings(
         if let Some(value) = table.get(key) {
             settings.insert(
                 key.to_string(),
-                permission_value(key, value, writable_base, home)?,
+                permission_value(key, value, writable_base)?,
             );
         }
     }
@@ -235,21 +246,14 @@ fn extract_settings(
         ] {
             if let Some(value) = workspace.get(key) {
                 let full = format!("sandbox_workspace_write.{key}");
-                settings.insert(
-                    full.clone(),
-                    permission_value(&full, value, writable_base, home)?,
-                );
+                settings.insert(full.clone(), permission_value(&full, value, writable_base)?);
             }
         }
     }
     Some(settings)
 }
 
-fn validate_profiles(
-    table: &toml::map::Map<String, toml::Value>,
-    writable_base: &Path,
-    home: Option<&Path>,
-) -> bool {
+fn validate_profiles(table: &toml::map::Map<String, toml::Value>, writable_base: &Path) -> bool {
     // Codex's legacy default profile selector is not modeled. Its presence is
     // never silently ignored, even when the selected profile itself looks valid.
     if table.contains_key("profile") {
@@ -263,7 +267,7 @@ fn validate_profiles(
             let Some(profile) = profile.as_table() else {
                 return false;
             };
-            if extract_settings(profile, writable_base, home).is_none() {
+            if extract_settings(profile, writable_base).is_none() {
                 return false;
             }
         }
@@ -283,7 +287,30 @@ fn validate_profiles(
             }
         }
     }
-    true
+    if let Some(store) = table.get("cli_auth_credentials_store")
+        && string_enum(store, &["file", "keyring"]).is_none()
+    {
+        return false;
+    }
+    if let Some(method) = table.get("forced_login_method")
+        && method.as_str().is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    if let Some(base_url) = table.get("chatgpt_base_url")
+        && base_url.as_str().is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    // Cloud-management payload keys are remote policy inputs, not ordinary local
+    // preference values. Their local cache is inspected separately and no TOML
+    // key may silently reintroduce that unmodeled authority.
+    !table.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "cloud" | "cloud_config" | "cloud_requirements" | "managed_requirements"
+        )
+    })
 }
 
 struct Layer {
@@ -312,7 +339,6 @@ fn load_layer(
     label: &'static str,
     path: PathBuf,
     home: Option<&Path>,
-    writable_base: &Path,
 ) -> Result<Layer, CodexConfigError> {
     let bytes = read_regular(&path)?;
     let mut settings = BTreeMap::new();
@@ -325,11 +351,11 @@ fn load_layer(
         let base_dir = path.parent().unwrap_or_else(|| Path::new("/"));
         if unmodeled_permission_syntax(&value)
             || table.contains_key("project_root_markers")
-            || !validate_profiles(table, writable_base, home)
+            || !validate_profiles(table, base_dir)
         {
             return Err(CodexConfigError::Invalid);
         }
-        settings = extract_settings(table, writable_base, home).ok_or(CodexConfigError::Invalid)?;
+        settings = extract_settings(table, base_dir).ok_or(CodexConfigError::Invalid)?;
         legacy_profiles = table
             .get("profiles")
             .and_then(toml::Value::as_table)
@@ -387,16 +413,94 @@ fn rule_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, CodexConfigError> {
     Ok(files)
 }
 
-fn project_paths(cwd: &Path) -> Result<Vec<PathBuf>, CodexConfigError> {
+struct ProjectDiscovery {
+    root: PathBuf,
+    repository_root: Option<PathBuf>,
+}
+
+fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, CodexConfigError> {
+    let bytes = read_regular(pointer)?.ok_or(CodexConfigError::Invalid)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| CodexConfigError::Invalid)?;
+    let mut lines = text.lines();
+    let Some(rest) = lines
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(CodexConfigError::Invalid);
+    };
+    let raw = PathBuf::from(rest);
+    let gitdir = if raw.is_absolute() {
+        raw
+    } else {
+        marker_dir.join(raw)
+    };
+    let gitdir = std::fs::canonicalize(gitdir).map_err(|_| CodexConfigError::Invalid)?;
+    if !gitdir.join("HEAD").is_file() {
+        return Err(CodexConfigError::Invalid);
+    }
+    let commondir = gitdir.join("commondir");
+    let common = if commondir.is_file() {
+        let bytes = read_regular(&commondir)?.ok_or(CodexConfigError::Invalid)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| CodexConfigError::Invalid)?;
+        let value = text.trim();
+        if value.is_empty() || value.contains('\0') {
+            return Err(CodexConfigError::Invalid);
+        }
+        let raw = PathBuf::from(value);
+        let path = if raw.is_absolute() {
+            raw
+        } else {
+            gitdir.join(raw)
+        };
+        std::fs::canonicalize(path).map_err(|_| CodexConfigError::Invalid)?
+    } else {
+        gitdir
+    };
+    common
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or(CodexConfigError::Invalid)
+}
+
+fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
     let cwd = std::fs::canonicalize(cwd).map_err(|_| CodexConfigError::Invalid)?;
-    let project_root = cwd
-        .ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())
-        .unwrap_or(&cwd);
+    for ancestor in cwd.ancestors() {
+        let marker = ancestor.join(".git");
+        let Ok(metadata) = std::fs::metadata(&marker) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            if marker.join("HEAD").is_file() {
+                return Ok(ProjectDiscovery {
+                    root: ancestor.to_path_buf(),
+                    repository_root: None,
+                });
+            }
+            continue;
+        }
+        if metadata.is_file() {
+            return Ok(ProjectDiscovery {
+                root: ancestor.to_path_buf(),
+                repository_root: Some(linked_repository_root(ancestor, &marker)?),
+            });
+        }
+        return Err(CodexConfigError::Invalid);
+    }
+    Ok(ProjectDiscovery {
+        root: cwd,
+        repository_root: None,
+    })
+}
+
+fn project_paths(cwd: &Path) -> Result<(ProjectDiscovery, Vec<PathBuf>), CodexConfigError> {
+    let cwd = std::fs::canonicalize(cwd).map_err(|_| CodexConfigError::Invalid)?;
+    let discovery = discover_project(&cwd)?;
     let mut dirs = Vec::new();
     for ancestor in cwd.ancestors() {
         dirs.push(ancestor);
-        if ancestor == project_root {
+        if ancestor == discovery.root {
             break;
         }
     }
@@ -408,16 +512,22 @@ fn project_paths(cwd: &Path) -> Result<Vec<PathBuf>, CodexConfigError> {
             paths.push(path);
         }
     }
-    Ok(paths)
+    Ok((discovery, paths))
 }
 
-fn project_trust<'a>(trust: &'a BTreeMap<String, String>, dir: &Path) -> Option<&'a str> {
-    for ancestor in dir.ancestors() {
-        if let Some(level) = trust.get(&ancestor.to_string_lossy().into_owned()) {
-            return Some(level.as_str());
-        }
-    }
-    None
+fn project_trust<'a>(
+    trust: &'a BTreeMap<String, String>,
+    dir: &Path,
+    discovery: &ProjectDiscovery,
+) -> Option<&'a str> {
+    let lookup = |path: &Path| {
+        trust
+            .get(&path.to_string_lossy().into_owned())
+            .map(String::as_str)
+    };
+    lookup(dir)
+        .or_else(|| lookup(&discovery.root))
+        .or_else(|| discovery.repository_root.as_deref().and_then(lookup))
 }
 
 #[cfg(target_os = "macos")]
@@ -463,11 +573,21 @@ fn unmodeled_input_present(home: &Path) -> Result<(), CodexConfigError> {
         PathBuf::from("/etc/codex/mdm.toml"),
     ];
     // Cloud-managed bundles are fetched using the active Codex account and are
-    // not represented by a complete offline local artifact. An auth file means
-    // this static inspector cannot prove that no account-specific cloud layer
-    // applies, so the posture is unmodelled even when the local files are valid.
+    // not represented by a complete offline local artifact. Local caches of
+    // those bundles are therefore unmodeled evidence; the auth store itself is
+    // credential identity, not a permission layer, and is never read here.
     paths.push(home.join("requirements.toml"));
-    paths.push(home.join("auth.json"));
+    for path in [
+        home.join("cloud.toml"),
+        home.join("cloud_config.toml"),
+        home.join("cloud-requirements.toml"),
+        home.join("cloud_requirements.toml"),
+        home.join("managed_requirements.toml"),
+        home.join("cloud").join("config.toml"),
+        home.join("cloud").join("requirements.toml"),
+    ] {
+        paths.push(path);
+    }
     for path in paths {
         if path_present(&path)? {
             return Err(CodexConfigError::Invalid);
@@ -520,15 +640,9 @@ fn inspect_with_managed_path(
         "system",
         PathBuf::from("/etc/codex/config.toml"),
         value_home,
-        &launch_cwd,
     )?;
-    let user = load_layer("user", home.join("config.toml"), value_home, &launch_cwd)?;
-    let managed = load_layer(
-        "managed",
-        managed_path.to_path_buf(),
-        value_home,
-        &launch_cwd,
-    )?;
+    let user = load_layer("user", home.join("config.toml"), value_home)?;
+    let managed = load_layer("managed", managed_path.to_path_buf(), value_home)?;
 
     let mut merged = BTreeMap::new();
     merge_settings(&mut merged, &system.settings);
@@ -564,7 +678,7 @@ fn inspect_with_managed_path(
         if !profile_exists {
             return Err(CodexConfigError::Invalid);
         }
-        let layer = load_layer("profile", profile_path, value_home, &launch_cwd)?;
+        let layer = load_layer("profile", profile_path, value_home)?;
         merge_settings(&mut merged, &layer.settings);
         for (key, value) in &layer.projects {
             project_trust_entries.insert(key.clone(), value.clone());
@@ -577,8 +691,9 @@ fn inspect_with_managed_path(
     }
 
     let mut rule_dirs = vec![PathBuf::from("/etc/codex/rules"), home.join("rules")];
-    for path in project_paths(&launch_cwd)? {
-        let layer = load_layer("project", path.clone(), value_home, &launch_cwd)?;
+    let (discovery, project_layer_paths) = project_paths(&launch_cwd)?;
+    for path in project_layer_paths {
+        let layer = load_layer("project", path.clone(), value_home)?;
         let dir = path
             .parent()
             .and_then(Path::parent)
@@ -589,7 +704,7 @@ fn inspect_with_managed_path(
             .join("rules");
         let has_project_config = layer.bytes.is_some();
         let has_rules = !rule_files(&rules)?.is_empty();
-        match project_trust(&project_trust_entries, dir) {
+        match project_trust(&project_trust_entries, dir, &discovery) {
             Some("trusted") => {
                 if has_project_config {
                     merge_settings(&mut merged, &layer.settings);

@@ -57,7 +57,7 @@ Decision JSON records only `account_context_redacted`; local account references 
 
 Codex inspection distinguishes three states.
 A fully explicit launch is `requested`.
-A readable valid configuration in the trusted launch context, including a selected profile file or supported legacy profile table, is `observed` and bound by `permission_config_digest`.
+A readable valid configuration in the trusted launch context, including a selected v2 profile file, is `observed` and bound by `permission_config_digest`; legacy profile tables fail closed whenever they conflict with or cannot be selected unambiguously for that launch.
 A missing, unreadable, invalid, incomplete, or unscoped inherited posture is `unknown`, yields `missing_evidence` when that is the only blocker, and is never treated as enforcement.
 A read-only filesystem boundary requires both `sandbox_mode=read-only` and `approval_policy=never` with user review and no bypass or unmodeled execution-policy path.
 

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use sum_route::digest;
 use sum_route::policy::{self, Policy};
+use sum_route::remainder::EvidenceSet;
 use sum_route::select::{self, AuthorizationSource, Eligibility, Inputs, Outcome, Request, Source};
 use sum_route::template::{self, PermissionPosture};
 
@@ -541,6 +542,13 @@ sandbox_mode = \"read-only\"
     .unwrap();
     let authed = write_codex_home(&lab, Some(complete));
     fs::write(authed.join("auth.json"), "{}").unwrap();
+    inherited_codex(&lab, &authed);
+    assert_eq!(
+        lab.facts("codex-inherited").permission_posture,
+        PermissionPosture::Observed
+    );
+
+    fs::write(authed.join("cloud_config.toml"), "{}").unwrap();
     inherited_codex(&lab, &authed);
     assert_eq!(
         lab.facts("codex-inherited").permission_posture,
@@ -1758,4 +1766,327 @@ fn legacy_default_profile_selector_and_cross_directory_writable_root_grant_fail_
         "{reasons:?}"
     );
     assert_eq!(decision.outcome, Outcome::NoEligibleRoute);
+}
+
+fn digest_strings(values: &[String]) -> String {
+    let mut canonical = Vec::new();
+    digest::append_length_prefixed(&mut canonical, b"sum-route-string-list-v1");
+    for value in values {
+        digest::append_length_prefixed(&mut canonical, value.as_bytes());
+    }
+    digest::bytes(&canonical)
+}
+
+fn inspect_at(lab: &Lab, name: &str, cwd: &Path) -> template::LaunchFacts {
+    template::inspect_with_cwd(
+        &template::load(&lab.root.join("templates"), name).unwrap(),
+        Some(cwd),
+    )
+    .unwrap()
+}
+
+fn trusted_project_base(repo: &Path) -> String {
+    format!(
+        "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"disabled\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+        fs::canonicalize(repo).unwrap().display()
+    )
+}
+
+fn write_layer_config(dir: &Path) {
+    fs::create_dir_all(dir.join(".codex")).unwrap();
+    fs::write(dir.join(".codex/config.toml"), complete_workspace_config()).unwrap();
+}
+
+#[test]
+fn codex_project_markers_and_exact_layer_trust_follow_native_discovery() {
+    let lab = Lab::new();
+    lab.inventory();
+    let outside = std::env::temp_dir().join(format!(
+        "sum-route-project-discovery-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&outside);
+    let repo = outside.join("repo");
+    let nested = repo.join("sub");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    write_layer_config(&repo);
+    let home = write_codex_home(&lab, Some(&trusted_project_base(&repo)));
+    inherited_codex(&lab, &home);
+
+    let before = inspect_at(&lab, "codex-inherited", &nested);
+    assert!(
+        !before
+            .effective_permission
+            .contains("sandbox_mode=workspace-write")
+    );
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let after = inspect_at(&lab, "codex-inherited", &nested);
+    assert!(
+        after
+            .effective_permission
+            .contains("sandbox_mode=workspace-write")
+    );
+
+    let mid = repo.join("mid");
+    let sub = mid.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    write_layer_config(&sub);
+    let mid_key = fs::canonicalize(&mid).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "{}\n[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+            trusted_project_base(&repo),
+            mid_key.display()
+        ),
+    )
+    .unwrap();
+    let facts = inspect_at(&lab, "codex-inherited", &sub);
+    assert!(
+        facts
+            .effective_permission
+            .contains("sandbox_mode=workspace-write")
+    );
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn codex_linked_worktree_uses_resolved_repository_root_and_malformed_pointer_fails_closed() {
+    let lab = Lab::new();
+    lab.inventory();
+    let main = lab.root.join("main-repo");
+    let gitdir = main.join(".git/worktrees/wt");
+    let worktree = lab.root.join("linked-worktree");
+    let nested = worktree.join("sub");
+    fs::create_dir_all(&gitdir).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(gitdir.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+    fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    write_layer_config(&nested);
+    let home = write_codex_home(&lab, Some(&trusted_project_base(&main)));
+    inherited_codex(&lab, &home);
+    let facts = inspect_at(&lab, "codex-inherited", &nested);
+    assert!(
+        facts
+            .effective_permission
+            .contains("sandbox_mode=workspace-write")
+    );
+
+    fs::write(worktree.join(".git"), "not-a-gitdir\n").unwrap();
+    let malformed = inspect_at(&lab, "codex-inherited", &nested);
+    assert_eq!(malformed.permission_posture, PermissionPosture::Unknown);
+}
+
+#[test]
+fn inherited_writable_roots_resolve_against_contributing_file_or_fail_closed() {
+    let lab = Lab::new();
+    lab.inventory();
+    let config =
+        complete_workspace_config().replace("writable_roots = []", "writable_roots = [\"out\"]");
+    let home = write_codex_home(&lab, Some(&config));
+    inherited_codex(&lab, &home);
+    let facts = lab.facts("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+    let expected = digest_strings(&[fs::canonicalize(&home)
+        .unwrap()
+        .join("out")
+        .to_string_lossy()
+        .into_owned()]);
+    assert!(
+        facts.effective_permission.contains(&expected),
+        "{} missing {expected}",
+        facts.effective_permission
+    );
+
+    let tilde = write_codex_home(&lab, Some(&config.replace("\"out\"", "\"~/out\"")));
+    inherited_codex(&lab, &tilde);
+    assert_eq!(
+        lab.facts("codex-inherited").permission_posture,
+        PermissionPosture::Unknown
+    );
+}
+
+fn fresh_evidence(account: &str, binding: &str, freshness: &str, outcome: &str) -> EvidenceSet {
+    let date = Command::new("/bin/date")
+        .arg("-u")
+        .arg("+%Y-%m-%dT%H:%M:%SZ")
+        .output()
+        .unwrap();
+    let observed_at = String::from_utf8(date.stdout).unwrap().trim().to_string();
+    let json = format!(
+        r#"{{"schema_version":"v1","provider":"devin","profile":"default","account":{{"last_observed":"{account}","binding":"{binding}"}},"source":{{"kind":"test","name":"test"}},"observed_at":"{observed_at}","freshness":"{freshness}","outcome":"{outcome}","windows":[]}}"#
+    );
+    EvidenceSet::parse(json.as_bytes(), "test")
+}
+
+fn decide_with_evidence(
+    lab: &Lab,
+    policy: &Value,
+    request: &Request,
+    evidence: &EvidenceSet,
+) -> select::Decision {
+    let policy_text = serde_json::to_string(policy).unwrap();
+    let parsed = Policy::parse(policy_text.as_bytes()).unwrap();
+    let revision = digest::bytes(policy_text.as_bytes());
+    let mut request = request.clone();
+    if request.launch_cwd.is_none() {
+        request.launch_cwd = Some(lab.root.join("cwd"));
+    }
+    let inputs = Inputs {
+        policy: Some((&parsed, revision)),
+        helpers: None,
+        facts: None,
+        remainder: Some(evidence),
+        prequota: None,
+        templates_dir: &lab.root.join("templates"),
+        inspected_machine: Some("studio"),
+    };
+    select::decide(&request, &inputs)
+}
+
+#[test]
+fn fresh_same_context_remainder_identity_authorizes_and_contradiction_fails_closed() {
+    let lab = Lab::new();
+    lab.inventory();
+    let mut policy = lab.policy();
+    add_grant(&mut policy, &lab, "devin-dangerous");
+    let mut req = request();
+    req.account_evidence.clear();
+    let fresh = fresh_evidence("account:test", "verified", "fresh", "complete");
+    let decision = decide_with_evidence(&lab, &policy, &req, &fresh);
+    assert_eq!(decision.outcome, Outcome::Selected, "{decision:?}");
+
+    let grant_ref = policy["task_grants"]["g1"]["account_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    req.account_evidence.insert(grant_ref);
+    let contradicting = fresh_evidence("account:other", "verified", "fresh", "complete");
+    let decision = decide_with_evidence(&lab, &policy, &req, &contradicting);
+    assert!(
+        candidate(&decision, "devin-dangerous")
+            .reasons
+            .contains(&"account-unverified".into())
+    );
+
+    req.account_evidence.clear();
+    for evidence in [
+        fresh_evidence("account:test", "historical", "fresh", "complete"),
+        fresh_evidence("account:test", "verified", "stale", "complete"),
+        fresh_evidence("account:test", "verified", "fresh", "partial"),
+    ] {
+        let decision = decide_with_evidence(&lab, &policy, &req, &evidence);
+        assert!(
+            candidate(&decision, "devin-dangerous")
+                .reasons
+                .contains(&"account-unverified".into())
+        );
+    }
+}
+
+#[test]
+fn cli_current_pin_tolerates_missing_policy_but_fixed_helper_fails_closed() {
+    let lab = Lab::new();
+    lab.inventory();
+    let missing = lab.root.join("missing-policy.json");
+    let base_args = |pin: bool| {
+        let mut args = vec![
+            "select".to_string(),
+            "--role".into(),
+            "build".into(),
+            "--policy".into(),
+            missing.to_string_lossy().into_owned(),
+            "--templates-dir".into(),
+            lab.root.join("templates").to_string_lossy().into_owned(),
+            "--machine".into(),
+            local_machine(),
+            "--launch-cwd".into(),
+            lab.root.join("cwd").to_string_lossy().into_owned(),
+        ];
+        if pin {
+            args.push("--pin".into());
+            args.push("devin-dangerous".into());
+        } else {
+            let helpers = lab.root.join("helpers.json");
+            fs::write(&helpers, r#"{"build":{"template":"devin-dangerous"}}"#).unwrap();
+            args.push("--helpers".into());
+            args.push(helpers.to_string_lossy().into_owned());
+        }
+        args
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(base_args(true))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(base_args(false))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn cli_boundary_inspect_digest_matches_select_digest() {
+    let lab = Lab::new();
+    lab.inventory();
+    let mut policy = lab.policy();
+    policy["templates"]["codex-read-only"] = lab.candidate_boundary("codex-read-only");
+    policy["roles"]["build"]["preference"] = json!(["codex-read-only"]);
+    let policy_path = lab.root.join("routing.json");
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let templates = lab.root.join("templates").to_string_lossy().into_owned();
+    let cwd = lab.root.join("cwd").to_string_lossy().into_owned();
+    let shared = [
+        "--templates-dir",
+        templates.as_str(),
+        "--launch-cwd",
+        cwd.as_str(),
+        "--require-technical-boundary",
+        "read-only-fs",
+    ];
+    let mut select_args = vec![
+        "select".to_string(),
+        "--role".into(),
+        "build".into(),
+        "--policy".into(),
+        policy_path.to_string_lossy().into_owned(),
+        "--machine".into(),
+        local_machine(),
+    ];
+    select_args.extend(shared.iter().map(|v| v.to_string()));
+    let select = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(select_args)
+        .output()
+        .unwrap();
+    assert!(
+        matches!(select.status.code(), Some(0) | Some(3)),
+        "{}",
+        String::from_utf8_lossy(&select.stderr)
+    );
+    let decision: Value = serde_json::from_slice(&select.stdout).unwrap();
+    let mut inspect_args = vec!["inspect".to_string(), "codex-read-only".into()];
+    inspect_args.extend(shared.iter().map(|v| v.to_string()));
+    let inspect = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(inspect_args)
+        .output()
+        .unwrap();
+    assert_eq!(inspect.status.code(), Some(0));
+    let inspected: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(
+        inspected["permission_config_digest"],
+        decision["candidates"][0]["authorization"]["permission_config_digest"]
+    );
 }

@@ -121,6 +121,9 @@ pub struct AuthorizationAssessment {
     pub permission_posture: PermissionPosture,
     /// Presence only: local account/credential references are deliberately redacted.
     pub account_context_redacted: bool,
+    /// Non-secret provenance boundary for offline managed-policy evidence.
+    #[serde(default)]
+    pub managed_policy_scope: Option<String>,
     #[serde(default)]
     pub task_scope: Option<TaskScope>,
 }
@@ -342,7 +345,7 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
                 && candidate.quality >= floor;
             let grants = task_grants(policy, request);
             let (grant, grant_reasons) =
-                task_grant_assessment(&grants, name, candidate, facts, request);
+                task_grant_assessment(&grants, name, candidate, facts, request, None);
             let grant_authorized = grants.is_empty() || grant.is_some();
             let unrestricted = restricted(&candidate.machines, &request.machine, "machine")
                 .is_none()
@@ -486,6 +489,10 @@ fn authorization(
         permission_config_digest: facts.permission_config_digest.clone(),
         permission_posture: facts.permission_posture,
         account_context_redacted: account_context.is_some(),
+        managed_policy_scope: facts
+            .permission_config_digest
+            .as_ref()
+            .map(|_| "local-files-only".to_string()),
         task_scope: grant
             .map(|grant| TaskScope {
                 grant_id: Some(grant.grant_id.clone()),
@@ -620,11 +627,45 @@ fn task_grants<'a>(
         .collect()
 }
 
+fn fresh_remainder_account(
+    inputs: &Inputs,
+    facts: &LaunchFacts,
+    allowance: Option<&crate::remainder::AllowancePolicy>,
+) -> Option<Option<String>> {
+    let evidence = inputs.remainder?;
+    if !remainder::credential_paths_absolute(&facts.harness, &facts.env_overrides) {
+        return None;
+    }
+    let mut env_keys = facts.env_keys.clone();
+    for (key, value) in &facts.env_overrides {
+        if value.is_none() && !env_keys.contains(key) {
+            env_keys.push(key.clone());
+        }
+    }
+    let profile = facts.credential_profile.as_deref();
+    let context = remainder::collection_context_id(
+        &facts.harness,
+        profile.unwrap_or("default"),
+        &facts.env_overrides,
+    );
+    match remainder::verified_fresh_account_for_launch(
+        evidence,
+        &facts.harness,
+        allowance,
+        (&env_keys, profile, Some(&context)),
+    ) {
+        remainder::LaunchAccountEvidence::Absent => None,
+        remainder::LaunchAccountEvidence::Unusable => Some(None),
+        remainder::LaunchAccountEvidence::Fresh(account) => Some(Some(account)),
+    }
+}
+
 fn grant_mismatches(
     grant: &crate::policy::TaskGrant,
     candidate: &crate::policy::Candidate,
     facts: &LaunchFacts,
     request: &Request,
+    fresh_account: Option<Option<&str>>,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if grant.revoked {
@@ -685,12 +726,31 @@ fn grant_mismatches(
         .iter()
         .filter_map(|evidence| valid_attested_account(evidence, facts, request))
         .collect();
-    let account_verified = unique_structural.len() == structural_accounts.len()
-        && attested_accounts.len() == 1
+    let manually_verified = attested_accounts.len() == 1
         && grant.account_ref.as_ref().is_some_and(|expected| {
             request.account_evidence.contains(expected)
                 && valid_account_attestation(expected, facts, request)
         });
+    let freshly_verified = fresh_account
+        .and_then(|account| account)
+        .is_some_and(|account| {
+            grant.account_ref.as_deref().is_some_and(|expected| {
+                request
+                    .launch_cwd
+                    .as_deref()
+                    .and_then(|cwd| account_attestation(facts, cwd, account))
+                    .as_deref()
+                    == Some(expected)
+            })
+        });
+    // When fresh same-context Remainder identity is available it is authoritative
+    // for current-account reuse; an older copied attestation cannot outvote it.
+    let account_verified = unique_structural.len() == structural_accounts.len()
+        && if fresh_account.is_some() {
+            freshly_verified
+        } else {
+            manually_verified
+        };
     if !account_verified {
         reasons.push("account-unverified".into());
     }
@@ -716,6 +776,7 @@ fn task_grant_assessment<'a>(
     candidate: &crate::policy::Candidate,
     facts: &LaunchFacts,
     request: &Request,
+    fresh_account: Option<Option<&str>>,
 ) -> (Option<&'a crate::policy::TaskGrant>, Vec<String>) {
     if grants.is_empty() {
         return (None, Vec::new());
@@ -730,7 +791,7 @@ fn task_grant_assessment<'a>(
     }
     let mut best: Option<(&crate::policy::TaskGrant, Vec<String>)> = None;
     for grant in candidates {
-        let mismatches = grant_mismatches(grant, candidate, facts, request);
+        let mismatches = grant_mismatches(grant, candidate, facts, request, fresh_account);
         if mismatches.is_empty() {
             return (Some(grant), Vec::new());
         }
@@ -839,7 +900,15 @@ fn fixed_template_problems(
         // A task grant narrows standing approval; it never widens or bypasses
         // the approved launch facts for a persistent fixed helper default.
         problems.extend(standing_approval_problems(candidate, facts));
-        let (_, grant_reasons) = task_grant_assessment(&grants, name, candidate, facts, request);
+        let fresh_account = fresh_remainder_account(inputs, facts, candidate.allowance.as_ref());
+        let (_, grant_reasons) = task_grant_assessment(
+            &grants,
+            name,
+            candidate,
+            facts,
+            request,
+            fresh_account.as_ref().map(|account| account.as_deref()),
+        );
         problems.extend(grant_reasons);
     }
     problems.sort();
@@ -897,7 +966,15 @@ fn pinned(
         && let Some(candidate) = policy.templates.get(name)
     {
         let grants = task_grants(policy, request);
-        let (grant, _) = task_grant_assessment(&grants, name, candidate, &facts, request);
+        let fresh_account = fresh_remainder_account(inputs, &facts, candidate.allowance.as_ref());
+        let (grant, _) = task_grant_assessment(
+            &grants,
+            name,
+            candidate,
+            &facts,
+            request,
+            fresh_account.as_ref().map(|account| account.as_deref()),
+        );
         candidate_account = candidate.account_context.as_ref();
         matching_grant = grant;
     }
@@ -1174,7 +1251,18 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
         ));
         let grants = task_grants(policy, request);
         let (matching_grant, grant_reasons) = match &launch {
-            Ok(facts) => task_grant_assessment(&grants, name, candidate, facts, request),
+            Ok(facts) => {
+                let fresh_account =
+                    fresh_remainder_account(inputs, facts, candidate.allowance.as_ref());
+                task_grant_assessment(
+                    &grants,
+                    name,
+                    candidate,
+                    facts,
+                    request,
+                    fresh_account.as_ref().map(|account| account.as_deref()),
+                )
+            }
             Err(_) if grants.is_empty() => (None, Vec::new()),
             Err(_) => (None, vec!["task-grant-evidence-missing".into()]),
         };
