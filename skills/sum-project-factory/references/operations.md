@@ -90,11 +90,15 @@ Record the board item, repository and issue URL, checkout and reserved worktree 
 Persist small note updates with [Work's atomic note replacement](../../sum-work/SKILL.md#prepare-the-work) before a board, GitHub, or HC action, then save the observed receipt.
 Keep reviews and command output beside the task note, outside the disposable worktree.
 The note is a record of identity and intent. Read live GitHub state for board status, PR state, policy and hosted CI.
+Record and evaluate dated decision deferrals in that note according to [the decision-deferral contract](../../../docs/decision-deferrals.md); the pass may surface an eligible question, but the date itself never answers it or authorizes an effect.
+Before that visible surface, treat a due `pending` row with current-occurrence `presented` or unresolved `uncertain` evidence as reconciliation rather than a fresh reminder; otherwise atomically record the occurrence-keyed `uncertain` attempt and evidence locator, with the locator unique to that attempt within the occurrence (for example an attempt fragment in a shared transcript), upgrade only confirmed output to `presented`, settle conclusive non-visibility as occurrence-qualified `absent` evidence before returning to `pending`, and reconcile any persisted uncertain locator before retrying.
 
 The coordinator reserves capacity for one active assignment at a time per issue.
 Build, review, and repair occupy one global lane and one lane in their repository.
 Both live assignments and unresolved possibly-live dispatch attempts count.
 Waiting solely for hosted CI, a human merge, or a decision uses no lane once the active assignment has been accounted for.
+A future deferral likewise uses no lane, and a due deferral creates no dispatch authority.
+Evaluating or surfacing one does not settle an outstanding attempt or change lane accounting; already authorized independent work continues under the existing caps.
 When a cap is lowered below existing use, finish or settle work already holding lanes and admit no work above the new cap.
 Take an eligible existing repair or follow-up ahead of a new `Ready` item in the same repository.
 
