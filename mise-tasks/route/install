@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="Install the optional sum-route release binary into SUM_BIN_DIR or ~/.local/bin"
+#MISE dir="{{config_root}}"
+set -euo pipefail
+# shellcheck source=../optional-helper.bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/optional-helper.bash"
+optional_helper_main sum-route tools/route/Cargo.toml install

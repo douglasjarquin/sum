@@ -4,7 +4,7 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILLS = ("sum-work", "sum-review", "sum-finish", "sum-resume", "sum-develop", "sum-project-factory")
+SKILLS = ("sum-work", "sum-review", "sum-finish", "sum-resume", "sum-develop", "sum-project-factory", "sum-update")
 
 
 class InstructionPackageTest(unittest.TestCase):
@@ -45,6 +45,32 @@ class InstructionPackageTest(unittest.TestCase):
                     continue
                 path = target.split("#", 1)[0]
                 self.assertTrue((document.parent / path).exists(), (document, target))
+
+    def test_sum_update_is_optional_between_sessions_maintenance(self):
+        readme = (ROOT / "skills/README.md").read_text()
+        maintenance = readme.split("## Maintenance and shared procedures", 1)[1].split("## Portable verification", 1)[0]
+        self.assertIn("[sum-update](sum-update/SKILL.md)", maintenance)
+        skill = (ROOT / "skills/sum-update/SKILL.md").read_text()
+        for phrase in (
+            "hc ls --json",
+            "git pull --ff-only",
+            "mise run judge:install",
+            "mise run route:install",
+            "SUM_BIN_DIR",
+            "force-reset",
+            "no Cargo or Rust work",
+        ):
+            self.assertIn(phrase, skill, phrase)
+        agents = (ROOT / "AGENTS.md").read_text()
+        self.assertIn("There is no Sum build, setup, initialization, or service.", agents)
+        for name in ("sum-work", "sum-review", "sum-finish", "sum-resume"):
+            text = (ROOT / "skills" / name / "SKILL.md").read_text()
+            for phrase in ("mise run judge:install", "mise run route:install", "skills/sum-update/SKILL.md"):
+                self.assertNotIn(phrase, text, (name, phrase))
+        for script in ("verify", "test"):
+            body = (ROOT / "mise-tasks" / script).read_text()
+            for phrase in ("judge:install", "route:install", "judge:build", "route:build"):
+                self.assertNotIn(phrase, body, (script, phrase))
 
     def test_native_procedures_keep_bounded_judgment_helper_optional(self):
         self.assertTrue((ROOT / "tools/judge/Cargo.toml").is_file())
