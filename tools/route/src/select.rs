@@ -708,22 +708,8 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                         .is_some_and(|machines| machines.contains(machine))
             })
     };
-    if inputs.remainder.is_some() && rule.quota != QuotaUse::Ignore {
-        // Numeric constraint details are meaningful only inside one unit. When
-        // eligible evidence mixes units or incomparable pools, explicit caller
-        // preference and configured preference are the only safe tie-breaks.
-        let units: BTreeSet<_> = eligible
-            .iter()
-            .filter_map(|&i| {
-                decision.candidates[i]
-                    .allowance
-                    .as_ref()
-                    .and_then(|assessment| assessment.unit.clone())
-            })
-            .collect();
-        let comparable_units = units.len() <= 1;
-        eligible.sort_by_key(|&i| {
-            let candidate = &decision.candidates[i];
+    let allowance_rank =
+        |candidate: &CandidateResult| {
             let mut allowance = candidate
                 .allowance
                 .as_ref()
@@ -748,10 +734,39 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             {
                 allowance = (2, 1, String::new(), String::new(), 0, 1_000_000_000);
             }
+            allowance
+        };
+    let remainder_ranking = inputs.remainder.is_some() && rule.quota != QuotaUse::Ignore;
+    let pre_hint_rank = |i: usize| {
+        if remainder_ranking {
+            let allowance = allowance_rank(&decision.candidates[i]);
+            (allowance.0, allowance.1)
+        } else {
+            (tier(decision.candidates[i].quota), 0)
+        }
+    };
+    if remainder_ranking {
+        // Numeric constraint details are meaningful only inside one unit. When
+        // eligible evidence mixes units or incomparable pools, explicit caller
+        // preference and configured preference are the only safe tie-breaks.
+        let units: BTreeSet<_> = eligible
+            .iter()
+            .filter_map(|&i| {
+                decision.candidates[i]
+                    .allowance
+                    .as_ref()
+                    .and_then(|assessment| assessment.unit.clone())
+            })
+            .collect();
+        let comparable_units = units.len() <= 1;
+        eligible.sort_by_key(|&i| {
+            let candidate = &decision.candidates[i];
+            let allowance = allowance_rank(candidate);
+            let pre_hint = pre_hint_rank(i);
             if !comparable_units {
                 (
-                    allowance.0,
-                    allowance.1,
+                    pre_hint.0,
+                    pre_hint.1,
                     !preferred(i),
                     String::new(),
                     String::new(),
@@ -762,8 +777,8 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 )
             } else {
                 (
-                    allowance.0,
-                    allowance.1,
+                    pre_hint.0,
+                    pre_hint.1,
                     !preferred(i),
                     allowance.2,
                     allowance.3,
@@ -775,7 +790,7 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             }
         });
     } else {
-        eligible.sort_by_key(|&i| (tier(decision.candidates[i].quota), !preferred(i), i));
+        eligible.sort_by_key(|&i| (pre_hint_rank(i).0, !preferred(i), i));
     }
     let Some(&winner) = eligible.first() else {
         return decision.refuse(&["no-eligible-candidate"]);
@@ -787,19 +802,18 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
         format!("preference-{}", chosen.preference),
     ];
     if winner > 0 {
-        reasons.push(
-            if preferred(winner)
-                && decision.candidates[..winner]
-                    .iter()
-                    .any(|c| c.eligible && tier(c.quota) == tier(chosen.quota))
-            {
-                "caller-preference".to_string()
-            } else if decision.candidates[..winner].iter().any(|c| c.eligible) {
-                "headroom".to_string()
-            } else {
-                "fallback".to_string()
-            },
-        );
+        let hint_decided = preferred(winner) && {
+            let winner_pre_hint = pre_hint_rank(winner);
+            (0..winner)
+                .any(|i| decision.candidates[i].eligible && pre_hint_rank(i) == winner_pre_hint)
+        };
+        reasons.push(if hint_decided {
+            "caller-preference".to_string()
+        } else if decision.candidates[..winner].iter().any(|c| c.eligible) {
+            "headroom".to_string()
+        } else {
+            "fallback".to_string()
+        });
     }
     reasons.push(format!("quota-{}", quota_label(chosen.quota)));
     if let Some(assessment) = &chosen.allowance {

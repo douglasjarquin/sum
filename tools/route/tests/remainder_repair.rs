@@ -2072,8 +2072,8 @@ fn cli_equal_time_conflicting_explicit_pool_ids_are_unresolved_and_union_constra
             account_keys.iter().any(|key| product_keys.contains(key)),
             "{account_keys:?} {product_keys:?}"
         );
-        assert_eq!(account_keys.len(), 3, "{account_keys:?}");
-        assert_eq!(product_keys.len(), 2, "{product_keys:?}");
+        assert_eq!(account_keys.len(), 6, "{account_keys:?}");
+        assert_eq!(product_keys.len(), 4, "{product_keys:?}");
         for reverse_admission in [false, true] {
             let (first_keys, second_keys) = if reverse_admission {
                 (product_keys, account_keys)
@@ -2325,7 +2325,7 @@ fn cli_equal_time_same_account_strongest_binding_preserves_account_pool_key() {
             .iter()
             .map(|value| value.as_str().unwrap().to_string())
             .collect();
-    assert_eq!(baseline_keys.len(), 1, "{baseline_keys:?}");
+    assert_eq!(baseline_keys.len(), 2, "{baseline_keys:?}");
 
     for reverse in [false, true] {
         let (first, second) = if reverse {
@@ -2492,4 +2492,234 @@ fn cli_equal_time_conflicting_source_bindings_are_unknown_and_keyless_under_deny
         outcomes.push(result["allowance"].clone());
     }
     assert_eq!(outcomes[0], outcomes[1]);
+}
+
+#[test]
+fn cli_equal_time_verified_account_preserves_source_overlap_and_account_sharing() {
+    let mut lab = Lab::new();
+    lab.template(
+        "devin",
+        "devin",
+        &[],
+        serde_json::json!({"windows": ["daily"]}),
+    );
+    let timestamp = sum_route::remainder::current_time();
+    let mut unbound = observation("devin");
+    unbound["observed_at"] = serde_json::json!(timestamp);
+    unbound["account"] = serde_json::json!({"binding": "unknown", "last_observed": ""});
+    let source_only = lab.write_json(
+        "source-only.json",
+        envelope(Some(&unbound), "complete", serde_json::json!({})),
+    );
+    let mut verified = observation("devin");
+    verified["observed_at"] = serde_json::json!(timestamp);
+    let verified_file = lab.write_json(
+        "verified-account.json",
+        envelope(Some(&verified), "complete", serde_json::json!({})),
+    );
+    let policy = lab.policy(&["devin"], "next", "deny");
+    let keys_for = |file: &Path| {
+        let (code, decision, stderr) = lab.select(
+            &policy,
+            &[
+                "--remainder-file".into(),
+                file.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 0, "{stderr}: {decision}");
+        candidate(&decision, "devin")["allowance"]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let source_keys = keys_for(&source_only);
+    assert_eq!(source_keys.len(), 1, "{source_keys:?}");
+    let verified_keys = keys_for(&verified_file);
+    assert!(
+        source_keys.iter().all(|key| verified_keys.contains(key)),
+        "{source_keys:?} {verified_keys:?}"
+    );
+    assert!(verified_keys.len() > source_keys.len(), "{verified_keys:?}");
+
+    let alternate_reference = format!("sbv1_{}", "b".repeat(64));
+    let mut alternate = envelope(Some(&verified), "complete", serde_json::json!({}));
+    alternate["observation_metadata"][0]["source_binding"]["reference"] =
+        serde_json::json!(alternate_reference);
+    let alternate = lab.write_json("alternate-source.json", alternate);
+    let alternate_keys = keys_for(&alternate);
+    let shared_account_keys: Vec<_> = verified_keys
+        .iter()
+        .filter(|key| alternate_keys.contains(*key))
+        .collect();
+    assert_eq!(
+        shared_account_keys.len(),
+        1,
+        "{verified_keys:?} {alternate_keys:?}"
+    );
+    let account_dir = lab.root.join("coordination-account-sharing");
+    fs::create_dir_all(&account_dir).unwrap();
+    fs::set_permissions(&account_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let first = reserve(&account_dir, "first", &verified_keys);
+    assert_eq!(first.0, 0, "{}", first.2);
+    let second = reserve(&account_dir, "second", &alternate_keys);
+    assert_eq!(second.0, 2, "{} {}", second.1, second.2);
+    assert!(second.2.contains("pool-limit-full"), "{}", second.2);
+
+    for reverse in [false, true] {
+        let (first_file, second_file) = if reverse {
+            (&verified_file, &source_only)
+        } else {
+            (&source_only, &verified_file)
+        };
+        let (code, decision, stderr) = lab.select(
+            &policy,
+            &[
+                "--remainder-file".into(),
+                first_file.to_string_lossy().into_owned(),
+                "--remainder-file".into(),
+                second_file.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 0, "{stderr}: {decision}");
+        let merged_keys: Vec<String> = candidate(&decision, "devin")["allowance"]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            source_keys.iter().all(|key| merged_keys.contains(key)),
+            "{source_keys:?} {merged_keys:?}"
+        );
+        assert!(
+            verified_keys.iter().all(|key| merged_keys.contains(key)),
+            "{verified_keys:?} {merged_keys:?}"
+        );
+        let dir = lab
+            .root
+            .join(format!("coordination-source-transition-{reverse}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let held = reserve(&dir, "held", &source_keys);
+        assert_eq!(held.0, 0, "{}", held.2);
+        let later = reserve(&dir, "later", &merged_keys);
+        assert_eq!(later.0, 2, "{} {}", later.1, later.2);
+        assert!(later.2.contains("pool-limit-full"), "{}", later.2);
+    }
+}
+
+#[test]
+fn cli_equal_time_unknown_category_preserves_balance_and_conflicts_fail_closed() {
+    let timestamp = sum_route::remainder::current_time();
+    let metadata_for = |category: &str| {
+        serde_json::json!({
+            "capacity": {
+                "category": category,
+                "applicability": {"kind": "account", "execution": "unknown"},
+                "pool": {"status": "unknown"}
+            }
+        })
+    };
+    for (label, second_category) in [
+        ("unknown-duplicate", "unknown"),
+        ("included-conflict", "included"),
+    ] {
+        let mut lab = Lab::new();
+        lab.template(
+            "classified",
+            "grok",
+            &[],
+            serde_json::json!({"windows": ["capacity"]}),
+        );
+        let mut capacity = observation("grok");
+        capacity["observed_at"] = serde_json::json!(timestamp);
+        capacity["windows"][0]["id"] = serde_json::json!("capacity");
+        let balance = lab.write_json(
+            &format!("{label}-balance.json"),
+            envelope(Some(&capacity), "complete", metadata_for("balance")),
+        );
+        let other = lab.write_json(
+            &format!("{label}-other.json"),
+            envelope(Some(&capacity), "complete", metadata_for(second_category)),
+        );
+        let policy = lab.policy(&["classified"], "next", "deny");
+        let (code, decision, stderr) = lab.select(
+            &policy,
+            &[
+                "--remainder-file".into(),
+                balance.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 3, "{label} balance alone {stderr}: {decision}");
+        assert_ne!(
+            candidate(&decision, "classified")["spend"]["route"],
+            "included-allowance",
+            "{decision}"
+        );
+        for reverse in [false, true] {
+            let (first, second) = if reverse {
+                (&other, &balance)
+            } else {
+                (&balance, &other)
+            };
+            let (code, decision, stderr) = lab.select(
+                &policy,
+                &[
+                    "--remainder-file".into(),
+                    first.to_string_lossy().into_owned(),
+                    "--remainder-file".into(),
+                    second.to_string_lossy().into_owned(),
+                ],
+            );
+            assert_eq!(code, 3, "{label} reverse={reverse} {stderr}: {decision}");
+            let result = candidate(&decision, "classified");
+            assert_eq!(result["allowance"]["value"], "unknown", "{decision}");
+            assert_ne!(result["spend"]["route"], "included-allowance", "{decision}");
+        }
+    }
+}
+
+#[test]
+fn cli_caller_preference_attribution_uses_complete_pre_hint_allowance_rank() {
+    let mut lab = Lab::new();
+    lab.template("devin", "devin", &[], serde_json::Value::Null);
+    lab.template("grok-ambient", "grok", &[], serde_json::Value::Null);
+    let mut partial = observation("devin");
+    partial["outcome"] = "partial".into();
+    let partial = lab.write_json("partial-devin.json", partial);
+    let fresh_grok = lab.write_json("fresh-grok.json", observation("grok"));
+    let fresh_devin = lab.write_json("fresh-devin.json", observation("devin"));
+    let policy_path = lab.policy(&["devin", "grok-ambient"], "next", "allow");
+    let mut policy: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&policy_path).unwrap()).unwrap();
+    policy["roles"]["build"]["quota"] = "prefer-headroom".into();
+    fs::write(&policy_path, serde_json::to_string(&policy).unwrap()).unwrap();
+
+    for (devin_file, expected_reason) in
+        [(&partial, "headroom"), (&fresh_devin, "caller-preference")]
+    {
+        let (code, decision, stderr) = lab.select(
+            &policy_path,
+            &[
+                "--remainder-file".into(),
+                devin_file.to_string_lossy().into_owned(),
+                "--remainder-file".into(),
+                fresh_grok.to_string_lossy().into_owned(),
+                "--prefer-template".into(),
+                "grok-ambient".into(),
+            ],
+        );
+        assert_eq!(code, 0, "{stderr}: {decision}");
+        assert_eq!(decision["template"], "grok-ambient", "{decision}");
+        assert!(
+            decision["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == expected_reason),
+            "{expected_reason}: {decision}"
+        );
+    }
 }

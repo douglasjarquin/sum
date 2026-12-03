@@ -180,6 +180,8 @@ pub struct WindowMetadata {
     pub applicability: Applicability,
     #[serde(default)]
     pub pool: Pool,
+    #[serde(skip)]
+    pub disputed: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -193,6 +195,7 @@ impl Default for WindowMetadata {
             category: "unknown".into(),
             applicability: Applicability::default(),
             pool: Pool::default(),
+            disputed: false,
             extra: BTreeMap::new(),
         }
     }
@@ -1208,18 +1211,6 @@ fn canonical_window_key(window: &Window) -> String {
     serde_json::to_string(window).unwrap_or_default()
 }
 
-fn single_non_none<T: Clone + PartialEq>(values: impl IntoIterator<Item = Option<T>>) -> Option<T> {
-    let mut found = None;
-    for value in values.into_iter().flatten() {
-        match &found {
-            None => found = Some(value),
-            Some(existing) if *existing == value => {}
-            Some(_) => return None,
-        }
-    }
-    found
-}
-
 fn window_reading_signature(window: &Window) -> Vec<ReadingSignature> {
     let reset = resolved_reset_at(window);
     let readings: BTreeSet<_> = window
@@ -1242,12 +1233,39 @@ fn window_reading_signature(window: &Window) -> Vec<ReadingSignature> {
     readings.into_iter().collect()
 }
 
+fn reconcile_optional_json(
+    values: impl IntoIterator<Item = Option<Value>>,
+) -> (Option<Value>, bool) {
+    let mut informative = Vec::new();
+    for value in values.into_iter().flatten() {
+        if uninformative_json(&value) || informative.contains(&value) {
+            continue;
+        }
+        informative.push(value);
+    }
+    if informative.len() > 1 {
+        (None, true)
+    } else {
+        (informative.pop(), false)
+    }
+}
+
 fn reconcile_window_copies(copies: &[&Window]) -> Window {
     let mut ordered = copies.to_vec();
     ordered.sort_by_key(|window| canonical_window_key(window));
     let mut merged = ordered[0].clone();
-    let same_scope = ordered.iter().all(|window| window.scope == merged.scope);
-    let same_unit = ordered.iter().all(|window| window.unit == merged.unit);
+    let scope_values_differ = ordered.iter().any(|window| window.scope != merged.scope);
+    let unit_values_differ = ordered.iter().any(|window| window.unit != merged.unit);
+    let (reconciled_scope, scope_disputed) =
+        reconcile_informative(ordered.iter().map(|window| window.scope.clone()));
+    let (reconciled_unit, unit_disputed) =
+        reconcile_informative(ordered.iter().map(|window| window.unit.clone()));
+    if scope_values_differ {
+        merged.scope = reconciled_scope.unwrap_or_else(|| "unknown".into());
+    }
+    if unit_values_differ {
+        merged.unit = reconciled_unit.unwrap_or_else(|| "unknown".into());
+    }
     let signatures: BTreeSet<_> = ordered
         .iter()
         .map(|window| window_reading_signature(window))
@@ -1256,18 +1274,20 @@ fn reconcile_window_copies(copies: &[&Window]) -> Window {
         .iter()
         .map(|window| resolved_reset_at(window))
         .collect();
-    let same_pace = ordered.iter().all(|window| window.pace == merged.pace);
-    let same_embedded_metadata = ordered
-        .iter()
-        .all(|window| window.metadata == merged.metadata);
-    if same_scope
-        && same_unit
-        && same_pace
-        && same_embedded_metadata
-        && resets.len() == 1
-        && signatures.len() == 1
-    {
-        merged.extra = BTreeMap::new();
+    let (pace, pace_disputed) =
+        reconcile_optional_json(ordered.iter().map(|window| window.pace.clone()));
+    let (embedded_metadata, embedded_metadata_disputed) =
+        reconcile_optional_json(ordered.iter().map(|window| window.metadata.clone()));
+    let (extra, extra_disputed) = merge_extra_fields(ordered.iter().map(|window| &window.extra));
+    let disputed = scope_disputed
+        || unit_disputed
+        || pace_disputed
+        || embedded_metadata_disputed
+        || extra_disputed;
+    if !disputed && resets.len() == 1 && signatures.len() == 1 {
+        merged.pace = pace;
+        merged.metadata = embedded_metadata;
+        merged.extra = extra;
         return merged;
     }
 
@@ -1279,9 +1299,15 @@ fn reconcile_window_copies(copies: &[&Window]) -> Window {
         reset_at: None,
         duration: None,
     }];
-    merged.pace = None;
-    merged.metadata = None;
-    merged.extra = BTreeMap::new();
+    if scope_disputed {
+        merged.scope = "unknown".into();
+    }
+    if unit_disputed {
+        merged.unit = "unknown".into();
+    }
+    merged.pace = pace;
+    merged.metadata = embedded_metadata;
+    merged.extra = extra;
     merged
 }
 
@@ -1301,33 +1327,92 @@ fn reconcile_windows(observations: &[&Observation]) -> Vec<Window> {
         .collect()
 }
 
-fn merge_applicability(entries: &[&WindowMetadata]) -> Applicability {
-    let kinds: BTreeSet<_> = entries
-        .iter()
-        .map(|metadata| metadata.applicability.kind.as_str())
+fn uninformative(value: &str) -> bool {
+    value.is_empty() || value == "unknown"
+}
+
+fn reconcile_informative(values: impl IntoIterator<Item = String>) -> (Option<String>, bool) {
+    let informative: BTreeSet<_> = values
+        .into_iter()
+        .filter(|value| !uninformative(value))
         .collect();
-    let executions: BTreeSet<_> = entries
-        .iter()
-        .map(|metadata| metadata.applicability.execution.as_str())
-        .collect();
-    Applicability {
-        kind: if kinds.len() == 1 {
-            entries[0].applicability.kind.clone()
-        } else {
-            "unknown".into()
-        },
-        subject: single_non_none(
-            entries
-                .iter()
-                .map(|metadata| metadata.applicability.subject.clone()),
-        ),
-        execution: if executions.len() == 1 {
-            entries[0].applicability.execution.clone()
-        } else {
-            "unknown".into()
-        },
-        extra: BTreeMap::new(),
+    if informative.len() > 1 {
+        (None, true)
+    } else {
+        (informative.into_iter().next(), false)
     }
+}
+
+fn merge_applicability_fields<'a>(
+    kinds: impl IntoIterator<Item = String>,
+    subjects: impl IntoIterator<Item = Option<String>>,
+    executions: impl IntoIterator<Item = String>,
+    extras: impl IntoIterator<Item = &'a BTreeMap<String, Value>>,
+) -> (Applicability, bool) {
+    let (kind, kind_disputed) = reconcile_informative(kinds);
+    let (subject, subject_disputed) = reconcile_informative(
+        subjects
+            .into_iter()
+            .flatten()
+            .filter(|value| !uninformative(value)),
+    );
+    let (execution, execution_disputed) = reconcile_informative(executions);
+    let (extra, extra_disputed) = merge_extra_fields(extras);
+    (
+        Applicability {
+            kind: kind.unwrap_or_else(|| "unknown".into()),
+            subject,
+            execution: execution.unwrap_or_else(|| "unknown".into()),
+            extra,
+        },
+        kind_disputed || subject_disputed || execution_disputed || extra_disputed,
+    )
+}
+
+fn merge_applicability(entries: &[&WindowMetadata]) -> (Applicability, bool) {
+    merge_applicability_fields(
+        entries
+            .iter()
+            .map(|metadata| metadata.applicability.kind.clone()),
+        entries
+            .iter()
+            .map(|metadata| metadata.applicability.subject.clone()),
+        entries
+            .iter()
+            .map(|metadata| metadata.applicability.execution.clone()),
+        entries.iter().map(|metadata| &metadata.applicability.extra),
+    )
+}
+
+fn uninformative_json(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(uninformative)
+}
+
+fn merge_extra_fields<'a>(
+    entries: impl IntoIterator<Item = &'a BTreeMap<String, Value>>,
+) -> (BTreeMap<String, Value>, bool) {
+    let entries: Vec<_> = entries.into_iter().collect();
+    let keys: BTreeSet<_> = entries
+        .iter()
+        .flat_map(|extra| extra.keys().cloned())
+        .collect();
+    let mut merged = BTreeMap::new();
+    let mut disputed = false;
+    for key in keys {
+        let mut informative = Vec::new();
+        for value in entries.iter().filter_map(|extra| extra.get(&key)) {
+            if uninformative_json(value) || informative.iter().any(|existing| existing == value) {
+                continue;
+            }
+            informative.push(value.clone());
+        }
+        if informative.len() > 1 {
+            disputed = true;
+        } else if let Some(value) = informative.pop() {
+            merged.insert(key, value);
+        }
+    }
+    (merged, disputed)
 }
 
 fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
@@ -1338,20 +1423,37 @@ fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
         .iter()
         .flat_map(|metadata| metadata.source_identifiers.iter().cloned())
         .collect();
-    let mut provider_identifiers = BTreeMap::new();
+    let mut provider_identifier_groups: BTreeMap<(String, String), Vec<&ProviderIdentifier>> =
+        BTreeMap::new();
     for identifier in entries
         .iter()
         .flat_map(|metadata| metadata.provider_identifiers.iter())
     {
-        provider_identifiers.insert(
-            (identifier.field.clone(), identifier.value.clone()),
-            identifier.clone(),
-        );
+        provider_identifier_groups
+            .entry((identifier.field.clone(), identifier.value.clone()))
+            .or_default()
+            .push(identifier);
     }
-    let categories: BTreeSet<_> = entries
-        .iter()
-        .map(|metadata| metadata.category.as_str())
-        .collect();
+    let mut provider_identifiers = Vec::new();
+    let mut provider_identifiers_disputed = false;
+    for copies in provider_identifier_groups.into_values() {
+        let mut identifier = copies[0].clone();
+        if copies.len() > 1 {
+            let (extra, extra_disputed) = merge_extra_fields(copies.iter().map(|copy| &copy.extra));
+            identifier.extra = extra;
+            provider_identifiers_disputed |= extra_disputed;
+        }
+        provider_identifiers.push(identifier);
+    }
+    let (category, category_disputed) =
+        reconcile_informative(entries.iter().map(|metadata| metadata.category.clone()));
+    let (provider_identifier, provider_identifier_disputed) = reconcile_informative(
+        entries
+            .iter()
+            .filter_map(|metadata| metadata.provider_identifier.clone())
+            .filter(|value| !uninformative(value)),
+    );
+    let (applicability, applicability_disputed) = merge_applicability(entries);
     let established_pools: Vec<_> = entries
         .iter()
         .filter(|metadata| metadata.pool.status == "established")
@@ -1377,20 +1479,16 @@ fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
         .flat_map(|metadata| metadata.pool.jointly_limits.iter().cloned())
         .collect();
     let pool_disputed = demonstrated_ids.len() > 1 || edge_sets.len() > 1;
+    let (pool_extra, pool_extra_disputed) =
+        merge_extra_fields(entries.iter().map(|metadata| &metadata.pool.extra));
+    let (extra, extra_disputed) =
+        merge_extra_fields(entries.iter().map(|metadata| &metadata.extra));
     WindowMetadata {
         source_identifiers: source_identifiers.into_iter().collect(),
-        provider_identifier: single_non_none(
-            entries
-                .iter()
-                .map(|metadata| metadata.provider_identifier.clone()),
-        ),
-        provider_identifiers: provider_identifiers.into_values().collect(),
-        category: if categories.len() == 1 {
-            entries[0].category.clone()
-        } else {
-            "unknown".into()
-        },
-        applicability: merge_applicability(entries),
+        provider_identifier,
+        provider_identifiers,
+        category: category.unwrap_or_else(|| "unknown".into()),
+        applicability,
         pool: Pool {
             status: if pool_established {
                 "established".into()
@@ -1405,52 +1503,150 @@ fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
             jointly_limits: jointly_limits.into_iter().collect(),
             demonstrated_ids,
             disputed: pool_disputed,
-            extra: BTreeMap::new(),
+            extra: pool_extra,
         },
-        extra: BTreeMap::new(),
+        disputed: category_disputed
+            || provider_identifier_disputed
+            || provider_identifiers_disputed
+            || applicability_disputed
+            || pool_extra_disputed
+            || extra_disputed,
+        extra,
     }
+}
+
+fn merge_availability_controls(
+    metadatas: &[&ObservationMetadata],
+) -> (Option<AvailabilityControls>, bool) {
+    let controls: Vec<_> = metadatas
+        .iter()
+        .filter_map(|metadata| metadata.availability_controls.as_ref())
+        .collect();
+    if controls.is_empty() {
+        return (None, false);
+    }
+    if controls.len() == 1 {
+        return (Some(controls[0].clone()), false);
+    }
+    let source_identifiers: BTreeSet<_> = controls
+        .iter()
+        .flat_map(|controls| controls.source_identifiers.iter().cloned())
+        .collect();
+    let (applicability, applicability_disputed) = merge_applicability_fields(
+        controls
+            .iter()
+            .map(|controls| controls.applicability.kind.clone()),
+        controls
+            .iter()
+            .map(|controls| controls.applicability.subject.clone()),
+        controls
+            .iter()
+            .map(|controls| controls.applicability.execution.clone()),
+        controls
+            .iter()
+            .map(|controls| &controls.applicability.extra),
+    );
+    let mut control_disputed = applicability_disputed;
+    let mut merge_state = |values: Vec<String>| {
+        let (value, disputed) = reconcile_informative(values);
+        control_disputed |= disputed;
+        value.unwrap_or_else(|| "unknown".into())
+    };
+    let credits_has_credits = merge_state(
+        controls
+            .iter()
+            .map(|controls| controls.credits_has_credits.clone())
+            .collect(),
+    );
+    let credits_unlimited = merge_state(
+        controls
+            .iter()
+            .map(|controls| controls.credits_unlimited.clone())
+            .collect(),
+    );
+    let spend_control_reached = merge_state(
+        controls
+            .iter()
+            .map(|controls| controls.spend_control_reached.clone())
+            .collect(),
+    );
+    let rate_limit_allowed = merge_state(
+        controls
+            .iter()
+            .map(|controls| controls.rate_limit_allowed.clone())
+            .collect(),
+    );
+    let rate_limit_limit_reached = merge_state(
+        controls
+            .iter()
+            .map(|controls| controls.rate_limit_limit_reached.clone())
+            .collect(),
+    );
+    let extra_usage_enabled = merge_state(
+        controls
+            .iter()
+            .map(|controls| controls.extra_usage_enabled.clone())
+            .collect(),
+    );
+    let spend_cap_status = merge_state(
+        controls
+            .iter()
+            .map(|controls| controls.spend_cap_status.clone())
+            .collect(),
+    );
+    let (rate_limit_reached_type, type_disputed) = reconcile_informative(
+        controls
+            .iter()
+            .filter_map(|controls| controls.rate_limit_reached_type.clone())
+            .filter(|value| !uninformative(value)),
+    );
+    control_disputed |= type_disputed;
+    let (extra, extra_disputed) =
+        merge_extra_fields(controls.iter().map(|controls| &controls.extra));
+    control_disputed |= extra_disputed;
+    (
+        Some(AvailabilityControls {
+            source_identifiers: source_identifiers.into_iter().collect(),
+            applicability,
+            credits_has_credits,
+            credits_unlimited,
+            spend_control_reached,
+            rate_limit_allowed,
+            rate_limit_limit_reached,
+            rate_limit_reached_type,
+            extra_usage_enabled,
+            spend_cap_status,
+            extra,
+        }),
+        control_disputed,
+    )
 }
 
 fn reconcile_observation_metadata(
     observations: &[&Observation],
     merged: &Observation,
-) -> Option<ObservationMetadata> {
+) -> (Option<ObservationMetadata>, bool) {
     let metadatas: Vec<_> = observations
         .iter()
         .filter_map(|observation| observation.observation_metadata.as_ref())
         .collect();
     if metadatas.is_empty() {
-        return None;
+        return (None, false);
     }
     let mut result = metadatas[0].clone();
     result.provider = merged.provider.clone();
     result.profile = merged.profile.clone();
     result.observed_at = merged.observed_at.clone();
+    let mut availability_disputed = false;
     if metadatas.len() > 1 {
         result.source_binding = reconcile_source_binding(&metadatas);
-        result.availability_controls = if metadatas
-            .iter()
-            .all(|metadata| metadata.availability_controls == result.availability_controls)
-        {
-            result.availability_controls.clone()
-        } else {
-            metadatas
-                .iter()
-                .find_map(|metadata| metadata.availability_controls.clone())
-                .map(|mut controls| {
-                    controls.credits_has_credits = "unknown".into();
-                    controls.credits_unlimited = "unknown".into();
-                    controls.spend_control_reached = "unknown".into();
-                    controls.rate_limit_allowed = "unknown".into();
-                    controls.rate_limit_limit_reached = "unknown".into();
-                    controls.rate_limit_reached_type = None;
-                    controls.extra_usage_enabled = "unknown".into();
-                    controls.spend_cap_status = "unknown".into();
-                    controls.extra = BTreeMap::new();
-                    controls
-                })
-        };
-        result.extra = BTreeMap::new();
+        let (availability_controls, controls_disputed) = merge_availability_controls(&metadatas);
+        result.availability_controls = availability_controls;
+        availability_disputed = controls_disputed;
+        let (extra, extra_disputed) =
+            merge_extra_fields(metadatas.iter().map(|metadata| &metadata.extra));
+        result.extra = extra;
+        availability_disputed |= extra_disputed;
     }
     let window_ids: BTreeSet<_> = metadatas
         .iter()
@@ -1466,7 +1662,7 @@ fn reconcile_observation_metadata(
             (window_id, merge_window_metadata(&entries))
         })
         .collect();
-    Some(result)
+    (Some(result), availability_disputed)
 }
 
 fn account_binding_rank(binding: &str) -> u8 {
@@ -1567,7 +1763,9 @@ fn reconcile_source_binding(metadatas: &[&ObservationMetadata]) -> SourceBinding
         .iter()
         .filter_map(|binding| binding.reference.clone())
         .collect();
-    if references.len() > 1 {
+    let (extra, extra_disputed) =
+        merge_extra_fields(established.iter().map(|binding| &binding.extra));
+    if references.len() > 1 || extra_disputed {
         return SourceBinding {
             disputed: true,
             ..SourceBinding::default()
@@ -1577,7 +1775,7 @@ fn reconcile_source_binding(metadatas: &[&ObservationMetadata]) -> SourceBinding
         status: "established".into(),
         reference: references.iter().next().cloned(),
         disputed: false,
-        extra: BTreeMap::new(),
+        extra,
     }
 }
 
@@ -1645,18 +1843,28 @@ fn reconcile_equal_time_observations(observations: &[&Observation]) -> Observati
     } else {
         None
     };
-    merged.extra = BTreeMap::new();
+    let (observation_extra, observation_extra_disputed) =
+        merge_extra_fields(ordered.iter().map(|observation| &observation.extra));
+    merged.extra = observation_extra;
     merged.windows = reconcile_windows(&ordered);
-    merged.observation_metadata = reconcile_observation_metadata(&ordered, &merged);
+    let (observation_metadata, metadata_reconciliation_disputed) =
+        reconcile_observation_metadata(&ordered, &merged);
+    merged.observation_metadata = observation_metadata;
     let metadata_disputed = merged
         .observation_metadata
         .as_ref()
         .is_some_and(|metadata| {
             metadata.source_binding.disputed
-                || metadata.windows.values().any(|window| window.pool.disputed)
+                || metadata
+                    .windows
+                    .values()
+                    .any(|window| window.pool.disputed || window.disputed)
         });
-    merged.reconciliation_disputed =
-        merged.account.disputed || source_disputed || metadata_disputed;
+    merged.reconciliation_disputed = merged.account.disputed
+        || source_disputed
+        || metadata_disputed
+        || metadata_reconciliation_disputed
+        || observation_extra_disputed;
     merged
 }
 
@@ -2398,22 +2606,26 @@ fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>,
     if observation.account.disputed {
         return (None, Vec::new());
     }
-    let principal = if !observation.account.last_observed.is_empty()
+    let mut principals = BTreeSet::new();
+    if !observation.account.last_observed.is_empty()
         && matches!(
             observation.account.binding.as_str(),
             "verified" | "historical"
-        ) {
-        format!("account:{}", observation.account.last_observed)
-    } else if let Some(reference) = observation
+        )
+    {
+        principals.insert(format!("account:{}", observation.account.last_observed));
+    }
+    if let Some(reference) = observation
         .observation_metadata
         .as_ref()
         .filter(|metadata| metadata.source_binding.status == "established")
         .and_then(|metadata| metadata.source_binding.reference.as_deref())
     {
-        format!("source-binding:{reference}")
-    } else {
+        principals.insert(format!("source-binding:{reference}"));
+    }
+    if principals.is_empty() {
         return (None, Vec::new());
-    };
+    }
     // Account-scope windows share one account-level constraint. Every other
     // demonstrated window keeps its own provider restriction identity, so two
     // mappings that overlap on one product constraint compete for that pool
@@ -2442,13 +2654,15 @@ fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>,
     }
     let mut primary = None;
     let mut keys = Vec::new();
-    for semantics in identities {
-        let raw = format!("{}|{}|{}", observation.provider, principal, semantics);
-        let key = format!("pool:{}", digest::short(&digest::bytes(raw.as_bytes())));
-        if semantics == "account-windows" {
-            primary = Some(key.clone());
+    for principal in principals {
+        for semantics in &identities {
+            let raw = format!("{}|{}|{}", observation.provider, principal, semantics);
+            let key = format!("pool:{}", digest::short(&digest::bytes(raw.as_bytes())));
+            if semantics == "account-windows" && primary.is_none() {
+                primary = Some(key.clone());
+            }
+            keys.push(key);
         }
-        keys.push(key);
     }
     keys.sort();
     keys.dedup();

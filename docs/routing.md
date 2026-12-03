@@ -91,7 +91,8 @@ Pass the exact local hostname as `--machine`; omit it only for a local launch, i
 Any other machine name returns `machine-unverified` because local template and executable facts must never stand in for an uninspected remote machine.
 If no local hostname can be established, selection also returns `machine-unverified`.
 `fallback` is `next` (any later eligible preference) or `none` (only the first preference).
-`unknown_quota` is `allow` or `deny`, and `quota` is `ignore` (configured order only) or `prefer-headroom` (available, then unknown, then low, with preference breaking ties).
+`unknown_quota` is `allow` or `deny`, and `quota` is `ignore` (skip quota ranking) or `prefer-headroom` (available, then unknown, then low, with preference breaking ties).
+Under `ignore`, eligibility-preserving caller hints still apply before configured preference order.
 `allowance` optionally binds a template to one Remainder provider and, when exact applicability is operator-known, exact window IDs and reserve amounts.
 A configured provider must be the template's inspected harness provider; a foreign mapping is ineligible and is never collected or applied as allowance evidence.
 Without exact windows the adapter uses only conservative provider-included windows for that harness; it never treats a Codex `code_review` meter as build capacity, never compares unrelated units, and never infers applicability from a template name.
@@ -135,6 +136,7 @@ Execute access is checked as the local user for both wrapper and program.
 Candidates are filtered before ranking by role preference, capability, quality floor, native availability, machine, project, context, approved executable, wrapper, launch-bound permission, permission verifiability, Codex `--no-daemon`, concurrency, exhausted quota, and the unknown-quota rule.
 Ranking then uses configured preference, or headroom first when the role opts in, so allowance never rescues a disallowed candidate.
 Optional `--prefer-template` and `--prefer-machine` hints are caller-supplied tie-breakers within the already eligible candidates at the same ranking tier only.
+With `quota: "ignore"`, quota ranking is skipped, so those hints still order otherwise tied eligible candidates before configured preference order.
 When Remainder evidence is present, allowance value state and collection quality still rank before caller hints; within that same allowance tier, hints win before reset, pace, amount, quota tier, and configured preference.
 A template hint matches the candidate name exactly.
 A machine hint is local template affinity only: when it exactly names the inspected local machine, it prefers an already eligible candidate explicitly restricted to that machine over an unrestricted or differently restricted peer.
@@ -183,7 +185,8 @@ Live evidence is tagged internally in Rust with the exact collection-context dig
 A producer-controlled `sum_route_collection_context` field in captured JSON is only untrusted file data and is never live provenance.
 Live collection failure outcomes are scoped to the same provider, profile, and collection-context digest, while untagged file outcomes can apply only to ambient default mappings.
 Ambient default mappings may use untagged captured evidence only because no credential override is part of the approved launch.
-Pool keys are redacted digests over provider plus verified/historical account identity or established source binding and demonstrated account-window or provider-window semantics; template names and template-local operator product labels are not pool identity.
+Pool keys are redacted digests over provider plus each usable verified/historical account identity or established source binding and demonstrated account-window or provider-window semantics; template names and template-local operator product labels are not pool identity.
+When both account identity and an established source binding are usable, keys for both principals are emitted so account-level sharing and continuity with earlier source-only reservations are both preserved.
 When v2 metadata also establishes an explicit pool ID, the canonical demonstrated window key and explicit pool key are both emitted so v1 and v2 reservations cannot split the same restriction.
 When neither principal identity is established, `pool_key` and `pool_keys` remain empty rather than fabricating a generic key, so an explicit pool cap fails closed as `pool-key-required`.
 `allowance.pool_key` is the primary compatibility key, while `allowance.pool_keys` is the sorted complete set of demonstrated constrained pools for the route.
@@ -205,7 +208,8 @@ A metadata-free or otherwise ambiguous linked window is unresolved unknown evide
 Configured percentage and amount reserves are evaluated independently against every still-current usable applicable same-unit included window before aggregate defined or unknown state is decided, even when a linked sibling window is reset-expired.
 Under headroom ranking, demonstrably usable known included allowance ranks ahead of unknown allowance; collection quality then prefers fresh over partial among otherwise comparable usable readings.
 Finite same-unit included windows are ranked by reset time, positive uniform-pace reserve (unused-at-risk allowance first), and amount only when the eligible candidates are comparable; mixed units fall back to policy preference.
-`quota: "ignore"` always means configured preference order only, including when Remainder evidence exists.
+`quota: "ignore"` skips quota ranking, including when Remainder evidence exists.
+Eligibility-preserving caller hints still apply before configured preference order under that rule.
 
 `--facts FILE` accepts normalized observations owned by the quota work; this helper adds no provider readers.
 
