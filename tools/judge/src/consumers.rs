@@ -404,9 +404,10 @@ pub fn apply_consumer_report(
     current_authority: &ConsumerAuthoritySnapshot,
     deadline: &Deadline,
 ) -> ConsumerReport {
+    let effective_deadline = deadline.clamped_to(invocation.deadline_ms);
     if report.invocation_digest != consumer_invocation_digest(invocation)
         || report.deadline_ms > invocation.deadline_ms
-        || deadline.original_budget_ms() != report.deadline_ms
+        || effective_deadline.original_budget_ms() != report.deadline_ms
     {
         return blocked_report(
             invocation,
@@ -460,7 +461,7 @@ pub fn apply_consumer_report(
         revoked: current_authority.revoked,
         cancelled: current_authority.cancelled,
         eligible_answers: current_authority.eligible_answers.clone(),
-        deadline: *deadline,
+        deadline: effective_deadline,
     };
     let mut application = evaluate_application(&prepared.request, &judgment, &authority);
     if !report.consumer_revisions_current(&current_authority.revisions) {
@@ -584,7 +585,7 @@ pub fn run_consumer_with_deadline(
         );
     }
 
-    let deadline = *deadline;
+    let deadline = deadline.clamped_to(invocation.deadline_ms);
     let judgment = engine.judge_with_deadline(&prepared.request, &deadline, cancellation);
     let authority = crate::ApplicationAuthority {
         task_revision: invocation.task_revision,
@@ -605,7 +606,7 @@ pub fn run_consumer_with_deadline(
         use_id: invocation.use_id,
         request_id: invocation.request_id.clone(),
         invocation_digest: consumer_invocation_digest(invocation),
-        deadline_ms: deadline.budget_ms().min(invocation.deadline_ms),
+        deadline_ms: deadline.original_budget_ms(),
         activation: ConsumerActivation {
             state: ActivationState::Judged,
             reason: "eligible consumer invoked the configured judgment chain".to_string(),

@@ -1285,12 +1285,45 @@ fn consumer_report_binds_the_effective_caller_deadline_for_immediate_reapplicati
     ));
     assert_eq!(reapplied.deadline_ms, 1_000);
 
-    let inflated = Deadline::start(2_000);
-    let rejected = apply_consumer_report(&invocation, &report, &snapshot, &inflated);
-    assert_eq!(rejected.activation.state, ActivationState::InvalidInput);
-    assert!(rejected.application.is_none());
+    for substitute_ms in [2_000, 500] {
+        let substitute = Deadline::start(substitute_ms);
+        let rejected = apply_consumer_report(&invocation, &report, &snapshot, &substitute);
+        assert_eq!(rejected.activation.state, ActivationState::InvalidInput);
+        assert!(rejected.application.is_none());
+    }
 
     let expired = Deadline::at_elapsed(1_001, 1_000);
+    let late = apply_consumer_report(&invocation, &report, &snapshot, &expired);
+    assert!(matches!(
+        late.application,
+        Some(ApplicationDecision::Rejected {
+            reason: ApplicationRejectReason::Late
+        })
+    ));
+}
+
+#[test]
+fn consumer_report_clamps_a_longer_caller_deadline_to_the_invocation_budget() {
+    let invocation = tags_invocation(vec![AnswererKind::Native]);
+    let mut invocation = invocation;
+    invocation.deadline_ms = 2_000;
+    let deadline = Deadline::start(3_000);
+    let engine = native_engine(vec![ScriptedStep::Answer("documentation")]);
+    let report =
+        run_consumer_with_deadline(&invocation, &engine, &CancellationToken::new(), &deadline);
+    assert_eq!(report.deadline_ms, 2_000);
+    assert_eq!(report.continuation.action, ConsumerAction::ApplyTag);
+
+    let snapshot = snapshot_for(&invocation, &report);
+    let reapplied = apply_consumer_report(&invocation, &report, &snapshot, &deadline);
+    assert_eq!(reapplied.activation.state, ActivationState::Judged);
+    assert_eq!(reapplied.continuation.action, ConsumerAction::ApplyTag);
+    assert!(matches!(
+        reapplied.application,
+        Some(ApplicationDecision::Applied { .. })
+    ));
+
+    let expired = Deadline::at_elapsed(2_001, 3_000);
     let late = apply_consumer_report(&invocation, &report, &snapshot, &expired);
     assert!(matches!(
         late.application,

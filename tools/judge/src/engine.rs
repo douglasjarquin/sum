@@ -89,6 +89,22 @@ impl Deadline {
     pub fn original_budget_ms(&self) -> u64 {
         self.original_budget.as_millis().min(u128::from(u64::MAX)) as u64
     }
+
+    pub(crate) fn clamped_to(&self, max_deadline_ms: u64) -> Self {
+        let max_original_budget = duration_from_ms(max_deadline_ms);
+        if self.original_budget <= max_original_budget {
+            return *self;
+        }
+        let elapsed_before_view = self.original_budget.saturating_sub(self.budget);
+        let budget = max_original_budget
+            .saturating_sub(elapsed_before_view)
+            .min(self.budget);
+        Self {
+            start: self.start,
+            budget,
+            original_budget: max_original_budget,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
