@@ -3,6 +3,10 @@
 `tools/judge/` is an optional typed judgment helper for callers that already have authority to make a bounded classification.
 It is not part of ordinary Sum startup and is not required by native Work, Review, Finish, or Resume.
 Those procedures remain fully usable when Rust, Cargo, the helper, Jev, and `TYPESAFE_API_KEY` are absent.
+To put the helper on `PATH`, run `mise run judge:install`.
+That optional task builds a locked release of `tools/judge` and copies `sum-judge` into `${SUM_BIN_DIR:-$HOME/.local/bin}`.
+`mise run judge:build` builds the same binary in the checkout and leaves installation to you.
+Ordinary native Sum never requires Rust, Cargo, or an installed helper.
 
 The helper answers only the exact question supplied in one request.
 It does not mutate caller state, invoke tools, launch workers, broaden permissions, purchase credits, select among credentials, reset providers, or decide that its own answer applied.
