@@ -1825,6 +1825,7 @@ fn fixed_argv_decision_json(source: &str, launch_template: &str, matching_launch
     };
     let mut launch = strict_launch_json(launch_template);
     launch["executable_spec"] = "/bin/echo".into();
+    launch["executable_source"] = "absolute".into();
     launch["template_revision"] = launch_digest.clone().into();
     launch["launch_digest"] = launch_digest.into();
     serde_json::json!({
@@ -1969,7 +1970,10 @@ fn exit_three_envelope_overflow_is_an_invocation_failure_not_no_eligible() {
 fn discovery_envelope_overflow_keeps_the_complete_discovery_schema() {
     let lab = Lab::new();
     let mut contract: Value = serde_json::from_str(&valid_contract_json()).unwrap();
-    contract["future_padding"] = Value::from("x".repeat(64_500));
+    contract["future_padding"] = Value::from("");
+    let base_len = contract.to_string().len();
+    contract["future_padding"] = Value::from("x".repeat(65_535 - base_len));
+    assert_eq!(contract.to_string().len(), 65_535);
     lab.install_script(&format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", contract));
     let output = lab.discover_output_with_env(&[], &[]);
     assert_eq!(output.status.code(), Some(0));
@@ -2055,30 +2059,36 @@ fn real_fixed_argv_selection_passes_strict_validation_without_exposing_raw_argv(
             .to_string(),
     )
     .unwrap();
-    let output = lab.invoke_output(&[
-        "select",
-        "--role",
-        "review",
-        "--helpers",
-        helpers.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["state"], "completed");
-    assert_eq!(result["output"]["source"], "helpers-pin");
-    assert_eq!(result["output"]["template"], Value::Null);
-    assert_eq!(result["output"]["requested_pin"], Value::Null);
-    assert_eq!(result["output"]["launch"]["template"], "argv");
-    assert_eq!(
-        result["output"]["launch"]["template_revision"],
-        result["output"]["argv_digest"]
-    );
-    assert!(result["output"]["launch"].get("argv").is_none());
+    for command in ["select", "explain"] {
+        let mut args = vec![
+            command,
+            "--role",
+            "review",
+            "--helpers",
+            helpers.to_str().unwrap(),
+        ];
+        if command == "explain" {
+            args.push("--json");
+        }
+        let output = lab.invoke_output(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{command} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "completed", "{command}: {result}");
+        assert_eq!(result["output"]["source"], "helpers-pin");
+        assert_eq!(result["output"]["template"], Value::Null);
+        assert_eq!(result["output"]["requested_pin"], Value::Null);
+        assert_eq!(result["output"]["launch"]["template"], "argv");
+        assert_eq!(
+            result["output"]["launch"]["template_revision"],
+            result["output"]["argv_digest"]
+        );
+        assert!(result["output"]["launch"].get("argv").is_none());
+    }
 }
 
 #[test]
@@ -3268,5 +3278,304 @@ fn reservation_identity_bound_is_exactly_512_utf8_bytes() {
         assert_eq!(output.status.code(), Some(expected_exit), "{name}");
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["state"], expected_state, "{name}: {result}");
+    }
+}
+
+#[test]
+fn helpers_input_uses_the_helper_input_depth_boundary_for_unrelated_roles() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let helpers = lab.root.join("helpers-deep-sibling.json");
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let helpers_arg = helpers.to_string_lossy().into_owned();
+
+    for depth in [65, 126] {
+        let nested = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let document = format!(r#"{{"dev":{{"template":"worker"}},"sibling":{nested}}}"#);
+        fs::write(&helpers, document).unwrap();
+        for command in ["select", "explain"] {
+            let mut args = vec![
+                command,
+                "--role",
+                "dev",
+                "--templates-dir",
+                &templates_arg,
+                "--helpers",
+                &helpers_arg,
+            ];
+            if command == "explain" {
+                args.push("--json");
+            }
+            let direct = Command::new(&lab.artifact).args(&args).output().unwrap();
+            assert_eq!(
+                direct.status.code(),
+                Some(0),
+                "direct {command} depth {depth} stderr: {}",
+                String::from_utf8_lossy(&direct.stderr)
+            );
+            let output = lab.invoke_output(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "bounded {command} depth {depth} stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["state"], "completed", "{command}: {result}");
+            assert_eq!(result["output"]["source"], "helpers-pin");
+        }
+    }
+
+    let nested = format!("{}1{}", "[".repeat(127), "]".repeat(127));
+    let document = format!(r#"{{"dev":{{"template":"worker"}},"sibling":{nested}}}"#);
+    fs::write(&helpers, document).unwrap();
+    for command in ["select", "explain"] {
+        let mut args = vec![
+            command,
+            "--role",
+            "dev",
+            "--templates-dir",
+            &templates_arg,
+            "--helpers",
+            &helpers_arg,
+        ];
+        if command == "explain" {
+            args.push("--json");
+        }
+        let direct = Command::new(&lab.artifact).args(&args).output().unwrap();
+        assert_eq!(direct.status.code(), Some(2), "direct {command} boundary");
+        let output = lab.invoke_output(&args);
+        assert_eq!(output.status.code(), Some(2), "bounded {command} boundary");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "failed", "{command}: {result}");
+    }
+}
+
+#[test]
+fn policy_provenance_requires_reachable_automatic_selection() {
+    let lab = Lab::new();
+    let automatic = lab.root.join("helpers-policy-automatic.json");
+    fs::write(&automatic, r#"{"dev":{"auto":true}}"#).unwrap();
+    let missing_role = lab.root.join("helpers-policy-missing-role.json");
+    fs::write(&missing_role, r#"{"other":{"auto":true}}"#).unwrap();
+    let invalid_entry = lab.root.join("helpers-policy-invalid-entry.json");
+    fs::write(
+        &invalid_entry,
+        r#"{"dev":{"template":"worker","argv":null}}"#,
+    )
+    .unwrap();
+    let fixed_template = lab.root.join("helpers-policy-fixed-template.json");
+    fs::write(&fixed_template, r#"{"dev":{"template":"worker"}}"#).unwrap();
+    let fixed_argv = lab.root.join("helpers-policy-fixed-argv.json");
+    fs::write(&fixed_argv, r#"{"dev":{"argv":["/bin/echo"]}}"#).unwrap();
+    let deep_fixed = lab.root.join("helpers-policy-deep-fixed.json");
+    let nested = format!("{}1{}", "[".repeat(65), "]".repeat(65));
+    fs::write(
+        &deep_fixed,
+        format!(r#"{{"dev":{{"template":"worker"}},"sibling":{nested}}}"#),
+    )
+    .unwrap();
+    let malformed = lab.root.join("helpers-policy-malformed.json");
+    fs::write(&malformed, r#"{"dev":{"auto":true}"#).unwrap();
+    let unreadable = lab.root.join("helpers-policy-unreadable.json");
+
+    let mut policy_selection: Value =
+        serde_json::from_str(&strict_decision_json("dev", "selected")).unwrap();
+    policy_selection["source"] = "policy".into();
+    policy_selection["requested_pin"] = Value::Null;
+    let mut policy_refusal: Value =
+        serde_json::from_str(&strict_decision_json("dev", "no-eligible-route")).unwrap();
+    policy_refusal["source"] = "policy".into();
+    policy_refusal["requested_pin"] = Value::Null;
+    policy_refusal["reasons"] = serde_json::json!(["policy-quality-floor"]);
+
+    for command in ["select", "explain"] {
+        for (receipt, exit_code, expected_state) in [
+            (&policy_selection, 0, "completed"),
+            (&policy_refusal, 3, "no-eligible"),
+        ] {
+            for helpers in [None, Some(&automatic)] {
+                let result = invoke_decision_receipt(
+                    &lab,
+                    command,
+                    &receipt.to_string(),
+                    exit_code,
+                    helpers.map(|path| path.as_path()),
+                );
+                assert_eq!(
+                    result["state"], expected_state,
+                    "{command} automatic provenance: {result}"
+                );
+            }
+            for helpers in [
+                &missing_role,
+                &invalid_entry,
+                &fixed_template,
+                &fixed_argv,
+                &deep_fixed,
+                &malformed,
+                &unreadable,
+            ] {
+                let result = invoke_decision_receipt(
+                    &lab,
+                    command,
+                    &receipt.to_string(),
+                    exit_code,
+                    Some(helpers),
+                );
+                assert_eq!(
+                    result["state"], "malformed-output",
+                    "{command} unreachable automatic provenance: {result}"
+                );
+            }
+        }
+
+        let mut pinned_replay = policy_refusal.clone();
+        pinned_replay["requested_pin"] = "worker".into();
+        install_branching_script(&lab, &[(command, pinned_replay.to_string(), 3)]);
+        let mut args = vec![command, "--role", "dev", "--pin", "worker"];
+        if command == "explain" {
+            args.push("--json");
+        }
+        let output = lab.invoke_output(&args);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            result["state"], "malformed-output",
+            "{command} explicit-pin policy replay: {result}"
+        );
+    }
+
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let missing_role_arg = missing_role.to_string_lossy().into_owned();
+    for command in ["select", "explain"] {
+        let mut args = vec![
+            command,
+            "--role",
+            "dev",
+            "--templates-dir",
+            &templates_arg,
+            "--helpers",
+            &missing_role_arg,
+        ];
+        if command == "explain" {
+            args.push("--json");
+        }
+        let output = lab.invoke_output(&args);
+        assert_eq!(output.status.code(), Some(3), "{command}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "no-eligible", "{command}: {result}");
+        assert_eq!(result["output"]["source"], "none");
+        assert!(
+            result["output"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "role-not-configured"),
+            "{command}: {result}"
+        );
+    }
+}
+
+#[test]
+fn fixed_argv_launch_executables_are_bound_to_the_configured_resolution() {
+    for command in ["select", "explain"] {
+        let lab = Lab::new();
+        lab.install_real_binary();
+        let templates = install_selecting_template(&lab);
+        let bin = templates.parent().unwrap().join("bin");
+        let missing = lab.root.join("missing-bin/codex");
+        let helpers = lab.root.join("helpers-fixed-argv-executable.json");
+        fs::write(
+            &helpers,
+            serde_json::json!({
+                "dev": {"argv": ["/usr/bin/env", "SUM_ROUTE_TEST=1", missing.to_string_lossy(), "--no-daemon"]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let templates_arg = templates.to_string_lossy().into_owned();
+        let helpers_arg = helpers.to_string_lossy().into_owned();
+        let mut args = vec![
+            command,
+            "--role",
+            "dev",
+            "--templates-dir",
+            &templates_arg,
+            "--helpers",
+            &helpers_arg,
+        ];
+        if command == "explain" {
+            args.push("--json");
+        }
+        let output = lab.invoke_output(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "genuine missing {command}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "no-eligible", "{command}: {result}");
+        assert_eq!(result["output"]["launch"]["executable_source"], "missing");
+        assert_eq!(result["output"]["launch"]["executable"], Value::Null);
+        assert_eq!(result["output"]["launch"]["launch_executable"], Value::Null);
+
+        let mut unrelated = result["output"].clone();
+        unrelated["launch"]["executable"] = "/bin/echo".into();
+        unrelated["launch"]["launch_executable"] = "/bin/echo".into();
+        unrelated["launch"]["executable_source"] = "absolute".into();
+        install_branching_script(&lab, &[(command, unrelated.to_string(), 3)]);
+        let output = lab.invoke_output(&args);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            result["state"], "malformed-output",
+            "{command} unrelated executable identity: {result}"
+        );
+
+        lab.install_real_binary();
+        let path_assignment = format!("PATH={}", bin.display());
+        fs::write(
+            &helpers,
+            serde_json::json!({
+                "dev": {"argv": ["/usr/bin/env", path_assignment, "codex", "--no-daemon"]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = lab.invoke_output(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "genuine path {command}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "completed", "{command}: {result}");
+        assert_eq!(result["output"]["launch"]["executable_source"], "path");
+        let expected = bin.join("codex");
+        assert_eq!(
+            result["output"]["launch"]["launch_executable"],
+            expected.to_string_lossy().as_ref()
+        );
+
+        let other_bin = lab.root.join("other-bin");
+        fs::create_dir_all(&other_bin).unwrap();
+        let other_codex = other_bin.join("codex");
+        fs::write(&other_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&other_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut wrong_directory = result["output"].clone();
+        wrong_directory["launch"]["executable"] = other_codex.to_string_lossy().as_ref().into();
+        wrong_directory["launch"]["launch_executable"] =
+            other_codex.to_string_lossy().as_ref().into();
+        install_branching_script(&lab, &[(command, wrong_directory.to_string(), 0)]);
+        let output = lab.invoke_output(&args);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            result["state"], "malformed-output",
+            "{command} wrong search-path executable identity: {result}"
+        );
     }
 }

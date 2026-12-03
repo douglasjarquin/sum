@@ -33,6 +33,7 @@ EXPECTED_DIGEST_ALGORITHM = "sha256-length-prefixed-source-v1"
 DEFAULT_TIMEOUT_MS = 5000
 MAX_CONTRACT_BYTES = 65536
 MAX_JSON_DEPTH = 64
+HELPERS_INPUT_JSON_DEPTH = 127
 ARTIFACT_PARTS = ("tools", "route", "target", "release", "sum-route")
 GIT_REPOSITORY_ENVIRONMENT = (
     "GIT_DIR",
@@ -205,13 +206,13 @@ class ShapeObject:
         self.pairs = pairs
 
 
-def parse_json_shape(data, maximum=MAX_CONTRACT_BYTES):
+def parse_json_shape(data, maximum=MAX_CONTRACT_BYTES, depth_maximum=MAX_JSON_DEPTH - 1):
     if len(data) > maximum:
         raise ValueError("JSON input exceeds the discovery byte bound")
     text = data.decode("utf-8", "strict")
     if text.startswith("\ufeff"):
         raise UnicodeDecodeError("utf-8", data, 0, 1, "byte-order mark is not part of the wire format")
-    check_json_depth(data, MAX_JSON_DEPTH - 1)
+    check_json_depth(data, depth_maximum)
     return json.loads(
         text,
         object_pairs_hook=ShapeObject,
@@ -1028,7 +1029,7 @@ def read_helpers_document(path):
             data = file.read(16 * 1024 * 1024 + 1)
             if len(data) > 16 * 1024 * 1024:
                 return None
-        return parse_json_shape(data, 16 * 1024 * 1024)
+        return parse_json_shape(data, 16 * 1024 * 1024, HELPERS_INPUT_JSON_DEPTH)
     except (OSError, ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError):
         return None
 
@@ -1141,7 +1142,7 @@ def executable_file(path):
 
 def fixed_argv_shape(argv_pin):
     if os.path.basename(argv_pin[0]) != "env":
-        return {"program": argv_pin[0], "wrapper": None, "env_keys": []}
+        return {"program": argv_pin[0], "wrapper": None, "env_keys": [], "search_path": None}
     if not executable_file(argv_pin[0]):
         return None
     try:
@@ -1152,6 +1153,7 @@ def fixed_argv_shape(argv_pin):
         return None
     keys = []
     assignments = False
+    search_path = None
     index = 1
     while index < len(argv_pin):
         arg = argv_pin[index]
@@ -1164,22 +1166,54 @@ def fixed_argv_shape(argv_pin):
                 key = argv_pin[index + 1]
                 if not valid_env_name(key) or key in {"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"}:
                     return None
+                if key == "PATH":
+                    search_path = None
                 index += 2
                 continue
             if arg.startswith("-"):
                 return None
         if "=" in arg:
-            key, _value = arg.split("=", 1)
+            key, value = arg.split("=", 1)
             if not valid_env_name(key) or key in {"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"}:
                 return None
             assignments = True
+            if key == "PATH":
+                search_path = value
             keys.append(key)
             index += 1
             continue
         if assignments and arg.startswith("-"):
             return None
-        return {"program": arg, "wrapper": wrapper, "env_keys": sorted(set(keys))}
+        return {"program": arg, "wrapper": wrapper, "env_keys": sorted(set(keys)), "search_path": search_path}
     return None
+
+
+def canonical_executable(path):
+    try:
+        return str(Path(path).resolve(strict=True))
+    except (OSError, RuntimeError):
+        return None
+
+
+def fixed_argv_executable_facts(program, search_path):
+    if "/" in program:
+        if not program.startswith("/"):
+            return None
+        launch_executable = program if executable_file(program) else None
+        return {
+            "source": "absolute" if launch_executable is not None else "missing",
+            "launch_executable": launch_executable,
+        }
+    if search_path is None:
+        return None
+    directories = search_path.split(":")
+    if any(not directory or not directory.startswith("/") for directory in directories):
+        return None
+    for directory in directories:
+        candidate = os.path.join(directory, program)
+        if executable_file(candidate):
+            return {"source": "path", "launch_executable": candidate}
+    return {"source": "missing", "launch_executable": None}
 
 
 def fixed_argv_receipt_matches(output, configured, allow_missing=False):
@@ -1207,6 +1241,16 @@ def fixed_argv_receipt_matches(output, configured, allow_missing=False):
     if "argv_digest" in launch and launch.get("argv_digest") != configured["argv_digest"]:
         return False
     if "argv" in launch and launch.get("argv") != configured["argv"]:
+        return False
+    expected = fixed_argv_executable_facts(shape["program"], shape["search_path"])
+    if expected is None or launch.get("executable_source") != expected["source"]:
+        return False
+    if expected["source"] == "missing":
+        return True
+    if launch.get("launch_executable") != expected["launch_executable"]:
+        return False
+    canonical = canonical_executable(expected["launch_executable"])
+    if canonical is None or launch.get("executable") != canonical:
         return False
     return True
 
@@ -1250,12 +1294,16 @@ def valid_decision_output(command, argv, output, exit_code):
         if type(launch) is not dict or launch.get("template") != requested_pin:
             return False
     configured = configured_helper_pin(argv, requested_role) if requested_pin is None else None
-    fixed_configured = (
-        configured is not None
-        and (configured["template"] is not None or configured["argv"] is not None)
-    )
-    if fixed_configured and output.get("source") == "policy":
-        return False
+    if output.get("source") == "policy":
+        if requested_pin is not None:
+            return False
+        if option_value(argv, "--helpers") is not None and (
+            configured is None
+            or not configured["auto"]
+            or configured["template"] is not None
+            or configured["argv"] is not None
+        ):
+            return False
     if output.get("source") == "helpers-pin":
         if requested_pin is not None:
             return False
