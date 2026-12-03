@@ -134,6 +134,13 @@ The wrapper parser accepts only the portable assignment form and bounded `-u` us
 Execute access is checked as the local user for both wrapper and program.
 Candidates are filtered before ranking by role preference, capability, quality floor, native availability, machine, project, context, approved executable, wrapper, launch-bound permission, permission verifiability, Codex `--no-daemon`, concurrency, exhausted quota, and the unknown-quota rule.
 Ranking then uses configured preference, or headroom first when the role opts in, so allowance never rescues a disallowed candidate.
+Optional `--prefer-template` and `--prefer-machine` hints are caller-supplied tie-breakers within the already eligible candidates at the same ranking tier only.
+When Remainder evidence is present, allowance value state and collection quality still rank before caller hints; within that same allowance tier, hints win before reset, pace, amount, quota tier, and configured preference.
+A template hint matches the candidate name exactly.
+A machine hint is local template affinity only: when it exactly names the inspected local machine, it prefers an already eligible candidate explicitly restricted to that machine over an unrestricted or differently restricted peer.
+A machine hint naming any other machine leaves local candidate order unchanged; it never uses local template facts to infer remote eligibility.
+An already-authorized remote or alternate-computer placement decision must be applied before invoking `sum-route` in that target context, and without that placement authority the caller keeps ordinary placement rather than passing a foreign machine name as a local hint.
+These hints never select or rescue a pinned-out, missing, disallowed, capability-poor, low-quality, machine/project/context-restricted, concurrency-full, quota-denied, or otherwise ineligible candidate.
 
 A renamed or moved binary (`executable-changed`), wrapper (`env-wrapper-changed`), or a changed permission mode (`permission-changed`) makes a candidate ineligible until the policy approves the new facts.
 The required `launch_digest` also rejects any other launch-relevant edit (`launch-changed`), including a new model or account flag, a submit or readiness key, a paste-gap edit, or an edit to the delivered body.
@@ -250,6 +257,7 @@ The lock and files are local workspace/core coordination only, not distributed c
 ```sh
 sum-route explain --role build --policy "$POLICY" --machine studio --project owner/repo --context work
 sum-route select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --previous "$NOTE_DIR/build-route.json"
+sum-route select  --role build --policy "$POLICY" --machine studio --prefer-template devin-swe21-high
 ```
 
 `explain` prints a concise human explanation (or the JSON decision with `--json`); `select` prints the JSON decision.

@@ -8,8 +8,8 @@ use std::time::Duration;
 use sum_judge::{
     evaluate_application, judgment_batch, use_registry, Answerer, AnswererAttempt, AnswererKind,
     ApplicationDecision, ApplicationRejectReason, CancellationToken, Deadline, ExtraUsage,
-    FailureKind, JudgmentEngine, JudgmentRequest, Outcome, SharedBudget, UseId,
-    INSIDE_APPROVED_JOB_ENFORCING_HOOK, SAVED_RESET_PROVIDER_HOOK,
+    FailureKind, JudgmentEngine, JudgmentRequest, NativeAnswerer, Outcome, ProviderAnswerer,
+    SharedBudget, UseId, INSIDE_APPROVED_JOB_ENFORCING_HOOK, SAVED_RESET_PROVIDER_HOOK,
 };
 
 #[test]
@@ -643,6 +643,23 @@ fn raw_adapter_answers_are_not_sanitized_into_the_closed_set() {
             "{raw:?}"
         );
     }
+}
+
+#[test]
+fn unavailable_native_and_provider_adapters_do_not_claim_provider_requests() {
+    let mut request = base_request(UseId::Tags);
+    request.policy.fallback_order = vec![AnswererKind::Native, AnswererKind::Provider];
+    let engine = JudgmentEngine::new(vec![
+        Box::new(NativeAnswerer::unavailable()),
+        Box::new(ProviderAnswerer::unavailable()),
+    ]);
+    let result = engine.judge(&request, &CancellationToken::new());
+    assert_eq!(result.outcome, Outcome::Failed);
+    assert_eq!(result.attempts.len(), 2);
+    assert!(result
+        .attempts
+        .iter()
+        .all(|attempt| !attempt.provider_request));
 }
 
 #[test]

@@ -29,6 +29,10 @@ pub struct Request {
     pub min_quality: Option<u32>,
     /// The user's current explicit template choice.
     pub pin: Option<String>,
+    /// Optional caller preference used only to order already eligible candidates.
+    pub prefer_template: Option<String>,
+    /// Optional machine affinity used only to order already eligible candidates.
+    pub prefer_machine: Option<String>,
 }
 
 pub struct Inputs<'a> {
@@ -82,6 +86,11 @@ pub struct Decision {
     pub context: Option<String>,
     pub require: BTreeSet<String>,
     pub min_quality: Option<u32>,
+    /// Caller-supplied preference hints considered only after eligibility filtering.
+    #[serde(default)]
+    pub prefer_template: Option<String>,
+    #[serde(default)]
+    pub prefer_machine: Option<String>,
     /// Requested plus standing-policy capabilities used for this decision.
     pub effective_require: BTreeSet<String>,
     /// Higher of the requested and standing-policy quality floors.
@@ -147,6 +156,8 @@ impl Decision {
             context: request.context.clone(),
             require: request.require.clone(),
             min_quality: request.min_quality,
+            prefer_template: request.prefer_template.clone(),
+            prefer_machine: request.prefer_machine.clone(),
             effective_require: request.require.clone(),
             effective_min_quality: request.min_quality.unwrap_or(0),
             argv_digest: None,
@@ -685,10 +696,22 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             return decision.refuse(&["no-eligible-candidate", "fallback-not-permitted"]);
         }
     }
+    let preferred = |i: usize| {
+        let name = &decision.candidates[i].template;
+        request.prefer_template.as_deref() == Some(name.as_str())
+            || request.prefer_machine.as_deref().is_some_and(|machine| {
+                inputs.inspected_machine == Some(machine)
+                    && policy
+                        .templates
+                        .get(name)
+                        .and_then(|candidate| candidate.machines.as_ref())
+                        .is_some_and(|machines| machines.contains(machine))
+            })
+    };
     if inputs.remainder.is_some() && rule.quota != QuotaUse::Ignore {
         // Numeric constraint details are meaningful only inside one unit. When
-        // eligible evidence mixes units or incomparable pools, configured
-        // preference is the only safe tie-break.
+        // eligible evidence mixes units or incomparable pools, explicit caller
+        // preference and configured preference are the only safe tie-breaks.
         let units: BTreeSet<_> = eligible
             .iter()
             .filter_map(|&i| {
@@ -729,6 +752,7 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 (
                     allowance.0,
                     allowance.1,
+                    !preferred(i),
                     String::new(),
                     String::new(),
                     0,
@@ -740,6 +764,7 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 (
                     allowance.0,
                     allowance.1,
+                    !preferred(i),
                     allowance.2,
                     allowance.3,
                     allowance.4,
@@ -750,7 +775,7 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             }
         });
     } else {
-        eligible.sort_by_key(|&i| (tier(decision.candidates[i].quota), i));
+        eligible.sort_by_key(|&i| (tier(decision.candidates[i].quota), !preferred(i), i));
     }
     let Some(&winner) = eligible.first() else {
         return decision.refuse(&["no-eligible-candidate"]);
@@ -763,7 +788,13 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
     ];
     if winner > 0 {
         reasons.push(
-            if decision.candidates[..winner].iter().any(|c| c.eligible) {
+            if preferred(winner)
+                && decision.candidates[..winner]
+                    .iter()
+                    .any(|c| c.eligible && tier(c.quota) == tier(chosen.quota))
+            {
+                "caller-preference".to_string()
+            } else if decision.candidates[..winner].iter().any(|c| c.eligible) {
                 "headroom".to_string()
             } else {
                 "fallback".to_string()

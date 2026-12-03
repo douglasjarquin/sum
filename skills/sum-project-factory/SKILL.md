@@ -24,6 +24,8 @@ The coordinator does not build, investigate failures, or wait for tests or CI in
    Resolve uncertainty using [Resume](../sum-resume/SKILL.md) before repeating any effect.
 2. Reconcile every outstanding assignment and account for its lane.
    Refresh review, checks, and published evidence for every tracked open PR, including PRs whose board items are hidden or archived.
+   Evaluate dated decision deferrals in enrolled task notes using [the decision-deferral contract](../../docs/decision-deferrals.md), surface eligible unresolved questions in the ordinary pass, suppress only confirmed duplicate presentation of the same occurrence, and treat a due `pending` row with current-occurrence `presented` or unresolved `uncertain` evidence as reconciliation rather than a fresh reminder.
+   For each eligible question with no such current-occurrence evidence, record an occurrence-keyed `uncertain` attempt and evidence locator before surfacing it, with the locator unique to that attempt within the occurrence (for example an attempt fragment in a shared transcript), upgrade that occurrence to `presented` only after confirmed output, settle conclusive non-visibility as occurrence-qualified `absent` evidence before returning to `pending`, and reconcile that locator before retrying after a restart.
    Record each readiness decision or blocker and make confirmed readiness regressions visible on the board.
 3. Admit eligible active work with approved helper launch settings while both the global and repository caps allow it.
    Reserve a lane in the issue's task note before dispatch.
@@ -37,3 +39,11 @@ The coordinator does not build, investigate failures, or wait for tests or CI in
 
 Treat each new wake and each native completion message as a reason to reconcile current evidence.
 The operator can inspect the named coordinator and its notes without reconstructing a prior conversation.
+
+### Optional routine relevance screening
+
+During ordinary reconciliation passes, when `TYPESAFE_API_KEY` is non-empty, the `sum-judge` helper is installed, Jev is not explicitly disabled, and the enrolled owner profile already defines a relevance condition, `routine_event_relevance` may screen only optional routine events at the user-facing digest boundary.
+Run the typed consumer before composing that digest, then pass the exact original invocation and report with current authority and the bound original deadline through `sum-judge consumer-apply` before using any positive continuation.
+An answered and reapplied `unrelated` may suppress only that optional event with a compact suppression reason after the caller's current-authority recheck.
+A missing condition, absent/disabled/failed/uncertain helper, stale or revoked state, or any required obligation passes the event through unchanged.
+Required obligations, including factory reconciliation, direct user instructions, pending permission questions, authority revocations, worker failures, quota blockers, required check evidence, and required review evidence, are never suppressed or hidden by screening.

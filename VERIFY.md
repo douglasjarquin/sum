@@ -11,7 +11,7 @@ artifacts = ".artifacts/verification"
 evidence = ".artifacts/evidence"
 task_owner = "."
 timeout_seconds = 3600
-policy_files = ["skills/", "tools/verify/", "scripts/build-sum-verify-release.sh"]
+policy_files = ["skills/", "tools/verify/", "mise-tasks/build-sum-verify-release"]
 
 [requires]
 commands = ["git", "mise", "go", "python3", "node", "aube"]
@@ -39,8 +39,8 @@ Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-ver
 
 | Check | Command | Proves |
 | --- | --- | --- |
-| Portable tools | `cd tools/verify && go test ./...`, `cd tests/portable && python3 ../../scripts/fixture_git_env.py -- go test -count=1 ./...` | Scaffold, verifier, audit, capture, evidence, publication, and packaging behavior of the built `sum-verify` in disposable projects, without a Sum runtime |
-| Package and Bot contracts | `python3 scripts/fixture_git_env.py -- python3 -m unittest discover -s tests -p 'test_*.py'` | Four native procedures plus maintainer discovery, entry packaging, protected immutable-baseline bytes, Bot recipe/invariant tests, Git isolation, and active local links |
+| Portable tools | `cd tools/verify && go test ./...`, `cd tests/portable && python3 ../../mise-tasks/fixture-git-env -- go test -count=1 ./...` | Scaffold, verifier, audit, capture, evidence, publication, and packaging behavior of the built `sum-verify` in disposable projects, without a Sum runtime |
+| Package and Bot contracts | `python3 mise-tasks/fixture-git-env -- python3 -m unittest discover -s tests -p 'test_*.py'` | Four native procedures plus maintainer discovery, entry packaging, protected immutable-baseline bytes, Bot recipe/invariant tests, Git isolation, and active local links |
 | Routing helper | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` in `tools/route/` when Cargo is available, otherwise a documented skip | `sum-route` precedence, eligibility, deterministic ordering, unknown quota, changed templates, preview/select agreement, and no-eligible-route results against synthetic templates; not live native launch qualification |
 | Website | `aube -C web install --frozen-lockfile`, `aube -C web run check`, `aube -C web run test:unit`, `aube -C web run build`, route assertions | Dependency lock, Astro/type checks, URL helper tests, static routes under /sum/ |
 | Bounded judgments | `cargo test --manifest-path tools/judge/Cargo.toml` when Cargo is available, otherwise a documented skip | Optional typed judgment contract, loopback Jev adapter behavior, application guards, redaction, deadlines, cancellation, and fallback without live TypeSafe access |

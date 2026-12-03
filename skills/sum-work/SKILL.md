@@ -51,8 +51,33 @@ For later-discovered behavior changes, capture the baseline from its own base ch
 Require screenshots for visual changes and transcripts or HTTP request/response evidence for CLI/API changes; use synthetic data and record unavailable baselines honestly.
 The portable [Evidence procedure](../../.agents/skills/evidence/SKILL.md) is one capture option; equivalent target-repository tools may produce the same artifacts.
 Resolve its absolute Sum checkout path in a helper brief when the target does not carry these tools, and keep captures outside disposable worktrees.
-Keep question state as open, answered with the actual answer, then applied with evidence.
+Keep question state as open, answered with the actual answer, then applied with evidence; record withdrawal or evidence-based resolution explicitly rather than treating either as application.
+When the user defers a decision, record it in the task note's decision row using [the decision-deferral contract](../../docs/decision-deferrals.md).
+Preserve the user's deferral wording, source, reason, resolved calendar date, timezone, occurrence, and presentation state separately from the answer and application fields.
+When first writing the current schema to a legacy four-column decision table, validate the complete `## Decisions` section, then atomically upgrade the header, separator, and every existing row in one complete note replacement, preserving the four original values and assigning stable IDs before adding deferral fields; ambiguous trailing or unbordered rows fail closed without changing the note.
+A deferral instruction is never the substantive answer and never evidence that an answer was applied.
 Never invent user approval.
+
+### Optional bounded judgment activation
+
+When `TYPESAFE_API_KEY` is non-empty, the `sum-judge` helper is installed, and Jev is not explicitly disabled, the work workflow automatically uses the bounded consumers below as advice.
+No separate task-policy enablement ceremony is required.
+If the key, helper, relevant vocabulary/options, or certainty is absent, or the helper is disabled, invalid, stale, revoked, cancelled, or fails, keep the ordinary native path exactly as before.
+The helper never changes role, scope, credentials, authority, worker ownership, review independence, or launch permission.
+Before applying any positive continuation, recheck current task/policy/consumer revisions, eligibility, revocation, cancellation, and deadline through `sum-judge consumer-apply` or the equivalent `apply_consumer_report` library gate.
+The concrete handoff is: construct the typed invocation locally, run `sum-judge consumer`, pass the exact original invocation and report with current authority and the bound effective deadline to `sum-judge consumer-apply`, and consume only the reapplied continuation.
+The caller retains monotonic elapsed time across that CLI pair: start the caller-owned budget before `sum-judge consumer`, and pass the same original budget plus elapsed milliseconds to `sum-judge consumer-apply`.
+A report is bound to the complete invocation digest and effective original `deadline_ms`; never substitute options, route mappings, targets, or a larger apply budget.
+
+- Work kind: when no explicit user route constraint applies, a `work_kind` judgment may choose only among the fixed `plan`, `research`, `retrieval`, `reproduce`, `implement`, `fix`, and `chore` values that already have caller-approved routes; otherwise use the declared ordinary route.
+- Tags: only when the project already has an explicit approved tag vocabulary and authorized artifact, a `tags` judgment may return one current tag for the caller to apply; otherwise record no positive tag.
+- Reviewer and computer preferences: provide only currently eligible options to the approved selector or placement decision; a judgment may express a preference inside that set but cannot override pins, authority, independent-review requirements, identity, trust, readiness, permission checks, or exclusions for extra provider hops.
+  When the option identifies an approved route template, pass the reapplied preference to `sum-route select` or `explain` as `--prefer-template <id>`.
+  An already-authorized remote or alternate-computer placement decision is applied before invoking `sum-route` in that target context; without that authorized placement decision, keep ordinary placement rather than passing a foreign machine name as a local affinity hint.
+  Pass `--prefer-machine <id>` only when `<id>` is the verified local machine being inspected; those flags only order already eligible candidates and must be omitted whenever the option is not currently eligible or the pin/fixed-entry path applies.
+- `saved_reset` and `inside_approved_job` remain unavailable because no qualified provider-reset or enforcing permission-hook capability exists; do not invoke those consumers as if the capability were present.
+
+Record only compact optional `work_kind`/tag/preference outcomes in the existing task note fields; do not create a second judgment store or disturb the checkpoint format.
 
 Inspect Git status and existing work before editing.
 Use Git worktrees and separate branches for concurrent writers; do not share a writable checkout or source-generating output tree.
@@ -107,6 +132,8 @@ When the user names a template for this assignment, that pin wins.
 When the user constrains the harness, account, model, or permission mode without naming a template, use a matching explicit `--pin` only after inspecting that the template satisfies every constraint; if no installed template can express and verify the constraint, use the existing manual launch path instead.
 Never let standing routing policy substitute for or override an explicit user choice.
 Only when no such explicit constraint applies and the operator has enabled [template routing](../../docs/routing.md), run `sum-route select` for the role immediately before launch and use the selected template without asking again.
+If a current-authority `consumer-apply` reviewer or computer continuation produced an eligible preference for this launch, include its `--prefer-template` hint, or its `--prefer-machine` hint only when that machine is the verified local machine being inspected, in that selector invocation; the hint remains only a tie-breaker inside the already eligible candidate set.
+A foreign machine preference is not a local template-affinity hint; apply an already-authorized alternate-computer placement before local routing in that target context, or keep ordinary placement when no such placement authority exists.
 When the operator supplies Remainder evidence, pass it as pre-captured `--remainder-file` input or use explicit bounded `--remainder-live` provider collection; never read provider credentials or create a quota service from Work.
 When automatic concurrent launches use local admission coordination, evidence must first be bound to the selected template's credential profile, verified account or established source binding, absolute credential paths for both live and captured ambient evidence, and exact credential-context digest; producer-supplied provenance fields in files and unmapped custom contexts are not launch evidence.
 Reserve before launch with the selected template, every redacted `allowance.pool_keys` value as a repeated `--pool-key`, exact policy/template revisions, enclosing-worktree checkout identity, and every effective limit.

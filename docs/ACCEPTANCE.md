@@ -22,6 +22,7 @@ Do not restart the user's shared core or mutate foreign terminals.
 | Busy/blocked/timeout | Native wait/send semantics, no forced dialog input, timeout treated as check-in; idle/done without a usable report does not trigger completion cleanup |
 | Missing prerequisite | Missing HC/connection/identity/status, old TUI, and unsupported harness receive truthful launch guidance |
 | Resume and shell lifetime | Actual program/conversation inspected after interruption or shell recovery; recovery starts from the compact checkpoint and opens only the records needed for the next action; lead delegates further investigation and fixes while bounded workers resume only their own assignments |
+| Dated decision deferrals | A future deferral stays out of immediate attention; on the first ordinary Resume/factory pass on or after its recorded local calendar date the underlying open question and context become visible, a confirmed occurrence is not repeated across restart, uncertain presentation remains explicit, answered/terminal decisions stay down, and no authority or completion effect follows |
 | `routing.allowance-live` | Live native Remainder-backed routing evidence for the [routing feature](features/routing.md) under the [issue #398 qualification](verification/issue-398.md); unavailable live scenarios remain unrun/open rather than inferred from fixtures |
 | `routing.native-launch` | Live native launch evidence for the [routing feature](features/routing.md) under the [issue #397 qualification](verification/issue-397.md); per-harness qualification for Devin, Grok, Codex, and Claude remains unrun/open for lead/operator evidence |
 | Completion | Every required result resolved against final stable candidate, within publication authority |
@@ -36,8 +37,12 @@ This gap does not authorize a custom transport; issue Phase 1 permits implementa
 
 The optional helper documented in [Bounded judgments](judgments.md) is not required by any native acceptance row above.
 A row must never require Rust, Cargo, Jev, or `TYPESAFE_API_KEY` to demonstrate ordinary native Work, Review, Finish, or Resume.
-If a future change wires the helper into an authenticated workflow, qualify disabled, unapproved, key-absent, abstained, fallback, revoked, stale, cancelled, and deadline-expired behavior with the real caller before claiming that integration.
-Loopback fixtures prove the helper boundary; they do not prove live TypeSafe behavior or production latency/cost.
+The offline instructions now wire eligible consumers into Work, Project Factory, and Finish, but authenticated native adoption still requires real-caller qualification of disabled, unapproved, key-absent, abstained, fallback, revoked, stale, cancelled, and deadline-expired behavior before that integration can be claimed.
+Loopback fixtures prove the helper, strict input boundary, exact report/deadline binding, selector preference handoff, and workflow fallback boundary; they do not prove live TypeSafe behavior, authenticated adoption, or production latency/cost.
+
+Issue #402 adds offline consumer-helper acceptance for the nine native workflow consumers in [Bounded judgments](judgments.md).
+The observable offline result is the typed consumer continuation: work-kind routes stay caller-approved, missing tag vocabularies and single execution contexts make zero calls, correction output remains a proposal or caller-executed authorized persistence plan, required routine obligations pass through, readability remains advisory, reviewer/computer output remains a preference, and capability-gated reset/job uses stay unavailable without qualified hooks.
+Authenticated native adoption, live TypeSafe service behavior, real provider reset inventory/redemption, and real permission-hook qualification remain separate unrun scenarios until explicitly exercised.
 
 ## Review and PR evidence acceptance
 

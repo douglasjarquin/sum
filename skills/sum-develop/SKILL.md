@@ -20,7 +20,7 @@ Preserve the user's selected harness, account, model, permissions, and concurren
 Inspect Git status, active writers, and instruction paths before editing; preserve unrelated dirty files and unfinished work.
 Use a feature branch and an isolated checkout/worktree when another writer, a serving installation, or current work needs protection.
 Do not replace files or absolute helper paths still needed by running work.
-Read [CONTRIBUTING.md](../../CONTRIBUTING.md), [VERIFY.md](../../VERIFY.md), and the [PR template](../../templates/pull-request.md); honor the current test/comment policy and task scope.
+Read [CONTRIBUTING.md](../../CONTRIBUTING.md), [VERIFY.md](../../VERIFY.md), the [development house rules](../../compound-packs/house-rules/development.md), and the [PR template](../../templates/pull-request.md); honor the current test/comment policy and task scope.
 Use the small [task note](../../templates/task.md) when continuity helps, outside disposable worktrees; no role registry or new state protocol is required.
 
 Keep maintainer mode through verification, review, [Finish](../sum-finish/SKILL.md), and [Resume](../sum-resume/SKILL.md).

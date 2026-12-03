@@ -226,6 +226,137 @@ fn reasons_for<'a>(decision: &'a Decision, template: &str) -> &'a [String] {
 }
 
 #[test]
+fn caller_preferences_only_order_already_eligible_candidates() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+
+    let mut preferred = request("build");
+    preferred.prefer_template = Some("grok-4-7-high-worker".into());
+    let decision = lab.decide(&preferred, Some(&policy), None);
+    assert_eq!(decision.outcome, Outcome::Selected);
+    assert_eq!(decision.template.as_deref(), Some("grok-4-7-high-worker"));
+    assert!(decision.reasons.contains(&"caller-preference".to_string()));
+
+    let mut machine_preferred = request("build");
+    machine_preferred.prefer_machine = Some("studio".into());
+    let decision = lab.decide(&machine_preferred, Some(&policy), None);
+    assert_eq!(decision.template.as_deref(), Some("grok-4-7-high-worker"));
+
+    let mut ineligible = request("build");
+    ineligible.min_quality = Some(3);
+    ineligible.prefer_template = Some("devin-swe2-high".into());
+    let decision = lab.decide(&ineligible, Some(&policy), None);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe21-high"));
+    assert!(reasons_for(&decision, "devin-swe2-high").contains(&"below-quality-floor".to_string()));
+
+    let mut pinned = request("build");
+    pinned.pin = Some("devin-swe2-high".into());
+    pinned.prefer_template = Some("grok-4-7-high-worker".into());
+    let decision = lab.decide(&pinned, Some(&policy), None);
+    assert_eq!(decision.source, Source::UserPin);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe2-high"));
+}
+
+#[test]
+fn foreign_prefer_machine_does_not_reorder_local_templates() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json().replacen(
+        r#""machines": ["studio"]"#,
+        r#""machines": ["studio", "other-host"]"#,
+        1,
+    );
+
+    let mut foreign = request("build");
+    foreign.prefer_machine = Some("other-host".into());
+    let decision = lab.decide(&foreign, Some(&policy), None);
+    assert_eq!(decision.outcome, Outcome::Selected);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe21-high"));
+    assert!(!decision.reasons.contains(&"caller-preference".to_string()));
+
+    let mut local = request("build");
+    local.prefer_machine = Some("studio".into());
+    let decision = lab.decide(&local, Some(&policy), None);
+    assert_eq!(decision.template.as_deref(), Some("grok-4-7-high-worker"));
+    assert!(decision.reasons.contains(&"caller-preference".to_string()));
+}
+
+#[test]
+fn select_and_explain_ignore_foreign_prefer_machine_identically() {
+    let lab = Lab::new();
+    lab.inventory();
+    let machine = local_machine();
+    let policy_json = lab.policy_json().replacen(
+        r#""machines": ["studio"]"#,
+        &format!(r#""machines": ["{machine}", "other-host"]"#),
+        1,
+    );
+    let policy = lab.root.join("routing.json");
+    fs::write(&policy, policy_json).unwrap();
+    let templates = lab.root.join("templates");
+    let base = [
+        "--role",
+        "build",
+        "--policy",
+        policy.to_str().unwrap(),
+        "--templates-dir",
+        templates.to_str().unwrap(),
+        "--machine",
+        &machine,
+        "--prefer-machine",
+        "other-host",
+    ];
+
+    let (code, explained) = cli(&lab, &[&["explain"], &base[..], &["--json"]].concat());
+    assert_eq!(code, 0, "{explained}");
+    let (code, selected) = cli(&lab, &[&["select"], &base[..]].concat());
+    assert_eq!(code, 0, "{selected}");
+    assert_eq!(explained, selected);
+    let decision: serde_json::Value = serde_json::from_str(&selected).unwrap();
+    assert_eq!(decision["template"], "devin-swe21-high");
+    assert!(
+        !decision["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("caller-preference")),
+        "foreign machine affinity reordered local templates: {decision}"
+    );
+}
+
+#[test]
+fn select_cli_accepts_preference_hints_without_weakening_eligibility() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.root.join("routing.json");
+    fs::write(&policy, lab.policy_json()).unwrap();
+    let templates = lab.root.join("templates");
+    let machine = local_machine();
+    let (code, stdout, stderr) = cli_full(
+        &lab,
+        &[
+            "select",
+            "--role",
+            "build",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--machine",
+            &machine,
+            "--prefer-template",
+            "devin-swe2-high",
+            "--min-quality",
+            "3",
+            "--templates-dir",
+            templates.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let decision: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(decision["template"], "devin-swe21-high");
+    assert_eq!(decision["prefer_template"], "devin-swe2-high");
+}
+
+#[test]
 fn unpinned_role_selects_most_preferred_eligible_template() {
     let lab = Lab::new();
     lab.inventory();
@@ -3122,6 +3253,15 @@ fn decide_with_evidence(
     policy_text: &str,
     evidence: &sum_route::remainder::EvidenceSet,
 ) -> Decision {
+    decide_request_with_evidence(lab, policy_text, &request("build"), evidence)
+}
+
+fn decide_request_with_evidence(
+    lab: &Lab,
+    policy_text: &str,
+    request: &Request,
+    evidence: &sum_route::remainder::EvidenceSet,
+) -> Decision {
     let policy = Policy::parse(policy_text.as_bytes()).unwrap();
     let revision = digest::bytes(policy_text.as_bytes());
     let dir = lab.root.join("templates");
@@ -3134,7 +3274,7 @@ fn decide_with_evidence(
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
-    select::decide(&request("build"), &inputs)
+    select::decide(request, &inputs)
 }
 
 fn remainder_fixture(
@@ -3253,6 +3393,44 @@ fn remainder_zero_unknown_stale_unavailable_and_historical_binding_have_distinct
     let malformed = evidence_set("not json");
     assert!(malformed.observations.is_empty());
     assert_eq!(malformed.diagnostics.len(), 1);
+}
+
+#[test]
+fn caller_preference_orders_but_never_promotes_remainder_ineligible_candidates() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+    let devin = remainder_fixture(
+        "devin",
+        "historical",
+        "acct",
+        "defined",
+        Some(20.0),
+        "2999-03-09T00:00:00Z",
+    );
+    let usable_grok =
+        approved_grok_collection_fixture("verified", "defined", Some(50.0), "2999-03-10T00:00:00Z");
+    let evidence = live_evidence_set(
+        &format!("{{\"observations\":[{devin},{usable_grok}]}}"),
+        "grok",
+        &approved_grok_context(),
+    );
+    let mut preferred = request("build");
+    preferred.prefer_template = Some("grok-4-7-high-worker".into());
+    let decision = decide_request_with_evidence(&lab, &policy, &preferred, &evidence);
+    assert_eq!(decision.template.as_deref(), Some("grok-4-7-high-worker"));
+    assert!(decision.reasons.contains(&"caller-preference".to_string()));
+
+    let zero_grok =
+        approved_grok_collection_fixture("verified", "zero", Some(0.0), "2999-03-10T00:00:00Z");
+    let evidence = live_evidence_set(
+        &format!("{{\"observations\":[{devin},{zero_grok}]}}"),
+        "grok",
+        &approved_grok_context(),
+    );
+    let decision = decide_request_with_evidence(&lab, &policy, &preferred, &evidence);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe21-high"));
+    assert!(reasons_for(&decision, "grok-4-7-high-worker").contains(&"allowance-zero".to_string()));
 }
 
 #[test]

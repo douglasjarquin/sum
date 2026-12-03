@@ -4,6 +4,8 @@
 #   sum-verify <command> [arguments]   run the pinned binary
 #   sum-verify pin <version>           pin a released version, then refresh the unchanged stock skill files from it
 #
+# pin exits 0 when the pin and update complete, even when the update only reports that a new adopter has no check yet.
+# pin exits 1 for an invalid version or a lock, download, checksum, or update failure.
 # The pin is sum-verify.lock beside this skill: the version and the SHA-256 of each platform's release binary.
 # SUM_VERIFY_BIN names a binary to run instead. Inside the Sum source tree, with no pin, the tool is built from source.
 set -euo pipefail
@@ -15,6 +17,11 @@ releases="https://github.com/douglasjarquin/sum/releases/download"
 fail() {
   echo "sum-verify: $*" >&2
   exit 2
+}
+
+pin_fail() {
+  echo "sum-verify: $*" >&2
+  exit 1
 }
 
 sha256_of() {
@@ -29,16 +36,94 @@ fetch() {
   curl -fsSL --connect-timeout 15 --max-time 300 "$@"
 }
 
+child_pid=""
+pin_group_has_live_process() {
+  [ -n "$child_pid" ] || return 1
+  ps -eo pgid=,stat= 2>/dev/null | awk -v pgid="$child_pid" '$1 == pgid && $2 !~ /^Z/ { found=1 } END { exit(found ? 0 : 1) }'
+}
+
+pin_wait_for_group_exit() {
+  tries="$1"
+  while [ "$tries" -gt 0 ]; do
+    pin_group_has_live_process || return 0
+    sleep 0.05
+    tries=$((tries - 1))
+  done
+  ! pin_group_has_live_process
+}
+
+cancel_pin() {
+  signal="$1"
+  if [ -n "$child_pid" ]; then
+    kill -"$signal" -- "-$child_pid" 2>/dev/null || kill -"$signal" "$child_pid" 2>/dev/null || true
+    pin_wait_for_group_exit 10 || true
+    kill -KILL -- "-$child_pid" 2>/dev/null || kill -KILL "$child_pid" 2>/dev/null || true
+    child_state=""
+    tries=0
+    while [ "$tries" -lt 4 ]; do
+      child_state="$(ps -o stat= -p "$child_pid" 2>/dev/null | tr -d '[:space:]')"
+      case "$child_state" in
+        "" | Z*) break ;;
+      esac
+      sleep 0.05
+      tries=$((tries + 1))
+    done
+    case "$child_state" in
+      "" | Z*) wait "$child_pid" 2>/dev/null || true ;;
+    esac
+    pin_wait_for_group_exit 4 || true
+  fi
+  rm -rf "$pin_tmp"
+  case "$signal" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+    HUP) exit 129 ;;
+  esac
+}
+
 module="$here/../../.."
 
 if [ "${1:-}" = "pin" ]; then
   version="${2:-}"
-  [ ! -f "$module/go.mod" ] || fail "the Sum source tree builds sum-verify from source; pin only in a project that adopted the skills"
-  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "pin needs a released version such as 1.2.3"
-  sums="$(fetch "$releases/sum-verify-v$version/checksums.txt")" || fail "no checksums published for version $version"
+  [ ! -f "$module/go.mod" ] || pin_fail "the Sum source tree builds sum-verify from source; pin only in a project that adopted the skills"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || pin_fail "pin needs a released version such as 1.2.3"
+  sums="$(fetch "$releases/sum-verify-v$version/checksums.txt")" || pin_fail "no checksums published for version $version"
   printf 'version %s\n%s\n' "$version" "$sums" >"$lock"
   echo "sum-verify: pinned $version in ${lock#"$PWD"/}"
-  exec "$0" scaffold --update
+  pin_tmp="$(mktemp -d "${TMPDIR:-/tmp}/sum-verify-pin.XXXXXX")" || pin_fail "could not create a temporary directory"
+  trap 'cancel_pin INT' INT
+  trap 'cancel_pin TERM' TERM
+  trap 'cancel_pin HUP' HUP
+  trap 'rm -rf "$pin_tmp"' EXIT
+  set +e
+  set -m
+  "$0" scaffold --update >"$pin_tmp/stdout" 2>"$pin_tmp/stderr" &
+  child_pid=$!
+  set +m
+  wait "$child_pid"
+  update_status=$?
+  set -e
+  if [ -s "$pin_tmp/stdout" ]; then
+    cat "$pin_tmp/stdout"
+  fi
+  if [ -s "$pin_tmp/stderr" ]; then
+    cat "$pin_tmp/stderr" >&2
+  fi
+  if [ "$update_status" -ne 0 ]; then
+    update_counts="$(awk '
+      /^problem:/ { problems++ }
+      /^conflict:/ { conflicts++ }
+      END { print problems + 0, conflicts + 0 }
+    ' "$pin_tmp/stdout")"
+    backtick='`'
+    no_check_problem="problem: no existing check was found (no test/lint/check task, package script, make target, or test directory); VERIFY.md names no runnable entrypoint until you declare one. A ${backtick}verify${backtick} task that merely succeeds is refused."
+    update_problem="$(sed -n '/^problem:/p' "$pin_tmp/stdout")"
+    if [ "$update_status" -eq 1 ] && [ ! -s "$pin_tmp/stderr" ] && [ "$update_counts" = "1 0" ] && [ "$update_problem" = "$no_check_problem" ]; then
+      exit 0
+    fi
+    exit 1
+  fi
+  exit 0
 fi
 
 if [ -n "${SUM_VERIFY_BIN:-}" ]; then

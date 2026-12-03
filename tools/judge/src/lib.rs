@@ -12,19 +12,31 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod consumers;
 pub mod engine;
 pub mod jev;
+pub mod shape;
 
+pub use consumers::{
+    apply_consumer_report, run_consumer, run_consumer_with_deadline, ActivationState,
+    ConsumerAction, ConsumerActivation, ConsumerAuthoritySnapshot, ConsumerContinuation,
+    ConsumerInvocation, ConsumerReport,
+};
 pub use engine::{
     judgment_batch, BatchJudgment, CancellationToken, Deadline, JudgmentEngine, SharedBudget,
 };
 pub use jev::{JevAnswerer, NativeAnswerer, ProviderAnswerer};
+pub use shape::{
+    ensure_consumer_apply_shape, ensure_consumer_input_shape, ensure_consumer_invocation_shape,
+    ensure_judgment_request_shape,
+};
 
 pub const MAX_FACTS: usize = 16;
 pub const MAX_FACT_BYTES: usize = 4 * 1024;
 pub const MAX_SINGLE_FACT_BYTES: usize = 1024;
 pub const MAX_ANSWERS: usize = 32;
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub const MAX_CONSUMER_APPLY_BYTES: usize = 256 * 1024;
 pub const MAX_ATTEMPTS: usize = 8;
 pub const MAX_QUESTION_BYTES: usize = 2 * 1024;
 pub const MAX_ID_BYTES: usize = 128;
@@ -275,6 +287,18 @@ impl<'de> serde::de::DeserializeSeed<'de> for StrictValueSeed {
     }
 }
 
+/// Parse one JSON value while rejecting duplicate object keys recursively.
+///
+/// Ordinary `serde_json::Value` deserialization keeps only the last duplicate
+/// object member, so CLI trust boundaries must use this parser before typed
+/// deserialization.
+pub fn parse_strict_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value = serde::Deserializer::deserialize_any(&mut deserializer, StrictValueVisitor)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
 impl<'de> Deserialize<'de> for Fact {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = deserializer.deserialize_any(StrictValueVisitor)?;
@@ -318,6 +342,7 @@ impl Fact {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgmentPolicy {
     pub enabled: bool,
     pub approved: bool,
@@ -338,6 +363,7 @@ pub struct JudgmentPolicy {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgmentRequest {
     pub use_id: UseId,
     pub request_id: String,
@@ -382,6 +408,7 @@ pub enum FailureKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailureDetail {
     pub kind: FailureKind,
     pub detail: String,
@@ -407,17 +434,24 @@ pub enum ExtraUsage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttemptRecord {
     pub source: AnswererKind,
     pub outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureDetail>,
     pub elapsed_ms: u64,
+    /// Whether this attempt actually attempted an external provider request.
+    /// Pre-call unavailability, policy denial, endpoint rejection, and cancellation
+    /// remain false so callers do not mistake them for attempted paid egress.
+    #[serde(default)]
+    pub provider_request: bool,
     #[serde(default)]
     pub extra_usage: ExtraUsage,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgmentResult {
     pub outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -502,6 +536,7 @@ pub struct AnswererAttempt {
     pub failure: Option<FailureDetail>,
     pub elapsed_ms: u64,
     pub extra_usage: ExtraUsage,
+    pub provider_request: bool,
 }
 
 impl AnswererAttempt {
@@ -512,6 +547,7 @@ impl AnswererAttempt {
             failure: None,
             elapsed_ms,
             extra_usage,
+            provider_request: false,
         }
     }
 
@@ -522,6 +558,7 @@ impl AnswererAttempt {
             failure: None,
             elapsed_ms,
             extra_usage,
+            provider_request: false,
         }
     }
 
@@ -532,7 +569,13 @@ impl AnswererAttempt {
             failure: Some(failure),
             elapsed_ms,
             extra_usage,
+            provider_request: false,
         }
+    }
+
+    pub fn with_provider_request(mut self) -> Self {
+        self.provider_request = true;
+        self
     }
 }
 
@@ -823,14 +866,16 @@ pub(crate) fn preflight_denial(request: &JudgmentRequest) -> Option<FailureDetai
 }
 
 fn provenance_consistent(request: &JudgmentRequest, result: &JudgmentResult) -> bool {
-    let Some(kind) = answerer_kind_for_source(result.source) else {
-        return false;
-    };
-    if !request.policy.allowed_answerers.contains(&kind)
-        || !request.policy.fallback_order.contains(&kind)
-        || (kind == AnswererKind::Jev && request.policy.jev_disabled)
-    {
-        return false;
+    if result.outcome != Outcome::Failed {
+        let Some(kind) = answerer_kind_for_source(result.source) else {
+            return false;
+        };
+        if !request.policy.allowed_answerers.contains(&kind)
+            || !request.policy.fallback_order.contains(&kind)
+            || (kind == AnswererKind::Jev && request.policy.jev_disabled)
+        {
+            return false;
+        }
     }
     if request
         .policy

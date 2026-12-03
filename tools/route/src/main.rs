@@ -33,6 +33,8 @@ options:
   --remainder-live PROVIDER collect one bounded one-shot codex, grok, or devin observation; repeatable
   --remainder-bin FILE  Remainder executable for --remainder-live (default: remainder)
   --pin TEMPLATE       the user's current explicit choice; overrides policy and helpers
+  --prefer-template T  prefer an already eligible template as a tie-breaker only
+  --prefer-machine M   prefer already eligible candidates restricted to M as a tie-breaker only
   --machine NAME       verified local hostname the launch will run on; remote names are refused
   --project NAME       target project, for project-restricted candidates
   --context NAME       launch context, for example work or factory
@@ -112,6 +114,8 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
                 args.previous = Some(value("--previous")?.into())
             }
             "--pin" => args.request.pin = Some(value("--pin")?),
+            "--prefer-template" => args.request.prefer_template = Some(value("--prefer-template")?),
+            "--prefer-machine" => args.request.prefer_machine = Some(value("--prefer-machine")?),
             "--machine" => args.request.machine = Some(value("--machine")?),
             "--project" => args.request.project = Some(value("--project")?),
             "--context" => args.request.context = Some(value("--context")?),

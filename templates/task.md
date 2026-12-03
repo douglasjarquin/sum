@@ -20,6 +20,9 @@ Refresh it whenever the note is updated.
 
 Approved goal, scope, user-selected harness/model/permissions, and standing decisions:
 Launch route per helper role (pin or policy source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, reason codes), when routing is used:
+Optional bounded work-kind outcome and route evidence, when used: <fixed kind, caller-approved route, ordinary fallback, or none>
+Optional approved project tag outcome and vocabulary revision, when used: <tag, no_tag, or none>
+Optional reviewer/computer preference evidence, when used: <eligible option preference or ordinary selection/placement>
 
 ## Source and candidate
 
@@ -37,10 +40,14 @@ Prescribed-check inventory / PR draft reference:
 Independent reviewer report and reviewed candidate:
 PR URL, published candidate, and evidence reference:
 
+Decision-table guidance: use the optional dated deferral fields according to [the decision-deferral contract](../docs/decision-deferrals.md).
+The deferral columns are presentation metadata only; they never replace the question, answer/source, disposition, or application evidence.
+When converting a legacy four-column table, atomically upgrade the whole table rather than mixing row widths.
+
 ## Decisions
 
-| Question | Actual answer and source | Open / answered / applied | Application evidence |
-| --- | --- | --- | --- |
+| Decision ID | Question | Actual answer and source | Disposition | Application evidence | Deferral instruction and source | Revisit date | Timezone | Deferral reason | Deferral occurrence | Presentation state | Presentation evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
 ## Remaining work
 

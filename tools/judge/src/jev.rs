@@ -85,6 +85,16 @@ impl Answerer for JevAnswerer {
                 ExtraUsage::Unknown,
             );
         };
+        if key.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
+            return AnswererAttempt::failed(
+                FailureDetail::new(
+                    FailureKind::InvalidRequest,
+                    "TYPESAFE_API_KEY cannot be represented as an authorization header value",
+                ),
+                0,
+                ExtraUsage::Unknown,
+            );
+        }
         let model = DEFAULT_MODEL.to_string();
         let Some(remaining) = deadline.remaining() else {
             return AnswererAttempt::failed(
@@ -102,6 +112,7 @@ impl Answerer for JevAnswerer {
             .timeout_connect(remaining)
             .timeout_read(remaining)
             .redirects(0)
+            .max_idle_connections(0)
             .build();
         let response = agent
             .post(endpoint.as_str())
@@ -128,7 +139,8 @@ impl Answerer for JevAnswerer {
                     FailureDetail::new(kind, format!("Jev HTTP status {code}")),
                     elapsed,
                     ExtraUsage::Unknown,
-                );
+                )
+                .with_provider_request();
             }
             Err(error) => {
                 let kind = if deadline.expired()
@@ -142,7 +154,8 @@ impl Answerer for JevAnswerer {
                     FailureDetail::new(kind, crate::redact(&error.to_string(), Some(&key))),
                     elapsed,
                     ExtraUsage::Unknown,
-                );
+                )
+                .with_provider_request();
             }
         };
 
@@ -159,7 +172,8 @@ impl Answerer for JevAnswerer {
                 ),
                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 ExtraUsage::Unknown,
-            );
+            )
+            .with_provider_request();
         }
         let parsed: Result<JevResponse, _> = serde_json::from_str(&body_text);
         let Ok(parsed) = parsed else {
@@ -170,7 +184,8 @@ impl Answerer for JevAnswerer {
                 ),
                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 ExtraUsage::Unknown,
-            );
+            )
+            .with_provider_request();
         };
         let extra_usage = observed_usage(parsed.usage.as_ref());
         let Some(answer) = parsed.answers.get("judgment") else {
@@ -181,7 +196,8 @@ impl Answerer for JevAnswerer {
                 ),
                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 extra_usage,
-            );
+            )
+            .with_provider_request();
         };
         if answer.kind != "choice" {
             return AnswererAttempt::failed(
@@ -191,7 +207,8 @@ impl Answerer for JevAnswerer {
                 ),
                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 extra_usage,
-            );
+            )
+            .with_provider_request();
         }
         let Some(choice) = answer.choice.as_deref() else {
             return AnswererAttempt::failed(
@@ -201,7 +218,8 @@ impl Answerer for JevAnswerer {
                 ),
                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 extra_usage,
-            );
+            )
+            .with_provider_request();
         };
         let confidence_valid = answer
             .confidence
@@ -220,17 +238,18 @@ impl Answerer for JevAnswerer {
                 ),
                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 extra_usage,
-            );
+            )
+            .with_provider_request();
         }
         let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         if choice == request.abstention_value {
-            AnswererAttempt::abstained(elapsed, extra_usage)
+            AnswererAttempt::abstained(elapsed, extra_usage).with_provider_request()
         } else if request
             .allowed_answers
             .iter()
             .any(|allowed| allowed == choice)
         {
-            AnswererAttempt::answered(choice, elapsed, extra_usage)
+            AnswererAttempt::answered(choice, elapsed, extra_usage).with_provider_request()
         } else {
             AnswererAttempt::failed(
                 FailureDetail::new(
@@ -240,6 +259,7 @@ impl Answerer for JevAnswerer {
                 elapsed,
                 extra_usage,
             )
+            .with_provider_request()
         }
     }
 }
