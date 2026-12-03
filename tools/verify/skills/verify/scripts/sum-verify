@@ -37,16 +37,41 @@ fetch() {
 }
 
 child_pid=""
+pin_group_has_live_process() {
+  [ -n "$child_pid" ] || return 1
+  ps -eo pgid=,stat= 2>/dev/null | awk -v pgid="$child_pid" '$1 == pgid && $2 !~ /^Z/ { found=1 } END { exit(found ? 0 : 1) }'
+}
+
+pin_wait_for_group_exit() {
+  tries="$1"
+  while [ "$tries" -gt 0 ]; do
+    pin_group_has_live_process || return 0
+    sleep 0.05
+    tries=$((tries - 1))
+  done
+  ! pin_group_has_live_process
+}
+
 cancel_pin() {
   signal="$1"
   if [ -n "$child_pid" ]; then
     kill -"$signal" -- "-$child_pid" 2>/dev/null || kill -"$signal" "$child_pid" 2>/dev/null || true
-    while kill -0 "$child_pid" 2>/dev/null; do
-      wait "$child_pid" 2>/dev/null || true
+    pin_wait_for_group_exit 10 || true
+    kill -KILL -- "-$child_pid" 2>/dev/null || kill -KILL "$child_pid" 2>/dev/null || true
+    child_state=""
+    tries=0
+    while [ "$tries" -lt 4 ]; do
+      child_state="$(ps -o stat= -p "$child_pid" 2>/dev/null | tr -d '[:space:]')"
+      case "$child_state" in
+        "" | Z*) break ;;
+      esac
+      sleep 0.05
+      tries=$((tries + 1))
     done
-    while kill -0 -- "-$child_pid" 2>/dev/null; do
-      sleep 0.01 2>/dev/null || sleep 1
-    done
+    case "$child_state" in
+      "" | Z*) wait "$child_pid" 2>/dev/null || true ;;
+    esac
+    pin_wait_for_group_exit 4 || true
   fi
   rm -rf "$pin_tmp"
   case "$signal" in

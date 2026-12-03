@@ -419,11 +419,13 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 		signal       syscall.Signal
 		wantExit     int
 		processGroup bool
+		ignoreTerm   bool
 	}{
 		{name: "sigterm", signal: syscall.SIGTERM, wantExit: 143},
 		{name: "sigint", signal: syscall.SIGINT, wantExit: 130},
 		{name: "sighup", signal: syscall.SIGHUP, wantExit: 129},
 		{name: "pty-sigint", signal: syscall.SIGINT, wantExit: 130, processGroup: true},
+		{name: "sigterm-ignoring-downloader", signal: syscall.SIGTERM, wantExit: 143, ignoreTerm: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo, env := pinLab(t, true, asset, "", false)
@@ -432,12 +434,20 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 			started := filepath.Join(base, "download-started-"+tc.name)
 			completed := filepath.Join(base, "download-completed-"+tc.name)
 			pgidFile := filepath.Join(base, "download-pgid-"+tc.name)
+			pinTemp := filepath.Join(base, "pin-tmp")
+			if err := os.Mkdir(pinTemp, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			env = append(env,
+				"TMPDIR="+pinTemp,
 				"FAKE_CURL_DOWNLOAD_DELAY=2",
 				"FAKE_CURL_DOWNLOAD_MARKER="+started,
 				"FAKE_CURL_COMPLETED_MARKER="+completed,
 				"FAKE_CURL_PGID_FILE="+pgidFile,
 			)
+			if tc.ignoreTerm {
+				env = append(env, "FAKE_CURL_IGNORE_TERM=1")
+			}
 
 			wrapper := filepath.Join(repo, ".agents/skills/verify/scripts/sum-verify")
 			cmd := exec.Command(wrapper, "pin", "9.9.9")
@@ -474,6 +484,7 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 
+			signaledAt := time.Now()
 			var signalErr error
 			if tc.processGroup {
 				signalErr = syscall.Kill(-cmd.Process.Pid, tc.signal)
@@ -494,6 +505,9 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 				}
 				t.Fatalf("pin did not exit promptly after %s\nstdout:\n%s\nstderr:\n%s", tc.signal, stdout.String(), stderr.String())
 			}
+			if tc.ignoreTerm && time.Since(signaledAt) >= 2*time.Second {
+				t.Fatalf("pin took %s to exit after %s with a downloader ignoring it", time.Since(signaledAt), tc.signal)
+			}
 			exit, ok := waitErr.(*exec.ExitError)
 			if !ok {
 				t.Fatalf("pin wait error = %v, want exit %d", waitErr, tc.wantExit)
@@ -502,6 +516,15 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 				t.Fatalf("pin exit = %d, want %d\nstdout:\n%s\nstderr:\n%s", exit.ExitCode(), tc.wantExit, stdout.String(), stderr.String())
 			}
 
+			if tc.ignoreTerm {
+				captureDirs, err := filepath.Glob(filepath.Join(pinTemp, "sum-verify-pin.*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(captureDirs) != 0 {
+					t.Fatalf("pin capture directories remained after cancellation: %v", captureDirs)
+				}
+			}
 			assertProcessGroupGone(t, pgidFile)
 			time.Sleep(2200 * time.Millisecond)
 			if _, err := os.Stat(completed); !os.IsNotExist(err) {
@@ -670,7 +693,7 @@ func pinEnv(binDir, cacheDir, releaseDir string) []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "PATH" || name == "XDG_CACHE_HOME" || name == "FAKE_RELEASES" || strings.HasPrefix(name, "FAKE_MISE_") || strings.HasPrefix(name, "SUM_VERIFY_") {
+		if name == "PATH" || name == "XDG_CACHE_HOME" || name == "TMPDIR" || name == "FAKE_RELEASES" || strings.HasPrefix(name, "FAKE_CURL_") || strings.HasPrefix(name, "FAKE_MISE_") || strings.HasPrefix(name, "SUM_VERIFY_") {
 			continue
 		}
 		env = append(env, entry)
@@ -904,6 +927,9 @@ case "$url" in
     asset="${url##*/}"
     [ -f "$FAKE_RELEASES/$asset" ] || exit 22
     if [ -n "${FAKE_CURL_DOWNLOAD_DELAY:-}" ]; then
+      if [ "${FAKE_CURL_IGNORE_TERM:-}" = "1" ]; then
+        trap '' TERM
+      fi
       if [ -n "${FAKE_CURL_PGID_FILE:-}" ]; then
         ps -o pgid= -p $$ | tr -d '[:space:]' >"$FAKE_CURL_PGID_FILE"
       fi
