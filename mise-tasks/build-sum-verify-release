@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
+#MISE description="Build reproducible sum-verify release binaries and checksums"
+#MISE dir="{{cwd}}"
 # Build the sum-verify release binaries and checksums.txt, refusing any Go other
 # than the exact version the committed mise.toml pins. The tag-only release
 # workflow runs this script; tests/test_release_build.py exercises it on pull
 # requests.
 #
-# Usage: scripts/build-sum-verify-release.sh <version> [<output dir>]
+# Usage: mise run -q build-sum-verify-release -- <version> [<output dir>]
+#        mise-tasks/build-sum-verify-release <version> [<output dir>]
 set -euo pipefail
 
-version="${1:?usage: build-sum-verify-release.sh <version> [<output dir>]}"
+version="${1:?usage: build-sum-verify-release <version> [<output dir>]}"
 out="${2-dist}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version $version is not X.Y.Z" >&2; exit 1; }
 if [[ -z "$out" ]]; then

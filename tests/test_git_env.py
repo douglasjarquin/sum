@@ -1,3 +1,4 @@
+import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
@@ -8,8 +9,9 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-WRAPPER = ROOT / "scripts" / "fixture_git_env.py"
-spec = importlib.util.spec_from_file_location("test_git_environment", WRAPPER)
+WRAPPER = ROOT / "mise-tasks" / "fixture-git-env"
+loader = importlib.machinery.SourceFileLoader("test_git_environment", str(WRAPPER))
+spec = importlib.util.spec_from_loader("test_git_environment", loader)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
@@ -64,6 +66,11 @@ class GitEnvironmentTests(unittest.TestCase):
     def test_child_failure_is_preserved(self):
         result = subprocess.run([sys.executable, str(WRAPPER), "--", sys.executable, "-c", "raise SystemExit(37)"])
         self.assertEqual(result.returncode, 37)
+
+    def test_direct_executable_child_failure_is_preserved(self):
+        self.assertTrue(os.access(WRAPPER, os.X_OK))
+        result = subprocess.run(["./mise-tasks/fixture-git-env", "--", sys.executable, "-c", "raise SystemExit(38)"], cwd=ROOT)
+        self.assertEqual(result.returncode, 38)
 
 
 if __name__ == "__main__":
