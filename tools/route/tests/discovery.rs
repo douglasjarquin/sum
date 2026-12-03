@@ -1,10 +1,12 @@
 //! Controlled discovery and compatibility probes for the optional CLI.
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -1126,6 +1128,277 @@ fn select_previous_fifo_fails_immediately_through_the_bounded_invocation() {
     assert_eq!(output.status.code(), Some(2));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["state"], "failed");
+}
+
+fn output_with_timeout(command: &mut Command, timeout: Duration) -> (Output, bool) {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let started = Instant::now();
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break (status, false);
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            break (child.wait().unwrap(), true);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_end(&mut stdout).unwrap();
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_end(&mut stderr).unwrap();
+    }
+    (
+        Output {
+            status,
+            stdout,
+            stderr,
+        },
+        timed_out,
+    )
+}
+
+fn raw_probe_output(args: &[String]) -> Output {
+    let mut command = Command::new(python_probe());
+    command
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
+        .args(args);
+    let (output, timed_out) = output_with_timeout(&mut command, Duration::from_secs(3));
+    assert!(!timed_out, "path validation blocked on a special file");
+    output
+}
+
+#[test]
+fn fifo_and_special_file_path_references_fail_promptly_without_blocking() {
+    let lab = Lab::new();
+    let fifo = lab.root.join("path-reference.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fifo_arg = fifo.to_string_lossy().into_owned();
+    let target_arg = lab.target.to_string_lossy().into_owned();
+    let checkout_arg = lab.checkout.to_string_lossy().into_owned();
+    let symlink = lab.root.join("target-link");
+    std::os::unix::fs::symlink(&fifo, &symlink).unwrap();
+    let symlink_arg = symlink.to_string_lossy().into_owned();
+
+    let cases = [
+        vec![
+            "--target".into(),
+            fifo_arg.clone(),
+            "--sum-checkout".into(),
+            checkout_arg.clone(),
+        ],
+        vec![
+            "--target".into(),
+            symlink_arg,
+            "--sum-checkout".into(),
+            checkout_arg.clone(),
+        ],
+        vec![
+            "--target".into(),
+            target_arg.clone(),
+            "--sum-checkout".into(),
+            fifo_arg.clone(),
+        ],
+        vec![
+            "--target".into(),
+            target_arg,
+            "--sum-skill".into(),
+            fifo_arg,
+        ],
+    ];
+    for args in cases {
+        let started = Instant::now();
+        let output = raw_probe_output(&args);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "path reference validation was not prompt: {args:?}"
+        );
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).is_empty(),
+            "{args:?}"
+        );
+    }
+}
+
+fn remainder_observation(provider: &str) -> Value {
+    serde_json::json!({
+        "schema_version": "v1",
+        "provider": provider,
+        "profile": "default",
+        "account": {"binding": "verified", "last_observed": "fixture-account"},
+        "source": {"kind": "fixture", "name": "fixture-source"},
+        "observed_at": sum_route::remainder::current_time(),
+        "freshness": "fresh",
+        "outcome": "complete",
+        "windows": [{
+            "id": "daily",
+            "scope": "account",
+            "unit": "percent",
+            "limits": [{"id": "remaining", "field": "remaining", "state": "defined", "amount": 75}]
+        }]
+    })
+}
+
+fn remainder_envelope(observation: &Value) -> Value {
+    serde_json::json!({
+        "schema_version": "v2",
+        "outcome": "complete",
+        "observations": [observation.clone()],
+        "observation_metadata": [{
+            "provider": observation["provider"],
+            "profile": observation["profile"],
+            "observed_at": observation["observed_at"],
+            "source_binding": {
+                "status": "established",
+                "reference": "sbv1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "windows": {},
+        }],
+        "diagnostics": [],
+    })
+}
+
+fn make_automatic_worker_template(templates: &Path) {
+    let codex = templates.parent().unwrap().join("bin/codex");
+    fs::write(
+        templates.join("worker.md"),
+        format!(
+            "---\ndescription: test\ncommand: '{}' '--no-daemon' '--model' 'x' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'\nsubmit: enter\n---\nbody\n",
+            codex.display()
+        ),
+    )
+    .unwrap();
+}
+
+fn automatic_worker_policy(lab: &Lab, templates: &Path) -> PathBuf {
+    let loaded = sum_route::template::load(templates, "worker").unwrap();
+    let facts = sum_route::template::inspect(&loaded).unwrap();
+    let mut approved = serde_json::json!({
+        "executable": facts.executable,
+        "permission": facts.permission,
+        "launch_digest": facts.launch_digest,
+    });
+    if let Some(wrapper) = facts.env_wrapper {
+        approved["env_wrapper"] = wrapper.into();
+    }
+    let policy = serde_json::json!({
+        "version": 1,
+        "templates": {
+            "worker": {
+                "capabilities": [],
+                "quality": 3,
+                "approved": approved,
+            }
+        },
+        "roles": {
+            "dev": {
+                "preference": ["worker"],
+                "fallback": "none",
+                "unknown_quota": "allow",
+            }
+        },
+    });
+    let path = lab.root.join("automatic-policy.json");
+    fs::write(&path, serde_json::to_string(&policy).unwrap()).unwrap();
+    path
+}
+
+fn delayed_remainder_fixture(lab: &Lab, delay_seconds: u32) -> PathBuf {
+    let evidence = lab.root.join("remainder-evidence.json");
+    let observation = remainder_observation("codex");
+    fs::write(
+        &evidence,
+        serde_json::to_string(&remainder_envelope(&observation)).unwrap(),
+    )
+    .unwrap();
+    let producer = lab.root.join("remainder");
+    fs::write(
+        &producer,
+        format!(
+            "#!/bin/sh
+sleep {delay_seconds}
+cat '{}'
+",
+            evidence.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&producer, fs::Permissions::from_mode(0o755)).unwrap();
+    producer
+}
+
+#[test]
+fn live_remainder_selection_uses_the_bounded_live_default_and_explicit_timeout_wins() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    make_automatic_worker_template(&templates);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let policy = automatic_worker_policy(&lab, &templates);
+    let policy_arg = policy.to_string_lossy().into_owned();
+    let remainder = delayed_remainder_fixture(&lab, 6);
+    let remainder_arg = remainder.to_string_lossy().into_owned();
+    let live_args = vec![
+        "select",
+        "--role",
+        "dev",
+        "--policy",
+        &policy_arg,
+        "--templates-dir",
+        &templates_arg,
+        "--remainder-live",
+        "codex",
+        "--remainder-bin",
+        &remainder_arg,
+    ];
+
+    let started = Instant::now();
+    let output = lab.invoke_output(&live_args);
+    assert!(
+        started.elapsed() >= Duration::from_millis(5500),
+        "the synthetic Remainder fixture did not run: {output:?}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "completed");
+    assert_eq!(result["output"]["outcome"], "selected");
+    assert_eq!(result["output"]["template"], "worker");
+    let worker = result["output"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["template"] == "worker")
+        .unwrap();
+    assert_eq!(worker["allowance"]["status"], "fresh", "{result}");
+
+    let mut timed_args = vec!["--timeout-ms", "1000", "--invoke"];
+    timed_args.extend_from_slice(&live_args);
+    let started = Instant::now();
+    let output = lab.discover_output_with_env(&timed_args, &[]);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "explicit timeout did not bound live collection"
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
 }
 
 fn strict_launch_json(template: &str) -> Value {

@@ -93,7 +93,9 @@ The discovery tests cover:
 - empty and 514-byte persisted reservation identity fields failing `check-reservations`, bounded authoritative reads, and discovery together;
 - reservation identity fields accepting exactly 512 UTF-8 bytes and rejecting 514 UTF-8 bytes;
 - artifact identity replacement during failed reservation preflight taking precedence over lock classification;
-- clean exit-2 usage handling for `--timeout-ms 0` without a Python traceback.
+- clean exit-2 usage handling for `--timeout-ms 0` without a Python traceback;
+- direct FIFO `--target`, `--sum-checkout`, and `--sum-skill` references plus a symlinked FIFO target failing promptly with exit 2 instead of blocking path validation;
+- `select --remainder-live` completing with fresh evidence under the bounded live default when a synthetic provider answer arrives after the ordinary 5000 ms deadline, while an explicit shorter `--timeout-ms` still fails closed as `timed-out`.
 
 `tests/test_route_discovery.py` adds three Cargo-free controlled tests proving that the resolver still returns structured `absent` and `explicitly-disabled` fallback states when no Rust toolchain or helper binary is present, while a missing explicit checkout remains a usage error rather than a helper state.
 The tests prove controlled CLI, discovery, compatibility, and fault-handling behavior.
@@ -112,6 +114,7 @@ The resolver was invoked from that target with `--sum-skill` pointing at this ch
 It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:d53fde7d94d25e901cc1c360c4452f4735747c1025d6b445a7c790965cdf5c0a`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
 Controlled CLI tests also confirmed that helper file arguments reject FIFOs and symlinks without blocking, including immediate `select --previous <FIFO>` failure.
+Resolver path validation likewise rejected direct FIFO target, checkout, and skill references plus a symlinked FIFO target in well under one second while preserving the valid case-alias controls.
 The temporary directory was removed after the observation.
 This was local non-destructive evidence only; no HC worker was launched.
 
@@ -142,7 +145,8 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 255 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 257 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+The discovery suite contributed exactly 69 of those tests.
 `mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:d53fde7d94d25e901cc1c360c4452f4735747c1025d6b445a7c790965cdf5c0a`.
 New reservation records larger than 32 KiB are rejected before any reservation file is written.
 Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.

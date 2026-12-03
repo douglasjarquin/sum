@@ -31,6 +31,8 @@ EXPECTED_CLI_CONTRACT_VERSION = 1
 EXPECTED_OUTPUT_SCHEMA_VERSION = 1
 EXPECTED_DIGEST_ALGORITHM = "sha256-length-prefixed-source-v1"
 DEFAULT_TIMEOUT_MS = 5000
+DEFAULT_LIVE_TIMEOUT_MS = 60000
+MAX_TIMEOUT_MS = 60000
 MAX_CONTRACT_BYTES = 65536
 MAX_JSON_DEPTH = 64
 HELPERS_INPUT_JSON_DEPTH = 127
@@ -613,7 +615,7 @@ def validate_git_worktree(target):
     lines = text.splitlines()
     if len(lines) != 1 or not lines[0]:
         raise UsageError("target Git worktree resolution is malformed")
-    root = canonical_existing_path(lines[0])
+    root = canonical_existing_path(lines[0], "dir")
     if root is None:
         raise UsageError("target Git worktree cannot be resolved")
     root = Path(root)
@@ -624,7 +626,7 @@ def validate_git_worktree(target):
 
 
 def resolve_existing_directory(value, what):
-    resolved = canonical_existing_path(Path(value).expanduser())
+    resolved = canonical_existing_path(Path(value).expanduser(), "dir")
     if resolved is None:
         raise UsageError(f"{what} cannot be resolved")
     resolved = Path(resolved)
@@ -639,7 +641,7 @@ def resolve_checkout(args):
     if args.sum_checkout:
         explicit_checkout = resolve_existing_directory(args.sum_checkout, "explicit Sum checkout")
     if args.sum_skill:
-        resolved_skill = canonical_existing_path(Path(args.sum_skill).expanduser())
+        resolved_skill = canonical_existing_path(Path(args.sum_skill).expanduser(), "file")
         if resolved_skill is None:
             raise UsageError("explicit Sum skill cannot be resolved")
         skill = Path(resolved_skill)
@@ -1298,7 +1300,7 @@ def fixed_argv_shape(argv_pin):
         return {"program": argv_pin[0], "wrapper": None, "env_keys": [], "search_path": None}
     if not executable_file(argv_pin[0]):
         return None
-    wrapper = canonical_existing_path(argv_pin[0])
+    wrapper = canonical_existing_path(argv_pin[0], "file")
     if wrapper is None:
         return None
     if os.path.basename(wrapper) != "env":
@@ -1340,18 +1342,31 @@ def fixed_argv_shape(argv_pin):
     return None
 
 
-def canonical_existing_path(path):
+def canonical_path_type_matches(mode, expected_type):
+    if expected_type is None:
+        return True
+    if expected_type == "dir":
+        return stat.S_ISDIR(mode)
+    if expected_type == "file":
+        return stat.S_ISREG(mode)
+    return False
+
+
+def canonical_existing_path(path, expected_type=None):
     if sys.platform == "darwin":
         try:
             import fcntl
         except ImportError:
             fcntl = None
         if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+            flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
-                descriptor = os.open(path, getattr(os, "O_EVTONLY", os.O_RDONLY))
+                descriptor = os.open(path, flags)
             except OSError:
                 return None
             try:
+                if not canonical_path_type_matches(os.fstat(descriptor).st_mode, expected_type):
+                    return None
                 try:
                     resolved = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytearray(1024))
                 except TypeError:
@@ -1365,7 +1380,10 @@ def canonical_existing_path(path):
             except UnicodeDecodeError:
                 return None
     try:
-        return str(Path(path).resolve(strict=True))
+        resolved = str(Path(path).resolve(strict=True))
+        if expected_type is not None and not canonical_path_type_matches(os.stat(resolved).st_mode, expected_type):
+            return None
+        return resolved
     except (OSError, RuntimeError):
         return None
 
@@ -1427,7 +1445,7 @@ def fixed_argv_receipt_matches(output, configured, allow_missing=False):
         return True
     if launch.get("launch_executable") != expected["launch_executable"]:
         return False
-    canonical = canonical_existing_path(expected["launch_executable"])
+    canonical = canonical_existing_path(expected["launch_executable"], "file")
     if canonical is None or launch.get("executable") != canonical:
         return False
     return True
@@ -1858,10 +1876,13 @@ def parse_args(argv):
     parser.add_argument("--sum-skill", help="explicit skills/<name>/SKILL.md reference")
     parser.add_argument("--routing-policy", help="private routing policy opt-in")
     parser.add_argument("--coordination-dir", help="caller-owned admission directory to inspect")
-    parser.add_argument("--timeout-ms", type=int, default=DEFAULT_TIMEOUT_MS, help="bounded helper timeout")
+    parser.add_argument("--timeout-ms", type=int, help="bounded helper timeout in milliseconds")
     args = parser.parse_args(argv)
     args.invoke_args = invocation
-    if args.timeout_ms <= 0 or args.timeout_ms > 60000:
+    if args.timeout_ms is None:
+        live = bool(invocation) and invocation[0] in {"select", "explain"} and "--remainder-live" in invocation
+        args.timeout_ms = DEFAULT_LIVE_TIMEOUT_MS if live else DEFAULT_TIMEOUT_MS
+    if args.timeout_ms <= 0 or args.timeout_ms > MAX_TIMEOUT_MS:
         raise UsageError("--timeout-ms must be between 1 and 60000")
     return args
 

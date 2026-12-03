@@ -50,6 +50,8 @@ python3 "$SUM_CHECKOUT/tools/route/discover.py" \
 `discover.py` is a self-contained Python standard-library probe and requires Python 3.11 or newer because it uses `tomllib`.
 On an older interpreter, `--help` still works and every probe exits 2 with an actionable Python-version diagnostic; use a Python 3.11+ interpreter or the repository's mise-provided Python.
 It canonicalizes `--target`, scrubs Git repository-selection environment variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_PREFIX`, `GIT_SUPER_PREFIX`, `GIT_CEILING_DIRECTORIES`, and `GIT_DISCOVERY_ACROSS_FILESYSTEM`), validates that the target is inside the canonical worktree reported by `git rev-parse --show-toplevel`, derives or validates the explicit Sum checkout reference, requires the exact canonical artifact path, invokes `sum-route contract` once with a bounded timeout, and prints strict `sum-route-discovery-v1` JSON.
+Target and checkout references must resolve to directories, and explicit skill references must resolve to regular files.
+Validation uses nonblocking descriptor inspection where needed, so FIFOs, sockets, devices, and other special files fail closed as usage errors instead of blocking the resolver.
 Before running `contract`, the resolver opens the canonical artifact with `O_RDONLY|O_NOFOLLOW`, verifies through `fstat` that the open descriptor is a regular executable file, and records its device, inode, size, nanosecond modification time, and SHA-256 content digest.
 It rechecks that path-chain-safe identity and content digest immediately after `contract`, before admission preflight, immediately before a requested `--invoke` operation, and after that operation.
 Any replacement or content change fails closed as `incompatible` with `artifact-changed-during-verification` and exit 2; if a mutating admission command had already been spawned, the invocation also carries `reservation-effect-uncertain-reconcile-required`.
@@ -110,6 +112,10 @@ Without an explicit `--pin`, a `user-pin` response is invalid, and `requested_pi
 A `helpers-pin` response is valid only when the invocation supplied `--helpers`, that file configures a fixed pin for the requested role, and the receipt's pin, digest, template, and launch identity match that configured fixed template or fixed argv shape.
 A valid exit-0 helper result is `completed` and exits 0.
 A valid `select` exit-3 decision is `no-eligible` and exits 3, distinctly from helper crashes, invalid input, timeouts, oversized output, malformed JSON, schema mismatches, and artifact replacement.
+A standalone probe and every helper invocation without live Remainder collection use a 5000 ms resolver deadline by default.
+When `select` or `explain` passes `--remainder-live` and the caller did not supply `--timeout-ms`, the resolver uses a bounded 60000 ms live default because approved provider contexts are collected sequentially and each Remainder subprocess has its own ten-second deadline.
+An explicit `--timeout-ms` remains authoritative within the inclusive 1 to 60000 ms range, including shorter live deadlines.
+Reaching the enforced deadline kills the bounded helper invocation and returns exit 2 with the structured `timed-out` state.
 Every failure after a mutating admission command is spawned carries `reservation-effect-uncertain-reconcile-required`; reconcile the exact attempt before release, retry, or capacity accounting.
 `explain` invocations must pass `--json` so the bounded owner can validate machine-readable output.
 When discovery is not `available`, invocation emits the structured helper-unavailability state without invoking the artifact.
@@ -300,6 +306,7 @@ Path-valued credential selectors must be absolute in both approved wrappers and 
 The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2, empty stdout, and the producer's exact quoted unsupported-format diagnostic for `"json-v2"` on stderr.
 When exit 1, 2, 3, or 130 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.
 The subprocess is bounded by a ten-second deadline, evidence input is capped at 2 MiB, and stderr is never copied into routing records.
+That per-provider subprocess deadline is nested inside the resolver deadline documented under bounded helper invocation.
 The helper itself still adds no credential readers, persistent quota daemon, profile discovery, or provider service.
 
 The embedded v1 observations remain authoritative for timestamps, units, values, windows, account identity, freshness, and outcome.
