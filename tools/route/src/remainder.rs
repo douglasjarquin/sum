@@ -183,6 +183,8 @@ pub struct WindowMetadata {
     #[serde(default)]
     pub pool: Pool,
     #[serde(skip)]
+    pub demonstrated_applicabilities: Vec<Applicability>,
+    #[serde(skip)]
     pub disputed: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -197,6 +199,7 @@ impl Default for WindowMetadata {
             category: "unknown".into(),
             applicability: Applicability::default(),
             pool: Pool::default(),
+            demonstrated_applicabilities: Vec::new(),
             disputed: false,
             extra: BTreeMap::new(),
         }
@@ -1384,6 +1387,19 @@ fn merge_applicability(entries: &[&WindowMetadata]) -> (Applicability, bool) {
     )
 }
 
+fn applicability_informative(applicability: &Applicability) -> bool {
+    !uninformative(&applicability.kind)
+        || applicability
+            .subject
+            .as_deref()
+            .is_some_and(|subject| !uninformative(subject))
+        || !uninformative(&applicability.execution)
+        || applicability
+            .extra
+            .values()
+            .any(|value| !uninformative_json(value))
+}
+
 fn uninformative_json(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(uninformative)
 }
@@ -1415,9 +1431,30 @@ fn merge_extra_fields<'a>(
     (merged, disputed)
 }
 
-fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
-    if entries.len() == 1 {
-        return entries[0].clone();
+fn merge_window_metadata(
+    entries: &[&WindowMetadata],
+    demonstrated_copies: usize,
+) -> WindowMetadata {
+    let mut demonstrated_applicabilities: Vec<_> = entries
+        .iter()
+        .map(|metadata| metadata.applicability.clone())
+        .collect();
+    demonstrated_applicabilities.resize(
+        demonstrated_copies.max(entries.len()),
+        Applicability::default(),
+    );
+    let informative_entries = entries
+        .iter()
+        .filter(|metadata| applicability_informative(&metadata.applicability))
+        .count();
+    let uninformative_entries = entries.len() - informative_entries;
+    let missing_entries = demonstrated_copies.saturating_sub(entries.len());
+    let applicability_omitted =
+        informative_entries > 0 && missing_entries + uninformative_entries > 0;
+    if entries.len() == 1 && !applicability_omitted {
+        let mut metadata = entries[0].clone();
+        metadata.demonstrated_applicabilities = demonstrated_applicabilities;
+        return metadata;
     }
     let source_identifiers: BTreeSet<_> = entries
         .iter()
@@ -1489,6 +1526,7 @@ fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
         provider_identifiers,
         category: category.unwrap_or_else(|| "unknown".into()),
         applicability,
+        demonstrated_applicabilities,
         pool: Pool {
             status: if pool_established {
                 "established".into()
@@ -1505,7 +1543,8 @@ fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
             disputed: pool_disputed,
             extra: pool_extra,
         },
-        disputed: category_disputed
+        disputed: applicability_omitted
+            || category_disputed
             || provider_identifier_disputed
             || provider_identifiers_disputed
             || applicability_disputed
@@ -1626,9 +1665,18 @@ fn reconcile_observation_metadata(
     observations: &[&Observation],
     merged: &Observation,
 ) -> (Option<ObservationMetadata>, bool) {
-    let metadatas: Vec<_> = observations
+    let metadata_observations: Vec<_> = observations
         .iter()
-        .filter_map(|observation| observation.observation_metadata.as_ref())
+        .filter_map(|observation| {
+            observation
+                .observation_metadata
+                .as_ref()
+                .map(|metadata| (*observation, metadata))
+        })
+        .collect();
+    let metadatas: Vec<_> = metadata_observations
+        .iter()
+        .map(|(_, metadata)| *metadata)
         .collect();
     if metadatas.is_empty() {
         return (None, false);
@@ -1655,11 +1703,24 @@ fn reconcile_observation_metadata(
     result.windows = window_ids
         .into_iter()
         .map(|window_id| {
-            let entries: Vec<_> = metadatas
+            let copies_with_window: Vec<_> = metadata_observations
                 .iter()
-                .filter_map(|metadata| metadata.windows.get(&window_id))
+                .copied()
+                .filter(|(observation, _)| {
+                    observation
+                        .windows
+                        .iter()
+                        .any(|window| window.id == window_id)
+                })
                 .collect();
-            (window_id, merge_window_metadata(&entries))
+            let entries: Vec<_> = copies_with_window
+                .iter()
+                .filter_map(|(_, metadata)| metadata.windows.get(&window_id))
+                .collect();
+            (
+                window_id,
+                merge_window_metadata(&entries, copies_with_window.len()),
+            )
         })
         .collect();
     (Some(result), availability_disputed)
@@ -2329,8 +2390,9 @@ enum LinkedClass {
 }
 
 fn linked_class(observation: &Observation, window: &Window) -> LinkedClass {
-    let shared_grok_credits =
-        observation.provider == "grok" && window.id == "credits" && window.unit == "percent";
+    let shared_grok_credits = observation.provider == "grok"
+        && window.id == "credits"
+        && demonstrated_units(window).contains("percent");
     if is_paid_window(observation, window)
         || (!shared_grok_credits && spend_class_id(&observation.provider, &window.id))
     {
@@ -2601,6 +2663,25 @@ fn metadata_for_window<'a>(
         .get(&window.id)
 }
 
+fn demonstrated_semantics(window: &Window) -> Vec<(&str, &str)> {
+    if window.demonstrated_semantics.is_empty() {
+        vec![(window.scope.as_str(), window.unit.as_str())]
+    } else {
+        window
+            .demonstrated_semantics
+            .iter()
+            .map(|(scope, unit)| (scope.as_str(), unit.as_str()))
+            .collect()
+    }
+}
+
+fn demonstrated_units(window: &Window) -> BTreeSet<&str> {
+    demonstrated_semantics(window)
+        .into_iter()
+        .map(|(_, unit)| unit)
+        .collect()
+}
+
 fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>, Vec<String>) {
     if observation.account.disputed {
         return (None, Vec::new());
@@ -2631,16 +2712,7 @@ fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>,
     // without merging unrelated restrictions by unit or template label.
     let mut identities = BTreeSet::new();
     for window in windows {
-        let semantics: Vec<_> = if window.demonstrated_semantics.is_empty() {
-            vec![(window.scope.as_str(), window.unit.as_str())]
-        } else {
-            window
-                .demonstrated_semantics
-                .iter()
-                .map(|(scope, unit)| (scope.as_str(), unit.as_str()))
-                .collect()
-        };
-        for (scope, unit) in semantics {
+        for (scope, unit) in demonstrated_semantics(window) {
             if scope == "account" {
                 identities.insert("account-windows".to_string());
             } else {
@@ -2707,38 +2779,63 @@ fn demonstrated_applicable(
     require: &BTreeSet<String>,
 ) -> bool {
     if let Some(metadata) = metadata_for_window(observation, window) {
-        match metadata.applicability.kind.as_str() {
-            "account" => return true,
-            "product" | "feature" => {
-                let Some(subject) = metadata.applicability.subject.as_deref() else {
-                    return false;
-                };
-                return metadata.applicability.execution == "true"
-                    && (policy.and_then(|p| p.product.as_deref()) == Some(subject)
-                        || subject == role
-                        || require.contains(subject));
+        let mut explicit = false;
+        for applicability in metadata
+            .demonstrated_applicabilities
+            .iter()
+            .chain(std::iter::once(&metadata.applicability))
+        {
+            match applicability.kind.as_str() {
+                "account" => return true,
+                "product" | "feature" => {
+                    explicit = true;
+                    if applicability.execution == "true"
+                        && applicability.subject.as_deref().is_some_and(|subject| {
+                            policy.and_then(|p| p.product.as_deref()) == Some(subject)
+                                || subject == role
+                                || require.contains(subject)
+                        })
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if explicit {
+            return false;
         }
     }
     // Conservative included-account allowances demonstrated by the provider's
     // stable v1 shapes. Model/product meters and review-specific meters require
     // typed v2 metadata or an operator window list.
+    let semantics = demonstrated_semantics(window);
     match observation.provider.as_str() {
-        "codex" => window.scope == "account",
-        "devin" => window.scope == "account" && matches!(window.id.as_str(), "daily" | "weekly"),
-        "grok" => window.scope == "account" && window.id == "credits" && window.unit == "percent",
+        "codex" => semantics.iter().any(|(scope, _)| *scope == "account"),
+        "devin" => {
+            semantics.iter().any(|(scope, _)| *scope == "account")
+                && matches!(window.id.as_str(), "daily" | "weekly")
+        }
+        "grok" => {
+            window.id == "credits"
+                && semantics
+                    .iter()
+                    .any(|(scope, unit)| *scope == "account" && *unit == "percent")
+        }
         _ => false,
     }
 }
 
 fn is_paid_window(observation: &Observation, window: &Window) -> bool {
+    let units = demonstrated_units(window);
+    let demonstrated_percent = units.contains("percent");
+    let demonstrated_credits = units.contains("credits") && !demonstrated_percent;
     if observation.provider == "grok" {
-        if window.id == "credits" && window.unit == "percent" {
+        if window.id == "credits" && demonstrated_percent {
             // Remainder's Grok `credits` percentage is the shared included allowance.
             return false;
         }
-        if window.unit == "credits" {
+        if demonstrated_credits {
             return true;
         }
         let id = window.id.to_ascii_lowercase();
@@ -2773,7 +2870,7 @@ fn is_paid_window(observation: &Observation, window: &Window) -> bool {
                     || lower.contains("balance")
             });
     }
-    if window.unit == "credits" {
+    if demonstrated_credits {
         return true;
     }
     let id = window.id.to_ascii_lowercase();
@@ -2793,11 +2890,11 @@ fn is_paid_window(observation: &Observation, window: &Window) -> bool {
             .iter()
             .map(|id| id.value.as_str()),
     );
-    (metadata.category == "balance" && window.unit != "percent")
+    (metadata.category == "balance" && !demonstrated_percent)
         || terms.iter().any(|value| {
             let lower = value.to_ascii_lowercase();
             (lower.contains("credit") || lower.contains("paid") || lower.contains("metered"))
-                && window.unit != "percent"
+                && !demonstrated_percent
         })
 }
 
