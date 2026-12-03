@@ -63,7 +63,7 @@ The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` w
 
 A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
 The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
-It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:33bd34f64f3913a8034960be0e27ad92eaf5cc02b3b45a5dad6b69e98086c9cd`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:02069f0fc43be63a04cade6cd3ed3be84c5b82269e2b0172b5fbfbd2761027bd`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
 Controlled CLI tests also confirmed that helper file arguments reject FIFOs and symlinks without blocking, including immediate `select --previous <FIFO>` failure.
 The temporary directory was removed after the observation.
@@ -97,7 +97,7 @@ They do not exercise live reservation reconciliation because doing so would requ
 ## Repair-round local verification
 
 With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 201 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
-`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:33bd34f64f3913a8034960be0e27ad92eaf5cc02b3b45a5dad6b69e98086c9cd`.
+`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:02069f0fc43be63a04cade6cd3ed3be84c5b82269e2b0172b5fbfbd2761027bd`.
 `MISE_ENABLE_TOOLS=go,python,node,aube mise run test` exited 0, including the Go verify and portable suites, 156 Python tests, the Rust helper suites, and the workflow judgment integration.
 `MISE_ENABLE_TOOLS=go,python,node,aube mise run lint` exited 0.
 A cargo-free run with `cargo` and `rustc` absent from `PATH` completed the Go and Python lanes and printed `cargo not found; skipping optional Rust helper tests` as designed.
