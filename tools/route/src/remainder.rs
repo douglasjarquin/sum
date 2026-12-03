@@ -365,6 +365,9 @@ pub struct EvidenceSet {
     /// Live producer outcome scoped to `provider\0profile\0collection-context`.
     /// Exact collection-context outcomes never leak across credential homes.
     pub scoped_context_outcomes: BTreeMap<String, String>,
+    /// Exact live refresh scopes that did not prove a fresh verified account.
+    /// This account-only verdict must not alter independent allowance evidence.
+    pub scoped_account_failures: BTreeSet<String>,
 }
 
 pub fn scoped_outcome_key(provider: &str, profile: &str) -> String {
@@ -798,6 +801,9 @@ pub fn merge(sets: impl IntoIterator<Item = EvidenceSet>) -> EvidenceSet {
                 merged.scoped_context_outcomes.insert(scope, outcome);
             }
         }
+        merged
+            .scoped_account_failures
+            .append(&mut set.scoped_account_failures);
         if merged.envelope_outcome.is_none() {
             merged.envelope_outcome = set.envelope_outcome;
         } else if set.envelope_outcome.is_some() {
@@ -1146,6 +1152,20 @@ fn invoke_format(
     }
     for observation in &mut set.observations {
         observation.collection_context = Some(context.clone());
+    }
+    let verified_account = set.observations.iter().any(|observation| {
+        observation.provider == provider
+            && observation.profile == profile
+            && observation.collection_context.as_deref() == Some(context.as_str())
+            && observation.outcome == "complete"
+            && observation.freshness == "fresh"
+            && observation.account.binding == "verified"
+            && !observation.account.last_observed.is_empty()
+            && !observation.account.disputed
+    });
+    if !verified_account {
+        set.scoped_account_failures
+            .insert(scoped_context_outcome_key(provider, profile, &context));
     }
     if set.observations.is_empty()
         && set.typed_diagnostics.is_empty()
@@ -2415,7 +2435,11 @@ pub fn verified_fresh_account_for_launch(
     }
     let profile = launch_profile.unwrap_or("default");
     let unscoped_allowed = unscoped_outcome_allowed(&provider, policy, launch_env_keys);
-    let scoped_unavailable = collection_context
+    let scoped_unavailable = collection_context.is_some_and(|context| {
+        evidence
+            .scoped_account_failures
+            .contains(&scoped_context_outcome_key(&provider, profile, context))
+    }) || collection_context
         .and_then(|context| {
             evidence
                 .scoped_context_outcomes

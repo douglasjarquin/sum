@@ -66,13 +66,20 @@ fn codex_home(env_overrides: &[(String, Option<String>)]) -> Option<PathBuf> {
         .map(|home| home.join(".codex"))
 }
 
-fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, CodexConfigError> {
+fn read_regular_with_flags(
+    path: &Path,
+    no_follow: bool,
+) -> Result<Option<Vec<u8>>, CodexConfigError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        let mut flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+        if no_follow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        options.custom_flags(flags);
     }
     let file = match options.open(path) {
         Ok(file) => file,
@@ -91,6 +98,37 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, CodexConfigError> {
         return Err(CodexConfigError::Invalid);
     }
     Ok(Some(bytes))
+}
+
+fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, CodexConfigError> {
+    read_regular_with_flags(path, false)
+}
+
+fn read_regular_no_follow(path: &Path) -> Result<Option<Vec<u8>>, CodexConfigError> {
+    regular_metadata(path)?;
+    read_regular_with_flags(path, true)
+}
+
+fn regular_metadata(path: &Path) -> Result<(), CodexConfigError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| CodexConfigError::Invalid)?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(CodexConfigError::Invalid);
+    }
+    Ok(())
+}
+
+fn directory_metadata(path: &Path) -> Result<(), CodexConfigError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| CodexConfigError::Invalid)?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(CodexConfigError::Invalid);
+    }
+    Ok(())
+}
+
+fn canonicalize_directory_rejecting_leaf_symlink(path: &Path) -> Result<PathBuf, CodexConfigError> {
+    let normalized = lexical_normalize(path);
+    directory_metadata(&normalized)?;
+    std::fs::canonicalize(normalized).map_err(|_| CodexConfigError::Invalid)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -418,8 +456,8 @@ struct ProjectDiscovery {
     repository_root: Option<PathBuf>,
 }
 
-fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, CodexConfigError> {
-    let bytes = read_regular(pointer)?.ok_or(CodexConfigError::Invalid)?;
+fn gitdir_pointer_value(path: &Path, base: &Path) -> Result<PathBuf, CodexConfigError> {
+    let bytes = read_regular_no_follow(path)?.ok_or(CodexConfigError::Invalid)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| CodexConfigError::Invalid)?;
     let mut lines = text.lines();
     let Some(rest) = lines
@@ -430,23 +468,33 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     else {
         return Err(CodexConfigError::Invalid);
     };
-    let raw = PathBuf::from(rest);
-    let gitdir = if raw.is_absolute() {
-        raw
-    } else {
-        marker_dir.join(raw)
-    };
-    let gitdir = std::fs::canonicalize(gitdir).map_err(|_| CodexConfigError::Invalid)?;
-    let backlink_path = gitdir.join("gitdir");
-    let commondir_path = gitdir.join("commondir");
-    if !gitdir.join("HEAD").is_file() || !backlink_path.is_file() || !commondir_path.is_file() {
+    if rest.contains('\0') {
         return Err(CodexConfigError::Invalid);
     }
+    let raw = PathBuf::from(rest);
+    Ok(if raw.is_absolute() {
+        raw
+    } else {
+        base.join(raw)
+    })
+}
+
+fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, CodexConfigError> {
+    regular_metadata(pointer)?;
+    let gitdir = gitdir_pointer_value(pointer, marker_dir)?;
+    let gitdir = canonicalize_directory_rejecting_leaf_symlink(&gitdir)?;
+    let head_path = gitdir.join("HEAD");
+    let backlink_path = gitdir.join("gitdir");
+    let commondir_path = gitdir.join("commondir");
+    read_regular_no_follow(&head_path)?.ok_or(CodexConfigError::Invalid)?;
+    regular_metadata(&backlink_path)?;
+    regular_metadata(&commondir_path)?;
 
     // A linked worktree is registered only when its metadata points back at the
     // exact checkout marker being inspected. Without that backlink, copied or
     // foreign worktree metadata must not borrow the main checkout's trust.
-    let backlink_bytes = read_regular(&backlink_path)?.ok_or(CodexConfigError::Invalid)?;
+    let backlink_bytes =
+        read_regular_no_follow(&backlink_path)?.ok_or(CodexConfigError::Invalid)?;
     let backlink_text =
         std::str::from_utf8(&backlink_bytes).map_err(|_| CodexConfigError::Invalid)?;
     let backlink_value = backlink_text.trim();
@@ -462,11 +510,7 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     if backlink.file_name().and_then(|name| name.to_str()) != Some(".git") {
         return Err(CodexConfigError::Invalid);
     }
-    let backlink_metadata =
-        std::fs::symlink_metadata(&backlink).map_err(|_| CodexConfigError::Invalid)?;
-    if backlink_metadata.file_type().is_symlink() || !backlink_metadata.file_type().is_file() {
-        return Err(CodexConfigError::Invalid);
-    }
+    regular_metadata(&backlink)?;
     let registered_checkout = backlink.parent().ok_or(CodexConfigError::Invalid)?;
     let registered_checkout =
         std::fs::canonicalize(registered_checkout).map_err(|_| CodexConfigError::Invalid)?;
@@ -476,7 +520,7 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
         return Err(CodexConfigError::Invalid);
     }
 
-    let common_bytes = read_regular(&commondir_path)?.ok_or(CodexConfigError::Invalid)?;
+    let common_bytes = read_regular_no_follow(&commondir_path)?.ok_or(CodexConfigError::Invalid)?;
     let common_text = std::str::from_utf8(&common_bytes).map_err(|_| CodexConfigError::Invalid)?;
     let common_value = common_text.trim();
     if common_value.is_empty() || common_value.contains('\0') {
@@ -488,17 +532,36 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     } else {
         gitdir.join(raw)
     };
-    let common = std::fs::canonicalize(common).map_err(|_| CodexConfigError::Invalid)?;
-    if !common.join("HEAD").is_file()
-        || common.file_name().and_then(|name| name.to_str()) != Some(".git")
+    let common = canonicalize_directory_rejecting_leaf_symlink(&common)?;
+    read_regular_no_follow(&common.join("HEAD"))?.ok_or(CodexConfigError::Invalid)?;
+    if common.file_name().and_then(|name| name.to_str()) != Some(".git")
         || gitdir.parent() != Some(common.join("worktrees").as_path())
     {
         return Err(CodexConfigError::Invalid);
     }
-    common
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or(CodexConfigError::Invalid)
+    let main_root = common.parent().ok_or(CodexConfigError::Invalid)?;
+    let main_marker = main_root.join(".git");
+    let main_metadata =
+        std::fs::symlink_metadata(&main_marker).map_err(|_| CodexConfigError::Invalid)?;
+    if main_metadata.file_type().is_symlink() {
+        return Err(CodexConfigError::Invalid);
+    }
+    if main_metadata.file_type().is_dir() {
+        let main_git_dir =
+            std::fs::canonicalize(&main_marker).map_err(|_| CodexConfigError::Invalid)?;
+        if main_git_dir != common {
+            return Err(CodexConfigError::Invalid);
+        }
+    } else if main_metadata.file_type().is_file() {
+        let main_git_dir = gitdir_pointer_value(&main_marker, main_root)?;
+        let main_git_dir = canonicalize_directory_rejecting_leaf_symlink(&main_git_dir)?;
+        if main_git_dir != common {
+            return Err(CodexConfigError::Invalid);
+        }
+    } else {
+        return Err(CodexConfigError::Invalid);
+    }
+    Ok(main_root.to_path_buf())
 }
 
 fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {

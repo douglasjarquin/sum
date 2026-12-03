@@ -2754,3 +2754,323 @@ fn cli_previous_base_decision_without_permission_evidence_is_accepted() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+fn without_option(mut args: Vec<String>, flag: &str) -> Vec<String> {
+    let index = args.iter().position(|arg| arg == flag).unwrap();
+    args.drain(index..index + 2).for_each(drop);
+    args
+}
+
+fn replace_option(mut args: Vec<String>, flag: &str, value: String) -> Vec<String> {
+    let index = args.iter().position(|arg| arg == flag).unwrap();
+    args[index + 1] = value;
+    args
+}
+
+fn fresh_account_script(account: &str) -> String {
+    format!(
+        r#"observed=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
+printf '%s\n' "{{\"schema_version\":\"v1\",\"provider\":\"${{2}}\",\"profile\":\"default\",\"account\":{{\"last_observed\":\"{account}\",\"binding\":\"verified\"}},\"source\":{{\"kind\":\"test\",\"name\":\"test\"}},\"observed_at\":\"${{observed}}\",\"freshness\":\"fresh\",\"outcome\":\"complete\",\"windows\":[]}}"
+"#
+    )
+}
+
+#[test]
+fn cli_fixed_omitted_machine_refreshes_instead_of_reusing_capture() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (base, _) = exact_cli_args(&lab, true);
+    let base = without_option(base, "--machine");
+    let captured = capture_file(&lab, "captured.json", "devin", "account:test");
+    let (bin, count) = counting_remainder(&lab, &fresh_account_script("account:other"));
+    let output = run_cli(
+        base,
+        &[
+            "--remainder-file".into(),
+            captured.to_string_lossy().into_owned(),
+            "--remainder-live".into(),
+            "devin".into(),
+            "--remainder-bin".into(),
+            bin.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn cli_fixed_omitted_machine_live_only_can_authorize() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (base, _) = exact_cli_args(&lab, true);
+    let base = without_option(base, "--machine");
+    let (bin, count) = counting_remainder(&lab, &fresh_account_script("account:test"));
+    let output = run_cli(
+        base,
+        &[
+            "--remainder-live".into(),
+            "devin".into(),
+            "--remainder-bin".into(),
+            bin.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn cli_fixed_nonaccount_failures_never_invoke_live_collection() {
+    for argv_mismatch in [true, false] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (mut base, _) = exact_cli_args(&lab, true);
+        if argv_mismatch {
+            fs::write(
+                lab.root.join("helpers.json"),
+                r#"{"build":{"template":"devin-dangerous","argv":["/definitely/wrong"]}}"#,
+            )
+            .unwrap();
+        } else {
+            base.push("--require-technical-boundary".into());
+            base.push("read-only-fs".into());
+        }
+        let (bin, count) = counting_remainder(&lab, "exit 0\n");
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "argv_mismatch={argv_mismatch}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(!count.exists(), "argv_mismatch={argv_mismatch}");
+    }
+}
+
+#[test]
+fn cli_static_launch_directory_binding_is_checked_before_live_collection() {
+    for fixed in [false, true] {
+        for nonexistent in [true, false] {
+            let lab = Lab::new();
+            lab.inventory();
+            let (mut base, _) = exact_cli_args(&lab, fixed);
+            base = without_option(base, "--account-evidence");
+            let cwd = if nonexistent {
+                lab.root.join("missing-cwd")
+            } else {
+                let wrong = lab.root.join("wrong-cwd");
+                fs::create_dir_all(&wrong).unwrap();
+                wrong
+            };
+            base = replace_option(base, "--launch-cwd", cwd.to_string_lossy().into_owned());
+            let (bin, count) = counting_remainder(&lab, "exit 0\n");
+            let output = run_cli(
+                base,
+                &[
+                    "--remainder-live".into(),
+                    "devin".into(),
+                    "--remainder-bin".into(),
+                    bin.to_string_lossy().into_owned(),
+                ],
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "fixed={fixed} nonexistent={nonexistent}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!count.exists(), "fixed={fixed} nonexistent={nonexistent}");
+        }
+    }
+}
+
+#[test]
+fn cli_live_partial_without_verified_account_poisons_prior_capture() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (base, _) = exact_cli_args(&lab, fixed);
+        let captured = capture_file(&lab, "captured.json", "devin", "account:test");
+        let body = r#"printf '%s\n' '{"schema_version":"v2","outcome":"partial","observations":[],"observation_metadata":[],"diagnostics":[{"category":"quota_collection_failure","origin":"producer","scope":"collection","provider":"devin","profile":"default","message":"partial collection failed"}]}'
+"#;
+        let (bin, count) = counting_remainder(&lab, body);
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-file".into(),
+                captured.to_string_lossy().into_owned(),
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "fixed={fixed}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 1);
+    }
+}
+
+#[test]
+fn cli_legacy_unavailable_fallback_poisons_prior_capture() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (base, _) = exact_cli_args(&lab, fixed);
+        let captured = capture_file(&lab, "captured.json", "devin", "account:test");
+        let body = r#"case " $* " in
+*" json-v2 "*)
+    echo 'unsupported format "json-v2"' >&2
+    exit 2
+    ;;
+esac
+printf '%s\n' '{"schema_version":"v1","provider":"devin","profile":"default","account":{"last_observed":"","binding":"unknown"},"source":{"kind":"test","name":"test"},"observed_at":"2020-01-01T00:00:00Z","freshness":"fresh","outcome":"unavailable","windows":[]}'
+"#;
+        let (bin, count) = counting_remainder(&lab, body);
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-file".into(),
+                captured.to_string_lossy().into_owned(),
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "fixed={fixed}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(count.exists(), "fixed={fixed}");
+    }
+}
+
+#[test]
+fn cli_fixed_without_applicable_grant_skips_missing_optional_capture() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (base, policy_path) = exact_cli_args(&lab, true);
+    let mut policy: Value = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+    policy.as_object_mut().unwrap().remove("task_grants");
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let output = run_cli(
+        base,
+        &[
+            "--remainder-file".into(),
+            lab.root
+                .join("nonexistent-capture.json")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn codex_symlinked_worktree_registration_metadata_never_inherits_trust() {
+    for mutation in 0..3 {
+        let lab = Lab::new();
+        lab.inventory();
+        let main = lab.root.join("real-main");
+        let linked = lab.root.join("real-linked");
+        fs::create_dir_all(&main).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&main)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .args(["worktree", "add", "--quiet", "-b", "wt"])
+            .arg(&linked)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+        let raw_gitdir = pointer.strip_prefix("gitdir:").unwrap().trim();
+        let gitdir = PathBuf::from(raw_gitdir);
+        match mutation {
+            0 => {
+                let alias = lab.root.join("worktree-admin-alias");
+                std::os::unix::fs::symlink(&gitdir, &alias).unwrap();
+                fs::write(
+                    linked.join(".git"),
+                    format!("gitdir: {}\n", alias.display()),
+                )
+                .unwrap();
+            }
+            1 => {
+                fs::rename(gitdir.join("gitdir"), gitdir.join("gitdir-real")).unwrap();
+                std::os::unix::fs::symlink(gitdir.join("gitdir-real"), gitdir.join("gitdir"))
+                    .unwrap();
+            }
+            _ => {
+                fs::rename(gitdir.join("commondir"), gitdir.join("commondir-real")).unwrap();
+                std::os::unix::fs::symlink(gitdir.join("commondir-real"), gitdir.join("commondir"))
+                    .unwrap();
+            }
+        }
+        write_layer_config(&linked);
+        let home = write_codex_home(&lab, Some(&trusted_project_base(&main)));
+        inherited_codex(&lab, &home);
+        let facts = inspect_at(&lab, "codex-inherited", &linked);
+        assert_eq!(
+            facts.permission_posture,
+            PermissionPosture::Unknown,
+            "mutation={mutation}: {}",
+            facts.effective_permission
+        );
+    }
+}

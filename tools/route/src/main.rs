@@ -201,19 +201,23 @@ fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
     read_io(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn explicit_pin_consumes_remainder(request: &Request, policy: &Policy) -> bool {
-    let Some(pin) = request.pin.as_deref() else {
-        return false;
-    };
+fn exact_grant_consumes_remainder(request: &Request, policy: &Policy, template: &str) -> bool {
     let Some(task_id) = request.task_id.as_deref() else {
         return false;
     };
     policy.task_grants.values().any(|grant| {
         grant.task_id == task_id
             && grant.role == request.role
-            && grant.template == pin
+            && grant.template == template
             && grant.account_ref.is_some()
     })
+}
+
+fn explicit_pin_consumes_remainder(request: &Request, policy: &Policy) -> bool {
+    request
+        .pin
+        .as_deref()
+        .is_some_and(|pin| exact_grant_consumes_remainder(request, policy, pin))
 }
 
 fn local_machine() -> Option<String> {
@@ -258,6 +262,11 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
             serde_json::to_string_pretty(&facts).expect("facts serialize")
         );
         return Ok(ExitCode::SUCCESS);
+    }
+
+    let inspected_machine = local_machine();
+    if args.request.machine.is_none() {
+        args.request.machine = inspected_machine.clone();
     }
 
     // Lower-priority automatic inputs are read only when automatic selection is
@@ -340,11 +349,21 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
         ),
         None => None,
     };
-    let inspected_machine = local_machine();
     let pin_needs_remainder = policy
         .as_ref()
         .is_some_and(|(policy, _)| explicit_pin_consumes_remainder(&args.request, policy));
-    let skip_remainder_files = args.request.pin.is_some() && !pin_needs_remainder;
+    let fixed_needs_remainder = fixed_helper
+        && policy.as_ref().is_some_and(|(policy, _)| {
+            helpers
+                .as_ref()
+                .and_then(|helpers| helpers.get(&args.request.role))
+                .and_then(|entry| entry.template.as_deref())
+                .is_some_and(|template| {
+                    exact_grant_consumes_remainder(&args.request, policy, template)
+                })
+        });
+    let skip_remainder_files = (args.request.pin.is_some() && !pin_needs_remainder)
+        || (fixed_helper && !fixed_needs_remainder);
     let mut remainder_sets = Vec::new();
     if !skip_remainder_files {
         for path in &args.remainder_files {

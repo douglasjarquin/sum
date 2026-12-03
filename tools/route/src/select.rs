@@ -461,7 +461,13 @@ fn static_account_context_valid(
     let Some(reference) = grant.account_ref.as_ref() else {
         return true;
     };
-    if request.launch_cwd.is_none() {
+    let Some(launch_cwd) = request.launch_cwd.as_deref() else {
+        return false;
+    };
+    let Ok(canonical_cwd) = std::fs::canonicalize(launch_cwd) else {
+        return false;
+    };
+    if !canonical_cwd.is_dir() || !valid_account_attestation(reference, facts, request) {
         return false;
     }
     request.account_evidence.iter().all(|evidence| {
@@ -509,6 +515,31 @@ pub fn fixed_live_collectible(
     };
     let grants = task_grants(policy, request);
     if grants.is_empty() {
+        return false;
+    }
+    if !launch_problems(facts).is_empty() {
+        return false;
+    }
+    if let Some(entry) = inputs
+        .helpers
+        .and_then(|helpers| helpers.get(&request.role))
+        && entry.template.as_deref() == Some(template)
+        && let Some(argv) = entry.argv.as_deref()
+    {
+        let Ok(template_file) = template::load(inputs.templates_dir, template) else {
+            return false;
+        };
+        if template::split_command(&template_file.frontmatter["command"]).unwrap_or_default()
+            != argv
+        {
+            return false;
+        }
+    }
+    if request
+        .technical_boundaries
+        .iter()
+        .any(|boundary| boundary_problem(facts, boundary).is_some())
+    {
         return false;
     }
     let problems = fixed_template_problems(request, inputs, Source::HelpersPin, template, facts);
