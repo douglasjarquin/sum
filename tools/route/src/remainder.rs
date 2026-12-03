@@ -775,7 +775,10 @@ fn credential_path_key(key: &str) -> bool {
     )
 }
 
-fn credential_paths_absolute(provider: &str, credential_env: &[(String, Option<String>)]) -> bool {
+pub fn credential_paths_absolute(
+    provider: &str,
+    credential_env: &[(String, Option<String>)],
+) -> bool {
     credential_env
         .iter()
         .filter(|(key, _)| credential_selector(provider, key) && credential_path_key(key))
@@ -1140,6 +1143,10 @@ pub struct AllowanceAssessment {
     pub pace: Option<String>,
     pub pace_reserve_percent_points: Option<f64>,
     pub reserve_blocked: bool,
+    /// A zero reading from a still-current included window, retained even when
+    /// a linked sibling makes the aggregate collection assessment stale.
+    #[serde(default)]
+    pub current_zero: bool,
     pub applicability: String,
     pub metadata_keys: Vec<String>,
     pub availability_control_keys: Vec<String>,
@@ -1273,21 +1280,23 @@ pub fn assess_at(
         .iter()
         .map(|window| safe_window_id(&window.id))
         .collect();
-    let chosen = choose_constraint(&windows);
-    if matches!(
+    let usable_collection = matches!(
         status,
         AllowanceStatus::Fresh | AllowanceStatus::FreshHistoricalBinding | AllowanceStatus::Partial
-    ) && windows.iter().any(|window| {
-        window
-            .limits
+    );
+    if usable_collection
+        && windows
             .iter()
-            .filter(|limit| limit.field == "remaining")
-            .filter_map(|limit| limit.reset_at.as_deref())
-            .filter_map(parse_time)
-            .any(|reset| reset <= now)
-    }) {
+            .any(|window| window_reset_expired(window, now))
+    {
         status = AllowanceStatus::Stale;
     }
+    // A reset-expired window is unknown for value selection in otherwise
+    // current evidence. Globally stale snapshots still report their captured
+    // values, but ranking and admission do not treat those values as usable.
+    let include_expired = !usable_collection;
+    let chosen = choose_constraint(&windows, now, include_expired)
+        .or_else(|| choose_constraint(&windows, now, true));
     let (unit, remaining, reset_at, pace, pace_reserve) = match chosen {
         Some((window, limit, value)) => {
             let pace_value = window.pace.as_ref();
@@ -1302,7 +1311,7 @@ pub fn assess_at(
             (
                 Some(window.unit.clone()).filter(|unit| !unit.is_empty()),
                 value,
-                limit.reset_at.clone(),
+                resolved_reset_at(window).or_else(|| limit.reset_at.clone()),
                 pace_status.map(str::to_string),
                 pace_status.and_then(|_| {
                     pace_value
@@ -1314,23 +1323,18 @@ pub fn assess_at(
         }
         None => (None, None, None, None, None),
     };
-    let mut value = constraint_value(&windows, remaining);
+    let mut value = constraint_value(&windows, remaining, now, include_expired);
     if unresolved_constraints && value != AllowanceValue::Zero {
         value = AllowanceValue::Unknown;
     }
     let mut reserve_blocked = false;
-    if matches!(
-        status,
-        AllowanceStatus::Fresh | AllowanceStatus::FreshHistoricalBinding | AllowanceStatus::Partial
-    ) && let Some(policy) = policy
-    {
+    if usable_collection && let Some(policy) = policy {
         for window in &windows {
-            let Some(amount) = window
-                .limits
-                .iter()
-                .find(|limit| {
-                    limit.field == "remaining" && matches!(limit.state.as_str(), "defined" | "zero")
-                })
+            if !include_expired && window_reset_expired(window, now) {
+                continue;
+            }
+            let Some(amount) = consistent_remaining_reading(window)
+                .filter(|limit| matches!(limit.state.as_str(), "defined" | "zero"))
                 .and_then(|limit| limit.amount.as_ref())
                 .and_then(Number::as_f64)
                 .filter(|amount| amount.is_finite())
@@ -1351,6 +1355,14 @@ pub fn assess_at(
             }
         }
     }
+    let current_zero = usable_collection
+        && windows.iter().any(|window| {
+            !window_reset_expired(window, now)
+                && consistent_remaining_reading(window).is_some_and(|limit| {
+                    limit.state == "zero"
+                        || limit.amount.as_ref().and_then(Number::as_f64) == Some(0.0)
+                })
+        });
     let mut metadata_keys = BTreeSet::new();
     for window in &windows {
         if metadata_for_window(observation, window).is_some() {
@@ -1425,6 +1437,7 @@ pub fn assess_at(
     assessment.pace = pace.as_deref().map(safe_pace).map(str::to_string);
     assessment.pace_reserve_percent_points = pace_reserve;
     assessment.reserve_blocked = reserve_blocked;
+    assessment.current_zero = current_zero;
     assessment.metadata_keys = metadata_keys.into_iter().collect();
     assessment.availability_control_keys = availability_control_keys;
     assessment.applicability = if !context_ok {
@@ -1516,6 +1529,7 @@ fn absent_assessment(
         pace: None,
         pace_reserve_percent_points: None,
         reserve_blocked: false,
+        current_zero: false,
         applicability: "none".into(),
         metadata_keys: Vec::new(),
         availability_control_keys: Vec::new(),
@@ -1578,6 +1592,62 @@ struct ConstraintWindows<'a> {
     unresolved: bool,
 }
 
+fn spend_token(value: &str) -> bool {
+    value
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            matches!(
+                token,
+                "metered"
+                    | "paid"
+                    | "prepaid"
+                    | "credit"
+                    | "credits"
+                    | "overage"
+                    | "spend"
+                    | "balance"
+            )
+        })
+}
+
+fn spend_class_id(provider: &str, id: &str) -> bool {
+    // Codex's `metered_feature` rate-limit windows are restrictions, not spend;
+    // an explicit execution meter remains spend-class evidence.
+    (spend_token(id) && !(provider == "codex" && id.contains("metered_feature")))
+        || id.contains("metered_execution")
+}
+
+fn positive_included_evidence(metadata: &WindowMetadata) -> bool {
+    metadata.category == "quota"
+        || (metadata.applicability.execution == "true"
+            && matches!(
+                metadata.applicability.kind.as_str(),
+                "account" | "product" | "feature"
+            ))
+}
+
+enum LinkedClass {
+    Included,
+    Spend,
+    Ambiguous,
+}
+
+fn linked_class(observation: &Observation, window: &Window) -> LinkedClass {
+    let shared_grok_credits =
+        observation.provider == "grok" && window.id == "credits" && window.unit == "percent";
+    if is_paid_window(observation, window)
+        || (!shared_grok_credits && spend_class_id(&observation.provider, &window.id))
+    {
+        return LinkedClass::Spend;
+    }
+    if metadata_for_window(observation, window).is_some_and(positive_included_evidence) {
+        LinkedClass::Included
+    } else {
+        LinkedClass::Ambiguous
+    }
+}
+
 fn included_constraint_windows<'a>(
     observation: &'a Observation,
     policy: Option<&AllowancePolicy>,
@@ -1609,8 +1679,14 @@ fn included_constraint_windows<'a>(
                 .jointly_limits
                 .iter()
                 .any(|other| linked.contains(other.as_str()));
-            if reverse_linked && !linked.contains(id) && !is_paid_window(observation, window) {
-                linked.insert(id);
+            if reverse_linked && !linked.contains(id) {
+                match linked_class(observation, window) {
+                    LinkedClass::Included => {
+                        linked.insert(id);
+                    }
+                    LinkedClass::Spend => {}
+                    LinkedClass::Ambiguous => unresolved = true,
+                }
             }
             if !linked.contains(id) {
                 continue;
@@ -1627,8 +1703,12 @@ fn included_constraint_windows<'a>(
                     unresolved = true;
                     continue;
                 };
-                if !is_paid_window(observation, target) {
-                    linked.insert(target.id.as_str());
+                match linked_class(observation, target) {
+                    LinkedClass::Included => {
+                        linked.insert(target.id.as_str());
+                    }
+                    LinkedClass::Spend => {}
+                    LinkedClass::Ambiguous => unresolved = true,
                 }
             }
         }
@@ -1647,41 +1727,81 @@ fn included_constraint_windows<'a>(
     }
 }
 
-fn constraint_value(windows: &[&Window], remaining: Option<f64>) -> AllowanceValue {
-    let remaining_limits: Vec<_> = windows
+fn consistent_remaining_reading(window: &Window) -> Option<&Limit> {
+    let mut readings = window
+        .limits
         .iter()
-        .filter_map(|window| {
-            window
-                .limits
-                .iter()
-                .find(|limit| limit.field == "remaining")
-                .map(|limit| (window, limit))
+        .filter(|limit| limit.field == "remaining");
+    let first = readings.next()?;
+    let first_amount = first.amount.as_ref().and_then(Number::as_f64);
+    readings
+        .all(|limit| {
+            limit.state == first.state
+                && limit.amount.as_ref().and_then(Number::as_f64) == first_amount
         })
-        .collect();
-    if remaining_limits.is_empty() || remaining_limits.len() != windows.len() {
-        return AllowanceValue::Unknown;
+        .then_some(first)
+}
+
+fn resolved_reset_at(window: &Window) -> Option<String> {
+    window
+        .limits
+        .iter()
+        .filter(|limit| matches!(limit.field.as_str(), "remaining" | "reset"))
+        .filter_map(|limit| limit.reset_at.as_deref())
+        .filter_map(|reset| {
+            parse_time(reset).map(|seconds| (seconds, fractional_nanos(reset).unwrap_or(0), reset))
+        })
+        .min_by_key(|(seconds, nanos, _)| (*seconds, *nanos))
+        .map(|(_, _, reset)| reset.to_string())
+}
+
+fn window_reset_expired(window: &Window, now: i64) -> bool {
+    resolved_reset_at(window)
+        .as_deref()
+        .and_then(parse_time)
+        .is_some_and(|reset| reset <= now)
+}
+
+fn constraint_value(
+    windows: &[&Window],
+    remaining: Option<f64>,
+    now: i64,
+    include_expired: bool,
+) -> AllowanceValue {
+    let mut readings = Vec::new();
+    let mut incomplete = false;
+    for window in windows {
+        if !include_expired && window_reset_expired(window, now) {
+            incomplete = true;
+            continue;
+        }
+        if let Some(limit) = consistent_remaining_reading(window) {
+            readings.push(limit);
+        } else {
+            incomplete = true;
+        }
     }
-    if remaining_limits.iter().any(|(_, limit)| {
+    // Exhaustion is monotonic within a current window: do not let a missing or
+    // contradictory sibling reading erase a demonstrated zero.
+    if readings.iter().any(|limit| {
         limit.state == "zero" || limit.amount.as_ref().and_then(Number::as_f64) == Some(0.0)
     }) {
         return AllowanceValue::Zero;
     }
-    if remaining_limits
-        .iter()
-        .all(|(_, limit)| limit.state == "not_applicable")
-    {
+    if incomplete || readings.len() != windows.len() {
+        return AllowanceValue::Unknown;
+    }
+    if readings.iter().all(|limit| limit.state == "not_applicable") {
         return AllowanceValue::NotApplicable;
     }
-    if remaining_limits
-        .iter()
-        .any(|(_, limit)| limit.state == "unlimited")
-        && remaining_limits
+    if readings.iter().any(|limit| limit.state == "unlimited")
+        && readings
             .iter()
-            .all(|(_, limit)| matches!(limit.state.as_str(), "unlimited" | "not_applicable"))
+            .all(|limit| matches!(limit.state.as_str(), "unlimited" | "not_applicable"))
     {
         return AllowanceValue::Unlimited;
     }
-    if remaining_limits.iter().any(|(_, limit)| {
+    if readings.iter().any(|limit| {
         limit.state == "unknown"
             || (matches!(limit.state.as_str(), "defined" | "zero")
                 && limit.amount.as_ref().and_then(Number::as_f64).is_none())
@@ -1695,14 +1815,17 @@ fn constraint_value(windows: &[&Window], remaining: Option<f64>) -> AllowanceVal
     }
 }
 
-fn choose_constraint<'a>(windows: &[&'a Window]) -> Option<(&'a Window, &'a Limit, Option<f64>)> {
+fn choose_constraint<'a>(
+    windows: &[&'a Window],
+    now: i64,
+    include_expired: bool,
+) -> Option<(&'a Window, &'a Limit, Option<f64>)> {
     let mut states = Vec::new();
     for window in windows {
-        if let Some(limit) = window
-            .limits
-            .iter()
-            .find(|limit| limit.field == "remaining")
-        {
+        if !include_expired && window_reset_expired(window, now) {
+            continue;
+        }
+        if let Some(limit) = consistent_remaining_reading(window) {
             states.push((*window, limit));
         }
     }
@@ -1729,11 +1852,10 @@ fn choose_constraint<'a>(windows: &[&'a Window]) -> Option<(&'a Window, &'a Limi
         .map(|(window, limit, amount)| (window, limit, Some(amount)))
         .or_else(|| {
             windows.iter().find_map(|window| {
-                window
-                    .limits
-                    .iter()
-                    .find(|limit| limit.field == "remaining")
-                    .map(|limit| (*window, limit, None))
+                if !include_expired && window_reset_expired(window, now) {
+                    return None;
+                }
+                consistent_remaining_reading(window).map(|limit| (*window, limit, None))
             })
         })
 }
@@ -1806,14 +1928,16 @@ fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>,
         if window.scope == "account" {
             identities.insert("account-windows".to_string());
         } else {
-            let identity = metadata_for_window(observation, window)
+            identities.insert(format!(
+                "window:{}:{}:{}",
+                window.scope, window.id, window.unit
+            ));
+            if let Some(id) = metadata_for_window(observation, window)
                 .filter(|metadata| metadata.pool.status == "established")
                 .and_then(|metadata| metadata.pool.id.as_deref())
-                .map(|id| format!("pool:{id}"))
-                .unwrap_or_else(|| {
-                    format!("window:{}:{}:{}", window.scope, window.id, window.unit)
-                });
-            identities.insert(identity);
+            {
+                identities.insert(format!("pool:{id}"));
+            }
         }
     }
     let mut primary = None;
@@ -1897,7 +2021,10 @@ fn is_paid_window(observation: &Observation, window: &Window) -> bool {
             return true;
         }
         let id = window.id.to_ascii_lowercase();
-        if id.contains("prepaid") || id.contains("paid") {
+        if id.contains("prepaid")
+            || id.contains("paid")
+            || spend_class_id(&observation.provider, &id)
+        {
             return true;
         }
         let Some(metadata) = metadata_for_window(observation, window) else {
@@ -1919,14 +2046,17 @@ fn is_paid_window(observation: &Observation, window: &Window) -> bool {
                 lower.contains("credit")
                     || lower.contains("paid")
                     || lower.contains("metered")
+                    || lower.contains("prepaid")
+                    || lower.contains("overage")
                     || lower.contains("spend")
+                    || lower.contains("balance")
             });
     }
     if window.unit == "credits" {
         return true;
     }
     let id = window.id.to_ascii_lowercase();
-    if id.contains("prepaid") || id.contains("paid") {
+    if id.contains("prepaid") || id.contains("paid") || spend_class_id(&observation.provider, &id) {
         return true;
     }
     let Some(metadata) = metadata_for_window(observation, window) else {
@@ -1961,24 +2091,37 @@ pub fn rank_key(assessment: &AllowanceAssessment) -> (u8, u8, String, String, i6
         AllowanceStatus::Unavailable => 5,
         AllowanceStatus::Zero | AllowanceStatus::Unlimited => 3,
     };
-    let value = match assessment.value {
-        AllowanceValue::Defined => 0,
-        AllowanceValue::Unlimited => 1,
-        AllowanceValue::Unknown | AllowanceValue::NotApplicable => 2,
-        AllowanceValue::Zero => 3,
+    let usable = collection <= 1;
+    let value = if usable {
+        match assessment.value {
+            AllowanceValue::Defined => 0,
+            AllowanceValue::Unlimited => 1,
+            AllowanceValue::Unknown | AllowanceValue::NotApplicable => 2,
+            AllowanceValue::Zero => 3,
+        }
+    } else {
+        2
     };
-    let reset = assessment
-        .reset_at
-        .as_deref()
-        .map(reset_rank_key)
-        .unwrap_or_else(|| "~missing-reset".into());
+    let reset = if usable {
+        assessment
+            .reset_at
+            .as_deref()
+            .map(reset_rank_key)
+            .unwrap_or_else(|| "~missing-reset".into())
+    } else {
+        "~unusable-reset".into()
+    };
     (
         value,
         collection,
         reset,
         assessment.unit.clone().unwrap_or_default(),
-        pace_rank(assessment),
-        inverse_amount(assessment.remaining),
+        if usable { pace_rank(assessment) } else { 0 },
+        if usable {
+            inverse_amount(assessment.remaining)
+        } else {
+            1_000_000_000
+        },
     )
 }
 

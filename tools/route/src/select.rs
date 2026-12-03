@@ -552,6 +552,18 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                     &facts.env_overrides,
                 )
             });
+            let empty = remainder::EvidenceSet::default();
+            let selector_paths_absolute = facts.is_some_and(|facts| {
+                remainder::credential_paths_absolute(&harness, &facts.env_overrides)
+            });
+            // Captured ambient evidence is authorized only for the exact launch
+            // credential selectors. A relative inherited path is unresolved in
+            // the same way for file evidence as it is for live collection.
+            let evidence = if selector_paths_absolute {
+                evidence
+            } else {
+                &empty
+            };
             remainder::assess_for_launch(
                 evidence,
                 &harness,
@@ -564,6 +576,7 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
         let mut effective_quota = observed.quota;
         if let Some(assessment) = &allowance_assessment {
             effective_quota = match (assessment.status, assessment.value) {
+                _ if assessment.current_zero => Quota::Exhausted,
                 (
                     AllowanceStatus::Fresh
                     | AllowanceStatus::FreshHistoricalBinding
@@ -593,6 +606,9 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 reasons.push("allowance-reserve-blocked".into());
             }
             match (assessment.status, assessment.value) {
+                _ if assessment.current_zero && !alternate_spend => {
+                    reasons.push("allowance-zero".into())
+                }
                 (
                     AllowanceStatus::Fresh
                     | AllowanceStatus::FreshHistoricalBinding

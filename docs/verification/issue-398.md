@@ -114,6 +114,10 @@ Automated CLI regression coverage in `tools/route/tests/remainder_repair.rs` cov
 - `cli_reserve_missing_readings_and_spend_links_fail_closed_independently` for reserves before aggregation, missing linked readings, and percentage-shaped spend links.
 - `cli_unestablished_legacy_identity_has_no_pool_key_and_partial_known_outranks_unknown` for unresolved legacy pool identity and usable-known headroom ranking.
 - `cli_unrelated_rejected_format_never_retries_legacy_json` for exact `json-v2` fallback-operand matching.
+- `cli_producer_reset_zero_empty_reserve_metered_ambiguous_and_contradictions_fail_closed` for producer-shaped resets, current zero with an empty or reset-expired linked sibling, reset-expired sibling reserve enforcement, and order-independent contradictory remaining readings.
+- `cli_spend_and_ambiguous_linked_windows_are_not_included_exhaustion` for metered spend-link exclusion and ambiguous linked-window uncertainty.
+- `cli_stale_defined_does_not_outrank_fresh_unknown_and_relative_inherited_selector_fails_closed` for usable-only headroom priority and ambient file-evidence selector validation.
+- `cli_v1_and_v2_product_pool_keys_collide_across_reservation_transition` for canonical-plus-explicit pool-key collision across v1/v2 admission transitions.
 
 ## Local admission coverage
 

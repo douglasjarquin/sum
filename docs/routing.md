@@ -160,7 +160,7 @@ The same frozen inspection set is used for live collection and the final decisio
 Validated `env` assignments and explicit unsets are applied to the child without exposing values in decisions.
 `PROFILE` and the provider credential context are derived independently from the current approved templates for the selected role; the ambient default profile is used only when that role's template uses the default context.
 The credential context digest covers the supported Remainder selectors `CODEX_HOME`, `GROK_HOME`, `GROK_AUTH`, `GROK_AUTH_JSON`, `GROK_AUTH_PATH`, `DEVIN_CREDENTIALS`, `DEVIN_HOME`, `XDG_DATA_HOME`, and `HOME`, including explicit assignments and explicit unsets.
-Path-valued credential selectors must be absolute in both approved wrappers and the inherited collection environment; a relative or empty value is rejected so collection cannot depend on the caller's working directory.
+Path-valued credential selectors must be absolute in both approved wrappers and the inherited environment; a relative or empty value is rejected so neither live collection nor ambient captured file evidence can depend on the caller's working directory.
 The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2, empty stdout, and the producer's exact quoted unsupported-format diagnostic for `"json-v2"` on stderr.
 When exit 1, 2, 3, or 130 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.
 The subprocess is bounded by a ten-second deadline, evidence input is capped at 2 MiB, and stderr is never copied into routing records.
@@ -177,6 +177,7 @@ A producer-controlled `sum_route_collection_context` field in captured JSON is o
 Live collection failure outcomes are scoped to the same provider, profile, and collection-context digest, while untagged file outcomes can apply only to ambient default mappings.
 Ambient default mappings may use untagged captured evidence only because no credential override is part of the approved launch.
 Pool keys are redacted digests over provider plus verified/historical account identity or established source binding and demonstrated account-window or provider-window semantics; template names and template-local operator product labels are not pool identity.
+When v2 metadata also establishes an explicit pool ID, the canonical demonstrated window key and explicit pool key are both emitted so v1 and v2 reservations cannot split the same restriction.
 When neither principal identity is established, `pool_key` and `pool_keys` remain empty rather than fabricating a generic key, so an explicit pool cap fails closed as `pool-key-required`.
 `allowance.pool_key` is the primary compatibility key, while `allowance.pool_keys` is the sorted complete set of demonstrated constrained pools for the route.
 
@@ -184,14 +185,17 @@ Collection/freshness and value state are separate axes.
 Freshness can be fresh, fresh-with-historical-binding, partial, stale, unavailable, or unknown; value can be defined, zero, unlimited, unknown, or not applicable.
 A zero or unlimited reading never overwrites stale or unavailable collection evidence.
 Captured evidence is replayed only while current; observations older than the bounded replay age, future observations, or relevant windows whose reset has passed are stale at decision time.
+Window reset time is resolved from the producer's structured `field: "reset"` limit as well as a reset carried by `field: "remaining"`; distinct reset timestamps use the earliest applicable reset conservatively.
 Producer diagnostics, retry deadlines, availability-control states, provider identifiers, pool metadata, and additive forward-compatible fields are preserved internally without copying raw provider messages or source paths into decisions.
 
 Paid, prepaid, metered, and credit-family windows are excluded before conservative or manual applicability.
 Positive balances, `availability_controls`, Codex Fast hints, and provider identifiers never create spending permission.
 Manual `allowance.windows` is an explicit operator applicability assertion, not a way to reclassify paid windows as included allowance.
-A missing manual or jointly linked constraint, or any present included window without a usable remaining reading, keeps effective allowance unknown.
-A jointly linked paid, prepaid, metered, spend-class, or credit-family window stays on the spend path and never zeroes included allowance, including a paid or metered percentage-shaped Grok window.
-Configured percentage and amount reserves are evaluated independently against every fresh usable applicable same-unit included window before aggregate defined or unknown state is decided.
+A missing manual or jointly linked constraint, any contradictory same-window remaining readings, or any present included window without a usable remaining reading keeps effective allowance unknown.
+A demonstrated zero in a current included window remains exhaustion even when another linked window lacks a reading or has a reset-expired reading.
+A jointly linked paid, prepaid, metered, spend-class, balance, overage, or credit-family window stays on the spend path and never zeroes included allowance, including a paid or metered percentage-shaped Grok window.
+A metadata-free or otherwise ambiguous linked window is unresolved unknown evidence rather than included exhaustion.
+Configured percentage and amount reserves are evaluated independently against every still-current usable applicable same-unit included window before aggregate defined or unknown state is decided, even when a linked sibling window is reset-expired.
 Under headroom ranking, demonstrably usable known included allowance ranks ahead of unknown allowance; collection quality then prefers fresh over partial among otherwise comparable usable readings.
 Finite same-unit included windows are ranked by reset time, positive uniform-pace reserve (unused-at-risk allowance first), and amount only when the eligible candidates are comparable; mixed units fall back to policy preference.
 `quota: "ignore"` always means configured preference order only, including when Remainder evidence exists.

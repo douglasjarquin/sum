@@ -180,7 +180,7 @@ fn grok_shared_credits_percentage_is_included_while_prepaid_balance_is_paid() {
 #[test]
 fn unknown_jointly_limiting_window_preserves_uncertainty() {
     let windows = serde_json::json!([
-        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"daily_remaining","field":"remaining","state":"unknown","reset_at":"2999-01-01T00:00:00Z"}]},
+        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"daily_remaining","field":"remaining","state":"unknown"},{"id":"daily_reset","field":"reset","state":"unknown","reset_at":"2999-01-01T00:00:00Z"}]},
         {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"weekly_remaining","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]}
     ]);
     let set = EvidenceSet::parse(current_observation("devin", windows).as_bytes(), "joint");
@@ -194,7 +194,7 @@ fn unknown_jointly_limiting_window_preserves_uncertainty() {
 fn stale_source_at_and_any_passed_applicable_reset_make_collection_stale() {
     let windows = serde_json::json!([
         {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"daily_remaining","field":"remaining","state":"defined","amount":50,"reset_at":"2999-01-01T00:00:00Z"}]},
-        {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"weekly_remaining","field":"remaining","state":"defined","amount":80,"reset_at":"2000-01-01T00:00:00Z"}]}
+        {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"weekly_remaining","field":"remaining","state":"defined","amount":80},{"id":"weekly_reset","field":"reset","state":"unknown","reset_at":"2000-01-01T00:00:00Z"}]}
     ]);
     let mut value: serde_json::Value =
         serde_json::from_str(&current_observation("devin", windows)).unwrap();
@@ -336,7 +336,7 @@ fn v2_envelope(mut observation: serde_json::Value, metadata_windows: serde_json:
 fn linked_constraint_set_preserves_zero_and_applies_linked_reset() {
     let windows = serde_json::json!([
         {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"w","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]},
-        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"d","field":"remaining","state":"zero","amount":0,"reset_at":"2999-01-01T00:00:00Z"}]},
+        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"d","field":"remaining","state":"zero","amount":0},{"id":"dr","field":"reset","state":"unknown","reset_at":"2999-01-01T00:00:00Z"}]},
         {"id":"hourly","scope":"account","unit":"percent","limits":[{"id":"h","field":"remaining","state":"unknown","reset_at":"2999-01-01T00:00:00Z"}]}
     ]);
     let observation: serde_json::Value =
@@ -362,7 +362,7 @@ fn linked_constraint_set_preserves_zero_and_applies_linked_reset() {
 
     let windows = serde_json::json!([
         {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"w","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]},
-        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"d","field":"remaining","state":"defined","amount":10,"reset_at":"2000-01-01T00:00:00Z"}]},
+        {"id":"daily","scope":"account","unit":"percent","limits":[{"id":"d","field":"remaining","state":"defined","amount":10},{"id":"dr","field":"reset","state":"unknown","reset_at":"2000-01-01T00:00:00Z"}]},
         {"id":"hourly","scope":"account","unit":"percent","limits":[{"id":"h","field":"remaining","state":"defined","amount":20,"reset_at":"2999-01-01T00:00:00Z"}]}
     ]);
     let observation: serde_json::Value =
