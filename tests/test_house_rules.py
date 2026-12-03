@@ -31,29 +31,31 @@ JAVASCRIPT_ACTION = re.compile(
 )
 JAVASCRIPT_WRITE_ACTION = re.compile(r"\bwrite\b[^.]*\bin\s+javascript\b")
 MJS_PROHIBITION_ACTION = re.compile(
-    r"(?:\b(?:do not|don't|never|must not|avoid|forbid|prohibit)\s+"
-    r"(?:add|adding|write|writing|create|creating|introduce|introducing|author|authoring)\b"
-    r"|\bno\s+new\b)"
+    r"(?:\b(?:do not|don't|never|must not)\s+"
+    r"(?:add|write|create|introduce|author)\s+"
+    r"(?:(?:any|new|additional|more|other|hand-written)\s+){0,3}`?\.mjs\b`?"
+    r"|\b(?:avoid|avoids|avoiding|forbid|forbids|forbidding|prohibit|prohibits|prohibiting)\s+"
+    r"(?:adding|writing|creating|introducing|authoring)\s+"
+    r"(?:(?:any|new|additional|more|other|hand-written)\s+){0,3}`?\.mjs\b`?"
+    r"|\bno\s+(?:(?:new|additional|more|other|hand-written)\s+){1,3}`?\.mjs\b`?)"
 )
 MJS_DOUBLE_NEGATION = re.compile(
     r"\b(?:do not|don't|never|must not)\s+(?:prohibit|forbid|ban|bar|block|prevent|disallow|stop|avoid)\b"
 )
 APPROVAL_GATE = re.compile(
-    r"(?:\b(?:obtain|get|seek|secure)\b[^.]*\b(?:approval|authorization|permission)\b"
-    r"|\bask\s+for\b[^.]*\b(?:approval|authorization|permission)\b"
-    r"|\b(?:need|needs|require|requires)\b[^.]*\b(?:approval|authorization|permission)\b"
-    r"|\bmust\s+(?:obtain|get|seek|secure|ask\s+for)\b[^.]*\b(?:approval|authorization|permission)\b"
-    r"|\b(?:approval|authorization|permission)\b[^.]*\b(?:required|necessary|mandatory)\b"
-    r"|\bunless\b[^.]*\b(?:approved|authorized|permitted)\b"
-    r"|\bonly\b[^.]*\b(?:with|after|following)\b[^.]*\b(?:approval|authorization|permission)\b"
-    r"|\bonly\b[^.]*\b(?:approved|authorized|permitted)\b)"
+    r"(?:\b(?:ask|obtain|get|seek|secure|need|needs|require|requires)\b[^.\n]{0,40}\b(?:approval|authorization|permission)\b"
+    r"|\b(?:approval|authorization|permission)\b[^.\n]{0,25}\b(?:before|needed|required|necessary|mandatory)\b"
+    r"|\bunless\b[^.\n]{0,40}\b(?:approved|authorized|permitted)\b"
+    r"|\bonly\b[^.\n]{0,25}\b(?:with|after|following)\b[^.\n]{0,25}\b(?:approval|authorization|permission)\b"
+    r"|\bonly\b[^.\n]{0,25}\b(?:approved|authorized|permitted)\b)"
 )
 APPROVAL_WAIVER = re.compile(
-    r"(?:\b(?:do not|don't|never)\s+(?:need|require|obtain|get|seek|secure)\b[^.]*\b(?:approval|authorization|permission)\b"
-    r"|\b(?:do not|don't|never)\s+ask\s+for\b[^.]*\b(?:approval|authorization|permission)\b"
-    r"|\bno\s+(?:approval|authorization|permission)\s+(?:is\s+)?(?:needed|required|necessary)\b"
-    r"|\b(?:approval|authorization|permission)\s+is\s+(?:not|never)\s+(?:needed|required|necessary)\b"
-    r"|\bmay\s+(?:be\s+)?(?:edit|edited|change|changed|modify|modified)[^.]*\bwithout\s+(?:approval|authorization|permission)\b)"
+    r"(?:\b(?:do not|don't|never)\s+(?:need|require|obtain|get|seek|secure)\b[^.\n]{0,50}\b(?:approval|authorization|permission)\b"
+    r"|\b(?:do not|don't|never)\s+ask\b[^.\n]{0,50}\b(?:approval|authorization|permission)\b"
+    r"|\bno\s+(?:explicit\s+|separate\s+)?(?:approval|authorization|permission)\s+(?:is\s+)?(?:needed|required|necessary)\b"
+    r"|\b(?:explicit\s+|separate\s+)?(?:approval|authorization|permission)\s+is\s+(?:not|never)\s+(?:needed|required|necessary)\b"
+    r"|\bwithout\s+(?:needing|requiring|obtaining|getting|seeking|securing)\s+(?:explicit\s+|separate\s+)?(?:approval|authorization|permission)\b"
+    r"|\bmay\s+(?:be\s+)?(?:edit|edited|change|changed|modify|modified)[^.\n]{0,60}\bwithout\s+(?:explicit\s+|separate\s+)?(?:approval|authorization|permission)\b)"
 )
 WITHOUT_APPROVAL = re.compile(r"\bwithout\s+(?:approval|authorization|permission)\b")
 PROHIBITED_EDIT = re.compile(
@@ -119,13 +121,23 @@ def markdown_indent(line):
     return column
 
 
+def whitespace_columns(text, column=0):
+    for character in text:
+        if character == " ":
+            column += 1
+        elif character == "\t":
+            column += 4 - (column % 4)
+    return column
+
+
 def list_marker(line):
-    return re.match(r"^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)", line)
+    return re.match(r"^([ \t]*)([-+*]|\d{1,9}[.)])([ \t]+)", line)
 
 
 def strip_indented_code_blocks(text):
     output = []
     in_code = False
+    code_threshold = 4
     at_block_start = True
     list_indents = []
     for line in text.splitlines(keepends=True):
@@ -133,7 +145,7 @@ def strip_indented_code_blocks(text):
         blank = not content.strip()
         indent = markdown_indent(content)
         if in_code:
-            if blank or indent >= 4:
+            if blank or indent >= code_threshold:
                 continue
             in_code = False
         if blank:
@@ -142,20 +154,26 @@ def strip_indented_code_blocks(text):
             continue
         marker = list_marker(content)
         if marker:
-            marker_indent = len(marker.group(1))
-            content_indent = marker_indent + len(marker.group(2)) + len(marker.group(3))
+            marker_indent = whitespace_columns(marker.group(1))
             while list_indents and marker_indent < list_indents[-1]:
                 list_indents.pop()
-            if content_indent not in list_indents:
-                list_indents.append(content_indent)
-            output.append(line)
-            at_block_start = False
-            continue
+            container_indent = list_indents[-1] if list_indents else 0
+            nested_in_list = bool(list_indents) and container_indent <= marker_indent < container_indent + 4
+            if marker_indent < 4 or nested_in_list:
+                padding_start = marker_indent + len(marker.group(2))
+                content_indent = whitespace_columns(marker.group(3), padding_start)
+                if content_indent not in list_indents:
+                    list_indents.append(content_indent)
+                output.append(line)
+                at_block_start = False
+                continue
         while list_indents and indent < list_indents[-1]:
             list_indents.pop()
-        in_list = bool(list_indents and indent >= list_indents[-1])
-        if indent >= 4 and at_block_start and not in_list:
+        container_indent = list_indents[-1] if list_indents and indent >= list_indents[-1] else 0
+        block_threshold = container_indent + 4
+        if indent >= block_threshold and at_block_start:
             in_code = True
+            code_threshold = block_threshold
             continue
         output.append(line)
         at_block_start = False
@@ -379,6 +397,11 @@ class HouseRulesTest(unittest.TestCase):
         list_continuation = "- item\n\n    [shown](visible.md)\n"
         self.assertEqual(markdown_link_targets(list_continuation), ["visible.md"])
 
+        list_code = "- Example.\n\n      [hidden](compound-packs/house-rules/development.md)\n"
+        self.assertEqual(markdown_link_targets(list_code), [])
+        list_paragraph = "- Example.\n\n    [shown](visible.md)\n"
+        self.assertEqual(markdown_link_targets(list_paragraph), ["visible.md"])
+
     def test_mise_file_tasks_are_the_command_standard(self):
         text = (ROOT / HOUSE_RULES).read_text()
         self.assertTrue(has_mise_repository_command_standard(text))
@@ -427,6 +450,20 @@ class HouseRulesTest(unittest.TestCase):
             "Do not prohibit adding hand-written `.mjs` files.",
         )
         self.assertFalse(has_handwritten_mjs_prohibition(double_negation))
+
+        conditional_permission = replace_required(
+            DEVELOPMENT_POLICY,
+            "Do not add hand-written `.mjs` files.",
+            "If no new tooling is needed, you may add hand-written `.mjs` files.",
+        )
+        self.assertFalse(has_handwritten_mjs_prohibition(conditional_permission))
+
+        explicit_permission = replace_required(
+            DEVELOPMENT_POLICY,
+            "Do not add hand-written `.mjs` files.",
+            "Contributors are allowed to add hand-written `.mjs` files.",
+        )
+        self.assertFalse(has_handwritten_mjs_prohibition(explicit_permission))
 
     def test_policy_predicates_reject_hidden_requirements(self):
         hidden_command = replace_required(
@@ -477,6 +514,9 @@ class HouseRulesTest(unittest.TestCase):
 
         explicit_gate = WEBSITE_POLICY + "Obtain explicit approval before editing existing `.mjs` files.\n"
         self.assertTrue(has_mjs_edit_approval_gate(explicit_gate))
+
+        approver_gate = WEBSITE_POLICY + "Ask a maintainer for approval before editing existing `.mjs` files.\n"
+        self.assertTrue(has_mjs_edit_approval_gate(approver_gate))
 
         conditional_gate = replace_required(
             WEBSITE_POLICY,
