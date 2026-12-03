@@ -43,6 +43,14 @@ pub struct LaunchFacts {
     pub harness: String,
     /// Names, never values, of environment assignments made by an `env` wrapper.
     pub env_keys: Vec<String>,
+    /// Effective assignments and explicit unsets from a validated `env` wrapper.
+    /// Values remain process-local and are never serialized into decisions.
+    #[serde(skip)]
+    pub env_overrides: Vec<(String, Option<String>)>,
+    /// Harness credential profile selected by the launch argv, when explicit.
+    /// This is operational routing context and is not serialized into decisions.
+    #[serde(skip)]
+    pub credential_profile: Option<String>,
     /// Canonical permission flags found in the argv, or `inherited` when none are present.
     pub permission: String,
     pub no_daemon: bool,
@@ -362,8 +370,10 @@ pub fn inspect_argv(
         env_wrapper: analyzed.wrapper.map(|p| p.to_string_lossy().into_owned()),
         permission: parsed.permission,
         no_daemon: parsed.no_daemon,
+        credential_profile: parsed.credential_profile,
         harness,
         env_keys: analyzed.env_keys,
+        env_overrides: argv_env_overrides(argv, analyzed.program_index),
         submit,
     })
 }
@@ -463,6 +473,42 @@ fn analyze_argv(argv: &[String]) -> Result<ArgvAnalysis, String> {
         }
     }
     Err("env wrapper starts no program".into())
+}
+
+/// Returns the validated `env` wrapper credential environment as effective
+/// assignments (`Some`) and explicit unsets (`None`) in argument order.
+pub fn env_overrides(template: &Template) -> Result<Vec<(String, Option<String>)>, TemplateError> {
+    let malformed = |why: String| TemplateError::Malformed(template.name.clone(), why);
+    let command = template
+        .frontmatter
+        .get("command")
+        .ok_or_else(|| malformed("missing command".into()))?;
+    let argv = split_command(command).map_err(malformed)?;
+    let analyzed = analyze_argv(&argv).map_err(malformed)?;
+    if analyzed.wrapper.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(argv_env_overrides(&argv, analyzed.program_index))
+}
+
+fn argv_env_overrides(argv: &[String], program_index: usize) -> Vec<(String, Option<String>)> {
+    let mut effective: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut i = 1;
+    while i < program_index {
+        let arg = &argv[i];
+        if arg == "-u" {
+            if let Some(key) = argv.get(i + 1) {
+                effective.insert(key.clone(), None);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((key, value)) = arg.split_once('=') {
+            effective.insert(key.to_string(), Some(value.to_string()));
+        }
+        i += 1;
+    }
+    effective.into_iter().collect()
 }
 
 fn resolve(spec: &str, path_var: Option<&str>) -> Result<(Option<PathBuf>, &'static str), String> {
@@ -953,6 +999,7 @@ fn option_identity(name: &str) -> String {
 struct InteractiveArgs {
     permission: String,
     no_daemon: bool,
+    credential_profile: Option<String>,
 }
 
 /// Validates that an argv is a supported interactive harness invocation and
@@ -974,6 +1021,7 @@ fn interactive_args(harness: &str, args: &[String]) -> Result<InteractiveArgs, S
     let mut codex_config_model = None;
     let mut codex_search = false;
     let mut codex_config_web_search = None;
+    let mut credential_profile = None;
     let mut claude_skip_permissions = false;
     let mut claude_permission_mode = None;
     let mut grok_always_approve = false;
@@ -1062,7 +1110,10 @@ fn interactive_args(harness: &str, args: &[String]) -> Result<InteractiveArgs, S
                 }
                 found.push(identity_key.to_string());
             }
-            (OptionEffect::OpaquePermission(label), _) => {
+            (OptionEffect::OpaquePermission(label), value) => {
+                if harness == "codex" && label == "profile" {
+                    credential_profile = value;
+                }
                 found.push(label.to_string());
             }
             (OptionEffect::CodexConfig, Some(value)) => {
@@ -1165,6 +1216,7 @@ fn interactive_args(harness: &str, args: &[String]) -> Result<InteractiveArgs, S
             found.join(",")
         },
         no_daemon,
+        credential_profile,
     })
 }
 
@@ -1367,6 +1419,32 @@ mod tests {
         assert_eq!(facts.permission, "permission-mode=bypassPermissions");
         let json = serde_json::to_string(&facts).unwrap();
         assert!(!json.contains("secret"));
+    }
+
+    #[test]
+    fn credential_paths_in_env_wrappers_are_deferred_to_allowance_binding() {
+        let (_, claude) = fake_program("claude");
+        for key in [
+            "HOME",
+            "XDG_DATA_HOME",
+            "CODEX_HOME",
+            "GROK_HOME",
+            "GROK_AUTH_JSON",
+            "GROK_AUTH_PATH",
+            "DEVIN_CREDENTIALS",
+            "DEVIN_HOME",
+        ] {
+            for value in ["relative/path", "/absolute/path"] {
+                let template = tpl(
+                    &format!(
+                        "'/usr/bin/env' '{key}={value}' '{claude}' '--permission-mode' 'bypassPermissions'"
+                    ),
+                    "",
+                    "",
+                );
+                assert!(inspect(&template).is_ok(), "{key}={value}");
+            }
+        }
     }
 
     #[test]
