@@ -36,8 +36,12 @@ A deferral is recorded in the same row as the decision it concerns:
 - `Deferral occurrence` is a positive integer beginning at `1` for the first active dated deferral.
 - `Presentation state` is exactly `none`, `pending`, `presented`, or `uncertain`.
 - `Presentation evidence` names the ordinary Resume/pass output or durable artifact that confirmed or conflicts with presentation, with each semicolon-separated entry qualified by its occurrence (for example `O1 presented: pass-2026-03-09`).
-  Within a locator, render a literal backslash as `\\`, a literal semicolon as `\;`, a leading or trailing space as `\s`, and a leading or trailing tab as `\t` before applying ordinary table-cell encoding, so artifact paths containing those characters or meaningful boundary whitespace remain lossless.
-  Evidence entries are parsed structurally as occurrence, state, and locator values; unescaped whitespace immediately after the colon or at either end of a serialized entry is entry formatting rather than part of the locator, and reconciliation rewrites parsed entries rather than matching one canonicalized string.
+  Every presentation attempt uses a non-empty locator unique within that occurrence, even when the attempts share one append-only transcript or artifact; use an attempt-specific fragment or offset such as `transcript.txt#attempt-1` and `transcript.txt#attempt-2` rather than reusing bare `transcript.txt`.
+  The writer rejects a new attempt whose locator is already recorded for the same occurrence before changing the row or emitting output; confirming an existing uncertain attempt deliberately reuses that attempt's locator, while a later retry uses a fresh locator.
+  Within a locator, render a literal backslash as `\\`, a literal semicolon as `\;`, a newline as `\n`, a carriage return as `\r`, a tab as `\t`, and a leading or trailing space as `\s`; render other whitespace and control characters as `\uXXXX` or `\UXXXXXXXX` before applying ordinary table-cell encoding, so artifact paths containing those characters, Unicode whitespace, embedded line endings, or meaningful boundary whitespace remain lossless.
+  A literal backslash in the artifact name is escaped before any escape-like text, so literal `\n`, `\s`, `\t`, or `\u00a0` sequences remain literal rather than being unescaped a second time.
+  The writer verifies that parsing the serialized entry recovers the identical occurrence, state, and locator before persisting it, and treats a failed round trip as a write failure.
+  Evidence entries are parsed structurally as occurrence, state, and locator values; only ASCII spaces and tabs immediately after the colon or at either end of a serialized entry are entry formatting rather than part of the locator, never Python-style Unicode whitespace stripping, and reconciliation rewrites parsed entries rather than matching one canonicalized string.
 
 The occurrence identity is the decision ID plus the occurrence integer.
 Changing the revisit date or timezone creates a newly eligible occurrence: increment the integer and reset presentation state to `pending`.
@@ -70,7 +74,7 @@ Calendar-date comparison is the whole rule across DST transitions; do not infer 
 
 Before eligibility, a valid deferral leaves the decision out of immediate attention while the row remains inspectable in the note.
 On or after eligibility, an open decision is surfaced with its underlying question, enough task context to answer it, the original deferral wording, the resolved date, timezone, reason, and any available options or consequences.
-Before emitting that visible reminder, the note owner first records `uncertain` with an occurrence-keyed attempt and evidence locator in the decision row, using the note's atomic replacement rule.
+Before emitting that visible reminder, the note owner first records `uncertain` with an occurrence-keyed attempt and evidence locator that is unique to that attempt in the decision row, using the note's atomic replacement rule.
 After the ordinary output or durable artifact confirms that the exact occurrence became visible, the owner atomically updates the row to `presented` with confirmed occurrence-qualified evidence.
 When visibility or either write is uncertain, the owner preserves `uncertain` instead of upgrading to `presented`.
 After a confirmed presentation, do not repeat that occurrence on later passes or restarts.
@@ -87,7 +91,7 @@ Deferral state does not override those dispositions.
 `pending` means the occurrence has not been confirmed as presented.
 `presented` is used only when the ordinary pass output or another durable artifact confirms that the exact occurrence's question and context were made visible.
 `uncertain` preserves a possible interruption or conflicting evidence between user-visible presentation and the durable write.
-Each `uncertain` attempt must carry occurrence-qualified evidence that names the ordinary output or artifact locator to reconcile.
+Each `uncertain` attempt must carry occurrence-qualified evidence that names the attempt-specific ordinary output or artifact locator to reconcile.
 On restart or the next pass, reconcile the named output or artifact before retrying.
 If it confirms visibility, record `presented` for that occurrence; if it conclusively conflicts with visibility, correct the state to `pending` before retrying; if it remains inconclusive, do not repeat the reminder, keep the open decision in the pending-decision inventory, and report the uncertainty.
 When non-visibility is conclusive, replace that attempt's occurrence-qualified `uncertain` evidence entry with an `absent` entry for the same locator before returning the state to `pending`, so settled history cannot block a later retry.
@@ -98,7 +102,8 @@ Uncertainty is a state to reconcile, not proof of exactly-once delivery.
 Presentation evidence is intentionally ordinary evidence such as a Resume/pass record or transcript path.
 A `presented` state suppresses a due occurrence only when its evidence includes a non-empty entry qualified to that same occurrence; blank or older-occurrence evidence requires reconciliation instead of silent suppression.
 `presented` and `absent` entries qualified to the same occurrence and locator are conflicting evidence.
-When that conflict exists, the evaluator must not treat the `presented` entry as clean confirmation; it must surface a visible `conflicting-evidence` reconciliation item instead of an ordinary duplicate reminder and preserve both entries.
+When that conflict exists for a due open occurrence in `pending`, `uncertain`, or `presented` state, the evaluator checks it before ordinary reminder, uncertainty, or duplicate-suppression behavior.
+It must not treat the `presented` entry as clean confirmation; it must surface a visible `conflicting-evidence` reconciliation item instead of an ordinary duplicate reminder and preserve both entries.
 Entries for distinct locators or occurrences do not conflict with each other, and an ordinary `uncertain` attempt followed by `presented` for the same locator is the expected confirmation history.
 No acknowledgement protocol is required or implied.
 

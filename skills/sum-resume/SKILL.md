@@ -30,7 +30,7 @@ Recover the approved scope through that bounded read before taking action.
 Inspect actual Git branch/worktree/status and candidate content, saved reports, required command output, open questions, actual answers, and whether each answer was applied.
 Evaluate dated decision deferrals in the decision rows using [the decision-deferral contract](../../docs/decision-deferrals.md).
 Keep future deferrals out of immediate attention, surface eligible open decisions with their underlying question, context, original deferral details, and options, suppress only confirmed duplicate presentation of the same occurrence, and preserve uncertain or corrupt presentation state for reconciliation.
-Before surfacing an eligible open decision, atomically record an occurrence-keyed `uncertain` attempt and evidence locator in the task note; after confirmed visible output, atomically update that occurrence to `presented` with the same locator.
+Before surfacing an eligible open decision, atomically record an occurrence-keyed `uncertain` attempt and evidence locator in the task note, with the locator unique to that attempt within the occurrence (for example an attempt fragment in a shared transcript); after confirmed visible output, atomically update that occurrence to `presented` with the same locator.
 When resuming into an `uncertain` occurrence, reconcile that locator before retrying: confirmed visibility upgrades to `presented`, conclusive non-visibility settles that attempt as occurrence-qualified `absent` evidence and returns the occurrence to `pending`, and inconclusive evidence remains visibly uncertain without a repeated reminder.
 A deferral never supplies an answer, application evidence, authority, or completion.
 Preserve all unfinished work.

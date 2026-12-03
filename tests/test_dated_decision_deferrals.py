@@ -1,6 +1,7 @@
 import os
 import re
 import tempfile
+import unicodedata
 import unittest
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
@@ -21,7 +22,7 @@ LEGACY_HEADER = (
     "Question", "Actual answer and source", "Open / answered / applied",
     "Application evidence",
 )
-EVIDENCE_ENTRY = re.compile(r"O([1-9]\d*)\s+(pending|presented|uncertain|absent):\s*(.+)")
+EVIDENCE_ENTRY = re.compile(r"O([1-9]\d*)[ \t]+(pending|presented|uncertain|absent):[ \t]*(.+)")
 
 
 @dataclass(frozen=True)
@@ -313,22 +314,63 @@ def parse_decisions(markdown):
 
 
 def escape_evidence_locator(locator):
-    escaped = str(locator).replace("\\", "\\\\").replace(";", "\\;")
-    return re.sub(
-        r"^[ \t]+|[ \t]+$",
-        lambda match: "".join("\\s" if char == " " else "\\t" for char in match.group(0)),
-        escaped,
-    )
+    text = str(locator)
+    leading_spaces = len(text) - len(text.lstrip(" "))
+    trailing_spaces = len(text) - len(text.rstrip(" "))
+    trailing_start = len(text) - trailing_spaces
+    escaped = []
+    for index, char in enumerate(text):
+        if char == "\\":
+            escaped.append("\\\\")
+        elif char == ";":
+            escaped.append("\\;")
+        elif char == "\n":
+            escaped.append("\\n")
+        elif char == "\r":
+            escaped.append("\\r")
+        elif char == "\t":
+            escaped.append("\\t")
+        elif char == " ":
+            if index < leading_spaces or index >= trailing_start:
+                escaped.append("\\s")
+            else:
+                escaped.append(char)
+        elif char.isspace() or unicodedata.category(char).startswith("C"):
+            codepoint = ord(char)
+            if codepoint <= 0xFFFF:
+                escaped.append(f"\\u{codepoint:04X}")
+            else:
+                escaped.append(f"\\U{codepoint:08X}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
 
 
 def unescape_evidence_locator(value):
-    escapes = {"\\": "\\", ";": ";", "s": " ", "t": "\t"}
+    escapes = {"\\": "\\", ";": ";", "s": " ", "t": "\t", "n": "\n", "r": "\r"}
     recovered = []
     index = 0
     while index < len(value):
-        if value[index] == "\\" and index + 1 < len(value) and value[index + 1] in escapes:
-            recovered.append(escapes[value[index + 1]])
+        if value[index] != "\\" or index + 1 >= len(value):
+            recovered.append(value[index])
+            index += 1
+            continue
+        marker = value[index + 1]
+        if marker in escapes:
+            recovered.append(escapes[marker])
             index += 2
+        elif (marker in {"u", "U"}
+              and re.fullmatch(r"[0-9A-Fa-f]{%d}" % (4 if marker == "u" else 8),
+                               value[index + 2:index + (6 if marker == "u" else 10)])):
+            width = 4 if marker == "u" else 8
+            digits = value[index + 2:index + 2 + width]
+            codepoint = int(digits, 16)
+            if codepoint <= 0x10FFFF:
+                recovered.append(chr(codepoint))
+                index += 2 + width
+            else:
+                recovered.append(value[index])
+                index += 1
         else:
             recovered.append(value[index])
             index += 1
@@ -357,14 +399,14 @@ def split_evidence_text(evidence):
 def parse_evidence_record(evidence):
     items = []
     for raw in split_evidence_text(evidence):
-        text = raw.strip()
+        text = raw.strip(" \t")
         if not text:
             continue
         match = EVIDENCE_ENTRY.fullmatch(text)
         if match:
             items.append(EvidenceEntry(
                 occurrence=int(match.group(1)), state=match.group(2),
-                locator=unescape_evidence_locator(match.group(3).strip())))
+                locator=unescape_evidence_locator(match.group(3).strip(" \t"))))
         else:
             items.append(text)
     return items
@@ -410,9 +452,29 @@ def occurrence_entry(decision, state, locator):
     return f"O{decision.occurrence} {state}: {escape_evidence_locator(locator)}"
 
 
+def validate_evidence_locator_round_trip(decision, locator):
+    rendered = occurrence_entry(decision, "uncertain", locator)
+    expected = EvidenceEntry(decision.occurrence, "uncertain", str(locator))
+    if parse_evidence_record(rendered) != [expected]:
+        raise ValueError("presentation evidence locator does not round-trip losslessly")
+
+
+def validate_new_attempt_locator(decision, locator):
+    normalized = str(locator)
+    recorded = [
+        entry_locator for occurrence, _, entry_locator in evidence_entries(decision)
+        if occurrence == decision.occurrence
+    ]
+    if normalized in recorded:
+        raise ValueError("presentation attempt locator is already recorded for this occurrence")
+    validate_evidence_locator_round_trip(decision, normalized)
+    return normalized
+
+
 def begin_presentation(decision, locator):
     if decision.presentation != "pending" or decision.occurrence < 1:
         raise ValueError("only an active pending occurrence can begin presentation")
+    locator = validate_new_attempt_locator(decision, locator)
     entry = occurrence_entry(decision, "uncertain", locator)
     return replace(decision, presentation="uncertain", evidence=append_evidence(decision.evidence, entry))
 
@@ -515,13 +577,13 @@ def evaluate(decisions, instant):
         local_today = instant.astimezone(zone).date()
         if local_today < revisit:
             result["deferred"].append(decision)
+        elif has_conflicting_presentation_evidence(decision):
+            result["attention"].append((decision, ["conflicting-evidence"]))
         elif decision.presentation == "pending":
             result["reminders"].append(decision)
         elif decision.presentation == "presented":
             if not occurrence_evidence(decision, "presented"):
                 result["attention"].append((decision, ["unconfirmed-current-presentation"]))
-            elif has_conflicting_presentation_evidence(decision):
-                result["attention"].append((decision, ["conflicting-evidence"]))
         elif decision.presentation == "uncertain":
             result["uncertain"].append(decision)
     return result
@@ -629,6 +691,25 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(result["attention"], [(reloaded, ["conflicting-evidence"])])
         self.assertEqual(reloaded.evidence, "O1 presented: same-pass; O1 absent: same-pass")
 
+    def test_conflicting_evidence_fails_closed_in_every_due_presentation_state(self):
+        cases = (
+            ("pending", "O1 presented: shared-pass; O1 absent: shared-pass"),
+            ("uncertain", "O1 uncertain: retry-pass; O1 presented: shared-pass; O1 absent: shared-pass"),
+            ("presented", "O1 presented: shared-pass; O1 absent: shared-pass"),
+        )
+        for state, evidence in cases:
+            with self.subTest(state=state):
+                conflicted = replace(self.decision(), presentation=state, evidence=evidence)
+                with tempfile.TemporaryDirectory() as directory:
+                    note_path = Path(directory) / "task.md"
+                    note_path.write_text(render_decisions_note([conflicted]))
+                    reloaded = parse_decisions(note_path.read_text())[0]
+                result = evaluate([reloaded], at(2026, 3, 9, 5))
+                self.assertEqual(result["reminders"], [])
+                self.assertEqual(result["uncertain"], [])
+                self.assertEqual(result["attention"], [(reloaded, ["conflicting-evidence"])])
+                self.assertEqual(reloaded.evidence, evidence)
+
     def test_distinct_presentation_attempts_do_not_conflict_and_still_suppress_duplicate(self):
         distinct = replace(
             self.decision(),
@@ -719,6 +800,46 @@ class DatedDecisionDeferralTest(unittest.TestCase):
             unresolved = evaluate([recovered], at(2026, 3, 10, 4))
             self.assertEqual(unresolved["reminders"], [recovered])
 
+    def test_shared_transcript_retry_requires_and_uses_attempt_specific_locators(self):
+        first_locator = "transcript.txt#attempt-1"
+        second_locator = "transcript.txt#attempt-2"
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            transcript_path = Path(directory) / "transcript.txt"
+            first = begin_presentation(self.decision(), first_locator)
+            note_path.write_text(render_decisions_note([first]))
+            interrupted_first = parse_decisions(note_path.read_text())[0]
+            settled = reconcile_uncertain(interrupted_first, {first_locator: "absent"})
+            note_path.write_text(render_decisions_note([settled]))
+            settled_reload = parse_decisions(note_path.read_text())[0]
+            before_rejected_retry = note_path.read_text()
+
+            with self.assertRaisesRegex(ValueError, "already recorded"):
+                begin_presentation(settled_reload, first_locator)
+            self.assertEqual(note_path.read_text(), before_rejected_retry)
+            self.assertFalse(transcript_path.exists())
+            self.assertEqual(settled_reload.presentation, "pending")
+            self.assertEqual(occurrence_evidence(settled_reload, "absent"), [first_locator])
+
+            retry = begin_presentation(settled_reload, second_locator)
+            note_path.write_text(render_decisions_note([retry]))
+            interrupted_retry = parse_decisions(note_path.read_text())[0]
+            with transcript_path.open("a") as transcript:
+                transcript.write("Ship the migration?\n")
+            recovered = reconcile_uncertain(interrupted_retry, {second_locator: "visible"})
+            note_path.write_text(render_decisions_note([recovered]))
+            confirmed_reload = parse_decisions(note_path.read_text())[0]
+            transcript_text = transcript_path.read_text()
+
+        self.assertEqual(transcript_text, "Ship the migration?\n")
+        self.assertEqual(confirmed_reload.presentation, "presented")
+        self.assertEqual(occurrence_evidence(confirmed_reload, "presented"), [second_locator])
+        self.assertFalse(has_conflicting_presentation_evidence(confirmed_reload))
+        repeated = evaluate([confirmed_reload], at(2026, 3, 10, 4))
+        self.assertEqual(repeated["reminders"], [])
+        self.assertEqual(repeated["attention"], [])
+        self.assertEqual(repeated["pending_inventory"], [confirmed_reload])
+
     def test_uncertain_evidence_with_extra_whitespace_settles_structurally_before_retry(self):
         first_locator = "pass-first-interrupted"
         second_locator = "pass-second-interrupted"
@@ -790,6 +911,45 @@ class DatedDecisionDeferralTest(unittest.TestCase):
                 self.assertEqual(recovered.presentation, "presented")
                 self.assertEqual(occurrence_evidence(recovered, "presented"), [locator])
                 self.assertEqual(parse_decisions(render_decisions_note([recovered]))[0], recovered)
+
+    def test_unicode_and_control_locators_round_trip_confirm_and_reconcile_losslessly(self):
+        for locator in ("pass\u00a0", "pass\nfinal.txt", "pass\rfinal.txt"):
+            with self.subTest(locator=locator):
+                self.assertEqual(unescape_evidence_locator(escape_evidence_locator(locator)), locator)
+                prepared = begin_presentation(self.decision(), locator)
+                with tempfile.TemporaryDirectory() as directory:
+                    note_path = Path(directory) / "task.md"
+                    note_path.write_text(render_decisions_note([prepared]))
+                    reloaded = parse_decisions(note_path.read_text())[0]
+                    self.assertEqual(reloaded, prepared)
+                    self.assertEqual(occurrence_evidence(reloaded, "uncertain"), [locator])
+
+                    direct = confirm_presentation(reloaded, locator)
+                    visible = reconcile_uncertain(reloaded, {locator: "visible"})
+                    absent = reconcile_uncertain(reloaded, {locator: "absent"})
+                    for candidate, state in ((direct, "presented"), (visible, "presented"), (absent, "absent")):
+                        note_path.write_text(render_decisions_note([candidate]))
+                        persisted_reload = parse_decisions(note_path.read_text())[0]
+                        self.assertEqual(persisted_reload, candidate)
+                        self.assertEqual(occurrence_evidence(persisted_reload, state), [locator])
+                self.assertEqual(direct.presentation, "presented")
+                self.assertEqual(visible.presentation, "presented")
+                self.assertEqual(absent.presentation, "pending")
+                self.assertEqual(occurrence_evidence(absent, "uncertain"), [])
+
+    def test_literal_escape_like_locator_sequences_do_not_double_unescape(self):
+        for locator in (r"pass\nfinal.txt", r"pass\rfinal.txt", r"pass\u00a0", r"pass\s", r"pass\t"):
+            with self.subTest(locator=locator):
+                self.assertEqual(unescape_evidence_locator(escape_evidence_locator(locator)), locator)
+                prepared = begin_presentation(self.decision(), locator)
+                with tempfile.TemporaryDirectory() as directory:
+                    note_path = Path(directory) / "task.md"
+                    note_path.write_text(render_decisions_note([prepared]))
+                    reloaded = parse_decisions(note_path.read_text())[0]
+                self.assertEqual(reloaded, prepared)
+                self.assertEqual(occurrence_evidence(reloaded, "uncertain"), [locator])
+                confirmed_reload = parse_decisions(render_decisions_note([confirm_presentation(reloaded, locator)]))[0]
+                self.assertEqual(occurrence_evidence(confirmed_reload, "presented"), [locator])
 
     def test_redating_creates_new_occurrence_and_renewed_eligibility(self):
         old = confirmed(self.decision(), "first pass")
@@ -1158,11 +1318,13 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("pending-decision inventory", resume)
         self.assertIn("Before surfacing an eligible open decision", resume)
         self.assertIn("record an occurrence-keyed `uncertain` attempt and evidence locator", resume)
+        self.assertIn("locator unique to that attempt within the occurrence", resume)
         self.assertIn("reconcile that locator before retrying", resume)
         factory = self.read("skills/sum-project-factory/SKILL.md")
         self.assertIn("ordinary pass", factory)
         self.assertIn("suppress only confirmed duplicate presentation of the same occurrence", factory)
         self.assertIn("record an occurrence-keyed `uncertain` attempt and evidence locator before surfacing", factory)
+        self.assertIn("locator unique to that attempt within the occurrence", factory)
         work = self.read("skills/sum-work/SKILL.md")
         self.assertIn("A deferral instruction is never the substantive answer", work)
         self.assertIn("record withdrawal or evidence-based resolution explicitly", work)
@@ -1177,6 +1339,9 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("reconcile the named output or artifact before retrying", contract)
         self.assertIn("ordinary Markdown horizontal padding", contract)
         self.assertIn("leading or trailing space as `\\s`", contract)
+        self.assertIn("attempt-specific fragment or offset", contract)
+        self.assertIn("only ASCII spaces and tabs", contract)
+        self.assertIn("rather than being unescaped a second time", contract)
         self.assertIn("`conflicting-evidence` reconciliation item", contract)
         for forbidden in ("reminder service", "acknowledgement protocol", "notification queue", "database", "watcher", "cron entry", "timer"):
             self.assertIn(forbidden, contract)
