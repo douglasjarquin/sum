@@ -422,13 +422,30 @@ fn pinned(
         }
     }
     decision.template = Some(name.to_string());
-    problems.extend(fixed_authority_problems(request, &facts, recovery_filter));
+    problems.extend(fixed_authority_problems(
+        inputs,
+        request,
+        &facts,
+        recovery_filter,
+    ));
     problems.extend(fixed_recovery_problems(
         inputs,
         &facts,
-        &request.role,
+        request,
         recovery_filter,
     ));
+    if recovery_filter.is_some() {
+        let allowance = fixed_allowance_assessment(inputs, &facts, request);
+        decision.candidates.push(CandidateResult {
+            template: name.to_string(),
+            preference: 1,
+            eligible: problems.is_empty(),
+            quota: crate::policy::Quota::Unknown,
+            allowance,
+            spend: None,
+            reasons: problems.clone(),
+        });
+    }
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-template-unavailable".into());
@@ -464,13 +481,30 @@ fn argv_pin(
         .observations
         .push(format!("argv@{}", digest::short(&facts.template_revision)));
     let mut problems = launch_problems(&facts);
-    problems.extend(fixed_authority_problems(request, &facts, recovery_filter));
+    problems.extend(fixed_authority_problems(
+        inputs,
+        request,
+        &facts,
+        recovery_filter,
+    ));
     problems.extend(fixed_recovery_problems(
         inputs,
         &facts,
-        &request.role,
+        request,
         recovery_filter,
     ));
+    if recovery_filter.is_some() {
+        let allowance = fixed_allowance_assessment(inputs, &facts, request);
+        decision.candidates.push(CandidateResult {
+            template: facts.template.clone(),
+            preference: 1,
+            eligible: problems.is_empty(),
+            quota: crate::policy::Quota::Unknown,
+            allowance,
+            spend: None,
+            reasons: problems.clone(),
+        });
+    }
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-argv-unavailable".into());
@@ -487,7 +521,7 @@ fn argv_pin(
 fn fixed_allowance_assessment<'a>(
     inputs: &Inputs<'a>,
     facts: &LaunchFacts,
-    role: &str,
+    request: &Request,
 ) -> Option<AllowanceAssessment> {
     let evidence = inputs.remainder?;
     let mut env_keys: Vec<String> = facts.env_keys.clone();
@@ -508,12 +542,24 @@ fn fixed_allowance_assessment<'a>(
     } else {
         &empty
     };
+    let role = &request.role;
+    let allowance_policy = inputs
+        .policy
+        .as_ref()
+        .and_then(|(policy, _)| policy.templates.get(&facts.template))
+        .and_then(|candidate| candidate.allowance.as_ref());
+    let mut require = request.require.clone();
+    if let Some((policy, _)) = inputs.policy.as_ref()
+        && let Some(rule) = policy.roles.get(role)
+    {
+        require.extend(rule.require.iter().cloned());
+    }
     Some(remainder::assess_for_launch(
         evidence,
         &facts.harness,
-        None,
+        allowance_policy,
         role,
-        &BTreeSet::new(),
+        &require,
         (&env_keys, profile, Some(context.as_str())),
     ))
 }
@@ -521,14 +567,14 @@ fn fixed_allowance_assessment<'a>(
 fn fixed_recovery_problems(
     inputs: &Inputs,
     facts: &LaunchFacts,
-    role: &str,
+    request: &Request,
     filter: Option<&SelectionFilter>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(filter) = filter else {
         return problems;
     };
-    let fixed_allowance = fixed_allowance_assessment(inputs, facts, role);
+    let fixed_allowance = fixed_allowance_assessment(inputs, facts, request);
     let pools: BTreeSet<&str> = fixed_allowance
         .as_ref()
         .map(|assessment| {
@@ -555,6 +601,7 @@ fn fixed_recovery_problems(
 }
 
 fn fixed_authority_problems(
+    inputs: &Inputs,
     request: &Request,
     facts: &LaunchFacts,
     filter: Option<&SelectionFilter>,
@@ -575,10 +622,32 @@ fn fixed_authority_problems(
             None => problems.push("context-unknown".into()),
         }
     }
-    // Fixed manual launches do not carry policy account or spend assessments.
-    // Recovery therefore cannot prove those boundaries for them.
     if !authority.allowed_accounts.is_empty() {
-        problems.push("account-identity-unproven-for-fixed-route".into());
+        match fixed_allowance_assessment(inputs, facts, request) {
+            Some(assessment)
+                if assessment
+                    .account_identity
+                    .as_ref()
+                    .is_some_and(|account| authority.allowed_accounts.contains(account))
+                    && assessment.account_binding == "verified"
+                    && matches!(
+                        assessment.status,
+                        crate::remainder::AllowanceStatus::Fresh
+                            | crate::remainder::AllowanceStatus::Partial
+                    ) => {}
+            Some(assessment)
+                if assessment
+                    .account_identity
+                    .as_ref()
+                    .is_some_and(|account| authority.allowed_accounts.contains(account)) =>
+            {
+                problems.push("account-identity-not-fresh-verified".into());
+            }
+            Some(assessment) if assessment.account_identity.is_some() => {
+                problems.push("account-identity-changed".into());
+            }
+            _ => problems.push("account-identity-unknown".into()),
+        }
     }
     problems
 }

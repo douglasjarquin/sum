@@ -184,17 +184,24 @@ fn compute_decision(
     // Lower-priority automatic inputs are read only when automatic selection is
     // actually reachable. A malformed routing policy or facts file must not
     // disable a higher-precedence explicit pin or fixed helper entry.
-    let helpers = match &args.helpers {
-        Some(path) => {
-            let document = policy::HelpersDocument::parse(&read(path)?)?;
-            let entry = document.helper_for_role(&args.request.role)?;
-            let mut helpers = BTreeMap::new();
-            if let Some(entry) = entry {
-                helpers.insert(args.request.role.clone(), entry);
+    let helpers = if args.request.pin.is_some() && recovery_filter.is_none() {
+        // An ordinary explicit pin is higher precedence than helpers.json. Do
+        // not even read the lower-precedence file, so a missing, malformed, or
+        // mismatched helper cannot invalidate the explicit choice.
+        None
+    } else {
+        match &args.helpers {
+            Some(path) => {
+                let document = policy::HelpersDocument::parse(&read(path)?)?;
+                let entry = document.helper_for_role(&args.request.role)?;
+                let mut helpers = BTreeMap::new();
+                if let Some(entry) = entry {
+                    helpers.insert(args.request.role.clone(), entry);
+                }
+                Some(helpers)
             }
-            Some(helpers)
+            None => None,
         }
-        None => None,
     };
     let automatic = if args.request.pin.is_some() {
         false
@@ -206,7 +213,8 @@ fn compute_decision(
     } else {
         true
     };
-    let policy = if automatic {
+    let inspect_policy = automatic || recovery_filter.is_some();
+    let policy = if inspect_policy {
         match &args.policy {
             Some(path) => {
                 let bytes = read(path)?;
@@ -217,7 +225,7 @@ fn compute_decision(
     } else {
         None
     };
-    let facts = if automatic {
+    let facts = if inspect_policy {
         match &args.facts {
             Some(path) => match fs::read(path) {
                 Ok(bytes) => Some((Facts::parse(&bytes)?, digest::bytes(&bytes))),
@@ -500,15 +508,6 @@ enum RecoveryPin {
     ArgvOnly,
 }
 
-impl RecoveryPin {
-    fn named(&self) -> Option<&str> {
-        match self {
-            Self::Named(template) => Some(template.as_str()),
-            Self::ArgvOnly => None,
-        }
-    }
-}
-
 fn helper_fixed_pin(args: &Args, role: &str) -> Result<Option<RecoveryPin>, String> {
     let Some(path) = &args.helpers else {
         return Ok(None);
@@ -602,10 +601,23 @@ fn real_recovery_decision(
     };
 
     let pin_label = effective_recovery_pin(input, &args)?;
-    let pin_rejected = pin_label
-        .as_ref()
-        .and_then(RecoveryPin::named)
-        .is_some_and(|label| rejected.contains(label));
+    let helper_pin = helper_fixed_pin(&args, &input.role)?;
+    let input_pin = input.pin.as_ref().map(|pin| {
+        pin.template
+            .clone()
+            .map(RecoveryPin::Named)
+            .unwrap_or(RecoveryPin::ArgvOnly)
+    });
+    let helper_only_pin = pin_label.is_some()
+        && pin_label == helper_pin
+        && args.request.pin.is_none()
+        && input_pin.is_none();
+    let rejected_argv_only = recovery::rejected_argv_only(&input.attempts);
+    let pin_rejected = match pin_label.as_ref() {
+        Some(RecoveryPin::Named(label)) => rejected.contains(label),
+        Some(RecoveryPin::ArgvOnly) => rejected_argv_only,
+        None => false,
+    };
     let fallbacks: BTreeSet<String> = input
         .pin
         .as_ref()
@@ -628,7 +640,8 @@ fn real_recovery_decision(
             args.request.pin = None;
             args.helpers = None;
             filter.allowed_templates = Some(fallbacks);
-        } else if let Some(RecoveryPin::Named(label)) = &pin_label
+        } else if !helper_only_pin
+            && let Some(RecoveryPin::Named(label)) = &pin_label
             && args.request.pin.is_none()
         {
             args.request.pin = Some(label.clone());
@@ -897,13 +910,7 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
         .attempts
         .iter()
         .any(|attempt| attempt.reservation_id.is_some());
-    if args.coordination_dir.is_none()
-        && input.attempts.iter().any(|attempt| {
-            attempt.reservation_id.is_some()
-                && attempt.reservation_state
-                    != Some(sum_route::admission::ReservationState::Released)
-        })
-    {
+    if args.coordination_dir.is_none() && needs_lookup {
         forced_decision = Some(recovery::reservation_store_unverified(&input));
     }
     if forced_decision.is_none()

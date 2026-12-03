@@ -199,8 +199,22 @@ pub struct Route {
 pub struct ReconciliationReceipt {
     pub assignment_id: String,
     pub disposition: String,
+    /// Exact outcome this receipt reconciles. Unknown extension aliases are
+    /// opaque and never substitute for this typed binding.
+    #[serde(default)]
+    pub prior_outcome: Option<AttemptOutcome>,
+    /// Exact observation timestamp of the state this receipt reconciles.
+    #[serde(default)]
+    pub prior_observed_at: Option<String>,
     #[serde(flatten)]
     pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LaunchKind {
+    Named,
+    ArgvOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +223,10 @@ pub struct Attempt {
     /// same launch fold into one attempt rather than consuming budget twice.
     pub assignment_id: String,
     pub template: String,
+    /// Typed launch identity. New records set this explicitly; legacy records
+    /// that use the fixed-launch label `argv` without the field are argv-only.
+    #[serde(default)]
+    pub launch_kind: Option<LaunchKind>,
     pub outcome: AttemptOutcome,
     /// Typed provenance for the outcome classification.
     pub evidence_source: EvidenceSource,
@@ -411,6 +429,12 @@ pub fn validate(input: &RecoveryInput) -> Result<(), String> {
         valid_time(&attempt.observed_at, "attempt.observed_at")?;
         valid_time(&attempt.reset_at, "attempt.reset_at")?;
         valid_time(&attempt.retry_at, "attempt.retry_at")?;
+        if let Some(receipt) = &attempt.reconciliation_receipt {
+            valid_time(
+                &receipt.prior_observed_at,
+                "reconciliation_receipt.prior_observed_at",
+            )?;
+        }
         match (&attempt.reservation_id, &attempt.reservation_state) {
             (Some(id), Some(_)) if !id.trim().is_empty() => {}
             (None, None) => {}
@@ -619,37 +643,21 @@ fn resolution_verified(attempt: &Attempt, previous: &Attempt) -> bool {
             {
                 return false;
             }
-            // When the receipt identifies the state it resolves, require that
-            // binding to be exact. Receipts without these bindings are not proof
-            // for replacing unresolved evidence.
-            let extension = |names: &[&str]| {
-                names.iter().find_map(|name| {
+            // The receipt must bind exactly to the state it resolves through
+            // typed first-class fields. Unknown extension keys remain opaque
+            // even when their names look receipt-like.
+            receipt.prior_outcome == Some(previous.outcome)
+                && match (
+                    previous.observed_at.as_deref().and_then(parse_time_precise),
                     receipt
-                        .extensions
-                        .get(*name)
-                        .and_then(|value| value.as_str())
-                })
-            };
-            let outcome_bound = extension(&["prior_outcome", "resolved_outcome", "outcome"])
-                .is_some_and(|outcome| outcome == outcome_name(previous.outcome));
-            let observed = extension(&["prior_observed_at", "resolved_observed_at", "observed_at"]);
-            let time_bound = match (&previous.observed_at, observed) {
-                (Some(previous), Some(observed)) => previous == observed,
-                _ => false,
-            };
-            outcome_bound && time_bound
+                        .prior_observed_at
+                        .as_deref()
+                        .and_then(parse_time_precise),
+                ) {
+                    (Some(previous_time), Some(receipt_time)) => previous_time == receipt_time,
+                    _ => false,
+                }
         })
-}
-
-fn outcome_name(outcome: AttemptOutcome) -> &'static str {
-    match outcome {
-        AttemptOutcome::DefinitivePreLaunchFailure => "definitive-pre-launch-failure",
-        AttemptOutcome::ConfirmedNativeQuotaRefusal => "confirmed-native-quota-refusal",
-        AttemptOutcome::UnavailableMeter => "unavailable-meter",
-        AttemptOutcome::AuthOrTrustProblem => "auth-or-trust-problem",
-        AttemptOutcome::AmbiguousLaunch => "ambiguous-launch",
-        AttemptOutcome::SettledWorkerFailure => "settled-worker-failure",
-    }
 }
 
 fn delivery_proven(attempt: &Attempt) -> bool {
@@ -658,13 +666,11 @@ fn delivery_proven(attempt: &Attempt) -> bool {
         && evidence_bool(receipt, false) == EvidenceBool::True
 }
 
-fn unresolved_evidence(attempt: &Attempt) -> bool {
-    if attempt.outcome == AttemptOutcome::AmbiguousLaunch
-        || matches!(
-            attempt.reservation_state,
-            Some(ReservationState::Active | ReservationState::Uncertain)
-        )
-    {
+fn reservation_unresolved(attempt: &Attempt) -> bool {
+    if matches!(
+        attempt.reservation_state,
+        Some(ReservationState::Active | ReservationState::Uncertain)
+    ) {
         return true;
     }
     if matches!(attempt.reservation_state, Some(ReservationState::Reserved)) {
@@ -673,45 +679,53 @@ fn unresolved_evidence(attempt: &Attempt) -> bool {
         }
         return true;
     }
+    false
+}
+
+fn potentially_live_or_undelivered(attempt: &Attempt) -> bool {
+    if attempt.outcome == AttemptOutcome::DefinitivePreLaunchFailure {
+        return false;
+    }
+    let receipt = attempt.launch_receipt.as_ref();
+    let started = evidence_bool(receipt, true);
+    let first_message = evidence_bool(receipt, false);
+    first_message != EvidenceBool::True
+        || (matches!(started, EvidenceBool::True | EvidenceBool::Unknown)
+            && (!attempt.writer_settled || !attempt.external_actions_rechecked))
+}
+
+fn unresolved_evidence(attempt: &Attempt) -> bool {
+    if attempt.outcome == AttemptOutcome::AmbiguousLaunch || reservation_unresolved(attempt) {
+        return true;
+    }
+    if attempt.worktree_changes == WorktreeChanges::Unknown {
+        return true;
+    }
     if attempt.worktree_changes == WorktreeChanges::PartialWork {
+        return true;
+    }
+    if potentially_live_or_undelivered(attempt) {
         return true;
     }
     if matches!(
         attempt.outcome,
         AttemptOutcome::ConfirmedNativeQuotaRefusal | AttemptOutcome::SettledWorkerFailure
     ) {
-        return !delivery_proven(attempt)
-            || !attempt.writer_settled
-            || !attempt.external_actions_rechecked;
-    }
-    if matches!(
-        attempt.outcome,
-        AttemptOutcome::AuthOrTrustProblem | AttemptOutcome::UnavailableMeter
-    ) {
-        return delivery_proven(attempt)
-            && (!attempt.writer_settled || !attempt.external_actions_rechecked);
+        return !delivery_proven(attempt);
     }
     false
 }
 
 fn distinct_assignment_unresolved(attempt: &Attempt) -> bool {
-    if attempt.outcome == AttemptOutcome::AmbiguousLaunch
-        || matches!(
-            attempt.reservation_state,
-            Some(ReservationState::Active | ReservationState::Uncertain)
-        )
-    {
+    if attempt.outcome == AttemptOutcome::AmbiguousLaunch || reservation_unresolved(attempt) {
         return true;
     }
-    if attempt.outcome == AttemptOutcome::DefinitivePreLaunchFailure
-        && matches!(attempt.reservation_state, Some(ReservationState::Reserved))
-        && !attempt.unused_reservation_confirmed
-    {
-        return true;
-    }
-    attempt.outcome != AttemptOutcome::DefinitivePreLaunchFailure
-        && delivery_proven(attempt)
-        && (!attempt.writer_settled || !attempt.external_actions_rechecked)
+    attempt.worktree_changes == WorktreeChanges::Unknown
+        || potentially_live_or_undelivered(attempt)
+        || (matches!(
+            attempt.outcome,
+            AttemptOutcome::ConfirmedNativeQuotaRefusal | AttemptOutcome::SettledWorkerFailure
+        ) && !delivery_proven(attempt))
 }
 
 fn mark_reconciliation(decision: &mut RecoveryDecision, assignment_id: &str) {
@@ -730,13 +744,40 @@ fn attempt_time(attempt: &Attempt) -> Option<(i64, u32)> {
     attempt.observed_at.as_deref().and_then(parse_time_precise)
 }
 
+fn observation_time_key(attempt: &Attempt) -> (i64, u32) {
+    attempt_time(attempt).unwrap_or((i64::MIN, 0))
+}
+
+fn chronological_attempts(attempts: &[Attempt]) -> Vec<Attempt> {
+    let mut indexed: Vec<(usize, &Attempt)> = attempts.iter().enumerate().collect();
+    indexed.sort_by_key(|(index, attempt)| (observation_time_key(attempt), *index));
+    indexed
+        .into_iter()
+        .map(|(_, attempt)| attempt.clone())
+        .collect()
+}
+
+pub fn attempt_launch_kind(attempt: &Attempt) -> LaunchKind {
+    attempt.launch_kind.unwrap_or({
+        if attempt.template == "argv" {
+            LaunchKind::ArgvOnly
+        } else {
+            LaunchKind::Named
+        }
+    })
+}
+
 fn fold_attempts(input: &RecoveryInput) -> Result<Vec<Attempt>, String> {
+    let ordered_input = chronological_attempts(&input.attempts);
     let mut order: Vec<String> = Vec::new();
     let mut folded: BTreeMap<String, Attempt> = BTreeMap::new();
-    for attempt in &input.attempts {
+    for attempt in &ordered_input {
         if let Some(previous) = folded.get(&attempt.assignment_id) {
             if previous.template != attempt.template {
                 return Err("attempt-template-identity-changed".into());
+            }
+            if attempt_launch_kind(previous) != attempt_launch_kind(attempt) {
+                return Err("attempt-launch-kind-identity-changed".into());
             }
             if previous.reservation_id != attempt.reservation_id {
                 return Err("attempt-reservation-identity-changed".into());
@@ -784,7 +825,7 @@ fn fold_attempts(input: &RecoveryInput) -> Result<Vec<Attempt>, String> {
         .into_iter()
         .filter_map(|id| folded.get(&id).cloned())
         .collect();
-    attempts.sort_by_key(|attempt| attempt_time(attempt).unwrap_or((i64::MIN, u32::MAX)));
+    attempts.sort_by_key(observation_time_key);
     Ok(attempts)
 }
 
@@ -806,11 +847,12 @@ fn evidence_bool(receipt: Option<&LaunchReceipt>, started: bool) -> EvidenceBool
 }
 
 fn classification_error(input: &RecoveryInput, attempts: &[Attempt]) -> Option<RecoveryDecision> {
-    let contradictory = |reason: &str| {
+    let contradictory = |reason: &str, assignment_id: &str| {
         let mut decision = base_decision(input, attempts, RecoveryAction::ReconcileRequired);
         decision.blockers.push(reason.into());
         decision.writer_reconciliation_required = true;
         decision.reservation_action = ReservationAction::ReconcileRequired;
+        mark_reconciliation(&mut decision, assignment_id);
         decision
     };
     for attempt in attempts {
@@ -820,6 +862,7 @@ fn classification_error(input: &RecoveryInput, attempts: &[Attempt]) -> Option<R
         if started == EvidenceBool::False && first_message == EvidenceBool::True {
             return Some(contradictory(
                 "first-message-sent-contradicts-unstarted-launch",
+                &attempt.assignment_id,
             ));
         }
         match attempt.outcome {
@@ -827,14 +870,19 @@ fn classification_error(input: &RecoveryInput, attempts: &[Attempt]) -> Option<R
                 if attempt.evidence_source != EvidenceSource::NativeProviderRefusal {
                     return Some(contradictory(
                         "quota-classification-requires-native-provider-refusal",
+                        &attempt.assignment_id,
                     ));
                 }
                 if receipt.is_none() {
-                    return Some(contradictory("native-launch-delivery-state-unresolved"));
+                    return Some(contradictory(
+                        "native-launch-delivery-state-unresolved",
+                        &attempt.assignment_id,
+                    ));
                 }
                 if started != EvidenceBool::True || first_message != EvidenceBool::True {
                     return Some(contradictory(
                         "dispatch-delivery-not-proven-for-quota-outcome",
+                        &attempt.assignment_id,
                     ));
                 }
             }
@@ -842,14 +890,19 @@ fn classification_error(input: &RecoveryInput, attempts: &[Attempt]) -> Option<R
                 if attempt.evidence_source != EvidenceSource::NativeWorkerFailure {
                     return Some(contradictory(
                         "settled-worker-classification-requires-native-evidence",
+                        &attempt.assignment_id,
                     ));
                 }
                 if receipt.is_none() {
-                    return Some(contradictory("native-launch-delivery-state-unresolved"));
+                    return Some(contradictory(
+                        "native-launch-delivery-state-unresolved",
+                        &attempt.assignment_id,
+                    ));
                 }
                 if started != EvidenceBool::True || first_message != EvidenceBool::True {
                     return Some(contradictory(
                         "dispatch-delivery-not-proven-for-settled-outcome",
+                        &attempt.assignment_id,
                     ));
                 }
             }
@@ -862,6 +915,7 @@ fn classification_error(input: &RecoveryInput, attempts: &[Attempt]) -> Option<R
                 {
                     return Some(contradictory(
                         "pre-launch-classification-contradicts-native-evidence",
+                        &attempt.assignment_id,
                     ));
                 }
             }
@@ -889,6 +943,7 @@ fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<Recov
                     decision
                         .blockers
                         .push("reservation-active-or-uncertain-requires-reconciliation".into());
+                    mark_reconciliation(&mut decision, &latest.assignment_id);
                     return Some(decision);
                 }
                 None => {}
@@ -903,6 +958,7 @@ fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<Recov
             decision
                 .blockers
                 .push("pre-launch-reservation-use-unconfirmed".into());
+            mark_reconciliation(&mut decision, &latest.assignment_id);
             return Some(decision);
         }
     } else if latest
@@ -915,6 +971,7 @@ fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<Recov
         decision
             .blockers
             .push("reservation-not-reconciled-released".into());
+        mark_reconciliation(&mut decision, &latest.assignment_id);
         return Some(decision);
     }
     if decision.reservation_action == ReservationAction::ReleaseAllowed {
@@ -928,7 +985,7 @@ fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<Recov
 /// replacement may be selected; `Some` is the final blocker/reconciliation
 /// decision, except that a release-allowed marker may still accompany a later
 /// retry-budget blocker.
-pub fn preflight(
+fn preflight_inner(
     input: &RecoveryInput,
 ) -> Result<(Vec<Attempt>, Option<RecoveryDecision>), String> {
     if input.attempts.is_empty() {
@@ -939,8 +996,9 @@ pub fn preflight(
     }
     // A partial-work fact cannot be erased by a later clean-worktree claim for
     // the same assignment unless the exact prior state was reconciled.
+    let ordered_input = chronological_attempts(&input.attempts);
     let mut partial_by_assignment: BTreeMap<&str, &Attempt> = BTreeMap::new();
-    for attempt in &input.attempts {
+    for attempt in &ordered_input {
         if let Some(previous) =
             partial_by_assignment.insert(attempt.assignment_id.as_str(), attempt)
             && previous.worktree_changes == WorktreeChanges::PartialWork
@@ -1051,6 +1109,7 @@ pub fn preflight(
     if state == WorktreeChanges::Unknown {
         let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
         decision.blockers.push("worktree-state-uninspected".into());
+        mark_reconciliation(&mut decision, &latest.assignment_id);
         decision.writer_reconciliation_required = true;
         return Ok((attempts, Some(decision)));
     }
@@ -1092,6 +1151,7 @@ pub fn preflight(
             decision
                 .blockers
                 .push("post-launch-writer-state-unreconciled".into());
+            mark_reconciliation(&mut decision, &latest.assignment_id);
             decision.writer_reconciliation_required = true;
             decision.reservation_action = ReservationAction::ReconcileRequired;
             return Ok((attempts, Some(decision)));
@@ -1101,6 +1161,7 @@ pub fn preflight(
             decision
                 .blockers
                 .push("externally-visible-actions-unrechecked".into());
+            mark_reconciliation(&mut decision, &latest.assignment_id);
             decision.external_action_recheck_required = true;
             return Ok((attempts, Some(decision)));
         }
@@ -1175,6 +1236,23 @@ pub fn preflight(
     Ok((attempts, None))
 }
 
+pub fn preflight(
+    input: &RecoveryInput,
+) -> Result<(Vec<Attempt>, Option<RecoveryDecision>), String> {
+    let (attempts, gate) = preflight_inner(input)?;
+    if let Some(mut decision) = gate {
+        if decision.action == RecoveryAction::ReconcileRequired
+            && decision.reconciliation_assignment_ids.is_empty()
+        {
+            for attempt in &attempts {
+                mark_reconciliation(&mut decision, &attempt.assignment_id);
+            }
+        }
+        return Ok((attempts, Some(decision)));
+    }
+    Ok((attempts, None))
+}
+
 /// Final reconciliation decision when recovery cannot inspect the admission
 /// store for a reservation that may still be live or releasable.
 pub fn reservation_store_unverified(input: &RecoveryInput) -> RecoveryDecision {
@@ -1184,6 +1262,13 @@ pub fn reservation_store_unverified(input: &RecoveryInput) -> RecoveryDecision {
         .blockers
         .push("reservation-store-verification-required".into());
     decision.reservation_action = ReservationAction::ReconcileRequired;
+    for attempt in input
+        .attempts
+        .iter()
+        .filter(|attempt| attempt.reservation_id.is_some())
+    {
+        mark_reconciliation(&mut decision, &attempt.assignment_id);
+    }
     decision
 }
 
@@ -1196,6 +1281,13 @@ pub fn reservation_identity_mismatch(input: &RecoveryInput) -> RecoveryDecision 
         .blockers
         .push("reservation-identity-mismatch".into());
     decision.reservation_action = ReservationAction::ReconcileRequired;
+    for attempt in input
+        .attempts
+        .iter()
+        .filter(|attempt| attempt.reservation_id.is_some())
+    {
+        mark_reconciliation(&mut decision, &attempt.assignment_id);
+    }
     decision
 }
 
@@ -1216,8 +1308,21 @@ pub fn rejected_templates(attempts: &[Attempt]) -> BTreeSet<String> {
                     | AttemptOutcome::SettledWorkerFailure
             )
         })
+        .filter(|attempt| attempt_launch_kind(attempt) == LaunchKind::Named)
         .map(|attempt| attempt.template.clone())
         .collect()
+}
+
+pub fn rejected_argv_only(attempts: &[Attempt]) -> bool {
+    attempts.iter().any(|attempt| {
+        attempt_launch_kind(attempt) == LaunchKind::ArgvOnly
+            && matches!(
+                attempt.outcome,
+                AttemptOutcome::DefinitivePreLaunchFailure
+                    | AttemptOutcome::ConfirmedNativeQuotaRefusal
+                    | AttemptOutcome::SettledWorkerFailure
+            )
+    })
 }
 
 /// Validated quota cooldown facts. Timing is usable only when it postdates the

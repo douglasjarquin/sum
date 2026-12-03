@@ -2055,6 +2055,10 @@ pub fn assess_at(
     let context_ok = true;
     let mut status = match observation.freshness.as_str() {
         "stale" => AllowanceStatus::Stale,
+        // Freshness is an independent affirmative axis. Complete or partial
+        // observations with unknown freshness never become usable merely
+        // because their value collection succeeded.
+        "unknown" => AllowanceStatus::Unknown,
         _ if matches!(observation.outcome.as_str(), "unavailable") => AllowanceStatus::Unavailable,
         _ if observation.outcome == "partial" => AllowanceStatus::Partial,
         "fresh" if observation.account.binding == "historical" => {

@@ -239,7 +239,7 @@ A fixed argv-only helper pin remains argv-only.
 Recovery never invents a template name for it, and fallback from any pin is limited to templates explicitly listed in the recovery record's `pin.authorized_fallbacks`.
 
 With `--coordination-dir`, recovery uses a strictly read-only admission-store lookup and replaces self-attested reservation states only when reservation, assignment, role, template, and available task identity match.
-When an attempt carries a live or potentially releasable reservation identity, omitting `--coordination-dir` cannot produce `release-allowed`; the decision requires reconciliation instead.
+When an attempt carries any reservation identity, omitting `--coordination-dir` cannot produce `release-allowed`; even a JSON-only `released` claim is unverified and requires reconciliation.
 A missing or uninitialized store is reported without creating the coordination directory, `reservations/`, or `lock`.
 The command otherwise remains read-only: it does not inspect terminals, read provider credentials, launch a replacement, write checkpoints, or mutate reservation files.
 A launcher applies any resulting reservation transition through the explicit `release` or `reconcile` subcommand after performing the reconciliation required by [Resume](../skills/sum-resume/SKILL.md).
@@ -256,7 +256,8 @@ Legacy flattened `routes` may be supplied to the pure evaluator, but they are no
 `pin` records an explicit user pin or fixed `helpers.json` launch choice plus any fallback templates that pin explicitly authorizes.
 An argv-only fixed helper omits `pin.template`.
 
-Each attempt carries a stable nonempty `assignment_id`, template or fixed-launch label, typed outcome, typed `evidence_source`, optional structured native launch receipt, observed time, known pool keys, reset/retry evidence, optional admission reservation identity/state, writer/checkpoint/external-action facts, and candidate head.
+Each attempt carries a stable nonempty `assignment_id`, template or fixed-launch label, optional typed `launch_kind`, typed outcome, typed `evidence_source`, optional structured native launch receipt, observed time, known pool keys, reset/retry evidence, optional admission reservation identity/state, writer/checkpoint/external-action facts, and candidate head.
+`launch_kind` is `named` or `argv-only`; legacy records that use the fixed-launch label `argv` without the field are treated as argv-only, while a real named template called `argv` must carry `launch_kind: "named"`.
 `launch_receipt.started` and `launch_receipt.first_message_sent` are `true`, `false`, or `"unknown"`.
 Every dispatchable post-launch outcome requires coherent native delivery evidence and its outcome-specific typed evidence source.
 `worktree_changes` is `confirmed-none`, `partial-work`, or `unknown`; it never conflates confirmed absence, partial changes, and uninspected state.
@@ -291,8 +292,12 @@ The typed outcomes are:
 
 Outcome labels never override contradictory native evidence.
 A dispatchable outcome with `first_message_sent: false`, missing launch delivery evidence without completed settlement reconciliation, a non-native quota evidence source, or a pre-launch label contradicted by startup or worktree evidence is `reconcile-required` rather than a replacement trigger.
-Repeated rows for one `assignment_id` fold into one attempt for the finite retry budget only while template and reservation identity remain immutable.
-No possibly-live earlier attempt may be hidden by a later row without an explicit matching verified reconciliation receipt.
+Repeated rows for one `assignment_id` are sorted stably by parsed UTC `observed_at` before they fold into one attempt for the finite retry budget, and that same chronological contract orders cross-assignment partial-work and unresolved-state checks regardless of input array order.
+Template, launch kind, and reservation identity remain immutable within one assignment.
+No possibly-live earlier attempt, unknown worktree state, or unproven delivery/writer state may be hidden by a later row without an explicit matching verified reconciliation receipt.
+A reconciliation receipt carries typed `assignment_id`, `disposition`, `prior_outcome`, and `prior_observed_at` fields.
+Only `verified`, `verified-resolved`, `resolved`, or `reconciled` dispositions can reconcile history, and the prior outcome plus parsed UTC observation instant must match the exact older observation.
+Receipt-shaped keys left in unknown extension data have no effect.
 
 The output schema is `sum-route-recovery-decision-v1`.
 Its `action` is `select`, `wait`, `blocked`, or `reconcile-required`.
@@ -304,7 +309,7 @@ A `select` decision names the selected template when one exists and copies ident
 
 Retries are finite because `max_attempts` counts distinct launch assignments in one attempt chain.
 Every route rejected by a definitive pre-launch failure, confirmed quota refusal, or settled worker failure is excluded for the rest of that chain, so recovery cannot cycle back to it.
-A confirmed quota refusal with known pool keys also cooldowns untried routes sharing those demonstrated keys only when a `reset_at` or `retry_at` strictly after the observed refusal establishes clearing or future backoff.
+A confirmed quota refusal with known pool keys also cooldowns untried automatic or fixed routes sharing those demonstrated keys only when a `reset_at` or `retry_at` strictly after the observed refusal establishes clearing or future backoff.
 A reset/retry timestamp earlier than or equal to the refusal establishes nothing.
 A demonstrated shared pool with no usable post-refusal timing blocks same-pool replacements as `shared-pool-exhausted-no-reset` for the chain.
 Without pool keys the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.
@@ -313,6 +318,7 @@ Elapsed time alone never settles an ambiguous launch, a reservation, a checkpoin
 
 A pin can recover only to the pin itself or to templates named in its explicit `authorized_fallbacks` list.
 Recovery enforces the authority exactly when standing account bindings, permission profiles, or contexts are present: a replacement outside that authorized set, or one with unknown identity, is ineligible.
+Account freshness is an independent affirmative axis: complete or partial evidence with unknown freshness, historical binding, stale evidence, or a mismatched account never proves the account boundary.
 A `paid` spend route is eligible only when `paid_authorization` is `standing`.
 Recovery never authorizes a different account, a more permissive permission profile, a paid route, a merge, or a deployment merely because quota was refused.
 
