@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission::ReservationState;
 use crate::policy::SpendAuthorization;
-use crate::remainder::{parse_time, parse_time_precise};
+use crate::remainder::{format_time, parse_time, parse_time_precise};
 use crate::select::SpendRoute;
 
 pub const INPUT_SCHEMA: &str = "sum-route-recovery-input-v1";
@@ -369,7 +369,7 @@ pub struct WaitCandidate {
     pub pool_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PoolCooldown {
     pub pool_keys: BTreeSet<String>,
     pub usable_timing: bool,
@@ -480,19 +480,48 @@ fn future(value: &Option<String>, now: (i64, u32)) -> bool {
         .is_some_and(|time| time > now)
 }
 
+fn canonical_instant(value: &str) -> Option<((i64, u32), String)> {
+    let time = parse_time_precise(value)?;
+    let bytes = value.as_bytes();
+    let fraction = if bytes.get(19) == Some(&b'.') {
+        let mut end = 20;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        Some(&value[20..end])
+    } else {
+        None
+    };
+    let mut formatted = format_time(time.0);
+    if let Some(fraction) = fraction {
+        formatted.pop();
+        formatted.push('.');
+        formatted.push_str(fraction);
+        formatted.push('Z');
+    }
+    Some((time, formatted))
+}
 fn earliest(values: impl IntoIterator<Item = String>) -> Option<String> {
     values
         .into_iter()
-        .filter_map(|value| parse_time_precise(&value).map(|time| (time, value)))
-        .min_by_key(|(time, _)| *time)
+        .filter_map(|value| canonical_instant(&value))
+        .min_by(|(left_time, left_value), (right_time, right_value)| {
+            left_time
+                .cmp(right_time)
+                .then_with(|| left_value.cmp(right_value))
+        })
         .map(|(_, value)| value)
 }
 
 fn latest_time(values: impl IntoIterator<Item = String>) -> Option<String> {
     values
         .into_iter()
-        .filter_map(|value| parse_time_precise(&value).map(|time| (time, value)))
-        .max_by_key(|(time, _)| *time)
+        .filter_map(|value| canonical_instant(&value))
+        .max_by(|(left_time, left_value), (right_time, right_value)| {
+            left_time
+                .cmp(right_time)
+                .then_with(|| left_value.cmp(right_value))
+        })
         .map(|(_, value)| value)
 }
 
@@ -668,6 +697,56 @@ fn resolution_verified(attempt: &Attempt, previous: &Attempt) -> bool {
                     _ => false,
                 }
         })
+}
+
+/// Count the materially distinct unresolved observations in the complete
+/// canonical history that a receipt could target. This deliberately ignores
+/// fold progress: a receipt whose key matches multiple distinct observations is
+/// ambiguous even when canonical content ordering has not yet presented all of
+/// those observations to the fold.
+fn matching_unresolved_target_count(ordered_input: &[Attempt], attempt: &Attempt) -> usize {
+    let Some(receipt) = &attempt.reconciliation_receipt else {
+        return 0;
+    };
+    if receipt.assignment_id != attempt.assignment_id
+        || !matches!(
+            receipt.disposition.as_str(),
+            "verified" | "verified-resolved" | "resolved" | "reconciled"
+        )
+    {
+        return 0;
+    }
+    let Some(prior_outcome) = receipt.prior_outcome else {
+        return 0;
+    };
+    let Some(prior_time) = receipt
+        .prior_observed_at
+        .as_deref()
+        .and_then(parse_time_precise)
+    else {
+        return 0;
+    };
+    let mut distinct: Vec<&Attempt> = Vec::new();
+    for candidate in ordered_input {
+        if candidate.assignment_id != attempt.assignment_id
+            || candidate.outcome != prior_outcome
+            || !open_reconciliation_evidence(candidate)
+            || candidate
+                .observed_at
+                .as_deref()
+                .and_then(parse_time_precise)
+                != Some(prior_time)
+        {
+            continue;
+        }
+        if !distinct
+            .iter()
+            .any(|existing| attempt_material_eq(existing, candidate))
+        {
+            distinct.push(candidate);
+        }
+    }
+    distinct.len()
 }
 
 fn launch_receipt_material_eq(left: &LaunchReceipt, right: &LaunchReceipt) -> bool {
@@ -933,6 +1012,31 @@ pub fn attempt_launch_kind(attempt: &Attempt) -> LaunchKind {
     })
 }
 
+fn validate_assignment_identity(input: &RecoveryInput) -> Result<(), String> {
+    let mut identities: BTreeMap<&str, (&str, LaunchKind, Option<&str>)> = BTreeMap::new();
+    for attempt in &input.attempts {
+        let identity = (
+            attempt.template.as_str(),
+            attempt_launch_kind(attempt),
+            attempt.reservation_id.as_deref(),
+        );
+        if let Some(previous) = identities.get(attempt.assignment_id.as_str()) {
+            if previous.0 != identity.0 {
+                return Err("attempt-template-identity-changed".into());
+            }
+            if previous.1 != identity.1 {
+                return Err("attempt-launch-kind-identity-changed".into());
+            }
+            if previous.2 != identity.2 {
+                return Err("attempt-reservation-identity-changed".into());
+            }
+        } else {
+            identities.insert(attempt.assignment_id.as_str(), identity);
+        }
+    }
+    Ok(())
+}
+
 fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), String> {
     let ordered_input = chronological_attempts(&input.attempts);
     let mut order: Vec<String> = Vec::new();
@@ -962,44 +1066,43 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
             // observation for the same assignment, even when that intervening
             // row is the immediately preceding folded row.
             if let Some(receipt) = &attempt.reconciliation_receipt {
-                let matches: Vec<usize> = open_unresolved
+                let already_processed = processed_receipts
                     .iter()
-                    .enumerate()
-                    .filter(|(_, open)| {
-                        open.assignment_id == attempt.assignment_id
-                            && resolution_verified(attempt, open)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                if matches.len() == 1 {
-                    for index in matches.into_iter().rev() {
-                        open_unresolved.remove(index);
-                    }
-                    if !processed_receipts
+                    .any(|processed| reconciliation_material_eq(processed, receipt));
+                if !already_processed {
+                    let target_count = matching_unresolved_target_count(&ordered_input, attempt);
+                    let matches: Vec<usize> = open_unresolved
                         .iter()
-                        .any(|processed| reconciliation_material_eq(processed, receipt))
-                    {
+                        .enumerate()
+                        .filter(|(_, open)| {
+                            open.assignment_id == attempt.assignment_id
+                                && resolution_verified(attempt, open)
+                        })
+                        .map(|(index, _)| index)
+                        .collect();
+                    if target_count == 1 && matches.len() == 1 {
+                        for index in matches.into_iter().rev() {
+                            open_unresolved.remove(index);
+                        }
                         processed_receipts.push(receipt.clone());
+                    } else if target_count <= 1 && matches.is_empty() {
+                        let ever_matched = ordered_input[..attempt_index].iter().any(|previous| {
+                            previous.assignment_id == attempt.assignment_id
+                                && resolution_verified(attempt, previous)
+                        });
+                        let still_open = open_unresolved
+                            .iter()
+                            .any(|open| open.assignment_id == attempt.assignment_id);
+                        if !ever_matched || still_open {
+                            return Err("attempt-observation-contradicts-unresolved-history".into());
+                        }
                     }
-                } else if matches.is_empty()
-                    && !processed_receipts
-                        .iter()
-                        .any(|processed| reconciliation_material_eq(processed, receipt))
-                {
-                    let ever_matched = ordered_input[..attempt_index].iter().any(|previous| {
-                        previous.assignment_id == attempt.assignment_id
-                            && resolution_verified(attempt, previous)
-                    });
-                    let still_open = open_unresolved
-                        .iter()
-                        .any(|open| open.assignment_id == attempt.assignment_id);
-                    if !ever_matched || still_open {
-                        return Err("attempt-observation-contradicts-unresolved-history".into());
-                    }
+                    // More than one materially distinct matching observation in
+                    // the complete history makes the receipt target ambiguous.
+                    // Leave every matching observation open so the semantic gate
+                    // fails closed for reconciliation.
                 }
-                // More than one materially distinct matching observation makes
-                // the receipt target ambiguous. Leave every matching observation
-                // open so the semantic gate fails closed for reconciliation.
+                // A replay of an already-processed receipt is a strict no-op.
             }
             if !attempt_material_eq(attempt, previous)
                 && unresolved_evidence(previous)
@@ -1204,6 +1307,7 @@ fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<Recov
 fn preflight_inner(
     input: &RecoveryInput,
 ) -> Result<(Vec<Attempt>, Option<RecoveryDecision>), String> {
+    validate_assignment_identity(input)?;
     if input.attempts.is_empty() {
         let attempts = Vec::new();
         let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
@@ -1511,43 +1615,38 @@ pub fn reservation_store_unverified(input: &RecoveryInput) -> RecoveryDecision {
 }
 
 /// Final reconciliation decision for reservation verification failures,
-/// restricted to assignments whose reservation actually failed verification or
-/// remains unsettled.
+/// restricted to the exact reservation references that failed verification or
+/// remain unsettled.
 pub fn reservation_reconciliation(
     input: &RecoveryInput,
     blocker: &str,
-    assignment_ids: &[String],
+    reservations: &[ReconciliationReservation],
 ) -> RecoveryDecision {
     let attempts = chronological_attempts(&input.attempts);
     let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
     decision.blockers.push(blocker.into());
     decision.reservation_action = ReservationAction::ReconcileRequired;
-    let mut assignment_ids = assignment_ids.to_vec();
+    let mut reservations = reservations.to_vec();
+    reservations.sort_by(|left, right| {
+        (&left.assignment_id, &left.reservation_id)
+            .cmp(&(&right.assignment_id, &right.reservation_id))
+    });
+    reservations.dedup_by(|left, right| {
+        left.assignment_id == right.assignment_id && left.reservation_id == right.reservation_id
+    });
+    let mut assignment_ids: Vec<String> = reservations
+        .iter()
+        .map(|reservation| reservation.assignment_id.clone())
+        .collect();
     assignment_ids.sort();
     assignment_ids.dedup();
-    for assignment_id in &assignment_ids {
-        mark_reconciliation(&mut decision, assignment_id);
-    }
-    finalize_reconciliation(&mut decision, &attempts);
-    decision
-}
-
-/// Final reconciliation decision for an admission record whose locked identity
-/// does not belong to the failed assignment that referenced it.
-pub fn reservation_identity_mismatch(input: &RecoveryInput) -> RecoveryDecision {
-    let attempts = chronological_attempts(&input.attempts);
-    let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
-    decision
-        .blockers
-        .push("reservation-identity-mismatch".into());
-    decision.reservation_action = ReservationAction::ReconcileRequired;
-    for attempt in attempts
-        .iter()
-        .filter(|attempt| attempt.reservation_id.is_some())
-    {
-        mark_reconciliation(&mut decision, &attempt.assignment_id);
-    }
-    finalize_reconciliation(&mut decision, &attempts);
+    decision.reconciliation_assignment_ids = assignment_ids;
+    decision.reconciliation_reservations = reservations.clone();
+    decision.reservation_id = if reservations.len() == 1 {
+        Some(reservations[0].reservation_id.clone())
+    } else {
+        None
+    };
     decision
 }
 
@@ -1589,7 +1688,8 @@ pub fn rejected_argv_only(attempts: &[Attempt]) -> bool {
 /// observed refusal; a stale timestamp never clears and never waits validly.
 pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCooldown> {
     let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, 0));
-    attempts
+    let canonical_attempts = chronological_attempts(attempts);
+    let mut cooldowns: Vec<PoolCooldown> = canonical_attempts
         .iter()
         .filter(|attempt| attempt.outcome == AttemptOutcome::ConfirmedNativeQuotaRefusal)
         .filter(|attempt| attempt.evidence_source == EvidenceSource::NativeProviderRefusal)
@@ -1600,16 +1700,20 @@ pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCo
         .filter(|attempt| !attempt.pool_keys.is_empty())
         .map(|attempt| {
             let observed = attempt.observed_at.as_deref().and_then(parse_time_precise);
-            let valid_times: Vec<String> = [&attempt.reset_at, &attempt.retry_at]
+            let mut valid_times: Vec<String> = [&attempt.reset_at, &attempt.retry_at]
                 .into_iter()
                 .flatten()
-                .filter(|time| {
-                    observed.is_some_and(|seen| {
-                        parse_time_precise(time).is_some_and(|timing| timing > seen)
-                    })
+                .filter_map(|time| {
+                    let timing = parse_time_precise(time)?;
+                    if observed.is_some_and(|seen| timing > seen) {
+                        canonical_instant(time).map(|(_, canonical)| canonical)
+                    } else {
+                        None
+                    }
                 })
-                .cloned()
                 .collect();
+            valid_times.sort();
+            valid_times.dedup();
             let wait_until = latest_time(
                 valid_times
                     .iter()
@@ -1622,7 +1726,10 @@ pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCo
                 wait_until,
             }
         })
-        .collect()
+        .collect();
+    cooldowns.sort();
+    cooldowns.dedup();
+    cooldowns
 }
 
 /// Evaluate one frozen flattened recovery input. This pure path exists for

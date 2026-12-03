@@ -730,16 +730,21 @@ fn fixed_recovery_problems(
                 .collect()
         })
         .unwrap_or_default();
+    let mut untimed_shared_cooldown = false;
+    let mut timed_shared_cooldown = false;
     for cooldown in &filter.pool_cooldowns {
         let shared = cooldown
             .pool_keys
             .iter()
             .any(|key| pools.contains(key.as_str()));
-        if shared && !cooldown.usable_timing {
-            problems.push("shared-pool-exhausted-no-reset".into());
-        } else if shared && cooldown.wait_until.is_some() {
-            problems.push("route-backoff-or-reset-pending".into());
-        }
+        untimed_shared_cooldown |= shared && !cooldown.usable_timing;
+        timed_shared_cooldown |= shared && cooldown.wait_until.is_some();
+    }
+    if untimed_shared_cooldown {
+        problems.push("shared-pool-exhausted-no-reset".into());
+    }
+    if timed_shared_cooldown {
+        problems.push("route-backoff-or-reset-pending".into());
     }
     if let Some(spend) = fixed_spend_decision(inputs, facts, fixed_allowance.as_ref(), launch_kind)
     {
@@ -1181,16 +1186,21 @@ fn by_policy(
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut untimed_shared_cooldown = false;
+            let mut timed_shared_cooldown = false;
             for cooldown in &filter.pool_cooldowns {
                 let shared = cooldown
                     .pool_keys
                     .iter()
                     .any(|key| candidate_pools.contains(key.as_str()));
-                if shared && !cooldown.usable_timing {
-                    reasons.push("shared-pool-exhausted-no-reset".into());
-                } else if shared && cooldown.wait_until.is_some() {
-                    reasons.push("route-backoff-or-reset-pending".into());
-                }
+                untimed_shared_cooldown |= shared && !cooldown.usable_timing;
+                timed_shared_cooldown |= shared && cooldown.wait_until.is_some();
+            }
+            if untimed_shared_cooldown {
+                reasons.push("shared-pool-exhausted-no-reset".into());
+            }
+            if timed_shared_cooldown {
+                reasons.push("route-backoff-or-reset-pending".into());
             }
         }
         if let Some(reference) = &observed.reference {

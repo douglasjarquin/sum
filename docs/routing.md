@@ -90,6 +90,7 @@ Each `templates` key names an existing HC template; the role's `preference` list
 `machines`, `projects`, and `contexts` restrict eligibility when present; a candidate with a restriction is ineligible when the request omits that value.
 The selector inspects only the machine where it runs.
 Pass the exact local hostname as `--machine`; omit it only for a local launch, in which case the helper resolves and records the inspected hostname.
+That effective machine is resolved once and shared by fixed or automatic live-evidence collection and final selection.
 Any other machine name returns `machine-unverified` because local template and executable facts must never stand in for an uninspected remote machine.
 If no local hostname can be established, selection also returns `machine-unverified`.
 `fallback` is `next` (any later eligible preference) or `none` (only the first preference).
@@ -305,8 +306,8 @@ Duplicate-observation equality uses material typed state only; unknown extension
 A reconciliation receipt carries typed `assignment_id`, `disposition`, `prior_outcome`, and `prior_observed_at` fields.
 Only `verified`, `verified-resolved`, `resolved`, or `reconciled` dispositions can reconcile history, and the prior outcome plus parsed UTC observation instant must match the exact older observation.
 A receipt clears exactly one matching observation; materially distinct intervening unresolved observations for the same assignment remain open and require reconciliation.
-When two materially distinct open observations share the targeted outcome and observation instant, the receipt target is ambiguous, clears nothing, and remains `reconcile-required`.
-Replaying an identical receipt after it already cleared its target is idempotent and does not erase the original structured reconciliation decision.
+When two materially distinct unresolved observations anywhere in the complete attempt history share the targeted outcome and parsed observation instant, every receipt targeting that key is ambiguous, clears nothing, and remains `reconcile-required`.
+Replaying an identical receipt after it already cleared its target is a strict no-op and never clears another observation.
 Receipt-shaped keys left in unknown extension data have no effect.
 
 The output schema is `sum-route-recovery-decision-v1`.
@@ -315,8 +316,10 @@ Its `action` is `select`, `wait`, `blocked`, or `reconcile-required`.
 That release recommendation is evaluated independently of retry-budget exhaustion, while the replacement launch remains blocked when the budget is exhausted.
 A `select` decision names the selected template when one exists and copies identity provenance available from the embedded real launch decision.
 `replacement_reason`, `preserved_candidate_head`, checkpoint/external-action flags, blockers, and exclusion reasons provide fallback provenance.
-`reconciliation_reservations` is a typed array of `{assignment_id, reservation_id}` entries for reconciled assignments that carry reservations.
-The scalar `reservation_id` is populated only when that reservation belongs to the single reconciled assignment; it is null when absent or ambiguous across multiple assignments.
+`reconciliation_reservations` is a typed array of `{assignment_id, reservation_id}` entries for reconciled assignments whose exact reservation reference requires admission reconciliation.
+Store verification preserves the exact reference that failed verification or remains unsettled rather than substituting another reservation observed for the same assignment.
+A reservation already verified `released` through the admission store is omitted from those fields when reconciliation is required only for writer, launch, worktree, or external-action evidence.
+The scalar `reservation_id` is populated only when one exact reservation remains in `reconciliation_reservations`; it is null when absent or ambiguous across multiple assignments or reservations.
 `permission_boundary` states whether the replacement stayed inside the recorded account, permission profile, context, pin, and standing paid authorization; merge and deployment authority are never expanded.
 
 Retries are finite because `max_attempts` counts distinct launch assignments in one attempt chain.
@@ -327,6 +330,8 @@ A non-native or delivery-contradicted quota label imposes no shared-pool exclusi
 A reset/retry timestamp earlier than or equal to the refusal establishes nothing.
 A demonstrated shared pool with no usable post-refusal timing blocks same-pool replacements as `shared-pool-exhausted-no-reset` for the chain.
 Without pool keys the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.
+Cooldown evidence is evaluated in canonical attempt order, independent of input array order.
+Reset and retry deadlines are emitted in canonical UTC RFC 3339 form, equal parsed instants have deterministic tie-breaking, and repeated cooldown reasons are deduplicated.
 For each otherwise authorized timed candidate, recovery first takes the latest applicable future cooldown on that candidate and then chooses the earliest of those per-candidate unblock times as the outer `wait_until`; `wait_candidates` records the supporting template, unblock time, and only the candidate pool keys intersecting active timed cooldowns.
 Elapsed time alone never settles an ambiguous launch, a reservation, a checkpoint, a worker, or an externally visible action.
 

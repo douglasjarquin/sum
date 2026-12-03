@@ -2676,3 +2676,398 @@ fn public_cli_native_quota_cooldown_survives_later_same_assignment_settlement() 
         .unwrap()
         .remove("reconciliation_receipt");
 }
+
+fn equal_time_auth_observation(first_message: Value, native_address: &str) -> Value {
+    json!({
+        "assignment_id":"assignment-1",
+        "template":"first",
+        "outcome":"auth-or-trust-problem",
+        "evidence_source":"native-auth-or-trust",
+        "observed_at":"2026-12-03T01:59:10Z",
+        "launch_receipt":{
+            "started":true,
+            "first_message_sent":first_message,
+            "native_address":native_address
+        },
+        "worktree_changes":"confirmed-none"
+    })
+}
+
+fn equal_time_receipt() -> Value {
+    json!({
+        "assignment_id":"assignment-1",
+        "disposition":"verified",
+        "prior_outcome":"auth-or-trust-problem",
+        "prior_observed_at":"2026-12-03T01:59:10Z"
+    })
+}
+
+fn equal_time_receipt_rows(with_equal_time_receipt: bool) -> (Value, Value, Value, Value) {
+    let unresolved_false = equal_time_auth_observation(json!(false), "t900");
+    let mut settled = equal_time_auth_observation(json!(true), "t900");
+    settled["writer_settled"] = json!(true);
+    settled["external_actions_rechecked"] = json!(true);
+    if with_equal_time_receipt {
+        settled["reconciliation_receipt"] = equal_time_receipt();
+    }
+    let unresolved_unknown = equal_time_auth_observation(json!("unknown"), "t901");
+    let mut later = prelaunch_attempt();
+    later["observed_at"] = json!("2026-12-03T01:59:30Z");
+    later["reconciliation_receipt"] = equal_time_receipt();
+    (unresolved_false, settled, unresolved_unknown, later)
+}
+
+#[test]
+fn equal_time_receipt_applied_once() {
+    let lab = SelectorLab::new();
+    let (unresolved_false, settled, unresolved_unknown, later) = equal_time_receipt_rows(false);
+    for attempts in [
+        json!([
+            unresolved_false.clone(),
+            settled.clone(),
+            unresolved_unknown.clone(),
+            later.clone()
+        ]),
+        json!([later, unresolved_unknown, settled, unresolved_false]),
+    ] {
+        let input = lab.recovery_input(attempts);
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{stderr}; {decision}");
+        assert_eq!(
+            decision["reconciliation_assignment_ids"],
+            json!(["assignment-1"]),
+            "{decision}"
+        );
+    }
+}
+
+#[test]
+fn equal_time_receipt_replay() {
+    let lab = SelectorLab::new();
+    let (unresolved_false, settled, unresolved_unknown, later) = equal_time_receipt_rows(true);
+    for attempts in [
+        json!([
+            unresolved_false.clone(),
+            settled.clone(),
+            unresolved_unknown.clone(),
+            later.clone()
+        ]),
+        json!([later, unresolved_unknown, settled, unresolved_false]),
+    ] {
+        let input = lab.recovery_input(attempts);
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{stderr}; {decision}");
+        assert_eq!(
+            decision["reconciliation_assignment_ids"],
+            json!(["assignment-1"]),
+            "{decision}"
+        );
+    }
+}
+
+fn local_hostname() -> String {
+    for program in ["/bin/hostname", "/usr/bin/hostname"] {
+        if let Ok(output) = Command::new(program).output()
+            && output.status.success()
+        {
+            let hostname = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !hostname.is_empty() {
+                return hostname;
+            }
+        }
+    }
+    panic!("local hostname unavailable");
+}
+
+fn machine_allowlisted_live_fresh(explicit_machine: bool) {
+    let lab = SelectorLab::new();
+    let hostname = local_hostname();
+    let policy = lab.write_policy();
+    let mut policy_value: Value =
+        serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+    policy_value["templates"]["second"]["machines"] = json!([hostname]);
+    fs::write(&policy, serde_json::to_string(&policy_value).unwrap()).unwrap();
+
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    let assessment = assessed_devin(&evidence);
+    let account = assessment
+        .account_identity
+        .clone()
+        .expect("verified account identity");
+    let stub = lab.root.join("remainder-machine-stub");
+    let calls = lab.root.join("remainder-machine-calls");
+    fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf 'called\\n' >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
+            calls.display(),
+            evidence
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let helpers = lab.root.join("helpers-machine-allowlisted.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
+    let mut input: Value = serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    input["authority"] = json!({"allowed_accounts":[account]});
+    fs::write(&input_path, serde_json::to_string(&input).unwrap()).unwrap();
+
+    let mut extra = vec![
+        "--helpers",
+        helpers.to_str().unwrap(),
+        "--remainder-live",
+        "devin",
+        "--remainder-bin",
+        stub.to_str().unwrap(),
+    ];
+    if explicit_machine {
+        extra.push("--machine");
+        extra.push(&hostname);
+    }
+    let (code, decision, stderr) = recover_with_extra(&lab, &input_path, &extra);
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "select");
+    assert_eq!(decision["selected_template"], "second");
+    assert_eq!(decision["launch_decision"]["machine"], json!(hostname));
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap().lines().count(),
+        1,
+        "fixed live collector call count"
+    );
+}
+
+#[test]
+fn machine_default_allowlisted_live_fresh() {
+    machine_allowlisted_live_fresh(false);
+}
+
+#[test]
+fn machine_explicit_allowlisted_live_fresh() {
+    machine_allowlisted_live_fresh(true);
+}
+
+fn reserve_test_reservation(coordination: &Path, assignment: &str) -> String {
+    let mut reserve = admission_args(coordination, "reserve");
+    reserve.extend([
+        "--task-id".into(),
+        "task".into(),
+        "--assignment-id".into(),
+        assignment.into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "first".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+    ]);
+    let (code, stdout, stderr) = run_recover(&reserve);
+    assert_eq!(code, 0, "{stderr}");
+    serde_json::from_str::<Value>(&stdout).unwrap()["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn reconcile_test_reservation(coordination: &Path, reservation_id: &str) {
+    let mut reconcile = admission_args(coordination, "reconcile");
+    reconcile.extend([
+        "--reservation-id".into(),
+        reservation_id.into(),
+        "--evidence".into(),
+        "settled".into(),
+    ]);
+    let (code, _, stderr) = run_recover(&reconcile);
+    assert_eq!(code, 0, "{stderr}");
+}
+
+fn reservation_coordination(root: &Path) -> PathBuf {
+    let coordination = root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    coordination
+}
+
+#[test]
+fn store_same_assignment_wrong_reservation() {
+    let lab = SelectorLab::new();
+    let root = lab.root.join("same-assignment-wrong-reservation");
+    let coordination = reservation_coordination(&root);
+    let released = reserve_test_reservation(&coordination, "assignment-other");
+    let foreign = reserve_test_reservation(&coordination, "assignment-reserved");
+    reconcile_test_reservation(&coordination, &released);
+
+    let mut partial = settled_partial_attempt("assignment-other", "2026-12-03T01:59:15Z");
+    partial["reservation_id"] = json!(released);
+    partial["reservation_state"] = json!("released");
+    partial["unused_reservation_confirmed"] = json!(true);
+    let mut clean = prelaunch_attempt();
+    clean["assignment_id"] = json!("assignment-other");
+    clean["observed_at"] = json!("2026-12-03T01:59:20Z");
+    clean["reservation_id"] = json!(foreign.clone());
+    clean["reservation_state"] = json!("reserved");
+    clean["unused_reservation_confirmed"] = json!(true);
+    let input = lab.recovery_input(json!([partial, clean]));
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &["--coordination-dir", coordination_arg.as_str()],
+    );
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert!(
+        decision["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reservation-identity-mismatch")),
+        "{decision}"
+    );
+    assert_eq!(decision["reservation_id"], json!(foreign));
+    assert_eq!(
+        decision["reconciliation_reservations"],
+        json!([{"assignment_id":"assignment-other","reservation_id":foreign}])
+    );
+}
+
+#[test]
+fn verified_released_with_unresolved_launch() {
+    let lab = SelectorLab::new();
+    let root = lab.root.join("verified-released-unresolved-launch");
+    let coordination = reservation_coordination(&root);
+    let released = reserve_test_reservation(&coordination, "assignment-other");
+    reconcile_test_reservation(&coordination, &released);
+
+    let attempt = json!({
+        "assignment_id":"assignment-other",
+        "template":"first",
+        "outcome":"ambiguous-launch",
+        "evidence_source":"missing",
+        "observed_at":"2026-12-03T01:59:15Z",
+        "launch_receipt":{"started":"unknown","first_message_sent":"unknown"},
+        "worktree_changes":"unknown",
+        "reservation_id":released,
+        "reservation_state":"released",
+        "unused_reservation_confirmed":true,
+        "writer_settled":false,
+        "external_actions_rechecked":false
+    });
+    let input = lab.recovery_input(json!([attempt]));
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &["--coordination-dir", coordination_arg.as_str()],
+    );
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(
+        decision["reconciliation_assignment_ids"],
+        json!(["assignment-other"])
+    );
+    assert_eq!(decision["reservation_id"], Value::Null);
+    assert_eq!(decision["reconciliation_reservations"], json!([]));
+}
+
+fn clean_settled_attempt() -> Value {
+    json!({
+        "assignment_id":"assignment-1",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:59:40Z",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":"confirmed-none",
+        "writer_settled":true,
+        "external_actions_rechecked":true
+    })
+}
+
+fn cooldown_forward_reverse_decisions(
+    rows_forward: Value,
+    rows_reverse: Value,
+    fixed: bool,
+) -> ((i32, Value), (i32, Value)) {
+    let lab = SelectorLab::new();
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    let evidence_path = lab.root.join("remainder-cooldown-order.json");
+    fs::write(&evidence_path, evidence).unwrap();
+    let forward = lab.recovery_input(rows_forward);
+    let reverse = lab.recovery_input(rows_reverse);
+    let mut extra = vec!["--remainder-file", evidence_path.to_str().unwrap()];
+    let helpers = lab.root.join("helpers-cooldown-order.json");
+    if fixed {
+        fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+        extra.push("--helpers");
+        extra.push(helpers.to_str().unwrap());
+    }
+    let (forward_code, forward, forward_stderr) = recover_with_extra(&lab, &forward, &extra);
+    let (reverse_code, reverse, reverse_stderr) = recover_with_extra(&lab, &reverse, &extra);
+    assert_eq!(forward_stderr, reverse_stderr);
+    ((forward_code, forward), (reverse_code, reverse))
+}
+
+#[test]
+fn cooldown_equal() {
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    let pool = assessed_devin(&evidence)
+        .pool_keys
+        .first()
+        .expect("pool key")
+        .clone();
+    let zulu = quota_attempt_with_pool(&pool, "2026-12-03T03:00:00Z");
+    let offset = quota_attempt_with_pool(&pool, "2026-12-03T04:00:00+01:00");
+    let settled = clean_settled_attempt();
+    for fixed in [false, true] {
+        let ((forward_code, forward), (reverse_code, reverse)) = cooldown_forward_reverse_decisions(
+            json!([zulu.clone(), offset.clone(), settled.clone()]),
+            json!([settled.clone(), offset.clone(), zulu.clone()]),
+            fixed,
+        );
+        assert_eq!((forward_code, &forward), (reverse_code, &reverse));
+        assert_eq!(forward_code, 3, "{forward}");
+        assert_eq!(forward["wait_until"], "2026-12-03T03:00:00Z");
+    }
+}
+
+#[test]
+fn cooldown_mixed() {
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    let pool = assessed_devin(&evidence)
+        .pool_keys
+        .first()
+        .expect("pool key")
+        .clone();
+    let timed = quota_attempt_with_pool(&pool, "2026-12-03T03:00:00Z");
+    let mut untimed = quota_attempt_with_pool(&pool, "2026-12-03T03:00:00Z");
+    untimed["reset_at"] = Value::Null;
+    let settled = clean_settled_attempt();
+    for fixed in [false, true] {
+        let ((forward_code, forward), (reverse_code, reverse)) = cooldown_forward_reverse_decisions(
+            json!([timed.clone(), untimed.clone(), settled.clone()]),
+            json!([settled.clone(), untimed.clone(), timed.clone()]),
+            fixed,
+        );
+        assert_eq!((forward_code, &forward), (reverse_code, &reverse));
+        assert_eq!(forward_code, 4, "{forward}");
+        for candidate in forward["launch_decision"]["candidates"].as_array().unwrap() {
+            let reasons = candidate["reasons"].as_array().unwrap();
+            assert_eq!(
+                reasons
+                    .iter()
+                    .filter(|reason| *reason == &json!("shared-pool-exhausted-no-reset"))
+                    .count(),
+                1,
+                "{forward}"
+            );
+            assert_eq!(
+                reasons
+                    .iter()
+                    .filter(|reason| *reason == &json!("route-backoff-or-reset-pending"))
+                    .count(),
+                1,
+                "{forward}"
+            );
+        }
+    }
+}

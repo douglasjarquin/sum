@@ -298,6 +298,15 @@ fn compute_decision(
     args: &Args,
     recovery_filter: Option<&select::SelectionFilter>,
 ) -> Result<Decision, String> {
+    let inspected_machine = local_machine();
+    let normalized_args = if args.request.machine.is_none() && inspected_machine.is_some() {
+        let mut normalized = clone_args(args);
+        normalized.request.machine = inspected_machine.clone();
+        Some(normalized)
+    } else {
+        None
+    };
+    let args = normalized_args.as_ref().unwrap_or(args);
     let templates_dir = args
         .templates_dir
         .clone()
@@ -361,7 +370,6 @@ fn compute_decision(
     } else {
         None
     };
-    let inspected_machine = local_machine();
     let preflight_inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),
@@ -641,6 +649,18 @@ fn clone_args(args: &Args) -> Args {
     }
 }
 
+fn latest_time_value(values: impl IntoIterator<Item = String>) -> Option<String> {
+    values
+        .into_iter()
+        .filter_map(|value| remainder::parse_time_precise(&value).map(|time| (time, value)))
+        .max_by(|(left_time, left_value), (right_time, right_value)| {
+            left_time
+                .cmp(right_time)
+                .then_with(|| left_value.cmp(right_value))
+        })
+        .map(|(_, value)| value)
+}
+
 fn recovery_exit(action: recovery::RecoveryAction) -> ExitCode {
     match action {
         recovery::RecoveryAction::Select => ExitCode::SUCCESS,
@@ -890,11 +910,7 @@ fn real_recovery_decision(
                 .iter()
                 .filter_map(|cooldown| cooldown.wait_until.clone())
                 .collect();
-            if let Some(unblock_at) = waits
-                .into_iter()
-                .filter_map(|value| remainder::parse_time_precise(&value).map(|time| (time, value)))
-                .max_by_key(|(time, _)| *time)
-                .map(|(_, value)| value)
+            if let Some(unblock_at) = latest_time_value(waits)
                 && let Some(template) = decision.template.clone()
             {
                 wait_candidates.push(recovery::WaitCandidate {
@@ -951,11 +967,7 @@ fn real_recovery_decision(
                     cooldown.wait_until.clone()
                 })
                 .collect();
-            let unblock_at = applicable
-                .into_iter()
-                .filter_map(|value| remainder::parse_time_precise(&value).map(|time| (time, value)))
-                .max_by_key(|(time, _)| *time)
-                .map(|(_, value)| value);
+            let unblock_at = latest_time_value(applicable);
             if let Some(unblock_at) = unblock_at {
                 wait_candidates.push(recovery::WaitCandidate {
                     template: candidate.template.clone(),
@@ -1054,6 +1066,42 @@ fn real_recovery_decision(
     Ok(output)
 }
 
+fn exclude_verified_released_reservation_fields(
+    decision: &mut recovery::RecoveryDecision,
+    verified_released: &BTreeSet<(String, String)>,
+) {
+    if decision.action != recovery::RecoveryAction::ReconcileRequired
+        || verified_released.is_empty()
+        || decision.blockers.iter().any(|blocker| {
+            matches!(
+                blocker.as_str(),
+                "reservation-store-verification-required"
+                    | "reservation-identity-mismatch"
+                    | "reservation-active-or-uncertain-requires-reconciliation"
+                    | "pre-launch-reservation-use-unconfirmed"
+                    | "reservation-not-reconciled-released"
+            )
+        })
+    {
+        return;
+    }
+    decision.reconciliation_reservations.retain(|reservation| {
+        !verified_released.contains(&(
+            reservation.assignment_id.clone(),
+            reservation.reservation_id.clone(),
+        ))
+    });
+    decision.reservation_id = if decision.reconciliation_reservations.len() == 1 {
+        Some(
+            decision.reconciliation_reservations[0]
+                .reservation_id
+                .clone(),
+        )
+    } else {
+        None
+    };
+}
+
 fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
     let args = parse_recovery_args(raw)?;
     let bytes = read_recovery_input(&args.input)?;
@@ -1071,38 +1119,33 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
         );
     }
 
-    // Structural attempt-history contradictions are malformed input even when
-    // admission-store verification is also unavailable.
-    recovery::preflight(&input)?;
+    // Verify exact store references before semantic folding so reconciliation
+    // cannot substitute another reservation observed for the same assignment.
     let mut forced_decision = None;
     let needs_lookup = input
         .attempts
         .iter()
         .any(|attempt| attempt.reservation_id.is_some());
-    if args.coordination_dir.is_none() && needs_lookup {
-        forced_decision = Some(recovery::reservation_store_unverified(&input));
-    }
-    if forced_decision.is_none()
-        && let Some(dir) = &args.coordination_dir
+    let mut verified_released: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(dir) = &args.coordination_dir
         && needs_lookup
     {
         let reservations = Store::reservations_readonly(dir)?;
         let mut verification_failed = false;
         let mut identity_mismatch = false;
-        let mut affected: Vec<String> = Vec::new();
+        let mut affected: BTreeSet<(String, String)> = BTreeSet::new();
         for attempt in &mut input.attempts {
-            let Some(id) = &attempt.reservation_id else {
+            let Some(id) = attempt.reservation_id.clone() else {
                 continue;
             };
             let assignment_id = attempt.assignment_id.clone();
+            let pair = (assignment_id.clone(), id.clone());
             let Some(current) = reservations
                 .iter()
-                .find(|reservation| reservation.reservation_id == *id)
+                .find(|reservation| reservation.reservation_id == id)
             else {
                 verification_failed = true;
-                if !affected.contains(&assignment_id) {
-                    affected.push(assignment_id.clone());
-                }
+                affected.insert(pair);
                 continue;
             };
             let identity_matches = current.assignment_id == attempt.assignment_id
@@ -1115,16 +1158,14 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
             if !identity_matches {
                 verification_failed = true;
                 identity_mismatch = true;
-                if !affected.contains(&assignment_id) {
-                    affected.push(assignment_id.clone());
-                }
+                affected.insert(pair);
                 continue;
             }
             attempt.reservation_state = Some(current.state.clone());
-            if !matches!(current.state, ReservationState::Released)
-                && !affected.contains(&assignment_id)
-            {
-                affected.push(assignment_id.clone());
+            if matches!(current.state, ReservationState::Released) {
+                verified_released.insert(pair);
+            } else {
+                affected.insert(pair);
             }
         }
         if verification_failed {
@@ -1133,15 +1174,34 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
             } else {
                 "reservation-store-verification-required"
             };
+            let affected: Vec<recovery::ReconciliationReservation> = affected
+                .into_iter()
+                .map(
+                    |(assignment_id, reservation_id)| recovery::ReconciliationReservation {
+                        assignment_id,
+                        reservation_id,
+                    },
+                )
+                .collect();
             forced_decision = Some(recovery::reservation_reconciliation(
                 &input, blocker, &affected,
             ));
         }
     }
-    let decision = match forced_decision {
+    // Structural attempt-history contradictions are malformed input before any
+    // semantic or partial-work gate can return early. A store verification
+    // failure already failed closed above with more exact reservation identity.
+    if forced_decision.is_none() {
+        recovery::preflight(&input)?;
+    }
+    if args.coordination_dir.is_none() && needs_lookup {
+        forced_decision = Some(recovery::reservation_store_unverified(&input));
+    }
+    let mut decision = match forced_decision {
         Some(decision) => decision,
         None => real_recovery_decision(&input, &args.selection)?,
     };
+    exclude_verified_released_reservation_fields(&mut decision, &verified_released);
     println!(
         "{}",
         serde_json::to_string_pretty(&decision).expect("recovery decision serializes")
