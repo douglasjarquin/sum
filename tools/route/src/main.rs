@@ -16,6 +16,7 @@ type CredentialOverrides = Vec<(String, Option<String>)>;
 
 const USAGE: &str = "\
 usage:
+  sum-route contract
   sum-route inspect <template> [--templates-dir DIR]
   sum-route explain --role ROLE [options] [--json]
   sum-route select  --role ROLE [options] [--previous DECISION.json]
@@ -42,9 +43,11 @@ options:
   --min-quality N      quality floor for this assignment
   --templates-dir DIR  HC template directory (default: herdr-core config templates)
 
-All commands only read their inputs. explain and select return the same decision;
-select prints the JSON record for the task note. Exit 0 selected, 3 no eligible route,
-2 invalid input.";
+contract and inspect are read-only. explain and select write no routing state and
+return the same decision; explicit --remainder-live collection uses Remainder's
+own cache contract. The explicit reservation subcommands maintain caller-owned
+local admission files. select prints the JSON record for the task note.
+Exit 0 selected, 3 no eligible route, 2 invalid input.";
 
 struct Args {
     command: String,
@@ -531,6 +534,18 @@ fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() {
         println!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    if raw == ["contract"] {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&sum_route::contract::current())
+                .expect("contract serializes")
+        );
+        return ExitCode::SUCCESS;
+    }
+    if raw.first().map(String::as_str) == Some("contract") {
+        eprintln!("sum-route: contract takes no arguments");
         return ExitCode::from(2);
     }
     if matches!(

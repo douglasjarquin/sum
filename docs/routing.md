@@ -4,19 +4,104 @@
 It lives in `tools/route/` as a small Rust library with a command interface.
 HC still owns terminals, launches, and messages; [Work](../skills/sum-work/SKILL.md) and the [factory helper launch](../skills/sum-project-factory/references/operations.md#helper-launch) still own the assignment lifecycle.
 The helper never launches, consumes a model turn, or reads provider credentials.
-Its reservation subcommands only maintain local admission records when the caller explicitly uses them.
+`contract` and `inspect` are read-only and side-effect-free.
+`explain` and `select` write nothing and never maintain admission state; with file or offline inputs they are read-only and side-effect-free, while an explicit `--remainder-live` request invokes Remainder and may refresh Remainder's own cache under its contract.
+The `reserve`, `commit`, `release`, `reconcile`, and `reservations` subcommands maintain caller-owned local admission files only when the caller explicitly uses them.
+There is no service, daemon, startup wrapper, worker transport, task registry, background coordinator, global registration, or automatic build.
 Without it, or with no policy configured, the existing manual and fixed-template launches work unchanged.
 
-## Enable and disable
+## Caller at the delegation seam
 
-Build it with the pinned toolchain: `mise run route:build`.
-The binary is `tools/route/target/release/sum-route` in that checkout; call it by absolute path or put it on your own PATH.
+The already-running native agent is the caller.
+It does not become a routing service and does not hand its Thread to another harness or account.
+
+1. The running agent reads the approved task and the operator's standing policy.
+2. It gathers or supplies applicable template, capacity-fact, and Remainder evidence through the established owners: HC templates, operator-private routing files, explicit caller input, and the optional Remainder CLI.
+3. When executable policy evaluation is useful and a compatible helper artifact is available, it invokes the short-lived helper immediately before the decision.
+4. It receives a structured choice or explanation, a structured helper-unavailable state, or a precise no-eligible-route result.
+5. The same running agent performs the existing native HC launch and records the existing assignment evidence in the task note.
+
+Selecting a worker never switches the harness, account, model, permissions, or conversation identity of the Thread the user already started.
+`inspect` and `explain` never launch a worker and never create or mutate a reservation.
+`select` likewise never launches or maintains admission state; only an explicit reservation subcommand maintains admission state.
+Work remains the launch and task-lifecycle owner even when the helper supplies a decision.
+
+## Enable, discovery, compatibility, and disablement
+
+Build the optional artifact only through the development path with the pinned toolchain: `mise run route:build`.
+The canonical binary is `tools/route/target/release/sum-route` in the applicable Sum checkout.
 Write the private policy described below and keep it outside any repository, with mode `0600`.
 A factory keeps it as `routing.json` beside `helpers.json`; a lead's Work policy can live anywhere private, such as `~/.config/sum/routing.json`.
 
-To disable selection, stop passing the policy, or remove the binary.
+The applicable Sum checkout is the checkout that supplied the current instructions or the absolute `skills/*/SKILL.md` reference recorded in the helper brief or task note.
+When working inside that checkout, pass it explicitly as `--sum-checkout`.
+When working in a target repository or isolated worktree, pass the established instruction reference as `--sum-skill`.
+Never resolve the helper by searching `PATH`, guessing another checkout, installing a global command, or running a startup wrapper.
+
+Use the read-only resolver before helper-backed policy evaluation:
+
+```sh
+python3 "$SUM_CHECKOUT/tools/route/discover.py" \
+  --target "$TARGET_WORKTREE" \
+  --sum-skill "$SUM_CHECKOUT/skills/sum-work/SKILL.md" \
+  --routing-policy "$PRIVATE/routing.json"
+```
+
+`discover.py` is a self-contained Python standard-library probe.
+It validates that the target is inside a Git worktree, derives or validates the explicit Sum checkout reference, requires the exact canonical artifact path, invokes `sum-route contract` once with a bounded timeout, and prints strict `sum-route-discovery-v1` JSON.
+It never builds, installs, downloads, registers, or writes anything.
+A `--routing-policy` argument is the explicit opt-in used by the probe; omitting it returns `explicitly-disabled` without invoking the helper.
+When the caller intends to use explicit local admission for the assignment, also pass that caller-owned directory as `--coordination-dir` so the probe can classify unreadable, unsafe, corrupt, or locked admission state without creating or modifying it.
+A not-yet-created coordination directory below a writable parent is compatible because the explicit mutating admission command is responsible for creating it with private permissions; an existing unsafe or unreadable path is not compatible.
+Invalid resolver input exits 2 with a usage error rather than being misreported as a helper state.
+
+`sum-route contract` is itself side-effect-free and prints `sum-route-contract-v1` JSON with the package version, CLI contract version, output schema version, decision and reservation schema identifiers, and a deterministic source digest.
+The resolver independently recomputes that `sha256-length-prefixed-source-v1` digest from the checkout's `Cargo.toml`, `Cargo.lock`, `build.rs`, and recursive non-symlink regular files under `src/`.
+Symlinked files or directories are not digest inputs and are not traversed.
+The digest input is the length-framed domain separator `sum-route-source-v1` followed by lexicographically sorted forward-slash relative paths and file bytes, with every variable-length domain, path, or content frame encoded as an unsigned 64-bit big-endian length followed by its bytes.
+A binary built before a source edit is therefore stale and incompatible even when its package version did not change.
+The required contract fields are `schema`, `package`, `package_version`, `cli_contract_version`, `output_schema_version`, `decision_schema`, `reservation_schema`, `source_digest_algorithm`, and `source_digest`.
+The required discovery fields are `schema`, `target`, `sum_checkout`, `artifact`, `routing_policy`, `state`, `available`, `contract`, `reservation`, and `diagnostics`.
+Unknown additive fields in either JSON document are opaque extension data and are never interpreted.
+The required compatibility values currently are CLI contract version `1`, output schema version `1`, `sum-route-decision-v1`, and `sum-route-reservation-v1`.
+Missing required fields or wrongly typed required fields are `malformed-output`; well-formed but mismatched versions, schemas, package identity, or source digests are `incompatible`.
+
+A compatible artifact enables executable standing-policy selection, precise eligibility explanations, optional Remainder-backed ranking, and explicit local atomic admission commands.
+Without that artifact, every Sum instruction remains readable and direct native startup, ordinary maintenance, Resume, catch-up/status, manual template choice, fixed `helpers.json` launches, review, finish, and native HC operation remain available.
+The missing capabilities are deterministic helper evaluation of the standing routing policy and helper-maintained atomic admission records; the caller must not claim those guarantees when it uses the manual path.
+
+To disable selection, stop passing the policy, configure no `auto` role, or remove the binary.
 Work then falls back to its manual template choice, and the factory treats a role without a fixed setting as not configured.
+Reading instructions never compiles the helper, provisions Rust, downloads a runtime, reconfigures the chosen agent, or requires a startup ceremony.
 There is no service, startup hook, reset, or task-store migration to undo.
+
+
+## Helper states and usable fallback
+
+The discovery result has exactly one of these states.
+The first two are ordinary usable configurations; the rest are helper-unavailability or reduced-guarantee states, not proof about worker existence, quota, spending permission, or capacity.
+
+- `available`: the canonical artifact in the applicable Sum checkout passed package, contract, schema, and source-digest verification.
+  The caller may use helper-backed deterministic selection and may explicitly use local admission commands, while the same agent still owns the HC launch.
+- `explicitly-disabled`: no routing policy was supplied or the operator deliberately left the role outside automatic routing.
+  Ordinary conversation, maintenance, Resume, catch-up/status, manual templates, and fixed helper launches remain fully usable with zero build, install, or startup ceremony.
+- `absent`: the canonical artifact is missing or not executable.
+  Use the ordinary manual or fixed launch path when it is otherwise authorized, and state the reduced guarantee only when that assignment needed executable policy evaluation or helper-maintained atomic admission.
+- `incompatible`: the artifact is stale, version- or schema-mismatched, source-mismatched, or an unrelated executable.
+  Refuse it rather than silently treating it as valid; use the declared manual/fixed fallback or record the assignment-specific limitation.
+- `failed`: the bounded contract or selection invocation crashed or exited unexpectedly.
+  Do not retry in a loop, treat the failure as a successful selection, or duplicate a launch; use the declared fallback or record the limitation.
+- `timed-out`: the bounded invocation exceeded its deadline and was killed.
+  A read-only selection timeout only makes that evaluation unavailable; a timeout around a mutating reservation operation leaves that operation uncertain until the caller inspects the reservation store and assignment evidence, and it never authorizes capacity release or a duplicate launch by itself.
+- `malformed-output`: stdout was truncated, non-JSON, duplicate-keyed, or missing required schema fields.
+  Reject it cleanly and never parse it loosely.
+- `inaccessible-reservation`: the explicitly supplied coordination directory or admission files are unreadable, corrupt, unsafe, or locked.
+  Preserve every unresolved assignment and reconcile the actual terminal, report, reservation, and remote effects before releasing capacity, retrying an uncertain effect, or concluding that no worker exists.
+
+A helper failure never silently relaxes a spending, permission, concurrency, capability, machine, project, context, or explicit-pin constraint merely to dispatch.
+Independent authorized work continues when one assignment has an unavailable-guarantee limitation.
+Report the limitation once, concisely, where it matters in the task note or final report; do not turn an optional-tool problem into a recurring bootstrap or approval interview.
+For an uncertain possibly-live HC effect, follow Work's assignment lifecycle and Resume reconciliation before settlement or replacement.
 
 ## Precedence
 
@@ -259,6 +344,7 @@ The lock and files are local workspace/core coordination only, not distributed c
 ## Commands and records
 
 ```sh
+sum-route contract
 sum-route explain --role build --policy "$POLICY" --machine studio --project owner/repo --context work
 sum-route select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --previous "$NOTE_DIR/build-route.json"
 sum-route select  --role build --policy "$POLICY" --machine studio --prefer-template devin-swe21-high
@@ -290,7 +376,7 @@ If either inspection fails, the executable is missing, the terminal's observable
 When routing is enabled and a fixed `helpers.json` entry is argv-only, a successful decision validates that exact argv but intentionally records only its digest and executable.
 Before launch, copy the private `helpers.json` once to a per-launch private snapshot, set that snapshot read-only, and treat it as immutable for that launch.
 When routing is enabled, pass the snapshot to `sum-route select --helpers`.
-Whether routing selected the entry or routing is disabled or `sum-route` is absent, the launcher must parse the same snapshot and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
+Whether routing selected the entry or discovery did not return `available`, the launcher must parse the same snapshot and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg` when that fixed launch is otherwise authorized.
 Never launch an unverified reread of the mutable source `helpers.json`; if the snapshot is edited or replaced before launch, discard any decision based on it and begin again from a new snapshot.
 Do not reconstruct the argv from a redacted routing decision or substitute a template for an argv-only entry.
 Record in the task note the role, `source` (`user-pin`, `helpers-pin`, or `policy`), `requested_pin` when present, template, template revision, policy revision, machine, project, context, capability and quality filters, and reason codes.
@@ -305,6 +391,6 @@ Compound Engineering work-engine and cross-model defaults stay off, as declared 
 
 ## Qualification
 
-Fixture tests in `tools/route/tests/` prove policy, allowance-evidence, and reservation behavior only.
+Fixture tests in `tools/route/tests/` prove policy, allowance-evidence, reservation, contract, discovery, compatibility, timeout, malformed-output, stale-binary, fake-PATH-binary, and inaccessible-reservation behavior only.
 Live Remainder qualification is separate; see [issue 398 evidence](verification/issue-398.md).
-Each harness claimed as supported still needs an actual native launch recorded under [issue 397 evidence](verification/issue-397.md).
+Direct-start and helper-backed launch qualification for each harness claimed as supported still needs an authenticated operator walkthrough; see [issue 403 evidence](verification/issue-403.md) and [issue 397 evidence](verification/issue-397.md).

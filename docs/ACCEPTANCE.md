@@ -11,6 +11,10 @@ Do not restart the user's shared core or mutate foreign terminals.
 | Scenario | Observable result |
 | --- | --- |
 | Ordinary entry | Existing native terminal, same usual agent/conversation, task requested without Sum build/init/setup |
+| Direct start: Codex | Open Herdr, `cd` into the Sum checkout, start Codex directly with `--no-daemon`, converse, request delegated work, and receive the helper report; no Sum build, install, startup command, global registration, or harness/account switch appears |
+| Direct start: Grok | Open Herdr, `cd` into the Sum checkout, start Grok directly, converse, request delegated work, and receive the helper report; no Sum build, install, startup command, global registration, or harness/account switch appears |
+| Direct start: Devin | Open Herdr, `cd` into the Sum checkout, start Devin directly, converse, request delegated work, and receive the helper report; no Sum build, install, startup command, global registration, or harness/account switch appears |
+| Optional routing fallback | With the routing artifact absent or disabled, the same direct-start conversation can still use manual or fixed launches; stale, incompatible, failed, timed-out, malformed, or reservation-inaccessible helper results produce the documented limitation/fallback without relaxing pins, permissions, spending, or concurrency and without treating the result as proof that no worker exists |
 | Native parentage | Actual lead child, notifications enabled, parent-linked lifetime |
 | Background work | Real project command and interactive reviewer run while lead remains available for messages |
 | Success and failure | Native test exit notifications plus inspected actual output/status for both zero and nonzero exits |
@@ -27,7 +31,7 @@ Do not restart the user's shared core or mutate foreign terminals.
 | [Current-status refresh](verification/issue-393.md#current-status-walkthrough-fixture) | A requested current-status view refreshes only relevant authorized sources, names those refreshed sources, marks unavailable or unverified sources, performs no unrelated mutation or dispatch, and does not block already-authorized independent work |
 | [Optional decision clearing](verification/issue-393.md#optional-decision-clearing-walkthrough) | Only an explicit clearing request starts a one-at-a-time decision walkthrough; the recorded actual answer and source do not become application evidence or authorization to mutate unrelated state |
 | `routing.allowance-live` | Live native Remainder-backed routing evidence for the [routing feature](features/routing.md) under the [issue #398 qualification](verification/issue-398.md); unavailable live scenarios remain unrun/open rather than inferred from fixtures |
-| `routing.native-launch` | Live native launch evidence for the [routing feature](features/routing.md) under the [issue #397 qualification](verification/issue-397.md); per-harness qualification for Devin, Grok, Codex, and Claude remains unrun/open for lead/operator evidence |
+| `routing.native-launch` | Live native launch evidence for the [routing feature](features/routing.md) under the [issue #397 qualification](verification/issue-397.md) and the [direct-start/helper qualification](verification/issue-403.md); the already-running lead must invoke the compatible helper at the delegation seam when routing is enabled and then launch exactly one selected HC worker, with per-harness qualification for Devin, Grok, Codex, and Claude remaining unrun/open for lead/operator evidence |
 | Completion | Every required result resolved against final stable candidate, within publication authority |
 | Cleanup | Completed builder closes after report collection while PR remains open; exact owned terminals removed, required child results accounted for, reports/output/branches/worktrees and unrelated terminals preserved |
 | Legacy adoption | Separate checkout leaves legacy callbacks, tasks, records, and worktrees intact |

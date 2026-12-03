@@ -1,0 +1,94 @@
+# Direct startup and routing helper contract evidence
+
+## Scope and baseline
+
+Issue [#403](https://github.com/douglasjarquin/sum/issues/403) qualifies direct native startup and the optional agent-invoked routing helper contract.
+The branch base is `a5a1926323f393938293f6d67d15c2456d5c1c7f`.
+The final committed head identifies the exact candidate.
+This record separates observed local evidence from authenticated interactive Herdr scenarios.
+
+At that base, `sum-route` already provided policy selection and explicit admission commands.
+It had no side-effect-free machine-readable compatibility contract, no checkout-scoped resolver, no stale-source detection independent of package version, and no single canonical fallback contract for all helper-unavailability states.
+The architecture text also described the whole helper as read-only even though explicit reservation subcommands maintain caller-owned files.
+
+## Implementation evidence
+
+The candidate adds `sum-route contract`, implemented by `tools/route/src/contract.rs` and dispatched in `tools/route/src/main.rs`.
+The command writes nothing and prints `sum-route-contract-v1` JSON containing the package version, CLI contract version `1`, output schema version `1`, decision schema, reservation schema, digest algorithm, and embedded source digest.
+`tools/route/build.rs` embeds a deterministic `sha256-length-prefixed-source-v1` digest over `Cargo.toml`, `Cargo.lock`, `build.rs`, and the recursive `src/` sources.
+
+The candidate adds the self-contained standard-library resolver `tools/route/discover.py`.
+It requires an explicit applicable checkout or an explicit `skills/*/SKILL.md` reference, validates that the target is inside a Git worktree, resolves only `<checkout>/tools/route/target/release/sum-route`, invokes the contract command once under a bounded timeout, independently recomputes the source digest, and emits strict `sum-route-discovery-v1` JSON.
+It never searches `PATH`, builds, installs, downloads, registers, or writes.
+Unknown additive JSON fields remain opaque.
+
+## Automated controlled evidence
+
+`tools/route/tests/discovery.rs` adds twelve controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
+They cover:
+
+- `available` from a separate temporary target Git worktree through the explicit Sum skill reference;
+- no filesystem writes during successful discovery;
+- a fake `sum-route` earlier on `PATH` remaining unused in both available and absent cases;
+- `explicitly-disabled` when no routing policy is supplied;
+- `absent` when the canonical artifact does not exist;
+- `incompatible` when source changes after the binary was built, proving stale-binary detection;
+- `incompatible` when well-formed JSON carries the wrong CLI contract version;
+- `failed` for an unexpected nonzero helper exit;
+- `timed-out` for a hanging helper process group killed by the bounded probe;
+- `malformed-output` for non-JSON, duplicate-keyed JSON, missing-required-field schema output, non-strict constants, and oversized output under the bounded capture;
+- unknown additive contract fields remaining opaque while a valid contract is `available`;
+- a not-yet-created coordination directory remaining compatible without the read-only probe creating it;
+- `inaccessible-reservation` for corrupt admission JSON, a locked admission lock file, and a reservation directory without the required private owner-writable mode.
+
+`tests/test_route_discovery.py` adds three Cargo-free controlled tests proving that the resolver still returns structured `absent` and `explicitly-disabled` fallback states when no Rust toolchain or helper binary is present, while a missing explicit checkout remains a usage error rather than a helper state.
+The tests prove controlled CLI, discovery, compatibility, and fault-handling behavior.
+They do not prove authenticated native startup, live HC delegation, provider quota, or interactive harness behavior.
+
+## Observed local evidence
+
+Non-mutating local version probes observed `codex-cli 0.173.0`, `grok 1.0.92 (b06756fd6256) [stable]`, `devin 3000.16.11 (75828d707425)`, and `hc 0.1.23` present on the development host.
+These presence and version observations are not interactive harness or HC qualification.
+
+With pinned Rust `1.100.0`, `mise run route:build` completed with exit 0 and produced `tools/route/target/release/sum-route`.
+The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` warning while still finishing successfully.
+
+A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
+The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:0fddcaadc612a442bb2984e717baaa7880777649895496e5d5cdd1f912e78fa5`.
+A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
+The temporary directory was removed after the observation.
+This was local non-destructive evidence only; no HC worker was launched.
+
+The full verification commands, exit codes, and test counts for the committed candidate are recorded in the build report and in the canonical verification artifacts when available.
+
+## Direct-start walkthrough matrix
+
+These rows are operator qualification scenarios, not claims observed in this bounded maintenance session.
+The required flow for each row is: open Herdr, `cd` into the Sum checkout, start the native agent directly, converse, request delegated work, and receive the worker report.
+No Sum build, install, startup command, global registration, harness switch, or account switch is part of the flow.
+
+| Harness | Required direct start | Helper routing scenario | Status in this record |
+| --- | --- | --- | --- |
+| Codex | `codex --no-daemon` in an HC-backed Herdr terminal | First with routing absent or disabled using the manual/fixed path; then, when the operator enables it, with an `available` compatible artifact | manual operator scenario, unrun here |
+| Grok | `grok` in an HC-backed Herdr terminal | First with routing absent or disabled using the manual/fixed path; then, when the operator enables it, with an `available` compatible artifact | manual operator scenario, unrun here |
+| Devin | `devin` in an HC-backed Herdr terminal | First with routing absent or disabled using the manual/fixed path; then, when the operator enables it, with an `available` compatible artifact | manual operator scenario, unrun here |
+
+This bounded `sum-develop` assignment explicitly prohibited `hc run` and delegation.
+The API maintenance session also is not an authenticated interactive Herdr operator session.
+Therefore no live multi-harness walkthrough was fabricated or inferred from local CLI evidence.
+
+## Fallback and reconciliation evidence
+
+The canonical fallback contract is documented in [template routing](../routing.md#helper-states-and-usable-fallback) and referenced by [Work](../../skills/sum-work/SKILL.md), [Resume](../../skills/sum-resume/SKILL.md), and [factory operations](../../skills/sum-project-factory/references/operations.md).
+It states that helper unavailability is not worker, quota, capacity, or spending evidence; explicit pins and permission/spend/concurrency constraints are not relaxed; independent authorized work continues; and uncertain reservation effects are reconciled before release or retry.
+Automated tests exercise corrupt, locked, and unsafe or unwritable admission files as `inaccessible-reservation`.
+They do not exercise live reservation reconciliation because doing so would require actual HC assignment effects.
+
+## Non-claims and remaining qualification
+
+No authenticated Codex, Grok, or Devin direct-start walkthrough ran here.
+No `hc run` worker was launched.
+No live Remainder provider collection ran.
+No spending permission, quota state, worker existence, or capacity availability is inferred from helper fixtures.
+The optional Jev `TYPESAFE_API_KEY` activation and fallback contract remains owned by issues #401, #402, and #404 and was not changed by this work.

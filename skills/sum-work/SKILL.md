@@ -131,7 +131,11 @@ Every explicit user constraint wins even when the user does not name a template.
 When the user names a template for this assignment, that pin wins.
 When the user constrains the harness, account, model, or permission mode without naming a template, use a matching explicit `--pin` only after inspecting that the template satisfies every constraint; if no installed template can express and verify the constraint, use the existing manual launch path instead.
 Never let standing routing policy substitute for or override an explicit user choice.
-Only when no such explicit constraint applies and the operator has enabled [template routing](../../docs/routing.md), run `sum-route select` for the role immediately before launch and use the selected template without asking again.
+At the delegation seam the already-running native lead remains the caller: it reads the task and standing policy, supplies facts through the established owners, optionally invokes the helper, receives the structured result, performs the HC launch itself, and records the assignment evidence.
+Selecting a worker never switches the harness, account, model, permissions, or identity of the user's existing Thread.
+Only when no such explicit constraint applies and the operator has enabled [template routing](../../docs/routing.md), first use the canonical discovery and compatibility contract in [template routing](../../docs/routing.md#enable-discovery-compatibility-and-disablement).
+When the result is `available`, run the resolved canonical `sum-route select` for the role immediately before launch and use the selected template without asking again.
+For any other helper state, apply the declared fallback in [template routing](../../docs/routing.md#helper-states-and-usable-fallback) without treating helper failure as worker, quota, capacity, or spend evidence.
 If a current-authority `consumer-apply` reviewer or computer continuation produced an eligible preference for this launch, include its `--prefer-template` hint, or its `--prefer-machine` hint only when that machine is the verified local machine being inspected, in that selector invocation; the hint remains only a tie-breaker inside the already eligible candidate set.
 A foreign machine preference is not a local template-affinity hint; apply an already-authorized alternate-computer placement before local routing in that target context, or keep ordinary placement when no such placement authority exists.
 When the operator supplies Remainder evidence, pass it as pre-captured `--remainder-file` input or use explicit bounded `--remainder-live` provider collection; never read provider credentials or create a quota service from Work.
@@ -154,8 +158,9 @@ Any inspection failure, missing executable, template mismatch, argv difference, 
 When routing input includes a fixed argv-only helper entry, use the immutable private snapshot procedure in [template routing](../../docs/routing.md#commands-and-records) before launch.
 Record its source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, allowance/spend explanation, reservation identifier when used, and reason codes in the task note; on no eligible route, record that blocker and continue independent work.
 Pass only the verified local hostname as `--machine` or omit it for a local launch; never let local inspection stand in for a remote machine.
-When routing is disabled or `sum-route` is absent, do not invoke the selector; use the existing manual template choice as before.
-For a fixed argv-only entry in that state, use the same immutable private snapshot procedure and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
+When routing is disabled or discovery does not return `available`, do not invoke the selector; use the existing manual template choice when it is otherwise authorized, or record the assignment-specific reduced guarantee required by [template routing](../../docs/routing.md#helper-states-and-usable-fallback).
+A failed, stale, malformed, timed-out, or missing helper response is never proof that no worker exists and never releases an unresolved admission by itself.
+For a fixed argv-only entry in a non-helper state, use the same immutable private snapshot procedure and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
 Do not substitute a one-shot print-mode agent for an interactive helper.
 Default launches omit `--no-parent`, `--no-notify`, and `--outlive-parent`.
 An exceptional outliving helper needs an explicit reason and manual recovery/reporting plan in the task note.
