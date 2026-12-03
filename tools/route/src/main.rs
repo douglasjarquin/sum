@@ -1,7 +1,8 @@
 //! `sum-route`: short-lived, read-only command interface over the routing library.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -168,8 +169,51 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
     }
 }
 
+fn read_io(path: &PathBuf) -> std::io::Result<Vec<u8>> {
+    const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("input exceeds {MAX_INPUT_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    read_io(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn explicit_pin_consumes_remainder(request: &Request, policy: &Policy) -> bool {
+    let Some(pin) = request.pin.as_deref() else {
+        return false;
+    };
+    let Some(task_id) = request.task_id.as_deref() else {
+        return false;
+    };
+    policy.task_grants.values().any(|grant| {
+        grant.task_id == task_id
+            && grant.role == request.role
+            && grant.template == pin
+            && grant.account_ref.is_some()
+    })
 }
 
 fn local_machine() -> Option<String> {
@@ -253,7 +297,7 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
     };
     let policy = match &args.policy {
         Some(path) => {
-            let bytes = match fs::read(path) {
+            let bytes = match read(path) {
                 Ok(bytes) => bytes,
                 // A genuine current-turn user pin outranks optional lower-priority
                 // automatic inputs. Persistent fixed helpers remain constrained by
@@ -278,7 +322,7 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
     };
     let facts = if automatic {
         match &args.facts {
-            Some(path) => match fs::read(path) {
+            Some(path) => match read_io(path) {
                 Ok(bytes) => Some((Facts::parse(&bytes)?, digest::bytes(&bytes))),
                 // The documented capacity contract treats a missing facts file as unknown,
                 // not invalid input. Other read failures remain configuration errors.
@@ -297,9 +341,15 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
         None => None,
     };
     let inspected_machine = local_machine();
+    let pin_needs_remainder = policy
+        .as_ref()
+        .is_some_and(|(policy, _)| explicit_pin_consumes_remainder(&args.request, policy));
+    let skip_remainder_files = args.request.pin.is_some() && !pin_needs_remainder;
     let mut remainder_sets = Vec::new();
-    for path in &args.remainder_files {
-        remainder_sets.push(remainder::read_file(path));
+    if !skip_remainder_files {
+        for path in &args.remainder_files {
+            remainder_sets.push(remainder::read_file(path)?);
+        }
     }
     let file_remainder =
         (!remainder_sets.is_empty()).then(|| remainder::merge(remainder_sets.iter().cloned()));
@@ -350,9 +400,6 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
                 // current-account evidence; unrelated authorization failures never
                 // trigger provider access.
                 let probe = select::decide(&args.request, &preflight_inputs);
-                let non_account_failure = probe.reasons.iter().any(|reason| {
-                    reason != "account-unverified" && reason != "pinned-template-unavailable"
-                });
                 let needs_account = policy.as_ref().is_some_and(|(policy, _)| {
                     policy.task_grants.values().any(|grant| {
                         grant.task_id.as_str()
@@ -362,10 +409,17 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
                             && grant.account_ref.is_some()
                     })
                 });
-                if !non_account_failure
-                    && needs_account
+                if needs_account
                     && let Some(facts) = &probe.launch
                     && facts.harness == *provider
+                    && entry.template.as_deref().is_some_and(|template| {
+                        select::fixed_live_collectible(
+                            &args.request,
+                            &preflight_inputs,
+                            template,
+                            facts,
+                        )
+                    })
                 {
                     let profile = facts
                         .credential_profile
@@ -386,6 +440,12 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
                 ));
             }
         }
+    }
+    if !args.remainder_live.is_empty() {
+        args.request.now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
     }
     let remainder_evidence = (!remainder_sets.is_empty()).then(|| remainder::merge(remainder_sets));
     let inputs = Inputs {

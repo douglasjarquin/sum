@@ -26,8 +26,10 @@ There is no service, startup hook, reset, or task-store migration to undo.
 3. A `helpers.json` entry of `{"auto": true}`, or a Work launch with no helpers file, uses the standing policy only when no explicit user constraint applies.
 
 A pin is still inspected: a missing template, missing executable, a Codex command without `--no-daemon`, or a template that no longer matches its `helpers.json` argv refuses the launch instead of falling back.
-Because the lower-precedence policy is not used to choose those launches, a malformed automatic policy or facts file does not disable a valid explicit pin or fixed helper.
+An explicit current-turn `--pin` ignores missing or malformed lower-priority automatic policy or facts input because that input is not used to choose the pinned launch.
+A routing-enabled fixed `helpers.json` entry is different: when an enrolled `--policy` is supplied, unreadable or malformed policy fails closed with invalid input so scoped restrictions and revocations cannot be silently dropped.
 When valid policy evidence is present, a persistent fixed helper still honors applicable current-task restrictions: exact revoked grants, operation and machine/project/context restrictions, and explicit technical boundaries refuse rather than widening the persistent default.
+The routing-disabled fixed path, with no enrolled policy and `--helpers` only, keeps its existing behavior unchanged.
 A factory role absent from `helpers.json` remains `role-not-configured`, as before.
 Malformed `helpers.json` document structure rejects the input before selection, but semantic validation is role-local: an invalid sibling role does not block a valid requested role, while an invalid requested role still exits 2.
 

@@ -6,7 +6,7 @@
 //! launch context approved for a template.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -751,24 +751,32 @@ fn valid_control_or_unknown(value: &str) -> bool {
     matches!(value, "true" | "false" | "unknown")
 }
 
-pub fn read_file(path: &Path) -> EvidenceSet {
+pub fn read_file(path: &Path) -> Result<EvidenceSet, String> {
     let label = format!(
         "evidence-file:{}",
         digest::short(&digest::bytes(path.display().to_string().as_bytes()))
     );
-    let bytes = File::open(path).and_then(|file| {
-        let mut bytes = Vec::new();
-        file.take(MAX_EVIDENCE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
-    match bytes {
-        Ok(bytes) => EvidenceSet::parse(&bytes, &label),
-        _ => EvidenceSet {
-            diagnostics: vec![format!("{label}:evidence-unavailable")],
-            ..EvidenceSet::default()
-        },
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
+    let file = options
+        .open(path)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_EVIDENCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(EvidenceSet::parse(&bytes, &label))
 }
 
 pub fn merge(sets: impl IntoIterator<Item = EvidenceSet>) -> EvidenceSet {
@@ -2405,6 +2413,29 @@ pub fn verified_fresh_account_for_launch(
     if provider != harness || !matches!(provider.as_str(), "codex" | "grok" | "devin") {
         return LaunchAccountEvidence::Absent;
     }
+    let profile = launch_profile.unwrap_or("default");
+    let unscoped_allowed = unscoped_outcome_allowed(&provider, policy, launch_env_keys);
+    let scoped_unavailable = collection_context
+        .and_then(|context| {
+            evidence
+                .scoped_context_outcomes
+                .get(&scoped_context_outcome_key(&provider, profile, context))
+        })
+        .map(String::as_str)
+        .or_else(|| {
+            unscoped_allowed.then_some(())?;
+            evidence
+                .scoped_outcomes
+                .get(&scoped_outcome_key(&provider, profile))
+                .map(String::as_str)
+        })
+        == Some("unavailable");
+    // A failed same-scope refresh is newer authority than any pre-refresh
+    // captured identity for that scope. Never fall back across it; unrelated
+    // provider/profile/context keys remain isolated by the scoped maps.
+    if scoped_unavailable {
+        return LaunchAccountEvidence::Unusable;
+    }
     let observations: Vec<_> = evidence
         .for_provider(&provider)
         .into_iter()
@@ -2424,8 +2455,6 @@ pub fn verified_fresh_account_for_launch(
         .first()
         .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
     else {
-        let profile = launch_profile.unwrap_or("default");
-        let unscoped_allowed = unscoped_outcome_allowed(&provider, policy, launch_env_keys);
         let scoped = collection_context
             .and_then(|context| {
                 evidence

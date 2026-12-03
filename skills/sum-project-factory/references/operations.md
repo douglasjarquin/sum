@@ -142,7 +142,8 @@ Document structure stays strict, while launch-setting validation is role-local: 
 
 A role entry of `{"auto": true}` instead opts that role into automatic [template routing](../../../docs/routing.md) under a private `routing.json` beside `helpers.json`.
 Fixed `template` and `argv` entries stay pins and are never replaced by policy.
-When routing is enabled, both named and argv-only fixed entries use the same scoped selector inputs as an automatic entry, including the enrolled `--policy` file: exact `--task-id`, `--project`, `--operation`, trusted `--launch-cwd`, verified `--account-evidence` needed by an exact grant, and every explicitly required `--require-technical-boundary`.
+When routing is enabled, both named and argv-only fixed entries use the same scoped selector inputs as an automatic entry, including the enrolled `--policy` file: exact `--task-id`, `--project`, `--operation`, trusted `--launch-cwd`, fresh verified same-context Remainder evidence for an exact account-bound grant, and every explicitly required `--require-technical-boundary`.
+Repeatable `--account-evidence` is optional corroboration for that grant and never a standalone substitute for current Remainder evidence.
 
 Before reserving a lane or claiming a new issue, resolve the assignment's launch settings from the enrolled profile directory.
 If using a named template, inspect it on the isolated factory core and verify that its command, account, and permissions match the operator's approval.

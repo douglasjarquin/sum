@@ -459,9 +459,20 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     } else {
         gitdir.join(raw)
     };
-    let backlink = std::fs::canonicalize(backlink).map_err(|_| CodexConfigError::Invalid)?;
-    let pointer = std::fs::canonicalize(pointer).map_err(|_| CodexConfigError::Invalid)?;
-    if backlink != pointer {
+    if backlink.file_name().and_then(|name| name.to_str()) != Some(".git") {
+        return Err(CodexConfigError::Invalid);
+    }
+    let backlink_metadata =
+        std::fs::symlink_metadata(&backlink).map_err(|_| CodexConfigError::Invalid)?;
+    if backlink_metadata.file_type().is_symlink() || !backlink_metadata.file_type().is_file() {
+        return Err(CodexConfigError::Invalid);
+    }
+    let registered_checkout = backlink.parent().ok_or(CodexConfigError::Invalid)?;
+    let registered_checkout =
+        std::fs::canonicalize(registered_checkout).map_err(|_| CodexConfigError::Invalid)?;
+    let current_checkout =
+        std::fs::canonicalize(marker_dir).map_err(|_| CodexConfigError::Invalid)?;
+    if registered_checkout != current_checkout {
         return Err(CodexConfigError::Invalid);
     }
 
@@ -494,9 +505,12 @@ fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
     let cwd = std::fs::canonicalize(cwd).map_err(|_| CodexConfigError::Invalid)?;
     for ancestor in cwd.ancestors() {
         let marker = ancestor.join(".git");
-        let Ok(metadata) = std::fs::metadata(&marker) else {
+        let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
             continue;
         };
+        if metadata.file_type().is_symlink() {
+            return Err(CodexConfigError::Invalid);
+        }
         if metadata.is_dir() {
             if marker.join("HEAD").is_file() {
                 return Ok(ProjectDiscovery {

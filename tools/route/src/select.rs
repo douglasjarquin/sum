@@ -351,6 +351,8 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
                 .any(|reason| reason != "account-unverified");
             let grant_authorized =
                 grants.is_empty() || grant.is_some() || !non_account_grant_failure;
+            let live_grant_collectible = grants.is_empty()
+                || task_grant_live_collectible(&grants, name, candidate, facts, request);
             let unrestricted = restricted(&candidate.machines, &request.machine, "machine")
                 .is_none()
                 && restricted(&candidate.projects, &request.project, "project").is_none()
@@ -385,6 +387,7 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
                 && capabilities
                 && unrestricted
                 && grant_authorized
+                && live_grant_collectible
                 && concurrency
                 && !foreign_provider
             {
@@ -448,6 +451,71 @@ fn valid_account_attestation(attestation: &str, facts: &LaunchFacts, request: &R
         return false;
     }
     account_attestation(facts, launch_cwd, account).as_deref() == Some(attestation)
+}
+
+fn static_account_context_valid(
+    grant: &crate::policy::TaskGrant,
+    facts: &LaunchFacts,
+    request: &Request,
+) -> bool {
+    let Some(reference) = grant.account_ref.as_ref() else {
+        return true;
+    };
+    if request.launch_cwd.is_none() {
+        return false;
+    }
+    request.account_evidence.iter().all(|evidence| {
+        evidence == reference && valid_account_attestation(evidence, facts, request)
+    })
+}
+
+/// Whether exact-grant state permits one requested live account refresh.
+/// Missing fresh Remainder evidence is collectible; contradictory static
+/// corroboration, a missing launch directory, or any other authorization
+/// failure cannot be repaired by invoking the provider.
+fn task_grant_live_collectible(
+    grants: &[&crate::policy::TaskGrant],
+    template: &str,
+    candidate: &crate::policy::Candidate,
+    facts: &LaunchFacts,
+    request: &Request,
+) -> bool {
+    grants
+        .iter()
+        .copied()
+        .filter(|grant| grant.template == template)
+        .any(|grant| {
+            let mismatches = grant_mismatches(grant, candidate, facts, request, None);
+            mismatches
+                .iter()
+                .all(|reason| reason == "account-unverified")
+                && static_account_context_valid(grant, facts, request)
+        })
+}
+
+/// Structured fixed-helper live-collection eligibility. Selection result
+/// markers such as `helpers-pin` are outcomes, not authorization failures.
+pub fn fixed_live_collectible(
+    request: &Request,
+    inputs: &Inputs,
+    template: &str,
+    facts: &LaunchFacts,
+) -> bool {
+    let Some((policy, _)) = inputs.policy else {
+        return false;
+    };
+    let Some(candidate) = policy.templates.get(template) else {
+        return false;
+    };
+    let grants = task_grants(policy, request);
+    if grants.is_empty() {
+        return false;
+    }
+    let problems = fixed_template_problems(request, inputs, Source::HelpersPin, template, facts);
+    if problems.iter().any(|reason| reason != "account-unverified") {
+        return false;
+    }
+    task_grant_live_collectible(&grants, template, candidate, facts, request)
 }
 
 fn authorization(

@@ -2021,6 +2021,13 @@ fn codex_real_worktree_registration_is_required_for_repository_trust() {
     write_layer_config(&spoof);
     let spoofed = inspect_at(&lab, "codex-inherited", &spoof);
     assert_eq!(spoofed.permission_posture, PermissionPosture::Unknown);
+
+    let symlinked = lab.root.join("symlinked-checkout");
+    fs::create_dir_all(&symlinked).unwrap();
+    std::os::unix::fs::symlink(linked.join(".git"), symlinked.join(".git")).unwrap();
+    write_layer_config(&symlinked);
+    let symlinked = inspect_at(&lab, "codex-inherited", &symlinked);
+    assert_eq!(symlinked.permission_posture, PermissionPosture::Unknown);
 }
 
 #[test]
@@ -2346,5 +2353,404 @@ fn cli_boundary_inspect_digest_matches_select_digest() {
     assert_eq!(
         inspected["permission_config_digest"],
         decision["candidates"][0]["authorization"]["permission_config_digest"]
+    );
+}
+
+fn exact_cli_args(lab: &Lab, fixed: bool) -> (Vec<String>, PathBuf) {
+    let mut policy = lab.policy();
+    add_grant(&mut policy, lab, "devin-dangerous");
+    policy["roles"]["build"]["preference"] = json!(["devin-dangerous"]);
+    policy["task_grants"]["g1"]["machine"] = json!(local_machine());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    policy["task_grants"]["g1"]["expires_at"] = json!(now + 120);
+    let attestation = policy["task_grants"]["g1"]["account_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let policy_path = lab.root.join("routing.json");
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let mut args = vec![
+        "select".to_string(),
+        "--role".into(),
+        "build".into(),
+        "--policy".into(),
+        policy_path.to_string_lossy().into_owned(),
+        "--templates-dir".into(),
+        lab.root.join("templates").to_string_lossy().into_owned(),
+        "--machine".into(),
+        local_machine(),
+        "--project".into(),
+        "example/app".into(),
+        "--context".into(),
+        "work".into(),
+        "--task-id".into(),
+        "sum-399".into(),
+        "--operation".into(),
+        "implement".into(),
+        "--launch-cwd".into(),
+        lab.root.join("cwd").to_string_lossy().into_owned(),
+        "--account-evidence".into(),
+        attestation,
+    ];
+    if fixed {
+        let helpers = lab.root.join("helpers.json");
+        fs::write(&helpers, r#"{"build":{"template":"devin-dangerous"}}"#).unwrap();
+        args.push("--helpers".into());
+        args.push(helpers.to_string_lossy().into_owned());
+    }
+    (args, policy_path)
+}
+
+fn capture_file(lab: &Lab, name: &str, provider: &str, account: &str) -> PathBuf {
+    let path = lab.root.join(name);
+    fs::write(
+        &path,
+        format!(
+            r#"{{"schema_version":"v1","provider":"{provider}","profile":"default","account":{{"last_observed":"{account}","binding":"verified"}},"source":{{"kind":"test","name":"test"}},"observed_at":"{}","freshness":"fresh","outcome":"complete","windows":[]}}"#,
+            sum_route::remainder::current_time()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn unavailable_file(lab: &Lab, name: &str, provider: &str) -> PathBuf {
+    lab.root.join(name).tap_write(format!(
+        r#"{{"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[{{"category":"quota_collection_failure","origin":"producer","scope":"collection","provider":"{provider}","profile":"default","message":"bounded collection failed"}}]}}"#
+    ))
+}
+
+trait TapWrite {
+    fn tap_write(&self, contents: String) -> PathBuf;
+}
+impl TapWrite for PathBuf {
+    fn tap_write(&self, contents: String) -> PathBuf {
+        fs::write(self, contents).unwrap();
+        self.clone()
+    }
+}
+
+fn counting_remainder(lab: &Lab, body: &str) -> (PathBuf, PathBuf) {
+    let count = lab.root.join("collector-count");
+    let bin = lab.root.join("remainder-counting");
+    fs::write(
+        &bin,
+        format!("#!/bin/sh\necho x >> '{}'\n{}", count.display(), body),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, count)
+}
+
+fn run_cli(mut base: Vec<String>, extra: &[String]) -> std::process::Output {
+    base.extend(extra.iter().cloned());
+    Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(base)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_fixed_matching_capture_still_refreshes_and_newer_account_refuses() {
+    let lab = Lab::new();
+    lab.inventory();
+    let (base, _) = exact_cli_args(&lab, true);
+    let captured = capture_file(&lab, "captured.json", "devin", "account:test");
+    let body = r#"observed=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
+printf '%s\n' "{\"schema_version\":\"v1\",\"provider\":\"devin\",\"profile\":\"default\",\"account\":{\"last_observed\":\"account:other\",\"binding\":\"verified\"},\"source\":{\"kind\":\"test\",\"name\":\"test\"},\"observed_at\":\"${observed}\",\"freshness\":\"fresh\",\"outcome\":\"complete\",\"windows\":[]}"
+"#;
+    let (bin, count) = counting_remainder(&lab, body);
+    let output = run_cli(
+        base,
+        &[
+            "--remainder-file".into(),
+            captured.to_string_lossy().into_owned(),
+            "--remainder-live".into(),
+            "devin".into(),
+            "--remainder-bin".into(),
+            bin.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(count).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn cli_same_scope_unavailable_refresh_poisons_prior_capture_only_in_scope() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (base, _) = exact_cli_args(&lab, fixed);
+        let captured = capture_file(&lab, "captured.json", "devin", "account:test");
+        let unavailable = unavailable_file(&lab, "unavailable.json", "devin");
+        let output = run_cli(
+            base.clone(),
+            &[
+                "--remainder-file".into(),
+                captured.to_string_lossy().into_owned(),
+                "--remainder-file".into(),
+                unavailable.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(3), "fixed={fixed}");
+
+        let unrelated = unavailable_file(&lab, "unrelated-unavailable.json", "grok");
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-file".into(),
+                captured.to_string_lossy().into_owned(),
+                "--remainder-file".into(),
+                unrelated.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "fixed={fixed}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_live_unavailable_refresh_poisons_prior_capture() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (base, _) = exact_cli_args(&lab, fixed);
+        let captured = capture_file(&lab, "captured.json", "devin", "account:test");
+        let body = r#"printf '%s\n' '{"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[{"category":"quota_collection_failure","origin":"producer","scope":"collection","provider":"devin","profile":"default","message":"bounded collection failed"}]}'
+"#;
+        let (bin, count) = counting_remainder(&lab, body);
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-file".into(),
+                captured.to_string_lossy().into_owned(),
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "fixed={fixed}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(count).unwrap().lines().count(),
+            1,
+            "fixed={fixed}"
+        );
+    }
+}
+
+#[test]
+fn cli_static_account_context_mismatch_never_invokes_live_collection() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (mut base, _) = exact_cli_args(&lab, fixed);
+        let other = lab.root.join("other-cwd");
+        fs::create_dir_all(&other).unwrap();
+        let index = base.iter().position(|arg| arg == "--launch-cwd").unwrap();
+        base[index + 1] = other.to_string_lossy().into_owned();
+        let (bin, count) = counting_remainder(&lab, "exit 0\n");
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(3), "fixed={fixed}");
+        assert!(!count.exists(), "fixed={fixed}");
+    }
+}
+
+#[test]
+fn cli_post_collection_clock_rejects_grant_expired_during_refresh() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let (base, policy_path) = exact_cli_args(&lab, fixed);
+        let mut policy: Value = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        policy["task_grants"]["g1"]["expires_at"] = json!(now + 2);
+        fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+        let body = r#"sleep 3
+observed=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
+printf '%s\n' "{\"schema_version\":\"v1\",\"provider\":\"devin\",\"profile\":\"default\",\"account\":{\"last_observed\":\"account:test\",\"binding\":\"verified\"},\"source\":{\"kind\":\"test\",\"name\":\"test\"},\"observed_at\":\"${observed}\",\"freshness\":\"fresh\",\"outcome\":\"complete\",\"windows\":[]}"
+"#;
+        let (bin, count) = counting_remainder(&lab, body);
+        let output = run_cli(
+            base,
+            &[
+                "--remainder-live".into(),
+                "devin".into(),
+                "--remainder-bin".into(),
+                bin.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "fixed={fixed}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("task-grant-expired"),
+            "fixed={fixed}"
+        );
+        assert_eq!(
+            fs::read_to_string(count).unwrap().lines().count(),
+            1,
+            "fixed={fixed}"
+        );
+    }
+}
+
+#[test]
+fn cli_fifo_remainder_never_blocks_pin_or_automatic_input() {
+    let lab = Lab::new();
+    lab.inventory();
+    let fifo = lab.root.join("evidence.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "select",
+            "--role",
+            "build",
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--machine",
+            &local_machine(),
+            "--pin",
+            "devin-dangerous",
+            "--remainder-file",
+            fifo.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut policy = lab.policy();
+    policy["roles"]["build"]["preference"] = json!(["devin-dangerous"]);
+    let policy_path = lab.root.join("routing.json");
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "select",
+            "--role",
+            "build",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--machine",
+            &local_machine(),
+            "--remainder-file",
+            fifo.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn cli_previous_base_decision_without_permission_evidence_is_accepted() {
+    let lab = Lab::new();
+    lab.inventory();
+    let facts = lab.facts("devin-dangerous");
+    let previous = json!({
+        "schema": "sum-route-decision-v1",
+        "role": "build",
+        "outcome": "selected",
+        "source": "user-pin",
+        "template": "devin-dangerous",
+        "argv_executable": null,
+        "reasons": ["user-pin"],
+        "observations": [],
+        "machine": local_machine(),
+        "project": null,
+        "context": null,
+        "require": [],
+        "min_quality": null,
+        "task_id": null,
+        "operation": null,
+        "effective_require": [],
+        "effective_min_quality": 0,
+        "argv_digest": null,
+        "policy_revision": null,
+        "facts_revision": null,
+        "launch": {
+            "template": facts.template,
+            "template_revision": facts.template_revision,
+            "launch_digest": facts.launch_digest,
+            "executable_spec": facts.executable_spec,
+            "executable": facts.executable,
+            "launch_executable": facts.launch_executable,
+            "executable_source": facts.executable_source,
+            "env_wrapper": facts.env_wrapper,
+            "harness": facts.harness,
+            "env_keys": facts.env_keys,
+            "permission": facts.permission,
+            "no_daemon": facts.no_daemon,
+            "submit": facts.submit,
+        },
+        "candidates": [],
+    });
+    let previous_path = lab.root.join("previous.json");
+    fs::write(
+        &previous_path,
+        serde_json::to_vec_pretty(&previous).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "select",
+            "--role",
+            "build",
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--machine",
+            &local_machine(),
+            "--pin",
+            "devin-dangerous",
+            "--previous",
+            previous_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }

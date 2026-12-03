@@ -25,11 +25,12 @@ pub struct Template {
 
 /// Whether the effective permission posture came from explicit launch arguments,
 /// supported configuration inspection, or cannot currently be evidenced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionPosture {
     Requested,
     Observed,
+    #[default]
     Unknown,
 }
 
@@ -66,11 +67,14 @@ pub struct LaunchFacts {
     pub permission: String,
     /// Canonical effective permission settings after supported inherited-settings inspection.
     /// For fully explicit launches this is the same as `permission`.
+    #[serde(default)]
     pub effective_permission: String,
     /// Evidence class for `effective_permission`: requested, observed, or unknown.
+    #[serde(default)]
     pub permission_posture: PermissionPosture,
     /// Digest of the exact inherited permission configuration used, when one was used.
     /// The path and contents remain local to the launch context.
+    #[serde(default)]
     pub permission_config_digest: Option<String>,
     /// Whether inspected config layers contribute exec-policy rules outside the modeled posture.
     #[serde(default)]

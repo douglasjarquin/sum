@@ -157,10 +157,12 @@ After launch and before relying on the worker, reconcile `hc get <addr> --json` 
 An identically computed length-framed argv digest is an equivalent private comparison; never record raw argv or environment values.
 Any inspection failure, missing executable, template mismatch, argv difference, permission-evidence mismatch, expired or revoked grant, or other authority mismatch stops the launch or closes the owned mismatched terminal, discards the stale decision, reconciles any existing launch before retrying, and reselects.
 When routing input includes a fixed argv-only helper entry, use the immutable private snapshot procedure in [template routing](../../docs/routing.md#commands-and-records) before launch.
+That routing-enabled fixed path uses the same scoped inputs as automatic selection, including fresh verified same-context Remainder evidence for exact account-bound grants; `--account-evidence` remains corroboration only.
 Record its authorization source and task scope, requested pin when present, template, template revision, launch/profile revision, policy revision, requested/observed/unknown permission posture, permission-config revision, machine/project/context, exact operation and capability/quality filters, allowance/spend explanation, reservation identifier when used, and reason codes in the task note; on no eligible route, record that blocker and continue independent work.
 Never copy local account references, environment values, or credentials into the note.
 Pass only the verified local hostname as `--machine` or omit it for a local launch; never let local inspection stand in for a remote machine.
 When routing is disabled or `sum-route` is absent, do not invoke the selector; use the existing manual template choice as before.
+This routing-disabled fixed path is distinct from a routing-enabled command missing required scoped inputs, which fails closed rather than launching.
 For a fixed argv-only entry in that state, use the same immutable private snapshot procedure and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
 Do not substitute a one-shot print-mode agent for an interactive helper.
 Default launches omit `--no-parent`, `--no-notify`, and `--outlive-parent`.
