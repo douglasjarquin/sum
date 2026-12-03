@@ -1522,7 +1522,10 @@ pub fn reservation_reconciliation(
     let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
     decision.blockers.push(blocker.into());
     decision.reservation_action = ReservationAction::ReconcileRequired;
-    for assignment_id in assignment_ids {
+    let mut assignment_ids = assignment_ids.to_vec();
+    assignment_ids.sort();
+    assignment_ids.dedup();
+    for assignment_id in &assignment_ids {
         mark_reconciliation(&mut decision, assignment_id);
     }
     finalize_reconciliation(&mut decision, &attempts);

@@ -2519,21 +2519,31 @@ fn reservation_reconciliation_excludes_verified_released_reservation() {
     a1["reservation_state"] = json!("reserved");
     let mut a2 = prelaunch_attempt();
     a2["assignment_id"] = json!("assignment-released");
-    a2["observed_at"] = json!("2026-12-03T01:59:30Z");
+    a2["observed_at"] = json!("2026-12-03T01:59:00Z");
     a2["reservation_id"] = json!(released);
     a2["reservation_state"] = json!("released");
     a2["unused_reservation_confirmed"] = json!(true);
-    let input_path = lab.recovery_input(json!([a1, a2]));
-    let mut typed: Value = serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
-    typed["task_id"] = json!("task");
-    fs::write(&input_path, serde_json::to_string(&typed).unwrap()).unwrap();
+    let input_path = lab.recovery_input(json!([a1.clone(), a2.clone()]));
+    let reverse_path = lab.recovery_input(json!([a2, a1]));
+    for path in [&input_path, &reverse_path] {
+        let mut typed: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        typed["task_id"] = json!("task");
+        fs::write(path, serde_json::to_string(&typed).unwrap()).unwrap();
+    }
     let coordination_arg = coordination.to_string_lossy().into_owned();
     let (code, decision, stderr) = recover_with_extra(
         &lab,
         &input_path,
         &["--coordination-dir", coordination_arg.as_str()],
     );
+    let (reverse_code, reverse_decision, reverse_stderr) = recover_with_extra(
+        &lab,
+        &reverse_path,
+        &["--coordination-dir", coordination_arg.as_str()],
+    );
     assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(reverse_code, 5, "{reverse_stderr}; {reverse_decision}");
+    assert_eq!(decision, reverse_decision);
     assert_eq!(
         decision["reconciliation_assignment_ids"],
         json!(["assignment-mismatch"])
@@ -2601,4 +2611,68 @@ fn argv_only_fixed_recovery_ignores_unrelated_named_argv_policy_for_live_collect
         calls.exists(),
         "argv-only fixed helper never invoked live collection"
     );
+}
+
+#[test]
+fn public_cli_native_quota_cooldown_survives_later_same_assignment_settlement() {
+    let lab = SelectorLab::new();
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    let assessment = assessed_devin(&evidence);
+    let pool = assessment.pool_keys.first().expect("pool key").clone();
+    let evidence_path = lab.root.join("remainder-native-cooldown-fold.json");
+    fs::write(&evidence_path, evidence).unwrap();
+    let mut quota = quota_attempt_with_pool(&pool, "2026-12-03T03:00:00Z");
+    quota["observed_at"] = json!("2026-12-03T01:58:00Z");
+    let mut settled = json!({
+        "assignment_id":"assignment-1",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:59:00Z",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":"confirmed-none",
+        "writer_settled":true,
+        "external_actions_rechecked":true
+    });
+    let helpers = lab.root.join("helpers-native-cooldown-fold.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    for reverse in [false, true] {
+        for with_receipt in [false, true] {
+            let mut settled_row = settled.clone();
+            if with_receipt {
+                settled_row["reconciliation_receipt"] = json!({
+                    "assignment_id":"assignment-1",
+                    "disposition":"verified",
+                    "prior_outcome":"confirmed-native-quota-refusal",
+                    "prior_observed_at":"2026-12-03T01:58:00Z"
+                });
+            }
+            let rows = if reverse {
+                json!([settled_row, quota.clone()])
+            } else {
+                json!([quota.clone(), settled_row])
+            };
+            let input = lab.recovery_input(rows);
+            let (code, decision, stderr) = recover_with_extra(
+                &lab,
+                &input,
+                &[
+                    "--helpers",
+                    helpers.to_str().unwrap(),
+                    "--remainder-file",
+                    evidence_path.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(
+                code, 3,
+                "reverse={reverse} receipt={with_receipt}: {stderr}; {decision}"
+            );
+            assert_eq!(decision["action"], "wait");
+            assert_eq!(decision["wait_until"], "2026-12-03T03:00:00Z");
+        }
+    }
+    settled
+        .as_object_mut()
+        .unwrap()
+        .remove("reconciliation_receipt");
 }
