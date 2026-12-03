@@ -372,36 +372,122 @@ def _list_item_label(item):
     return re.sub(r":\s*.*$", "", label).strip()
 
 
-def _list_blocks(text):
+def _raw_markdown_section(text, heading):
     _, structure = _markdown_views(text)
+    match = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", structure, re.M | re.S)
+    if not match:
+        raise AssertionError(f"missing section {heading}")
+    return text[match.start(1):match.end(1)]
+
+
+def _excluded_markdown_lines(text):
+    excluded = []
+    fence = None
+    html = None
+    in_indented_code = False
+    previous_blank = True
+    for body in text.splitlines():
+        is_excluded = False
+        if fence:
+            is_excluded = True
+            if _fence_close(body, fence):
+                fence = None
+        elif html:
+            is_excluded = True
+            end_pattern, end_at_blank = html
+            if end_pattern:
+                if end_pattern.search(body):
+                    html = None
+            elif end_at_blank and not body.strip():
+                html = None
+        elif re.match(r"^ {0,3}>", body):
+            is_excluded = True
+        elif in_indented_code and (not body.strip() or _indented_code_line(body)):
+            is_excluded = True
+        else:
+            in_indented_code = False
+            if previous_blank and body.strip() and _indented_code_line(body):
+                in_indented_code = True
+                is_excluded = True
+            else:
+                opened_html = _html_block_start(body)
+                if opened_html:
+                    is_excluded = True
+                    end_pattern, _ = opened_html
+                    html = None if end_pattern and end_pattern.search(body) else opened_html
+                else:
+                    opened = _fence_open(body)
+                    if opened:
+                        fence = opened[:2]
+                        is_excluded = True
+        excluded.append(is_excluded)
+        previous_blank = not body.strip()
+    return excluded
+
+
+def _column_after(text, column):
+    for character in text:
+        if character == "\t":
+            column += 4 - column % 4
+        else:
+            column += 1
+    return column
+
+
+def _list_item_match(line):
+    match = re.match(r"^( {0,3})(?:(\d{1,9})([.)])|([-+*]))([ \t]+)(.+?)\s*$", line)
+    if not match:
+        return None
+    indent = len(match.group(1))
+    if match.group(2):
+        marker_end = indent + len(match.group(2)) + 1
+        marker = ("ordered", match.group(3))
+    else:
+        marker_end = indent + 1
+        marker = ("bullet", match.group(4))
+    padding_end = _column_after(match.group(5), marker_end)
+    content_col = marker_end + 1 if padding_end - marker_end >= 5 else padding_end
+    return indent, marker, content_col, match.group(6)
+
+
+def _list_blocks(text):
+    visible, _ = _markdown_views(text)
+    lines = visible.splitlines()
+    excluded = _excluded_markdown_lines(text)
     blocks = []
     current = []
     delimiter = None
+    active_content_col = None
 
     def finish():
-        nonlocal current, delimiter
+        nonlocal current, delimiter, active_content_col
         if current:
             blocks.append(current)
             current = []
         delimiter = None
+        active_content_col = None
 
-    for line in structure.splitlines():
-        if re.match(r"^ {0,3}(?:`{3,}|~{3,})", line):
+    for line, is_excluded in zip(lines, excluded):
+        if is_excluded:
             finish()
             continue
-        item = re.match(r"^ {0,3}(?:(\d{1,9})([.)])|([-+*]))[ \t]+(.+?)\s*$", line)
+        if not line.strip():
+            continue
+        item = _list_item_match(line)
+        if item and active_content_col is not None and item[0] >= active_content_col:
+            continue
         if item:
-            marker = ("ordered", item.group(2)) if item.group(2) else ("bullet", item.group(3))
+            _, marker, content_col, label = item
             if delimiter != marker:
                 finish()
                 delimiter = marker
-            current.append(_list_item_label(item.group(4)))
-        elif not line.strip():
+            current.append(_list_item_label(label))
+            active_content_col = content_col
             continue
-        elif current and line.startswith((" ", "\t")):
+        indent = _column_after(line[: len(line) - len(line.lstrip(" \t"))], 0)
+        if active_content_col is not None and indent >= active_content_col:
             continue
-        else:
-            finish()
+        finish()
     finish()
     return blocks
 
@@ -409,7 +495,7 @@ def _list_blocks(text):
 def _instruction_errors(resume, factory, operations):
     errors = []
     try:
-        catchup = _markdown_section(resume, "Catch-up and status")
+        catchup = _raw_markdown_section(resume, "Catch-up and status")
     except AssertionError as exc:
         return [str(exc)]
 
@@ -470,7 +556,12 @@ class NativeCatchupTest(unittest.TestCase):
                 "4. `Next / deferred`",
             ]
         )
-        cases = {
+        wrong_list = old_list.replace("`Next / deferred`", "`Upcoming work`")
+
+        def fixture(content):
+            return "## Catch-up and status\n\n" + content + "\n"
+
+        hidden_cases = {
             "HTML comment": f"<!--\n{old_list}\n-->",
             "backtick fence": f"```markdown\n{old_list}\n```",
             "tilde fence": f"~~~markdown\n{old_list}\n~~~",
@@ -481,17 +572,50 @@ class NativeCatchupTest(unittest.TestCase):
             "blockquote": "> " + old_list.replace("\n", "\n> "),
             "preformatted HTML": f"<pre>\n{old_list}\n</pre>",
         }
-        for name, hidden in cases.items():
+        for name, hidden in hidden_cases.items():
             with self.subTest(name):
-                mutated = re.sub(
-                    r"(?m)^4[.)] `Next / deferred`[ \t]*$",
-                    lambda _: "4. `Upcoming work`\n\n" + hidden,
-                    self.resume,
-                    count=1,
-                )
-                self.assertNotEqual(mutated, self.resume)
+                mutated = fixture(wrong_list + "\n\n" + hidden)
                 errors = _instruction_errors(mutated, self.factory, self.operations)
                 self.assertTrue(any("section headings" in error for error in errors), errors)
+
+        split_list = old_list.replace("3. `In progress`", "> split\n\n3. `In progress`")
+        with self.subTest("split list"):
+            errors = _instruction_errors(fixture(split_list), self.factory, self.operations)
+            self.assertTrue(any("section headings" in error for error in errors), errors)
+
+        nested_list = "- reference\n  " + old_list.replace("\n", "\n  ") + "\n\n" + wrong_list
+        for name, nested in {
+            "nested list": nested_list,
+            "nested list after blank": nested_list.replace("- reference\n", "- reference\n\n", 1),
+        }.items():
+            with self.subTest(name):
+                errors = _instruction_errors(fixture(nested), self.factory, self.operations)
+                self.assertTrue(any("section headings" in error for error in errors), errors)
+
+    def test_equivalent_top_level_heading_lists_are_accepted(self):
+        headings = [
+            "`Needs your decision`",
+            "`Finished`",
+            "`In progress`",
+            "`Next / deferred`",
+        ]
+
+        def fixture(items):
+            return "## Catch-up and status\n\n" + "\n".join(items) + "\n"
+
+        cases = {}
+        for indent in (0, 2, 3):
+            prefix = " " * indent
+            cases[f"ordered dot indent {indent}"] = [
+                f"{prefix}{number}. {label}" for number, label in enumerate(headings, 1)
+            ]
+        cases["ordered parenthesis"] = [f"{number}) {label}" for number, label in enumerate(headings, 1)]
+        for marker in ("-", "+", "*"):
+            cases[f"unordered {marker}"] = [f"{marker} {label}" for label in headings]
+
+        for name, items in cases.items():
+            with self.subTest(name):
+                self.assertEqual([], _instruction_errors(fixture(items), self.factory, self.operations))
 
     def test_fixture_separates_note_identities(self):
         fixture = _markdown_section(self.evidence, "Saved-recap walkthrough fixture")
