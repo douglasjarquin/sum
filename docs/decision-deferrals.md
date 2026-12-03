@@ -10,6 +10,8 @@ Reads that use the current schema validate the same complete section rather than
 Within that section, only blank lines may precede the table header, and the header and separator must be followed by one contiguous block of data rows.
 Only blank lines may follow that contiguous block through the next second-level heading or end of file.
 Malformed non-table text, blank-line-separated trailing rows, unbordered rows, mixed-width rows, or rows after the contiguous block must fail closed.
+Markdown rows are separated only by CRLF, LF, or CR; Unicode line and paragraph separators inside ordinary text are cell content, not row boundaries.
+Migration or in-place table replacement splices only the exact table span and preserves every character and line ending outside that span byte-for-byte.
 Migration failures leave the original bytes unchanged, and current-schema read failures preserve the note for recovery rather than dropping valid rows silently.
 Never place a twelve-cell row under a four-column header or leave a four-cell row under the twelve-column header.
 Legacy four-column cells do not use the current twelve-column escape convention.
@@ -101,8 +103,12 @@ Uncertainty is a state to reconcile, not proof of exactly-once delivery.
 
 Presentation evidence is intentionally ordinary evidence such as a Resume/pass record or transcript path.
 A `presented` state suppresses a due occurrence only when its evidence includes a non-empty entry qualified to that same occurrence; blank or older-occurrence evidence requires reconciliation instead of silent suppression.
+Before scheduling a reminder or starting a fresh attempt for a due `pending` row, inspect current-occurrence presentation evidence.
+A `pending` row with a non-conflicting current-occurrence `presented` entry is stale state evidence: surface explicit reconciliation attention, preserve the row in inventory, and do not emit another reminder or writer attempt.
+A `pending` row with an unresolved current-occurrence `uncertain` entry likewise requires reconciliation, preserves inventory, and emits no duplicate reminder or writer attempt.
+Only a `pending` row with no current-occurrence `presented` or unresolved `uncertain` evidence may receive a fresh reminder; settled `absent` evidence does not block a retry with a fresh locator.
 `presented` and `absent` entries qualified to the same occurrence and locator are conflicting evidence.
-When that conflict exists for a due open occurrence in `pending`, `uncertain`, or `presented` state, the evaluator checks it before ordinary reminder, uncertainty, or duplicate-suppression behavior.
+When that conflict exists for a due open occurrence in `pending`, `uncertain`, or `presented` state, the evaluator checks it before ordinary reminder, uncertainty, duplicate-suppression, or missing-uncertain-evidence validation behavior.
 It must not treat the `presented` entry as clean confirmation; it must surface a visible `conflicting-evidence` reconciliation item instead of an ordinary duplicate reminder and preserve both entries.
 Entries for distinct locators or occurrences do not conflict with each other, and an ordinary `uncertain` attempt followed by `presented` for the same locator is the expected confirmation history.
 No acknowledgement protocol is required or implied.

@@ -58,6 +58,14 @@ class EvidenceEntry:
 
 
 @dataclass(frozen=True)
+class MarkdownLine:
+    text: str
+    start: int
+    end: int
+    ending: str
+
+
+@dataclass(frozen=True)
 class DecisionTableScan:
     lines: tuple
     header: tuple
@@ -67,6 +75,9 @@ class DecisionTableScan:
     row_end: int
     rows: tuple
     section_end: int
+    line_spans: tuple
+    table_start: int
+    table_end: int
 
 
 def valid_calendar_date(value):
@@ -218,8 +229,31 @@ def parse_legacy_row(line):
     return LegacyDecision(question=cells[0], answer=cells[1], disposition=cells[2], application=cells[3])
 
 
+def split_markdown_lines(text):
+    spans = []
+    start = 0
+    index = 0
+    while index < len(text):
+        if text[index] not in "\r\n":
+            index += 1
+            continue
+        content_end = index
+        if text[index] == "\r" and index + 1 < len(text) and text[index + 1] == "\n":
+            end = index + 2
+        else:
+            end = index + 1
+        spans.append(MarkdownLine(text=text[start:content_end], start=start, end=end,
+                                  ending=text[content_end:end]))
+        start = end
+        index = end
+    if start < len(text):
+        spans.append(MarkdownLine(text=text[start:], start=start, end=len(text), ending=""))
+    return tuple(spans)
+
+
 def scan_decisions_table(markdown):
-    lines = markdown.splitlines()
+    line_spans = split_markdown_lines(markdown)
+    lines = [span.text for span in line_spans]
     for heading_index, line in enumerate(lines):
         if line.strip() != "## Decisions":
             continue
@@ -253,9 +287,12 @@ def scan_decisions_table(markdown):
             while row_end < section_end and lines[row_end].strip().startswith("|"):
                 rows.append(lines[row_end])
                 row_end += 1
+            table_start = line_spans[header_index].start
+            table_end = line_spans[row_end - 1].end
             return DecisionTableScan(lines=tuple(lines), header=header, heading_index=heading_index,
                                      header_index=header_index, row_start=row_start, row_end=row_end,
-                                     rows=tuple(rows), section_end=section_end)
+                                     rows=tuple(rows), section_end=section_end,
+                                     line_spans=line_spans, table_start=table_start, table_end=table_end)
     raise ValueError("decision table is corrupt or unreadable")
 
 
@@ -285,10 +322,10 @@ def migrate_decisions_table(markdown):
     ]
     replacement = [render_table_row(CURRENT_HEADER), render_table_row(["---"] * len(CURRENT_HEADER))]
     replacement.extend(render_row(decision) for decision in migrated)
-    lines = list(scan.lines)
-    lines[scan.header_index:scan.row_end] = replacement
-    ending = "\n" if markdown.endswith("\n") else ""
-    return "\n".join(lines) + ending
+    table_line_ending = scan.line_spans[scan.header_index].ending or "\n"
+    terminal_ending = scan.line_spans[scan.row_end - 1].ending
+    replacement_text = table_line_ending.join(replacement) + terminal_ending
+    return markdown[:scan.table_start] + replacement_text + markdown[scan.table_end:]
 
 
 def replace_text_atomically(path, content):
@@ -438,6 +475,14 @@ def occurrence_evidence(decision, state):
     ]
 
 
+def unresolved_uncertain_evidence(decision):
+    settled = set(occurrence_evidence(decision, "presented")) | set(occurrence_evidence(decision, "absent"))
+    return [
+        locator for locator in occurrence_evidence(decision, "uncertain")
+        if locator not in settled
+    ]
+
+
 def has_conflicting_presentation_evidence(decision):
     presented = set(occurrence_evidence(decision, "presented"))
     absent = set(occurrence_evidence(decision, "absent"))
@@ -474,6 +519,10 @@ def validate_new_attempt_locator(decision, locator):
 def begin_presentation(decision, locator):
     if decision.presentation != "pending" or decision.occurrence < 1:
         raise ValueError("only an active pending occurrence can begin presentation")
+    if occurrence_evidence(decision, "presented"):
+        raise ValueError("current occurrence already has confirmed presentation evidence")
+    if unresolved_uncertain_evidence(decision):
+        raise ValueError("current occurrence has unresolved presentation evidence")
     locator = validate_new_attempt_locator(decision, locator)
     entry = occurrence_entry(decision, "uncertain", locator)
     return replace(decision, presentation="uncertain", evidence=append_evidence(decision.evidence, entry))
@@ -540,7 +589,8 @@ def defects(decision):
         found.append("missing-timezone")
     elif decision.timezone_name and valid_timezone(decision.timezone_name) is None:
         found.append("invalid-timezone")
-    if decision.presentation == "uncertain" and not occurrence_evidence(decision, "uncertain"):
+    if (decision.presentation == "uncertain" and not occurrence_evidence(decision, "uncertain")
+            and not has_conflicting_presentation_evidence(decision)):
         found.append("missing-uncertain-evidence")
     return found
 
@@ -580,7 +630,12 @@ def evaluate(decisions, instant):
         elif has_conflicting_presentation_evidence(decision):
             result["attention"].append((decision, ["conflicting-evidence"]))
         elif decision.presentation == "pending":
-            result["reminders"].append(decision)
+            if occurrence_evidence(decision, "presented"):
+                result["attention"].append((decision, ["stale-pending-presented"]))
+            elif unresolved_uncertain_evidence(decision):
+                result["attention"].append((decision, ["stale-pending-unresolved-uncertain"]))
+            else:
+                result["reminders"].append(decision)
         elif decision.presentation == "presented":
             if not occurrence_evidence(decision, "presented"):
                 result["attention"].append((decision, ["unconfirmed-current-presentation"]))
@@ -616,7 +671,7 @@ class DatedDecisionDeferralTest(unittest.TestCase):
     def test_template_extends_existing_decision_record_without_replacing_answer_facts(self):
         template = self.read("templates/task.md")
         self.assertIn("details in Decisions", template)
-        header = next(line for line in template.splitlines() if line.startswith("| Decision ID |"))
+        header = next(line.text for line in split_markdown_lines(template) if line.text.startswith("| Decision ID |"))
         self.assertEqual([cell.strip() for cell in header.split("|")[1:-1]], list(CURRENT_HEADER))
         self.assertIn("presentation metadata only; they never replace", template)
         self.assertIn("atomically upgrade the whole table", template)
@@ -709,6 +764,65 @@ class DatedDecisionDeferralTest(unittest.TestCase):
                 self.assertEqual(result["uncertain"], [])
                 self.assertEqual(result["attention"], [(reloaded, ["conflicting-evidence"])])
                 self.assertEqual(reloaded.evidence, evidence)
+
+    def test_uncertain_conflicting_evidence_emits_conflict_before_missing_uncertain_validation(self):
+        evidence = "O1 presented: shared-pass; O1 absent: shared-pass"
+        conflicted = replace(self.decision(), presentation="uncertain", evidence=evidence)
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(render_decisions_note([conflicted]))
+            reloaded = parse_decisions(note_path.read_text())[0]
+        result = evaluate([reloaded], at(2026, 3, 9, 5))
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["uncertain"], [])
+        self.assertEqual(result["attention"], [(reloaded, ["conflicting-evidence"])])
+        self.assertEqual(result["pending_inventory"], [reloaded])
+        self.assertEqual(reloaded.evidence, evidence)
+
+    def test_stale_pending_presented_evidence_requires_reconciliation_and_blocks_duplicate_attempt(self):
+        stale = replace(self.decision(), presentation="pending", evidence="O1 presented: original-output")
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(render_decisions_note([stale]))
+            reloaded = parse_decisions(note_path.read_text())[0]
+            before_writer = note_path.read_text()
+            result = evaluate([reloaded], at(2026, 3, 9, 5))
+            self.assertEqual(result["reminders"], [])
+            self.assertEqual(result["attention"], [(reloaded, ["stale-pending-presented"])])
+            self.assertEqual(result["pending_inventory"], [reloaded])
+            with self.assertRaisesRegex(ValueError, "confirmed presentation"):
+                begin_presentation(reloaded, "duplicate-output")
+            self.assertEqual(note_path.read_text(), before_writer)
+
+    def test_stale_pending_unresolved_uncertain_evidence_requires_reconciliation(self):
+        stale = replace(self.decision(), presentation="pending", evidence="O1 uncertain: interrupted-output")
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(render_decisions_note([stale]))
+            reloaded = parse_decisions(note_path.read_text())[0]
+            before_writer = note_path.read_text()
+            result = evaluate([reloaded], at(2026, 3, 9, 5))
+            self.assertEqual(result["reminders"], [])
+            self.assertEqual(result["uncertain"], [])
+            self.assertEqual(result["attention"], [(reloaded, ["stale-pending-unresolved-uncertain"])])
+            self.assertEqual(result["pending_inventory"], [reloaded])
+            with self.assertRaisesRegex(ValueError, "unresolved presentation"):
+                begin_presentation(reloaded, "fresh-output")
+            self.assertEqual(note_path.read_text(), before_writer)
+
+    def test_pending_with_only_absent_evidence_allows_fresh_retry_with_distinct_locator(self):
+        settled = replace(self.decision(), presentation="pending", evidence="O1 absent: pass-1")
+        with tempfile.TemporaryDirectory() as directory:
+            note_path = Path(directory) / "task.md"
+            note_path.write_text(render_decisions_note([settled]))
+            reloaded = parse_decisions(note_path.read_text())[0]
+            result = evaluate([reloaded], at(2026, 3, 9, 5))
+            self.assertEqual(result["reminders"], [reloaded])
+            self.assertEqual(result["attention"], [])
+            retry = begin_presentation(reloaded, "pass-2")
+        self.assertEqual(retry.presentation, "uncertain")
+        self.assertEqual(occurrence_evidence(retry, "uncertain"), ["pass-2"])
+        self.assertEqual(occurrence_evidence(retry, "absent"), ["pass-1"])
 
     def test_distinct_presentation_attempts_do_not_conflict_and_still_suppress_duplicate(self):
         distinct = replace(
@@ -1006,6 +1120,20 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(result["attention"], [(answered, ["missing-timezone"])])
         self.assertEqual(result["reminders"], [])
 
+    def test_unicode_line_separators_in_verbatim_cells_round_trip_without_splitting_rows(self):
+        for separator in ("\u2028", "\u2029"):
+            with self.subTest(separator=repr(separator)):
+                question = f"Which gate applies?{separator}Choose deliberately."
+                decision = self.decision(question=question)
+                with tempfile.TemporaryDirectory() as directory:
+                    note_path = Path(directory) / "task.md"
+                    note_path.write_text(render_decisions_note([decision]))
+                    reloaded = parse_decisions(note_path.read_text())[0]
+                    self.assertEqual(reloaded.question, question)
+                    result = evaluate([reloaded], at(2026, 3, 9, 5))
+                    self.assertEqual(result["reminders"], [reloaded])
+                    self.assertEqual(result["attention"], [])
+
     def test_malformed_occurrence_preserves_application_work_and_sibling_rows_after_reload(self):
         malformed = replace(
             self.decision(answer="user: yes, ship it", disposition="answered"),
@@ -1124,7 +1252,7 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         wording = 'user: "revisit Monday.\nUse alpha | beta with a \\ literal.\rFinish together."'
         decision = self.decision(instruction=wording)
         persisted = render_decisions_note([decision])
-        self.assertEqual(sum(1 for line in persisted.splitlines() if line.startswith("| D1 |")), 1)
+        self.assertEqual(sum(1 for line in split_markdown_lines(persisted) if line.text.startswith("| D1 |")), 1)
         with tempfile.TemporaryDirectory() as directory:
             note_path = Path(directory) / "task.md"
             note_path.write_text(persisted)
@@ -1207,6 +1335,25 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(decisions[0].application, "")
         self.assertEqual(defects(decisions[0]), [])
         self.assertEqual(evaluate(decisions, at(2026, 3, 20, 4))["application_work"], decisions)
+
+    def test_legacy_migration_splices_table_and_preserves_outside_bytes_and_line_endings(self):
+        original = (
+            "# Task\r\n\r\n## Decisions\r\n\r\n"
+            "| Question | Actual answer and source | Open / answered / applied | Application evidence |\n"
+            "| --- | --- | --- | --- |\n"
+            "| Ship migration? | user: yes, ship it | answered |  |\n"
+            "\r\n## Remaining work\r\n\r\nkeep\u2028this\nafter\u2029that\r"
+        )
+        scan = scan_decisions_table(original)
+        prefix = original[:scan.table_start]
+        suffix = original[scan.table_end:]
+        migrated = migrate_decisions_table(original)
+        self.assertEqual(migrated[:len(prefix)], prefix)
+        self.assertEqual(migrated[len(migrated) - len(suffix):], suffix)
+        decisions = parse_decisions(migrated)
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].question, "Ship migration?")
+        self.assertEqual(decisions[0].answer, "user: yes, ship it")
 
     def test_legacy_double_backslash_before_escaped_pipe_preserves_one_literal_backslash(self):
         row = "| Preserve \\\\| literally? | user: yes | answered |  |"
@@ -1320,9 +1467,11 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("record an occurrence-keyed `uncertain` attempt and evidence locator", resume)
         self.assertIn("locator unique to that attempt within the occurrence", resume)
         self.assertIn("reconcile that locator before retrying", resume)
+        self.assertIn("due `pending` row with current-occurrence `presented` or unresolved `uncertain` evidence", resume)
         factory = self.read("skills/sum-project-factory/SKILL.md")
         self.assertIn("ordinary pass", factory)
         self.assertIn("suppress only confirmed duplicate presentation of the same occurrence", factory)
+        self.assertIn("due `pending` row with current-occurrence `presented` or unresolved `uncertain` evidence", factory)
         self.assertIn("record an occurrence-keyed `uncertain` attempt and evidence locator before surfacing", factory)
         self.assertIn("locator unique to that attempt within the occurrence", factory)
         work = self.read("skills/sum-work/SKILL.md")
@@ -1343,6 +1492,9 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("only ASCII spaces and tabs", contract)
         self.assertIn("rather than being unescaped a second time", contract)
         self.assertIn("`conflicting-evidence` reconciliation item", contract)
+        self.assertIn("Markdown rows are separated only by CRLF, LF, or CR", contract)
+        self.assertIn("preserves every character and line ending outside that span byte-for-byte", contract)
+        self.assertIn("Before scheduling a reminder or starting a fresh attempt", contract)
         for forbidden in ("reminder service", "acknowledgement protocol", "notification queue", "database", "watcher", "cron entry", "timer"):
             self.assertIn(forbidden, contract)
         acceptance = self.read("docs/ACCEPTANCE.md")
