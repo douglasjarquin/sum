@@ -2586,58 +2586,84 @@ fn missing_inspect_executable_keys_must_be_present_as_explicit_nulls() {
     );
 }
 
-#[test]
-fn blank_reservation_identity_fails_preflight_and_bounded_reads_together() {
-    let lab = Lab::new();
-    lab.install_real_binary();
-    let coordination = lab.root.join("coordination-blank-identity");
+fn write_historical_identity_reservation(
+    coordination: &Path,
+    id: &str,
+    assignment: &str,
+    state: &str,
+) {
     let reservations = coordination.join("reservations");
     fs::create_dir_all(&reservations).unwrap();
-    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(coordination, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&reservations, fs::Permissions::from_mode(0o700)).unwrap();
-    let path = reservations.join("rsv_blank.json");
-    fs::write(
-        &path,
-        serde_json::json!({
-            "schema":"sum-route-reservation-v1",
-            "reservation_id":"rsv_blank",
-            "task_id":"task",
-            "assignment_id":"",
-            "role":"dev",
-            "template":"worker",
-            "pool_key":"pool",
-            "pool_keys":["pool"],
-            "policy_revision":"policy",
-            "template_revision":"template",
-            "state":"uncertain",
-            "estimate":null,
-            "repository":null,
-            "checkout":null,
-            "limits":{"total":null,"per_repository":null,"per_pool":null,"per_checkout":null},
-            "created_at":"2026-01-01T00:00:00Z",
-            "updated_at":"2026-01-01T00:00:00Z"
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let record = serde_json::json!({
+        "schema":"sum-route-reservation-v1",
+        "reservation_id":id,
+        "task_id":"task",
+        "assignment_id":assignment,
+        "role":"dev",
+        "template":"worker",
+        "pool_key":"pool",
+        "pool_keys":["pool"],
+        "policy_revision":"policy",
+        "template_revision":"template",
+        "state":state,
+        "estimate":null,
+        "repository":null,
+        "checkout":null,
+        "limits":{"total":null,"per_repository":null,"per_pool":null,"per_checkout":null},
+        "created_at":"2026-01-01T00:00:00Z",
+        "updated_at":"2026-01-01T00:00:00Z"
+    });
+    let path = reservations.join(format!("{id}.json"));
+    fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let coordination_arg = coordination.to_string_lossy().into_owned();
-    let direct = Command::new(&lab.artifact)
-        .args([
-            "check-reservations",
+}
+
+#[test]
+fn persisted_empty_and_oversized_identities_fail_preflight_and_bounded_reads_together() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    for (index, assignment) in [String::new(), "é".repeat(257)].into_iter().enumerate() {
+        let coordination = lab
+            .root
+            .join(format!("coordination-invalid-identity-{index}"));
+        write_historical_identity_reservation(
+            &coordination,
+            "rsv_invalid",
+            &assignment,
+            if index == 0 { "released" } else { "reserved" },
+        );
+        let coordination_arg = coordination.to_string_lossy().into_owned();
+        for command in ["check-reservations", "reservations"] {
+            let direct = Command::new(&lab.artifact)
+                .args([command, "--coordination-dir", &coordination_arg])
+                .output()
+                .unwrap();
+            assert_eq!(
+                direct.status.code(),
+                Some(2),
+                "{command} accepted invalid persisted identity {assignment:?}"
+            );
+        }
+        let result = lab.discover(&["--coordination-dir", &coordination_arg]);
+        assert_eq!(state(&result), "inaccessible-reservation");
+        let output = lab.invoke_output(&[
+            "reservations",
             "--coordination-dir",
             &coordination_arg,
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(direct.status.code(), Some(2));
-    let direct = Command::new(&lab.artifact)
-        .args(["reservations", "--coordination-dir", &coordination_arg])
-        .output()
-        .unwrap();
-    assert_eq!(direct.status.code(), Some(2));
-    let result = lab.discover(&["--coordination-dir", &coordination_arg]);
-    assert_eq!(state(&result), "inaccessible-reservation");
+            "--reservation-id",
+            "rsv_invalid",
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "bounded exact read accepted invalid persisted identity {assignment:?}"
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_ne!(result["state"], "completed");
+        assert_eq!(result["output"], Value::Null);
+    }
 }
 
 fn helpers_template_decision_json(
@@ -2770,70 +2796,175 @@ fn genuine_helpers_template_refusal_remains_valid_without_template_identity() {
 }
 
 #[test]
-fn control_character_reservation_identity_fails_preflight_discovery_and_exact_reads_together() {
-    for (index, assignment) in ["\u{001c}", "\u{001c}\u{2003}"].into_iter().enumerate() {
-        let lab = Lab::new();
-        lab.install_real_binary();
-        let coordination = lab.root.join(format!("coordination-control-{index}"));
-        let reservations = coordination.join("reservations");
-        fs::create_dir_all(&reservations).unwrap();
-        fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&reservations, fs::Permissions::from_mode(0o700)).unwrap();
-        let path = reservations.join("rsv_control.json");
-        fs::write(
-            &path,
-            serde_json::json!({
-                "schema":"sum-route-reservation-v1",
-                "reservation_id":"rsv_control",
-                "task_id":"task",
-                "assignment_id":assignment,
-                "role":"dev",
-                "template":"worker",
-                "pool_key":"pool",
-                "pool_keys":["pool"],
-                "policy_revision":"policy",
-                "template_revision":"template",
-                "state":"uncertain",
-                "estimate":null,
-                "repository":null,
-                "checkout":null,
-                "limits":{"total":null,"per_repository":null,"per_pool":null,"per_checkout":null},
-                "created_at":"2026-01-01T00:00:00Z",
-                "updated_at":"2026-01-01T00:00:00Z"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let coordination_arg = coordination.to_string_lossy().into_owned();
-        for command in ["check-reservations", "reservations"] {
-            let direct = Command::new(&lab.artifact)
-                .args([command, "--coordination-dir", &coordination_arg])
-                .output()
-                .unwrap();
-            assert_eq!(
-                direct.status.code(),
-                Some(2),
-                "{command} accepted {assignment:?}"
-            );
-        }
-        let result = lab.discover(&["--coordination-dir", &coordination_arg]);
-        assert_eq!(state(&result), "inaccessible-reservation");
+fn historical_base_identity_records_remain_available_count_capacity_and_reconcile() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    for (index, assignment) in [" ", "\u{001c}", "\u{001c}\u{2003}"]
+        .into_iter()
+        .enumerate()
+    {
+        let released_coordination = lab
+            .root
+            .join(format!("coordination-released-identity-{index}"));
+        write_historical_identity_reservation(
+            &released_coordination,
+            "rsv_released",
+            assignment,
+            "released",
+        );
+        let released_arg = released_coordination.to_string_lossy().into_owned();
+        let direct = Command::new(&lab.artifact)
+            .args(["check-reservations", "--coordination-dir", &released_arg])
+            .output()
+            .unwrap();
+        assert_eq!(
+            direct.status.code(),
+            Some(0),
+            "released check {assignment:?}: {}",
+            String::from_utf8_lossy(&direct.stderr)
+        );
+        let result = lab.discover(&["--coordination-dir", &released_arg]);
+        assert_eq!(
+            state(&result),
+            "available",
+            "released discovery {assignment:?}: {result}"
+        );
+        let fresh_args = vec![
+            "reserve".to_string(),
+            "--coordination-dir".into(),
+            released_arg.clone(),
+            "--task-id".into(),
+            "after-historical".into(),
+            "--assignment-id".into(),
+            format!("after-historical-{index}"),
+            "--role".into(),
+            "dev".into(),
+            "--template".into(),
+            "worker".into(),
+            "--policy-revision".into(),
+            "policy".into(),
+            "--template-revision".into(),
+            "template".into(),
+        ];
+        let fresh = Command::new(&lab.artifact)
+            .args(&fresh_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            fresh.status.code(),
+            Some(0),
+            "fresh reservation {assignment:?}: {}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+
+        let reserved_coordination = lab
+            .root
+            .join(format!("coordination-reserved-identity-{index}"));
+        write_historical_identity_reservation(
+            &reserved_coordination,
+            "rsv_historical",
+            assignment,
+            "reserved",
+        );
+        let reserved_arg = reserved_coordination.to_string_lossy().into_owned();
+        let direct = Command::new(&lab.artifact)
+            .args(["check-reservations", "--coordination-dir", &reserved_arg])
+            .output()
+            .unwrap();
+        assert_eq!(
+            direct.status.code(),
+            Some(0),
+            "reserved check {assignment:?}: {}",
+            String::from_utf8_lossy(&direct.stderr)
+        );
+        let result = lab.discover(&["--coordination-dir", &reserved_arg]);
+        assert_eq!(
+            state(&result),
+            "available",
+            "reserved discovery {assignment:?}: {result}"
+        );
         let output = lab.invoke_output(&[
             "reservations",
             "--coordination-dir",
-            &coordination_arg,
+            &reserved_arg,
             "--reservation-id",
-            "rsv_control",
+            "rsv_historical",
         ]);
         assert_eq!(
             output.status.code(),
-            Some(2),
-            "bounded exact read accepted {assignment:?}"
+            Some(0),
+            "bounded exact read {assignment:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_ne!(result["state"], "completed");
-        assert_eq!(result["output"], Value::Null);
+        assert_eq!(result["state"], "completed");
+        assert_eq!(result["output"].as_array().unwrap().len(), 1);
+        assert_eq!(result["output"][0]["assignment_id"], assignment);
+
+        let mut capped_args = vec![
+            "reserve".to_string(),
+            "--coordination-dir".into(),
+            reserved_arg.clone(),
+            "--task-id".into(),
+            "capacity-probe".into(),
+            "--assignment-id".into(),
+            format!("capacity-probe-{index}"),
+            "--role".into(),
+            "dev".into(),
+            "--template".into(),
+            "worker".into(),
+            "--policy-revision".into(),
+            "policy".into(),
+            "--template-revision".into(),
+            "template".into(),
+            "--total-limit".into(),
+            "1".into(),
+        ];
+        let capped = Command::new(&lab.artifact)
+            .args(&capped_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            capped.status.code(),
+            Some(2),
+            "capacity not counted for {assignment:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&capped.stderr).contains("total-limit-full"),
+            "capacity {assignment:?}: {}",
+            String::from_utf8_lossy(&capped.stderr)
+        );
+
+        let output = lab.invoke_output(&[
+            "reconcile",
+            "--coordination-dir",
+            &reserved_arg,
+            "--reservation-id",
+            "rsv_historical",
+            "--evidence",
+            "settled",
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "bounded reconcile {assignment:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "completed");
+        assert_eq!(result["output"]["state"], "settled");
+        assert_eq!(result["output"]["assignment_id"], assignment);
+        capped_args[6] = format!("capacity-after-settle-{index}");
+        let fresh = Command::new(&lab.artifact)
+            .args(&capped_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            fresh.status.code(),
+            Some(0),
+            "released capacity {assignment:?}: {}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
     }
 }
 
@@ -3640,6 +3771,118 @@ fn case_volume_alias(path: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn probe_target_output(lab: &Lab, target: &Path, routing_enabled: bool) -> std::process::Output {
+    let mut command = Command::new(python_probe());
+    command
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
+        .arg("--target")
+        .arg(target)
+        .arg("--sum-checkout")
+        .arg(&lab.checkout);
+    if routing_enabled {
+        command.arg("--routing-policy").arg(&lab.policy);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn case_alias_target_roots_and_descendants_use_platform_canonicalization() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let mixed = lab.root.join("CaseTarget");
+    fs::create_dir_all(&mixed).unwrap();
+    assert!(
+        git_command()
+            .args(["init", "-q"])
+            .arg(&mixed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir_all(mixed.join("sub")).unwrap();
+    let alias = lab.root.join("casetarget");
+    if !alias.exists() || fs::canonicalize(&alias).ok() != fs::canonicalize(&mixed).ok() {
+        return;
+    }
+
+    for target in [alias.clone(), alias.join("sub")] {
+        for routing_enabled in [true, false] {
+            let output = probe_target_output(&lab, &target, routing_enabled);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{} enabled {routing_enabled}: {}",
+                target.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                state(&result),
+                if routing_enabled {
+                    "available"
+                } else {
+                    "explicitly-disabled"
+                },
+                "{} enabled {routing_enabled}: {result}",
+                target.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn case_alias_sum_references_match_and_unrelated_checkouts_still_fail() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let Some(checkout_alias) = case_volume_alias(&lab.checkout) else {
+        return;
+    };
+    let skill = lab.checkout.join("skills/sum-work/SKILL.md");
+    let mut command = Command::new(python_probe());
+    let output = command
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
+        .arg("--target")
+        .arg(&lab.target)
+        .arg("--sum-checkout")
+        .arg(&checkout_alias)
+        .arg("--sum-skill")
+        .arg(&skill)
+        .arg("--routing-policy")
+        .arg(&lab.policy)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "aliased dual references: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state(&result), "available", "{result}");
+
+    let unrelated = lab.root.join("unrelated");
+    fs::create_dir_all(unrelated.join("skills/sum-work")).unwrap();
+    fs::write(unrelated.join("skills/sum-work/SKILL.md"), "# unrelated\n").unwrap();
+    let mut command = Command::new(python_probe());
+    let output = command
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
+        .arg("--target")
+        .arg(&lab.target)
+        .arg("--sum-checkout")
+        .arg(&checkout_alias)
+        .arg("--sum-skill")
+        .arg(unrelated.join("skills/sum-work/SKILL.md"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("different Sum checkouts"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

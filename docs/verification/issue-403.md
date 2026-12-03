@@ -26,12 +26,13 @@ Unknown additive JSON fields remain opaque under strict depth, size, duplicate-k
 The same resolver provides the documented bounded `--invoke` contract used for validated `inspect`, `explain --json`, `select`, and admission operations through the verified canonical artifact.
 Invocation output is parsed and validated for the exact requested operation, role, template, reservation identity, required-field types, operation-specific revisions, reconciliation state, launch identity, strictly ordered reservation IDs, and terminal status before it is trusted; unknown additive fields remain opaque.
 Oversized already-persisted reservation records use compact receipts that preserve authoritative identity and reconciliation fields while replacing raw pool keys with their count and digest; the complete record remains on disk.
+Persisted reservation identity reads accept every non-empty identity within the base schema's 512-byte bound so historical base-created records remain inspectable and reconcilable, while new `reserve` writes retain the stricter nonblank no-control rule.
 Post-spawn mutating admission failures carry `reservation-effect-uncertain-reconcile-required`, including output overflow, malformed receipts, serialization loss, timeout, nonzero failure, and artifact replacement.
 
 ## Automated controlled evidence
 
-`tools/route/tests/discovery.rs` contains sixty-five controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
-`tools/route/tests/admission.rs` contains controlled read-only, filtering, paging, nonblocking-special-file, and oversized-record tests.
+`tools/route/tests/discovery.rs` contains sixty-seven controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
+`tools/route/tests/admission.rs` contains controlled read-only, filtering, paging, nonblocking-special-file, oversized-record, and historical persisted-identity compatibility tests.
 The discovery tests cover:
 
 - `available` from a separate temporary target Git worktree through the explicit Sum skill reference;
@@ -46,9 +47,10 @@ The discovery tests cover:
 - `malformed-output` for non-JSON, duplicate-keyed JSON, missing-required-field schema output, non-strict constants, and oversized output under the bounded capture;
 - unknown additive contract fields remaining opaque while a valid contract is `available`;
 - a not-yet-created coordination directory remaining compatible without the read-only probe creating it;
-- `inaccessible-reservation` for corrupt or incomplete admission JSON, a locked admission lock file, a multiply linked lock, malformed uncertain reservation identity, a held lock with no reservations child, and a reservation directory without the required private owner-writable mode;
+- `inaccessible-reservation` for corrupt or incomplete admission JSON, a locked admission lock file, a multiply linked lock, empty or over-sized persisted reservation identity, a held lock with no reservations child, and a reservation directory without the required private owner-writable mode;
 - symlinked artifact and parent-directory escapes remaining `incompatible`;
 - ambient `GIT_DIR`/`GIT_WORK_TREE` repository selection failing closed for a plain directory while a real linked worktree remains valid;
+- target-root and descendant case aliases plus mixed-case equivalent `--sum-checkout` and `--sum-skill` references resolving through platform filesystem canonicalization on case-insensitive volumes, while unrelated checkouts still fail closed;
 - Python 3.9 producing the actionable Python 3.11+ diagnostic while `--help` remains usable;
 - exact digest encoding for a literal POSIX backslash filename and fail-closed behavior for a symlinked source file whose target is edited;
 - strict bounded JSON for additive `1e400`, input nesting at depth 64 and deeper, duplicate keys, non-strict constants, unsupported UTF-16 wire bytes, excessive decimal exponents, and oversized output;
@@ -86,9 +88,9 @@ The discovery tests cover:
 - fixed-argv absolute, wrapper-`PATH`, and `env` wrapper-path case aliases passing both bounded verbs when the volume supports them, while requested-spelling launch paths remain bound, missing `--no-daemon` refusals retain launch facts, and unrelated executable mutations fail closed;
 - finite-`f64` boundary helper input matching locked `serde_json` without `float_roundtrip` for both bounded verbs, including accepted signed `1.7976931348623157e308` forms and rejected signed `1.7976931348623158e308`, `17976931348623158e292`, and `1e400` forms in real input and replayed exit-0 or exit-3 policy receipts;
 - selected Codex receipts requiring `launch.no_daemon: true` plus non-missing executable identity on exit 0, while genuine exit-3 `codex-missing-no-daemon` refusals retain `launch.no_daemon: false` and complete launch facts;
-- control-character reservation identities failing `check-reservations`, discovery, and exact-ID bounded reads together for both `U+001C` alone and `U+001C` followed by `U+2003`;
+- historical base-compatible whitespace and control-character persisted reservation identities passing `check-reservations`, discovery, bounded exact-ID reads, capacity accounting, and exact-ID reconciliation for a single ASCII space, `U+001C` alone, and `U+001C` followed by `U+2003`, while the same identities remain invalid for new `reserve` writes;
 - valid missing-absolute-executable inspect diagnostics passing bounded validation, while omitted executable keys fail closed;
-- blank required reservation identity fields failing `check-reservations`, bounded authoritative reads, and discovery together;
+- empty and 514-byte persisted reservation identity fields failing `check-reservations`, bounded authoritative reads, and discovery together;
 - reservation identity fields accepting exactly 512 UTF-8 bytes and rejecting 514 UTF-8 bytes;
 - artifact identity replacement during failed reservation preflight taking precedence over lock classification;
 - clean exit-2 usage handling for `--timeout-ms 0` without a Python traceback.
@@ -107,7 +109,7 @@ The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` w
 
 A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
 The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
-It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:03d2cd22d36fdefd50f8692e267674a65275a774a038d2e0c979f9dd8ca5b351`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:d53fde7d94d25e901cc1c360c4452f4735747c1025d6b445a7c790965cdf5c0a`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
 Controlled CLI tests also confirmed that helper file arguments reject FIFOs and symlinks without blocking, including immediate `select --previous <FIFO>` failure.
 The temporary directory was removed after the observation.
@@ -140,8 +142,8 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 252 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
-`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:03d2cd22d36fdefd50f8692e267674a65275a774a038d2e0c979f9dd8ca5b351`.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 255 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:d53fde7d94d25e901cc1c360c4452f4735747c1025d6b445a7c790965cdf5c0a`.
 New reservation records larger than 32 KiB are rejected before any reservation file is written.
 Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.
 Exact filtered or deterministically paged `reservations` reads provide bounded authoritative inspection without creating absent read-only state.

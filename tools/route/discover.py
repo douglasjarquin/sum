@@ -613,10 +613,10 @@ def validate_git_worktree(target):
     lines = text.splitlines()
     if len(lines) != 1 or not lines[0]:
         raise UsageError("target Git worktree resolution is malformed")
-    try:
-        root = Path(lines[0]).resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        raise UsageError(f"target Git worktree cannot be resolved: {error}") from error
+    root = canonical_existing_path(lines[0])
+    if root is None:
+        raise UsageError("target Git worktree cannot be resolved")
+    root = Path(root)
     try:
         target.relative_to(root)
     except ValueError as error:
@@ -624,10 +624,10 @@ def validate_git_worktree(target):
 
 
 def resolve_existing_directory(value, what):
-    try:
-        resolved = Path(value).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        raise UsageError(f"{what} cannot be resolved: {error}") from error
+    resolved = canonical_existing_path(Path(value).expanduser())
+    if resolved is None:
+        raise UsageError(f"{what} cannot be resolved")
+    resolved = Path(resolved)
     if not resolved.is_dir():
         raise UsageError(f"{what} is not a directory")
     return resolved
@@ -639,10 +639,10 @@ def resolve_checkout(args):
     if args.sum_checkout:
         explicit_checkout = resolve_existing_directory(args.sum_checkout, "explicit Sum checkout")
     if args.sum_skill:
-        try:
-            skill = Path(args.sum_skill).expanduser().resolve(strict=True)
-        except (OSError, RuntimeError) as error:
-            raise UsageError(f"explicit Sum skill cannot be resolved: {error}") from error
+        resolved_skill = canonical_existing_path(Path(args.sum_skill).expanduser())
+        if resolved_skill is None:
+            raise UsageError("explicit Sum skill cannot be resolved")
+        skill = Path(resolved_skill)
         if skill.name != "SKILL.md" or skill.parent.parent.name != "skills":
             raise UsageError("--sum-skill must resolve to skills/<name>/SKILL.md")
         explicit_skill_checkout = skill.parent.parent.parent
@@ -999,13 +999,8 @@ def nonempty_string(value):
     return type(value) is str and bool(value) and "\x00" not in value
 
 
-def nonblank_string(value):
-    return (
-        nonempty_string(value)
-        and bool(value.strip())
-        and len(value.encode("utf-8")) <= 512
-        and not any(ord(c) <= 0x1F or 0x7F <= ord(c) <= 0x9F for c in value)
-    )
+def persisted_identity_string(value):
+    return type(value) is str and bool(value) and len(value.encode("utf-8")) <= 512
 
 
 def absolute_path_string(value):
@@ -1303,7 +1298,7 @@ def fixed_argv_shape(argv_pin):
         return {"program": argv_pin[0], "wrapper": None, "env_keys": [], "search_path": None}
     if not executable_file(argv_pin[0]):
         return None
-    wrapper = canonical_executable(argv_pin[0])
+    wrapper = canonical_existing_path(argv_pin[0])
     if wrapper is None:
         return None
     if os.path.basename(wrapper) != "env":
@@ -1345,7 +1340,7 @@ def fixed_argv_shape(argv_pin):
     return None
 
 
-def canonical_executable(path):
+def canonical_existing_path(path):
     if sys.platform == "darwin":
         try:
             import fcntl
@@ -1432,7 +1427,7 @@ def fixed_argv_receipt_matches(output, configured, allow_missing=False):
         return True
     if launch.get("launch_executable") != expected["launch_executable"]:
         return False
-    canonical = canonical_executable(expected["launch_executable"])
+    canonical = canonical_existing_path(expected["launch_executable"])
     if canonical is None or launch.get("executable") != canonical:
         return False
     return True
@@ -1626,10 +1621,10 @@ def valid_reservation_output(value):
         and len(reservation_id) <= 128
         and all(c.isascii() and (c.isalnum() or c in "_-") for c in reservation_id)
         and valid_reservation_state(value.get("state"))
-        and nonblank_string(value.get("task_id"))
-        and nonblank_string(value.get("assignment_id"))
-        and nonblank_string(value.get("role"))
-        and nonblank_string(value.get("template"))
+        and persisted_identity_string(value.get("task_id"))
+        and persisted_identity_string(value.get("assignment_id"))
+        and persisted_identity_string(value.get("role"))
+        and persisted_identity_string(value.get("template"))
         and type(value.get("pool_key")) is str
         and valid_pool_keys_receipt(value)
         and nonempty_string(value.get("policy_revision"))

@@ -928,88 +928,142 @@ fn legacy_oversized_records_settle_with_compact_receipts_and_release_capacity() 
     assert_eq!(admitted.0, 0, "{}", admitted.2);
 }
 
-#[test]
-fn stored_reservation_identity_fields_must_be_nonblank() {
-    let (_root, dir) = lab();
+fn write_historical_identity_reservation(dir: &Path, id: &str, assignment: &str, state: &str) {
     let reservations = dir.join("reservations");
     fs::create_dir_all(&reservations).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&reservations, fs::Permissions::from_mode(0o700)).unwrap();
-    for field in ["task_id", "assignment_id", "role", "template"] {
-        let mut record = serde_json::json!({
-            "schema":"sum-route-reservation-v1",
-            "reservation_id":"rsv_blank",
-            "task_id":"task",
-            "assignment_id":"attempt",
-            "role":"dev",
-            "template":"worker",
-            "pool_key":"pool",
-            "pool_keys":["pool"],
-            "policy_revision":"policy",
-            "template_revision":"template",
-            "state":"uncertain",
-            "estimate":null,
-            "repository":null,
-            "checkout":null,
-            "limits":{"total":null,"per_repository":null,"per_pool":null,"per_checkout":null},
-            "created_at":"2026-01-01T00:00:00Z",
-            "updated_at":"2026-01-01T00:00:00Z"
-        });
-        record[field] = "   ".into();
-        let path = reservations.join("rsv_blank.json");
-        fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = serde_json::json!({
+        "schema":"sum-route-reservation-v1",
+        "reservation_id":id,
+        "task_id":"task",
+        "assignment_id":assignment,
+        "role":"dev",
+        "template":"worker",
+        "pool_key":"pool",
+        "pool_keys":["pool"],
+        "policy_revision":"policy",
+        "template_revision":"template",
+        "state":state,
+        "estimate":null,
+        "repository":null,
+        "checkout":null,
+        "limits":{"total":null,"per_repository":null,"per_pool":null,"per_checkout":null},
+        "created_at":"2026-01-01T00:00:00Z",
+        "updated_at":"2026-01-01T00:00:00Z"
+    });
+    let path = reservations.join(format!("{id}.json"));
+    fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn historical_released_identity_records_are_compatible_and_new_writes_stay_strict() {
+    for (index, assignment) in [" ", "\u{001c}", "\u{001c}\u{2003}"]
+        .into_iter()
+        .enumerate()
+    {
+        let (root, dir) = lab();
+        write_historical_identity_reservation(&dir, "rsv_historical", assignment, "released");
         let coordination = dir.to_string_lossy().into_owned();
-        for command in ["check-reservations", "reservations"] {
-            let result = run(&[
-                command.into(),
-                "--coordination-dir".into(),
-                coordination.clone(),
-            ]);
-            assert_eq!(
-                result.0, 2,
-                "{command} accepted blank {field}: {}",
-                result.1
-            );
-            assert!(
-                result.2.contains("reservation-malformed")
-                    || result.2.contains("reservation-store-malformed"),
-                "{command} blank {field}: {}",
-                result.2
-            );
-        }
+        let check = run(&[
+            "check-reservations".into(),
+            "--coordination-dir".into(),
+            coordination.clone(),
+        ]);
+        assert_eq!(check.0, 0, "check {assignment:?}: {}", check.2);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&check.1).unwrap()["state"],
+            "compatible"
+        );
+        let list = run(&[
+            "reservations".into(),
+            "--coordination-dir".into(),
+            coordination.clone(),
+        ]);
+        assert_eq!(list.0, 0, "list {assignment:?}: {}", list.2);
+        let records: serde_json::Value = serde_json::from_str(&list.1).unwrap();
+        assert_eq!(records[0]["assignment_id"], assignment);
+
+        let checkout = root.join("checkout").to_string_lossy().into_owned();
+        let fresh = run(&reserve_args(&dir, &checkout, &format!("fresh-{index}")));
+        assert_eq!(fresh.0, 0, "fresh {assignment:?}: {}", fresh.2);
+        let strict = run(&reserve_args(&dir, &checkout, assignment));
+        assert_eq!(strict.0, 2, "new write accepted {assignment:?}");
+        assert!(
+            strict.2.contains("invalid reservation identity"),
+            "strict {assignment:?}: {}",
+            strict.2
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }
 
 #[test]
-fn stored_reservation_identity_fields_reject_control_characters() {
-    let (_root, dir) = lab();
-    let reservations = dir.join("reservations");
-    fs::create_dir_all(&reservations).unwrap();
-    fs::set_permissions(&reservations, fs::Permissions::from_mode(0o700)).unwrap();
-    for assignment in ["\u{001c}", "\u{001c}\u{2003}"] {
-        let mut record = serde_json::json!({
-            "schema":"sum-route-reservation-v1",
-            "reservation_id":"rsv_control",
-            "task_id":"task",
-            "assignment_id":"attempt",
-            "role":"dev",
-            "template":"worker",
-            "pool_key":"pool",
-            "pool_keys":["pool"],
-            "policy_revision":"policy",
-            "template_revision":"template",
-            "state":"uncertain",
-            "estimate":null,
-            "repository":null,
-            "checkout":null,
-            "limits":{"total":null,"per_repository":null,"per_pool":null,"per_checkout":null},
-            "created_at":"2026-01-01T00:00:00Z",
-            "updated_at":"2026-01-01T00:00:00Z"
-        });
-        record["assignment_id"] = assignment.into();
-        let path = reservations.join("rsv_control.json");
-        fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+fn historical_unresolved_identity_records_count_capacity_and_reconcile() {
+    for assignment in [" ", "\u{001c}", "\u{001c}\u{2003}"] {
+        let (root, dir) = lab();
+        write_historical_identity_reservation(&dir, "rsv_historical", assignment, "reserved");
+        let coordination = dir.to_string_lossy().into_owned();
+        let check = run(&[
+            "check-reservations".into(),
+            "--coordination-dir".into(),
+            coordination.clone(),
+        ]);
+        assert_eq!(check.0, 0, "check {assignment:?}: {}", check.2);
+        let exact = run(&[
+            "reservations".into(),
+            "--coordination-dir".into(),
+            coordination.clone(),
+            "--reservation-id".into(),
+            "rsv_historical".into(),
+        ]);
+        assert_eq!(exact.0, 0, "exact {assignment:?}: {}", exact.2);
+        let records: serde_json::Value = serde_json::from_str(&exact.1).unwrap();
+        assert_eq!(records.as_array().unwrap().len(), 1);
+        assert_eq!(records[0]["assignment_id"], assignment);
+
+        let checkout = root.join("checkout").to_string_lossy().into_owned();
+        let mut capped_args = reserve_args(&dir, &checkout, "capacity-probe");
+        let position = capped_args.iter().position(|arg| arg == "8").unwrap();
+        capped_args[position] = "1".into();
+        let capped = run(&capped_args);
+        assert_eq!(capped.0, 2, "capacity not counted for {assignment:?}");
+        assert!(
+            capped.2.contains("total-limit-full"),
+            "capacity {assignment:?}: {}",
+            capped.2
+        );
+
+        let reconcile = run(&[
+            "reconcile".into(),
+            "--coordination-dir".into(),
+            coordination.clone(),
+            "--reservation-id".into(),
+            "rsv_historical".into(),
+            "--evidence".into(),
+            "settled".into(),
+        ]);
+        assert_eq!(reconcile.0, 0, "reconcile {assignment:?}: {}", reconcile.2);
+        let receipt: serde_json::Value = serde_json::from_str(&reconcile.1).unwrap();
+        assert_eq!(receipt["state"], "settled");
+        assert_eq!(receipt["assignment_id"], assignment);
+        let fresh = run(&reserve_args(&dir, &checkout, "capacity-probe"));
+        assert_eq!(fresh.0, 0, "released capacity {assignment:?}: {}", fresh.2);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn persisted_empty_and_oversized_identity_records_fail_closed() {
+    for (index, assignment) in [String::new(), "é".repeat(257)].into_iter().enumerate() {
+        let (root, dir) = lab();
+        write_historical_identity_reservation(
+            &dir,
+            "rsv_invalid",
+            &assignment,
+            if index == 0 { "released" } else { "reserved" },
+        );
         let coordination = dir.to_string_lossy().into_owned();
         for command in ["check-reservations", "reservations"] {
             let result = run(&[
@@ -1019,14 +1073,23 @@ fn stored_reservation_identity_fields_reject_control_characters() {
             ]);
             assert_eq!(
                 result.0, 2,
-                "{command} accepted control identity {assignment:?}"
+                "{command} accepted invalid persisted identity {assignment:?}"
             );
             assert!(
                 result.2.contains("reservation-malformed")
                     || result.2.contains("reservation-store-malformed"),
-                "{command} control identity {assignment:?}: {}",
+                "{command} invalid persisted identity {assignment:?}: {}",
                 result.2
             );
         }
+        let exact = run(&[
+            "reservations".into(),
+            "--coordination-dir".into(),
+            coordination.clone(),
+            "--reservation-id".into(),
+            "rsv_invalid".into(),
+        ]);
+        assert_eq!(exact.0, 2, "exact read accepted {assignment:?}");
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -651,6 +651,10 @@ fn valid_identity(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
 }
 
+fn valid_persisted_identity(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 512
+}
+
 fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
     for value in [
         &request.task_id,
@@ -688,15 +692,15 @@ fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
 fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> {
     if reservation.schema != "sum-route-reservation-v1"
         || !valid_id(&reservation.reservation_id)
-        || !valid_identity(&reservation.task_id)
-        || !valid_identity(&reservation.assignment_id)
-        || !valid_identity(&reservation.role)
-        || !valid_identity(&reservation.template)
+        || !valid_persisted_identity(&reservation.task_id)
+        || !valid_persisted_identity(&reservation.assignment_id)
+        || !valid_persisted_identity(&reservation.role)
+        || !valid_persisted_identity(&reservation.template)
         || reservation.pool_key.len() > 512
         || reservation
             .pool_keys
             .iter()
-            .any(|key| key.is_empty() || key.len() > 512 || key.chars().any(char::is_control))
+            .any(|key| !valid_persisted_identity(key))
         || reservation.estimate.as_ref().is_some_and(|e| !e.valid())
     {
         return Err("reservation-malformed".into());
