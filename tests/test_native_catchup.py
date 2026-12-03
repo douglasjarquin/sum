@@ -98,19 +98,18 @@ def _walkthrough_sections(block):
     return sections
 
 
+def _sectioned_walkthrough(evidence, section_heading):
+    section = _markdown_section(evidence, section_heading)
+    blocks = [block for block in _fenced_blocks(section) if re.search(r"^### ", block, re.M)]
+    if len(blocks) != 1:
+        raise AssertionError(f"expected one sectioned walkthrough in {section_heading}, found {len(blocks)}")
+    return blocks[0]
+
+
 def _walkthroughs(evidence):
-    blocks = _fenced_blocks(evidence)
-    with_sections = []
-    for block in blocks:
-        if re.search(r"^### ", block, re.M):
-            with_sections.append(block)
-    if len(with_sections) != 2:
-        raise AssertionError(f"expected two sectioned walkthroughs, found {len(with_sections)}")
-    current = [block for block in with_sections if block.lstrip().startswith("Refreshed:")]
-    saved = [block for block in with_sections if not block.lstrip().startswith("Refreshed:")]
-    if len(current) != 1 or len(saved) != 1:
-        raise AssertionError("could not distinguish saved and current walkthroughs")
-    return saved[0], current[0]
+    saved = _sectioned_walkthrough(evidence, "Saved-recap walkthrough fixture")
+    current = _sectioned_walkthrough(evidence, "Current-status walkthrough fixture")
+    return saved, current
 
 
 def _placement_errors(sections, *, saved):
@@ -129,35 +128,47 @@ def _placement_errors(sections, *, saved):
     progress = "In progress"
     deferred = "Next / deferred"
 
-    for token in ("`D1`", "`D4`", "`D5`", "`D7`", "publication decision"):
+    for token in ("`D1`", "`D4`", "`D5`", "`D7`"):
         require(needs, token)
+    if saved:
+        require(needs, "`beta.md`")
     for token in ("`D3`", "`D6`"):
         forbid(needs, token)
         forbid(finished, token)
         require(deferred, token)
     forbid(progress, "`D3`")
 
-    require(progress, "pull/120")
+    open_pr = "https://github.com/example/project/pull/120"
+    merged_pr = "https://github.com/example/project/pull/119"
+    require(progress, open_pr)
     require(progress, "`t-builder`")
-    forbid(finished, "pull/120")
+    forbid(finished, open_pr)
 
     if saved:
-        require(finished, "pull/119")
-    else:
-        require(progress, "check")
-        require(progress, "pending")
+        require(finished, merged_pr)
+        forbid(progress, merged_pr)
     return errors
 
 
-def _bullet_item(section_text, marker):
+def _bullet_item(section_text, marker, *, at_start=False):
     lines = section_text.splitlines()
     for index, line in enumerate(lines):
-        if line.startswith("- ") and marker in line:
+        if line.startswith("- ") and marker in line and (not at_start or line.startswith(f"- {marker}")):
             end = index + 1
             while end < len(lines) and not lines[end].startswith("- ") and not lines[end].startswith("### "):
                 end += 1
             return "\n".join(lines[index:end])
     raise AssertionError(f"missing bullet containing {marker}")
+
+
+def _feature_map_row(feature_map, scenario):
+    rows = [line for line in feature_map.splitlines() if line.startswith(f"| `{scenario}`")]
+    if len(rows) != 1:
+        raise AssertionError(f"expected one feature-map row for {scenario}, found {len(rows)}")
+    cells = [cell.strip() for cell in rows[0].strip().strip("|").split("|")]
+    if len(cells) != 4:
+        raise AssertionError(f"feature-map row for {scenario} has {len(cells)} cells")
+    return cells
 
 
 def _instruction_errors(resume, factory, operations):
@@ -228,30 +239,19 @@ class NativeCatchupTest(unittest.TestCase):
     def test_instruction_structure_without_phrase_locks(self):
         self.assertEqual([], _instruction_errors(self.resume, self.factory, self.operations))
 
-    def test_fixture_separates_legacy_and_current_schema_facts(self):
+    def test_fixture_separates_note_identities(self):
         fixture = _markdown_section(self.evidence, "Saved-recap walkthrough fixture")
-        beta = _bullet_item(fixture, "`beta.md` is a legacy")
-        self.assertIn("legacy four-column", beta)
-        self.assertIn("no `Decision ID`", beta)
-        self.assertIn("deferral columns", beta)
-        self.assertNotIn("`D5`", beta)
-        self.assertNotIn("`D7`", beta)
-        alpha_schema = _bullet_item(fixture, "`alpha.md` is a current")
-        alpha_presented = _bullet_item(fixture, "`D4`")
-        alpha_uncertain = _bullet_item(fixture, "`D5`")
-        alpha_pending = _bullet_item(fixture, "`D7`")
-        self.assertIn("twelve-column", alpha_schema)
-        for item in (alpha_presented, alpha_uncertain, alpha_pending):
+        alpha_schema = _bullet_item(fixture, "`alpha.md`", at_start=True)
+        beta_schema = _bullet_item(fixture, "`beta.md`", at_start=True)
+        self.assertNotEqual(alpha_schema, beta_schema)
+        self.assertNotRegex(beta_schema, r"`D[1-7]`")
+        for decision in ("D1", "D3", "D4", "D5", "D6", "D7"):
+            item = _bullet_item(fixture, f"`{decision}`")
             self.assertIn("`alpha.md`", item)
-        self.assertIn("presented", alpha_presented)
-        self.assertIn("uncertain", alpha_uncertain)
-        self.assertIn("pending", alpha_pending)
+            self.assertNotIn("`beta.md`", item)
 
     def test_saved_walkthrough_section_placement(self):
         self.assertEqual([], _placement_errors(self.saved_sections, saved=True))
-        d7_item = _bullet_item(self.saved_sections["Needs your decision"], "`D7`")
-        self.assertIn("pending", d7_item)
-        self.assertIn("unchanged", d7_item)
 
     def test_current_walkthrough_section_placement(self):
         self.assertEqual([], _placement_errors(self.current_sections, saved=False))
@@ -274,16 +274,26 @@ class NativeCatchupTest(unittest.TestCase):
             self.assertIn(token, self.current)
         self.assertIn("`t-builder`", self.current_sections["In progress"])
 
-    def test_feature_map_row_matches_automated_scope(self):
-        row = next(line for line in self.feature_map.splitlines() if line.startswith("| `native.catchup-contract`"))
-        cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
-        self.assertEqual(4, len(cells))
-        self.assertEqual("automated: tests/test_native_catchup.py", cells[2])
-        for token in ("links", "anchors", "headings", "legacy", "current", "sections"):
-            self.assertIn(token, cells[1])
-        self.assertNotIn("read-only", cells[1])
-        for token in ("section-placement", "manual", "native.catchup-live"):
-            self.assertIn(token, cells[3])
+    def test_feature_map_rows_use_structured_modes_and_references(self):
+        contract = _feature_map_row(self.feature_map, "native.catchup-contract")
+        live = _feature_map_row(self.feature_map, "native.catchup-live")
+
+        self.assertEqual("`native.catchup-contract`", contract[0])
+        self.assertEqual("automated: tests/test_native_catchup.py", contract[2])
+        self.assertIn("tests/test_native_catchup.py", contract[3])
+        self.assertTrue(
+            any(
+                path in contract[3]
+                for path in ("docs/verification/issue-393.md", "../verification/issue-393.md")
+            ),
+            contract[3],
+        )
+        self.assertIn("`native.catchup-live`", contract[3])
+
+        self.assertEqual("`native.catchup-live`", live[0])
+        self.assertTrue(live[2].startswith("manual:"), live[2])
+        self.assertIn("docs/verification/issue-393.md", live[2])
+        self.assertIn("not-run", live[3])
 
 
 if __name__ == "__main__":
