@@ -909,6 +909,28 @@ pub fn credential_selector(provider: &str, key: &str) -> bool {
         }
 }
 
+fn canonical_credential_value(key: &str, value: &std::ffi::OsStr) -> String {
+    let raw = value.to_string_lossy();
+    if matches!(
+        key,
+        "HOME"
+            | "XDG_DATA_HOME"
+            | "CODEX_HOME"
+            | "GROK_HOME"
+            | "GROK_AUTH_PATH"
+            | "DEVIN_CREDENTIALS"
+            | "DEVIN_HOME"
+    ) {
+        let path = std::path::Path::new(raw.as_ref());
+        if path.is_absolute()
+            && let Ok(canonical) = std::fs::canonicalize(path)
+        {
+            return canonical.to_string_lossy().into_owned();
+        }
+    }
+    raw.into_owned()
+}
+
 pub fn collection_context_id(
     provider: &str,
     profile: &str,
@@ -918,7 +940,10 @@ pub fn collection_context_id(
         .iter()
         .filter(|(key, _)| credential_selector(provider, key))
         .map(|(key, value)| match value {
-            Some(value) => format!("set:{key}={value}"),
+            Some(value) => format!(
+                "set:{key}={}",
+                canonical_credential_value(key, std::ffi::OsStr::new(value))
+            ),
             None => format!("unset:{key}"),
         })
         .collect();
@@ -941,7 +966,10 @@ pub fn collection_context_id(
             continue;
         }
         if let Some(value) = std::env::var_os(key) {
-            parts.push(format!("set:{key}={}", value.to_string_lossy()));
+            parts.push(format!(
+                "set:{key}={}",
+                canonical_credential_value(key, &value)
+            ));
         }
     }
     parts.sort();

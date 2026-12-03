@@ -4,7 +4,7 @@
 //! layering, but only after the caller supplies the trusted launch working
 //! directory. It never guesses project trust or echoes configuration values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +24,9 @@ pub enum CodexConfigError {
 pub struct CodexConfigEvidence {
     pub digest: String,
     pub settings: BTreeMap<String, String>,
+    /// Permission keys supplied by the legacy managed layer. Managed config is
+    /// above user, project, and CLI runtime layers in Codex's precedence order.
+    pub managed_keys: BTreeSet<String>,
     /// Whether a user, project, system, or managed config folder contributes
     /// exec-policy rules that static template inspection cannot model.
     pub exec_rules_present: bool,
@@ -116,9 +119,10 @@ fn resolve_config_path(raw: &str, base_dir: &Path, home: Option<&Path>) -> Optio
         }
     };
     let normalized = lexical_normalize(&path);
-    normalized
+    let canonical = std::fs::canonicalize(&normalized).unwrap_or(normalized);
+    canonical
         .is_absolute()
-        .then(|| normalized.to_string_lossy().into_owned())
+        .then(|| canonical.to_string_lossy().into_owned())
 }
 
 fn digest_strings(values: &[String]) -> String {
@@ -138,7 +142,7 @@ fn string_enum<'a>(value: &'a toml::Value, allowed: &[&str]) -> Option<&'a str> 
 fn permission_value(
     key: &str,
     value: &toml::Value,
-    base_dir: &Path,
+    writable_base: &Path,
     home: Option<&Path>,
 ) -> Option<String> {
     match key {
@@ -166,7 +170,7 @@ fn permission_value(
             let values = value
                 .as_array()?
                 .iter()
-                .map(|value| resolve_config_path(value.as_str()?, base_dir, home))
+                .map(|value| resolve_config_path(value.as_str()?, writable_base, home))
                 .collect::<Option<Vec<_>>>()?;
             if values.iter().any(|value| value.is_empty()) {
                 return None;
@@ -183,7 +187,7 @@ fn permission_value(
 
 fn extract_settings(
     table: &toml::map::Map<String, toml::Value>,
-    base_dir: &Path,
+    writable_base: &Path,
     home: Option<&Path>,
 ) -> Option<BTreeMap<String, String>> {
     let mut settings = BTreeMap::new();
@@ -196,7 +200,7 @@ fn extract_settings(
         if let Some(value) = table.get(key) {
             settings.insert(
                 key.to_string(),
-                permission_value(key, value, base_dir, home)?,
+                permission_value(key, value, writable_base, home)?,
             );
         }
     }
@@ -212,7 +216,7 @@ fn extract_settings(
                 let full = format!("sandbox_workspace_write.{key}");
                 settings.insert(
                     full.clone(),
-                    permission_value(&full, value, base_dir, home)?,
+                    permission_value(&full, value, writable_base, home)?,
                 );
             }
         }
@@ -222,12 +226,12 @@ fn extract_settings(
 
 fn validate_profiles(
     table: &toml::map::Map<String, toml::Value>,
-    base_dir: &Path,
+    writable_base: &Path,
     home: Option<&Path>,
 ) -> bool {
-    if let Some(profile) = table.get("profile")
-        && !profile.is_str()
-    {
+    // Codex's legacy default profile selector is not modeled. Its presence is
+    // never silently ignored, even when the selected profile itself looks valid.
+    if table.contains_key("profile") {
         return false;
     }
     if let Some(profiles) = table.get("profiles") {
@@ -238,7 +242,7 @@ fn validate_profiles(
             let Some(profile) = profile.as_table() else {
                 return false;
             };
-            if extract_settings(profile, base_dir, home).is_none() {
+            if extract_settings(profile, writable_base, home).is_none() {
                 return false;
             }
         }
@@ -267,37 +271,48 @@ struct Layer {
     bytes: Option<Vec<u8>>,
     settings: BTreeMap<String, String>,
     legacy_profiles: Option<toml::map::Map<String, toml::Value>>,
-    legacy_profile_selector: Option<String>,
     projects: BTreeMap<String, String>,
+}
+
+fn unmodeled_permission_syntax(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Table(table) => table.iter().any(|(key, value)| {
+            matches!(
+                key.as_str(),
+                "permissions" | "default_permissions" | "permission_profile"
+            ) || unmodeled_permission_syntax(value)
+        }),
+        toml::Value::Array(values) => values.iter().any(unmodeled_permission_syntax),
+        _ => false,
+    }
 }
 
 fn load_layer(
     label: &'static str,
     path: PathBuf,
     home: Option<&Path>,
+    writable_base: &Path,
 ) -> Result<Layer, CodexConfigError> {
     let bytes = read_regular(&path)?;
     let mut settings = BTreeMap::new();
     let mut legacy_profiles = None;
-    let mut legacy_profile_selector = None;
     let mut projects = BTreeMap::new();
     if let Some(bytes) = &bytes {
         let text = std::str::from_utf8(bytes).map_err(|_| CodexConfigError::Invalid)?;
         let value: toml::Value = toml::from_str(text).map_err(|_| CodexConfigError::Invalid)?;
         let table = value.as_table().ok_or(CodexConfigError::Invalid)?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("/"));
-        if !validate_profiles(table, base_dir, home) {
+        if unmodeled_permission_syntax(&value)
+            || table.contains_key("project_root_markers")
+            || !validate_profiles(table, writable_base, home)
+        {
             return Err(CodexConfigError::Invalid);
         }
-        settings = extract_settings(table, base_dir, home).ok_or(CodexConfigError::Invalid)?;
+        settings = extract_settings(table, writable_base, home).ok_or(CodexConfigError::Invalid)?;
         legacy_profiles = table
             .get("profiles")
             .and_then(toml::Value::as_table)
             .cloned();
-        legacy_profile_selector = table
-            .get("profile")
-            .and_then(toml::Value::as_str)
-            .map(str::to_string);
         if let Some(entries) = table.get("projects").and_then(toml::Value::as_table) {
             for (key, project) in entries {
                 let Some(project) = project.as_table() else {
@@ -319,7 +334,6 @@ fn load_layer(
         bytes,
         settings,
         legacy_profiles,
-        legacy_profile_selector,
         projects,
     })
 }
@@ -385,6 +399,54 @@ fn project_trust<'a>(trust: &'a BTreeMap<String, String>, dir: &Path) -> Option<
     None
 }
 
+#[cfg(target_os = "macos")]
+fn macos_managed_preference_present() -> bool {
+    // Only forced preferences are authoritative for Codex, but macOS offers no
+    // unprivileged stable shell contract that distinguishes forced values without
+    // a race. Any readable managed-preference key is therefore treated as
+    // unmodeled evidence and fails closed rather than being silently ignored.
+    ["config_toml_base64", "requirements_toml_base64"]
+        .iter()
+        .any(|key| {
+            std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "com.openai.codex", key])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_managed_preference_present() -> bool {
+    false
+}
+
+fn unmodeled_input_present(home: &Path) -> Result<(), CodexConfigError> {
+    if macos_managed_preference_present() {
+        return Err(CodexConfigError::Invalid);
+    }
+    let mut paths = vec![
+        PathBuf::from("/etc/codex/requirements.toml"),
+        PathBuf::from("/etc/codex/managed_requirements.toml"),
+        PathBuf::from("/etc/codex/cloud.toml"),
+        PathBuf::from("/etc/codex/cloud_config.toml"),
+        PathBuf::from("/etc/codex/mdm.toml"),
+    ];
+    // Cloud-managed bundles are fetched using the active Codex account and are
+    // not represented by a complete offline local artifact. An auth file means
+    // this static inspector cannot prove that no account-specific cloud layer
+    // applies, so the posture is unmodelled even when the local files are valid.
+    paths.push(home.join("requirements.toml"));
+    paths.push(home.join("auth.json"));
+    for path in paths {
+        if read_regular(&path)?.is_some() {
+            return Err(CodexConfigError::Invalid);
+        }
+    }
+    Ok(())
+}
+
 /// Resolves the effective Codex config layers for one launch.
 ///
 /// Project layers are security-sensitive only in the actual trusted launch
@@ -395,9 +457,24 @@ pub fn inspect(
     profile: Option<&str>,
     launch_cwd: Option<&Path>,
 ) -> Result<CodexConfigEvidence, CodexConfigError> {
+    inspect_with_managed_path(
+        env_overrides,
+        profile,
+        launch_cwd,
+        Path::new("/etc/codex/managed_config.toml"),
+    )
+}
+
+fn inspect_with_managed_path(
+    env_overrides: &[(String, Option<String>)],
+    profile: Option<&str>,
+    launch_cwd: Option<&Path>,
+    managed_path: &Path,
+) -> Result<CodexConfigEvidence, CodexConfigError> {
     let home = codex_home(env_overrides).ok_or(CodexConfigError::HomeUnavailable)?;
     let launch_cwd = launch_cwd.ok_or(CodexConfigError::LaunchCwdMissing)?;
     let launch_cwd = std::fs::canonicalize(launch_cwd).map_err(|_| CodexConfigError::Invalid)?;
+    unmodeled_input_present(&home)?;
     let home_for_values = if let Some(value) = override_value(env_overrides, "HOME") {
         absolute_env_path(value.as_ref())
     } else {
@@ -405,72 +482,74 @@ pub fn inspect(
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };
+    let value_home = home_for_values.as_deref();
 
-    let layers = vec![
-        load_layer(
-            "system",
-            PathBuf::from("/etc/codex/config.toml"),
-            home_for_values.as_deref(),
-        )?,
-        load_layer(
-            "managed",
-            PathBuf::from("/etc/codex/managed_config.toml"),
-            home_for_values.as_deref(),
-        )?,
-    ];
-    let user = load_layer("user", home.join("config.toml"), home_for_values.as_deref())?;
+    // Codex 0.173.0 orders system below user, selected v2 profile, trusted
+    // project layers, and CLI runtime input. The legacy managed layer is above
+    // those runtime layers and is therefore merged last below.
+    let system = load_layer(
+        "system",
+        PathBuf::from("/etc/codex/config.toml"),
+        value_home,
+        &launch_cwd,
+    )?;
+    let user = load_layer("user", home.join("config.toml"), value_home, &launch_cwd)?;
+    let managed = load_layer(
+        "managed",
+        managed_path.to_path_buf(),
+        value_home,
+        &launch_cwd,
+    )?;
 
     let mut merged = BTreeMap::new();
-    for layer in &layers {
-        merge_settings(&mut merged, &layer.settings);
-    }
+    merge_settings(&mut merged, &system.settings);
     merge_settings(&mut merged, &user.settings);
+    let mut contributing = vec![system, user];
+
+    // Project trust is derived from applicable non-project layers. System,
+    // user, selected profile, and legacy managed entries compose in their normal
+    // precedence order; project files never grant trust to themselves.
     let mut project_trust_entries = BTreeMap::new();
-    for layer in &layers {
+    let user_index = contributing.len() - 1;
+    for (key, value) in &contributing[0].projects {
+        project_trust_entries.insert(key.clone(), value.clone());
+    }
+    for (key, value) in &contributing[user_index].projects {
+        project_trust_entries.insert(key.clone(), value.clone());
+    }
+
+    if let Some(profile) = profile {
+        let base = &contributing[user_index];
+        let legacy_selected = base
+            .legacy_profiles
+            .as_ref()
+            .is_some_and(|profiles| !profiles.is_empty());
+        let profile_path = home.join(format!("{profile}.config.toml"));
+        let profile_exists = read_regular(&profile_path)?.is_some();
+        // Any legacy profile table is ambiguous in a v2 profile launch, even
+        // when the v2 profile file is absent: Codex rejects the conflict, and
+        // an unresolvable selector is never allowed to fall back silently.
+        if legacy_selected {
+            return Err(CodexConfigError::Invalid);
+        }
+        if !profile_exists {
+            return Err(CodexConfigError::Invalid);
+        }
+        let layer = load_layer("profile", profile_path, value_home, &launch_cwd)?;
+        merge_settings(&mut merged, &layer.settings);
         for (key, value) in &layer.projects {
             project_trust_entries.insert(key.clone(), value.clone());
         }
+        contributing.push(layer);
     }
-    for (key, value) in &user.projects {
-        project_trust_entries.insert(key.clone(), value.clone());
-    }
-    let mut contributing = layers;
-    contributing.push(user);
 
-    if let Some(profile) = profile {
-        let base = contributing
-            .iter()
-            .find(|layer| layer.label == "user")
-            .expect("user layer is always loaded");
-        let legacy_selected = base.legacy_profile_selector.as_deref() == Some(profile)
-            || base
-                .legacy_profiles
-                .as_ref()
-                .is_some_and(|profiles| profiles.contains_key(profile));
-        let profile_path = home.join(format!("{profile}.config.toml"));
-        let profile_exists = read_regular(&profile_path)?.is_some();
-        if profile_exists && legacy_selected {
-            return Err(CodexConfigError::Invalid);
-        }
-        if profile_exists {
-            let layer = load_layer("profile", profile_path, home_for_values.as_deref())?;
-            merge_settings(&mut merged, &layer.settings);
-            contributing.push(layer);
-        } else if let Some(profiles) = &base.legacy_profiles
-            && let Some(selected) = profiles.get(profile).and_then(toml::Value::as_table)
-        {
-            let legacy = extract_settings(selected, &home, home_for_values.as_deref())
-                .ok_or(CodexConfigError::Invalid)?;
-            merge_settings(&mut merged, &legacy);
-            // The base user layer already carries these bytes in the digest.
-        } else {
-            return Err(CodexConfigError::Invalid);
-        }
+    for (key, value) in &managed.projects {
+        project_trust_entries.insert(key.clone(), value.clone());
     }
 
     let mut rule_dirs = vec![PathBuf::from("/etc/codex/rules"), home.join("rules")];
     for path in project_paths(&launch_cwd)? {
-        let layer = load_layer("project", path.clone(), home_for_values.as_deref())?;
+        let layer = load_layer("project", path.clone(), value_home, &launch_cwd)?;
         let dir = path
             .parent()
             .and_then(Path::parent)
@@ -495,6 +574,10 @@ pub fn inspect(
         }
     }
 
+    let managed_keys: BTreeSet<String> = managed.settings.keys().cloned().collect();
+    merge_settings(&mut merged, &managed.settings);
+    contributing.push(managed);
+
     let mut exec_rule_files = Vec::new();
     rule_dirs.sort();
     rule_dirs.dedup();
@@ -504,7 +587,7 @@ pub fn inspect(
     let exec_rules_present = !exec_rule_files.is_empty();
 
     let mut canonical = Vec::new();
-    digest::append_length_prefixed(&mut canonical, b"sum-route-codex-config-v2");
+    digest::append_length_prefixed(&mut canonical, b"sum-route-codex-config-v3");
     digest::append_length_prefixed(&mut canonical, profile.unwrap_or("default").as_bytes());
     digest::append_length_prefixed(&mut canonical, launch_cwd.to_string_lossy().as_bytes());
     digest::append_length_prefixed(&mut canonical, home.to_string_lossy().as_bytes());
@@ -527,6 +610,58 @@ pub fn inspect(
     Ok(CodexConfigEvidence {
         digest: digest::bytes(&canonical),
         settings: merged,
+        managed_keys,
         exec_rules_present,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "sum-route-codex-config-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::canonicalize(root).unwrap()
+    }
+
+    #[test]
+    fn managed_layer_overrides_user_permission_settings() {
+        let root = unique_root("managed-precedence");
+        let home = root.join("codex-home");
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\n",
+        )
+        .unwrap();
+        let managed = root.join("managed_config.toml");
+        std::fs::write(
+            &managed,
+            "sandbox_mode = \"danger-full-access\"\napproval_policy = \"on-request\"\n",
+        )
+        .unwrap();
+        let env = vec![(
+            "CODEX_HOME".to_string(),
+            Some(home.to_string_lossy().into_owned()),
+        )];
+        let evidence = inspect_with_managed_path(&env, None, Some(&cwd), &managed).unwrap();
+        assert_eq!(
+            evidence.settings.get("sandbox_mode").map(String::as_str),
+            Some("danger-full-access")
+        );
+        assert_eq!(
+            evidence.settings.get("approval_policy").map(String::as_str),
+            Some("on-request")
+        );
+        assert!(evidence.managed_keys.contains("sandbox_mode"));
+        assert!(evidence.managed_keys.contains("approval_policy"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

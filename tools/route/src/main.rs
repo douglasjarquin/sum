@@ -201,7 +201,13 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
     if args.command == "inspect" {
         let name = args.template.as_deref().unwrap_or_default();
         let facts = template::load(&templates_dir, name)
-            .and_then(|t| template::inspect_with_cwd(&t, args.request.launch_cwd.as_deref()))
+            .and_then(|t| {
+                template::inspect_with_cwd_and_enforcement(
+                    &t,
+                    args.request.launch_cwd.as_deref(),
+                    !args.request.technical_boundaries.is_empty(),
+                )
+            })
             .map_err(|e| e.to_string())?;
         println!(
             "{}",
@@ -229,6 +235,12 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
     } else {
         None
     };
+    let fixed_helper = args.request.pin.is_none()
+        && args.helpers.is_some()
+        && helpers
+            .as_ref()
+            .and_then(|helpers| helpers.get(&args.request.role))
+            .is_some_and(|entry| !entry.auto);
     let automatic = if args.request.pin.is_some() {
         false
     } else if args.helpers.is_some() {
@@ -244,10 +256,10 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
             let bytes = read(path)?;
             match Policy::parse(&bytes) {
                 Ok(parsed) => Some((parsed, digest::bytes(&bytes))),
-                // Automatic inputs remain subordinate to an explicit pin or fixed
-                // helper. They are enforced when valid, but malformed automatic
-                // configuration must not substitute or disable that fixed choice.
-                Err(err) if automatic => return Err(err),
+                // A fixed helper is still constrained by scoped policy and exact
+                // task grants, so malformed policy can never be discarded on that
+                // path. Only an explicit user pin outranks malformed automatic input.
+                Err(err) if automatic || fixed_helper => return Err(err),
                 Err(_) => None,
             }
         }

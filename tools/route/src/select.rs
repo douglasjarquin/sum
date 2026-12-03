@@ -324,7 +324,11 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
     let mut live_templates = BTreeSet::new();
     for (index, name) in rule.preference.iter().enumerate() {
         let launch = template::load(inputs.templates_dir, name).and_then(|template| {
-            template::inspect_with_cwd(&template, request.launch_cwd.as_deref())
+            template::inspect_with_cwd_and_enforcement(
+                &template,
+                request.launch_cwd.as_deref(),
+                !request.technical_boundaries.is_empty(),
+            )
         });
         let Some(candidate) = policy.templates.get(name) else {
             launches.insert(name.clone(), launch);
@@ -386,6 +390,84 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
         launches,
         live_templates,
     })
+}
+
+/// Builds the strict redacted account attestation expected for one exact launch.
+///
+/// The attestation carries no secret or raw path. Its digest binds the harness,
+/// credential selector context (including credential-home overrides), canonical
+/// launch working directory, and the redacted account identity supplied by the
+/// verifying authority.
+pub fn account_attestation(
+    facts: &LaunchFacts,
+    launch_cwd: &Path,
+    redacted_account: &str,
+) -> Option<String> {
+    if redacted_account.is_empty() || redacted_account.contains('\0') {
+        return None;
+    }
+    let launch_cwd = std::fs::canonicalize(launch_cwd).ok()?;
+    let context = remainder::collection_context_id(
+        &facts.harness,
+        facts.credential_profile.as_deref().unwrap_or("default"),
+        &facts.env_overrides,
+    );
+    let mut canonical = Vec::new();
+    digest::append_length_prefixed(&mut canonical, b"sum-route-account-evidence-v1");
+    digest::append_length_prefixed(&mut canonical, facts.harness.as_bytes());
+    digest::append_length_prefixed(&mut canonical, context.as_bytes());
+    digest::append_length_prefixed(&mut canonical, launch_cwd.to_string_lossy().as_bytes());
+    digest::append_length_prefixed(&mut canonical, redacted_account.as_bytes());
+    let binding = digest::bytes(&canonical);
+    let binding = binding.strip_prefix("sha256:").unwrap_or(&binding);
+    Some(format!("acct1:{binding}:{redacted_account}"))
+}
+
+fn valid_account_attestation(attestation: &str, facts: &LaunchFacts, request: &Request) -> bool {
+    let Some(launch_cwd) = request.launch_cwd.as_deref() else {
+        return false;
+    };
+    let mut parts = attestation.splitn(3, ':');
+    if parts.next() != Some("acct1") {
+        return false;
+    }
+    let Some(binding) = parts.next() else {
+        return false;
+    };
+    let Some(account) = parts.next() else {
+        return false;
+    };
+    if binding.len() != 64 || !binding.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    account_attestation(facts, launch_cwd, account).as_deref() == Some(attestation)
+}
+
+fn valid_attested_account<'a>(
+    attestation: &'a str,
+    facts: &LaunchFacts,
+    request: &Request,
+) -> Option<&'a str> {
+    let mut parts = attestation.splitn(3, ':');
+    if parts.next() != Some("acct1") {
+        return None;
+    }
+    parts.next()?;
+    let account = parts.next()?;
+    valid_account_attestation(attestation, facts, request).then_some(account)
+}
+
+fn structural_attested_account(attestation: &str) -> Option<&str> {
+    let mut parts = attestation.splitn(3, ':');
+    if parts.next() != Some("acct1") {
+        return None;
+    }
+    let binding = parts.next()?;
+    if binding.len() != 64 || !binding.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let account = parts.next()?;
+    (!account.is_empty()).then_some(account)
 }
 
 fn authorization(
@@ -476,6 +558,7 @@ fn eligibility_state(reasons: &[String], permission_evidence_missing: bool) -> E
         "account-unverified",
         "permission-posture-unknown",
         "permission-evidence-missing",
+        "task-permission-evidence-missing",
         "permission-config-unreadable",
     ];
     if reasons.is_empty() {
@@ -561,8 +644,23 @@ fn grant_mismatches(
     if grant.launch_digest != facts.launch_digest {
         reasons.push("task-profile-revised".into());
     }
-    if grant.permission_config_digest != facts.permission_config_digest {
-        reasons.push("task-permission-config-changed".into());
+    let permission_evidence_missing = facts.permission_posture == PermissionPosture::Unknown
+        && (grant.permission_config_digest.is_some()
+            || grant
+                .permission_posture
+                .is_some_and(|posture| posture != PermissionPosture::Unknown));
+    if permission_evidence_missing {
+        reasons.push("task-permission-evidence-missing".into());
+    } else {
+        if grant.permission_config_digest != facts.permission_config_digest {
+            reasons.push("task-permission-config-changed".into());
+        }
+        if grant.effective_permission.as_deref() != Some(facts.effective_permission.as_str()) {
+            reasons.push("task-effective-permission-changed".into());
+        }
+        if grant.permission_posture != Some(facts.permission_posture) {
+            reasons.push("task-permission-posture-changed".into());
+        }
     }
     if grant.executable.as_ref() != facts.executable.as_ref() {
         reasons.push("task-executable-changed".into());
@@ -570,22 +668,29 @@ fn grant_mismatches(
     if grant.env_wrapper != facts.env_wrapper {
         reasons.push("task-env-wrapper-changed".into());
     }
-    if grant.effective_permission.as_deref() != Some(facts.effective_permission.as_str()) {
-        reasons.push("task-effective-permission-changed".into());
-    }
-    if grant.permission_posture != Some(facts.permission_posture) {
-        reasons.push("task-permission-posture-changed".into());
-    }
     if grant.machine != request.machine {
         reasons.push("machine-scope-exceeded".into());
     }
     if grant.context != request.context {
         reasons.push("context-scope-exceeded".into());
     }
-    let account_verified = grant
-        .account_ref
-        .as_ref()
-        .is_some_and(|expected| request.account_evidence.contains(expected));
+    let structural_accounts: Vec<&str> = request
+        .account_evidence
+        .iter()
+        .filter_map(|evidence| structural_attested_account(evidence))
+        .collect();
+    let unique_structural: BTreeSet<&str> = structural_accounts.iter().copied().collect();
+    let attested_accounts: BTreeSet<&str> = request
+        .account_evidence
+        .iter()
+        .filter_map(|evidence| valid_attested_account(evidence, facts, request))
+        .collect();
+    let account_verified = unique_structural.len() == structural_accounts.len()
+        && attested_accounts.len() == 1
+        && grant.account_ref.as_ref().is_some_and(|expected| {
+            request.account_evidence.contains(expected)
+                && valid_account_attestation(expected, facts, request)
+        });
     if !account_verified {
         reasons.push("account-unverified".into());
     }
@@ -648,6 +753,54 @@ fn observe_template(decision: &mut Decision, facts: &LaunchFacts) {
     ));
 }
 
+fn standing_approval_problems(
+    candidate: &crate::policy::Candidate,
+    facts: &LaunchFacts,
+) -> Vec<String> {
+    let approved = &candidate.approved;
+    let mut reasons = Vec::new();
+    if facts
+        .executable
+        .as_ref()
+        .is_some_and(|executable| *executable != approved.executable)
+        || facts.executable.is_none()
+    {
+        reasons.push("executable-changed".into());
+    }
+    if facts.env_wrapper != approved.env_wrapper {
+        reasons.push("env-wrapper-changed".into());
+    }
+    if facts.permission != approved.permission {
+        reasons.push("permission-changed".into());
+    }
+    let permission_evidence_missing = facts.permission_posture == PermissionPosture::Unknown
+        && (approved.permission_config_digest.is_some()
+            || approved.permission_posture == Some(PermissionPosture::Observed));
+    if permission_evidence_missing {
+        reasons.push("permission-evidence-missing".into());
+    } else {
+        let approved_effective = approved
+            .effective_permission
+            .as_ref()
+            .unwrap_or(&approved.permission);
+        if facts.effective_permission != *approved_effective {
+            reasons.push("effective-permission-changed".into());
+        }
+        if facts.permission_config_digest != approved.permission_config_digest {
+            reasons.push("permission-config-changed".into());
+        }
+        if let Some(posture) = approved.permission_posture
+            && facts.permission_posture != posture
+        {
+            reasons.push("permission-posture-changed".into());
+        }
+    }
+    if approved.launch_digest != facts.launch_digest {
+        reasons.push("launch-changed".into());
+    }
+    reasons
+}
+
 fn fixed_template_problems(
     request: &Request,
     inputs: &Inputs,
@@ -683,6 +836,9 @@ fn fixed_template_problems(
         &request.operation,
     ));
     if !grants.is_empty() {
+        // A task grant narrows standing approval; it never widens or bypasses
+        // the approved launch facts for a persistent fixed helper default.
+        problems.extend(standing_approval_problems(candidate, facts));
         let (_, grant_reasons) = task_grant_assessment(&grants, name, candidate, facts, request);
         problems.extend(grant_reasons);
     }
@@ -706,7 +862,12 @@ fn pinned(
         _ => "helpers-pin",
     };
     let loaded = template::load(inputs.templates_dir, name).and_then(|t| {
-        template::inspect_with_cwd(&t, request.launch_cwd.as_deref()).map(|f| (t, f))
+        template::inspect_with_cwd_and_enforcement(
+            &t,
+            request.launch_cwd.as_deref(),
+            !request.technical_boundaries.is_empty(),
+        )
+        .map(|f| (t, f))
     });
     let (tpl, facts) = match loaded {
         Ok(found) => found,
@@ -730,6 +891,16 @@ fn pinned(
     ));
     problems.sort();
     problems.dedup();
+    let mut candidate_account = None;
+    let mut matching_grant = None;
+    if let Some((policy, _)) = inputs.policy
+        && let Some(candidate) = policy.templates.get(name)
+    {
+        let grants = task_grants(policy, request);
+        let (grant, _) = task_grant_assessment(&grants, name, candidate, &facts, request);
+        candidate_account = candidate.account_context.as_ref();
+        matching_grant = grant;
+    }
     decision.template = Some(name.to_string());
     decision.authorization = Some(authorization(
         match source {
@@ -738,9 +909,9 @@ fn pinned(
         },
         inputs.policy.as_ref().map(|(_, rev)| rev.clone()),
         &facts,
-        None,
+        candidate_account,
         request,
-        None,
+        matching_grant,
     ));
     decision.launch = Some(facts);
     if !problems.is_empty() {
@@ -762,13 +933,14 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
     }
     let revision = digest::bytes(&canonical);
     decision.argv_digest = Some(revision.clone());
-    let inspected = template::inspect_argv_with_cwd(
+    let inspected = template::inspect_argv_with_cwd_and_enforcement(
         "argv",
         &revision,
         &revision,
         argv,
         None,
         request.launch_cwd.as_deref(),
+        !request.technical_boundaries.is_empty(),
     );
     let facts = match inspected {
         Ok(facts) => facts,
@@ -907,8 +1079,13 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             .and_then(|prequota| prequota.launches.get(name))
             .cloned()
             .unwrap_or_else(|| {
-                template::load(inputs.templates_dir, name)
-                    .and_then(|t| template::inspect_with_cwd(&t, request.launch_cwd.as_deref()))
+                template::load(inputs.templates_dir, name).and_then(|t| {
+                    template::inspect_with_cwd_and_enforcement(
+                        &t,
+                        request.launch_cwd.as_deref(),
+                        !request.technical_boundaries.is_empty(),
+                    )
+                })
             });
         match &launch {
             Err(err) => reasons.push(err.code().to_string()),

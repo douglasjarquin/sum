@@ -29,6 +29,7 @@ impl Lab {
         fs::create_dir_all(root.join("templates")).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("cwd")).unwrap();
+        fs::create_dir_all(root.join("empty-codex-home")).unwrap();
         let root = fs::canonicalize(&root).unwrap();
         let lab = Lab { root };
         for program in ["devin", "grok", "codex"] {
@@ -73,7 +74,8 @@ impl Lab {
         self.template(
             "codex-read-only",
             &format!(
-                "'{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
+                "'/usr/bin/env' 'CODEX_HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
+                self.root.join("empty-codex-home").display(),
                 self.bin("codex")
             ),
         );
@@ -87,8 +89,26 @@ impl Lab {
         .unwrap()
     }
 
+    fn facts_boundary(&self, name: &str) -> template::LaunchFacts {
+        template::inspect_with_cwd_and_enforcement(
+            &template::load(&self.root.join("templates"), name).unwrap(),
+            Some(&self.root.join("cwd")),
+            true,
+        )
+        .unwrap()
+    }
+
+    fn candidate_boundary(&self, name: &str) -> Value {
+        let facts = self.facts_boundary(name);
+        self.candidate_from_facts(name, facts)
+    }
+
     fn candidate(&self, name: &str) -> Value {
         let facts = self.facts(name);
+        self.candidate_from_facts(name, facts)
+    }
+
+    fn candidate_from_facts(&self, _name: &str, facts: template::LaunchFacts) -> Value {
         let mut approved = json!({
             "executable": facts.executable,
             "env_wrapper": facts.env_wrapper,
@@ -134,6 +154,20 @@ impl Lab {
         if request.launch_cwd.is_none() {
             request.launch_cwd = Some(self.root.join("cwd"));
         }
+        let mut request = request.clone();
+        if request.account_evidence.contains("account:test")
+            && let Some(grants) = policy.get("task_grants").and_then(Value::as_object)
+        {
+            for grant in grants.values() {
+                if let Some(reference) = grant.get("account_ref").and_then(Value::as_str)
+                    && reference.ends_with(":account:test")
+                {
+                    request.account_evidence.remove("account:test");
+                    request.account_evidence.insert(reference.to_string());
+                    break;
+                }
+            }
+        }
         let request = &request;
         let text = serde_json::to_string(policy).unwrap();
         let parsed = Policy::parse(text.as_bytes()).unwrap();
@@ -153,6 +187,8 @@ impl Lab {
 
     fn grant(&self, template_name: &str) -> Value {
         let facts = self.facts(template_name);
+        let account_ref =
+            select::account_attestation(&facts, &self.root.join("cwd"), "account:test").unwrap();
         json!({
             "task_id": "sum-399",
             "role": "build",
@@ -164,7 +200,7 @@ impl Lab {
             "env_wrapper": facts.env_wrapper,
             "effective_permission": facts.effective_permission,
             "permission_posture": serde_json::to_value(facts.permission_posture).unwrap(),
-            "account_ref": "account:test",
+            "account_ref": account_ref,
             "account_context": "operator-account",
             "machine": "studio",
             "context": "work",
@@ -504,6 +540,7 @@ fn read_only_fs_boundary_excludes_unattended_profiles_and_selects_enforcing_code
     let lab = Lab::new();
     lab.inventory();
     let mut policy = lab.policy();
+    policy["templates"]["codex-read-only"] = lab.candidate_boundary("codex-read-only");
     policy["roles"]["build"]["preference"] =
         json!(["devin-dangerous", "grok-bypass", "codex-read-only"]);
     let mut req = request();
@@ -571,27 +608,28 @@ web_search = "disabled"
             lab.bin("codex")
         ),
     );
-    for name in ["codex-inherited", "codex-profile"] {
-        let facts = lab.facts(name);
-        assert_eq!(
-            facts.permission_posture,
-            PermissionPosture::Observed,
-            "{name}"
-        );
-        let mut policy = lab.policy();
-        policy["templates"][name] = lab.candidate(name);
-        policy["roles"]["build"]["preference"] = json!([name]);
-        let mut req = request();
-        req.task_id = None;
-        req.operation = Some("repair".into());
-        let decision = lab.decide(&req, &policy);
-        assert_eq!(decision.outcome, Outcome::Selected, "{name}: {decision:?}");
-        assert_eq!(decision.template.as_deref(), Some(name));
-        assert_eq!(
-            decision.authorization.as_ref().unwrap().permission_posture,
-            PermissionPosture::Observed
-        );
-    }
+    let facts = lab.facts("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+    let mut policy = lab.policy();
+    policy["templates"]["codex-inherited"] = lab.candidate("codex-inherited");
+    policy["roles"]["build"]["preference"] = json!(["codex-inherited"]);
+    let mut req = request();
+    req.task_id = None;
+    req.operation = Some("repair".into());
+    let decision = lab.decide(&req, &policy);
+    assert_eq!(decision.outcome, Outcome::Selected);
+    assert_eq!(
+        decision.authorization.as_ref().unwrap().permission_posture,
+        PermissionPosture::Observed
+    );
+
+    // Codex 0.173 profile selection is v2-only. A legacy [profiles] table is
+    // never a silent fallback for a missing <name>.config.toml file.
+    let facts = lab.facts("codex-profile");
+    assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
+    fs::write(home.join("review.config.toml"), config).unwrap();
+    let facts = lab.facts("codex-profile");
+    assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
 }
 
 #[test]
@@ -706,7 +744,7 @@ fn cli_exact_task_grant_reuse_reports_authorization_without_secret_context() {
             "--launch-cwd",
             lab.root.join("cwd").to_str().unwrap(),
             "--account-evidence",
-            "account:test",
+            policy["task_grants"]["g1"]["account_ref"].as_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -741,6 +779,19 @@ fn decide_fixed_helper(
     let mut request = request.clone();
     if request.launch_cwd.is_none() {
         request.launch_cwd = Some(lab.root.join("cwd"));
+    }
+    if request.account_evidence.contains("account:test")
+        && let Some(grants) = policy.get("task_grants").and_then(Value::as_object)
+    {
+        for grant in grants.values() {
+            if let Some(reference) = grant.get("account_ref").and_then(Value::as_str)
+                && reference.ends_with(":account:test")
+            {
+                request.account_evidence.remove("account:test");
+                request.account_evidence.insert(reference.to_string());
+                break;
+            }
+        }
     }
     let inputs = Inputs {
         policy: Some((&parsed_policy, revision)),
@@ -983,14 +1034,15 @@ fn read_only_fs_requires_non_escalating_approval_evidence() {
         lab.template(
             &name,
             &format!(
-                "'{}' '--no-daemon' '-s' 'read-only' '-a' '{}' '-c' 'approvals_reviewer=\"{}\"' '-c' 'web_search=\"disabled\"'",
+                "'/usr/bin/env' 'CODEX_HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' '{}' '-c' 'approvals_reviewer=\"{}\"' '-c' 'web_search=\"disabled\"'",
+                lab.root.join("empty-codex-home").display(),
                 lab.bin("codex"),
                 approval,
                 reviewer
             ),
         );
         let mut policy = lab.policy();
-        policy["templates"][&name] = lab.candidate(&name);
+        policy["templates"][&name] = lab.candidate_boundary(&name);
         policy["roles"]["build"]["preference"] = json!([name]);
         let mut req = request();
         req.task_id = None;
@@ -1211,4 +1263,479 @@ fn removed_config_is_missing_evidence_and_partial_workspace_argv_observes_inheri
             facts.effective_permission
         );
     }
+}
+
+#[test]
+fn codex_named_permission_profiles_and_requirements_fail_closed() {
+    let lab = Lab::new();
+    lab.inventory();
+    let base = r#"
+sandbox_mode = "read-only"
+approval_policy = "never"
+approvals_reviewer = "user"
+web_search = "disabled"
+"#;
+    for marker in [
+        "default_permissions = \"read-only\"\n",
+        "[permissions.read-only]\n",
+        "permission_profile = \"read-only\"\n",
+    ] {
+        let home = write_codex_home(&lab, Some(&format!("{base}\n{marker}")));
+        inherited_codex(&lab, &home);
+        assert_eq!(
+            lab.facts("codex-inherited").permission_posture,
+            PermissionPosture::Unknown,
+            "{marker}"
+        );
+    }
+
+    let home = write_codex_home(&lab, Some(base));
+    fs::write(home.join("requirements.toml"), "").unwrap();
+    inherited_codex(&lab, &home);
+    assert_eq!(
+        lab.facts("codex-inherited").permission_posture,
+        PermissionPosture::Unknown
+    );
+}
+
+#[test]
+fn explicit_read_only_boundary_uses_rule_evidence_independent_of_permission_flags() {
+    let lab = Lab::new();
+    lab.inventory();
+    let home = lab.root.join("empty-codex-home");
+    fs::create_dir_all(home.join("rules")).unwrap();
+    fs::write(
+        home.join("rules").join("exec.rules"),
+        "prefix_rule(pattern=[\"rm\"])\n",
+    )
+    .unwrap();
+    let facts = lab.facts_boundary("codex-read-only");
+    assert!(facts.exec_rules_present);
+    assert_eq!(facts.permission_posture, PermissionPosture::Requested);
+
+    let mut policy = lab.policy();
+    policy["templates"]["codex-read-only"] = lab.candidate_boundary("codex-read-only");
+    policy["roles"]["build"]["preference"] = json!(["codex-read-only"]);
+    let mut req = request();
+    req.task_id = None;
+    req.operation = Some("repair".into());
+    req.technical_boundaries.insert("read-only-fs".into());
+    let decision = lab.decide(&req, &policy);
+    assert_eq!(decision.outcome, Outcome::NoEligibleRoute);
+    assert!(
+        candidate(&decision, "codex-read-only")
+            .reasons
+            .contains(&"technical-boundary-unsupported:read-only-fs".into())
+    );
+}
+
+#[test]
+fn relative_workspace_writable_roots_are_launch_cwd_bound_or_unknown() {
+    let lab = Lab::new();
+    lab.inventory();
+    let argv = vec![
+        lab.bin("codex"),
+        "--no-daemon".into(),
+        "-s".into(),
+        "workspace-write".into(),
+        "-a".into(),
+        "never".into(),
+        "-c".into(),
+        "approvals_reviewer=\"user\"".into(),
+        "-c".into(),
+        "web_search=\"disabled\"".into(),
+        "-c".into(),
+        "sandbox_workspace_write.network_access=false".into(),
+        "-c".into(),
+        "sandbox_workspace_write.writable_roots=[\"out\"]".into(),
+        "-c".into(),
+        "sandbox_workspace_write.exclude_tmpdir_env_var=false".into(),
+        "-c".into(),
+        "sandbox_workspace_write.exclude_slash_tmp=false".into(),
+    ];
+    let without_cwd = template::inspect_argv("argv", "rev", "launch", &argv, None).unwrap();
+    assert_eq!(without_cwd.permission_posture, PermissionPosture::Unknown);
+    assert!(
+        without_cwd
+            .effective_permission
+            .contains("writable_roots=unresolved"),
+        "{}",
+        without_cwd.effective_permission
+    );
+
+    let cwd_a = lab.root.join("cwd");
+    let cwd_b = lab.root.join("other-cwd");
+    fs::create_dir_all(&cwd_b).unwrap();
+    let a = template::inspect_argv_with_cwd("argv", "rev", "launch", &argv, None, Some(&cwd_a))
+        .unwrap();
+    let b = template::inspect_argv_with_cwd("argv", "rev", "launch", &argv, None, Some(&cwd_b))
+        .unwrap();
+    assert_eq!(a.permission_posture, PermissionPosture::Requested);
+    assert_eq!(b.permission_posture, PermissionPosture::Requested);
+    assert_ne!(a.effective_permission, b.effective_permission);
+    assert!(!a.effective_permission.contains("[\"out\"]"));
+}
+
+#[test]
+fn account_attestation_does_not_transfer_across_launch_workspaces_or_credential_homes() {
+    let lab = Lab::new();
+    lab.inventory();
+    let mut policy = lab.policy();
+    add_grant(&mut policy, &lab, "devin-dangerous");
+    let attestation = policy["task_grants"]["g1"]["account_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let other_cwd = lab.root.join("other-cwd");
+    fs::create_dir_all(&other_cwd).unwrap();
+    let mut moved = request();
+    moved.launch_cwd = Some(other_cwd);
+    moved.account_evidence = [attestation.clone()].into_iter().collect();
+    let decision = lab.decide(&moved, &policy);
+    assert!(
+        candidate(&decision, "devin-dangerous")
+            .reasons
+            .contains(&"account-unverified".into())
+    );
+}
+
+#[test]
+fn missing_inherited_task_grant_config_is_missing_evidence_not_concrete_drift() {
+    let lab = Lab::new();
+    lab.inventory();
+    let home = write_codex_home(
+        &lab,
+        Some(
+            "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"disabled\"\n",
+        ),
+    );
+    inherited_codex(&lab, &home);
+    let mut policy = lab.policy();
+    policy["templates"]["codex-inherited"] = lab.candidate("codex-inherited");
+    add_grant(&mut policy, &lab, "codex-inherited");
+    policy["roles"]["build"]["preference"] = json!(["codex-inherited"]);
+    fs::remove_file(home.join("config.toml")).unwrap();
+
+    let decision = lab.decide(&request(), &policy);
+    let result = candidate(&decision, "codex-inherited");
+    assert_eq!(
+        result.eligibility,
+        Eligibility::MissingEvidence,
+        "{:?}",
+        result.reasons
+    );
+    assert!(
+        result
+            .reasons
+            .contains(&"task-permission-evidence-missing".into()),
+        "{:?}",
+        result.reasons
+    );
+    for concrete in [
+        "task-permission-config-changed",
+        "task-effective-permission-changed",
+        "task-permission-posture-changed",
+    ] {
+        assert!(!result.reasons.contains(&concrete.into()), "{concrete}");
+    }
+
+    policy["task_grants"]["g1"]["revoked"] = json!(true);
+    let decision = lab.decide(&request(), &policy);
+    let result = candidate(&decision, "codex-inherited");
+    assert!(
+        result
+            .reasons
+            .contains(&"task-permission-evidence-missing".into())
+    );
+    assert!(result.reasons.contains(&"task-grant-revoked".into()));
+    assert_eq!(result.eligibility, Eligibility::Ineligible);
+}
+
+#[test]
+fn cli_fixed_helper_with_malformed_policy_is_invalid_input() {
+    let lab = Lab::new();
+    lab.inventory();
+    let helpers_path = lab.root.join("helpers.json");
+    fs::write(&helpers_path, r#"{"build":{"template":"devin-dangerous"}}"#).unwrap();
+    let policy_path = lab.root.join("routing.json");
+    fs::write(&policy_path, b"{").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "select",
+            "--role",
+            "build",
+            "--helpers",
+            helpers_path.to_str().unwrap(),
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--machine",
+            &local_machine(),
+            "--launch-cwd",
+            lab.root.join("cwd").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("routing policy"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn cli_scoped_recheck_matches_unchanged_grant_and_detects_revocation_or_expiry() {
+    let lab = Lab::new();
+    lab.inventory();
+    let home = write_codex_home(
+        &lab,
+        Some(
+            "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"disabled\"\n",
+        ),
+    );
+    inherited_codex(&lab, &home);
+    let mut policy = lab.policy();
+    policy["templates"]["codex-inherited"] = lab.candidate("codex-inherited");
+    add_grant(&mut policy, &lab, "codex-inherited");
+    policy["roles"]["build"]["preference"] = json!(["codex-inherited"]);
+    policy["task_grants"]["g1"]["machine"] = json!(local_machine());
+    policy["task_grants"]["g1"]["expires_at"] = json!(4_000_000_000_u64);
+    let attestation = policy["task_grants"]["g1"]["account_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let policy_path = lab.root.join("routing.json");
+    let previous_path = lab.root.join("previous.json");
+    let run = |policy: &Value, previous: bool| {
+        fs::write(&policy_path, serde_json::to_vec_pretty(policy).unwrap()).unwrap();
+        let mut args = vec![
+            "select".to_string(),
+            "--role".into(),
+            "build".into(),
+            "--policy".into(),
+            policy_path.to_string_lossy().into_owned(),
+            "--templates-dir".into(),
+            lab.root.join("templates").to_string_lossy().into_owned(),
+            "--machine".into(),
+            local_machine(),
+            "--project".into(),
+            "example/app".into(),
+            "--context".into(),
+            "work".into(),
+            "--task-id".into(),
+            "sum-399".into(),
+            "--operation".into(),
+            "implement".into(),
+            "--launch-cwd".into(),
+            lab.root.join("cwd").to_string_lossy().into_owned(),
+            "--account-evidence".into(),
+            attestation.clone(),
+        ];
+        if previous {
+            args.push("--previous".into());
+            args.push(previous_path.to_string_lossy().into_owned());
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+
+    let (code, stdout, stderr) = run(&policy, false);
+    assert_eq!(code, Some(0), "{stderr}");
+    fs::write(&previous_path, &stdout).unwrap();
+    let (code, stdout, stderr) = run(&policy, true);
+    assert_eq!(code, Some(0), "{stderr}");
+    let unchanged: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(unchanged["changes"], json!([]));
+    assert_eq!(unchanged["authorization"]["source"], "task-grant");
+    assert_eq!(unchanged["authorization"]["task_scope"]["grant_id"], "g1");
+
+    let inspect = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "inspect",
+            "codex-inherited",
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--launch-cwd",
+            lab.root.join("cwd").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(inspect.status.code(), Some(0));
+    let inspected: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    for key in [
+        "template_revision",
+        "launch_digest",
+        "executable",
+        "env_wrapper",
+        "effective_permission",
+        "permission_posture",
+        "permission_config_digest",
+        "exec_rules_present",
+    ] {
+        assert_eq!(inspected[key], unchanged["launch"][key], "{key}");
+    }
+
+    let mut revoked = policy.clone();
+    revoked["task_grants"]["g1"]["revoked"] = json!(true);
+    let (code, stdout, _) = run(&revoked, true);
+    assert_eq!(code, Some(3), "{stdout}");
+    let revoked_decision: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(stdout.contains("task-grant-revoked"), "{revoked_decision}");
+    assert!(
+        revoked_decision["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| {
+                let change = change.as_str().unwrap();
+                change.starts_with("outcome-changed:") || change.starts_with("selection-changed:")
+            }),
+        "{}",
+        revoked_decision["changes"]
+    );
+
+    let mut expired = policy.clone();
+    expired["task_grants"]["g1"]["expires_at"] = json!(1_u64);
+    let (code, stdout, _) = run(&expired, true);
+    assert_eq!(code, Some(3), "{stdout}");
+    assert!(stdout.contains("task-grant-expired"), "{stdout}");
+}
+
+#[test]
+fn fixed_helper_enforces_standing_approval_and_records_exact_grant_scope() {
+    let lab = Lab::new();
+    lab.inventory();
+    let mut policy = lab.policy();
+    add_grant(&mut policy, &lab, "devin-dangerous");
+    let helpers = r#"{"build":{"template":"devin-dangerous"}}"#;
+    let decision = decide_fixed_helper(&lab, &policy, helpers, &request());
+    assert_eq!(decision.outcome, Outcome::Selected, "{decision:?}");
+    let authorization = decision.authorization.as_ref().unwrap();
+    assert_eq!(authorization.source, AuthorizationSource::HelpersPin);
+    let scope = authorization.task_scope.as_ref().unwrap();
+    assert_eq!(scope.grant_id.as_deref(), Some("g1"));
+    assert_eq!(scope.expires_at, Some(2_000));
+
+    let path = lab.root.join("templates").join("devin-dangerous.md");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("Operative scope changed.\n");
+    fs::write(&path, text).unwrap();
+    let decision = decide_fixed_helper(&lab, &policy, helpers, &request());
+    assert_eq!(decision.outcome, Outcome::NoEligibleRoute);
+    assert!(
+        decision.reasons.contains(&"launch-changed".into()),
+        "{:?}",
+        decision.reasons
+    );
+}
+
+#[test]
+fn conflicting_valid_account_attestations_fail_closed() {
+    let lab = Lab::new();
+    lab.inventory();
+    let mut policy = lab.policy();
+    add_grant(&mut policy, &lab, "devin-dangerous");
+    let facts = lab.facts("devin-dangerous");
+    let expected = policy["task_grants"]["g1"]["account_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let conflicting =
+        select::account_attestation(&facts, &lab.root.join("cwd"), "account:other").unwrap();
+    let mut req = request();
+    req.account_evidence = [expected, conflicting].into_iter().collect();
+    let decision = lab.decide(&req, &policy);
+    assert!(
+        candidate(&decision, "devin-dangerous")
+            .reasons
+            .contains(&"account-unverified".into())
+    );
+}
+
+#[test]
+fn codex_project_trust_can_come_from_selected_v2_profile() {
+    let lab = Lab::new();
+    lab.inventory();
+    let base = r#"
+sandbox_mode = "read-only"
+approval_policy = "never"
+approvals_reviewer = "user"
+web_search = "disabled"
+"#;
+    let home = write_codex_home(&lab, Some(base));
+    let cwd_key = fs::canonicalize(lab.root.join("cwd"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    fs::write(
+        home.join("review.config.toml"),
+        format!("{base}\n[projects.\"{cwd_key}\"]\ntrust_level = \"trusted\"\n"),
+    )
+    .unwrap();
+    write_project_config(&lab, complete_workspace_config());
+    lab.template(
+        "codex-profile-trust",
+        &format!(
+            "'/usr/bin/env' 'CODEX_HOME={}' '{}' '--no-daemon' '--profile' 'review'",
+            home.display(),
+            lab.bin("codex")
+        ),
+    );
+    let facts = lab.facts("codex-profile-trust");
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=workspace-write"),
+        "{}",
+        facts.effective_permission
+    );
+}
+
+#[test]
+fn legacy_default_profile_selector_and_cross_directory_writable_root_grant_fail_closed() {
+    let lab = Lab::new();
+    lab.inventory();
+    let base = "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"disabled\"\n";
+    let home = write_codex_home(&lab, Some(&format!("{base}\nprofile = \"review\"\n")));
+    inherited_codex(&lab, &home);
+    assert_eq!(
+        lab.facts("codex-inherited").permission_posture,
+        PermissionPosture::Unknown
+    );
+
+    let lab = Lab::new();
+    lab.inventory();
+    lab.template(
+        "codex-relative-workspace",
+        &format!(
+            "'{}' '--no-daemon' '-s' 'workspace-write' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"' '-c' 'sandbox_workspace_write.network_access=false' '-c' 'sandbox_workspace_write.writable_roots=[\"out\"]' '-c' 'sandbox_workspace_write.exclude_tmpdir_env_var=false' '-c' 'sandbox_workspace_write.exclude_slash_tmp=false'",
+            lab.bin("codex")
+        ),
+    );
+    let mut policy = lab.policy();
+    policy["templates"]["codex-relative-workspace"] = lab.candidate("codex-relative-workspace");
+    add_grant(&mut policy, &lab, "codex-relative-workspace");
+    policy["roles"]["build"]["preference"] = json!(["codex-relative-workspace"]);
+    let other_cwd = lab.root.join("other-cwd");
+    fs::create_dir_all(&other_cwd).unwrap();
+    let mut moved = request();
+    moved.launch_cwd = Some(other_cwd);
+    let decision = lab.decide(&moved, &policy);
+    let reasons = &candidate(&decision, "codex-relative-workspace").reasons;
+    assert!(
+        reasons.contains(&"task-effective-permission-changed".into()),
+        "{reasons:?}"
+    );
+    assert_eq!(decision.outcome, Outcome::NoEligibleRoute);
 }
