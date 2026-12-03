@@ -533,6 +533,19 @@ sandbox_mode = \"read-only\"
         lab.facts("codex-inherited").permission_posture,
         PermissionPosture::Unknown
     );
+
+    fs::set_permissions(
+        unreadable.join("config.toml"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let authed = write_codex_home(&lab, Some(complete));
+    fs::write(authed.join("auth.json"), "{}").unwrap();
+    inherited_codex(&lab, &authed);
+    assert_eq!(
+        lab.facts("codex-inherited").permission_posture,
+        PermissionPosture::Unknown
+    );
 }
 
 #[test]

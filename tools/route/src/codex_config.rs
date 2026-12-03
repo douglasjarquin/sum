@@ -422,6 +422,14 @@ fn macos_managed_preference_present() -> bool {
     false
 }
 
+fn path_present(path: &Path) -> Result<bool, CodexConfigError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(CodexConfigError::Invalid),
+    }
+}
+
 fn unmodeled_input_present(home: &Path) -> Result<(), CodexConfigError> {
     if macos_managed_preference_present() {
         return Err(CodexConfigError::Invalid);
@@ -440,7 +448,7 @@ fn unmodeled_input_present(home: &Path) -> Result<(), CodexConfigError> {
     paths.push(home.join("requirements.toml"));
     paths.push(home.join("auth.json"));
     for path in paths {
-        if read_regular(&path)?.is_some() {
+        if path_present(&path)? {
             return Err(CodexConfigError::Invalid);
         }
     }
