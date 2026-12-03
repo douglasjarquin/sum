@@ -2757,7 +2757,6 @@ fn malformed_codex_config_values_fail_closed_and_policy_selection_falls_back() {
     lab.inventory();
     let codex = lab.bin("codex");
     for (name, config) in [
-        ("codex-untrusted-approval", r#"approval_policy="untrusted""#),
         (
             "codex-minimal-reasoning",
             r#"model_reasoning_effort="minimal""#,

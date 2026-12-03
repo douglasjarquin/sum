@@ -90,6 +90,9 @@ pub struct Approval {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskGrant {
+    /// Private policy map key copied during parsing for non-secret authorization comparison.
+    #[serde(skip)]
+    pub grant_id: String,
     pub task_id: String,
     pub role: String,
     pub template: String,
@@ -97,10 +100,31 @@ pub struct TaskGrant {
     pub template_revision: String,
     /// Launch/profile revision observed when the operator authorized the task.
     pub launch_digest: String,
+    /// Canonical resolved executable authorized for this exact grant.
+    #[serde(default)]
+    pub executable: Option<String>,
+    /// Resolved env wrapper authorized for this exact grant; absent means none.
+    #[serde(default)]
+    pub env_wrapper: Option<String>,
+    /// Complete effective permission posture authorized for this exact grant.
+    #[serde(default)]
+    pub effective_permission: Option<String>,
+    /// Evidence class observed when the operator authorized the task.
+    #[serde(default)]
+    pub permission_posture: Option<PermissionPosture>,
     #[serde(default)]
     pub permission_config_digest: Option<String>,
+    /// Redacted launch-account evidence reference authorized for this exact grant.
+    #[serde(default)]
+    pub account_ref: Option<String>,
     #[serde(default)]
     pub account_context: Option<String>,
+    /// Machine context authorized for this exact grant; absent means none.
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Launch context authorized for this exact grant; absent means none.
+    #[serde(default)]
+    pub context: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
     pub operation: String,
@@ -240,8 +264,11 @@ pub enum QuotaUse {
 
 impl Policy {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let policy: Policy =
+        let mut policy: Policy =
             serde_json::from_slice(bytes).map_err(|e| format!("routing policy: {e}"))?;
+        for (grant_id, grant) in &mut policy.task_grants {
+            grant.grant_id = grant_id.clone();
+        }
         policy.validate()?;
         Ok(policy)
     }

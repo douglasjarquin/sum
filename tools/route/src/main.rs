@@ -39,6 +39,8 @@ options:
   --project NAME       target project/repository, for project-restricted candidates
   --context NAME       launch context, for example work or factory
   --task-id ID         bounded task identity for exact task-grant matching
+  --launch-cwd DIR      trusted working directory used for inherited config inspection
+  --account-evidence REF redacted launch account evidence for exact grant matching (repeatable)
   --operation NAME     bounded operation for exact task-grant/operation matching
   --require-technical-boundary B
                         require enforcement boundary B, for example read-only-fs (repeatable)
@@ -125,6 +127,12 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
             "--project" => args.request.project = Some(value("--project")?),
             "--context" => args.request.context = Some(value("--context")?),
             "--task-id" => args.request.task_id = Some(value("--task-id")?),
+            "--launch-cwd" => args.request.launch_cwd = Some(value("--launch-cwd")?.into()),
+            "--account-evidence" => {
+                args.request
+                    .account_evidence
+                    .insert(value("--account-evidence")?);
+            }
             "--operation" => args.request.operation = Some(value("--operation")?),
             "--require-technical-boundary" => {
                 technical_boundaries.insert(value("--require-technical-boundary")?);
@@ -193,7 +201,7 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
     if args.command == "inspect" {
         let name = args.template.as_deref().unwrap_or_default();
         let facts = template::load(&templates_dir, name)
-            .and_then(|t| template::inspect(&t))
+            .and_then(|t| template::inspect_with_cwd(&t, args.request.launch_cwd.as_deref()))
             .map_err(|e| e.to_string())?;
         println!(
             "{}",
@@ -231,16 +239,19 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
     } else {
         true
     };
-    let policy = if automatic {
-        match &args.policy {
-            Some(path) => {
-                let bytes = read(path)?;
-                Some((Policy::parse(&bytes)?, digest::bytes(&bytes)))
+    let policy = match &args.policy {
+        Some(path) => {
+            let bytes = read(path)?;
+            match Policy::parse(&bytes) {
+                Ok(parsed) => Some((parsed, digest::bytes(&bytes))),
+                // Automatic inputs remain subordinate to an explicit pin or fixed
+                // helper. They are enforced when valid, but malformed automatic
+                // configuration must not substitute or disable that fixed choice.
+                Err(err) if automatic => return Err(err),
+                Err(_) => None,
             }
-            None => None,
         }
-    } else {
-        None
+        None => None,
     };
     let facts = if automatic {
         match &args.facts {

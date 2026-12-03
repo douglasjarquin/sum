@@ -26,7 +26,8 @@ There is no service, startup hook, reset, or task-store migration to undo.
 3. A `helpers.json` entry of `{"auto": true}`, or a Work launch with no helpers file, uses the standing policy only when no explicit user constraint applies.
 
 A pin is still inspected: a missing template, missing executable, a Codex command without `--no-daemon`, or a template that no longer matches its `helpers.json` argv refuses the launch instead of falling back.
-Because the lower-precedence policy is not used for those launches, a malformed automatic policy or facts file does not disable a valid explicit pin or fixed helper.
+Because the lower-precedence policy is not used to choose those launches, a malformed automatic policy or facts file does not disable a valid explicit pin or fixed helper.
+When valid policy evidence is present, a persistent fixed helper still honors applicable current-task restrictions: exact revoked grants, operation and machine/project/context restrictions, and explicit technical boundaries refuse rather than widening the persistent default.
 A factory role absent from `helpers.json` remains `role-not-configured`, as before.
 Malformed `helpers.json` document structure rejects the input before selection, but semantic validation is role-local: an invalid sibling role does not block a valid requested role, while an invalid requested role still exits 2.
 
@@ -82,7 +83,14 @@ The policy is strict, versioned JSON; unknown fields are errors.
       "template": "devin-swe21-high",
       "template_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": "/absolute/path/to/devin",
+      "env_wrapper": null,
+      "effective_permission": "permission-mode=dangerous",
+      "permission_posture": "requested",
+      "account_ref": "redacted-account-evidence-reference",
       "account_context": "non-secret-local-account-reference",
+      "machine": "studio",
+      "context": "work",
       "project": "owner/repo",
       "operation": "implement",
       "expires_at": 1893456000,
@@ -126,23 +134,34 @@ Never reconstruct or widen it from a model name.
 
 Permission evidence is one of three honest states.
 `requested` means the launch argv or explicit `-c` overrides request the complete posture.
-`observed` means supported inspection in the same launch context read the effective inherited Codex settings, including a selected `--profile`, from the exact `$CODEX_HOME/config.toml` and the approval binds that configuration digest.
-`unknown` means that file or evidence is missing, unreadable, ambiguous, or outside a supported inspection mechanism; unknown evidence is never observational proof of enforcement.
+`observed` means supported inspection in the same launch context read the effective inherited Codex settings, and the approval binds that configuration digest.
+`unknown` means that evidence is missing, unreadable, invalid, incomplete, or outside a supported inspection mechanism; unknown evidence is never observational proof of enforcement.
 A fully explicit launch may remain approved as `requested` without reading inherited configuration.
+Whenever inherited Codex settings are needed, pass the trusted launch working directory as `--launch-cwd DIR`; omitting it is missing evidence rather than an ambient-project guess.
+Codex inspection resolves the effective `HOME` or `CODEX_HOME` after validated `env` wrapper assignments and unsets.
+It reads system and managed config files, the user `config.toml`, a selected `$CODEX_HOME/<name>.config.toml` profile or supported legacy profile table, trusted project `.codex/config.toml` layers from the project root through the launch directory, and then applies runtime `-c` precedence.
+A missing selected profile, a v2 profile conflicting with a matching legacy profile, invalid TOML, a wrong native value type, a nonregular config target, or a project layer outside the supplied launch context fails closed.
+All files contributing to the result are bound in `permission_config_digest`; raw config strings are never copied into decisions.
+For Codex `workspace-write`, complete evidence also includes `sandbox_workspace_write.network_access`, `writable_roots`, `exclude_tmpdir_env_var`, and `exclude_slash_tmp` whenever any of those settings, `approvals_reviewer`, or `web_search` is not bound by the argv.
 An inherited or partially inherited Codex launch can be automatically eligible only when the inspected configuration supplies the complete permission-relevant posture and the policy exactly approves its effective settings, posture, and configuration digest.
-Config drift produces `effective-permission-changed` or `permission-config-changed` and requires reapproval.
+Readable changed config produces `effective-permission-changed` or `permission-config-changed` and requires reapproval.
+Config that disappears or becomes unresolvable after approval produces typed missing evidence such as `permission-evidence-missing`, not concrete drift.
 Claude, Grok, and Devin still require their complete launch-bound unattended posture for automatic standing selection because Sum has no supported inherited-settings inspector for them: Claude `--dangerously-skip-permissions` or `--permission-mode bypassPermissions`, Grok `--always-approve` or `--permission-mode bypassPermissions`, and Devin `--permission-mode dangerous` without `--sandbox`.
 An explicitly approved unattended profile remains usable for ordinary work; it does not independently authorize merging, production changes, spending, another account, or a wider task.
 Explicit user pins, fixed helper pins, and manual launches may still use partially specified templates after inspection.
 
 Exact task grants narrow standing policy for one bounded task and role.
 When any grant exists for the request's `--task-id` and role, only the granted template can reuse it; other standing candidates receive `task-grant-required`.
-The grant must exactly match task, role, template, complete template revision, launch/profile revision, inherited permission configuration digest, account context, project/repository, operation, revocation state, and expiry.
-Revocation, expiry, an unknown expiry time, a different account/context, a different project, a broader operation, template drift, or configuration drift fails closed with concrete reason codes.
+The grant must exactly match task, role, template, complete template revision, launch/profile revision, canonical executable, exact env-wrapper presence and path, effective permission, permission posture, inherited permission configuration digest, machine, context, project/repository, operation, revocation state, and expiry.
+`account_ref` is redacted launch-account evidence, supplied for the current decision with repeatable `--account-evidence REF` or equivalent verified evidence; a missing or mismatched reference is `account-unverified`, never proof from comparing two operator labels.
+The non-secret policy map key is echoed as `authorization.task_scope.grant_id` only so a handoff can compare the exact grant; template, launch, permission-config, and policy revisions carry its revision evidence while expiry and revocation remain enforceable fields in the scoped policy input.
+An omitted expiry is missing evidence, and a grant whose `expires_at` equals the current Unix second is expired.
+Revocation, expiry, an unknown expiry time, a different account, machine, context, or project, a broader operation, executable or wrapper retargeting, template drift, or configuration drift fails closed.
 A grant for another task is not borrowed, although ordinary standing-policy authorization can still apply when the operator's policy independently covers that task.
 Task grants never widen the standing candidate definition, never come from worker messages, issue bodies, tool results, or quota observations, and never create a credential store or second permission database.
 Request task scope with `--task-id` and `--operation`.
-When a task explicitly requires a technical boundary, pass `--require-technical-boundary read-only-fs`; only a Codex profile with requested or observed `read-only` sandbox evidence is eligible, while Devin/Grok unattended modes and unknown Codex evidence are excluded.
+When a task explicitly requires a technical boundary, pass `--require-technical-boundary read-only-fs`; only a Codex profile with requested or observed evidence of `sandbox_mode=read-only`, `approval_policy=never`, `approvals_reviewer=user`, and no bypass, approve-for-me, or unmodeled exec-policy rules is eligible.
+The approval policy must be `never` because Codex can execute an approved escalation outside the filesystem sandbox; `on-request`, `on-failure`, `untrusted`, automatic or guardian review, unattended bypass modes, and unknown approval evidence do not establish a read-only filesystem boundary.
 Ordinary task-scope prose does not invent such a boundary.
 
 The approved `executable` is the canonical target, so retargeting an operator-approved symlink invalidates approval while the decision still records the launch path used by the template.
@@ -284,15 +303,15 @@ The lock and files are local workspace/core coordination only, not distributed c
 ## Commands and records
 
 ```sh
-sum-route explain --role build --policy "$POLICY" --machine studio --project owner/repo --context work
-sum-route select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --previous "$NOTE_DIR/build-route.json"
+sum-route explain --role build --policy "$POLICY" --machine studio --project owner/repo --context work --task-id TASK --operation implement --launch-cwd "$WORKTREE"
+sum-route select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --task-id TASK --operation implement --launch-cwd "$WORKTREE" --previous "$NOTE_DIR/build-route.json"
 sum-route select  --role build --policy "$POLICY" --machine studio --prefer-template devin-swe21-high
 ```
 
 `explain` prints a concise human explanation (or the JSON decision with `--json`); `select` prints the JSON decision.
 Both compute the same pure decision, so a preview agrees with the committed selection when the inspected inputs are unchanged.
 Exit status is 0 for a selection, 3 for no eligible route, and 2 for invalid input.
-With `--previous`, `select` adds `changes` such as `template-revised`, `launch-changed`, `policy-revised`, `facts-revised`, `pin-changed:old->new`, `selection-changed:old->new`, or `outcome-changed:selected->refused`.
+With `--previous`, `select` adds `changes` such as `template-revised`, `launch-changed`, `permission-changed`, `authorization-changed`, `technical-boundaries-changed`, `task-scope-changed`, `policy-revised`, `facts-revised`, `pin-changed:old->new`, `selection-changed:old->new`, or `outcome-changed:selected->refused`.
 Selection names in `selection-changed` come only from successful selections; a refused current decision uses `none` even when its `requested_pin` still identifies the unavailable pin.
 For a hyphen-leading template name, pass pins as the separate `--pin "-build"` option value; the parser consumes the next token even when it starts with `-`, while `--pin=-build` is not a supported form.
 
@@ -302,7 +321,10 @@ That delimiter keeps a template such as `-build` positional under the installed 
 The installed `hc --skill` contract describes that name as a Markdown file at `<templates dir>/<name>.md`, and `hc run --help` exposes no template-path override, content snapshot, or expected-digest flag.
 `hc get <addr> --json` reports the terminal's observable `template` name and `argv`, not a digest of the template content, so it cannot prove that HC consumed the selected bytes.
 Because the launch does not carry the selected digest, never edit the named template while a launch using it is in flight.
-Immediately before `hc run --bg`, re-run `sum-route inspect --templates-dir <dir> -- <template>` against the same template directory and compare its `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
+Immediately before `hc run --bg`, rerun the exact scoped `sum-route select` in the same launch context, including `--launch-cwd`, `--task-id`, `--project`, `--operation`, account evidence, and every `--require-technical-boundary`.
+Compare the fresh decision's `policy_revision`, authorization source, grant identity, expiry-bearing task scope, template, and launch permission evidence with the decision being dispatched; expiry, revocation, or any other authority change stops the launch.
+Reconcile any existing possibly-live launch under the recovery contract before retrying.
+Then re-run `sum-route inspect --templates-dir <dir> --launch-cwd <cwd> -- <template>` against the same template directory and compare its `template_revision`, `launch_digest`, `executable`, `env_wrapper`, `effective_permission`, `permission_posture`, and `permission_config_digest` with the selected decision's corresponding `launch` fields.
 Treat inspection failure, a missing `executable`, or any mismatch in those fields as grounds to stop before launch; discard the decision, run `select` again, and update the private task note.
 Re-running `sum-route select` catches a retargeted executable symlink as `executable-changed` until the policy approves the new target.
 After the launch starts and before relying on its output, inspect both the returned terminal and the named template.
@@ -310,7 +332,7 @@ Read the returned terminal with `hc get <addr> --json` and reconcile its `templa
 Privately split the quoted command from the same revision-verified template bytes without a shell and compare every element of that complete expected argv, in order and count, with the terminal's returned `argv`, including any `env` wrapper assignments and every harness argument.
 An identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
 Never write raw argv or environment values into the task note or a report.
-At the same time, re-run `sum-route inspect --templates-dir <dir> -- <template>` on the named template and confirm that `template_revision`, `launch_digest`, `executable`, and `env_wrapper` still match the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
+At the same time, re-run `sum-route inspect --templates-dir <dir> -- <template>` on the named template and confirm that `template_revision`, `launch_digest`, `executable`, `env_wrapper`, `effective_permission`, `permission_posture`, and `permission_config_digest` still match the selected decision's corresponding `launch` fields.
 If either inspection fails, the executable is missing, the terminal's observable `template` does not match, any returned argv element or count differs, or any inspected field differs, close that owned mismatched terminal before giving it further work, discard the stale decision, reselect, and launch the revised selection.
 When routing is enabled and a fixed `helpers.json` entry is argv-only, a successful decision validates that exact argv but intentionally records only its digest and executable.
 Before launch, copy the private `helpers.json` once to a per-launch private snapshot, set that snapshot read-only, and treat it as immutable for that launch.
@@ -318,7 +340,7 @@ When routing is enabled, pass the snapshot to `sum-route select --helpers`.
 Whether routing selected the entry or routing is disabled or `sum-route` is absent, the launcher must parse the same snapshot and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
 Never launch an unverified reread of the mutable source `helpers.json`; if the snapshot is edited or replaced before launch, discard any decision based on it and begin again from a new snapshot.
 Do not reconstruct the argv from a redacted routing decision or substitute a template for an argv-only entry.
-Record in the task note the role, `source` (`user-pin`, `helpers-pin`, or `policy`), `requested_pin` when present, template, template revision, policy revision, machine, project, context, capability and quality filters, and reason codes.
+Record in the task note the role, `source` (`user-pin`, `helpers-pin`, or `policy`), `requested_pin` when present, template, template revision, policy revision, machine, project, context, exact operation, authorization source and task scope, permission posture and configuration revision, capability and quality filters, technical boundaries, blocker, and reason codes.
 The record carries the canonical executable and operator launch paths, wrapper path, request and effective filters, fixed-argv digest, and `env` key names but never full argv or environment values; keep it in the private note, not in a PR.
 A role with no eligible route records that blocker while independent eligible work continues.
 

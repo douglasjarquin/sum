@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::codex_config;
 use crate::digest;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +72,9 @@ pub struct LaunchFacts {
     /// Digest of the exact inherited permission configuration used, when one was used.
     /// The path and contents remain local to the launch context.
     pub permission_config_digest: Option<String>,
+    /// Whether inspected config layers contribute exec-policy rules outside the modeled posture.
+    #[serde(default)]
+    pub exec_rules_present: bool,
     pub no_daemon: bool,
     pub submit: Option<String>,
 }
@@ -329,18 +333,27 @@ fn append_launch_field(canonical: &mut Vec<u8>, key: &str, value: Option<&[u8]>)
 
 /// Derives launch facts without using the caller's shell search path.
 pub fn inspect(template: &Template) -> Result<LaunchFacts, TemplateError> {
+    inspect_with_cwd(template, None)
+}
+
+/// Derives launch facts with the trusted working directory used at launch.
+pub fn inspect_with_cwd(
+    template: &Template,
+    launch_cwd: Option<&Path>,
+) -> Result<LaunchFacts, TemplateError> {
     let malformed = |why: String| TemplateError::Malformed(template.name.clone(), why);
     let command = template
         .frontmatter
         .get("command")
         .ok_or_else(|| malformed("missing command".into()))?;
     let argv = split_command(command).map_err(malformed)?;
-    inspect_argv(
+    inspect_argv_with_cwd(
         &template.name,
         &template.revision,
         &launch_digest(template)?,
         &argv,
         template.frontmatter.get("submit").cloned(),
+        launch_cwd,
     )
 }
 
@@ -351,6 +364,18 @@ pub fn inspect_argv(
     launch_digest: &str,
     argv: &[String],
     submit: Option<String>,
+) -> Result<LaunchFacts, TemplateError> {
+    inspect_argv_with_cwd(template, revision, launch_digest, argv, submit, None)
+}
+
+/// Derives launch facts for an already-split argv in its trusted launch directory.
+pub fn inspect_argv_with_cwd(
+    template: &str,
+    revision: &str,
+    launch_digest: &str,
+    argv: &[String],
+    submit: Option<String>,
+    launch_cwd: Option<&Path>,
 ) -> Result<LaunchFacts, TemplateError> {
     let malformed = |why: String| TemplateError::Malformed(template.to_string(), why);
     if argv.is_empty() {
@@ -378,7 +403,8 @@ pub fn inspect_argv(
     let args = &argv[analyzed.program_index + 1..];
     let parsed = interactive_args(&harness, args).map_err(malformed)?;
     let env_overrides = argv_env_overrides(argv, analyzed.program_index);
-    let permission_evidence = inspect_permission_evidence(&harness, &parsed, &env_overrides);
+    let permission_evidence =
+        inspect_permission_evidence(&harness, &parsed, &env_overrides, launch_cwd);
     Ok(LaunchFacts {
         template: template.to_string(),
         template_revision: revision.to_string(),
@@ -392,6 +418,7 @@ pub fn inspect_argv(
         effective_permission: permission_evidence.effective,
         permission_posture: permission_evidence.posture,
         permission_config_digest: permission_evidence.config_digest,
+        exec_rules_present: permission_evidence.exec_rules_present,
         no_daemon: parsed.no_daemon,
         credential_profile: parsed.credential_profile,
         harness,
@@ -772,7 +799,7 @@ fn canonical_mode(harness: &str, kind: &str, raw: &str) -> Option<String> {
             "read-only" | "workspace-write" | "danger-full-access"
         ),
         ("codex", "ask-for-approval") => {
-            matches!(value, "on-request" | "never")
+            matches!(value, "untrusted" | "on-failure" | "on-request" | "never")
         }
         _ => false,
     };
@@ -907,7 +934,7 @@ fn codex_config_override(value: &str) -> Result<CodexConfigOverride, String> {
     }
     let (permission, value) = match key {
         "approval_policy" => {
-            let value = toml_enum(raw, &["on-failure", "on-request", "never"])
+            let value = toml_enum(raw, &["untrusted", "on-failure", "on-request", "never"])
                 .ok_or("unsupported permission mode")?;
             (
                 Some(format!("config:approval_policy={value}")),
@@ -1029,12 +1056,14 @@ struct PermissionEvidence {
     effective: String,
     posture: PermissionPosture,
     config_digest: Option<String>,
+    exec_rules_present: bool,
 }
 
 fn inspect_permission_evidence(
     harness: &str,
     parsed: &InteractiveArgs,
     env_overrides: &[(String, Option<String>)],
+    launch_cwd: Option<&Path>,
 ) -> PermissionEvidence {
     if harness != "codex" {
         return PermissionEvidence {
@@ -1045,6 +1074,7 @@ fn inspect_permission_evidence(
                 PermissionPosture::Requested
             },
             config_digest: None,
+            exec_rules_present: false,
         };
     }
 
@@ -1063,19 +1093,26 @@ fn inspect_permission_evidence(
                 PermissionPosture::Requested
             },
             config_digest: None,
+            exec_rules_present: false,
         };
     }
 
-    let Some((digest, config)) = codex_config(env_overrides, parsed.credential_profile.as_deref())
-    else {
+    let Ok(evidence) = codex_config::inspect(
+        env_overrides,
+        parsed.credential_profile.as_deref(),
+        launch_cwd,
+    ) else {
         return PermissionEvidence {
             effective: parsed.permission.clone(),
             posture: PermissionPosture::Unknown,
             config_digest: None,
+            exec_rules_present: false,
         };
     };
+    let exec_rules_present = evidence.exec_rules_present;
+    let digest = evidence.digest;
     let mut effective = explicit.clone();
-    for (key, value) in config {
+    for (key, value) in evidence.settings {
         if !codex_part_present(&effective, &key) {
             effective.insert(format!("config:{key}={value}"));
         }
@@ -1085,14 +1122,16 @@ fn inspect_permission_evidence(
     } else {
         effective.into_iter().collect::<Vec<_>>().join(",")
     };
+    let complete = codex_effective_complete(&effective);
     PermissionEvidence {
-        posture: if effective == "inherited" {
-            PermissionPosture::Unknown
-        } else {
+        posture: if complete && effective != "inherited" {
             PermissionPosture::Observed
+        } else {
+            PermissionPosture::Unknown
         },
         effective,
         config_digest: Some(digest),
+        exec_rules_present,
     }
 }
 
@@ -1116,6 +1155,32 @@ fn codex_part_present(parts: &BTreeSet<String>, key: &str) -> bool {
     }
 }
 
+fn codex_part_value<'a>(parts: &'a BTreeSet<String>, key: &str) -> Option<&'a str> {
+    parts.iter().find_map(|part| match key {
+        "sandbox_mode" => part
+            .strip_prefix("sandbox=")
+            .or_else(|| part.strip_prefix("config:sandbox_mode=")),
+        "approval_policy" => part
+            .strip_prefix("ask-for-approval=")
+            .or_else(|| part.strip_prefix("config:approval_policy=")),
+        "web_search" => part
+            .strip_prefix("config:web_search=")
+            .or(if part == "search" { Some("live") } else { None }),
+        _ => part.strip_prefix(&format!("config:{key}=")),
+    })
+}
+
+fn codex_workspace_keys_present(parts: &BTreeSet<String>) -> bool {
+    [
+        "sandbox_workspace_write.network_access",
+        "sandbox_workspace_write.writable_roots",
+        "sandbox_workspace_write.exclude_tmpdir_env_var",
+        "sandbox_workspace_write.exclude_slash_tmp",
+    ]
+    .iter()
+    .all(|key| codex_part_present(parts, key))
+}
+
 fn codex_needs_inherited(parts: &BTreeSet<String>) -> bool {
     if parts.is_empty() {
         return true;
@@ -1124,153 +1189,35 @@ fn codex_needs_inherited(parts: &BTreeSet<String>) -> bool {
         return !codex_part_present(parts, "web_search");
     }
     if parts.contains("approve-for-me") {
-        return !(codex_part_present(parts, "web_search")
-            && codex_part_present(parts, "sandbox_workspace_write.network_access")
-            && codex_part_present(parts, "sandbox_workspace_write.writable_roots")
-            && codex_part_present(parts, "sandbox_workspace_write.exclude_tmpdir_env_var")
-            && codex_part_present(parts, "sandbox_workspace_write.exclude_slash_tmp"));
+        return !(codex_part_present(parts, "web_search") && codex_workspace_keys_present(parts));
     }
+    let sandbox_workspace_write =
+        codex_part_value(parts, "sandbox_mode") == Some("workspace-write");
     !(codex_part_present(parts, "sandbox_mode")
         && codex_part_present(parts, "approval_policy")
         && codex_part_present(parts, "approvals_reviewer")
-        && codex_part_present(parts, "web_search"))
+        && codex_part_present(parts, "web_search")
+        && (!sandbox_workspace_write || codex_workspace_keys_present(parts)))
 }
 
-fn codex_config(
-    env_overrides: &[(String, Option<String>)],
-    profile: Option<&str>,
-) -> Option<(String, BTreeMap<String, String>)> {
-    let explicit = env_overrides
-        .iter()
-        .find(|(key, _)| key == "CODEX_HOME")
-        .map(|(_, value)| value.clone());
-    let home = match explicit {
-        Some(Some(value)) => {
-            let path = PathBuf::from(value);
-            if !path.is_absolute() {
-                return None;
-            }
-            path
-        }
-        // An explicit unset means the inherited home is intentionally absent.
-        Some(None) => return None,
-        None => std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .map(|home| home.join(".codex"))
-            })?,
-    };
-    let bytes = fs::read(home.join("config.toml")).ok()?;
-    let settings = parse_codex_config(std::str::from_utf8(&bytes).ok()?, profile)?;
-    let mut canonical = Vec::new();
-    digest::append_length_prefixed(&mut canonical, b"sum-route-codex-config-v1");
-    digest::append_length_prefixed(&mut canonical, profile.unwrap_or("default").as_bytes());
-    digest::append_length_prefixed(&mut canonical, &bytes);
-    Some((digest::bytes(&canonical), settings))
-}
-
-/// Parses the small TOML subset Codex uses for permission-relevant settings.
-/// Unsupported or ambiguous input is treated as unavailable evidence rather than guessed.
-fn parse_codex_config(text: &str, profile: Option<&str>) -> Option<BTreeMap<String, String>> {
-    let mut base = BTreeMap::new();
-    let mut selected = BTreeMap::new();
-    let mut section = String::new();
-    let profile_section = profile.map(|name| format!("profiles.{name}"));
-    let mut seen = BTreeSet::new();
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or_default().trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            if !line.ends_with(']') || line.starts_with("[[") {
-                return None;
-            }
-            section = line[1..line.len() - 1].trim().to_string();
-            if section.is_empty() || !seen.insert(format!("section:{section}")) {
-                return None;
-            }
-            continue;
-        }
-        let (key, raw_value) = line.split_once('=')?;
-        let key = key.trim();
-        if key.is_empty() {
-            return None;
-        }
-        let value = parse_toml_value(raw_value.trim())?;
-        let normalized_key =
-            if section.is_empty() || Some(section.as_str()) == profile_section.as_deref() {
-                key.to_string()
-            } else {
-                format!("{section}.{key}")
-            };
-        let raw_full_key = if section.is_empty() {
-            key.to_string()
-        } else {
-            format!("{section}.{key}")
-        };
-        if !seen.insert(format!("key:{raw_full_key}")) {
-            return None;
-        }
-        let target = if section.is_empty() || section == "sandbox_workspace_write" {
-            &mut base
-        } else if Some(section.as_str()) == profile_section.as_deref() {
-            &mut selected
-        } else {
-            continue;
-        };
-        if is_codex_config_key(&normalized_key) {
-            target.insert(normalized_key, value);
-        }
+fn codex_effective_complete(effective: &str) -> bool {
+    let parts: BTreeSet<String> = effective.split(',').map(str::to_string).collect();
+    if parts.is_empty() {
+        return false;
     }
-    base.extend(selected);
-    Some(base)
-}
-
-fn parse_toml_value(raw: &str) -> Option<String> {
-    if let Some(value) = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-        if value.contains('\\') || value.is_empty() {
-            return None;
-        }
-        return Some(value.to_string());
+    if parts.contains("dangerously-bypass-approvals-and-sandbox") {
+        return codex_part_present(&parts, "web_search");
     }
-    if raw == "true" || raw == "false" {
-        return Some(raw.to_string());
+    if parts.contains("approve-for-me") {
+        return codex_part_present(&parts, "web_search") && codex_workspace_keys_present(&parts);
     }
-    if raw.starts_with('[') && raw.ends_with(']') {
-        let inner = &raw[1..raw.len() - 1];
-        if inner.trim().is_empty() {
-            return Some("[]".into());
-        }
-        let mut values = Vec::new();
-        for item in inner.split(',') {
-            let item = item.trim().strip_prefix('"')?.strip_suffix('"')?;
-            if item.contains('\\') || item.is_empty() {
-                return None;
-            }
-            values.push(item.to_string());
-        }
-        return Some(digest_strings(&values));
-    }
-    None
-}
-
-fn is_codex_config_key(key: &str) -> bool {
-    matches!(
-        key,
-        "approval_policy"
-            | "sandbox_mode"
-            | "web_search"
-            | "approvals_reviewer"
-            | "sandbox_workspace_write.network_access"
-            | "sandbox_workspace_write.writable_roots"
-            | "sandbox_workspace_write.exclude_tmpdir_env_var"
-            | "sandbox_workspace_write.exclude_slash_tmp"
-    ) || key.starts_with("sandbox_workspace_write.")
+    let base = codex_part_present(&parts, "sandbox_mode")
+        && codex_part_present(&parts, "approval_policy")
+        && codex_part_present(&parts, "approvals_reviewer")
+        && codex_part_present(&parts, "web_search");
+    let sandbox_workspace_write =
+        codex_part_value(&parts, "sandbox_mode") == Some("workspace-write");
+    base && (!sandbox_workspace_write || codex_workspace_keys_present(&parts))
 }
 
 /// Validates that an argv is a supported interactive harness invocation and
@@ -2229,8 +2176,8 @@ mod tests {
             Ok("config:sandbox_mode=read-only")
         );
         assert_eq!(
-            permission_profile("codex", &args(&["-c", "approval_policy=\"untrusted\""])),
-            Err("unsupported permission mode".into())
+            permission_profile("codex", &args(&["-c", "approval_policy=\"untrusted\""])).as_deref(),
+            Ok("config:approval_policy=untrusted")
         );
         for raw in ["model=é", "é"] {
             assert_eq!(

@@ -4,7 +4,7 @@
 //! committed selection agree whenever the inspected inputs are unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,10 @@ pub struct Request {
     pub technical_boundaries: BTreeSet<String>,
     /// Unix seconds used to evaluate task-grant expiry; callers normally supply now.
     pub now_unix: Option<u64>,
+    /// Trusted working directory the launch will run in.
+    pub launch_cwd: Option<PathBuf>,
+    /// Explicit redacted account evidence available for exact grant matching.
+    pub account_evidence: BTreeSet<String>,
     pub require: BTreeSet<String>,
     pub min_quality: Option<u32>,
     /// The user's current explicit template choice.
@@ -77,7 +81,7 @@ pub enum Source {
 
 /// Pre-ranking eligibility state. Missing evidence is distinct from a concrete denial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "snake_case")]
 pub enum Eligibility {
     Eligible,
     Ineligible,
@@ -98,6 +102,7 @@ pub enum AuthorizationSource {
 /// they were outside the authorizing grant or standing profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskScope {
+    pub grant_id: Option<String>,
     pub task_id: Option<String>,
     pub role: String,
     pub project: Option<String>,
@@ -318,8 +323,9 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
     let mut launches = BTreeMap::new();
     let mut live_templates = BTreeSet::new();
     for (index, name) in rule.preference.iter().enumerate() {
-        let launch = template::load(inputs.templates_dir, name)
-            .and_then(|template| template::inspect(&template));
+        let launch = template::load(inputs.templates_dir, name).and_then(|template| {
+            template::inspect_with_cwd(&template, request.launch_cwd.as_deref())
+        });
         let Some(candidate) = policy.templates.get(name) else {
             launches.insert(name.clone(), launch);
             continue;
@@ -400,6 +406,7 @@ fn authorization(
         account_context_redacted: account_context.is_some(),
         task_scope: grant
             .map(|grant| TaskScope {
+                grant_id: Some(grant.grant_id.clone()),
                 task_id: Some(grant.task_id.clone()),
                 role: grant.role.clone(),
                 project: grant.project.clone(),
@@ -408,6 +415,7 @@ fn authorization(
             })
             .or_else(|| {
                 (request.task_id.is_some() || request.operation.is_some()).then(|| TaskScope {
+                    grant_id: None,
                     task_id: request.task_id.clone(),
                     role: request.role.clone(),
                     project: request.project.clone(),
@@ -418,23 +426,37 @@ fn authorization(
     }
 }
 
+fn permission_part_value<'a>(parts: &'a BTreeSet<&str>, key: &str) -> Option<&'a str> {
+    parts.iter().find_map(|part| match key {
+        "sandbox_mode" => part
+            .strip_prefix("sandbox=")
+            .or_else(|| part.strip_prefix("config:sandbox_mode=")),
+        "approval_policy" => part
+            .strip_prefix("ask-for-approval=")
+            .or_else(|| part.strip_prefix("config:approval_policy=")),
+        "approvals_reviewer" => part.strip_prefix("config:approvals_reviewer="),
+        _ => None,
+    })
+}
+
 fn boundary_problem(facts: &LaunchFacts, boundary: &str) -> Option<&'static str> {
     match boundary {
         "read-only-fs" => {
             let parts: BTreeSet<&str> = facts.effective_permission.split(',').collect();
-            let read_only = parts.iter().any(|part| {
-                *part == "sandbox=read-only" || *part == "config:sandbox_mode=read-only"
-            });
-            if facts.harness == "codex" && read_only {
-                if facts.permission_posture == PermissionPosture::Unknown {
-                    Some("technical-boundary-unknown:read-only-fs")
-                } else {
-                    None
-                }
-            } else if facts.harness == "codex"
-                && facts.permission_posture == PermissionPosture::Unknown
-            {
-                Some("technical-boundary-unknown:read-only-fs")
+            if facts.harness != "codex" {
+                return Some("technical-boundary-unsupported:read-only-fs");
+            }
+            if facts.permission_posture == PermissionPosture::Unknown {
+                return Some("technical-boundary-unknown:read-only-fs");
+            }
+            let non_escalating = permission_part_value(&parts, "sandbox_mode") == Some("read-only")
+                && permission_part_value(&parts, "approval_policy") == Some("never")
+                && permission_part_value(&parts, "approvals_reviewer") == Some("user")
+                && !parts.contains("approve-for-me")
+                && !parts.contains("dangerously-bypass-approvals-and-sandbox")
+                && !facts.exec_rules_present;
+            if non_escalating {
+                None
             } else {
                 Some("technical-boundary-unsupported:read-only-fs")
             }
@@ -451,7 +473,9 @@ fn eligibility_state(reasons: &[String], permission_evidence_missing: bool) -> E
         "operation-unknown",
         "concurrency-unknown",
         "task-grant-expiry-unknown",
+        "account-unverified",
         "permission-posture-unknown",
+        "permission-evidence-missing",
         "permission-config-unreadable",
     ];
     if reasons.is_empty() {
@@ -523,12 +547,13 @@ fn grant_mismatches(
     if grant.revoked {
         reasons.push("task-grant-revoked".into());
     }
-    if let Some(expires_at) = grant.expires_at {
-        match request.now_unix {
+    match grant.expires_at {
+        None => reasons.push("task-grant-expiry-unknown".into()),
+        Some(expires_at) => match request.now_unix {
             None => reasons.push("task-grant-expiry-unknown".into()),
             Some(now) if now >= expires_at => reasons.push("task-grant-expired".into()),
             Some(_) => {}
-        }
+        },
     }
     if grant.template_revision != facts.template_revision {
         reasons.push("task-template-revised".into());
@@ -538,6 +563,31 @@ fn grant_mismatches(
     }
     if grant.permission_config_digest != facts.permission_config_digest {
         reasons.push("task-permission-config-changed".into());
+    }
+    if grant.executable.as_ref() != facts.executable.as_ref() {
+        reasons.push("task-executable-changed".into());
+    }
+    if grant.env_wrapper != facts.env_wrapper {
+        reasons.push("task-env-wrapper-changed".into());
+    }
+    if grant.effective_permission.as_deref() != Some(facts.effective_permission.as_str()) {
+        reasons.push("task-effective-permission-changed".into());
+    }
+    if grant.permission_posture != Some(facts.permission_posture) {
+        reasons.push("task-permission-posture-changed".into());
+    }
+    if grant.machine != request.machine {
+        reasons.push("machine-scope-exceeded".into());
+    }
+    if grant.context != request.context {
+        reasons.push("context-scope-exceeded".into());
+    }
+    let account_verified = grant
+        .account_ref
+        .as_ref()
+        .is_some_and(|expected| request.account_evidence.contains(expected));
+    if !account_verified {
+        reasons.push("account-unverified".into());
     }
     if grant.account_context.as_ref() != candidate.account_context.as_ref() {
         reasons.push("account-context-changed".into());
@@ -598,6 +648,49 @@ fn observe_template(decision: &mut Decision, facts: &LaunchFacts) {
     ));
 }
 
+fn fixed_template_problems(
+    request: &Request,
+    inputs: &Inputs,
+    source: Source,
+    name: &str,
+    facts: &LaunchFacts,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some((policy, _)) = inputs.policy else {
+        return problems;
+    };
+    let grants = task_grants(policy, request);
+    let exact_revoked = grants
+        .iter()
+        .any(|grant| grant.template == name && grant.revoked);
+    if exact_revoked {
+        problems.push("task-grant-revoked".into());
+    }
+    if source != Source::HelpersPin {
+        return problems;
+    }
+    let Some(candidate) = policy.templates.get(name) else {
+        if !grants.is_empty() {
+            problems.push("task-grant-required".into());
+        }
+        return problems;
+    };
+    problems.extend(restricted(&candidate.machines, &request.machine, "machine"));
+    problems.extend(restricted(&candidate.projects, &request.project, "project"));
+    problems.extend(restricted(&candidate.contexts, &request.context, "context"));
+    problems.extend(operation_restriction(
+        &candidate.operations,
+        &request.operation,
+    ));
+    if !grants.is_empty() {
+        let (_, grant_reasons) = task_grant_assessment(&grants, name, candidate, facts, request);
+        problems.extend(grant_reasons);
+    }
+    problems.sort();
+    problems.dedup();
+    problems
+}
+
 /// A fixed choice keeps its exact template; it is inspected but never substituted.
 fn pinned(
     request: &Request,
@@ -612,8 +705,9 @@ fn pinned(
         Source::UserPin => "user-pin",
         _ => "helpers-pin",
     };
-    let loaded = template::load(inputs.templates_dir, name)
-        .and_then(|t| template::inspect(&t).map(|f| (t, f)));
+    let loaded = template::load(inputs.templates_dir, name).and_then(|t| {
+        template::inspect_with_cwd(&t, request.launch_cwd.as_deref()).map(|f| (t, f))
+    });
     let (tpl, facts) = match loaded {
         Ok(found) => found,
         Err(err) => return decision.refuse(&["pinned-template-unavailable", err.code()]),
@@ -631,6 +725,11 @@ fn pinned(
             problems.push(problem.into());
         }
     }
+    problems.extend(fixed_template_problems(
+        request, inputs, source, name, &facts,
+    ));
+    problems.sort();
+    problems.dedup();
     decision.template = Some(name.to_string());
     decision.authorization = Some(authorization(
         match source {
@@ -663,7 +762,14 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
     }
     let revision = digest::bytes(&canonical);
     decision.argv_digest = Some(revision.clone());
-    let inspected = template::inspect_argv("argv", &revision, &revision, argv, None);
+    let inspected = template::inspect_argv_with_cwd(
+        "argv",
+        &revision,
+        &revision,
+        argv,
+        None,
+        request.launch_cwd.as_deref(),
+    );
     let facts = match inspected {
         Ok(facts) => facts,
         Err(err) => return decision.refuse(&["pinned-argv-unavailable", err.code()]),
@@ -678,6 +784,13 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
             problems.push(problem.into());
         }
     }
+    if let Some((policy, _)) = inputs.policy
+        && !task_grants(policy, request).is_empty()
+    {
+        problems.push("task-grant-required".into());
+    }
+    problems.sort();
+    problems.dedup();
     decision.authorization = Some(authorization(
         AuthorizationSource::HelpersPin,
         inputs.policy.as_ref().map(|(_, rev)| rev.clone()),
@@ -794,7 +907,8 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
             .and_then(|prequota| prequota.launches.get(name))
             .cloned()
             .unwrap_or_else(|| {
-                template::load(inputs.templates_dir, name).and_then(|t| template::inspect(&t))
+                template::load(inputs.templates_dir, name)
+                    .and_then(|t| template::inspect_with_cwd(&t, request.launch_cwd.as_deref()))
             });
         match &launch {
             Err(err) => reasons.push(err.code().to_string()),
@@ -817,23 +931,31 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 if facts.permission != approved.permission {
                     reasons.push("permission-changed".into());
                 }
-                let approved_effective = approved
-                    .effective_permission
-                    .as_ref()
-                    .unwrap_or(&approved.permission);
-                if facts.effective_permission != *approved_effective
-                    && (approved.effective_permission.is_some()
-                        || facts.permission == approved.permission)
-                {
-                    reasons.push("effective-permission-changed".into());
-                }
-                if facts.permission_config_digest != approved.permission_config_digest {
-                    reasons.push("permission-config-changed".into());
-                }
-                if let Some(posture) = approved.permission_posture
-                    && facts.permission_posture != posture
-                {
-                    reasons.push("permission-posture-changed".into());
+                let permission_evidence_missing = facts.permission_posture
+                    == PermissionPosture::Unknown
+                    && (approved.permission_config_digest.is_some()
+                        || approved.permission_posture == Some(PermissionPosture::Observed));
+                if permission_evidence_missing {
+                    reasons.push("permission-evidence-missing".into());
+                } else {
+                    let approved_effective = approved
+                        .effective_permission
+                        .as_ref()
+                        .unwrap_or(&approved.permission);
+                    if facts.effective_permission != *approved_effective
+                        && (approved.effective_permission.is_some()
+                            || facts.permission == approved.permission)
+                    {
+                        reasons.push("effective-permission-changed".into());
+                    }
+                    if facts.permission_config_digest != approved.permission_config_digest {
+                        reasons.push("permission-config-changed".into());
+                    }
+                    if let Some(posture) = approved.permission_posture
+                        && facts.permission_posture != posture
+                    {
+                        reasons.push("permission-posture-changed".into());
+                    }
                 }
                 for boundary in &request.technical_boundaries {
                     if let Some(problem) = boundary_problem(facts, boundary) {
@@ -1368,6 +1490,26 @@ pub fn changes(previous: &Decision, current: &Decision) -> Vec<String> {
     {
         changes.push("filters-changed".into());
     }
+    if previous.technical_boundaries != current.technical_boundaries {
+        changes.push("technical-boundaries-changed".into());
+    }
+    if previous.task_id != current.task_id || previous.operation != current.operation {
+        changes.push("task-scope-changed".into());
+    }
+    let authorization_changed = match (&previous.authorization, &current.authorization) {
+        (None, None) => false,
+        (None, Some(_)) | (Some(_), None) => true,
+        (Some(before), Some(after)) => {
+            before.source != after.source
+                || before.permission_posture != after.permission_posture
+                || before.permission_config_digest != after.permission_config_digest
+                || before.task_scope != after.task_scope
+                || before.account_context_redacted != after.account_context_redacted
+        }
+    };
+    if authorization_changed {
+        changes.push("authorization-changed".into());
+    }
     if previous.policy_revision != current.policy_revision {
         changes.push("policy-revised".into());
     }
@@ -1411,6 +1553,11 @@ pub fn changes(previous: &Decision, current: &Decision) -> Vec<String> {
             || before.permission != after.permission
         {
             changes.push("launch-changed".into());
+        } else if before.effective_permission != after.effective_permission
+            || before.permission_posture != after.permission_posture
+            || before.permission_config_digest != after.permission_config_digest
+        {
+            changes.push("permission-changed".into());
         } else if before.template_revision != after.template_revision {
             changes.push("template-revised".into());
         }
