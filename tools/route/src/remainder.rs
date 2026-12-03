@@ -87,6 +87,8 @@ pub struct Window {
     pub pace: Option<Value>,
     #[serde(default)]
     pub metadata: Option<Value>,
+    #[serde(skip)]
+    pub demonstrated_semantics: BTreeSet<(String, String)>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -1254,6 +1256,10 @@ fn reconcile_window_copies(copies: &[&Window]) -> Window {
     let mut ordered = copies.to_vec();
     ordered.sort_by_key(|window| canonical_window_key(window));
     let mut merged = ordered[0].clone();
+    merged.demonstrated_semantics = ordered
+        .iter()
+        .map(|window| (window.scope.clone(), window.unit.clone()))
+        .collect();
     let scope_values_differ = ordered.iter().any(|window| window.scope != merged.scope);
     let unit_values_differ = ordered.iter().any(|window| window.unit != merged.unit);
     let (reconciled_scope, scope_disputed) =
@@ -1274,17 +1280,11 @@ fn reconcile_window_copies(copies: &[&Window]) -> Window {
         .iter()
         .map(|window| resolved_reset_at(window))
         .collect();
-    let (pace, pace_disputed) =
-        reconcile_optional_json(ordered.iter().map(|window| window.pace.clone()));
-    let (embedded_metadata, embedded_metadata_disputed) =
+    let (pace, _) = reconcile_optional_json(ordered.iter().map(|window| window.pace.clone()));
+    let (embedded_metadata, _) =
         reconcile_optional_json(ordered.iter().map(|window| window.metadata.clone()));
-    let (extra, extra_disputed) = merge_extra_fields(ordered.iter().map(|window| &window.extra));
-    let disputed = scope_disputed
-        || unit_disputed
-        || pace_disputed
-        || embedded_metadata_disputed
-        || extra_disputed;
-    if !disputed && resets.len() == 1 && signatures.len() == 1 {
+    let (extra, _) = merge_extra_fields(ordered.iter().map(|window| &window.extra));
+    if !scope_disputed && !unit_disputed && resets.len() == 1 && signatures.len() == 1 {
         merged.pace = pace;
         merged.metadata = embedded_metadata;
         merged.extra = extra;
@@ -1763,9 +1763,8 @@ fn reconcile_source_binding(metadatas: &[&ObservationMetadata]) -> SourceBinding
         .iter()
         .filter_map(|binding| binding.reference.clone())
         .collect();
-    let (extra, extra_disputed) =
-        merge_extra_fields(established.iter().map(|binding| &binding.extra));
-    if references.len() > 1 || extra_disputed {
+    let (extra, _) = merge_extra_fields(established.iter().map(|binding| &binding.extra));
+    if references.len() > 1 {
         return SourceBinding {
             disputed: true,
             ..SourceBinding::default()
@@ -2632,13 +2631,21 @@ fn pool_keys(observation: &Observation, windows: &[&Window]) -> (Option<String>,
     // without merging unrelated restrictions by unit or template label.
     let mut identities = BTreeSet::new();
     for window in windows {
-        if window.scope == "account" {
-            identities.insert("account-windows".to_string());
+        let semantics: Vec<_> = if window.demonstrated_semantics.is_empty() {
+            vec![(window.scope.as_str(), window.unit.as_str())]
         } else {
-            identities.insert(format!(
-                "window:{}:{}:{}",
-                window.scope, window.id, window.unit
-            ));
+            window
+                .demonstrated_semantics
+                .iter()
+                .map(|(scope, unit)| (scope.as_str(), unit.as_str()))
+                .collect()
+        };
+        for (scope, unit) in semantics {
+            if scope == "account" {
+                identities.insert("account-windows".to_string());
+            } else {
+                identities.insert(format!("window:{}:{}:{}", scope, window.id, unit));
+            }
         }
         if let Some(pool) = metadata_for_window(observation, window)
             .filter(|metadata| metadata.pool.status == "established")

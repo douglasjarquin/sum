@@ -137,7 +137,7 @@ Candidates are filtered before ranking by role preference, capability, quality f
 Ranking then uses configured preference, or headroom first when the role opts in, so allowance never rescues a disallowed candidate.
 Optional `--prefer-template` and `--prefer-machine` hints are caller-supplied tie-breakers within the already eligible candidates at the same ranking tier only.
 With `quota: "ignore"`, quota ranking is skipped, so those hints still order otherwise tied eligible candidates before configured preference order.
-When Remainder evidence is present, allowance value state and collection quality still rank before caller hints; within that same allowance tier, hints win before reset, pace, amount, quota tier, and configured preference.
+With `quota: "prefer-headroom"` and Remainder evidence present, allowance value state and collection quality rank before caller hints; within that same allowance tier, hints win before reset, pace, amount, quota tier, and configured preference.
 A template hint matches the candidate name exactly.
 A machine hint is local template affinity only: when it exactly names the inspected local machine, it prefers an already eligible candidate explicitly restricted to that machine over an unrestricted or differently restricted peer.
 A machine hint naming any other machine leaves local candidate order unchanged; it never uses local template facts to infer remote eligibility.

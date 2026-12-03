@@ -2723,3 +2723,289 @@ fn cli_caller_preference_attribution_uses_complete_pre_hint_allowance_rank() {
         );
     }
 }
+
+#[test]
+fn cli_equal_time_source_binding_extension_conflict_preserves_source_pool_key() {
+    let mut lab = Lab::new();
+    lab.template(
+        "devin",
+        "devin",
+        &[],
+        serde_json::json!({"windows": ["daily"]}),
+    );
+    let timestamp = sum_route::remainder::current_time();
+    let mut unbound = observation("devin");
+    unbound["observed_at"] = serde_json::json!(timestamp);
+    unbound["account"] = serde_json::json!({"binding": "unknown", "last_observed": ""});
+    let mut source_capture = envelope(Some(&unbound), "complete", serde_json::json!({}));
+    source_capture["observation_metadata"][0]["source_binding"]["provider_trace"] =
+        serde_json::json!("first-extension");
+    let source_file = lab.write_json("source-extension-first.json", source_capture);
+
+    let mut verified = observation("devin");
+    verified["observed_at"] = serde_json::json!(timestamp);
+    let mut verified_capture = envelope(Some(&verified), "complete", serde_json::json!({}));
+    verified_capture["observation_metadata"][0]["source_binding"]["provider_trace"] =
+        serde_json::json!("second-extension");
+    let verified_file = lab.write_json("source-extension-verified.json", verified_capture);
+
+    let policy = lab.policy(&["devin"], "next", "allow");
+    let keys_for = |file: &Path| {
+        let (code, decision, stderr) = lab.select(
+            &policy,
+            &[
+                "--remainder-file".into(),
+                file.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 0, "{stderr}: {decision}");
+        candidate(&decision, "devin")["allowance"]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let held_keys = keys_for(&source_file);
+    assert_eq!(held_keys.len(), 1, "{held_keys:?}");
+
+    for reverse in [false, true] {
+        let (first, second) = if reverse {
+            (&verified_file, &source_file)
+        } else {
+            (&source_file, &verified_file)
+        };
+        let (code, decision, stderr) = lab.select(
+            &policy,
+            &[
+                "--remainder-file".into(),
+                first.to_string_lossy().into_owned(),
+                "--remainder-file".into(),
+                second.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 0, "{stderr}: {decision}");
+        let merged_keys: Vec<String> = candidate(&decision, "devin")["allowance"]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            held_keys.iter().all(|key| merged_keys.contains(key)),
+            "{held_keys:?} {merged_keys:?} {decision}"
+        );
+        let dir = lab
+            .root
+            .join(format!("coordination-source-extension-{reverse}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let held = reserve(&dir, "held", &held_keys);
+        assert_eq!(held.0, 0, "{}", held.2);
+        let later = reserve(&dir, "later", &merged_keys);
+        assert_eq!(later.0, 2, "{} {}", later.1, later.2);
+        assert!(later.2.contains("pool-limit-full"), "{}", later.2);
+    }
+}
+
+#[test]
+fn cli_equal_time_scope_conflict_preserves_account_pool_overlap_under_allow() {
+    let mut lab = Lab::new();
+    lab.template(
+        "devin",
+        "devin",
+        &[],
+        serde_json::json!({"windows": ["daily"]}),
+    );
+    let timestamp = sum_route::remainder::current_time();
+    let mut account = observation("devin");
+    account["observed_at"] = serde_json::json!(timestamp);
+    let account_file = lab.write_json(
+        "scope-account.json",
+        envelope(Some(&account), "complete", serde_json::json!({})),
+    );
+    let mut product = account.clone();
+    product["windows"][0]["scope"] = "product".into();
+    let product_file = lab.write_json(
+        "scope-product.json",
+        envelope(Some(&product), "complete", serde_json::json!({})),
+    );
+
+    let allow_policy = lab.policy(&["devin"], "next", "allow");
+    let mut deny_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&allow_policy).unwrap()).unwrap();
+    deny_json["roles"]["build"]["unknown_quota"] = "deny".into();
+    let deny_policy = lab.write_json("deny-policy.json", deny_json);
+    let keys_for = |file: &Path| {
+        let (code, decision, stderr) = lab.select(
+            &allow_policy,
+            &[
+                "--remainder-file".into(),
+                file.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 0, "{stderr}: {decision}");
+        candidate(&decision, "devin")["allowance"]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let held_keys = keys_for(&account_file);
+    assert_eq!(held_keys.len(), 2, "{held_keys:?}");
+
+    for reverse in [false, true] {
+        let (first, second) = if reverse {
+            (&product_file, &account_file)
+        } else {
+            (&account_file, &product_file)
+        };
+        let files = [
+            "--remainder-file".to_string(),
+            first.to_string_lossy().into_owned(),
+            "--remainder-file".to_string(),
+            second.to_string_lossy().into_owned(),
+        ];
+        let (code, deny_decision, stderr) = lab.select(&deny_policy, &files);
+        assert_eq!(code, 3, "{stderr}: {deny_decision}");
+        assert_eq!(
+            candidate(&deny_decision, "devin")["allowance"]["value"],
+            "unknown",
+            "{deny_decision}"
+        );
+
+        let (code, decision, stderr) = lab.select(&allow_policy, &files);
+        assert_eq!(code, 0, "{stderr}: {decision}");
+        let merged_keys: Vec<String> = candidate(&decision, "devin")["allowance"]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            held_keys.iter().all(|key| merged_keys.contains(key)),
+            "{held_keys:?} {merged_keys:?} {decision}"
+        );
+        let dir = lab
+            .root
+            .join(format!("coordination-scope-conflict-{reverse}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let held = reserve(&dir, "held", &held_keys);
+        assert_eq!(held.0, 0, "{}", held.2);
+        let later = reserve(&dir, "later", &merged_keys);
+        assert_eq!(later.0, 2, "{} {}", later.1, later.2);
+        assert!(later.2.contains("pool-limit-full"), "{}", later.2);
+    }
+}
+
+#[test]
+fn cli_equal_time_pace_conflict_preserves_zero_and_reserve_readings() {
+    for (amount, state, expected_reason) in [
+        (0, "zero", "allowance-zero"),
+        (10, "defined", "allowance-reserve-blocked"),
+    ] {
+        let mut lab = Lab::new();
+        lab.template(
+            "devin",
+            "devin",
+            &[],
+            serde_json::json!({"windows": ["daily"], "reserve_percent": 25.0}),
+        );
+        let timestamp = sum_route::remainder::current_time();
+        let mut files = Vec::new();
+        for (label, reserve_percent_points) in [("first", 15), ("second", 20)] {
+            let mut current = observation("devin");
+            current["observed_at"] = serde_json::json!(timestamp);
+            current["windows"][0]["limits"][0]["state"] = serde_json::json!(state);
+            current["windows"][0]["limits"][0]["amount"] = serde_json::json!(amount);
+            current["windows"][0]["pace"] = serde_json::json!({
+                "calculation": "uniform_percent_reserve_v1",
+                "status": "ahead",
+                "reserve_percent_points": reserve_percent_points,
+            });
+            files.push(lab.write_json(&format!("pace-{amount}-{label}.json"), current));
+        }
+        let policy = lab.policy(&["devin"], "next", "allow");
+        for reverse in [false, true] {
+            let (first, second) = if reverse {
+                (&files[1], &files[0])
+            } else {
+                (&files[0], &files[1])
+            };
+            let (code, decision, stderr) = lab.select(
+                &policy,
+                &[
+                    "--remainder-file".into(),
+                    first.to_string_lossy().into_owned(),
+                    "--remainder-file".into(),
+                    second.to_string_lossy().into_owned(),
+                ],
+            );
+            assert_eq!(code, 3, "{amount} reverse={reverse} {stderr}: {decision}");
+            let result = candidate(&decision, "devin");
+            assert_eq!(result["spend"]["paid_authorization"], "denied", "{result}");
+            assert!(
+                result["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|reason| reason == expected_reason),
+                "{result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_equal_time_conflicting_readings_remain_unknown_despite_pace_reconciliation() {
+    let mut lab = Lab::new();
+    lab.template(
+        "devin",
+        "devin",
+        &[],
+        serde_json::json!({"windows": ["daily"], "reserve_percent": 25.0}),
+    );
+    let timestamp = sum_route::remainder::current_time();
+    let mut zero = observation("devin");
+    zero["observed_at"] = serde_json::json!(timestamp);
+    zero["windows"][0]["limits"][0]["state"] = serde_json::json!("zero");
+    zero["windows"][0]["limits"][0]["amount"] = serde_json::json!(0);
+    zero["windows"][0]["pace"] = serde_json::json!({
+        "calculation": "uniform_percent_reserve_v1",
+        "status": "ahead",
+        "reserve_percent_points": 15,
+    });
+    let zero = lab.write_json("pace-conflict-zero.json", zero);
+    let mut available = observation("devin");
+    available["observed_at"] = serde_json::json!(timestamp);
+    available["windows"][0]["pace"] = serde_json::json!({
+        "calculation": "uniform_percent_reserve_v1",
+        "status": "ahead",
+        "reserve_percent_points": 20,
+    });
+    let available = lab.write_json("pace-conflict-available.json", available);
+    let policy = lab.policy(&["devin"], "next", "allow");
+    for reverse in [false, true] {
+        let (first, second) = if reverse {
+            (&available, &zero)
+        } else {
+            (&zero, &available)
+        };
+        let (code, decision, stderr) = lab.select(
+            &policy,
+            &[
+                "--remainder-file".into(),
+                first.to_string_lossy().into_owned(),
+                "--remainder-file".into(),
+                second.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(code, 0, "reverse={reverse} {stderr}: {decision}");
+        let result = candidate(&decision, "devin");
+        assert_eq!(result["allowance"]["value"], "unknown", "{result}");
+        assert_eq!(result["allowance"]["current_zero"], false, "{result}");
+        assert_eq!(result["allowance"]["reserve_blocked"], false, "{result}");
+    }
+}
