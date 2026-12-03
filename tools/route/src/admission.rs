@@ -149,7 +149,7 @@ impl Store {
         let _held_lock = match OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(&lock_path)
         {
             Ok(file) => {
@@ -190,7 +190,7 @@ impl Store {
             .write(true)
             .create(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(&path)
             .map_err(|e| format!("cannot lock reservations: {e}"))?;
         validate_file_metadata(
