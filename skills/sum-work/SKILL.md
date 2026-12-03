@@ -180,6 +180,7 @@ Remainder collection failure alone is `unavailable-meter`; it is not native exha
 An authentication or trust gate is `auth-or-trust-problem` and returns to the operator rather than bypassing the gate or switching account/profile.
 
 For a `definitive-pre-launch-failure`, freeze typed attempt evidence, admission reservation state, authority, pool keys, and backoff/reset evidence into `sum-route-recovery-input-v1`, then evaluate `sum-route recover --input FILE` with the same policy, helpers, facts, remainder, template-directory, pin, machine, project, context, capability, and quality inputs used for selection.
+When any attempt carries a reservation identity, pass that admission store with `--coordination-dir`; JSON reservation assertions alone never authorize release.
 When it returns `release-allowed`, run explicit `sum-route release --expect-state reserved` with `--expect-assignment-id`, `--expect-role`, `--expect-template`, and `--expect-task-id` when present for that exact confirmed unused reservation before reserving the replacement.
 When it returns `select`, reserve and launch the selected replacement under the same policy and authority without asking the user to choose again.
 When it returns `wait` or `blocked`, record the exact timestamp or blocker and continue unrelated authorized work.

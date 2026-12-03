@@ -184,21 +184,17 @@ fn compute_decision(
     // Lower-priority automatic inputs are read only when automatic selection is
     // actually reachable. A malformed routing policy or facts file must not
     // disable a higher-precedence explicit pin or fixed helper entry.
-    let helpers = if args.request.pin.is_none() {
-        match &args.helpers {
-            Some(path) => {
-                let document = policy::HelpersDocument::parse(&read(path)?)?;
-                let entry = document.helper_for_role(&args.request.role)?;
-                let mut helpers = BTreeMap::new();
-                if let Some(entry) = entry {
-                    helpers.insert(args.request.role.clone(), entry);
-                }
-                Some(helpers)
+    let helpers = match &args.helpers {
+        Some(path) => {
+            let document = policy::HelpersDocument::parse(&read(path)?)?;
+            let entry = document.helper_for_role(&args.request.role)?;
+            let mut helpers = BTreeMap::new();
+            if let Some(entry) = entry {
+                helpers.insert(args.request.role.clone(), entry);
             }
-            None => None,
+            Some(helpers)
         }
-    } else {
-        None
+        None => None,
     };
     let automatic = if args.request.pin.is_some() {
         false
@@ -250,45 +246,46 @@ fn compute_decision(
     } else {
         None
     };
-    let remainder_evidence =
-        if automatic && (!args.remainder_files.is_empty() || !args.remainder_live.is_empty()) {
-            let mut sets = Vec::new();
-            for path in &args.remainder_files {
-                sets.push(remainder::read_file(path));
-            }
-            for provider in &args.remainder_live {
-                let mut contexts: Vec<(String, CredentialOverrides)> = Vec::new();
-                if let Some(prequota) = &prequota {
-                    for name in &prequota.live_templates {
-                        let Some(Ok(facts)) = prequota.launches.get(name) else {
-                            continue;
-                        };
-                        if facts.harness != *provider {
-                            continue;
-                        }
-                        let profile = facts
-                            .credential_profile
-                            .clone()
-                            .unwrap_or_else(|| "default".into());
-                        let context = (profile, facts.env_overrides.clone());
-                        if !contexts.contains(&context) {
-                            contexts.push(context);
-                        }
+    let remainder_evidence = if (automatic || recovery_filter.is_some())
+        && (!args.remainder_files.is_empty() || !args.remainder_live.is_empty())
+    {
+        let mut sets = Vec::new();
+        for path in &args.remainder_files {
+            sets.push(remainder::read_file(path));
+        }
+        for provider in &args.remainder_live {
+            let mut contexts: Vec<(String, CredentialOverrides)> = Vec::new();
+            if let Some(prequota) = &prequota {
+                for name in &prequota.live_templates {
+                    let Some(Ok(facts)) = prequota.launches.get(name) else {
+                        continue;
+                    };
+                    if facts.harness != *provider {
+                        continue;
+                    }
+                    let profile = facts
+                        .credential_profile
+                        .clone()
+                        .unwrap_or_else(|| "default".into());
+                    let context = (profile, facts.env_overrides.clone());
+                    if !contexts.contains(&context) {
+                        contexts.push(context);
                     }
                 }
-                for (profile, credential_env) in contexts {
-                    sets.push(remainder::invoke_with_context(
-                        provider,
-                        &args.remainder_bin,
-                        &profile,
-                        &credential_env,
-                    ));
-                }
             }
-            Some(remainder::merge(sets))
-        } else {
-            None
-        };
+            for (profile, credential_env) in contexts {
+                sets.push(remainder::invoke_with_context(
+                    provider,
+                    &args.remainder_bin,
+                    &profile,
+                    &credential_env,
+                ));
+            }
+        }
+        Some(remainder::merge(sets))
+    } else {
+        None
+    };
     let inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),
@@ -497,7 +494,22 @@ fn recovery_exit(action: recovery::RecoveryAction) -> ExitCode {
     }
 }
 
-fn helper_fixed_label(args: &Args, role: &str) -> Result<Option<String>, String> {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RecoveryPin {
+    Named(String),
+    ArgvOnly,
+}
+
+impl RecoveryPin {
+    fn named(&self) -> Option<&str> {
+        match self {
+            Self::Named(template) => Some(template.as_str()),
+            Self::ArgvOnly => None,
+        }
+    }
+}
+
+fn helper_fixed_pin(args: &Args, role: &str) -> Result<Option<RecoveryPin>, String> {
     let Some(path) = &args.helpers else {
         return Ok(None);
     };
@@ -506,10 +518,10 @@ fn helper_fixed_label(args: &Args, role: &str) -> Result<Option<String>, String>
         return Ok(None);
     };
     if let Some(template) = entry.template {
-        return Ok(Some(template));
+        return Ok(Some(RecoveryPin::Named(template)));
     }
     if entry.argv.is_some() {
-        return Ok(Some("argv".into()));
+        return Ok(Some(RecoveryPin::ArgvOnly));
     }
     Ok(None)
 }
@@ -517,21 +529,26 @@ fn helper_fixed_label(args: &Args, role: &str) -> Result<Option<String>, String>
 fn effective_recovery_pin(
     input: &recovery::RecoveryInput,
     args: &Args,
-) -> Result<Option<String>, String> {
-    let mut labels = BTreeSet::new();
+) -> Result<Option<RecoveryPin>, String> {
+    let mut pins = BTreeSet::new();
     if let Some(pin) = &args.request.pin {
-        labels.insert(pin.clone());
+        pins.insert(RecoveryPin::Named(pin.clone()));
     }
-    if let Some(label) = helper_fixed_label(args, &input.role)? {
-        labels.insert(label);
+    if let Some(pin) = helper_fixed_pin(args, &input.role)? {
+        pins.insert(pin);
     }
     if let Some(pin) = &input.pin {
-        labels.insert(pin.template.clone().unwrap_or_else(|| "argv".into()));
+        pins.insert(
+            pin.template
+                .clone()
+                .map(RecoveryPin::Named)
+                .unwrap_or(RecoveryPin::ArgvOnly),
+        );
     }
-    if labels.len() > 1 {
+    if pins.len() > 1 {
         return Err("conflicting recovery pins".into());
     }
-    Ok(labels.into_iter().next())
+    Ok(pins.into_iter().next())
 }
 
 fn real_recovery_decision(
@@ -557,14 +574,15 @@ fn real_recovery_decision(
     // Rejected-route history is a union over the immutable attempt chain, not
     // only the latest folded observation for each assignment.
     let rejected = recovery::rejected_templates(&input.attempts);
-    let cooldowns: Vec<select::PoolCooldownFilter> = recovery::pool_cooldowns(input, &attempts)
-        .into_iter()
-        .map(|cooldown| select::PoolCooldownFilter {
-            pool_keys: cooldown.pool_keys,
-            usable_timing: cooldown.usable_timing,
-            wait_until: cooldown.wait_until,
-        })
-        .collect();
+    let cooldowns: Vec<select::PoolCooldownFilter> =
+        recovery::pool_cooldowns(input, &input.attempts)
+            .into_iter()
+            .map(|cooldown| select::PoolCooldownFilter {
+                pool_keys: cooldown.pool_keys,
+                usable_timing: cooldown.usable_timing,
+                wait_until: cooldown.wait_until,
+            })
+            .collect();
     let authority = select::SelectionAuthority {
         allowed_accounts: input.authority.allowed_accounts.iter().cloned().collect(),
         allowed_permissions: input
@@ -586,6 +604,7 @@ fn real_recovery_decision(
     let pin_label = effective_recovery_pin(input, &args)?;
     let pin_rejected = pin_label
         .as_ref()
+        .and_then(RecoveryPin::named)
         .is_some_and(|label| rejected.contains(label));
     let fallbacks: BTreeSet<String> = input
         .pin
@@ -595,7 +614,8 @@ fn real_recovery_decision(
     let use_authorized_fallbacks = pin_rejected && !fallbacks.is_empty();
 
     let mut fixed_pin_unavailable = pin_rejected && fallbacks.is_empty();
-    if pin_label.as_deref() == Some("argv") && args.helpers.is_none() && args.request.pin.is_none()
+    if pin_label == Some(RecoveryPin::ArgvOnly)
+        && helper_fixed_pin(&args, &input.role)? != Some(RecoveryPin::ArgvOnly)
     {
         fixed_pin_unavailable = true;
     }
@@ -608,10 +628,8 @@ fn real_recovery_decision(
             args.request.pin = None;
             args.helpers = None;
             filter.allowed_templates = Some(fallbacks);
-        } else if let Some(label) = &pin_label
+        } else if let Some(RecoveryPin::Named(label)) = &pin_label
             && args.request.pin.is_none()
-            && args.helpers.is_none()
-            && label != "argv"
         {
             args.request.pin = Some(label.clone());
         }
@@ -625,6 +643,7 @@ fn real_recovery_decision(
     };
     output.launch_decision = Some(decision.clone());
     output.attempts_used = attempts.len() as u32;
+    let mut selected_account_fresh_verified = false;
     if decision.outcome == Outcome::Selected {
         output.action = recovery::RecoveryAction::Select;
         output.blockers.clear();
@@ -638,6 +657,15 @@ fn real_recovery_decision(
             .candidates
             .iter()
             .find(|candidate| Some(&candidate.template) == decision.template.as_ref());
+        selected_account_fresh_verified = chosen
+            .and_then(|candidate| candidate.allowance.as_ref())
+            .is_some_and(|allowance| {
+                allowance.account_binding == "verified"
+                    && matches!(
+                        allowance.status,
+                        remainder::AllowanceStatus::Fresh | remainder::AllowanceStatus::Partial
+                    )
+            });
         output.selected_account_binding = chosen
             .and_then(|candidate| candidate.allowance.as_ref())
             .map(|allowance| allowance.account_binding.clone())
@@ -667,12 +695,49 @@ fn real_recovery_decision(
                     })
                     .collect()
             });
-        output.preserved_candidate_head = attempts
-            .last()
-            .and_then(|attempt| attempt.candidate_head.clone());
     } else {
+        let fallback_none = selection_args
+            .policy
+            .as_ref()
+            .and_then(|path| read(path).ok())
+            .and_then(|bytes| policy::Policy::parse(&bytes).ok())
+            .and_then(|policy| {
+                policy
+                    .roles
+                    .get(&input.role)
+                    .map(|rule| rule.fallback == policy::Fallback::None)
+            })
+            .unwrap_or(false);
         let mut wait_candidates = Vec::new();
+        if decision.candidates.is_empty()
+            && decision
+                .reasons
+                .iter()
+                .any(|reason| reason == "route-backoff-or-reset-pending")
+        {
+            let waits: Vec<String> = filter
+                .pool_cooldowns
+                .iter()
+                .filter_map(|cooldown| cooldown.wait_until.clone())
+                .collect();
+            if let Some(unblock_at) = waits
+                .into_iter()
+                .filter_map(|value| remainder::parse_time_precise(&value).map(|time| (time, value)))
+                .max_by_key(|(time, _)| *time)
+                .map(|(_, value)| value)
+                && let Some(template) = decision.template.clone()
+            {
+                wait_candidates.push(recovery::WaitCandidate {
+                    template,
+                    unblock_at,
+                    pool_keys: Vec::new(),
+                });
+            }
+        }
         for candidate in &decision.candidates {
+            if fallback_none && candidate.preference != 1 {
+                continue;
+            }
             let wait_only = !candidate.reasons.is_empty()
                 && candidate
                     .reasons
@@ -718,8 +783,12 @@ fn real_recovery_decision(
             }
         }
         wait_candidates.sort_by(|left, right| {
-            left.unblock_at
-                .cmp(&right.unblock_at)
+            remainder::parse_time_precise(&left.unblock_at)
+                .unwrap_or((i64::MAX, u32::MAX))
+                .cmp(
+                    &remainder::parse_time_precise(&right.unblock_at)
+                        .unwrap_or((i64::MAX, u32::MAX)),
+                )
                 .then(left.template.cmp(&right.template))
         });
         if let Some(first) = wait_candidates.first() {
@@ -753,20 +822,21 @@ fn real_recovery_decision(
                         .authorized_fallbacks
                         .iter()
                         .any(|fallback| fallback == selected)
-            }) || (pin_label.as_deref() == Some("argv") && selected.is_none());
+            }) || (pin_label == Some(RecoveryPin::ArgvOnly) && selected.is_none());
         }
-        match pin_label.as_deref() {
+        match pin_label.as_ref() {
             None => true,
-            Some("argv") => selected.is_none(),
-            Some(label) => selected == Some(label),
+            Some(RecoveryPin::ArgvOnly) => selected.is_none(),
+            Some(RecoveryPin::Named(label)) => selected == Some(label.as_str()),
         }
     };
     output.permission_boundary = recovery::PermissionBoundary {
         account_preserved: input.authority.allowed_accounts.is_empty()
-            || output
-                .selected_account_identity
-                .as_ref()
-                .is_some_and(|actual| input.authority.allowed_accounts.contains(actual)),
+            || (selected_account_fresh_verified
+                && output
+                    .selected_account_identity
+                    .as_ref()
+                    .is_some_and(|actual| input.authority.allowed_accounts.contains(actual))),
         permission_profile_preserved: input.authority.permission_profiles.is_empty()
             || output
                 .selected_permission_profile
@@ -819,35 +889,48 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
         );
     }
 
+    // Structural attempt-history contradictions are malformed input even when
+    // admission-store verification is also unavailable.
+    recovery::preflight(&input)?;
     let mut forced_decision = None;
-    if let Some(dir) = &args.coordination_dir {
-        let needs_lookup = input
-            .attempts
-            .iter()
-            .any(|attempt| attempt.reservation_id.is_some());
-        if needs_lookup {
-            let reservations = Store::reservations_readonly(dir)?;
-            for attempt in &mut input.attempts {
-                if let Some(id) = &attempt.reservation_id {
-                    let Some(current) = reservations
-                        .iter()
-                        .find(|reservation| reservation.reservation_id == *id)
-                    else {
-                        return Err(format!("reservation {id} not present in admission store"));
-                    };
-                    let identity_matches = current.assignment_id == attempt.assignment_id
-                        && current.role == input.role
-                        && current.template == attempt.template
-                        && input
-                            .task_id
-                            .as_ref()
-                            .is_none_or(|task_id| *task_id == current.task_id);
-                    if !identity_matches {
-                        forced_decision = Some(recovery::reservation_identity_mismatch(&input));
-                        break;
-                    }
-                    attempt.reservation_state = Some(current.state.clone());
+    let needs_lookup = input
+        .attempts
+        .iter()
+        .any(|attempt| attempt.reservation_id.is_some());
+    if args.coordination_dir.is_none()
+        && input.attempts.iter().any(|attempt| {
+            attempt.reservation_id.is_some()
+                && attempt.reservation_state
+                    != Some(sum_route::admission::ReservationState::Released)
+        })
+    {
+        forced_decision = Some(recovery::reservation_store_unverified(&input));
+    }
+    if forced_decision.is_none()
+        && let Some(dir) = &args.coordination_dir
+        && needs_lookup
+    {
+        let reservations = Store::reservations_readonly(dir)?;
+        for attempt in &mut input.attempts {
+            if let Some(id) = &attempt.reservation_id {
+                let Some(current) = reservations
+                    .iter()
+                    .find(|reservation| reservation.reservation_id == *id)
+                else {
+                    return Err(format!("reservation {id} not present in admission store"));
+                };
+                let identity_matches = current.assignment_id == attempt.assignment_id
+                    && current.role == input.role
+                    && current.template == attempt.template
+                    && input
+                        .task_id
+                        .as_ref()
+                        .is_none_or(|task_id| *task_id == current.task_id);
+                if !identity_matches {
+                    forced_decision = Some(recovery::reservation_identity_mismatch(&input));
+                    break;
                 }
+                attempt.reservation_state = Some(current.state.clone());
             }
         }
     }
@@ -1077,6 +1160,16 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 template: options.get("--expect-template").cloned(),
                 task_id: options.get("--expect-task-id").cloned(),
             };
+            if state == sum_route::admission::ReservationState::Reserved
+                && (identity.assignment_id.is_none()
+                    || identity.role.is_none()
+                    || identity.template.is_none())
+            {
+                return Err(
+                    "reserved release requires --expect-assignment-id, --expect-role, and --expect-template"
+                        .into(),
+                );
+            }
             serde_json::to_value(store.release_with_identity(
                 required(&options, "--reservation-id")?,
                 state,

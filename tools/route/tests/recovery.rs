@@ -543,13 +543,9 @@ fn admission_args(dir: &Path, subcommand: &str) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "being converted to the inspected recovery CLI path"]
 fn recovery_release_decision_composes_with_explicit_admission_release_and_single_writer() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "recovery-admission-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
+    let lab = SelectorLab::new();
+    let root = lab.root.join("admission-composition");
     let coordination = root.join("coordination");
     fs::create_dir_all(&coordination).unwrap();
     fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
@@ -561,7 +557,7 @@ fn recovery_release_decision_composes_with_explicit_admission_release_and_single
         "--task-id".into(),
         "task".into(),
         "--assignment-id".into(),
-        "attempt-1".into(),
+        "assignment-1".into(),
         "--role".into(),
         "build".into(),
         "--template".into(),
@@ -578,33 +574,32 @@ fn recovery_release_decision_composes_with_explicit_admission_release_and_single
     let reservation: Value = serde_json::from_str(&stdout).unwrap();
     let reservation_id = reservation["reservation_id"].as_str().unwrap();
 
-    let mut value = input();
-    value["attempts"] = json!([{
-        "template":"first",
-        "outcome":"definitive-pre-launch-failure",
-        "reservation_id": reservation_id,
-        "reservation_state":"reserved",
-        "unused_reservation_confirmed": true
-    }]);
-    let mut typed = value.clone();
-    typed_input(&mut typed);
-    let input_path = lab_file(&serde_json::to_string(&typed).unwrap());
-    let (code, stdout, stderr) = run_recover(&[
-        "recover".into(),
-        "--input".into(),
-        input_path.to_string_lossy().into_owned(),
-    ]);
-    assert_eq!(code, 0, "{stderr}");
-    let decision: Value = serde_json::from_str(&stdout).unwrap();
+    let mut attempt = prelaunch_attempt();
+    attempt["reservation_id"] = json!(reservation_id);
+    attempt["reservation_state"] = json!("reserved");
+    attempt["unused_reservation_confirmed"] = json!(true);
+    let input_path = lab.recovery_input(json!([attempt]));
+    let mut typed: Value = serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    typed["task_id"] = json!("task");
+    fs::write(&input_path, serde_json::to_string(&typed).unwrap()).unwrap();
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input_path,
+        &["--coordination-dir", coordination_arg.as_str()],
+    );
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "select");
+    assert_eq!(decision["selected_template"], "second");
     assert_eq!(decision["reservation_action"], "release-allowed");
+    assert_eq!(decision["reservation_id"], reservation_id);
 
-    // Before the explicit admission release, the original still owns the checkout.
     let mut duplicate = admission_args(&coordination, "reserve");
     duplicate.extend([
         "--task-id".into(),
         "task".into(),
         "--assignment-id".into(),
-        "attempt-2".into(),
+        "assignment-2".into(),
         "--role".into(),
         "build".into(),
         "--template".into(),
@@ -626,6 +621,14 @@ fn recovery_release_decision_composes_with_explicit_admission_release_and_single
         reservation_id.into(),
         "--expect-state".into(),
         "reserved".into(),
+        "--expect-assignment-id".into(),
+        "assignment-1".into(),
+        "--expect-role".into(),
+        "build".into(),
+        "--expect-template".into(),
+        "first".into(),
+        "--expect-task-id".into(),
+        "task".into(),
     ]);
     let (code, _, stderr) = run_recover(&release);
     assert_eq!(code, 0, "{stderr}");
@@ -1030,4 +1033,258 @@ fn public_recovery_respects_json_pin_and_runs_explicit_fallback_through_policy()
                     .unwrap()
                     .contains(&json!("launch-changed")))
     );
+}
+
+fn devin_remainder_evidence(binding: &str, freshness: &str, observed_at: Option<&str>) -> String {
+    json!({
+        "schema_version":"v1",
+        "provider":"devin",
+        "profile":"default",
+        "account":{"binding":binding,"last_observed":"acct-primary"},
+        "source":{"kind":"fixture","name":"devin-context"},
+        "observed_at":observed_at.map(str::to_string).unwrap_or_else(sum_route::remainder::current_time),
+        "freshness":freshness,
+        "outcome":"complete",
+        "windows":[{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"remaining","field":"remaining","state":"defined","amount":80.0,"reset_at":"2999-03-09T00:00:00Z"}]}]
+    })
+    .to_string()
+}
+
+fn assessed_devin(evidence: &str) -> sum_route::remainder::AllowanceAssessment {
+    let path = lab_file(evidence);
+    let set = sum_route::remainder::read_file(&path);
+    sum_route::remainder::assess(
+        &set,
+        "devin",
+        None,
+        "build",
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+fn quota_attempt_with_pool(pool: &str, reset: &str) -> Value {
+    json!({
+        "assignment_id":"assignment-1",
+        "template":"first",
+        "outcome":"confirmed-native-quota-refusal",
+        "evidence_source":"native-provider-refusal",
+        "observed_at":"2026-12-03T01:59:00Z",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":"confirmed-none",
+        "writer_settled":true,
+        "external_actions_rechecked":true,
+        "pool_keys":[pool],
+        "reset_at":reset
+    })
+}
+
+#[test]
+fn public_recovery_account_allowlist_requires_verified_fresh_binding() {
+    for (binding, freshness, stale, expected_code) in [
+        ("verified", "fresh", false, 0),
+        ("unknown", "fresh", false, 4),
+        ("historical", "fresh", false, 4),
+        ("verified", "stale", false, 4),
+        ("verified", "fresh", true, 4),
+    ] {
+        let lab = SelectorLab::new();
+        let observed = stale.then_some("2020-01-01T00:00:00Z");
+        let evidence = devin_remainder_evidence(binding, freshness, observed);
+        let assessment = assessed_devin(&evidence);
+        let account = assessment
+            .account_identity
+            .clone()
+            .expect("account identity");
+        let evidence_path = lab.root.join("remainder-account.json");
+        fs::write(&evidence_path, evidence).unwrap();
+        let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
+        let mut input_value: Value =
+            serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+        input_value["authority"] = json!({"allowed_accounts":[account]});
+        fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+        let (code, decision, stderr) = recover_with_extra(
+            &lab,
+            &input_path,
+            &["--remainder-file", evidence_path.to_str().unwrap()],
+        );
+        assert_eq!(
+            code, expected_code,
+            "{binding}/{freshness}/{stale}: {stderr}; {decision}"
+        );
+        if expected_code == 0 {
+            assert_eq!(decision["permission_boundary"]["account_preserved"], true);
+        } else {
+            assert_ne!(decision["permission_boundary"]["account_preserved"], true);
+        }
+    }
+}
+
+#[test]
+fn public_recovery_fallback_none_does_not_wait_on_prohibited_cooldown_candidates() {
+    let lab = SelectorLab::new();
+    let policy = lab.write_policy();
+    let mut policy_value: Value =
+        serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+    policy_value["roles"]["build"]["fallback"] = json!("none");
+    fs::write(&policy, serde_json::to_string(&policy_value).unwrap()).unwrap();
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    let assessment = assessed_devin(&evidence);
+    let pool = assessment.pool_keys.first().expect("pool key").clone();
+    let evidence_path = lab.root.join("remainder-cooldown.json");
+    fs::write(&evidence_path, evidence).unwrap();
+    let input = lab.recovery_input(json!([quota_attempt_with_pool(
+        &pool,
+        "2026-12-03T03:00:00Z"
+    )]));
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &["--remainder-file", evidence_path.to_str().unwrap()],
+    );
+    assert_eq!(code, 4, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "blocked");
+    assert_eq!(decision["wait_candidates"], json!([]));
+}
+
+#[test]
+fn public_recovery_without_coordination_store_never_allows_reserved_release() {
+    let lab = SelectorLab::new();
+    let mut attempt = prelaunch_attempt();
+    attempt["reservation_id"] = json!("rsv-unverified");
+    attempt["reservation_state"] = json!("reserved");
+    attempt["unused_reservation_confirmed"] = json!(true);
+    let input = lab.recovery_input(json!([attempt]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(decision["reservation_action"], "reconcile-required");
+    assert_ne!(decision["reservation_action"], "release-allowed");
+}
+
+#[test]
+fn reserved_release_requires_complete_identity_assertions() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "release-identity-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let coordination = root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    for missing in [
+        Vec::<(&str, &str)>::new(),
+        vec![("--expect-assignment-id", "assignment-1")],
+        vec![
+            ("--expect-assignment-id", "assignment-1"),
+            ("--expect-role", "build"),
+        ],
+    ] {
+        let mut release = admission_args(&coordination, "release");
+        release.extend([
+            "--reservation-id".into(),
+            "rsv-missing".into(),
+            "--expect-state".into(),
+            "reserved".into(),
+        ]);
+        release.extend(
+            missing
+                .into_iter()
+                .flat_map(|(key, value)| [key.to_string(), value.to_string()]),
+        );
+        let (code, _, _) = run_recover(&release);
+        assert_eq!(code, 2);
+    }
+}
+
+fn settled_partial_attempt(assignment: &str, observed: &str) -> Value {
+    json!({
+        "assignment_id":assignment,
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":observed,
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":"partial-work",
+        "writer_settled":true,
+        "external_actions_rechecked":true,
+        "candidate_head":"0123456789abcdef",
+        "checkpoint_ref":"checkpoint-1"
+    })
+}
+
+#[test]
+fn public_recovery_carries_valid_partial_handoff_across_intervening_prelaunch_failure() {
+    let lab = SelectorLab::new();
+    let mut prelaunch = prelaunch_attempt();
+    prelaunch["assignment_id"] = json!("assignment-2");
+    prelaunch["observed_at"] = json!("2026-12-03T01:59:30Z");
+    let input = lab.recovery_input(json!([
+        settled_partial_attempt("assignment-1", "2026-12-03T01:58:00Z"),
+        prelaunch
+    ]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["selected_template"], "second");
+    assert_eq!(decision["handoff"]["source_assignment_id"], "assignment-1");
+    assert_eq!(decision["handoff"]["checkpoint_ref"], "checkpoint-1");
+    assert_eq!(
+        decision["handoff"]["preserved_candidate_head"],
+        "0123456789abcdef"
+    );
+}
+
+#[test]
+fn public_recovery_partial_work_erasure_requires_reconciliation_and_blank_checkpoint_is_null() {
+    let lab = SelectorLab::new();
+    let mut erased = prelaunch_attempt();
+    erased["observed_at"] = json!("2026-12-03T01:59:30Z");
+    let input = lab.recovery_input(json!([
+        settled_partial_attempt("assignment-1", "2026-12-03T01:58:00Z"),
+        erased
+    ]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "reconcile-required");
+    assert_eq!(
+        decision["reconciliation_assignment_ids"],
+        json!(["assignment-1"])
+    );
+
+    let mut invalid = settled_partial_attempt("assignment-1", "2026-12-03T01:58:00Z");
+    invalid["checkpoint_ref"] = json!("   ");
+    let input = lab.recovery_input(json!([invalid]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(decision["handoff"]["checkpoint_ref"], Value::Null);
+    assert_eq!(
+        decision["reconciliation_assignment_ids"],
+        json!(["assignment-1"])
+    );
+}
+
+#[test]
+fn public_recovery_fixed_named_pin_respects_shared_pool_cooldown() {
+    let lab = SelectorLab::new();
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    let assessment = assessed_devin(&evidence);
+    let pool = assessment.pool_keys.first().expect("pool key").clone();
+    let evidence_path = lab.root.join("remainder-fixed-cooldown.json");
+    fs::write(&evidence_path, evidence).unwrap();
+    let mut quota = quota_attempt_with_pool(&pool, "2026-12-03T03:00:00Z");
+    quota["template"] = json!("second");
+    let input = lab.recovery_input(json!([quota]));
+    let helpers = lab.root.join("helpers-fixed.json");
+    fs::write(&helpers, r#"{"build":{"template":"first"}}"#).unwrap();
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-file",
+            evidence_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 3, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "wait");
+    assert_eq!(decision["wait_until"], "2026-12-03T03:00:00Z");
 }

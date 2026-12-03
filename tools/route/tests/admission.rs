@@ -307,6 +307,14 @@ fn separate_process_reserve_race_and_canonical_checkout_collision_are_excluded()
         id,
         "--expect-state".into(),
         "reserved".into(),
+        "--expect-assignment-id".into(),
+        "first".into(),
+        "--expect-role".into(),
+        "build".into(),
+        "--expect-template".into(),
+        "template".into(),
+        "--expect-task-id".into(),
+        "task".into(),
     ];
     assert_eq!(run(&release).0, 0);
     let mut children = Vec::new();
@@ -679,6 +687,14 @@ fn release_requires_exact_releasable_expected_state() {
         id.into(),
         "--expect-state".into(),
         "reserved".into(),
+        "--expect-assignment-id".into(),
+        "expect".into(),
+        "--expect-role".into(),
+        "build".into(),
+        "--expect-template".into(),
+        "template".into(),
+        "--expect-task-id".into(),
+        "task".into(),
     ];
     assert_eq!(run(&correct).0, 0);
 }

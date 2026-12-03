@@ -239,6 +239,7 @@ A fixed argv-only helper pin remains argv-only.
 Recovery never invents a template name for it, and fallback from any pin is limited to templates explicitly listed in the recovery record's `pin.authorized_fallbacks`.
 
 With `--coordination-dir`, recovery uses a strictly read-only admission-store lookup and replaces self-attested reservation states only when reservation, assignment, role, template, and available task identity match.
+When an attempt carries a live or potentially releasable reservation identity, omitting `--coordination-dir` cannot produce `release-allowed`; the decision requires reconciliation instead.
 A missing or uninitialized store is reported without creating the coordination directory, `reservations/`, or `lock`.
 The command otherwise remains read-only: it does not inspect terminals, read provider credentials, launch a replacement, write checkpoints, or mutate reservation files.
 A launcher applies any resulting reservation transition through the explicit `release` or `reconcile` subcommand after performing the reconciliation required by [Resume](../skills/sum-resume/SKILL.md).
@@ -310,7 +311,7 @@ Without pool keys the failure excludes only the demonstrated route and never fab
 For each otherwise authorized timed candidate, recovery first takes the latest applicable future cooldown on that candidate and then chooses the earliest of those per-candidate unblock times as the outer `wait_until`; `wait_candidates` records the supporting template, pools, and unblock time.
 Elapsed time alone never settles an ambiguous launch, a reservation, a checkpoint, a worker, or an externally visible action.
 
-A pin can recover only to the pin itself or to templates named in its explicit `fallback_templates` list.
+A pin can recover only to the pin itself or to templates named in its explicit `authorized_fallbacks` list.
 Recovery enforces the authority exactly when standing account bindings, permission profiles, or contexts are present: a replacement outside that authorized set, or one with unknown identity, is ineligible.
 A `paid` spend route is eligible only when `paid_authorization` is `standing`.
 Recovery never authorizes a different account, a more permissive permission profile, a paid route, a merge, or a deployment merely because quota was refused.
@@ -327,7 +328,8 @@ Automatic launchers may coordinate concurrent admissions with the reservation su
 ```sh
 sum-route reserve --coordination-dir "$PRIVATE/reservations" --task-id TASK --assignment-id ATTEMPT --role build --template TEMPLATE --pool-key POOL [--pool-key POOL ...] --policy-revision REV --template-revision REV --total-limit 4 --repository owner/repo --repository-limit 1 --pool-limit 1 --checkout "$WORKTREE" --checkout-limit 1
 sum-route commit --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --policy-revision REV --template-revision REV
-sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --expect-state reserved|released
+sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --expect-state reserved --expect-assignment-id ATTEMPT --expect-role build --expect-template TEMPLATE [--expect-task-id TASK]
+sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --expect-state released
 sum-route reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence live|settled|failed|uncertain
 sum-route reservations --coordination-dir "$PRIVATE/reservations"
 ```

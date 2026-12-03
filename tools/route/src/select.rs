@@ -260,7 +260,19 @@ pub fn decide_filtered(
         return decision.refuse(&["machine-unverified"]);
     }
     if let Some(pin) = &request.pin {
-        return pinned(request, inputs, Source::UserPin, pin, None, recovery_filter);
+        let helper_argv = inputs
+            .helpers
+            .and_then(|helpers| helpers.get(&request.role))
+            .filter(|entry| entry.template.as_deref() == Some(pin.as_str()))
+            .and_then(|entry| entry.argv.as_deref());
+        return pinned(
+            request,
+            inputs,
+            Source::UserPin,
+            pin,
+            helper_argv,
+            recovery_filter,
+        );
     }
     if let Some(helpers) = inputs.helpers {
         let Some(entry) = helpers.get(&request.role) else {
@@ -411,6 +423,12 @@ fn pinned(
     }
     decision.template = Some(name.to_string());
     problems.extend(fixed_authority_problems(request, &facts, recovery_filter));
+    problems.extend(fixed_recovery_problems(
+        inputs,
+        &facts,
+        &request.role,
+        recovery_filter,
+    ));
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-template-unavailable".into());
@@ -447,6 +465,12 @@ fn argv_pin(
         .push(format!("argv@{}", digest::short(&facts.template_revision)));
     let mut problems = launch_problems(&facts);
     problems.extend(fixed_authority_problems(request, &facts, recovery_filter));
+    problems.extend(fixed_recovery_problems(
+        inputs,
+        &facts,
+        &request.role,
+        recovery_filter,
+    ));
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-argv-unavailable".into());
@@ -458,6 +482,76 @@ fn argv_pin(
         .reasons
         .extend(["helpers-pin".into(), "argv".into()]);
     decision
+}
+
+fn fixed_allowance_assessment<'a>(
+    inputs: &Inputs<'a>,
+    facts: &LaunchFacts,
+    role: &str,
+) -> Option<AllowanceAssessment> {
+    let evidence = inputs.remainder?;
+    let mut env_keys: Vec<String> = facts.env_keys.clone();
+    for (key, value) in &facts.env_overrides {
+        if value.is_none() && !env_keys.contains(key) {
+            env_keys.push(key.clone());
+        }
+    }
+    let profile = facts.credential_profile.as_deref();
+    let context = remainder::collection_context_id(
+        &facts.harness,
+        profile.unwrap_or("default"),
+        &facts.env_overrides,
+    );
+    let empty = remainder::EvidenceSet::default();
+    let evidence = if remainder::credential_paths_absolute(&facts.harness, &facts.env_overrides) {
+        evidence
+    } else {
+        &empty
+    };
+    Some(remainder::assess_for_launch(
+        evidence,
+        &facts.harness,
+        None,
+        role,
+        &BTreeSet::new(),
+        (&env_keys, profile, Some(context.as_str())),
+    ))
+}
+
+fn fixed_recovery_problems(
+    inputs: &Inputs,
+    facts: &LaunchFacts,
+    role: &str,
+    filter: Option<&SelectionFilter>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(filter) = filter else {
+        return problems;
+    };
+    let fixed_allowance = fixed_allowance_assessment(inputs, facts, role);
+    let pools: BTreeSet<&str> = fixed_allowance
+        .as_ref()
+        .map(|assessment| {
+            assessment
+                .pool_keys
+                .iter()
+                .map(String::as_str)
+                .chain(assessment.pool_key.as_deref())
+                .collect()
+        })
+        .unwrap_or_default();
+    for cooldown in &filter.pool_cooldowns {
+        let shared = cooldown
+            .pool_keys
+            .iter()
+            .any(|key| pools.contains(key.as_str()));
+        if shared && !cooldown.usable_timing {
+            problems.push("shared-pool-exhausted-no-reset".into());
+        } else if shared && cooldown.wait_until.is_some() {
+            problems.push("route-backoff-or-reset-pending".into());
+        }
+    }
+    problems
 }
 
 fn fixed_authority_problems(
@@ -793,13 +887,26 @@ fn by_policy(
                     }
                 }
                 if !authority.allowed_accounts.is_empty() {
-                    match allowance_assessment
-                        .as_ref()
-                        .and_then(|assessment| assessment.account_identity.as_ref())
-                    {
-                        Some(account) if authority.allowed_accounts.contains(account) => {}
-                        Some(_) => reasons.push("account-identity-changed".into()),
-                        None => reasons.push("account-identity-unknown".into()),
+                    match allowance_assessment.as_ref() {
+                        Some(assessment)
+                            if assessment.account_identity.as_ref().is_some_and(|account| {
+                                authority.allowed_accounts.contains(account)
+                            }) && assessment.account_binding == "verified"
+                                && matches!(
+                                    assessment.status,
+                                    AllowanceStatus::Fresh | AllowanceStatus::Partial
+                                ) => {}
+                        Some(assessment)
+                            if assessment.account_identity.as_ref().is_some_and(|account| {
+                                authority.allowed_accounts.contains(account)
+                            }) =>
+                        {
+                            reasons.push("account-identity-not-fresh-verified".into());
+                        }
+                        Some(assessment) if assessment.account_identity.is_some() => {
+                            reasons.push("account-identity-changed".into());
+                        }
+                        _ => reasons.push("account-identity-unknown".into()),
                     }
                 }
                 if !authority.paid_allowed && spend_route == SpendRoute::Paid {

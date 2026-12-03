@@ -25,19 +25,26 @@ The public recovery CLI coverage includes these facts:
 - `repeated_assignment_observations_fold_into_one_retry_budget_entry` proves repeated evidence for one assignment cannot consume the finite retry budget twice.
 - `dispatchable_quota_label_contradicted_by_native_receipt_requires_reconciliation` proves a quota label cannot override contradictory native delivery evidence.
 - `recovery_input_requires_attempts_rejects_fifo_and_oversize` proves required schema arrays, nonblocking regular-file validation, and the documented 1 MiB input cap.
+- `recovery_release_decision_composes_with_explicit_admission_release_and_single_writer` composes inspected recovery, read-only store verification, identity-asserted locked release, duplicate-checkout rejection, and replacement admission.
+- `public_recovery_account_allowlist_requires_verified_fresh_binding` covers verified-fresh acceptance plus unknown, historical, and stale account evidence failing closed.
+- `public_recovery_carries_valid_partial_handoff_across_intervening_prelaunch_failure` and `public_recovery_partial_work_erasure_requires_reconciliation_and_blank_checkpoint_is_null` cover partial-work handoff preservation, erasure reconciliation, exact assignment pointers, and blank checkpoint suppression.
+- `public_recovery_fallback_none_does_not_wait_on_prohibited_cooldown_candidates` covers policy-prohibited fallback candidates excluded from wait.
+- `public_recovery_fixed_named_pin_respects_shared_pool_cooldown` covers allowance-aware cooldown enforcement for a fixed named pin.
+- `public_recovery_without_coordination_store_never_allows_reserved_release` and `reserved_release_requires_complete_identity_assertions` cover store-verified release recommendations and required release identity.
 
 Existing `tools/route/tests/admission.rs` independently proves reservation persistence, revision-checked commit, explicit reconcile, atomic expected-state release, canonical checkout collision exclusion, and restart-shaped rereading.
-The release command now also accepts assignment, role, template, and task identity assertions under the same admission lock.
+The release command accepts assignment, role, template, and task identity assertions under the same admission lock, and the locked `reserved` recovery release requires assignment, role, and template identity.
 Recovery lookup of `--coordination-dir` is read-only and never initializes a missing store.
 
 Some legacy pure-evaluator contract tests remain in `tools/route/tests/recovery.rs` while the public command never dispatches from flattened route attestations.
 They test internal conservation rules only and are not evidence that the public CLI accepts self-attested routes.
-One older admission composition test is temporarily marked ignored pending conversion to the inspected CLI path; no passing live or public recovery claim rests on it.
+The recovery/admission composition test runs by default through the inspected CLI, read-only coordination lookup, identity-asserted locked release, duplicate-checkout rejection, and replacement reservation.
+No `tools/route` test is ignored.
 
 ## CLI contract evidence
 
 A representative synthetic inspected input with `first` definitively failing before launch produces `action: "select"`, `selected_template: "second"`, a complete embedded `launch_decision`, and `route-rejected-in-attempt-chain` on the failed candidate.
-Authority account comparisons use redacted supported account identity rather than the binding-status word.
+Authority account comparisons require a verified fresh effective account binding whose redacted supported account identity matches the allowlist.
 A selection with a boundary violation is filtered before ranking rather than reported after authorization.
 This is deterministic policy evidence only; it does not prove a native provider refused quota or that a real worker launched.
 

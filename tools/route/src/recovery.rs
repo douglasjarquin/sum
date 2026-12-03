@@ -277,6 +277,8 @@ pub struct HandoffEvidence {
     #[serde(default)]
     pub previous_assignment_id: Option<String>,
     #[serde(default)]
+    pub source_assignment_id: Option<String>,
+    #[serde(default)]
     pub checkpoint_ref: Option<String>,
     #[serde(default)]
     pub preserved_candidate_head: Option<String>,
@@ -316,6 +318,9 @@ pub struct RecoveryDecision {
     pub checkpoint_required: bool,
     pub writer_reconciliation_required: bool,
     pub external_action_recheck_required: bool,
+    /// Exact assignments whose unresolved evidence requires reconciliation.
+    #[serde(default)]
+    pub reconciliation_assignment_ids: Vec<String>,
     #[serde(default)]
     pub replacement_reason: Option<String>,
     #[serde(default)]
@@ -496,12 +501,38 @@ fn boundary(input: &RecoveryInput, selected: Option<&Route>) -> PermissionBounda
     }
 }
 
+fn valid_partial_handoff(attempt: &Attempt) -> bool {
+    attempt.worktree_changes == WorktreeChanges::PartialWork
+        && attempt.writer_settled
+        && attempt.external_actions_rechecked
+        && attempt
+            .candidate_head
+            .as_deref()
+            .is_some_and(valid_commitish)
+        && attempt
+            .checkpoint_ref
+            .as_deref()
+            .is_some_and(|reference| !reference.trim().is_empty())
+}
+
+fn valid_partial_handoff_source(attempts: &[Attempt]) -> Option<&Attempt> {
+    attempts
+        .iter()
+        .rev()
+        .find(|attempt| valid_partial_handoff(attempt))
+}
+
+fn handoff_source(attempts: &[Attempt]) -> Option<&Attempt> {
+    valid_partial_handoff_source(attempts).or_else(|| attempts.last())
+}
+
 fn base_decision(
     input: &RecoveryInput,
     attempts: &[Attempt],
     action: RecoveryAction,
 ) -> RecoveryDecision {
     let latest = attempts.last();
+    let handoff_source = handoff_source(attempts);
     RecoveryDecision {
         schema: OUTPUT_SCHEMA.into(),
         role: input.role.clone(),
@@ -525,13 +556,24 @@ fn base_decision(
         checkpoint_required: false,
         writer_reconciliation_required: false,
         external_action_recheck_required: false,
+        reconciliation_assignment_ids: Vec::new(),
         replacement_reason: None,
-        preserved_candidate_head: latest.and_then(|attempt| attempt.candidate_head.clone()),
+        preserved_candidate_head: handoff_source.and_then(|attempt| attempt.candidate_head.clone()),
         permission_boundary: boundary(input, None),
         handoff: HandoffEvidence {
-            previous_assignment_id: latest.map(|attempt| attempt.assignment_id.clone()),
-            checkpoint_ref: latest.and_then(|attempt| attempt.checkpoint_ref.clone()),
-            preserved_candidate_head: latest.and_then(|attempt| attempt.candidate_head.clone()),
+            previous_assignment_id: handoff_source.map(|attempt| attempt.assignment_id.clone()),
+            source_assignment_id: valid_partial_handoff_source(attempts)
+                .map(|attempt| attempt.assignment_id.clone()),
+            checkpoint_ref: handoff_source.and_then(|attempt| {
+                attempt
+                    .checkpoint_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reference| !reference.is_empty())
+                    .map(str::to_string)
+            }),
+            preserved_candidate_head: handoff_source
+                .and_then(|attempt| attempt.candidate_head.clone()),
         },
         launch_decision: None,
     }
@@ -564,17 +606,128 @@ fn add_exclusion(
     }
 }
 
-fn resolution_verified(attempt: &Attempt) -> bool {
+fn resolution_verified(attempt: &Attempt, previous: &Attempt) -> bool {
     attempt
         .reconciliation_receipt
         .as_ref()
         .is_some_and(|receipt| {
-            receipt.assignment_id == attempt.assignment_id
-                && matches!(
+            if receipt.assignment_id != attempt.assignment_id
+                || !matches!(
                     receipt.disposition.as_str(),
                     "verified" | "verified-resolved" | "resolved" | "reconciled"
                 )
+            {
+                return false;
+            }
+            // When the receipt identifies the state it resolves, require that
+            // binding to be exact. Receipts without these bindings are not proof
+            // for replacing unresolved evidence.
+            let extension = |names: &[&str]| {
+                names.iter().find_map(|name| {
+                    receipt
+                        .extensions
+                        .get(*name)
+                        .and_then(|value| value.as_str())
+                })
+            };
+            let outcome_bound = extension(&["prior_outcome", "resolved_outcome", "outcome"])
+                .is_some_and(|outcome| outcome == outcome_name(previous.outcome));
+            let observed = extension(&["prior_observed_at", "resolved_observed_at", "observed_at"]);
+            let time_bound = match (&previous.observed_at, observed) {
+                (Some(previous), Some(observed)) => previous == observed,
+                _ => false,
+            };
+            outcome_bound && time_bound
         })
+}
+
+fn outcome_name(outcome: AttemptOutcome) -> &'static str {
+    match outcome {
+        AttemptOutcome::DefinitivePreLaunchFailure => "definitive-pre-launch-failure",
+        AttemptOutcome::ConfirmedNativeQuotaRefusal => "confirmed-native-quota-refusal",
+        AttemptOutcome::UnavailableMeter => "unavailable-meter",
+        AttemptOutcome::AuthOrTrustProblem => "auth-or-trust-problem",
+        AttemptOutcome::AmbiguousLaunch => "ambiguous-launch",
+        AttemptOutcome::SettledWorkerFailure => "settled-worker-failure",
+    }
+}
+
+fn delivery_proven(attempt: &Attempt) -> bool {
+    let receipt = attempt.launch_receipt.as_ref();
+    evidence_bool(receipt, true) == EvidenceBool::True
+        && evidence_bool(receipt, false) == EvidenceBool::True
+}
+
+fn unresolved_evidence(attempt: &Attempt) -> bool {
+    if attempt.outcome == AttemptOutcome::AmbiguousLaunch
+        || matches!(
+            attempt.reservation_state,
+            Some(ReservationState::Active | ReservationState::Uncertain)
+        )
+    {
+        return true;
+    }
+    if matches!(attempt.reservation_state, Some(ReservationState::Reserved)) {
+        if attempt.outcome == AttemptOutcome::DefinitivePreLaunchFailure {
+            return !attempt.unused_reservation_confirmed;
+        }
+        return true;
+    }
+    if attempt.worktree_changes == WorktreeChanges::PartialWork {
+        return true;
+    }
+    if matches!(
+        attempt.outcome,
+        AttemptOutcome::ConfirmedNativeQuotaRefusal | AttemptOutcome::SettledWorkerFailure
+    ) {
+        return !delivery_proven(attempt)
+            || !attempt.writer_settled
+            || !attempt.external_actions_rechecked;
+    }
+    if matches!(
+        attempt.outcome,
+        AttemptOutcome::AuthOrTrustProblem | AttemptOutcome::UnavailableMeter
+    ) {
+        return delivery_proven(attempt)
+            && (!attempt.writer_settled || !attempt.external_actions_rechecked);
+    }
+    false
+}
+
+fn distinct_assignment_unresolved(attempt: &Attempt) -> bool {
+    if attempt.outcome == AttemptOutcome::AmbiguousLaunch
+        || matches!(
+            attempt.reservation_state,
+            Some(ReservationState::Active | ReservationState::Uncertain)
+        )
+    {
+        return true;
+    }
+    if attempt.outcome == AttemptOutcome::DefinitivePreLaunchFailure
+        && matches!(attempt.reservation_state, Some(ReservationState::Reserved))
+        && !attempt.unused_reservation_confirmed
+    {
+        return true;
+    }
+    attempt.outcome != AttemptOutcome::DefinitivePreLaunchFailure
+        && delivery_proven(attempt)
+        && (!attempt.writer_settled || !attempt.external_actions_rechecked)
+}
+
+fn mark_reconciliation(decision: &mut RecoveryDecision, assignment_id: &str) {
+    if !decision
+        .reconciliation_assignment_ids
+        .iter()
+        .any(|id| id == assignment_id)
+    {
+        decision
+            .reconciliation_assignment_ids
+            .push(assignment_id.to_string());
+    }
+}
+
+fn attempt_time(attempt: &Attempt) -> Option<(i64, u32)> {
+    attempt.observed_at.as_deref().and_then(parse_time_precise)
 }
 
 fn fold_attempts(input: &RecoveryInput) -> Result<Vec<Attempt>, String> {
@@ -588,25 +741,51 @@ fn fold_attempts(input: &RecoveryInput) -> Result<Vec<Attempt>, String> {
             if previous.reservation_id != attempt.reservation_id {
                 return Err("attempt-reservation-identity-changed".into());
             }
-            let live_contradiction = (matches!(
-                previous.reservation_state,
-                Some(ReservationState::Active | ReservationState::Uncertain)
-            ) || previous.outcome == AttemptOutcome::AmbiguousLaunch)
-                && attempt.outcome == AttemptOutcome::DefinitivePreLaunchFailure
-                && !resolution_verified(attempt);
-            if live_contradiction {
-                return Err("attempt-observation-contradicts-live-reservation".into());
+            let regression = match (attempt_time(previous), attempt_time(attempt)) {
+                (Some(previous_time), Some(current_time)) => current_time < previous_time,
+                _ => false,
+            };
+            if regression && (unresolved_evidence(previous) || unresolved_evidence(attempt)) {
+                return Err("attempt-observation-regresses-unresolved-history".into());
+            }
+            if attempt != previous
+                && unresolved_evidence(previous)
+                && !resolution_verified(attempt, previous)
+            {
+                return Err("attempt-observation-contradicts-unresolved-history".into());
+            }
+            // Equal-time repeated observations are exact duplicates only when
+            // their material state agrees; otherwise the newer row cannot erase
+            // unresolved evidence.
+            if attempt_time(previous) == attempt_time(attempt)
+                && unresolved_evidence(previous)
+                && attempt.outcome != previous.outcome
+                && !resolution_verified(attempt, previous)
+            {
+                return Err("attempt-observation-contradicts-unresolved-history".into());
             }
         }
         if !folded.contains_key(&attempt.assignment_id) {
             order.push(attempt.assignment_id.clone());
         }
-        folded.insert(attempt.assignment_id.clone(), attempt.clone());
+        let replace = match (
+            folded.get(&attempt.assignment_id).and_then(attempt_time),
+            attempt_time(attempt),
+        ) {
+            (Some(previous_time), Some(current_time)) => current_time >= previous_time,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if replace {
+            folded.insert(attempt.assignment_id.clone(), attempt.clone());
+        }
     }
-    Ok(order
+    let mut attempts: Vec<Attempt> = order
         .into_iter()
         .filter_map(|id| folded.get(&id).cloned())
-        .collect())
+        .collect();
+    attempts.sort_by_key(|attempt| attempt_time(attempt).unwrap_or((i64::MIN, u32::MAX)));
+    Ok(attempts)
 }
 
 fn worktree_state(attempt: &Attempt) -> WorktreeChanges {
@@ -758,22 +937,47 @@ pub fn preflight(
         decision.blockers.push("no-attempt-outcome".into());
         return Ok((attempts, Some(decision)));
     }
+    // A partial-work fact cannot be erased by a later clean-worktree claim for
+    // the same assignment unless the exact prior state was reconciled.
+    let mut partial_by_assignment: BTreeMap<&str, &Attempt> = BTreeMap::new();
+    for attempt in &input.attempts {
+        if let Some(previous) =
+            partial_by_assignment.insert(attempt.assignment_id.as_str(), attempt)
+            && previous.worktree_changes == WorktreeChanges::PartialWork
+            && attempt.worktree_changes != WorktreeChanges::PartialWork
+            && !resolution_verified(attempt, previous)
+        {
+            let mut decision =
+                base_decision(input, &input.attempts, RecoveryAction::ReconcileRequired);
+            decision
+                .blockers
+                .push("partial-work-erased-without-reconciliation".into());
+            decision.writer_reconciliation_required = true;
+            decision.reservation_action = ReservationAction::ReconcileRequired;
+            mark_reconciliation(&mut decision, &previous.assignment_id);
+            return Ok((input.attempts.clone(), Some(decision)));
+        }
+    }
     let attempts = fold_attempts(input)?;
 
-    // No possibly-live earlier attempt may be hidden by a later row.
-    if attempts.iter().any(|attempt| {
-        attempt.outcome == AttemptOutcome::AmbiguousLaunch
-            || matches!(
-                attempt.reservation_state,
-                Some(ReservationState::Active | ReservationState::Uncertain)
-            )
-    }) {
+    // No possibly-live or unresolved earlier assignment may be hidden by a
+    // later row. The decision names the actual assignments needing inspection,
+    // not merely the latest assignment in first-seen order.
+    let unresolved: Vec<&Attempt> = attempts
+        .iter()
+        .take(attempts.len().saturating_sub(1))
+        .filter(|attempt| distinct_assignment_unresolved(attempt))
+        .collect();
+    if !unresolved.is_empty() {
         let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
         decision
             .blockers
             .push("unresolved-launch-or-admission-record-requires-reconciliation".into());
         decision.writer_reconciliation_required = true;
         decision.reservation_action = ReservationAction::ReconcileRequired;
+        for attempt in unresolved {
+            mark_reconciliation(&mut decision, &attempt.assignment_id);
+        }
         return Ok((attempts, Some(decision)));
     }
 
@@ -794,6 +998,7 @@ pub fn preflight(
                 decision
                     .blockers
                     .push("post-launch-writer-state-unreconciled".into());
+                mark_reconciliation(&mut decision, &attempt.assignment_id);
                 decision.writer_reconciliation_required = true;
                 decision.reservation_action = ReservationAction::ReconcileRequired;
                 return Ok((attempts, Some(decision)));
@@ -804,6 +1009,7 @@ pub fn preflight(
                 decision
                     .blockers
                     .push("externally-visible-actions-unrechecked".into());
+                mark_reconciliation(&mut decision, &attempt.assignment_id);
                 decision.external_action_recheck_required = true;
                 decision.reservation_action = ReservationAction::ReconcileRequired;
                 return Ok((attempts, Some(decision)));
@@ -814,6 +1020,7 @@ pub fn preflight(
                 decision
                     .blockers
                     .push("reservation-not-reconciled-released".into());
+                mark_reconciliation(&mut decision, &attempt.assignment_id);
                 decision.reservation_action = ReservationAction::ReconcileRequired;
                 return Ok((attempts, Some(decision)));
             }
@@ -870,6 +1077,7 @@ pub fn preflight(
         if let Some(reason) = missing {
             let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
             decision.blockers.push(reason.into());
+            mark_reconciliation(&mut decision, &latest.assignment_id);
             decision.checkpoint_required = reason == "partial-work-checkpoint-ref-required";
             decision.writer_reconciliation_required =
                 reason == "previous-writer-not-proven-settled";
@@ -894,6 +1102,46 @@ pub fn preflight(
                 .blockers
                 .push("externally-visible-actions-unrechecked".into());
             decision.external_action_recheck_required = true;
+            return Ok((attempts, Some(decision)));
+        }
+    }
+
+    for attempt in &attempts {
+        if attempt.worktree_changes != WorktreeChanges::PartialWork {
+            continue;
+        }
+        let missing = if !attempt.writer_settled {
+            Some("previous-writer-not-proven-settled")
+        } else if attempt
+            .candidate_head
+            .as_deref()
+            .is_none_or(|head| !valid_commitish(head))
+        {
+            Some("partial-work-candidate-head-required")
+        } else if attempt
+            .checkpoint_ref
+            .as_deref()
+            .is_none_or(|reference| reference.trim().is_empty())
+        {
+            Some("partial-work-checkpoint-ref-required")
+        } else if !attempt.external_actions_rechecked {
+            Some("externally-visible-actions-unrechecked")
+        } else {
+            None
+        };
+        if let Some(reason) = missing {
+            let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+            decision.blockers.push(reason.into());
+            mark_reconciliation(&mut decision, &attempt.assignment_id);
+            decision.checkpoint_required = reason == "partial-work-checkpoint-ref-required";
+            decision.writer_reconciliation_required =
+                reason == "previous-writer-not-proven-settled";
+            decision.external_action_recheck_required =
+                reason == "externally-visible-actions-unrechecked";
+            decision.reservation_action = ReservationAction::ReconcileRequired;
+            if reason == "partial-work-checkpoint-ref-required" {
+                decision.handoff.checkpoint_ref = None;
+            }
             return Ok((attempts, Some(decision)));
         }
     }
@@ -925,6 +1173,18 @@ pub fn preflight(
     }
 
     Ok((attempts, None))
+}
+
+/// Final reconciliation decision when recovery cannot inspect the admission
+/// store for a reservation that may still be live or releasable.
+pub fn reservation_store_unverified(input: &RecoveryInput) -> RecoveryDecision {
+    let attempts = input.attempts.clone();
+    let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+    decision
+        .blockers
+        .push("reservation-store-verification-required".into());
+    decision.reservation_action = ReservationAction::ReconcileRequired;
+    decision
 }
 
 /// Final reconciliation decision for an admission record whose locked identity
@@ -1029,7 +1289,7 @@ fn finish_flattened(
     let latest = attempts.last().expect("nonempty attempts");
     let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, 0));
     let failed = rejected_templates(&input.attempts);
-    let cooldowns = pool_cooldowns(input, &attempts);
+    let cooldowns = pool_cooldowns(input, &input.attempts);
 
     let mut pin_allowed: Option<BTreeSet<String>> = None;
     if let Some(pin) = &input.pin {
