@@ -13,6 +13,7 @@ Malformed non-table text, blank-line-separated trailing rows, unbordered rows, m
 Migration failures leave the original bytes unchanged, and current-schema read failures preserve the note for recovery rather than dropping valid rows silently.
 Never place a twelve-cell row under a four-column header or leave a four-cell row under the twelve-column header.
 Legacy four-column cells do not use the current twelve-column escape convention.
+Legacy header, separator, and data cells use ordinary Markdown horizontal padding: remove all leading and trailing spaces and tabs before interpreting each cell.
 When reading them, unescape only the legacy Markdown pipe escape (`\|` as `|`) and preserve other backslash-containing text byte-for-byte, then re-encode the recovered values with the current cell encoding in the migrated table.
 Preserve each legacy row's question, answer/source, disposition, and application evidence in its corresponding new columns, assign stable unused decision IDs in existing row order, and only then record deferral fields.
 Absence of deferral fields in such a migrated row means no recorded deferral, not corruption.
@@ -35,8 +36,8 @@ A deferral is recorded in the same row as the decision it concerns:
 - `Deferral occurrence` is a positive integer beginning at `1` for the first active dated deferral.
 - `Presentation state` is exactly `none`, `pending`, `presented`, or `uncertain`.
 - `Presentation evidence` names the ordinary Resume/pass output or durable artifact that confirmed or conflicts with presentation, with each semicolon-separated entry qualified by its occurrence (for example `O1 presented: pass-2026-03-09`).
-  Within a locator, render a literal backslash as `\\` and a literal semicolon as `\;` before applying ordinary table-cell encoding, so artifact paths containing those characters remain lossless.
-  Evidence entries are parsed structurally as occurrence, state, and locator values; whitespace immediately after the colon is entry formatting rather than part of the locator, and reconciliation rewrites parsed entries rather than matching one canonicalized string.
+  Within a locator, render a literal backslash as `\\`, a literal semicolon as `\;`, a leading or trailing space as `\s`, and a leading or trailing tab as `\t` before applying ordinary table-cell encoding, so artifact paths containing those characters or meaningful boundary whitespace remain lossless.
+  Evidence entries are parsed structurally as occurrence, state, and locator values; unescaped whitespace immediately after the colon or at either end of a serialized entry is entry formatting rather than part of the locator, and reconciliation rewrites parsed entries rather than matching one canonicalized string.
 
 The occurrence identity is the decision ID plus the occurrence integer.
 Changing the revisit date or timezone creates a newly eligible occurrence: increment the integer and reset presentation state to `pending`.
@@ -96,6 +97,9 @@ Uncertainty is a state to reconcile, not proof of exactly-once delivery.
 
 Presentation evidence is intentionally ordinary evidence such as a Resume/pass record or transcript path.
 A `presented` state suppresses a due occurrence only when its evidence includes a non-empty entry qualified to that same occurrence; blank or older-occurrence evidence requires reconciliation instead of silent suppression.
+`presented` and `absent` entries qualified to the same occurrence and locator are conflicting evidence.
+When that conflict exists, the evaluator must not treat the `presented` entry as clean confirmation; it must surface a visible `conflicting-evidence` reconciliation item instead of an ordinary duplicate reminder and preserve both entries.
+Entries for distinct locators or occurrences do not conflict with each other, and an ordinary `uncertain` attempt followed by `presented` for the same locator is the expected confirmation history.
 No acknowledgement protocol is required or implied.
 
 ## Authority boundary

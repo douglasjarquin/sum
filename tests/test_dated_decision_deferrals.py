@@ -107,6 +107,10 @@ def unescape_legacy_cell(value):
     return value.replace("\\|", "|")
 
 
+def strip_legacy_table_padding(value):
+    return value.strip(" \t")
+
+
 def strip_table_padding(value):
     if value.startswith(" "):
         value = value[1:]
@@ -143,8 +147,30 @@ def split_table_line(line):
     return [unescape_cell(part) for part in split_table_cells(line)]
 
 
+def split_legacy_table_cells(line):
+    parts = []
+    cell = []
+    index = 0
+    text = line.strip()
+    while index < len(text):
+        if text[index] == "\\" and index + 1 < len(text) and text[index + 1] == "|":
+            cell.append("\\|")
+            index += 2
+        elif text[index] == "|":
+            parts.append("".join(cell))
+            cell = []
+            index += 1
+        else:
+            cell.append(text[index])
+            index += 1
+    parts.append("".join(cell))
+    if len(parts) < 3 or parts[0].strip() or parts[-1].strip():
+        raise ValueError("decision row is corrupt or unreadable")
+    return [strip_legacy_table_padding(part) for part in parts[1:-1]]
+
+
 def split_legacy_table_line(line):
-    return [unescape_legacy_cell(part) for part in split_table_cells(line)]
+    return [unescape_legacy_cell(part) for part in split_legacy_table_cells(line)]
 
 
 def render_table_row(values):
@@ -205,10 +231,19 @@ def scan_decisions_table(markdown):
             stripped = lines[header_index].strip()
             if not stripped.startswith("|"):
                 continue
-            header = tuple(split_table_line(lines[header_index]))
+            current_header = tuple(split_table_line(lines[header_index]))
+            legacy_header = tuple(split_legacy_table_line(lines[header_index]))
             if header_index + 1 >= section_end:
                 raise ValueError("decision table is corrupt or unreadable")
-            delimiter = split_table_line(lines[header_index + 1])
+            if current_header == CURRENT_HEADER:
+                header = current_header
+                delimiter = split_table_line(lines[header_index + 1])
+            elif legacy_header == LEGACY_HEADER:
+                header = legacy_header
+                delimiter = split_legacy_table_line(lines[header_index + 1])
+            else:
+                header = current_header
+                delimiter = split_table_line(lines[header_index + 1])
             if len(delimiter) != len(header) or any(not re.fullmatch(r":?-{3,}:?", cell) for cell in delimiter):
                 raise ValueError("decision table is corrupt or unreadable")
             row_start = header_index + 2
@@ -278,11 +313,16 @@ def parse_decisions(markdown):
 
 
 def escape_evidence_locator(locator):
-    return str(locator).replace("\\", "\\\\").replace(";", "\\;")
+    escaped = str(locator).replace("\\", "\\\\").replace(";", "\\;")
+    return re.sub(
+        r"^[ \t]+|[ \t]+$",
+        lambda match: "".join("\\s" if char == " " else "\\t" for char in match.group(0)),
+        escaped,
+    )
 
 
 def unescape_evidence_locator(value):
-    escapes = {"\\": "\\", ";": ";"}
+    escapes = {"\\": "\\", ";": ";", "s": " ", "t": "\t"}
     recovered = []
     index = 0
     while index < len(value):
@@ -354,6 +394,12 @@ def occurrence_evidence(decision, state):
         locator for occurrence, entry_state, locator in evidence_entries(decision)
         if occurrence == decision.occurrence and entry_state == state and locator
     ]
+
+
+def has_conflicting_presentation_evidence(decision):
+    presented = set(occurrence_evidence(decision, "presented"))
+    absent = set(occurrence_evidence(decision, "absent"))
+    return bool(presented & absent)
 
 
 def append_evidence(existing, entry):
@@ -474,6 +520,8 @@ def evaluate(decisions, instant):
         elif decision.presentation == "presented":
             if not occurrence_evidence(decision, "presented"):
                 result["attention"].append((decision, ["unconfirmed-current-presentation"]))
+            elif has_conflicting_presentation_evidence(decision):
+                result["attention"].append((decision, ["conflicting-evidence"]))
         elif decision.presentation == "uncertain":
             result["uncertain"].append(decision)
     return result
@@ -565,8 +613,31 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         for instant in (at(2026, 3, 9, 6), at(2026, 3, 10, 4), at(2026, 3, 11, 4)):
             repeated = evaluate([reloaded], instant)
             self.assertEqual(repeated["reminders"], [])
+            self.assertEqual(repeated["attention"], [])
             self.assertEqual(repeated["pending_inventory"], [reloaded])
             self.assertEqual(repeated["deferred"], [])
+
+    def test_conflicting_evidence_surfaces_reconciliation_without_duplicate_or_loss(self):
+        conflicted = replace(
+            self.decision(),
+            presentation="presented",
+            evidence="O1 presented: same-pass; O1 absent: same-pass",
+        )
+        reloaded = parse_decisions(render_decisions_note([conflicted]))[0]
+        result = evaluate([reloaded], at(2026, 3, 9, 5))
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["attention"], [(reloaded, ["conflicting-evidence"])])
+        self.assertEqual(reloaded.evidence, "O1 presented: same-pass; O1 absent: same-pass")
+
+    def test_distinct_presentation_attempts_do_not_conflict_and_still_suppress_duplicate(self):
+        distinct = replace(
+            self.decision(),
+            presentation="presented",
+            evidence="O1 absent: pass-1; O1 presented: pass-2",
+        )
+        result = evaluate([distinct], at(2026, 3, 9, 5))
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(result["attention"], [])
 
     def test_interrupted_presentation_reconciles_without_duplicate_after_persisted_reload(self):
         decision = self.decision()
@@ -699,6 +770,26 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(occurrence_evidence(absent, "absent"), [locator])
         self.assertEqual(occurrence_evidence(absent, "uncertain"), [])
         self.assertEqual(parse_decisions(render_decisions_note([absent]))[0], absent)
+
+    def test_boundary_whitespace_locator_round_trips_and_reconciles_losslessly(self):
+        for locator in ("pass transcript.txt ", " pass transcript.txt", "\tpass transcript.txt\t"):
+            with self.subTest(locator=locator):
+                prepared = begin_presentation(self.decision(), locator)
+                persisted = render_decisions_note([prepared])
+                with tempfile.TemporaryDirectory() as directory:
+                    note_path = Path(directory) / "task.md"
+                    note_path.write_text(persisted)
+                    reloaded = parse_decisions(note_path.read_text())[0]
+                self.assertEqual(occurrence_evidence(reloaded, "uncertain"), [locator])
+
+                direct = confirm_presentation(reloaded, locator)
+                self.assertEqual(direct.presentation, "presented")
+                self.assertEqual(occurrence_evidence(direct, "presented"), [locator])
+
+                recovered = reconcile_uncertain(reloaded, {locator: "visible"})
+                self.assertEqual(recovered.presentation, "presented")
+                self.assertEqual(occurrence_evidence(recovered, "presented"), [locator])
+                self.assertEqual(parse_decisions(render_decisions_note([recovered]))[0], recovered)
 
     def test_redating_creates_new_occurrence_and_renewed_eligibility(self):
         old = confirmed(self.decision(), "first pass")
@@ -934,6 +1025,38 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertEqual(result["pending_inventory"], [reopened[1]])
         self.assertEqual(result["attention"], [])
 
+    def test_legacy_markdown_padding_is_removed_from_headers_separators_and_rows(self):
+        original = "\n".join([
+            "# Task", "", "## Decisions", "",
+            "|  Question\t |\t Actual answer and source  |  Open / answered / applied\t | \tApplication evidence  |",
+            "|   ---   | \t---\t |   ---   |     ---     |",
+            "|   Ship migration?   |   user: yes, ship it   |   answered    |      |",
+            "", "## Remaining work", "", "Continue.", "",
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "task.md"
+            path.write_text(original)
+            migrated = migrate_note_file(path)
+            self.assertEqual(path.read_text(), migrated)
+
+        decisions = parse_decisions(migrated)
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].question, "Ship migration?")
+        self.assertEqual(decisions[0].answer, "user: yes, ship it")
+        self.assertEqual(decisions[0].disposition, "answered")
+        self.assertEqual(decisions[0].application, "")
+        self.assertEqual(defects(decisions[0]), [])
+        self.assertEqual(evaluate(decisions, at(2026, 3, 20, 4))["application_work"], decisions)
+
+    def test_legacy_double_backslash_before_escaped_pipe_preserves_one_literal_backslash(self):
+        row = "| Preserve \\\\| literally? | user: yes | answered |  |"
+        original = self.legacy_note([row])
+        migrated = migrate_decisions_table(original)
+        decisions = parse_decisions(migrated)
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0].question, "Preserve \\| literally?")
+        self.assertEqual(parse_decisions(render_decisions_note(decisions)), decisions)
+
     def test_failed_legacy_migration_leaves_the_original_note_unchanged(self):
         original = self.legacy_note(["| broken row |"])
         with tempfile.TemporaryDirectory() as directory:
@@ -1052,6 +1175,9 @@ class DatedDecisionDeferralTest(unittest.TestCase):
         self.assertIn("Before emitting that visible reminder", contract)
         self.assertIn("records `uncertain` with an occurrence-keyed attempt and evidence locator", contract)
         self.assertIn("reconcile the named output or artifact before retrying", contract)
+        self.assertIn("ordinary Markdown horizontal padding", contract)
+        self.assertIn("leading or trailing space as `\\s`", contract)
+        self.assertIn("`conflicting-evidence` reconciliation item", contract)
         for forbidden in ("reminder service", "acknowledgement protocol", "notification queue", "database", "watcher", "cron entry", "timer"):
             self.assertIn(forbidden, contract)
         acceptance = self.read("docs/ACCEPTANCE.md")
