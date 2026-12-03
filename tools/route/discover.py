@@ -158,12 +158,102 @@ def strict_float(raw):
     return value
 
 
+U64_MAX = (1 << 64) - 1
+I32_MIN = -(1 << 31)
+I32_MAX = (1 << 31) - 1
+
+
+def significand_step(value, digit):
+    if value > (U64_MAX - digit) // 10:
+        return None
+    return value * 10 + digit
+
+
+def serde_json_number_parts(raw):
+    """Return serde_json's non-float-roundtrip significand and decimal exponent."""
+    index = 1 if raw.startswith("-") else 0
+    significand = int(raw[index])
+    index += 1
+    exponent = 0
+    if significand != 0:
+        while index < len(raw) and raw[index].isdigit():
+            digit = ord(raw[index]) - ord("0")
+            stepped = significand_step(significand, digit)
+            if stepped is None:
+                while index < len(raw) and raw[index].isdigit():
+                    exponent += 1
+                    index += 1
+                break
+            significand = stepped
+            index += 1
+    if index < len(raw) and raw[index] == ".":
+        index += 1
+        fractional_exponent = 0
+        while index < len(raw) and raw[index].isdigit():
+            digit = ord(raw[index]) - ord("0")
+            stepped = significand_step(significand, digit)
+            if stepped is None:
+                while index < len(raw) and raw[index].isdigit():
+                    index += 1
+                break
+            significand = stepped
+            fractional_exponent -= 1
+            index += 1
+        exponent += fractional_exponent
+    if index < len(raw) and raw[index] in "eE":
+        index += 1
+        positive_exponent = True
+        if raw[index] in "+-":
+            positive_exponent = raw[index] == "+"
+            index += 1
+        explicit = 0
+        overflowed = False
+        while index < len(raw) and raw[index].isdigit():
+            digit = ord(raw[index]) - ord("0")
+            if not overflowed:
+                if explicit > (I32_MAX - digit) // 10:
+                    overflowed = True
+                else:
+                    explicit = explicit * 10 + digit
+            index += 1
+        if overflowed:
+            if significand != 0 and positive_exponent:
+                raise ValueError("JSON number out of range")
+            return 0, 0
+        if positive_exponent:
+            exponent = min(I32_MAX, exponent + explicit)
+        else:
+            exponent = max(I32_MIN, exponent - explicit)
+    return significand, exponent
+
+
+def serde_json_f64_finite(significand, exponent):
+    converted = float(significand)
+    while True:
+        magnitude = abs(exponent)
+        if magnitude < 309:
+            power = float(f"1e{magnitude}")
+            if exponent >= 0:
+                converted *= power
+                if math.isinf(converted):
+                    return False
+            else:
+                converted /= power
+            return math.isfinite(converted)
+        if converted == 0.0:
+            return True
+        if exponent >= 0:
+            return False
+        converted /= 1e308
+        exponent += 308
+
+
 def reject_non_finite_f64(raw):
     try:
-        converted = float(raw)
-    except OverflowError as error:
+        significand, exponent = serde_json_number_parts(raw)
+    except (IndexError, ValueError) as error:
         raise ValueError("JSON number out of range") from error
-    if not math.isfinite(converted):
+    if not serde_json_f64_finite(significand, exponent):
         raise ValueError("JSON number out of range")
 
 
@@ -1048,6 +1138,20 @@ def valid_launch_facts(launch, template=None, allow_missing=False):
     return True
 
 
+def valid_selected_launch_facts(launch, template=None):
+    if not valid_launch_facts(launch, template):
+        return False
+    if launch.get("executable_source") == "missing":
+        return False
+    if not absolute_path_string(launch.get("executable")):
+        return False
+    if not absolute_path_string(launch.get("launch_executable")):
+        return False
+    if launch.get("harness") == "codex" and launch.get("no_daemon") is not True:
+        return False
+    return True
+
+
 def valid_candidate(value):
     return (
         type(value) is dict
@@ -1199,9 +1303,8 @@ def fixed_argv_shape(argv_pin):
         return {"program": argv_pin[0], "wrapper": None, "env_keys": [], "search_path": None}
     if not executable_file(argv_pin[0]):
         return None
-    try:
-        wrapper = os.path.realpath(argv_pin[0], strict=True)
-    except OSError:
+    wrapper = canonical_executable(argv_pin[0])
+    if wrapper is None:
         return None
     if os.path.basename(wrapper) != "env":
         return None
@@ -1307,7 +1410,10 @@ def fixed_argv_receipt_matches(output, configured, allow_missing=False):
         return False
     if argv_executable != shape["program"]:
         return False
-    if not valid_launch_facts(launch, "argv", allow_missing=allow_missing):
+    if allow_missing:
+        if not valid_launch_facts(launch, "argv", allow_missing=True):
+            return False
+    elif not valid_selected_launch_facts(launch, "argv"):
         return False
     if launch.get("executable_spec") != argv_executable:
         return False
@@ -1433,14 +1539,14 @@ def valid_decision_output(command, argv, output, exit_code):
     if named_template and fixed_argv:
         return False
     if named_template:
-        return valid_launch_facts(launch, output["template"])
+        return valid_selected_launch_facts(launch, output["template"])
     if not fixed_argv:
         return False
     if output.get("source") != "helpers-pin" or output.get("requested_pin") is not None:
         return False
     if not nonempty_string(output.get("argv_executable")) or not valid_digest_string(output.get("argv_digest")):
         return False
-    if not valid_launch_facts(launch, "argv"):
+    if not valid_selected_launch_facts(launch, "argv"):
         return False
     if launch.get("executable_spec") != output["argv_executable"]:
         return False

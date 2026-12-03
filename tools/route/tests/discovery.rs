@@ -3765,3 +3765,336 @@ fn fixed_argv_case_alias_executables_use_platform_canonicalization() {
         );
     }
 }
+
+#[test]
+fn finite_f64_boundary_matches_serde_for_real_and_replayed_inputs() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let cases = [
+        ("1.7976931348623157e308", true),
+        ("-1.7976931348623157e308", true),
+        ("1.7976931348623158e308", false),
+        ("17976931348623158e292", false),
+        ("-1.7976931348623158e308", false),
+        ("1e400", false),
+    ];
+    let helpers = lab.root.join("helpers-finite-boundary.json");
+    let helpers_arg = helpers.to_string_lossy().into_owned();
+
+    for command in ["select", "explain"] {
+        for (lexeme, valid) in cases {
+            fs::write(
+                &helpers,
+                format!(r#"{{"dev":{{"template":"worker"}},"sibling":{lexeme}}}"#),
+            )
+            .unwrap();
+            let mut args = vec![
+                command,
+                "--role",
+                "dev",
+                "--templates-dir",
+                &templates_arg,
+                "--helpers",
+                &helpers_arg,
+            ];
+            if command == "explain" {
+                args.push("--json");
+            }
+            let output = lab.invoke_output(&args);
+            let expected = if valid { Some(0) } else { Some(2) };
+            assert_eq!(
+                output.status.code(),
+                expected,
+                "real {command} {lexeme}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                result["state"],
+                if valid { "completed" } else { "failed" },
+                "real {command} {lexeme}: {result}"
+            );
+        }
+    }
+
+    let mut policy_selection: Value =
+        serde_json::from_str(&strict_decision_json("dev", "selected")).unwrap();
+    policy_selection["source"] = "policy".into();
+    policy_selection["requested_pin"] = Value::Null;
+    let mut policy_refusal: Value =
+        serde_json::from_str(&strict_decision_json("dev", "no-eligible-route")).unwrap();
+    policy_refusal["source"] = "policy".into();
+    policy_refusal["requested_pin"] = Value::Null;
+    policy_refusal["reasons"] = serde_json::json!(["policy-quality-floor"]);
+
+    for command in ["select", "explain"] {
+        for (lexeme, valid) in cases {
+            fs::write(
+                &helpers,
+                format!(r#"{{"dev":{{"auto":true}},"sibling":{lexeme}}}"#),
+            )
+            .unwrap();
+            for (receipt, exit_code, expected_state) in [
+                (&policy_selection, 0, "completed"),
+                (&policy_refusal, 3, "no-eligible"),
+            ] {
+                let result = invoke_decision_receipt(
+                    &lab,
+                    command,
+                    &receipt.to_string(),
+                    exit_code,
+                    Some(&helpers),
+                );
+                assert_eq!(
+                    result["state"],
+                    if valid {
+                        expected_state
+                    } else {
+                        "malformed-output"
+                    },
+                    "replay {command} exit {exit_code} {lexeme}: {result}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_codex_receipts_require_no_daemon_and_complete_launch_identity() {
+    for command in ["select", "explain"] {
+        let lab = Lab::new();
+        lab.install_real_binary();
+        let templates = install_selecting_template(&lab);
+        let templates_arg = templates.to_string_lossy().into_owned();
+        let mut args = vec![
+            command,
+            "--role",
+            "dev",
+            "--pin",
+            "worker",
+            "--templates-dir",
+            &templates_arg,
+        ];
+        if command == "explain" {
+            args.push("--json");
+        }
+        let output = lab.invoke_output(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "genuine named {command}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let selected = result["output"].clone();
+        assert_eq!(selected["launch"]["harness"], "codex");
+        assert_eq!(selected["launch"]["no_daemon"], true);
+
+        let replay = |receipt: &Value, exit_code: i32, args: &[&str]| {
+            install_branching_script(&lab, &[(command, receipt.to_string(), exit_code)]);
+            let output = lab.invoke_output(args);
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        assert_eq!(
+            replay(&selected, 0, &args)["state"],
+            "completed",
+            "named control {command}"
+        );
+
+        let mut no_daemon = selected.clone();
+        no_daemon["launch"]["no_daemon"] = false.into();
+        assert_eq!(
+            replay(&no_daemon, 0, &args)["state"],
+            "malformed-output",
+            "named no-daemon mutation {command}"
+        );
+        let mut missing_executable = selected.clone();
+        missing_executable["launch"]["executable"] = Value::Null;
+        assert_eq!(
+            replay(&missing_executable, 0, &args)["state"],
+            "malformed-output",
+            "named executable mutation {command}"
+        );
+        let mut missing_launch_executable = selected.clone();
+        missing_launch_executable["launch"]["launch_executable"] = Value::Null;
+        assert_eq!(
+            replay(&missing_launch_executable, 0, &args)["state"],
+            "malformed-output",
+            "named launch executable mutation {command}"
+        );
+        let mut missing_source = selected.clone();
+        missing_source["launch"]["executable_source"] = "missing".into();
+        assert_eq!(
+            replay(&missing_source, 0, &args)["state"],
+            "malformed-output",
+            "named executable-source mutation {command}"
+        );
+
+        fs::write(
+            templates.join("daemon.md"),
+            format!(
+                "---\ndescription: test\ncommand: '{}' '--model' 'x' '-s' 'read-only' '-a' 'never'\nsubmit: enter\n---\nbody\n",
+                templates.parent().unwrap().join("bin/codex").display()
+            ),
+        )
+        .unwrap();
+        lab.install_real_binary();
+        let mut refusal_args = vec![
+            command,
+            "--role",
+            "dev",
+            "--pin",
+            "daemon",
+            "--templates-dir",
+            &templates_arg,
+        ];
+        if command == "explain" {
+            refusal_args.push("--json");
+        }
+        let output = lab.invoke_output(&refusal_args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "genuine refusal {command}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "no-eligible", "{command}: {result}");
+        assert_eq!(result["output"]["launch"]["no_daemon"], false);
+        assert!(
+            result["output"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "codex-missing-no-daemon"),
+            "{command}: {result}"
+        );
+
+        lab.install_real_binary();
+        let codex = templates.parent().unwrap().join("bin/codex");
+        let helpers = lab.root.join("helpers-codex-selected.json");
+        fs::write(
+            &helpers,
+            serde_json::json!({"review": {"argv": [codex.to_string_lossy(), "--no-daemon"]}})
+                .to_string(),
+        )
+        .unwrap();
+        let helpers_arg = helpers.to_string_lossy().into_owned();
+        let mut fixed_args = vec![command, "--role", "review", "--helpers", &helpers_arg];
+        if command == "explain" {
+            fixed_args.push("--json");
+        }
+        let output = lab.invoke_output(&fixed_args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "genuine fixed {command}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let fixed_selected = result["output"].clone();
+        assert_eq!(fixed_selected["launch"]["harness"], "codex");
+        assert_eq!(fixed_selected["launch"]["no_daemon"], true);
+        assert_eq!(
+            replay(&fixed_selected, 0, &fixed_args)["state"],
+            "completed",
+            "fixed control {command}"
+        );
+        let mut fixed_no_daemon = fixed_selected.clone();
+        fixed_no_daemon["launch"]["no_daemon"] = false.into();
+        assert_eq!(
+            replay(&fixed_no_daemon, 0, &fixed_args)["state"],
+            "malformed-output",
+            "fixed no-daemon mutation {command}"
+        );
+    }
+}
+
+#[test]
+fn fixed_argv_case_alias_env_wrapper_uses_platform_canonicalization() {
+    for command in ["select", "explain"] {
+        let lab = Lab::new();
+        lab.install_real_binary();
+        let templates = install_selecting_template(&lab);
+        let codex = templates.parent().unwrap().join("bin/codex");
+        let wrapper_dir = lab.root.join("WrapperBin");
+        fs::create_dir_all(&wrapper_dir).unwrap();
+        let wrapper = wrapper_dir.join("env");
+        fs::write(&wrapper, "#!/bin/sh\nexec /usr/bin/env \"$@\"\n").unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let alias_dir = lab.root.join("wrapperbin");
+        if !alias_dir.exists()
+            || fs::canonicalize(&alias_dir).ok() != fs::canonicalize(&wrapper_dir).ok()
+        {
+            return;
+        }
+        let configured_wrapper = alias_dir.join("env");
+        let canonical_wrapper = fs::canonicalize(&wrapper)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let helpers = lab.root.join("helpers-case-alias-wrapper.json");
+        let templates_arg = templates.to_string_lossy().into_owned();
+        let helpers_arg = helpers.to_string_lossy().into_owned();
+        let invoke = |command: &str| {
+            let mut args = vec![
+                command,
+                "--role",
+                "dev",
+                "--templates-dir",
+                &templates_arg,
+                "--helpers",
+                &helpers_arg,
+            ];
+            if command == "explain" {
+                args.push("--json");
+            }
+            lab.invoke_output(&args)
+        };
+
+        for (extra_arg, expected_code, expected_state) in [
+            (Some("--no-daemon"), 0, "completed"),
+            (None, 3, "no-eligible"),
+        ] {
+            let mut argv = vec![
+                configured_wrapper.to_string_lossy().into_owned(),
+                "SUM_ROUTE_TEST=1".to_string(),
+                codex.to_string_lossy().into_owned(),
+            ];
+            if let Some(extra) = extra_arg {
+                argv.push(extra.to_string());
+            }
+            fs::write(
+                &helpers,
+                serde_json::json!({"dev": {"argv": argv}}).to_string(),
+            )
+            .unwrap();
+            let output = invoke(command);
+            assert_eq!(
+                output.status.code(),
+                Some(expected_code),
+                "{command} extra {extra_arg:?}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["state"], expected_state, "{command}: {result}");
+            assert_eq!(
+                result["output"]["launch"]["env_wrapper"], canonical_wrapper,
+                "{command}: {result}"
+            );
+            if expected_code == 3 {
+                assert_eq!(result["output"]["launch"]["no_daemon"], false);
+                assert!(
+                    result["output"]["reasons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|reason| reason == "codex-missing-no-daemon"),
+                    "{command}: {result}"
+                );
+            }
+        }
+    }
+}
