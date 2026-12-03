@@ -36,8 +36,12 @@ options:
   --prefer-template T  prefer an already eligible template as a tie-breaker only
   --prefer-machine M   prefer already eligible candidates restricted to M as a tie-breaker only
   --machine NAME       verified local hostname the launch will run on; remote names are refused
-  --project NAME       target project, for project-restricted candidates
+  --project NAME       target project/repository, for project-restricted candidates
   --context NAME       launch context, for example work or factory
+  --task-id ID         bounded task identity for exact task-grant matching
+  --operation NAME     bounded operation for exact task-grant/operation matching
+  --require-technical-boundary B
+                        require enforcement boundary B, for example read-only-fs (repeatable)
   --require CAP        required capability (repeatable)
   --min-quality N      quality floor for this assignment
   --templates-dir DIR  HC template directory (default: herdr-core config templates)
@@ -85,6 +89,7 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
         json: false,
     };
     let mut require = BTreeSet::new();
+    let mut technical_boundaries = BTreeSet::new();
     let mut end_of_options = false;
     while let Some(flag) = it.next() {
         if end_of_options {
@@ -119,6 +124,11 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
             "--machine" => args.request.machine = Some(value("--machine")?),
             "--project" => args.request.project = Some(value("--project")?),
             "--context" => args.request.context = Some(value("--context")?),
+            "--task-id" => args.request.task_id = Some(value("--task-id")?),
+            "--operation" => args.request.operation = Some(value("--operation")?),
+            "--require-technical-boundary" => {
+                technical_boundaries.insert(value("--require-technical-boundary")?);
+            }
             "--require" => {
                 require.insert(value("--require")?);
             }
@@ -142,6 +152,7 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
         }
     }
     args.request.require = require;
+    args.request.technical_boundaries = technical_boundaries;
     match args.command.as_str() {
         "inspect" if args.template.is_none() => Err("inspect needs a template name".into()),
         "explain" | "select" if args.request.role.is_empty() => Err("--role is required".into()),
@@ -167,7 +178,13 @@ fn local_machine() -> Option<String> {
     None
 }
 
-fn run(args: Args) -> Result<ExitCode, String> {
+fn run(mut args: Args) -> Result<ExitCode, String> {
+    if args.request.now_unix.is_none() {
+        args.request.now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+    }
     let templates_dir = args
         .templates_dir
         .clone()

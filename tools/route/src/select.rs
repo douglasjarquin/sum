@@ -14,7 +14,7 @@ use crate::policy::{
     SavedResetSpend, SpendAuthorization, SpendEnforcement, UnknownQuota,
 };
 use crate::remainder::{self, AllowanceAssessment, AllowanceStatus, EvidenceSet};
-use crate::template::{self, LaunchFacts};
+use crate::template::{self, LaunchFacts, PermissionPosture};
 
 pub const DECISION_SCHEMA: &str = "sum-route-decision-v1";
 
@@ -25,6 +25,14 @@ pub struct Request {
     pub machine: Option<String>,
     pub project: Option<String>,
     pub context: Option<String>,
+    /// Bounded task identity used only for exact task-grant matching.
+    pub task_id: Option<String>,
+    /// Bounded operation used only for exact task-grant/operation-scope matching.
+    pub operation: Option<String>,
+    /// Explicit technical enforcement requirements such as `read-only-fs`.
+    pub technical_boundaries: BTreeSet<String>,
+    /// Unix seconds used to evaluate task-grant expiry; callers normally supply now.
+    pub now_unix: Option<u64>,
     pub require: BTreeSet<String>,
     pub min_quality: Option<u32>,
     /// The user's current explicit template choice.
@@ -67,6 +75,51 @@ pub enum Source {
     None,
 }
 
+/// Pre-ranking eligibility state. Missing evidence is distinct from a concrete denial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Eligibility {
+    Eligible,
+    Ineligible,
+    MissingEvidence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthorizationSource {
+    UserPin,
+    HelpersPin,
+    StandingPolicy,
+    TaskGrant,
+    None,
+}
+
+/// Non-secret task scope echoed back for audit. Optional fields are absent when
+/// they were outside the authorizing grant or standing profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskScope {
+    pub task_id: Option<String>,
+    pub role: String,
+    pub project: Option<String>,
+    pub operation: Option<String>,
+    pub expires_at: Option<u64>,
+}
+
+/// Non-secret authorization evidence for a candidate or selected launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizationAssessment {
+    pub source: AuthorizationSource,
+    pub policy_revision: Option<String>,
+    pub template_revision: Option<String>,
+    pub launch_digest: Option<String>,
+    pub permission_config_digest: Option<String>,
+    pub permission_posture: PermissionPosture,
+    /// Presence only: local account/credential references are deliberately redacted.
+    pub account_context_redacted: bool,
+    #[serde(default)]
+    pub task_scope: Option<TaskScope>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     pub schema: String,
@@ -86,6 +139,10 @@ pub struct Decision {
     pub context: Option<String>,
     pub require: BTreeSet<String>,
     pub min_quality: Option<u32>,
+    pub task_id: Option<String>,
+    pub operation: Option<String>,
+    #[serde(default)]
+    pub technical_boundaries: BTreeSet<String>,
     /// Caller-supplied preference hints considered only after eligibility filtering.
     #[serde(default)]
     pub prefer_template: Option<String>,
@@ -100,6 +157,9 @@ pub struct Decision {
     pub policy_revision: Option<String>,
     pub facts_revision: Option<String>,
     pub launch: Option<LaunchFacts>,
+    /// Authorization evidence for the selected route, when one was selected.
+    #[serde(default)]
+    pub authorization: Option<AuthorizationAssessment>,
     pub candidates: Vec<CandidateResult>,
 }
 
@@ -108,6 +168,10 @@ pub struct CandidateResult {
     pub template: String,
     pub preference: usize,
     pub eligible: bool,
+    #[serde(default = "default_eligibility")]
+    pub eligibility: Eligibility,
+    #[serde(default)]
+    pub authorization: Option<AuthorizationAssessment>,
     pub quota: Quota,
     #[serde(default)]
     pub allowance: Option<AllowanceAssessment>,
@@ -139,6 +203,10 @@ pub enum SpendRoute {
     None,
 }
 
+fn default_eligibility() -> Eligibility {
+    Eligibility::Ineligible
+}
+
 impl Decision {
     fn new(request: &Request, inputs: &Inputs, source: Source) -> Self {
         Decision {
@@ -156,6 +224,9 @@ impl Decision {
             context: request.context.clone(),
             require: request.require.clone(),
             min_quality: request.min_quality,
+            task_id: request.task_id.clone(),
+            operation: request.operation.clone(),
+            technical_boundaries: request.technical_boundaries.clone(),
             prefer_template: request.prefer_template.clone(),
             prefer_machine: request.prefer_machine.clone(),
             effective_require: request.require.clone(),
@@ -164,6 +235,7 @@ impl Decision {
             policy_revision: inputs.policy.as_ref().map(|(_, rev)| rev.clone()),
             facts_revision: inputs.facts.as_ref().map(|(_, rev)| rev.clone()),
             launch: None,
+            authorization: None,
             candidates: Vec::new(),
         }
     }
@@ -253,22 +325,25 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
             continue;
         };
         if let Ok(facts) = &launch {
-            let approved = &candidate.approved;
-            let approved_launch = facts
-                .executable
-                .as_ref()
-                .is_some_and(|executable| *executable == approved.executable)
-                && facts.env_wrapper == approved.env_wrapper
-                && facts.permission == approved.permission
-                && approved.launch_digest == facts.launch_digest;
+            let approved_launch = approved_launch(candidate, facts);
             let capabilities = required
                 .iter()
                 .all(|capability| candidate.capabilities.contains(*capability))
                 && candidate.quality >= floor;
+            let grants = task_grants(policy, request);
+            let (grant, grant_reasons) =
+                task_grant_assessment(&grants, name, candidate, facts, request);
+            let grant_authorized = grants.is_empty() || grant.is_some();
             let unrestricted = restricted(&candidate.machines, &request.machine, "machine")
                 .is_none()
                 && restricted(&candidate.projects, &request.project, "project").is_none()
-                && restricted(&candidate.contexts, &request.context, "context").is_none();
+                && restricted(&candidate.contexts, &request.context, "context").is_none()
+                && operation_restriction(&candidate.operations, &request.operation).is_none()
+                && grant_reasons.is_empty()
+                && request
+                    .technical_boundaries
+                    .iter()
+                    .all(|boundary| boundary_problem(facts, boundary).is_none());
             let observed = inputs
                 .facts
                 .as_ref()
@@ -292,6 +367,7 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
                 && approved_launch
                 && capabilities
                 && unrestricted
+                && grant_authorized
                 && concurrency
                 && !foreign_provider
             {
@@ -304,6 +380,214 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
         launches,
         live_templates,
     })
+}
+
+fn authorization(
+    source: AuthorizationSource,
+    policy_revision: Option<String>,
+    facts: &LaunchFacts,
+    account_context: Option<&String>,
+    request: &Request,
+    grant: Option<&crate::policy::TaskGrant>,
+) -> AuthorizationAssessment {
+    AuthorizationAssessment {
+        source,
+        policy_revision,
+        template_revision: Some(facts.template_revision.clone()),
+        launch_digest: Some(facts.launch_digest.clone()),
+        permission_config_digest: facts.permission_config_digest.clone(),
+        permission_posture: facts.permission_posture,
+        account_context_redacted: account_context.is_some(),
+        task_scope: grant
+            .map(|grant| TaskScope {
+                task_id: Some(grant.task_id.clone()),
+                role: grant.role.clone(),
+                project: grant.project.clone(),
+                operation: Some(grant.operation.clone()),
+                expires_at: grant.expires_at,
+            })
+            .or_else(|| {
+                (request.task_id.is_some() || request.operation.is_some()).then(|| TaskScope {
+                    task_id: request.task_id.clone(),
+                    role: request.role.clone(),
+                    project: request.project.clone(),
+                    operation: request.operation.clone(),
+                    expires_at: None,
+                })
+            }),
+    }
+}
+
+fn boundary_problem(facts: &LaunchFacts, boundary: &str) -> Option<&'static str> {
+    match boundary {
+        "read-only-fs" => {
+            let parts: BTreeSet<&str> = facts.effective_permission.split(',').collect();
+            let read_only = parts.iter().any(|part| {
+                *part == "sandbox=read-only" || *part == "config:sandbox_mode=read-only"
+            });
+            if facts.harness == "codex" && read_only {
+                if facts.permission_posture == PermissionPosture::Unknown {
+                    Some("technical-boundary-unknown:read-only-fs")
+                } else {
+                    None
+                }
+            } else if facts.harness == "codex"
+                && facts.permission_posture == PermissionPosture::Unknown
+            {
+                Some("technical-boundary-unknown:read-only-fs")
+            } else {
+                Some("technical-boundary-unsupported:read-only-fs")
+            }
+        }
+        _ => Some("technical-boundary-unsupported"),
+    }
+}
+
+fn eligibility_state(reasons: &[String], permission_evidence_missing: bool) -> Eligibility {
+    const MISSING: &[&str] = &[
+        "machine-unknown",
+        "project-unknown",
+        "context-unknown",
+        "operation-unknown",
+        "concurrency-unknown",
+        "task-grant-expiry-unknown",
+        "permission-posture-unknown",
+        "permission-config-unreadable",
+    ];
+    if reasons.is_empty() {
+        Eligibility::Eligible
+    } else if reasons.iter().all(|reason| {
+        MISSING.contains(&reason.as_str())
+            || reason.starts_with("technical-boundary-unknown:")
+            || (permission_evidence_missing && reason == "permission-unverifiable")
+    }) {
+        Eligibility::MissingEvidence
+    } else {
+        Eligibility::Ineligible
+    }
+}
+
+fn approved_launch(candidate: &crate::policy::Candidate, facts: &LaunchFacts) -> bool {
+    let approved = &candidate.approved;
+    facts
+        .executable
+        .as_ref()
+        .is_some_and(|executable| *executable == approved.executable)
+        && facts.env_wrapper == approved.env_wrapper
+        && facts.permission == approved.permission
+        && facts.effective_permission
+            == *approved
+                .effective_permission
+                .as_ref()
+                .unwrap_or(&approved.permission)
+        && facts.permission_config_digest == approved.permission_config_digest
+        && approved
+            .permission_posture
+            .is_none_or(|posture| posture == facts.permission_posture)
+        && approved.launch_digest == facts.launch_digest
+}
+
+fn operation_restriction(
+    allowed: &Option<BTreeSet<String>>,
+    actual: &Option<String>,
+) -> Option<String> {
+    let allowed = allowed.as_ref()?;
+    match actual {
+        None => Some("operation-unknown".into()),
+        Some(operation) if !allowed.contains(operation) => Some("operation-not-allowed".into()),
+        Some(_) => None,
+    }
+}
+
+fn task_grants<'a>(
+    policy: &'a crate::policy::Policy,
+    request: &Request,
+) -> Vec<&'a crate::policy::TaskGrant> {
+    let Some(task_id) = &request.task_id else {
+        return Vec::new();
+    };
+    policy
+        .task_grants
+        .values()
+        .filter(|grant| grant.task_id == *task_id && grant.role == request.role)
+        .collect()
+}
+
+fn grant_mismatches(
+    grant: &crate::policy::TaskGrant,
+    candidate: &crate::policy::Candidate,
+    facts: &LaunchFacts,
+    request: &Request,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if grant.revoked {
+        reasons.push("task-grant-revoked".into());
+    }
+    if let Some(expires_at) = grant.expires_at {
+        match request.now_unix {
+            None => reasons.push("task-grant-expiry-unknown".into()),
+            Some(now) if now >= expires_at => reasons.push("task-grant-expired".into()),
+            Some(_) => {}
+        }
+    }
+    if grant.template_revision != facts.template_revision {
+        reasons.push("task-template-revised".into());
+    }
+    if grant.launch_digest != facts.launch_digest {
+        reasons.push("task-profile-revised".into());
+    }
+    if grant.permission_config_digest != facts.permission_config_digest {
+        reasons.push("task-permission-config-changed".into());
+    }
+    if grant.account_context.as_ref() != candidate.account_context.as_ref() {
+        reasons.push("account-context-changed".into());
+    }
+    if grant.project != request.project {
+        reasons.push("project-scope-exceeded".into());
+    }
+    match &request.operation {
+        None => reasons.push("operation-unknown".into()),
+        Some(operation) if *operation != grant.operation => {
+            reasons.push("operation-scope-exceeded".into())
+        }
+        Some(_) => {}
+    }
+    reasons
+}
+
+fn task_grant_assessment<'a>(
+    grants: &[&'a crate::policy::TaskGrant],
+    template: &str,
+    candidate: &crate::policy::Candidate,
+    facts: &LaunchFacts,
+    request: &Request,
+) -> (Option<&'a crate::policy::TaskGrant>, Vec<String>) {
+    if grants.is_empty() {
+        return (None, Vec::new());
+    }
+    let candidates: Vec<_> = grants
+        .iter()
+        .copied()
+        .filter(|grant| grant.template == template)
+        .collect();
+    if candidates.is_empty() {
+        return (None, vec!["task-grant-required".into()]);
+    }
+    let mut best: Option<(&crate::policy::TaskGrant, Vec<String>)> = None;
+    for grant in candidates {
+        let mismatches = grant_mismatches(grant, candidate, facts, request);
+        if mismatches.is_empty() {
+            return (Some(grant), Vec::new());
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(_, old)| mismatches.len() < old.len())
+        {
+            best = Some((grant, mismatches));
+        }
+    }
+    let (_, reasons) = best.expect("at least one grant for template");
+    (None, reasons)
 }
 
 fn observe_template(decision: &mut Decision, facts: &LaunchFacts) {
@@ -342,7 +626,23 @@ fn pinned(
             problems.push("helpers-argv-mismatch".into());
         }
     }
+    for boundary in &request.technical_boundaries {
+        if let Some(problem) = boundary_problem(&facts, boundary) {
+            problems.push(problem.into());
+        }
+    }
     decision.template = Some(name.to_string());
+    decision.authorization = Some(authorization(
+        match source {
+            Source::UserPin => AuthorizationSource::UserPin,
+            _ => AuthorizationSource::HelpersPin,
+        },
+        inputs.policy.as_ref().map(|(_, rev)| rev.clone()),
+        &facts,
+        None,
+        request,
+        None,
+    ));
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-template-unavailable".into());
@@ -372,7 +672,20 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
     decision
         .observations
         .push(format!("argv@{}", digest::short(&facts.template_revision)));
-    let problems = launch_problems(&facts);
+    let mut problems = launch_problems(&facts);
+    for boundary in &request.technical_boundaries {
+        if let Some(problem) = boundary_problem(&facts, boundary) {
+            problems.push(problem.into());
+        }
+    }
+    decision.authorization = Some(authorization(
+        AuthorizationSource::HelpersPin,
+        inputs.policy.as_ref().map(|(_, rev)| rev.clone()),
+        &facts,
+        None,
+        request,
+        None,
+    ));
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-argv-unavailable".into());
@@ -459,6 +772,8 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 template: name.clone(),
                 preference: index + 1,
                 eligible: false,
+                eligibility: Eligibility::Ineligible,
+                authorization: None,
                 quota: Quota::Unknown,
                 allowance: None,
                 spend: None,
@@ -502,6 +817,29 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 if facts.permission != approved.permission {
                     reasons.push("permission-changed".into());
                 }
+                let approved_effective = approved
+                    .effective_permission
+                    .as_ref()
+                    .unwrap_or(&approved.permission);
+                if facts.effective_permission != *approved_effective
+                    && (approved.effective_permission.is_some()
+                        || facts.permission == approved.permission)
+                {
+                    reasons.push("effective-permission-changed".into());
+                }
+                if facts.permission_config_digest != approved.permission_config_digest {
+                    reasons.push("permission-config-changed".into());
+                }
+                if let Some(posture) = approved.permission_posture
+                    && facts.permission_posture != posture
+                {
+                    reasons.push("permission-posture-changed".into());
+                }
+                for boundary in &request.technical_boundaries {
+                    if let Some(problem) = boundary_problem(facts, boundary) {
+                        reasons.push(problem.into());
+                    }
+                }
                 if approved.launch_digest != facts.launch_digest
                     && !reasons
                         .iter()
@@ -531,6 +869,17 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
         reasons.extend(restricted(&candidate.machines, &request.machine, "machine"));
         reasons.extend(restricted(&candidate.projects, &request.project, "project"));
         reasons.extend(restricted(&candidate.contexts, &request.context, "context"));
+        reasons.extend(operation_restriction(
+            &candidate.operations,
+            &request.operation,
+        ));
+        let grants = task_grants(policy, request);
+        let (matching_grant, grant_reasons) = match &launch {
+            Ok(facts) => task_grant_assessment(&grants, name, candidate, facts, request),
+            Err(_) if grants.is_empty() => (None, Vec::new()),
+            Err(_) => (None, vec!["task-grant-evidence-missing".into()]),
+        };
+        reasons.extend(grant_reasons);
         if let Some(limit) = candidate.max_concurrent {
             match observed.active {
                 _ if limit == 0 => reasons.push("concurrency-full".into()),
@@ -669,10 +1018,33 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 .observations
                 .push(format!("facts:{name}:{reference}"));
         }
+        let permission_evidence_missing = launch
+            .as_ref()
+            .ok()
+            .is_some_and(|facts| facts.permission_posture == PermissionPosture::Unknown);
+        let eligibility = eligibility_state(&reasons, permission_evidence_missing);
+        let authorization_record = launch.as_ref().ok().map(|facts| {
+            authorization(
+                if matching_grant.is_some() {
+                    AuthorizationSource::TaskGrant
+                } else if grants.is_empty() {
+                    AuthorizationSource::StandingPolicy
+                } else {
+                    AuthorizationSource::None
+                },
+                inputs.policy.as_ref().map(|(_, rev)| rev.clone()),
+                facts,
+                candidate.account_context.as_ref(),
+                request,
+                matching_grant,
+            )
+        });
         decision.candidates.push(CandidateResult {
             template: name.clone(),
             preference: index + 1,
             eligible: reasons.is_empty(),
+            eligibility,
+            authorization: authorization_record,
             quota: effective_quota,
             allowance: allowance_assessment.clone(),
             spend,
@@ -834,7 +1206,9 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
     let facts = launches[winner]
         .clone()
         .expect("eligible candidate was inspected");
+    let selected_authorization = chosen.authorization.clone();
     observe_template(&mut decision, &facts);
+    decision.authorization = selected_authorization;
     decision.launch = Some(facts);
     decision.reasons = reasons;
     decision.outcome = Outcome::Selected;
@@ -900,13 +1274,12 @@ fn spend_route_label(route: SpendRoute) -> &'static str {
 /// Whether the launch leaves any part of the effective permission posture to
 /// harness or profile state outside the launch-bound argv.
 fn permission_unverifiable(facts: &LaunchFacts) -> bool {
-    if facts.permission == "inherited" {
+    if facts.permission_posture == PermissionPosture::Unknown
+        || facts.effective_permission == "inherited"
+    {
         return true;
     }
-    let parts: BTreeSet<&str> = facts.permission.split(',').collect();
-    if facts.harness == "codex" && parts.contains("profile") {
-        return true;
-    }
+    let parts: BTreeSet<&str> = facts.effective_permission.split(',').collect();
     match facts.harness.as_str() {
         "codex" => {
             let web_search = parts.contains("search")

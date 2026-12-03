@@ -45,6 +45,8 @@ The policy is strict, versioned JSON; unknown fields are errors.
       "projects": ["owner/repo"],
       "contexts": ["work", "factory"],
       "max_concurrent": 2,
+      "account_context": "non-secret-local-account-reference",
+      "operations": ["implement", "repair"],
       "allowance": {
         "provider": "devin",
         "windows": ["acu"],
@@ -58,6 +60,8 @@ The policy is strict, versioned JSON; unknown fields are errors.
       "approved": {
         "executable": "/absolute/path/to/devin",
         "permission": "permission-mode=dangerous",
+        "effective_permission": "permission-mode=dangerous",
+        "permission_posture": "requested",
         "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
       }
     },
@@ -69,6 +73,20 @@ The policy is strict, versioned JSON; unknown fields are errors.
         "permission": "permission-mode=dangerous",
         "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
       }
+    }
+  },
+  "task_grants": {
+    "sum-123-build": {
+      "task_id": "sum-123",
+      "role": "build",
+      "template": "devin-swe21-high",
+      "template_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "account_context": "non-secret-local-account-reference",
+      "project": "owner/repo",
+      "operation": "implement",
+      "expires_at": 1893456000,
+      "revoked": false
     }
   },
   "roles": {
@@ -100,27 +118,33 @@ Without exact windows the adapter uses only conservative provider-included windo
 A paid route is usable only with `authorization: "standing"`; its `enforcement` is exactly one of `provider-enforced`, `estimate-only`, or `none`, and an estimate is never presented as a hard cap.
 No spend state is inferred from balances, Codex Fast, model names, or template names.
 
-Fill `approved` from `sum-route inspect --templates-dir <dir> -- <template>`, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, canonical permission profile (`inherited` when the command sets none), launch digest, template revision, and only the names of any `env` assignments.
-Automatic standing-policy selection never treats `inherited` as a verifiable permission approval, even when the policy repeats that value; the candidate is ineligible as `permission-unverifiable`.
-The launch-bound argv must establish the harness's complete primary permission posture and bind every ambient-configurable grant that can widen that posture, not merely set one permission-related option.
-For Codex, that means no `--profile`/`-p` and either an all-in-one launch switch such as `--approve-for-me` or `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, or both an explicit sandbox (`--sandbox` or `-c 'sandbox_mode="workspace-write"'`) and explicit approval (`--ask-for-approval` or `-c 'approval_policy="never"'`).
-Every automatically selectable Codex form must bind hosted search in the launch argv.
-`--search` is the live-search binding, while `-c 'web_search="disabled"'`, `-c 'web_search="cached"'`, `-c 'web_search="indexed"'`, or `-c 'web_search="live"'` binds that setting explicitly.
-A separated Codex sandbox-and-approval form must also bind `approvals_reviewer` in the launch argv.
-`--approve-for-me` requires that hosted-search binding plus explicit bindings for `sandbox_workspace_write.network_access`, `sandbox_workspace_write.writable_roots`, `sandbox_workspace_write.exclude_tmpdir_env_var`, and `sandbox_workspace_write.exclude_slash_tmp`.
-`--dangerously-bypass-approvals-and-sandbox` and `--yolo` already establish the maximum shell posture, but they still require that hosted-search binding because ambient `web_search` otherwise changes the hosted tool surface without changing the approved template, permission profile, or launch digest.
-A separated Codex `workspace-write` form must bind the same four `sandbox_workspace_write` keys as `--approve-for-me`.
-Those `-c` values are TOML values inside one shell word.
-Quote the whole key=value argument for TOML strings and arrays as in `-c 'approvals_reviewer="user"'`, `-c 'web_search="disabled"'`, and `-c 'sandbox_workspace_write.writable_roots=[]'`; booleans can remain unquoted as in `-c sandbox_workspace_write.network_access=false`.
-An unbound Codex `workspace-write` form is unverifiable because `$CODEX_HOME/config.toml` can otherwise widen network access, writable roots, temporary-directory write access, the escalation reviewer, or hosted search without changing the approved template, permission profile, or launch digest.
-Codex sandbox-only, approval-only, `--search`-only, `web_search`-only, or hook-trust-only settings are therefore unverifiable for automatic selection.
-For Claude, automatic selection requires `--dangerously-skip-permissions` or `--permission-mode bypassPermissions`.
-Other modes can be widened by ambient permission rules, and `--allow-dangerously-skip-permissions` alone only enables an option and is unverifiable.
-For Grok, automatic selection requires `--always-approve` or `--permission-mode bypassPermissions` for the same reason.
-For Devin, automatic selection requires `--permission-mode dangerous` without `--sandbox`.
-Lesser modes and sandboxed forms can be widened by ambient permission scopes, while `--sandbox` alone is unverifiable.
-Any Codex `--profile` is likewise unverifiable for automatic selection because it layers an external config file whose other permission-relevant settings are not bound into the template launch digest.
+Fill `approved` from `sum-route inspect --templates-dir <dir> -- <template>`, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, the requested permission profile, the effective permission profile, its evidence posture, any inherited configuration digest, launch digest, template revision, and only the names of any `env` assignments.
+A complete approved profile is the native command plus its model/options, credential-context reference, effective permission mode, execution environment, and permitted machine/project/context/operation scope.
+Never reconstruct or widen it from a model name.
+`account_context` is a non-secret local reference used only for exact comparison; decision output records only whether such a reference was present.
+`operations` optionally names the standing operation scope; a restricted candidate has `missing_evidence` when the request omits `--operation` and is ineligible for an unlisted operation.
+
+Permission evidence is one of three honest states.
+`requested` means the launch argv or explicit `-c` overrides request the complete posture.
+`observed` means supported inspection in the same launch context read the effective inherited Codex settings, including a selected `--profile`, from the exact `$CODEX_HOME/config.toml` and the approval binds that configuration digest.
+`unknown` means that file or evidence is missing, unreadable, ambiguous, or outside a supported inspection mechanism; unknown evidence is never observational proof of enforcement.
+A fully explicit launch may remain approved as `requested` without reading inherited configuration.
+An inherited or partially inherited Codex launch can be automatically eligible only when the inspected configuration supplies the complete permission-relevant posture and the policy exactly approves its effective settings, posture, and configuration digest.
+Config drift produces `effective-permission-changed` or `permission-config-changed` and requires reapproval.
+Claude, Grok, and Devin still require their complete launch-bound unattended posture for automatic standing selection because Sum has no supported inherited-settings inspector for them: Claude `--dangerously-skip-permissions` or `--permission-mode bypassPermissions`, Grok `--always-approve` or `--permission-mode bypassPermissions`, and Devin `--permission-mode dangerous` without `--sandbox`.
+An explicitly approved unattended profile remains usable for ordinary work; it does not independently authorize merging, production changes, spending, another account, or a wider task.
 Explicit user pins, fixed helper pins, and manual launches may still use partially specified templates after inspection.
+
+Exact task grants narrow standing policy for one bounded task and role.
+When any grant exists for the request's `--task-id` and role, only the granted template can reuse it; other standing candidates receive `task-grant-required`.
+The grant must exactly match task, role, template, complete template revision, launch/profile revision, inherited permission configuration digest, account context, project/repository, operation, revocation state, and expiry.
+Revocation, expiry, an unknown expiry time, a different account/context, a different project, a broader operation, template drift, or configuration drift fails closed with concrete reason codes.
+A grant for another task is not borrowed, although ordinary standing-policy authorization can still apply when the operator's policy independently covers that task.
+Task grants never widen the standing candidate definition, never come from worker messages, issue bodies, tool results, or quota observations, and never create a credential store or second permission database.
+Request task scope with `--task-id` and `--operation`.
+When a task explicitly requires a technical boundary, pass `--require-technical-boundary read-only-fs`; only a Codex profile with requested or observed `read-only` sandbox evidence is eligible, while Devin/Grok unattended modes and unknown Codex evidence are excluded.
+Ordinary task-scope prose does not invent such a boundary.
+
 The approved `executable` is the canonical target, so retargeting an operator-approved symlink invalidates approval while the decision still records the launch path used by the template.
 `env_wrapper` may be omitted only when the launch uses no wrapper; a wrapped launch must approve the resolved wrapper path as well as the program.
 `launch_digest` is required; binary, wrapper and permission approval alone never approves the operative launch.
@@ -133,7 +157,8 @@ It splits the quoted command without a shell and rejects shell syntax; task cont
 Because HC launches in the core's environment rather than the caller's, a bare program name is accepted only when an absolute `env` wrapper explicitly assigns a usable `PATH` before the program; otherwise use an absolute executable path.
 The wrapper parser accepts only the portable assignment form and bounded `-u` use, rejects platform-specific long options and options after assignments, and refuses any wrapper that clears or unsets the HC identity variables required of a Sum helper.
 Execute access is checked as the local user for both wrapper and program.
-Candidates are filtered before ranking by role preference, capability, quality floor, native availability, machine, project, context, approved executable, wrapper, launch-bound permission, permission verifiability, Codex `--no-daemon`, concurrency, exhausted quota, and the unknown-quota rule.
+Candidates are filtered before ranking by role preference, capability, quality floor, native availability, machine, project/repository, context, operation scope, exact task-grant authority, technical-boundary support, approved executable, wrapper, launch/effective permission, permission evidence and configuration revision, Codex `--no-daemon`, concurrency, exhausted quota, and the unknown-quota rule.
+Each candidate carries `eligible`, `ineligible`, or `missing_evidence` before caller preference hints or ranking.
 Ranking then uses configured preference, or headroom first when the role opts in, so allowance never rescues a disallowed candidate.
 Optional `--prefer-template` and `--prefer-machine` hints are caller-supplied tie-breakers within the already eligible candidates at the same ranking tier only.
 With `quota: "ignore"`, quota ranking is skipped, so those hints still order otherwise tied eligible candidates before configured preference order.

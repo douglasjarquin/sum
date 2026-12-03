@@ -161,7 +161,8 @@ An identically computed length-framed argv digest is an equivalent private compa
 Any inspection failure, missing executable, template mismatch, argv difference, or inspected-field mismatch stops the launch or closes the owned mismatched terminal, discards the stale decision, and reselects.
 When routing is enabled and any fixed entry is argv-only, use the immutable private snapshot procedure in [template routing](../../../docs/routing.md#commands-and-records) for selection and launch; never launch an unverified reread of the mutable `helpers.json`.
 When routing is disabled or `sum-route` is absent, do not invoke the selector; parse the same private snapshot and pass the fixed argv elements exactly as separate interactive-command words to native `hc run --bg`.
-Record the selection's source, requested pin when present, template, template revision, policy revision, machine/project/context and capability/quality filters, allowance/spend explanation, reservation identifier when used, and reason codes in the issue's task note.
+Record the selection's authorization source and exact task scope, requested pin when present, template, template revision, launch/profile revision, policy revision, requested/observed/unknown permission posture, machine/project/context and capability/quality filters, allowance/spend explanation, reservation identifier when used, and reason codes in the issue's task note.
+Redact private account/credential references rather than copying them.
 The `--machine` value must be the verified local hostname inspected by `sum-route`; do not use local executable facts for a remote launch target.
 If a role has no approved launch settings, or selection returns no eligible route, record the blocker for that assignment and continue other eligible work.
 The wake script's fixed coordinator argv is not worker-selection configuration.
