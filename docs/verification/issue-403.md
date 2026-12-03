@@ -20,17 +20,18 @@ The command writes nothing and prints `sum-route-contract-v1` JSON containing th
 The candidate adds the self-contained standard-library resolver `tools/route/discover.py`.
 It requires Python 3.11 or newer for the optional probe and exits 2 with an actionable diagnostic on older interpreters while preserving `--help`.
 It requires an explicit applicable checkout or an explicit `skills/*/SKILL.md` reference, canonicalizes and validates the target inside its Git worktree with repository-selection environment variables scrubbed, resolves only `<checkout>/tools/route/target/release/sum-route`, rejects symlinked artifact path components, invokes the contract command once under a bounded timeout, independently recomputes the source digest, and emits bounded strict `sum-route-discovery-v1` JSON.
-Before and after helper execution it revalidates the artifact's descriptor-verified device, inode, size, modification time, and SHA-256 content digest so replacement during verification or invocation fails closed.
+Before and after helper execution it repeats the full `lstat` component check across `tools`, `route`, `target`, `release`, and `sum-route` and revalidates the artifact's descriptor-verified device, inode, size, modification time, and SHA-256 content digest so symlinked parents or replacement during verification or invocation fail closed.
 It never searches `PATH`, builds, installs, downloads, registers, or writes.
 Unknown additive JSON fields remain opaque under strict depth, size, duplicate-key, and finite-JSON limits.
 The same resolver provides the documented bounded `--invoke` contract used for validated `inspect`, `explain --json`, `select`, and admission operations through the verified canonical artifact.
-Invocation output is parsed and validated for the exact requested operation, role, template, reservation identity, required-field types, and terminal status before it is trusted; unknown additive fields remain opaque.
+Invocation output is parsed and validated for the exact requested operation, role, template, reservation identity, required-field types, operation-specific revisions, reconciliation state, launch identity, strictly ordered reservation IDs, and terminal status before it is trusted; unknown additive fields remain opaque.
+Oversized already-persisted reservation records use compact receipts that preserve authoritative identity and reconciliation fields while replacing raw pool keys with their count and digest; the complete record remains on disk.
 Post-spawn mutating admission failures carry `reservation-effect-uncertain-reconcile-required`, including output overflow, malformed receipts, serialization loss, timeout, nonzero failure, and artifact replacement.
 
 ## Automated controlled evidence
 
-`tools/route/tests/discovery.rs` adds twenty-seven controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
-`tools/route/tests/admission.rs` adds controlled read-only, filtering, paging, nonblocking-special-file, and oversized-record tests.
+`tools/route/tests/discovery.rs` contains thirty-eight controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
+`tools/route/tests/admission.rs` contains controlled read-only, filtering, paging, nonblocking-special-file, and oversized-record tests.
 The discovery tests cover:
 
 - `available` from a separate temporary target Git worktree through the explicit Sum skill reference;
@@ -55,7 +56,16 @@ The discovery tests cover:
 - strict rejection of wrong-role selected and no-eligible outputs, unrelated inspect output, and malformed reservation identities/states;
 - parsed `check-reservations` preflight output rather than trust in exit status alone;
 - artifact replacement after a valid contract remaining unexecuted under `--invoke` and producing `artifact-changed-during-verification`;
+- replacement of the `release` parent directory by a symlink during `contract` failing closed even when executable bytes remain identical;
 - valid reservation receipts and exact filtered reads passing strict invocation validation;
+- bounded exact inspection, commit, release, and settled reconciliation of both 36,903-byte and 75,304-byte pre-existing reservation records, with compact receipts preserving the complete on-disk records and releasing capacity;
+- wrong JSON types such as object-valued reservation states and array-valued decision sources producing structured `malformed-output` rather than tracebacks or lost mutation outcomes;
+- commit revision mismatches, invalid reconcile terminal states, contradictory fixed-argv source or launch identity, and duplicate reservation IDs failing validation;
+- exact helper option-value boundary parsing when a valued option consumes a flag-shaped token;
+- valid fixed-argv helper selections passing validation without exposing raw argv;
+- exit-3 invocation-envelope overflow returning exit 2 with a complete malformed-output fallback;
+- discovery-envelope overflow retaining the complete discovery schema within the byte bound;
+- direct UTF-8 byte emission remaining valid under `PYTHONIOENCODING=latin-1`;
 - mutating output overflow and invocation-envelope serialization loss both carrying uncertain-effect reconciliation evidence;
 - clean exit-2 usage handling for `--timeout-ms 0` without a Python traceback.
 
@@ -73,7 +83,7 @@ The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` w
 
 A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
 The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
-It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:82c1d2f75f4fc59ee9083d348b95e666dbb35ea595297169f54e99493c235c31`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:fa834711fc9184d38a065488315cca2ae87e61ad4bf095375ba87aabfdd5507b`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
 Controlled CLI tests also confirmed that helper file arguments reject FIFOs and symlinks without blocking, including immediate `select --previous <FIFO>` failure.
 The temporary directory was removed after the observation.
@@ -106,9 +116,11 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 211 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
-`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:82c1d2f75f4fc59ee9083d348b95e666dbb35ea595297169f54e99493c235c31`.
-Reservation records larger than 32 KiB are now rejected before any reservation file is written, and exact filtered or deterministically paged `reservations` reads provide bounded authoritative inspection without creating absent read-only state.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 223 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:fa834711fc9184d38a065488315cca2ae87e61ad4bf095375ba87aabfdd5507b`.
+New reservation records larger than 32 KiB are rejected before any reservation file is written.
+Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.
+Exact filtered or deterministically paged `reservations` reads provide bounded authoritative inspection without creating absent read-only state.
 `MISE_ENABLE_TOOLS=go,python,node,aube mise run test` exited 0, including the Go verify and portable suites, 156 Python tests, the Rust helper suites, and the workflow judgment integration.
 `MISE_ENABLE_TOOLS=go,python,node,aube mise run lint` exited 0.
 A cargo-free run with `cargo` and `rustc` absent from `PATH` completed the Go and Python lanes and printed `cargo not found; skipping optional Rust helper tests` as designed.

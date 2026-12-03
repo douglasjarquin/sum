@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::digest;
 
-const MAX_RESERVATION_RECORD_BYTES: usize = 32 * 1024;
+pub const MAX_RESERVATION_RECORD_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -22,6 +22,8 @@ pub enum ReservationState {
     Reserved,
     Active,
     Uncertain,
+    Settled,
+    Failed,
     Released,
 }
 
@@ -311,6 +313,10 @@ impl Store {
             created_at: now.clone(),
             updated_at: now,
         };
+        let bytes = serde_json::to_vec_pretty(&reservation).expect("reservation serializes");
+        if bytes.len() > MAX_RESERVATION_RECORD_BYTES {
+            return Err("reservation-record-oversized".into());
+        }
         self.write_atomic_locked(&reservation)?;
         Ok(reservation)
     }
@@ -392,7 +398,8 @@ impl Store {
                     reservation.state = ReservationState::Active;
                 }
             }
-            "settled" | "failed" => reservation.state = ReservationState::Released,
+            "settled" => reservation.state = ReservationState::Settled,
+            "failed" => reservation.state = ReservationState::Failed,
             "uncertain" => {
                 if reservation.state != ReservationState::Released {
                     reservation.state = ReservationState::Uncertain;
@@ -514,9 +521,6 @@ impl Store {
             return Err("invalid reservation id".into());
         }
         let bytes = serde_json::to_vec_pretty(reservation).expect("reservation serializes");
-        if bytes.len() > MAX_RESERVATION_RECORD_BYTES {
-            return Err("reservation-record-oversized".into());
-        }
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

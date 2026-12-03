@@ -219,7 +219,7 @@ fn lifecycle_json_errors_limits_and_restart_recovery_work() {
             "active",
         ),
         ("reconcile", vec!["--evidence", "uncertain"], "uncertain"),
-        ("reconcile", vec!["--evidence", "settled"], "released"),
+        ("reconcile", vec!["--evidence", "settled"], "settled"),
     ] {
         let mut args = vec![
             subcommand.into(),
@@ -788,4 +788,142 @@ fn oversized_reservation_record_is_rejected_before_any_record_is_written() {
         .filter(|entry| entry.path().extension().and_then(|x| x.to_str()) == Some("json"))
         .count();
     assert_eq!(records, 0, "oversized admission left an orphan record");
+}
+
+fn write_legacy_oversized_reservation(
+    dir: &Path,
+    id: &str,
+    key_count: usize,
+    target_len: usize,
+) -> Vec<String> {
+    let reservations = dir.join("reservations");
+    fs::create_dir_all(&reservations).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&reservations, fs::Permissions::from_mode(0o700)).unwrap();
+    let keys: Vec<String> = (0..key_count)
+        .map(|index| format!("{:03}-{}", index, "x".repeat(497)))
+        .collect();
+    let mut record = serde_json::json!({
+        "schema": "sum-route-reservation-v1",
+        "reservation_id": id,
+        "task_id": "legacy-task",
+        "assignment_id": format!("assignment-{id}"),
+        "role": "build",
+        "template": "template",
+        "pool_key": keys[0],
+        "pool_keys": keys,
+        "policy_revision": "policy",
+        "template_revision": "template",
+        "state": "reserved",
+        "estimate": null,
+        "repository": null,
+        "checkout": null,
+        "limits": {"total": null, "per_repository": null, "per_pool": null, "per_checkout": null},
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+    });
+    let initial_len = serde_json::to_vec_pretty(&record).unwrap().len();
+    let padding = target_len
+        .checked_sub(initial_len + 1)
+        .expect("legacy fixture target length is too small");
+    record["task_id"] = format!("legacy-task-{}", "t".repeat(padding)).into();
+    let bytes = serde_json::to_vec_pretty(&record).unwrap();
+    assert_eq!(bytes.len(), target_len);
+    let path = reservations.join(format!("{id}.json"));
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    (0..key_count)
+        .map(|index| format!("{:03}-{}", index, "x".repeat(497)))
+        .collect()
+}
+
+#[test]
+fn legacy_oversized_records_settle_with_compact_receipts_and_release_capacity() {
+    let (_root, dir) = lab();
+    write_legacy_oversized_reservation(&dir, "rsv_legacy070", 70, 36_903);
+    write_legacy_oversized_reservation(&dir, "rsv_legacy145", 145, 75_304);
+
+    let new_reservation = vec![
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "after-legacy".into(),
+        "--assignment-id".into(),
+        "after-legacy".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--total-limit".into(),
+        "1".into(),
+    ];
+    let blocked = run(&new_reservation);
+    assert_eq!(blocked.0, 2);
+    assert!(blocked.2.contains("total-limit-full"), "{}", blocked.2);
+
+    let commit = run(&[
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        "rsv_legacy070".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+    ]);
+    assert_eq!(commit.0, 0, "{}", commit.2);
+    let receipt: serde_json::Value = serde_json::from_str(&commit.1).unwrap();
+    assert_eq!(receipt["state"], "active");
+    assert_eq!(receipt["pool_keys_count"], 70);
+    assert!(receipt.get("pool_keys").is_none());
+
+    let release = run(&[
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        "rsv_legacy070".into(),
+    ]);
+    assert_eq!(release.0, 0, "{}", release.2);
+    let receipt: serde_json::Value = serde_json::from_str(&release.1).unwrap();
+    assert_eq!(receipt["state"], "released");
+    assert_eq!(receipt["pool_keys_count"], 70);
+    assert!(receipt.get("pool_keys").is_none());
+    assert!(
+        receipt["pool_keys_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+
+    let reconcile = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        "rsv_legacy145".into(),
+        "--evidence".into(),
+        "settled".into(),
+    ]);
+    assert_eq!(reconcile.0, 0, "{}", reconcile.2);
+    let receipt: serde_json::Value = serde_json::from_str(&reconcile.1).unwrap();
+    assert_eq!(receipt["state"], "settled");
+    assert_eq!(receipt["pool_keys_count"], 145);
+    assert!(receipt.get("pool_keys").is_none());
+
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("reservations/rsv_legacy145.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["state"], "settled");
+    assert_eq!(persisted["pool_keys"].as_array().unwrap().len(), 145);
+    assert!(persisted.get("pool_keys_count").is_none());
+
+    let admitted = run(&new_reservation);
+    assert_eq!(admitted.0, 0, "{}", admitted.2);
 }

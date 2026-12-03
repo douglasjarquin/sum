@@ -372,9 +372,13 @@ Before calling `commit`, the operator or coordinator independently re-reads the 
 Supplying a different non-omitted limit at commit is a mismatch error; omitting limit flags at commit never weakens the stored policy.
 If that recheck fails, leave the reservation counted and reconcile or release it only from explicit evidence after inspecting policy/template input provenance.
 `release` is for a definitive failed launch or settled attempt.
+`reconcile` records the exact evidenced outcome as `active`, `settled`, `failed`, or `uncertain`.
 `reconcile uncertain` keeps possibly-live work counted; elapsed time alone never expires a reservation.
 All mutating and read-only admission subcommands print JSON on success, use exit 0 for success and exit 2 for input/store/admission failure, reject unknown flags and positional arguments, and reject non-finite or negative estimates.
-A mutation receipt is a bounded reservation record; records whose serialized receipt would exceed 32 KiB are rejected before any reservation file is written, so an admitted mutation always has a retrievable receipt.
+A new reservation whose serialized record would exceed 32 KiB is rejected before any reservation file is written.
+An already-persisted legacy record remains inspectable and settleable even when it exceeds that admission cap.
+When such a record's full serialized receipt exceeds 32 KiB, admission output uses a compact receipt that preserves the authoritative identity, revisions, state, limits, timestamps, repository, and checkout fields while replacing raw `pool_keys` with `pool_keys_count` and a length-prefixed SHA-256 `pool_keys_digest`.
+The complete record remains on disk; compaction affects only the bounded receipt.
 `reservations` is read-only and never creates the coordination directory, reservations child, lock, or records: an absent directory or child is an empty result.
 Use `--reservation-id`, `--task-id`, `--assignment-id`, or `--state` for exact bounded inspection and deterministic `--after`/`--limit` paging when a store is large.
 `check-reservations` is the read-only validation command used by discovery: it creates nothing, validates an existing lock even when the reservations child is absent, rejects linked or unsafe lock files, holds a present lock while applying the same record and metadata validation as admission, and exits 2 rather than treating corrupt or locked state as capacity truth.

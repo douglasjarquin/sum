@@ -7,7 +7,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sum_route::admission::{Estimate, Limits, ReserveRequest, Store};
+use sum_route::admission::{
+    Estimate, Limits, MAX_RESERVATION_RECORD_BYTES, Reservation, ReserveRequest, Store,
+};
 use sum_route::digest;
 use sum_route::policy::{self, Facts, Policy};
 use sum_route::remainder;
@@ -356,11 +358,46 @@ fn run(args: Args) -> Result<ExitCode, String> {
     })
 }
 
+fn effective_pool_keys(reservation: &Reservation) -> Vec<String> {
+    let mut keys = reservation.pool_keys.clone();
+    if keys.is_empty() && !reservation.pool_key.is_empty() {
+        keys.push(reservation.pool_key.clone());
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn pool_keys_digest(keys: &[String]) -> String {
+    let mut canonical = Vec::new();
+    digest::append_length_prefixed(&mut canonical, b"sum-route-reservation-pool-keys-v1");
+    for key in keys {
+        digest::append_length_prefixed(&mut canonical, key.as_bytes());
+    }
+    digest::bytes(&canonical)
+}
+
+fn reservation_output(reservation: &Reservation) -> serde_json::Value {
+    let full_bytes = serde_json::to_vec_pretty(reservation).expect("reservation serializes");
+    let mut value = serde_json::to_value(reservation).expect("reservation serializes");
+    if full_bytes.len() <= MAX_RESERVATION_RECORD_BYTES {
+        return value;
+    }
+    let keys = effective_pool_keys(reservation);
+    let object = value.as_object_mut().expect("reservation is an object");
+    object.remove("pool_keys");
+    object.insert("pool_keys_count".into(), keys.len().into());
+    object.insert("pool_keys_digest".into(), pool_keys_digest(&keys).into());
+    value
+}
+
 fn reservation_state_name(reservation: &sum_route::admission::Reservation) -> &'static str {
     match reservation.state {
         sum_route::admission::ReservationState::Reserved => "reserved",
         sum_route::admission::ReservationState::Active => "active",
         sum_route::admission::ReservationState::Uncertain => "uncertain",
+        sum_route::admission::ReservationState::Settled => "settled",
+        sum_route::admission::ReservationState::Failed => "failed",
         sum_route::admission::ReservationState::Released => "released",
     }
 }
@@ -563,22 +600,19 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 checkout: options.get("--checkout").cloned(),
                 limits: admission_limits(&options)?,
             })?;
-            serde_json::to_value(reservation).expect("reservation serializes")
+            reservation_output(&reservation)
         }
-        "commit" => serde_json::to_value(store.commit(
+        "commit" => reservation_output(&store.commit(
             required(&options, "--reservation-id")?,
             required(&options, "--policy-revision")?,
             required(&options, "--template-revision")?,
             &admission_limits(&options)?,
-        )?)
-        .expect("reservation serializes"),
-        "release" => serde_json::to_value(store.release(required(&options, "--reservation-id")?)?)
-            .expect("reservation serializes"),
-        "reconcile" => serde_json::to_value(store.reconcile(
+        )?),
+        "release" => reservation_output(&store.release(required(&options, "--reservation-id")?)?),
+        "reconcile" => reservation_output(&store.reconcile(
             required(&options, "--reservation-id")?,
             required(&options, "--evidence")?,
-        )?)
-        .expect("reservation serializes"),
+        )?),
         "reservations" => {
             let mut records = store.reservations_read_only()?;
             if let Some(id) = options.get("--reservation-id") {
@@ -606,7 +640,7 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 let limit: usize = limit.parse().map_err(|_| "invalid --limit".to_string())?;
                 records.truncate(limit);
             }
-            serde_json::to_value(records).expect("reservations serialize")
+            serde_json::Value::Array(records.iter().map(reservation_output).collect())
         }
         _ => return Err(format!("unknown command {command}")),
     };

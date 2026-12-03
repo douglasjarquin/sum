@@ -258,6 +258,27 @@ def invocation_fallback(result, diagnostic):
     }
 
 
+def discovery_fallback(result, diagnostic):
+    return {
+        "schema": result.get("schema", DISCOVERY_SCHEMA),
+        "state": "malformed-output",
+        "available": False,
+        "target": result.get("target"),
+        "sum_checkout": result.get("sum_checkout"),
+        "routing_policy": result.get("routing_policy"),
+        "artifact": result.get("artifact"),
+        "helper": None,
+        "contract": None,
+        "reservation": None,
+        "diagnostics": [diagnostic],
+    }
+
+
+def write_stdout_frame(output):
+    sys.stdout.buffer.write(output + b"\n")
+    sys.stdout.buffer.flush()
+
+
 def emit_result(result, mutation_uncertain=False):
     """Emit one UTF-8 frame whose newline-inclusive bytes and depth are bounded.
 
@@ -277,25 +298,20 @@ def emit_result(result, mutation_uncertain=False):
             if mutation_uncertain:
                 fallback["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
         else:
-            fallback = {
-                "schema": result.get("schema", DISCOVERY_SCHEMA),
-                "state": "malformed-output",
-                "available": False,
-                "artifact": result.get("artifact"),
-                "diagnostics": [diagnostic],
-            }
+            fallback = discovery_fallback(result, diagnostic)
         output = strict_json_dumps(fallback).encode("utf-8")
         if len(output) + 1 > MAX_CONTRACT_BYTES or json_depth(fallback) > MAX_JSON_DEPTH:
-            # Path lengths on supported platforms are far below this bound; if a
-            # future hostile path ever violates it, drop the path rather than
-            # emitting an unbounded frame.
-            fallback["artifact"] = None
-            output = strict_json_dumps(fallback).encode("utf-8")
-        sys.stdout.write(output.decode("utf-8") + "\n")
+            # Keep every required key present while dropping only overlong
+            # path-like values that make the bounded frame impossible.
+            for key in ("artifact", "target", "sum_checkout", "routing_policy"):
+                fallback[key] = None
+                output = strict_json_dumps(fallback).encode("utf-8")
+                if len(output) + 1 <= MAX_CONTRACT_BYTES and json_depth(fallback) <= MAX_JSON_DEPTH:
+                    break
+        write_stdout_frame(output)
         return False
-    sys.stdout.write(output.decode("utf-8") + "\n")
+    write_stdout_frame(output)
     return True
-
 
 def kill_process_group(process):
     try:
@@ -535,7 +551,36 @@ def canonical_artifact(checkout):
     return canonical, "present", None
 
 
+def artifact_path_components_safe(path):
+    current = Path(path)
+    chain = []
+    for _part in ARTIFACT_PARTS:
+        chain.append(current)
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+    if [part.name for part in chain] != list(reversed(ARTIFACT_PARTS)):
+        return False
+    components = list(reversed(chain))
+    for index, component in enumerate(components):
+        try:
+            mode = os.lstat(component).st_mode
+        except OSError:
+            return False
+        if stat.S_ISLNK(mode):
+            return False
+        if index == len(components) - 1:
+            if not stat.S_ISREG(mode):
+                return False
+        elif not stat.S_ISDIR(mode):
+            return False
+    return True
+
+
 def artifact_identity(path):
+    if not artifact_path_components_safe(path):
+        raise UsageError("canonical artifact path is unsafe")
     flags = os.O_RDONLY | os.O_NOFOLLOW
     if hasattr(os, "O_NONBLOCK"):
         flags |= os.O_NONBLOCK
@@ -792,11 +837,71 @@ def absolute_path_string(value):
     return nonempty_string(value) and value.startswith("/") and "\x00" not in value
 
 
+VALUED_HELPER_OPTIONS = {
+    "--after",
+    "--assignment-id",
+    "--checkout",
+    "--checkout-limit",
+    "--context",
+    "--coordination-dir",
+    "--estimate-amount",
+    "--estimate-unit",
+    "--evidence",
+    "--facts",
+    "--helpers",
+    "--limit",
+    "--machine",
+    "--min-quality",
+    "--pin",
+    "--policy",
+    "--policy-revision",
+    "--pool-key",
+    "--pool-limit",
+    "--prefer-machine",
+    "--prefer-template",
+    "--previous",
+    "--project",
+    "--remainder-bin",
+    "--remainder-file",
+    "--remainder-live",
+    "--repository",
+    "--repository-limit",
+    "--require",
+    "--reservation-id",
+    "--role",
+    "--state",
+    "--task-id",
+    "--template",
+    "--template-revision",
+    "--templates-dir",
+    "--total-limit",
+}
+BOOLEAN_HELPER_OPTIONS = {"--json"}
+
+
+def scan_helper_argv(argv):
+    options = {}
+    positional = []
+    index = 1
+    end_of_options = False
+    while index < len(argv):
+        item = argv[index]
+        if not end_of_options and item == "--":
+            end_of_options = True
+        elif not end_of_options and item in VALUED_HELPER_OPTIONS:
+            if index + 1 < len(argv):
+                options[item] = argv[index + 1]
+                index += 1
+        elif not end_of_options and item in BOOLEAN_HELPER_OPTIONS:
+            options[item] = True
+        elif end_of_options or not item.startswith("--"):
+            positional.append(item)
+        index += 1
+    return options, positional
+
+
 def option_value(argv, name):
-    for index in range(len(argv) - 2, -1, -1):
-        if argv[index] == name:
-            return argv[index + 1]
-    return None
+    return scan_helper_argv(argv)[0].get(name)
 
 
 def valid_digest_string(value):
@@ -826,7 +931,7 @@ def valid_launch_facts(launch, template=None):
         return False
     if not nonempty_string(launch.get("executable_spec")):
         return False
-    if launch.get("executable_source") not in {"absolute", "path"}:
+    if type(launch.get("executable_source")) is not str or launch["executable_source"] not in {"absolute", "path"}:
         return False
     if not valid_env_wrapper(launch.get("env_wrapper")):
         return False
@@ -853,7 +958,8 @@ def valid_candidate(value):
         and nonempty_string(value.get("template"))
         and type(value.get("preference")) is int
         and type(value.get("eligible")) is bool
-        and value.get("quota") in {"available", "low", "exhausted", "unknown"}
+        and type(value.get("quota")) is str
+        and value["quota"] in {"available", "low", "exhausted", "unknown"}
         and strings_only(value.get("reasons"))
     )
 
@@ -876,9 +982,9 @@ def valid_decision_output(command, argv, output, exit_code):
     requested_role = option_value(argv, "--role")
     if not requested_role or output.get("role") != requested_role:
         return False
-    if output.get("outcome") not in {"selected", "no-eligible-route"}:
+    if type(output.get("outcome")) is not str or output["outcome"] not in {"selected", "no-eligible-route"}:
         return False
-    if output.get("source") not in {"user-pin", "helpers-pin", "policy", "none"}:
+    if type(output.get("source")) is not str or output["source"] not in {"user-pin", "helpers-pin", "policy", "none"}:
         return False
     if not all(optional_string(output.get(key)) for key in ("template", "requested_pin", "argv_executable", "machine", "project", "context", "prefer_template", "prefer_machine")):
         return False
@@ -904,33 +1010,38 @@ def valid_decision_output(command, argv, output, exit_code):
         return False
     launch = output.get("launch")
     named_template = nonempty_string(output.get("template"))
-    fixed_argv = nonempty_string(output.get("argv_executable")) or valid_digest_string(output.get("argv_digest"))
-    if named_template == fixed_argv:
+    has_argv_executable = output.get("argv_executable") is not None
+    has_argv_digest = output.get("argv_digest") is not None
+    fixed_argv = has_argv_executable or has_argv_digest
+    if named_template and fixed_argv:
         return False
     if named_template:
         return valid_launch_facts(launch, output["template"])
-    return (
-        nonempty_string(output.get("argv_executable"))
-        and valid_digest_string(output.get("argv_digest"))
-        and valid_launch_facts(launch)
-    )
+    if not fixed_argv:
+        return False
+    if output.get("source") != "helpers-pin" or output.get("requested_pin") is not None:
+        return False
+    if not nonempty_string(output.get("argv_executable")) or not valid_digest_string(output.get("argv_digest")):
+        return False
+    if not valid_launch_facts(launch, "argv"):
+        return False
+    if launch.get("executable_spec") != output["argv_executable"]:
+        return False
+    if launch.get("template_revision") != output["argv_digest"] or launch.get("launch_digest") != output["argv_digest"]:
+        return False
+    if "argv_digest" in launch and launch.get("argv_digest") != output["argv_digest"]:
+        return False
+    if "argv" in launch:
+        argv = launch.get("argv")
+        if not strings_only(argv) or not argv or not all(nonempty_string(item) for item in argv):
+            return False
+    return True
 
 
 def valid_inspect_output(argv, output):
     if type(output) is not dict:
         return False
-    positional = []
-    index = 1
-    end_of_options = False
-    while index < len(argv):
-        item = argv[index]
-        if not end_of_options and item == "--":
-            end_of_options = True
-        elif not end_of_options and item == "--templates-dir":
-            index += 1
-        elif end_of_options or not item.startswith("--"):
-            positional.append(item)
-        index += 1
+    _options, positional = scan_helper_argv(argv)
     template = positional[-1] if positional else None
     if not template or output.get("template") != template:
         return False
@@ -938,7 +1049,7 @@ def valid_inspect_output(argv, output):
 
 
 def valid_reservation_state(value):
-    return value in {"reserved", "active", "settled", "failed", "released", "uncertain"}
+    return type(value) is str and value in {"reserved", "active", "settled", "failed", "released", "uncertain"}
 
 
 def valid_json_amount(value):
@@ -970,6 +1081,18 @@ def valid_limits(value):
     )
 
 
+def valid_pool_keys_receipt(value):
+    if "pool_keys" in value:
+        pool_keys = value["pool_keys"]
+        return strings_only(pool_keys) and all(nonempty_string(item) for item in pool_keys)
+    count = value.get("pool_keys_count")
+    return (
+        type(count) is int
+        and count >= 0
+        and valid_digest_string(value.get("pool_keys_digest"))
+    )
+
+
 def valid_reservation_output(value):
     if type(value) is not dict:
         return False
@@ -985,8 +1108,7 @@ def valid_reservation_output(value):
         and nonempty_string(value.get("role"))
         and nonempty_string(value.get("template"))
         and type(value.get("pool_key")) is str
-        and strings_only(value.get("pool_keys"))
-        and all(nonempty_string(item) for item in value["pool_keys"])
+        and valid_pool_keys_receipt(value)
         and nonempty_string(value.get("policy_revision"))
         and nonempty_string(value.get("template_revision"))
         and valid_estimate(value.get("estimate"))
@@ -1024,6 +1146,24 @@ def validate_invocation_output(command, argv, output, exit_code):
                 requested_value = option_value(argv, flag)
                 if requested_value is not None and output.get(key) != requested_value:
                     return False
+        if command == "commit":
+            for flag, key in (
+                ("--policy-revision", "policy_revision"),
+                ("--template-revision", "template_revision"),
+            ):
+                requested_value = option_value(argv, flag)
+                if requested_value is not None and output.get(key) != requested_value:
+                    return False
+        if command == "reconcile":
+            evidence = option_value(argv, "--evidence")
+            expected = {
+                "live": "active",
+                "settled": "settled",
+                "failed": "failed",
+                "uncertain": "uncertain",
+            }.get(evidence)
+            if expected is None or output.get("state") != expected:
+                return False
         return True
     if command == "reservations":
         if type(output) is not list or not all(valid_reservation_output(item) for item in output):
@@ -1048,7 +1188,7 @@ def validate_invocation_output(command, argv, output, exit_code):
             except ValueError:
                 return False
         ids = [item["reservation_id"] for item in output]
-        return ids == sorted(ids)
+        return all(ids[index] < ids[index + 1] for index in range(len(ids) - 1))
     if command == "check-reservations":
         return valid_check_reservations_output(output)
     if command == "inspect":
@@ -1151,7 +1291,11 @@ def invoke(args, artifact, discovery, identity):
         result["diagnostics"] = [f"helper-json-malformed:{type(error).__name__}"]
         add_uncertainty(result, command)
         return result, 2
-    if not validate_invocation_output(command, argv, output, completed["exit_code"]):
+    try:
+        valid_output = validate_invocation_output(command, argv, output, completed["exit_code"])
+    except Exception:
+        valid_output = False
+    if not valid_output:
         result["state"] = "malformed-output"
         result["diagnostics"] = ["helper-output-schema-mismatch"]
         add_uncertainty(result, command)
@@ -1215,9 +1359,7 @@ def main(argv=None):
         invocation, status = invoke(args, artifact, discovery, identity)
         mutation_uncertain = bool(args.invoke_args) and mutating(args.invoke_args[0])
         represented = emit_result(invocation, mutation_uncertain)
-        if not represented and status == 0:
-            return 2
-        if not represented and invocation.get("state") == "malformed-output":
+        if not represented:
             return 2
         return status
     except UsageError as error:
