@@ -230,28 +230,7 @@ impl Policy {
                 ));
             }
             if let Some(allowance) = &candidate.allowance {
-                if allowance
-                    .provider
-                    .as_deref()
-                    .is_some_and(|provider| !matches!(provider, "codex" | "grok" | "devin"))
-                {
-                    return Err(format!(
-                        "routing policy: {name} allowance.provider is unsupported"
-                    ));
-                }
-                for value in [allowance.reserve_percent, allowance.reserve_amount]
-                    .into_iter()
-                    .flatten()
-                {
-                    if !value.is_finite() || value < 0.0 {
-                        return Err(format!(
-                            "routing policy: {name} allowance reserve is invalid"
-                        ));
-                    }
-                }
-                if allowance.windows.iter().any(|window| window.is_empty()) {
-                    return Err(format!("routing policy: {name} allowance window is empty"));
-                }
+                validate_allowance(&format!("routing policy: {name} allowance"), allowance)?;
             }
             if let Some(estimate) = &candidate.spend.paid.estimate
                 && (!estimate.amount.is_finite()
@@ -295,6 +274,7 @@ pub struct HelperEntry {
     pub argv: Option<Vec<String>>,
     /// Additive form: `{"auto": true}` opts the role into policy selection.
     pub auto: bool,
+    pub allowance: Option<AllowancePolicy>,
 }
 
 pub type Helpers = BTreeMap<String, HelperEntry>;
@@ -316,7 +296,7 @@ enum JsonShape {
 enum JsonNumber {
     I64(i64),
     U64(u64),
-    F64,
+    F64(f64),
 }
 
 impl JsonNumber {
@@ -324,7 +304,7 @@ impl JsonNumber {
         match self {
             Self::I64(value) => u64::try_from(*value).ok(),
             Self::U64(value) => Some(*value),
-            Self::F64 => None,
+            Self::F64(_) => None,
         }
     }
 }
@@ -368,11 +348,11 @@ impl<'de> Visitor<'de> for JsonShapeVisitor {
         Ok(JsonShape::Number(JsonNumber::U64(value)))
     }
 
-    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(JsonShape::Number(JsonNumber::F64))
+        Ok(JsonShape::Number(JsonNumber::F64(value)))
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
@@ -670,6 +650,34 @@ impl HelpersDocument {
     }
 }
 
+fn json_shape_value(shape: &JsonShape) -> Result<serde_json::Value, String> {
+    match shape {
+        JsonShape::Null => Ok(serde_json::Value::Null),
+        JsonShape::Bool(value) => Ok((*value).into()),
+        JsonShape::Number(JsonNumber::I64(value)) => Ok((*value).into()),
+        JsonShape::Number(JsonNumber::U64(value)) => Ok((*value).into()),
+        JsonShape::Number(JsonNumber::F64(value)) => serde_json::Number::from_f64(*value)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| "non-finite number".to_string()),
+        JsonShape::String(value) => Ok(value.clone().into()),
+        JsonShape::Array(items) => items
+            .iter()
+            .map(json_shape_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
+        JsonShape::Object(fields) => {
+            let mut object = serde_json::Map::new();
+            for (key, value) in fields {
+                if object.contains_key(key) {
+                    return Err("contains a duplicate field".into());
+                }
+                object.insert(key.clone(), json_shape_value(value)?);
+            }
+            Ok(serde_json::Value::Object(object))
+        }
+    }
+}
+
 fn helper_entry_from_shape(role: &str, raw: &JsonShape) -> Result<HelperEntry, String> {
     let JsonShape::Object(fields) = raw else {
         return Err(format!("helpers.json: role {role} must be an object"));
@@ -678,6 +686,7 @@ fn helper_entry_from_shape(role: &str, raw: &JsonShape) -> Result<HelperEntry, S
     let mut template = None;
     let mut argv = None;
     let mut auto = false;
+    let mut allowance = None;
     for (field, value) in fields {
         if !seen.insert(field.as_str()) {
             return Err(format!(
@@ -718,6 +727,13 @@ fn helper_entry_from_shape(role: &str, raw: &JsonShape) -> Result<HelperEntry, S
                 };
                 auto = *value;
             }
+            "allowance" => {
+                let raw = json_shape_value(value)
+                    .map_err(|err| format!("helpers.json: role {role} field allowance {err}"))?;
+                allowance = Some(serde_json::from_value(raw).map_err(|err| {
+                    format!("helpers.json: role {role} field allowance is invalid: {err}")
+                })?);
+            }
             _ => {
                 return Err(format!(
                     "helpers.json: role {role} contains an unknown field"
@@ -729,7 +745,30 @@ fn helper_entry_from_shape(role: &str, raw: &JsonShape) -> Result<HelperEntry, S
         template,
         argv,
         auto,
+        allowance,
     })
+}
+
+fn validate_allowance(label: &str, allowance: &AllowancePolicy) -> Result<(), String> {
+    if let Some(provider) = &allowance.provider
+        && !matches!(provider.as_str(), "codex" | "grok" | "devin")
+    {
+        return Err(format!("{label}.provider is unsupported"));
+    }
+    for (field, value) in [
+        ("reserve_percent", allowance.reserve_percent),
+        ("reserve_amount", allowance.reserve_amount),
+    ] {
+        if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
+            return Err(format!(
+                "{label}.{field} must be a finite non-negative number"
+            ));
+        }
+    }
+    if allowance.windows.iter().any(|window| window.is_empty()) {
+        return Err(format!("{label}.windows entries must be nonempty"));
+    }
+    Ok(())
 }
 
 fn validate_helper(role: &str, entry: &HelperEntry) -> Result<(), String> {
@@ -755,6 +794,14 @@ fn validate_helper(role: &str, entry: &HelperEntry) -> Result<(), String> {
         return Err(format!(
             "helpers.json: role {role} argv must start with an absolute executable"
         ));
+    }
+    if entry.allowance.is_some() && (entry.auto || entry.template.is_some()) {
+        return Err(format!(
+            "helpers.json: role {role} allowance is only valid for a fixed argv entry"
+        ));
+    }
+    if let Some(allowance) = &entry.allowance {
+        validate_allowance(&format!("helpers.json: role {role} allowance"), allowance)?;
     }
     Ok(())
 }

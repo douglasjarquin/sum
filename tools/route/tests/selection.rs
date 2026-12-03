@@ -489,6 +489,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
             template: None,
             argv: None,
             auto: false,
+            allowance: None,
         },
     );
     let disabled_inputs = Inputs {

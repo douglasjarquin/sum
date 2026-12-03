@@ -23,11 +23,13 @@ There is no service, startup hook, reset, or task-store migration to undo.
 1. A current explicit user choice wins and is never substituted.
    A named template is passed as `--pin TEMPLATE`; a constraint on harness, account, model, or permission mode without a template name needs an inspected matching pin or the manual launch path because the selector request cannot express it.
 2. A fixed legacy `helpers.json` entry (`template`, `argv`, or both) stays a pin.
+   An argv-only entry may carry an optional `allowance` object using the same schema and validation as a policy template allowance; `allowance` is invalid on `auto` entries and named-template entries.
 3. A `helpers.json` entry of `{"auto": true}`, or a Work launch with no helpers file, uses the standing policy only when no explicit user constraint applies.
 
 A pin is still inspected: a missing template, missing executable, or a Codex command without `--no-daemon` refuses the launch instead of falling back.
 During recovery-filtered fixed selection, a named template that no longer matches its same-name `helpers.json` argv also refuses the launch.
 Ordinary explicit user selection keeps explicit-pin precedence over lower-precedence helper data.
+Recovery determines the authoritative launch pin with the same precedence: when `--pin` is present it is authoritative and `--helpers` is ignored completely, while helper data is consulted only when no explicit pin was supplied.
 Because the lower-precedence policy is not used for those launches, a malformed automatic policy or facts file does not disable a valid explicit pin or fixed helper.
 A factory role absent from `helpers.json` remains `role-not-configured`, as before.
 Malformed `helpers.json` document structure rejects the input before selection, but semantic validation is role-local: an invalid sibling role does not block a valid requested role, while an invalid requested role still exits 2.
@@ -243,6 +245,7 @@ A successful decision embeds the complete real `select` record in `launch_decisi
 For a fixed pin that collects live allowance evidence, the fixed launch is inspected once before collection and that frozen inspection is the launch identity used by the final decision.
 A fixed launch already permanently ineligible because of executable, wrapper, argv, digest, static policy, or foreign allowance-provider evidence never reaches live collection.
 A fixed argv-only helper pin remains argv-only.
+Its optional helper-entry `allowance` is the only allowance policy applied to that launch; recovery never consults a same-named policy template or Remainder pace telemetry as authorization for it.
 Recovery never invents a template name for it, and fallback from any pin is limited to templates explicitly listed in the recovery record's `pin.authorized_fallbacks`.
 
 With `--coordination-dir`, recovery uses a strictly read-only admission-store lookup and replaces self-attested reservation states only when reservation, assignment, role, template, and available task identity match.

@@ -260,14 +260,6 @@ fn fixed_permanently_ineligible(
         {
             return true;
         }
-        if candidate
-            .allowance
-            .as_ref()
-            .and_then(|allowance| allowance.provider.as_deref())
-            .is_some_and(|provider| provider != facts.harness)
-        {
-            return true;
-        }
         if let Some(rule) = policy.roles.get(&args.request.role) {
             let floor = rule.min_quality.max(args.request.min_quality.unwrap_or(0));
             if candidate.quality < floor
@@ -291,6 +283,20 @@ fn fixed_permanently_ineligible(
         {
             return true;
         }
+    }
+    let configured_provider = if argv_only {
+        helper_entry.and_then(|entry| entry.allowance.as_ref())
+    } else {
+        policy.and_then(|policy| {
+            policy
+                .templates
+                .get(&facts.template)
+                .and_then(|candidate| candidate.allowance.as_ref())
+        })
+    }
+    .and_then(|allowance| allowance.provider.as_deref());
+    if configured_provider.is_some_and(|provider| provider != facts.harness) {
+        return true;
     }
     if !argv_only
         && let Some(entry) = helper_entry
@@ -333,7 +339,7 @@ fn compute_decision_with_machine(
     // Lower-priority automatic inputs are read only when automatic selection is
     // actually reachable. A malformed routing policy or facts file must not
     // disable a higher-precedence explicit pin or fixed helper entry.
-    let helpers = if args.request.pin.is_some() && recovery_filter.is_none() {
+    let helpers = if args.request.pin.is_some() {
         // An ordinary explicit pin is higher precedence than helpers.json. Do
         // not even read the lower-precedence file, so a missing, malformed, or
         // mismatched helper cannot invalidate the explicit choice.
@@ -714,7 +720,9 @@ fn effective_recovery_pin(
     if let Some(pin) = &args.request.pin {
         pins.insert(RecoveryPin::Named(pin.clone()));
     }
-    if let Some(pin) = helper_fixed_pin(args, &input.role)? {
+    if args.request.pin.is_none()
+        && let Some(pin) = helper_fixed_pin(args, &input.role)?
+    {
         pins.insert(pin);
     }
     if let Some(pin) = &input.pin {
@@ -783,7 +791,11 @@ fn real_recovery_decision(
     };
 
     let pin_label = effective_recovery_pin(input, &args)?;
-    let helper_pin = helper_fixed_pin(&args, &input.role)?;
+    let helper_pin = if args.request.pin.is_none() {
+        helper_fixed_pin(&args, &input.role)?
+    } else {
+        None
+    };
     let input_pin = input.pin.as_ref().map(|pin| {
         pin.template
             .clone()
@@ -810,7 +822,8 @@ fn real_recovery_decision(
     let mut fixed_pin_unavailable = pin_rejected && fallbacks.is_empty();
     if pin_label == Some(RecoveryPin::ArgvOnly)
         && !use_authorized_fallbacks
-        && helper_fixed_pin(&args, &input.role)? != Some(RecoveryPin::ArgvOnly)
+        && args.request.pin.is_none()
+        && helper_pin != Some(RecoveryPin::ArgvOnly)
     {
         fixed_pin_unavailable = true;
     }

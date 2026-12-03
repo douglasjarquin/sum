@@ -638,15 +638,17 @@ fn fixed_allowance_assessment<'a>(
         &empty
     };
     let role = &request.role;
-    let allowance_policy = (launch_kind == FixedLaunchKind::Named)
-        .then(|| {
-            inputs
-                .policy
-                .as_ref()
-                .and_then(|(policy, _)| policy.templates.get(&facts.template))
-                .and_then(|candidate| candidate.allowance.as_ref())
-        })
-        .flatten();
+    let allowance_policy = match launch_kind {
+        FixedLaunchKind::Named => inputs
+            .policy
+            .as_ref()
+            .and_then(|(policy, _)| policy.templates.get(&facts.template))
+            .and_then(|candidate| candidate.allowance.as_ref()),
+        FixedLaunchKind::ArgvOnly => inputs
+            .helpers
+            .and_then(|helpers| helpers.get(role))
+            .and_then(|entry| entry.allowance.as_ref()),
+    };
     let mut require = request.require.clone();
     if let Some((policy, _)) = inputs.policy.as_ref()
         && let Some(rule) = policy.roles.get(role)
@@ -699,14 +701,6 @@ fn fixed_recovery_problems(
         {
             problems.push("launch-changed".into());
         }
-        if candidate
-            .allowance
-            .as_ref()
-            .and_then(|allowance| allowance.provider.as_deref())
-            .is_some_and(|provider| provider != facts.harness)
-        {
-            problems.push("allowance-provider-foreign".into());
-        }
         if let Some(rule) = policy.roles.get(&request.role) {
             let floor = rule.min_quality.max(request.min_quality.unwrap_or(0));
             if candidate.quality < floor {
@@ -735,6 +729,21 @@ fn fixed_recovery_problems(
                 _ => {}
             }
         }
+    }
+    let configured_provider = match launch_kind {
+        FixedLaunchKind::Named => inputs
+            .policy
+            .as_ref()
+            .and_then(|(policy, _)| policy.templates.get(&facts.template))
+            .and_then(|candidate| candidate.allowance.as_ref()),
+        FixedLaunchKind::ArgvOnly => inputs
+            .helpers
+            .and_then(|helpers| helpers.get(&request.role))
+            .and_then(|entry| entry.allowance.as_ref()),
+    }
+    .and_then(|allowance| allowance.provider.as_deref());
+    if configured_provider.is_some_and(|provider| provider != facts.harness) {
+        problems.push("allowance-provider-foreign".into());
     }
     let fixed_allowance = fixed_allowance_assessment(inputs, facts, request, launch_kind);
     let pools: BTreeSet<&str> = fixed_allowance

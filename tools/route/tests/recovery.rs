@@ -3520,3 +3520,257 @@ fn ambiguous_auth_receipt_precedes_generic_auth_blocker_in_both_input_orders() {
         "{decision}"
     );
 }
+
+#[test]
+fn recovery_argv_only_helper_allowance_reserve_controls_fixed_launch() {
+    for with_named_argv_policy in [false, true] {
+        for (amount, expected_code, expect_blocked) in [(10, 4, true), (50, 0, false)] {
+            let lab = SelectorLab::new();
+            if with_named_argv_policy {
+                let policy = lab.write_policy();
+                let mut policy_value: Value =
+                    serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+                let mut argv_policy = policy_value["templates"]["first"].clone();
+                argv_policy["allowance"] = json!({"windows":["daily"],"reserve_percent":80.0});
+                policy_value["templates"]["argv"] = argv_policy;
+                fs::write(&policy, serde_json::to_string(&policy_value).unwrap()).unwrap();
+            }
+            let mut evidence_value: Value =
+                serde_json::from_str(&devin_remainder_evidence("verified", "fresh", None)).unwrap();
+            evidence_value["windows"][0]["limits"][0]["amount"] = json!(amount);
+            let evidence = lab
+                .root
+                .join(format!("remainder-argv-reserve-{amount}.json"));
+            fs::write(&evidence, serde_json::to_string(&evidence_value).unwrap()).unwrap();
+            let helpers = lab.root.join(format!("helpers-argv-reserve-{amount}.json"));
+            fs::write(
+                &helpers,
+                format!(
+                    r#"{{"build":{{"argv":["{}","--permission-mode","dangerous"],"allowance":{{"windows":["daily"],"reserve_percent":20.0}}}}}}"#,
+                    lab.devin()
+                ),
+            )
+            .unwrap();
+            let input = lab.recovery_input(json!([prelaunch_attempt()]));
+            let (code, decision, stderr) = recover_with_extra(
+                &lab,
+                &input,
+                &[
+                    "--helpers",
+                    helpers.to_str().unwrap(),
+                    "--remainder-file",
+                    evidence.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(
+                code, expected_code,
+                "named={with_named_argv_policy} amount {amount}: {stderr}; {decision}"
+            );
+            let candidate = &decision["launch_decision"]["candidates"][0];
+            assert_eq!(
+                candidate["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("allowance-reserve-blocked")),
+                expect_blocked,
+                "named={with_named_argv_policy} amount {amount}: {decision}"
+            );
+            if expected_code == 0 {
+                assert_eq!(decision["action"], "select", "{decision}");
+                assert_eq!(decision["selected_template"], Value::Null, "{decision}");
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_argv_only_without_allowance_ignores_named_argv_policy() {
+    let lab = SelectorLab::new();
+    let policy = lab.write_policy();
+    let mut policy_value: Value =
+        serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+    let mut argv_policy = policy_value["templates"]["first"].clone();
+    argv_policy["allowance"] = json!({"windows":["daily"],"reserve_percent":20.0});
+    policy_value["templates"]["argv"] = argv_policy;
+    fs::write(&policy, serde_json::to_string(&policy_value).unwrap()).unwrap();
+
+    let mut evidence_value: Value =
+        serde_json::from_str(&devin_remainder_evidence("verified", "fresh", None)).unwrap();
+    evidence_value["windows"][0]["limits"][0]["amount"] = json!(10);
+    let evidence = lab.root.join("remainder-argv-unrelated-policy.json");
+    fs::write(&evidence, serde_json::to_string(&evidence_value).unwrap()).unwrap();
+    let helpers = lab.root.join("helpers-argv-unrelated-policy.json");
+    fs::write(
+        &helpers,
+        format!(
+            r#"{{"build":{{"argv":["{}","--permission-mode","dangerous"]}}}}"#,
+            lab.devin()
+        ),
+    )
+    .unwrap();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-file",
+            evidence.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "select");
+    assert!(
+        !decision["launch_decision"]["candidates"][0]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("allowance-reserve-blocked")),
+        "{decision}"
+    );
+}
+
+#[test]
+fn helper_allowance_is_rejected_outside_argv_only_or_when_malformed() {
+    for (label, entry) in [
+        (
+            "auto",
+            r#"{"auto":true,"allowance":{"reserve_percent":20.0}}"#,
+        ),
+        (
+            "named-template",
+            r#"{"template":"second","allowance":{"reserve_percent":20.0}}"#,
+        ),
+        (
+            "unknown-field",
+            r#"{"argv":["/bin/devin"],"allowance":{"bogus":true}}"#,
+        ),
+        (
+            "wrong-type",
+            r#"{"argv":["/bin/devin"],"allowance":{"reserve_percent":"20"}}"#,
+        ),
+    ] {
+        let lab = SelectorLab::new();
+        let helpers = lab
+            .root
+            .join(format!("helpers-invalid-allowance-{label}.json"));
+        fs::write(&helpers, format!(r#"{{"build":{entry}}}"#)).unwrap();
+        let input = lab.recovery_input(json!([prelaunch_attempt()]));
+        let (code, _, stderr) =
+            recover_with_extra(&lab, &input, &["--helpers", helpers.to_str().unwrap()]);
+        assert_eq!(code, 2, "{label}: {stderr}");
+        assert!(stderr.contains("helpers.json"), "{label}: {stderr}");
+    }
+}
+
+#[test]
+fn recovery_explicit_pin_ignores_lower_precedence_helpers_for_authorized_fallback() {
+    for (label, helpers_text) in [
+        (
+            "conflicting",
+            r#"{"build":{"template":"first"}}"#.to_string(),
+        ),
+        (
+            "malformed-entry",
+            r#"{"build":{"template":"../bad"}}"#.to_string(),
+        ),
+        ("malformed-json", "not json".to_string()),
+    ] {
+        let lab = SelectorLab::new();
+        lab.write_template("third", "Third body.\n");
+        let first = lab.launch_digest("first");
+        let second = lab.launch_digest("second");
+        let third = lab.launch_digest("third");
+        let devin = lab.devin();
+        let policy = lab.root.join(format!("policy-three-{label}.json"));
+        fs::write(
+            &policy,
+            format!(
+                r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{second}"}}}},"third":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{third}"}}}}}},"roles":{{"build":{{"preference":["first","second","third"]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let helpers = lab
+            .root
+            .join(format!("helpers-lower-precedence-{label}.json"));
+        fs::write(&helpers, helpers_text).unwrap();
+
+        let ordinary = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+            .args([
+                "select",
+                "--role",
+                "build",
+                "--pin",
+                "second",
+                "--helpers",
+                helpers.to_str().unwrap(),
+                "--templates-dir",
+                lab.root.join("templates").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ordinary.status.code(), Some(0), "{label}: {ordinary:?}");
+
+        let mut attempt = prelaunch_attempt();
+        attempt["template"] = json!("second");
+        let input_path = lab.recovery_input(json!([attempt]));
+        let mut input_value: Value =
+            serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+        input_value["pin"] = json!({"template":"second","authorized_fallbacks":["third"]});
+        fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+        let args = vec![
+            "recover".to_string(),
+            "--input".into(),
+            input_path.to_string_lossy().into_owned(),
+            "--role".into(),
+            "build".into(),
+            "--policy".into(),
+            policy.to_string_lossy().into_owned(),
+            "--templates-dir".into(),
+            lab.root.join("templates").to_string_lossy().into_owned(),
+            "--pin".into(),
+            "second".into(),
+            "--helpers".into(),
+            helpers.to_string_lossy().into_owned(),
+        ];
+        let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{label}: {stderr}; {stdout}");
+        let decision: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            decision["selected_template"], "third",
+            "{label}: {decision}"
+        );
+        assert_eq!(decision["permission_boundary"]["pin_preserved"], true);
+    }
+}
+
+#[test]
+fn recovery_pin_conflicts_still_fail_closed() {
+    let lab = SelectorLab::new();
+    let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
+    let mut input_value: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    input_value["pin"] = json!({"template":"first","authorized_fallbacks":[]});
+    fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+    let (code, _, stderr) = recover_with_extra(&lab, &input_path, &["--pin", "second"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("conflicting recovery pins"), "{stderr}");
+
+    let lab = SelectorLab::new();
+    let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
+    let mut input_value: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    input_value["pin"] = json!({"template":"second","authorized_fallbacks":[]});
+    fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+    let helpers = lab.root.join("helpers-conflicting-pin.json");
+    fs::write(&helpers, r#"{"build":{"template":"first"}}"#).unwrap();
+    let (code, _, stderr) =
+        recover_with_extra(&lab, &input_path, &["--helpers", helpers.to_str().unwrap()]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("conflicting recovery pins"), "{stderr}");
+}
