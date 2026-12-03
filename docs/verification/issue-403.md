@@ -30,7 +30,7 @@ Post-spawn mutating admission failures carry `reservation-effect-uncertain-recon
 
 ## Automated controlled evidence
 
-`tools/route/tests/discovery.rs` contains thirty-eight controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
+`tools/route/tests/discovery.rs` contains forty-three controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
 `tools/route/tests/admission.rs` contains controlled read-only, filtering, paging, nonblocking-special-file, and oversized-record tests.
 The discovery tests cover:
 
@@ -67,6 +67,10 @@ The discovery tests cover:
 - discovery-envelope overflow retaining the complete discovery schema within the byte bound;
 - direct UTF-8 byte emission remaining valid under `PYTHONIOENCODING=latin-1`;
 - mutating output overflow and invocation-envelope serialization loss both carrying uncertain-effect reconciliation evidence;
+- immutable terminal reservation receipts preventing stale `live` or `uncertain` reconciliation from reopening settled, failed, or released capacity after replacement admission;
+- exact explicit-pin identity validation for both selected and refused decisions;
+- valid missing-absolute-executable inspect diagnostics passing bounded validation;
+- artifact identity replacement during failed reservation preflight taking precedence over lock classification;
 - clean exit-2 usage handling for `--timeout-ms 0` without a Python traceback.
 
 `tests/test_route_discovery.py` adds three Cargo-free controlled tests proving that the resolver still returns structured `absent` and `explicitly-disabled` fallback states when no Rust toolchain or helper binary is present, while a missing explicit checkout remains a usage error rather than a helper state.
@@ -83,7 +87,7 @@ The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` w
 
 A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
 The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
-It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:fa834711fc9184d38a065488315cca2ae87e61ad4bf095375ba87aabfdd5507b`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:6f881450b9ba85fc03cd1794875adea7b27018483053b9f92846e879c2841714`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
 Controlled CLI tests also confirmed that helper file arguments reject FIFOs and symlinks without blocking, including immediate `select --previous <FIFO>` failure.
 The temporary directory was removed after the observation.
@@ -116,8 +120,8 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 223 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
-`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:fa834711fc9184d38a065488315cca2ae87e61ad4bf095375ba87aabfdd5507b`.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 228 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:6f881450b9ba85fc03cd1794875adea7b27018483053b9f92846e879c2841714`.
 New reservation records larger than 32 KiB are rejected before any reservation file is written.
 Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.
 Exact filtered or deterministically paged `reservations` reads provide bounded authoritative inspection without creating absent read-only state.

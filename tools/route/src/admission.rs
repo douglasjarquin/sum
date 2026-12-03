@@ -27,6 +27,15 @@ pub enum ReservationState {
     Released,
 }
 
+impl ReservationState {
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            ReservationState::Released | ReservationState::Settled | ReservationState::Failed
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -330,9 +339,7 @@ impl Store {
     ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
-        if reservation.state != ReservationState::Reserved
-            && reservation.state != ReservationState::Uncertain
-        {
+        if reservation.state.is_terminal() || reservation.state == ReservationState::Active {
             return Err("reservation-not-committable".into());
         }
         if reservation.policy_revision != policy_revision {
@@ -381,6 +388,9 @@ impl Store {
     pub fn release(&self, reservation_id: &str) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
+        if reservation.state.is_terminal() {
+            return Ok(reservation);
+        }
         reservation.state = ReservationState::Released;
         reservation.updated_at = now();
         self.write_atomic_locked(&reservation)?;
@@ -392,20 +402,18 @@ impl Store {
     pub fn reconcile(&self, reservation_id: &str, evidence: &str) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
+        if !matches!(evidence, "live" | "settled" | "failed" | "uncertain") {
+            return Err("unknown reconciliation evidence".into());
+        }
+        if reservation.state.is_terminal() {
+            return Ok(reservation);
+        }
         match evidence {
-            "live" => {
-                if reservation.state != ReservationState::Released {
-                    reservation.state = ReservationState::Active;
-                }
-            }
+            "live" => reservation.state = ReservationState::Active,
             "settled" => reservation.state = ReservationState::Settled,
             "failed" => reservation.state = ReservationState::Failed,
-            "uncertain" => {
-                if reservation.state != ReservationState::Released {
-                    reservation.state = ReservationState::Uncertain;
-                }
-            }
-            _ => return Err("unknown reconciliation evidence".into()),
+            "uncertain" => reservation.state = ReservationState::Uncertain,
+            _ => unreachable!("validated reconciliation evidence"),
         }
         reservation.updated_at = now();
         self.write_atomic_locked(&reservation)?;
@@ -628,10 +636,7 @@ fn check_limits(
 }
 
 fn live(reservation: &Reservation) -> bool {
-    matches!(
-        reservation.state,
-        ReservationState::Reserved | ReservationState::Active | ReservationState::Uncertain
-    )
+    !reservation.state.is_terminal()
 }
 
 fn valid_id(id: &str) -> bool {

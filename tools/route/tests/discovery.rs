@@ -2064,3 +2064,255 @@ fn real_fixed_argv_selection_passes_strict_validation_without_exposing_raw_argv(
     );
     assert!(result["output"]["launch"].get("argv").is_none());
 }
+
+#[test]
+fn stale_reconcile_cannot_reopen_terminal_records_after_capacity_is_reassigned() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    for (terminal_evidence, stale_evidence) in [("settled", "uncertain"), ("failed", "live")] {
+        let coordination = lab.root.join(format!("coordination-{terminal_evidence}"));
+        let coordination_arg = coordination.to_string_lossy().into_owned();
+        let checkout_arg = lab.target.to_string_lossy().into_owned();
+        let reserve = |assignment: &str| {
+            let args = vec![
+                "reserve",
+                "--coordination-dir",
+                &coordination_arg,
+                "--task-id",
+                "task",
+                "--assignment-id",
+                assignment,
+                "--role",
+                "dev",
+                "--template",
+                "worker",
+                "--policy-revision",
+                "policy",
+                "--template-revision",
+                "template",
+                "--checkout",
+                &checkout_arg,
+                "--total-limit",
+                "1",
+            ];
+            let output = lab.invoke_output(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "reserve {assignment}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["state"], "completed");
+            result["output"]["reservation_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let first = reserve(&format!("first-{terminal_evidence}"));
+        let output = lab.invoke_output(&[
+            "reconcile",
+            "--coordination-dir",
+            &coordination_arg,
+            "--reservation-id",
+            &first,
+            "--evidence",
+            terminal_evidence,
+        ]);
+        assert_eq!(output.status.code(), Some(0));
+        let replacement = reserve(&format!("replacement-{terminal_evidence}"));
+
+        let output = lab.invoke_output(&[
+            "reconcile",
+            "--coordination-dir",
+            &coordination_arg,
+            "--reservation-id",
+            &first,
+            "--evidence",
+            stale_evidence,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stale {stale_evidence}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "completed");
+        assert_eq!(result["output"]["state"], terminal_evidence);
+
+        let output = lab.invoke_output(&[
+            "reservations",
+            "--coordination-dir",
+            &coordination_arg,
+            "--reservation-id",
+            &replacement,
+        ]);
+        assert_eq!(output.status.code(), Some(0));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["output"][0]["state"], "reserved");
+    }
+}
+
+#[test]
+fn stale_reconcile_receipts_accept_unchanged_released_terminal_state() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let coordination = lab.root.join("coordination-released");
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+    let args = vec![
+        "reserve",
+        "--coordination-dir",
+        &coordination_arg,
+        "--task-id",
+        "task",
+        "--assignment-id",
+        "released-attempt",
+        "--role",
+        "dev",
+        "--template",
+        "worker",
+        "--policy-revision",
+        "policy",
+        "--template-revision",
+        "template",
+    ];
+    let output = lab.invoke_output(&args);
+    assert_eq!(output.status.code(), Some(0));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = result["output"]["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let output = lab.invoke_output(&[
+        "release",
+        "--coordination-dir",
+        &coordination_arg,
+        "--reservation-id",
+        &id,
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+
+    for evidence in ["live", "uncertain"] {
+        let output = lab.invoke_output(&[
+            "reconcile",
+            "--coordination-dir",
+            &coordination_arg,
+            "--reservation-id",
+            &id,
+            "--evidence",
+            evidence,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{evidence}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "completed");
+        assert_eq!(result["output"]["state"], "released");
+    }
+}
+
+#[test]
+fn explicit_pin_receipts_must_name_the_requested_pin_and_matching_template() {
+    let lab = Lab::new();
+    let invoke = |expected| {
+        let output = lab.invoke_output(&["select", "--role", "dev", "--pin", "required"]);
+        assert_eq!(output.status.code(), Some(expected));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    let mut mismatched: Value =
+        serde_json::from_str(&strict_decision_json("dev", "selected")).unwrap();
+    mismatched["requested_pin"] = "other".into();
+    mismatched["template"] = "other".into();
+    mismatched["launch"] = strict_launch_json("other");
+    install_branching_script(&lab, &[("select", mismatched.to_string(), 0)]);
+    assert_eq!(invoke(2)["state"], "malformed-output");
+
+    let mut mismatched_refusal: Value =
+        serde_json::from_str(&strict_decision_json("dev", "no-eligible-route")).unwrap();
+    mismatched_refusal["requested_pin"] = "other".into();
+    install_branching_script(&lab, &[("select", mismatched_refusal.to_string(), 3)]);
+    assert_eq!(invoke(2)["state"], "malformed-output");
+
+    let mut matching: Value =
+        serde_json::from_str(&strict_decision_json("dev", "selected")).unwrap();
+    matching["requested_pin"] = "required".into();
+    matching["template"] = "required".into();
+    matching["launch"] = strict_launch_json("required");
+    install_branching_script(&lab, &[("select", matching.to_string(), 0)]);
+    let result = invoke(0);
+    assert_eq!(result["state"], "completed");
+    assert_eq!(result["output"]["template"], "required");
+
+    let mut matching_refusal: Value =
+        serde_json::from_str(&strict_decision_json("dev", "no-eligible-route")).unwrap();
+    matching_refusal["requested_pin"] = "required".into();
+    install_branching_script(&lab, &[("select", matching_refusal.to_string(), 3)]);
+    let result = invoke(3);
+    assert_eq!(result["state"], "no-eligible");
+    assert_eq!(result["output"]["requested_pin"], "required");
+}
+
+#[test]
+fn missing_absolute_inspect_executable_is_a_valid_diagnostic_not_malformed_output() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = lab.root.join("templates-missing");
+    fs::create_dir_all(&templates).unwrap();
+    let missing = lab.root.join("missing-bin/codex");
+    fs::write(
+        templates.join("worker.md"),
+        format!(
+            "---\ndescription: test\ncommand: '\''{}'\'' '--no-daemon' '--model' 'x' '-s' 'read-only' '-a' 'never'\n---\nbody\n",
+            missing.display()
+        ),
+    )
+    .unwrap();
+    let output = lab.invoke_output(&[
+        "inspect",
+        "--templates-dir",
+        templates.to_str().unwrap(),
+        "worker",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "completed");
+    assert_eq!(result["output"]["executable_source"], "missing");
+    assert_eq!(result["output"]["executable"], Value::Null);
+    assert_eq!(result["output"]["launch_executable"], Value::Null);
+}
+
+#[test]
+fn artifact_change_during_failed_reservation_preflight_wins_over_lock_classification() {
+    let lab = Lab::new();
+    let coordination = lab.root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    let contract = valid_contract_json();
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nif [ \"$1\" = check-reservations ]; then release=$(dirname \"$0\"); target=$(dirname \"$release\"); mv \"$release\" \"$target/release-real\"; ln -s \"$target/release-real\" \"$release\"; printf 'lock is held\\n' >&2; exit 1; fi\nprintf 'unexpected\\n' >&2\nexit 9\n",
+        contract
+    ));
+    let output =
+        lab.discover_output_with_env(&["--coordination-dir", coordination.to_str().unwrap()], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "incompatible");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "artifact-changed-during-verification")
+    );
+}

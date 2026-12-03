@@ -810,15 +810,15 @@ def probe(args):
         reservation_state, reservation_diagnostics = reservation_compatibility(
             artifact, args.coordination_dir, args.timeout_ms
         )
+        if artifact_changed(artifact, identity):
+            result["state"] = "incompatible"
+            result["diagnostics"] = ["artifact-changed-during-verification"]
+            return result, artifact, checkout, None
     result["reservation"] = reservation_state
     if reservation_state == "incompatible":
         result["state"] = "inaccessible-reservation"
         result["diagnostics"] = reservation_diagnostics
         return result, artifact, checkout, identity
-    if artifact_changed(artifact, identity):
-        result["state"] = "incompatible"
-        result["diagnostics"] = ["artifact-changed-during-verification"]
-        return result, artifact, checkout, None
     result["state"] = "available"
     result["available"] = True
     result["diagnostics"] = []
@@ -916,7 +916,7 @@ def valid_env_wrapper(value):
     return value is None or nonempty_string(value)
 
 
-def valid_launch_facts(launch, template=None):
+def valid_launch_facts(launch, template=None, allow_missing=False):
     if type(launch) is not dict:
         return False
     if not nonempty_string(launch.get("template")):
@@ -927,11 +927,16 @@ def valid_launch_facts(launch, template=None):
         return False
     if not valid_digest_string(launch.get("launch_digest")):
         return False
-    if not absolute_path_string(launch.get("executable")):
-        return False
+    executable_source = launch.get("executable_source")
+    if executable_source == "missing":
+        if not allow_missing or launch.get("executable") is not None or launch.get("launch_executable") is not None:
+            return False
+    else:
+        if not absolute_path_string(launch.get("executable")):
+            return False
+        if type(executable_source) is not str or executable_source not in {"absolute", "path"}:
+            return False
     if not nonempty_string(launch.get("executable_spec")):
-        return False
-    if type(launch.get("executable_source")) is not str or launch["executable_source"] not in {"absolute", "path"}:
         return False
     if not valid_env_wrapper(launch.get("env_wrapper")):
         return False
@@ -982,6 +987,14 @@ def valid_decision_output(command, argv, output, exit_code):
     requested_role = option_value(argv, "--role")
     if not requested_role or output.get("role") != requested_role:
         return False
+    requested_pin = option_value(argv, "--pin")
+    if requested_pin is not None:
+        if output.get("requested_pin") != requested_pin:
+            return False
+        if exit_code == 0 and (
+            output.get("source") != "user-pin" or output.get("template") != requested_pin
+        ):
+            return False
     if type(output.get("outcome")) is not str or output["outcome"] not in {"selected", "no-eligible-route"}:
         return False
     if type(output.get("source")) is not str or output["source"] not in {"user-pin", "helpers-pin", "policy", "none"}:
@@ -1045,7 +1058,7 @@ def valid_inspect_output(argv, output):
     template = positional[-1] if positional else None
     if not template or output.get("template") != template:
         return False
-    return valid_launch_facts(output, template)
+    return valid_launch_facts(output, template, allow_missing=True)
 
 
 def valid_reservation_state(value):
@@ -1156,13 +1169,14 @@ def validate_invocation_output(command, argv, output, exit_code):
                     return False
         if command == "reconcile":
             evidence = option_value(argv, "--evidence")
-            expected = {
-                "live": "active",
-                "settled": "settled",
-                "failed": "failed",
-                "uncertain": "uncertain",
+            terminal = {"released", "settled", "failed"}
+            allowed = {
+                "live": {"active"} | terminal,
+                "settled": {"settled", "released"},
+                "failed": {"failed", "released"},
+                "uncertain": {"uncertain"} | terminal,
             }.get(evidence)
-            if expected is None or output.get("state") != expected:
+            if allowed is None or output.get("state") not in allowed:
                 return False
         return True
     if command == "reservations":

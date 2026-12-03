@@ -103,6 +103,7 @@ python3 "$SUM_CHECKOUT/tools/route/discover.py" \
 
 The invocation mode emits strict `sum-route-invocation-v1` JSON with `state`, `available`, `artifact`, `exit_code`, parsed `output`, and `diagnostics`.
 The owner validates the parsed response for the exact requested operation and role/template/reservation identity before trusting it, while unknown additive response fields remain opaque.
+When the request passes an explicit `--pin TEMPLATE`, a valid selected response must be a `user-pin` selection of that same template in its top-level and launch identity, and a valid no-route response must preserve that same `requested_pin`.
 A valid exit-0 helper result is `completed` and exits 0.
 A valid `select` exit-3 decision is `no-eligible` and exits 3, distinctly from helper crashes, invalid input, timeouts, oversized output, malformed JSON, schema mismatches, and artifact replacement.
 Every failure after a mutating admission command is spawned carries `reservation-effect-uncertain-reconcile-required`; reconcile the exact attempt before release, retry, or capacity accounting.
@@ -222,6 +223,7 @@ A paid route is usable only with `authorization: "standing"`; its `enforcement` 
 No spend state is inferred from balances, Codex Fast, model names, or template names.
 
 Fill `approved` from the bounded `inspect --templates-dir <dir> -- <template>` invocation output, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, canonical permission profile (`inherited` when the command sets none), launch digest, template revision, and only the names of any `env` assignments.
+When the template names a missing absolute executable, a valid inspection reports `executable_source: "missing"` with null executable fields; that truthful diagnostic is not malformed output, but it is never launch approval.
 Automatic standing-policy selection never treats `inherited` as a verifiable permission approval, even when the policy repeats that value; the candidate is ineligible as `permission-unverifiable`.
 The launch-bound argv must establish the harness's complete primary permission posture and bind every ambient-configurable grant that can widen that posture, not merely set one permission-related option.
 For Codex, that means no `--profile`/`-p` and either an all-in-one launch switch such as `--approve-for-me` or `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, or both an explicit sandbox (`--sandbox` or `-c 'sandbox_mode="workspace-write"'`) and explicit approval (`--ask-for-approval` or `-c 'approval_policy="never"'`).
@@ -373,6 +375,7 @@ Supplying a different non-omitted limit at commit is a mismatch error; omitting 
 If that recheck fails, leave the reservation counted and reconcile or release it only from explicit evidence after inspecting policy/template input provenance.
 `release` is for a definitive failed launch or settled attempt.
 `reconcile` records the exact evidenced outcome as `active`, `settled`, `failed`, or `uncertain`.
+`released`, `settled`, and `failed` are immutable terminal states: a stale reconcile returns the unchanged terminal receipt and never reopens capacity or returns the record to `active`, `uncertain`, or `reserved`.
 `reconcile uncertain` keeps possibly-live work counted; elapsed time alone never expires a reservation.
 All mutating and read-only admission subcommands print JSON on success, use exit 0 for success and exit 2 for input/store/admission failure, reject unknown flags and positional arguments, and reject non-finite or negative estimates.
 A new reservation whose serialized record would exceed 32 KiB is rejected before any reservation file is written.
