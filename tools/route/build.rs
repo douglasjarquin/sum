@@ -12,6 +12,7 @@ fn append_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn source_files(dir: &Path, base: &Path, files: &mut Vec<PathBuf>) {
+    println!("cargo:rerun-if-changed={}", dir.display());
     for entry in fs::read_dir(dir).expect("read source directory") {
         let entry = entry.expect("source directory entry");
         let path = entry.path();

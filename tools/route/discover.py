@@ -419,7 +419,8 @@ def main(argv=None):
                     result["available"] = True
 
     if result["state"] == "available" and args.coordination_dir is not None:
-        state, diagnostics = reservation_probe(args.coordination_dir.expanduser().resolve())
+        coordination = Path(os.path.abspath(args.coordination_dir.expanduser()))
+        state, diagnostics = reservation_probe(coordination)
         result["reservation"] = state
         if state != "compatible":
             result["state"] = "inaccessible-reservation"

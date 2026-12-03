@@ -450,4 +450,17 @@ fn corrupt_or_locked_reservation_files_are_unavailable_not_capacity_truth() {
             .iter()
             .any(|item| item == "reservation-store-inaccessible")
     );
+
+    let link = lab.root.join("coordination-link");
+    std::os::unix::fs::symlink(&coordination, &link).unwrap();
+    let link_arg = link.to_string_lossy().into_owned();
+    let result = lab.discover(&["--coordination-dir", &link_arg]);
+    assert_eq!(state(&result), "inaccessible-reservation");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-coordination-inaccessible")
+    );
 }
