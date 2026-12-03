@@ -1185,6 +1185,359 @@ pub fn assess_for_launch(
     )
 }
 
+type ReadingSignature = (String, Option<u64>, Option<String>, Option<String>);
+
+fn canonical_observation_key(observation: &Observation) -> String {
+    serde_json::to_string(observation).unwrap_or_default()
+}
+
+fn canonical_window_key(window: &Window) -> String {
+    serde_json::to_string(window).unwrap_or_default()
+}
+
+fn single_non_none<T: Clone + PartialEq>(values: impl IntoIterator<Item = Option<T>>) -> Option<T> {
+    let mut found = None;
+    for value in values.into_iter().flatten() {
+        match &found {
+            None => found = Some(value),
+            Some(existing) if *existing == value => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+fn window_reading_signature(window: &Window) -> Vec<ReadingSignature> {
+    let reset = resolved_reset_at(window);
+    let readings: BTreeSet<_> = window
+        .limits
+        .iter()
+        .filter(|limit| limit.field == "remaining")
+        .map(|limit| {
+            (
+                limit.state.clone(),
+                limit
+                    .amount
+                    .as_ref()
+                    .and_then(Number::as_f64)
+                    .map(f64::to_bits),
+                reset.clone().or_else(|| limit.reset_at.clone()),
+                limit.duration.clone(),
+            )
+        })
+        .collect();
+    readings.into_iter().collect()
+}
+
+fn reconcile_window_copies(copies: &[&Window]) -> Window {
+    let mut ordered = copies.to_vec();
+    ordered.sort_by_key(|window| canonical_window_key(window));
+    let mut merged = ordered[0].clone();
+    let same_scope = ordered.iter().all(|window| window.scope == merged.scope);
+    let same_unit = ordered.iter().all(|window| window.unit == merged.unit);
+    let signatures: BTreeSet<_> = ordered
+        .iter()
+        .map(|window| window_reading_signature(window))
+        .collect();
+    let resets: BTreeSet<_> = ordered
+        .iter()
+        .map(|window| resolved_reset_at(window))
+        .collect();
+    let same_pace = ordered.iter().all(|window| window.pace == merged.pace);
+    let same_embedded_metadata = ordered
+        .iter()
+        .all(|window| window.metadata == merged.metadata);
+    if same_scope
+        && same_unit
+        && same_pace
+        && same_embedded_metadata
+        && resets.len() == 1
+        && signatures.len() == 1
+    {
+        merged.extra = BTreeMap::new();
+        return merged;
+    }
+
+    merged.limits = vec![Limit {
+        id: "reconciled-remaining".into(),
+        field: "remaining".into(),
+        state: "unknown".into(),
+        amount: None,
+        reset_at: None,
+        duration: None,
+    }];
+    merged.pace = None;
+    merged.metadata = None;
+    merged.extra = BTreeMap::new();
+    merged
+}
+
+fn reconcile_windows(observations: &[&Observation]) -> Vec<Window> {
+    let ids: BTreeSet<_> = observations
+        .iter()
+        .flat_map(|observation| observation.windows.iter().map(|window| window.id.as_str()))
+        .collect();
+    ids.into_iter()
+        .map(|id| {
+            let copies: Vec<_> = observations
+                .iter()
+                .filter_map(|observation| observation.windows.iter().find(|window| window.id == id))
+                .collect();
+            reconcile_window_copies(&copies)
+        })
+        .collect()
+}
+
+fn merge_applicability(entries: &[&WindowMetadata]) -> Applicability {
+    let kinds: BTreeSet<_> = entries
+        .iter()
+        .map(|metadata| metadata.applicability.kind.as_str())
+        .collect();
+    let executions: BTreeSet<_> = entries
+        .iter()
+        .map(|metadata| metadata.applicability.execution.as_str())
+        .collect();
+    Applicability {
+        kind: if kinds.len() == 1 {
+            entries[0].applicability.kind.clone()
+        } else {
+            "unknown".into()
+        },
+        subject: single_non_none(
+            entries
+                .iter()
+                .map(|metadata| metadata.applicability.subject.clone()),
+        ),
+        execution: if executions.len() == 1 {
+            entries[0].applicability.execution.clone()
+        } else {
+            "unknown".into()
+        },
+        extra: BTreeMap::new(),
+    }
+}
+
+fn merge_window_metadata(entries: &[&WindowMetadata]) -> WindowMetadata {
+    if entries.len() == 1 {
+        return entries[0].clone();
+    }
+    let source_identifiers: BTreeSet<_> = entries
+        .iter()
+        .flat_map(|metadata| metadata.source_identifiers.iter().cloned())
+        .collect();
+    let mut provider_identifiers = BTreeMap::new();
+    for identifier in entries
+        .iter()
+        .flat_map(|metadata| metadata.provider_identifiers.iter())
+    {
+        provider_identifiers.insert(
+            (identifier.field.clone(), identifier.value.clone()),
+            identifier.clone(),
+        );
+    }
+    let categories: BTreeSet<_> = entries
+        .iter()
+        .map(|metadata| metadata.category.as_str())
+        .collect();
+    let pool_statuses: BTreeSet<_> = entries
+        .iter()
+        .map(|metadata| metadata.pool.status.as_str())
+        .collect();
+    let pool_established = pool_statuses.len() == 1 && pool_statuses.contains("established");
+    let jointly_limits: BTreeSet<_> = if pool_established {
+        entries
+            .iter()
+            .flat_map(|metadata| metadata.pool.jointly_limits.iter().cloned())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    WindowMetadata {
+        source_identifiers: source_identifiers.into_iter().collect(),
+        provider_identifier: single_non_none(
+            entries
+                .iter()
+                .map(|metadata| metadata.provider_identifier.clone()),
+        ),
+        provider_identifiers: provider_identifiers.into_values().collect(),
+        category: if categories.len() == 1 {
+            entries[0].category.clone()
+        } else {
+            "unknown".into()
+        },
+        applicability: merge_applicability(entries),
+        pool: Pool {
+            status: if pool_established {
+                "established".into()
+            } else {
+                "unknown".into()
+            },
+            id: if pool_established {
+                single_non_none(entries.iter().map(|metadata| metadata.pool.id.clone()))
+            } else {
+                None
+            },
+            jointly_limits: jointly_limits.into_iter().collect(),
+            extra: BTreeMap::new(),
+        },
+        extra: BTreeMap::new(),
+    }
+}
+
+fn reconcile_observation_metadata(
+    observations: &[&Observation],
+    merged: &Observation,
+) -> Option<ObservationMetadata> {
+    let metadatas: Vec<_> = observations
+        .iter()
+        .filter_map(|observation| observation.observation_metadata.as_ref())
+        .collect();
+    if metadatas.is_empty() {
+        return None;
+    }
+    let mut result = metadatas[0].clone();
+    result.provider = merged.provider.clone();
+    result.profile = merged.profile.clone();
+    result.observed_at = merged.observed_at.clone();
+    if metadatas.len() > 1 {
+        result.source_binding = if metadatas
+            .iter()
+            .all(|metadata| metadata.source_binding == result.source_binding)
+        {
+            result.source_binding.clone()
+        } else {
+            SourceBinding::default()
+        };
+        result.availability_controls = if metadatas
+            .iter()
+            .all(|metadata| metadata.availability_controls == result.availability_controls)
+        {
+            result.availability_controls.clone()
+        } else {
+            metadatas
+                .iter()
+                .find_map(|metadata| metadata.availability_controls.clone())
+                .map(|mut controls| {
+                    controls.credits_has_credits = "unknown".into();
+                    controls.credits_unlimited = "unknown".into();
+                    controls.spend_control_reached = "unknown".into();
+                    controls.rate_limit_allowed = "unknown".into();
+                    controls.rate_limit_limit_reached = "unknown".into();
+                    controls.rate_limit_reached_type = None;
+                    controls.extra_usage_enabled = "unknown".into();
+                    controls.spend_cap_status = "unknown".into();
+                    controls.extra = BTreeMap::new();
+                    controls
+                })
+        };
+        result.extra = BTreeMap::new();
+    }
+    let window_ids: BTreeSet<_> = metadatas
+        .iter()
+        .flat_map(|metadata| metadata.windows.keys().cloned())
+        .collect();
+    result.windows = window_ids
+        .into_iter()
+        .map(|window_id| {
+            let entries: Vec<_> = metadatas
+                .iter()
+                .filter_map(|metadata| metadata.windows.get(&window_id))
+                .collect();
+            (window_id, merge_window_metadata(&entries))
+        })
+        .collect();
+    Some(result)
+}
+
+fn reconcile_equal_time_observations(observations: &[&Observation]) -> Observation {
+    let mut ordered = observations.to_vec();
+    ordered.sort_by_key(|observation| canonical_observation_key(observation));
+    let mut merged = ordered[0].clone();
+    merged.account = if ordered
+        .iter()
+        .all(|observation| observation.account == merged.account)
+    {
+        merged.account.clone()
+    } else {
+        AccountIdentity {
+            last_observed: String::new(),
+            binding: "unknown".into(),
+        }
+    };
+    merged.source = if ordered
+        .iter()
+        .all(|observation| observation.source == merged.source)
+    {
+        merged.source.clone()
+    } else {
+        SourceIdentity {
+            kind: String::new(),
+            name: String::new(),
+        }
+    };
+    merged.source_at = if ordered
+        .iter()
+        .all(|observation| observation.source_at == merged.source_at)
+    {
+        merged.source_at.clone()
+    } else {
+        ordered
+            .iter()
+            .filter_map(|observation| observation.source_at.as_deref())
+            .min_by_key(|source_at| parse_time_precise(source_at).unwrap_or((i64::MAX, u32::MAX)))
+            .map(str::to_string)
+    };
+    merged.freshness = if ordered
+        .iter()
+        .all(|observation| observation.freshness == "fresh")
+    {
+        "fresh".into()
+    } else if ordered
+        .iter()
+        .any(|observation| observation.freshness == "stale")
+    {
+        "stale".into()
+    } else {
+        "unknown".into()
+    };
+    merged.outcome = if ordered
+        .iter()
+        .any(|observation| observation.outcome == "unavailable")
+    {
+        "unavailable".into()
+    } else if ordered
+        .iter()
+        .any(|observation| observation.outcome == "partial")
+    {
+        "partial".into()
+    } else {
+        "complete".into()
+    };
+    let mut failures = BTreeMap::new();
+    for failure in ordered
+        .iter()
+        .flat_map(|observation| observation.failures.iter())
+    {
+        failures.insert(
+            serde_json::to_string(failure).unwrap_or_default(),
+            failure.clone(),
+        );
+    }
+    merged.failures = failures.into_values().collect();
+    merged.collection_context = if ordered
+        .iter()
+        .all(|observation| observation.collection_context == merged.collection_context)
+    {
+        merged.collection_context.clone()
+    } else {
+        None
+    };
+    merged.extra = BTreeMap::new();
+    merged.windows = reconcile_windows(&ordered);
+    merged.observation_metadata = reconcile_observation_metadata(&ordered, &merged);
+    merged
+}
+
 pub fn assess_at(
     evidence: &EvidenceSet,
     harness: &str,
@@ -1229,7 +1582,10 @@ pub fn assess_at(
             })
             .collect()
     };
-    let Some(observation) = observations.first().copied() else {
+    let Some(newest_time) = observations
+        .first()
+        .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
+    else {
         return absent_assessment(
             &provider,
             evidence,
@@ -1238,6 +1594,14 @@ pub fn assess_at(
             unscoped_outcome_allowed(&provider, policy, launch_env_keys),
         );
     };
+    let newest_observations: Vec<_> = observations
+        .into_iter()
+        .filter(|observation| {
+            parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)) == newest_time
+        })
+        .collect();
+    let reconciled = reconcile_equal_time_observations(&newest_observations);
+    let observation = &reconciled;
     let context_ok = true;
     let mut status = match observation.freshness.as_str() {
         "stale" => AllowanceStatus::Stale,
@@ -1567,17 +1931,14 @@ fn template_context_matches(
         Some(observed) => collection_context.is_some_and(|expected| observed == expected),
         None => matches!(expected, None | Some("default")),
     };
-    if !provenance_matches || observation.profile != effective_profile {
+    if !provenance_matches
+        || observation.profile != effective_profile
+        || observation.account.binding == "mismatch"
+    {
         return false;
     }
     match expected {
-        None | Some("default") => {
-            !custom_context
-                && matches!(
-                    observation.account.binding.as_str(),
-                    "verified" | "historical" | "unknown"
-                )
-        }
+        None | Some("default") => !custom_context,
         Some(reference) if valid_source_reference(reference) => {
             established_reference == Some(reference)
         }
@@ -1677,11 +2038,12 @@ fn included_constraint_windows<'a>(
                 continue;
             };
             let id = window.id.as_str();
-            let reverse_linked = metadata
-                .pool
-                .jointly_limits
-                .iter()
-                .any(|other| linked.contains(other.as_str()));
+            let reverse_linked = metadata.pool.status == "established"
+                && metadata
+                    .pool
+                    .jointly_limits
+                    .iter()
+                    .any(|other| linked.contains(other.as_str()));
             if reverse_linked && !linked.contains(id) {
                 match linked_class(observation, window) {
                     LinkedClass::Included => {
@@ -1692,6 +2054,9 @@ fn included_constraint_windows<'a>(
                 }
             }
             if !linked.contains(id) {
+                continue;
+            }
+            if metadata.pool.status != "established" {
                 continue;
             }
             for target_id in &metadata.pool.jointly_limits {
