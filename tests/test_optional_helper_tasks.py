@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -191,6 +192,78 @@ class OptionalHelperTasksTest(unittest.TestCase):
             installed = caller / "relbin" / "sum-judge"
             self.assertEqual(Path(result.stdout.strip()).resolve(), installed.resolve())
             self.assertEqual(installed.read_text(), "fake sum-judge\n")
+
+    def test_mise_run_resolves_relative_dirs_from_the_invoking_directory(self):
+        mise = shutil.which("mise")
+        self.assertIsNotNone(mise)
+        accidental = (ROOT / "relbin", ROOT / "cargotarget")
+        self.assertFalse(any(path.exists() for path in accidental))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            caller = root / "caller"
+            caller.mkdir()
+            home = root / "home"
+            home.mkdir()
+            log = root / "cargo-args"
+            bin_dir = home / "fake-bin"
+            bin_dir.mkdir()
+            cargo = bin_dir / "cargo"
+            cargo.write_text(FAKE_CARGO)
+            cargo.chmod(0o755)
+            env = os.environ.copy()
+            for key in (
+                "MISE_ORIGINAL_CWD",
+                "MISE_TASK_NAME",
+                "MISE_TASK_FILE",
+                "MISE_TASK_DIR",
+                "SUM_BIN_DIR",
+                "CARGO_TARGET_DIR",
+            ):
+                env.pop(key, None)
+            env.update(
+                {
+                    "HOME": str(home),
+                    "TMPDIR": str(root),
+                    "PATH": os.pathsep.join(
+                        (str(bin_dir), str(Path(mise).parent), "/usr/bin", "/bin")
+                    ),
+                    "SUM_BIN_DIR": "relbin",
+                    "CARGO_TARGET_DIR": "cargotarget",
+                    "CARGO_ARGS_LOG": str(log),
+                }
+            )
+            try:
+                result = subprocess.run(
+                    [mise, "--cd", str(ROOT), "run", "judge:install"],
+                    cwd=caller,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                installed = caller / "relbin" / "sum-judge"
+                self.assertTrue(installed.is_file(), result.stdout)
+                self.assertEqual(installed.read_text(), "fake sum-judge\n")
+                printed = [
+                    line
+                    for line in result.stdout.splitlines()
+                    if line.endswith(f"{os.sep}relbin{os.sep}sum-judge")
+                ]
+                self.assertEqual(len(printed), 1, result.stdout)
+                self.assertEqual(Path(printed[0]).resolve(), installed.resolve())
+                self.assertNotEqual(installed.resolve(), (ROOT / "relbin" / "sum-judge").resolve())
+                target = (caller / "cargotarget").resolve()
+                self.assertTrue((target / "release" / "sum-judge").is_file())
+                logged = log.read_text()
+                self.assertIn(f"--target-dir {target}", logged)
+                self.assertNotIn(str((ROOT / "cargotarget").resolve()), logged)
+                self.assertFalse((ROOT / "relbin").exists())
+                self.assertFalse((ROOT / "cargotarget").exists())
+                self.assertFalse((home / ".local" / "bin").exists())
+            finally:
+                for path in accidental:
+                    if path.exists():
+                        shutil.rmtree(path)
 
     def test_default_destination_is_home_local_bin(self):
         with tempfile.TemporaryDirectory() as tmp:

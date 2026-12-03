@@ -14,7 +14,10 @@ Read [Independent adoption and updates](../../docs/update.md) and the [legacy bo
 
 When `hc` is on `PATH`, run `hc ls --json`.
 That listing is the live set, without `--all`.
-Stop when any listed terminal has this checkout as its `cwd`.
+Canonicalize this checkout's path, and each listed terminal `cwd`, before comparing them.
+A listed terminal is active when its `cwd` is this checkout or a subdirectory inside it.
+Stop when any listed terminal is active.
+Stop when an active helper brief is known to reference this checkout's absolute paths.
 Finish or settle that helper before changing the instructions it is using.
 If `hc ls --json` fails, stop and report that failure.
 When `hc` is absent, there is no live helper listing to inspect, and the Git checks below still apply.

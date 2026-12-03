@@ -4,9 +4,11 @@
 
 # Build one optional helper with a locked release, and optionally install it.
 # SUM_BIN_DIR is the directory that receives the binary, defaulting to
-# $HOME/.local/bin. A relative SUM_BIN_DIR is resolved from the caller's
-# working directory. CARGO_TARGET_DIR selects the Cargo target directory;
-# otherwise the build uses tools/<helper>/target inside this checkout.
+# $HOME/.local/bin. Relative SUM_BIN_DIR and CARGO_TARGET_DIR values are
+# resolved from MISE_ORIGINAL_CWD when set, otherwise from the process
+# working directory, and canonicalized when that directory exists.
+# Absolute paths are kept as given. Without CARGO_TARGET_DIR, the build
+# uses tools/<helper>/target inside this checkout.
 OPTIONAL_HELPER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 OPTIONAL_HELPER_TMP=""
 
@@ -31,7 +33,11 @@ optional_helper_main() {
       ;;
   esac
 
-  caller_pwd="$(pwd -P)"
+  # mise file tasks cd to the checkout before this script starts.
+  caller_pwd="${MISE_ORIGINAL_CWD:-$(pwd -P)}"
+  if [[ -d "$caller_pwd" ]]; then
+    caller_pwd="$(cd "$caller_pwd" && pwd -P)"
+  fi
   cd "$OPTIONAL_HELPER_ROOT"
 
   if ! command -v cargo >/dev/null 2>&1; then
