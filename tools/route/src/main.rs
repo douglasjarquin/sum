@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sum_route::admission::{Estimate, Limits, ReserveRequest, Store};
+use sum_route::admission::{Estimate, Limits, ReservationState, ReserveRequest, Store};
 use sum_route::digest;
 use sum_route::policy::{self, Facts, Policy};
 use sum_route::recovery;
@@ -204,15 +204,43 @@ fn fixed_launch_facts(
 
 fn fixed_permanently_ineligible(
     args: &Args,
-    templates_dir: &std::path::Path,
     helpers: Option<&policy::Helpers>,
     policy: Option<&Policy>,
     facts: &template::LaunchFacts,
+    recovery_filter: Option<&select::SelectionFilter>,
 ) -> bool {
     if facts.executable.is_none() || (facts.harness == "codex" && !facts.no_daemon) {
         return true;
     }
-    if let Some(policy) = policy
+    if args
+        .request
+        .machine
+        .as_deref()
+        .is_some_and(|machine| local_machine().as_deref() != Some(machine))
+    {
+        return true;
+    }
+    if let Some(authority) = recovery_filter.and_then(|filter| filter.authority.as_ref()) {
+        if !authority.allowed_permissions.is_empty()
+            && !authority.allowed_permissions.contains(&facts.permission)
+        {
+            return true;
+        }
+        if !authority.allowed_contexts.is_empty()
+            && args
+                .request
+                .context
+                .as_ref()
+                .is_none_or(|context| !authority.allowed_contexts.contains(context))
+        {
+            return true;
+        }
+    }
+    let helper_entry = helpers.and_then(|helpers| helpers.get(&args.request.role));
+    let argv_only = args.request.pin.is_none()
+        && helper_entry.is_some_and(|entry| entry.template.is_none() && entry.argv.is_some());
+    if !argv_only
+        && let Some(policy) = policy
         && let Some(candidate) = policy.templates.get(&facts.template)
     {
         let approved = &candidate.approved;
@@ -255,18 +283,13 @@ fn fixed_permanently_ineligible(
             return true;
         }
     }
-    if let Some(entry) = helpers.and_then(|helpers| helpers.get(&args.request.role))
+    if !argv_only
+        && let Some(entry) = helper_entry
         && entry.template.as_deref() == Some(facts.template.as_str())
         && let Some(argv) = &entry.argv
+        && facts.command_argv != *argv
     {
-        let command = template::load(templates_dir, &facts.template)
-            .ok()
-            .map(|template| {
-                template::split_command(&template.frontmatter["command"]).unwrap_or_default()
-            });
-        if command.as_ref() != Some(argv) {
-            return true;
-        }
+        return true;
     }
     false
 }
@@ -390,10 +413,10 @@ fn compute_decision(
                 && facts.harness == *provider
                 && !fixed_permanently_ineligible(
                     args,
-                    &templates_dir,
                     helpers.as_ref(),
                     policy.as_ref().map(|(policy, _)| policy),
                     facts,
+                    recovery_filter,
                 )
             {
                 let profile = facts
@@ -698,14 +721,15 @@ fn real_recovery_decision(
     // Rejected-route history is a union over the immutable attempt chain, not
     // only the latest folded observation for each assignment.
     let rejected = recovery::rejected_templates(&input.attempts);
-    let cooldowns: Vec<select::PoolCooldownFilter> = recovery::pool_cooldowns(input, &attempts)
-        .into_iter()
-        .map(|cooldown| select::PoolCooldownFilter {
-            pool_keys: cooldown.pool_keys,
-            usable_timing: cooldown.usable_timing,
-            wait_until: cooldown.wait_until,
-        })
-        .collect();
+    let cooldowns: Vec<select::PoolCooldownFilter> =
+        recovery::pool_cooldowns(input, &input.attempts)
+            .into_iter()
+            .map(|cooldown| select::PoolCooldownFilter {
+                pool_keys: cooldown.pool_keys,
+                usable_timing: cooldown.usable_timing,
+                wait_until: cooldown.wait_until,
+            })
+            .collect();
     let authority = select::SelectionAuthority {
         allowed_accounts: input.authority.allowed_accounts.iter().cloned().collect(),
         allowed_permissions: input
@@ -1063,27 +1087,55 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
         && needs_lookup
     {
         let reservations = Store::reservations_readonly(dir)?;
+        let mut verification_failed = false;
+        let mut identity_mismatch = false;
+        let mut affected: Vec<String> = Vec::new();
         for attempt in &mut input.attempts {
-            if let Some(id) = &attempt.reservation_id {
-                let Some(current) = reservations
-                    .iter()
-                    .find(|reservation| reservation.reservation_id == *id)
-                else {
-                    return Err(format!("reservation {id} not present in admission store"));
-                };
-                let identity_matches = current.assignment_id == attempt.assignment_id
-                    && current.role == input.role
-                    && current.template == attempt.template
-                    && input
-                        .task_id
-                        .as_ref()
-                        .is_none_or(|task_id| *task_id == current.task_id);
-                if !identity_matches {
-                    forced_decision = Some(recovery::reservation_identity_mismatch(&input));
-                    break;
+            let Some(id) = &attempt.reservation_id else {
+                continue;
+            };
+            let assignment_id = attempt.assignment_id.clone();
+            let Some(current) = reservations
+                .iter()
+                .find(|reservation| reservation.reservation_id == *id)
+            else {
+                verification_failed = true;
+                if !affected.contains(&assignment_id) {
+                    affected.push(assignment_id.clone());
                 }
-                attempt.reservation_state = Some(current.state.clone());
+                continue;
+            };
+            let identity_matches = current.assignment_id == attempt.assignment_id
+                && current.role == input.role
+                && current.template == attempt.template
+                && input
+                    .task_id
+                    .as_ref()
+                    .is_none_or(|task_id| *task_id == current.task_id);
+            if !identity_matches {
+                verification_failed = true;
+                identity_mismatch = true;
+                if !affected.contains(&assignment_id) {
+                    affected.push(assignment_id.clone());
+                }
+                continue;
             }
+            attempt.reservation_state = Some(current.state.clone());
+            if !matches!(current.state, ReservationState::Released)
+                && !affected.contains(&assignment_id)
+            {
+                affected.push(assignment_id.clone());
+            }
+        }
+        if verification_failed {
+            let blocker = if identity_mismatch {
+                "reservation-identity-mismatch"
+            } else {
+                "reservation-store-verification-required"
+            };
+            forced_decision = Some(recovery::reservation_reconciliation(
+                &input, blocker, &affected,
+            ));
         }
     }
     let decision = match forced_decision {

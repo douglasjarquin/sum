@@ -782,6 +782,22 @@ fn potentially_live_or_undelivered(attempt: &Attempt) -> bool {
             && (!attempt.writer_settled || !attempt.external_actions_rechecked))
 }
 
+fn partial_work_unresolved(attempt: &Attempt) -> bool {
+    if attempt.worktree_changes != WorktreeChanges::PartialWork {
+        return false;
+    }
+    !attempt.writer_settled
+        || attempt
+            .candidate_head
+            .as_deref()
+            .is_none_or(|head| !valid_commitish(head))
+        || attempt
+            .checkpoint_ref
+            .as_deref()
+            .is_none_or(|reference| reference.trim().is_empty())
+        || !attempt.external_actions_rechecked
+}
+
 fn unresolved_evidence(attempt: &Attempt) -> bool {
     if classification_contradicts_evidence(attempt) {
         return true;
@@ -792,7 +808,7 @@ fn unresolved_evidence(attempt: &Attempt) -> bool {
     if attempt.worktree_changes == WorktreeChanges::Unknown {
         return true;
     }
-    if attempt.worktree_changes == WorktreeChanges::PartialWork {
+    if partial_work_unresolved(attempt) {
         return true;
     }
     if potentially_live_or_undelivered(attempt) {
@@ -808,16 +824,10 @@ fn unresolved_evidence(attempt: &Attempt) -> bool {
 }
 
 /// Evidence that remains open until an exact reconciliation receipt resolves
-/// it. Terminal meter/auth outcomes and valid partial-work handoff evidence are
-/// consequential, but they are not reconciliation-pending launch evidence.
+/// it. Unresolved launch, writer, worktree, external-action, partial-work, or
+/// reservation evidence stays open regardless of the outcome label attached to
+/// the observation.
 fn open_reconciliation_evidence(attempt: &Attempt) -> bool {
-    if matches!(
-        attempt.outcome,
-        AttemptOutcome::UnavailableMeter | AttemptOutcome::AuthOrTrustProblem
-    ) || attempt.worktree_changes == WorktreeChanges::PartialWork
-    {
-        return false;
-    }
     unresolved_evidence(attempt)
 }
 
@@ -899,13 +909,18 @@ fn observation_time_key(attempt: &Attempt) -> (i64, u32) {
     attempt_time(attempt).unwrap_or((i64::MIN, 0))
 }
 
+fn attempt_content_key(attempt: &Attempt) -> String {
+    serde_json::to_string(attempt).expect("attempt serializes deterministically")
+}
+
 fn chronological_attempts(attempts: &[Attempt]) -> Vec<Attempt> {
-    let mut indexed: Vec<(usize, &Attempt)> = attempts.iter().enumerate().collect();
-    indexed.sort_by_key(|(index, attempt)| (observation_time_key(attempt), *index));
-    indexed
-        .into_iter()
-        .map(|(_, attempt)| attempt.clone())
-        .collect()
+    let mut ordered: Vec<&Attempt> = attempts.iter().collect();
+    ordered.sort_by(|left, right| {
+        observation_time_key(left)
+            .cmp(&observation_time_key(right))
+            .then_with(|| attempt_content_key(left).cmp(&attempt_content_key(right)))
+    });
+    ordered.into_iter().cloned().collect()
 }
 
 pub fn attempt_launch_kind(attempt: &Attempt) -> LaunchKind {
@@ -923,7 +938,8 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
     let mut order: Vec<String> = Vec::new();
     let mut folded: BTreeMap<String, Attempt> = BTreeMap::new();
     let mut open_unresolved: Vec<Attempt> = Vec::new();
-    for attempt in &ordered_input {
+    let mut processed_receipts: Vec<ReconciliationReceipt> = Vec::new();
+    for (attempt_index, attempt) in ordered_input.iter().enumerate() {
         if let Some(previous) = folded.get(&attempt.assignment_id) {
             if previous.template != attempt.template {
                 return Err("attempt-template-identity-changed".into());
@@ -945,7 +961,7 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
             // must not erase a materially different intervening unresolved
             // observation for the same assignment, even when that intervening
             // row is the immediately preceding folded row.
-            if attempt.reconciliation_receipt.is_some() {
+            if let Some(receipt) = &attempt.reconciliation_receipt {
                 let matches: Vec<usize> = open_unresolved
                     .iter()
                     .enumerate()
@@ -955,16 +971,35 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
                     })
                     .map(|(index, _)| index)
                     .collect();
-                if matches.is_empty()
-                    && open_unresolved
+                if matches.len() == 1 {
+                    for index in matches.into_iter().rev() {
+                        open_unresolved.remove(index);
+                    }
+                    if !processed_receipts
                         .iter()
-                        .any(|open| open.assignment_id == attempt.assignment_id)
+                        .any(|processed| reconciliation_material_eq(processed, receipt))
+                    {
+                        processed_receipts.push(receipt.clone());
+                    }
+                } else if matches.is_empty()
+                    && !processed_receipts
+                        .iter()
+                        .any(|processed| reconciliation_material_eq(processed, receipt))
                 {
-                    return Err("attempt-observation-contradicts-unresolved-history".into());
+                    let ever_matched = ordered_input[..attempt_index].iter().any(|previous| {
+                        previous.assignment_id == attempt.assignment_id
+                            && resolution_verified(attempt, previous)
+                    });
+                    let still_open = open_unresolved
+                        .iter()
+                        .any(|open| open.assignment_id == attempt.assignment_id);
+                    if !ever_matched || still_open {
+                        return Err("attempt-observation-contradicts-unresolved-history".into());
+                    }
                 }
-                for index in matches.into_iter().rev() {
-                    open_unresolved.remove(index);
-                }
+                // More than one materially distinct matching observation makes
+                // the receipt target ambiguous. Leave every matching observation
+                // open so the semantic gate fails closed for reconciliation.
             }
             if !attempt_material_eq(attempt, previous)
                 && unresolved_evidence(previous)
@@ -1475,6 +1510,25 @@ pub fn reservation_store_unverified(input: &RecoveryInput) -> RecoveryDecision {
     decision
 }
 
+/// Final reconciliation decision for reservation verification failures,
+/// restricted to assignments whose reservation actually failed verification or
+/// remains unsettled.
+pub fn reservation_reconciliation(
+    input: &RecoveryInput,
+    blocker: &str,
+    assignment_ids: &[String],
+) -> RecoveryDecision {
+    let attempts = chronological_attempts(&input.attempts);
+    let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+    decision.blockers.push(blocker.into());
+    decision.reservation_action = ReservationAction::ReconcileRequired;
+    for assignment_id in assignment_ids {
+        mark_reconciliation(&mut decision, assignment_id);
+    }
+    finalize_reconciliation(&mut decision, &attempts);
+    decision
+}
+
 /// Final reconciliation decision for an admission record whose locked identity
 /// does not belong to the failed assignment that referenced it.
 pub fn reservation_identity_mismatch(input: &RecoveryInput) -> RecoveryDecision {
@@ -1535,6 +1589,11 @@ pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCo
     attempts
         .iter()
         .filter(|attempt| attempt.outcome == AttemptOutcome::ConfirmedNativeQuotaRefusal)
+        .filter(|attempt| attempt.evidence_source == EvidenceSource::NativeProviderRefusal)
+        .filter(|attempt| {
+            evidence_bool(attempt.launch_receipt.as_ref(), true) == EvidenceBool::True
+                && evidence_bool(attempt.launch_receipt.as_ref(), false) == EvidenceBool::True
+        })
         .filter(|attempt| !attempt.pool_keys.is_empty())
         .map(|attempt| {
             let observed = attempt.observed_at.as_deref().and_then(parse_time_precise);
@@ -1601,7 +1660,7 @@ fn finish_flattened(
     let latest = attempts.last().expect("nonempty attempts");
     let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, 0));
     let failed = rejected_templates(&input.attempts);
-    let cooldowns = pool_cooldowns(input, &attempts);
+    let cooldowns = pool_cooldowns(input, &input.attempts);
 
     let mut pin_allowed: Option<BTreeSet<String>> = None;
     if let Some(pin) = &input.pin {

@@ -297,13 +297,16 @@ The typed outcomes are:
 
 Outcome labels never override contradictory native evidence.
 A dispatchable outcome with `first_message_sent: false`, missing launch delivery evidence without completed settlement reconciliation, a non-native quota evidence source, or a pre-launch label contradicted by startup or worktree evidence is `reconcile-required` rather than a replacement trigger.
-Repeated rows for one `assignment_id` are sorted stably by parsed UTC `observed_at` before they fold into one attempt for the finite retry budget, and that same chronological contract orders cross-assignment partial-work and unresolved-state checks regardless of input array order.
+Repeated rows for one `assignment_id` are sorted by parsed UTC `observed_at` before they fold into one attempt for the finite retry budget, and that same chronological contract orders cross-assignment partial-work and unresolved-state checks regardless of input array order.
+Equal or omitted observation times are ordered by deterministic typed attempt content rather than caller array position.
 Template, launch kind, and reservation identity remain immutable within one assignment.
 No possibly-live earlier attempt, unknown worktree state, classification contradiction, or unproven delivery/writer state may be hidden by a later row without an explicit matching verified reconciliation receipt.
 Duplicate-observation equality uses material typed state only; unknown extension data on an attempt or nested receipt neither makes duplicates distinct nor reconciles a difference.
 A reconciliation receipt carries typed `assignment_id`, `disposition`, `prior_outcome`, and `prior_observed_at` fields.
 Only `verified`, `verified-resolved`, `resolved`, or `reconciled` dispositions can reconcile history, and the prior outcome plus parsed UTC observation instant must match the exact older observation.
-A receipt clears only that matching observation; materially distinct intervening unresolved observations for the same assignment remain open and require reconciliation.
+A receipt clears exactly one matching observation; materially distinct intervening unresolved observations for the same assignment remain open and require reconciliation.
+When two materially distinct open observations share the targeted outcome and observation instant, the receipt target is ambiguous, clears nothing, and remains `reconcile-required`.
+Replaying an identical receipt after it already cleared its target is idempotent and does not erase the original structured reconciliation decision.
 Receipt-shaped keys left in unknown extension data have no effect.
 
 The output schema is `sum-route-recovery-decision-v1`.
@@ -319,7 +322,8 @@ The scalar `reservation_id` is populated only when that reservation belongs to t
 Retries are finite because `max_attempts` counts distinct launch assignments in one attempt chain.
 Every route rejected by a definitive pre-launch failure, confirmed quota refusal, or settled worker failure is excluded for the rest of that chain, so recovery cannot cycle back to it.
 A confirmed quota refusal with known pool keys also cooldowns untried automatic or fixed routes sharing those demonstrated keys only when a `reset_at` or `retry_at` strictly after the observed refusal establishes clearing or future backoff.
-Only surviving native-confirmed quota evidence creates that cooldown; once the quota-labeled observation is reconciled to another outcome, its pool keys impose no shared-pool exclusion.
+Only coherent native-confirmed quota evidence creates that cooldown, and the immutable attempt chain retains that cooldown even when a later same-assignment row folds over it for outcome accounting.
+A non-native or delivery-contradicted quota label imposes no shared-pool exclusion.
 A reset/retry timestamp earlier than or equal to the refusal establishes nothing.
 A demonstrated shared pool with no usable post-refusal timing blocks same-pool replacements as `shared-pool-exhausted-no-reset` for the chain.
 Without pool keys the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.

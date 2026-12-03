@@ -419,25 +419,25 @@ fn pinned(
         Source::UserPin => "user-pin",
         _ => "helpers-pin",
     };
-    let frozen = inputs
+    let facts = match inputs
         .fixed_launch
         .filter(|facts| facts.template == name)
-        .cloned();
-    let loaded = template::load(inputs.templates_dir, name)
-        .and_then(|t| template::inspect(&t).map(|f| (t, f)));
-    let (tpl, facts) = match (frozen, loaded) {
-        (Some(facts), Ok((tpl, _))) => (Some(tpl), facts),
-        (Some(facts), Err(_)) => (None, facts),
-        (None, Ok((tpl, facts))) => (Some(tpl), facts),
-        (None, Err(err)) => return decision.refuse(&["pinned-template-unavailable", err.code()]),
+        .cloned()
+    {
+        Some(facts) => facts,
+        None => match template::load(inputs.templates_dir, name)
+            .and_then(|template| template::inspect(&template))
+        {
+            Ok(facts) => facts,
+            Err(err) => return decision.refuse(&["pinned-template-unavailable", err.code()]),
+        },
     };
     observe_template(&mut decision, &facts);
     let mut problems = launch_problems(&facts);
-    if let (Some(argv), Some(tpl)) = (argv, tpl.as_ref()) {
-        let command = template::split_command(&tpl.frontmatter["command"]).unwrap_or_default();
-        if command != argv {
-            problems.push("helpers-argv-mismatch".into());
-        }
+    if let Some(argv) = argv
+        && facts.command_argv != argv
+    {
+        problems.push("helpers-argv-mismatch".into());
     }
     decision.template = Some(name.to_string());
     problems.extend(fixed_authority_problems(
@@ -460,7 +460,7 @@ fn pinned(
             template: name.to_string(),
             preference: 1,
             eligible: problems.is_empty(),
-            quota: crate::policy::Quota::Unknown,
+            quota: fixed_effective_quota(inputs, &facts.template, allowance.as_ref()),
             allowance: allowance.clone(),
             spend: fixed_spend_decision(inputs, &facts, allowance.as_ref(), FixedLaunchKind::Named),
             reasons: problems.clone(),
@@ -569,6 +569,20 @@ fn effective_quota_with_allowance(
     }
 }
 
+fn fixed_effective_quota(
+    inputs: &Inputs,
+    template: &str,
+    allowance: Option<&AllowanceAssessment>,
+) -> Quota {
+    let observed = inputs
+        .facts
+        .as_ref()
+        .and_then(|(facts, _)| facts.templates.get(template))
+        .map(|observed| observed.quota)
+        .unwrap_or(Quota::Unknown);
+    effective_quota_with_allowance(observed, allowance)
+}
+
 fn fixed_spend_decision(
     inputs: &Inputs,
     facts: &LaunchFacts,
@@ -584,7 +598,7 @@ fn fixed_spend_decision(
         .and_then(|(policy, _)| policy.templates.get(&facts.template))
         .map(|candidate| candidate.spend.clone())
         .unwrap_or_default();
-    let quota = effective_quota_with_allowance(Quota::Unknown, allowance);
+    let quota = fixed_effective_quota(inputs, &facts.template, allowance);
     Some(spend_decision(
         quota,
         allowance,
@@ -739,6 +753,32 @@ fn fixed_recovery_problems(
                 .is_some_and(|authority| !authority.paid_allowed)
         {
             problems.push("paid-route-not-within-standing-authorization".into());
+        }
+        if spend.route == SpendRoute::None {
+            if let Some(assessment) = fixed_allowance.as_ref() {
+                if assessment.reserve_blocked {
+                    problems.push("allowance-reserve-blocked".into());
+                }
+                if assessment.current_zero
+                    || matches!(
+                        (assessment.status, assessment.value),
+                        (
+                            crate::remainder::AllowanceStatus::Fresh
+                                | crate::remainder::AllowanceStatus::FreshHistoricalBinding
+                                | crate::remainder::AllowanceStatus::Partial,
+                            crate::remainder::AllowanceValue::Zero
+                        )
+                    )
+                {
+                    problems.push("allowance-zero".into());
+                }
+            }
+            if fixed_effective_quota(inputs, &facts.template, fixed_allowance.as_ref())
+                == crate::policy::Quota::Exhausted
+                && !problems.iter().any(|reason| reason == "allowance-zero")
+            {
+                problems.push("quota-exhausted".into());
+            }
         }
     }
     problems
