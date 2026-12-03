@@ -1609,25 +1609,10 @@ fn resolve_workspace_root(raw: &str, launch_cwd: Option<&Path>) -> Option<String
     } else {
         launch_cwd?.join(path)
     };
-    let normalized = lexical_normalize(&path);
-    let canonical = canonicalize_allow_missing(&normalized)?;
+    let canonical = canonicalize_allow_missing(&path)?;
     canonical
         .is_absolute()
         .then(|| canonical.to_string_lossy().into_owned())
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
 }
 
 /// Canonical, sorted permission-affecting flags; `inherited` when the argv sets none.

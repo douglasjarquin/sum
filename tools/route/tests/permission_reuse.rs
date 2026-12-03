@@ -1921,6 +1921,16 @@ fn select_inherited_boundary_with_args(
     facts: &template::LaunchFacts,
     extra_args: &[String],
 ) -> std::process::Output {
+    select_inherited_boundary_with_spelling(lab, cwd.to_str().unwrap(), facts, extra_args, None)
+}
+
+fn select_inherited_boundary_with_spelling(
+    lab: &Lab,
+    cwd: &str,
+    facts: &template::LaunchFacts,
+    extra_args: &[String],
+    process_cwd: Option<&Path>,
+) -> std::process::Output {
     let mut policy = lab.policy();
     policy["templates"]["codex-inherited"] =
         lab.candidate_from_facts("codex-inherited", facts.clone());
@@ -1928,7 +1938,8 @@ fn select_inherited_boundary_with_args(
     let policy_path = lab.root.join("boundary-routing.json");
     fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
     let machine = local_machine();
-    Command::new(env!("CARGO_BIN_EXE_sum-route"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sum-route"));
+    command
         .args([
             "select",
             "--role",
@@ -1946,13 +1957,15 @@ fn select_inherited_boundary_with_args(
             "--operation",
             "implement",
             "--launch-cwd",
-            cwd.to_str().unwrap(),
+            cwd,
             "--require-technical-boundary",
             "read-only-fs",
         ])
-        .args(extra_args)
-        .output()
-        .unwrap()
+        .args(extra_args);
+    if let Some(process_cwd) = process_cwd {
+        command.current_dir(process_cwd);
+    }
+    command.output().unwrap()
 }
 
 #[test]
@@ -2357,6 +2370,242 @@ fn codex_symlinked_nested_launch_discovers_physical_checkout_root() {
             "{mode}: {}",
             String::from_utf8_lossy(&output.stdout)
         );
+    }
+}
+
+#[test]
+fn codex_parent_traversal_through_symlink_uses_physical_checkout() {
+    let lab = Lab::new();
+    lab.inventory();
+    let repo = lab.root.join("parent-physical-repo");
+    let child = repo.join("child");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(&child).unwrap();
+    write_read_only_layer_config(&repo);
+    let home = write_codex_home(&lab, Some(&danger_home_trusting(&repo)));
+    inherited_codex(&lab, &home);
+    let lexical_parent = lab.root.join("parent-lexical-cwd");
+    fs::create_dir_all(&lexical_parent).unwrap();
+    std::os::unix::fs::symlink(&child, lexical_parent.join("checkout-child")).unwrap();
+    let launch = lexical_parent.join("checkout-child/..");
+
+    let facts = inspect_at(&lab, "codex-inherited", &launch);
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Observed,
+        "{}",
+        facts.effective_permission
+    );
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=read-only"),
+        "{}",
+        facts.effective_permission
+    );
+
+    let helpers = lab.root.join("parent-helpers.json");
+    fs::write(&helpers, r#"{"build":{"template":"codex-inherited"}}"#).unwrap();
+    let fixed_args = vec![
+        "--helpers".to_string(),
+        helpers.to_string_lossy().into_owned(),
+    ];
+    let pin_args = vec!["--pin".to_string(), "codex-inherited".to_string()];
+    let spellings = [
+        (launch.to_string_lossy().into_owned(), None),
+        (
+            "checkout-child/..".to_string(),
+            Some(lexical_parent.as_path()),
+        ),
+    ];
+    for (spelling, process_cwd) in spellings {
+        for (mode, extra_args) in [
+            ("automatic", Vec::new()),
+            ("fixed-helper", fixed_args.clone()),
+            ("explicit-pin", pin_args.clone()),
+        ] {
+            let output = select_inherited_boundary_with_spelling(
+                &lab,
+                &spelling,
+                &facts,
+                &extra_args,
+                process_cwd,
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{mode}/{spelling}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_parent_traversal_through_symlink_never_uses_lexical_parent_permissions() {
+    let lab = Lab::new();
+    lab.inventory();
+    let danger_repo = lab.root.join("danger-physical-repo");
+    let danger_child = danger_repo.join("child");
+    fs::create_dir_all(danger_repo.join(".git")).unwrap();
+    fs::write(danger_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(&danger_child).unwrap();
+    write_danger_layer_config(&danger_repo);
+    let lexical_parent = lab.root.join("read-only-lexical-repo");
+    fs::create_dir_all(lexical_parent.join(".git")).unwrap();
+    fs::write(lexical_parent.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    write_read_only_layer_config(&lexical_parent);
+    std::os::unix::fs::symlink(&danger_child, lexical_parent.join("danger-child")).unwrap();
+    let launch = lexical_parent.join("danger-child/..");
+
+    let mut config = danger_home_trusting(&danger_repo);
+    let lexical_key = fs::canonicalize(&lexical_parent)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    config.push_str(&format!(
+        "[projects.\"{lexical_key}\"]\ntrust_level = \"trusted\"\n"
+    ));
+    let home = write_codex_home(&lab, Some(&config));
+    inherited_codex(&lab, &home);
+
+    let facts = inspect_at(&lab, "codex-inherited", &launch);
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Observed,
+        "{}",
+        facts.effective_permission
+    );
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=danger-full-access"),
+        "{}",
+        facts.effective_permission
+    );
+
+    let helpers = lab.root.join("danger-parent-helpers.json");
+    fs::write(&helpers, r#"{"build":{"template":"codex-inherited"}}"#).unwrap();
+    let fixed_args = vec![
+        "--helpers".to_string(),
+        helpers.to_string_lossy().into_owned(),
+    ];
+    let pin_args = vec!["--pin".to_string(), "codex-inherited".to_string()];
+    let spellings = [
+        (launch.to_string_lossy().into_owned(), None),
+        (
+            "danger-child/..".to_string(),
+            Some(lexical_parent.as_path()),
+        ),
+    ];
+    for (spelling, process_cwd) in spellings {
+        for (mode, extra_args) in [
+            ("automatic", Vec::new()),
+            ("fixed-helper", fixed_args.clone()),
+            ("explicit-pin", pin_args.clone()),
+        ] {
+            let output = select_inherited_boundary_with_spelling(
+                &lab,
+                &spelling,
+                &facts,
+                &extra_args,
+                process_cwd,
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "{mode}/{spelling}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("technical-boundary-unsupported:read-only-fs"),
+                "{mode}/{spelling}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_parent_traversal_through_nonexistent_child_fails_closed() {
+    let lab = Lab::new();
+    lab.inventory();
+    let existing = lab.root.join("existing-launch-parent");
+    fs::create_dir_all(&existing).unwrap();
+    let launch = existing.join("missing/..");
+    let repo = lab.root.join("nonexistent-control-repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    write_read_only_layer_config(&repo);
+    let home = write_codex_home(&lab, Some(&danger_home_trusting(&repo)));
+    inherited_codex(&lab, &home);
+
+    let facts = inspect_at(&lab, "codex-inherited", &launch);
+    assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
+    assert_eq!(facts.permission_config_digest, None);
+    assert_eq!(facts.effective_permission, "inherited");
+
+    let file_launch = existing.join("launch-file");
+    fs::write(&file_launch, "not a directory\n").unwrap();
+    let file_facts = inspect_at(&lab, "codex-inherited", &file_launch);
+    assert_eq!(file_facts.permission_posture, PermissionPosture::Unknown);
+    assert_eq!(file_facts.permission_config_digest, None);
+    let output = select_inherited_boundary(&lab, &file_launch, &file_facts);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("technical-boundary-unknown:read-only-fs"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let helpers = lab.root.join("nonexistent-parent-helpers.json");
+    fs::write(&helpers, r#"{"build":{"template":"codex-inherited"}}"#).unwrap();
+    let fixed_args = vec![
+        "--helpers".to_string(),
+        helpers.to_string_lossy().into_owned(),
+    ];
+    let pin_args = vec!["--pin".to_string(), "codex-inherited".to_string()];
+    let spellings = [
+        (launch.to_string_lossy().into_owned(), None),
+        ("missing/..".to_string(), Some(existing.as_path())),
+    ];
+    for (spelling, process_cwd) in spellings {
+        for (mode, extra_args) in [
+            ("automatic", Vec::new()),
+            ("fixed-helper", fixed_args.clone()),
+            ("explicit-pin", pin_args.clone()),
+        ] {
+            let output = select_inherited_boundary_with_spelling(
+                &lab,
+                &spelling,
+                &facts,
+                &extra_args,
+                process_cwd,
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "{mode}/{spelling}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("technical-boundary-unknown:read-only-fs"),
+                "{mode}/{spelling}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
     }
 }
 

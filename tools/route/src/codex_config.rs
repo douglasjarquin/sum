@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::digest;
 
@@ -126,23 +126,8 @@ fn directory_metadata(path: &Path) -> Result<(), CodexConfigError> {
 }
 
 fn canonicalize_directory_rejecting_leaf_symlink(path: &Path) -> Result<PathBuf, CodexConfigError> {
-    let normalized = lexical_normalize(path);
-    directory_metadata(&normalized)?;
-    std::fs::canonicalize(normalized).map_err(|_| CodexConfigError::Invalid)
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
+    directory_metadata(path)?;
+    std::fs::canonicalize(path).map_err(|_| CodexConfigError::Invalid)
 }
 
 fn resolve_writable_root(raw: &str, base_dir: &Path) -> Option<String> {
@@ -155,8 +140,7 @@ fn resolve_writable_root(raw: &str, base_dir: &Path) -> Option<String> {
     } else {
         base_dir.join(path)
     };
-    let normalized = lexical_normalize(&path);
-    let canonical = canonicalize_allow_missing(&normalized)?;
+    let canonical = canonicalize_allow_missing(&path)?;
     canonical
         .is_absolute()
         .then(|| canonical.to_string_lossy().into_owned())
@@ -455,7 +439,7 @@ fn gitdir_pointer_value(path: &Path, base: &Path) -> Result<PathBuf, CodexConfig
 
 fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, CodexConfigError> {
     regular_metadata(pointer)?;
-    let raw_gitdir = lexical_normalize(&gitdir_pointer_value(pointer, marker_dir)?);
+    let raw_gitdir = gitdir_pointer_value(pointer, marker_dir)?;
     let gitdir = canonicalize_directory_rejecting_leaf_symlink(&raw_gitdir)?;
     let head_path = gitdir.join("HEAD");
     let backlink_path = gitdir.join("gitdir");
@@ -511,7 +495,7 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
     if gitdir.parent() != Some(common.join("worktrees").as_path()) {
         return Err(CodexConfigError::Invalid);
     }
-    let main_root = raw_gitdir
+    let main_root = gitdir
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
@@ -542,7 +526,6 @@ fn linked_repository_root(marker_dir: &Path, pointer: &Path) -> Result<PathBuf, 
 }
 
 fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
-    let cwd = lexical_normalize(cwd);
     for ancestor in cwd.ancestors() {
         let marker = ancestor.join(".git");
         let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
@@ -569,14 +552,13 @@ fn discover_project(cwd: &Path) -> Result<ProjectDiscovery, CodexConfigError> {
         return Err(CodexConfigError::Invalid);
     }
     Ok(ProjectDiscovery {
-        root: cwd,
+        root: cwd.to_path_buf(),
         repository_root: None,
     })
 }
 
 fn project_paths(cwd: &Path) -> Result<(ProjectDiscovery, Vec<PathBuf>), CodexConfigError> {
-    let cwd = lexical_normalize(cwd);
-    let discovery = discover_project(&cwd)?;
+    let discovery = discover_project(cwd)?;
     let mut dirs = Vec::new();
     for ancestor in cwd.ancestors() {
         dirs.push(ancestor);
@@ -765,15 +747,16 @@ fn inspect_with_managed_path(
     let home = codex_home(env_overrides).ok_or(CodexConfigError::HomeUnavailable)?;
     let launch_cwd = launch_cwd.ok_or(CodexConfigError::LaunchCwdMissing)?;
     let launch_cwd = if launch_cwd.is_absolute() {
-        lexical_normalize(launch_cwd)
+        launch_cwd.to_path_buf()
     } else {
-        lexical_normalize(
-            &std::env::current_dir()
-                .map_err(|_| CodexConfigError::Invalid)?
-                .join(launch_cwd),
-        )
+        std::env::current_dir()
+            .map_err(|_| CodexConfigError::Invalid)?
+            .join(launch_cwd)
     };
     let launch_cwd = std::fs::canonicalize(&launch_cwd).map_err(|_| CodexConfigError::Invalid)?;
+    if !launch_cwd.is_dir() {
+        return Err(CodexConfigError::Invalid);
+    }
     unmodeled_input_present(&home)?;
     // Codex 0.173.0 orders system below user, selected v2 profile, trusted
     // project layers, and CLI runtime input. The legacy managed layer is above
