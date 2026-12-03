@@ -942,15 +942,18 @@ fn public_recovery_fails_closed_on_history_and_checkpoint_counterexamples() {
     let mut claimed = valid.clone();
     claimed["reservation_id"] = json!("rsv-a");
     claimed["reservation_state"] = json!("released");
-    for attempts in [
-        json!([downgrade, claimed]),
-        json!([valid, {
-            "assignment_id":"assignment-1","template":"third","outcome":"definitive-pre-launch-failure","evidence_source":"native-launch-error","observed_at":"2026-12-03T01:59:30Z","launch_receipt":{"started":false,"first_message_sent":false},"worktree_changes":"confirmed-none"
-        }]),
+    for (attempts, expected) in [
+        (json!([downgrade, claimed]), 5),
+        (
+            json!([valid, {
+                "assignment_id":"assignment-1","template":"third","outcome":"definitive-pre-launch-failure","evidence_source":"native-launch-error","observed_at":"2026-12-03T01:59:30Z","launch_receipt":{"started":false,"first_message_sent":false},"worktree_changes":"confirmed-none"
+            }]),
+            2,
+        ),
     ] {
         let input = lab.recovery_input(attempts);
         let (code, _, _) = lab.recover(&input);
-        assert_eq!(code, 2);
+        assert_eq!(code, expected);
     }
 
     let mut partial = valid.clone();
@@ -1246,6 +1249,18 @@ fn public_recovery_partial_work_erasure_requires_reconciliation_and_blank_checkp
     assert_eq!(decision["action"], "reconcile-required");
     assert_eq!(
         decision["reconciliation_assignment_ids"],
+        json!(["assignment-1"])
+    );
+
+    let input = lab.recovery_input(json!([
+        erased,
+        settled_partial_attempt("assignment-1", "2026-12-03T01:58:00Z")
+    ]));
+    let (reverse_code, reverse_decision, reverse_stderr) = lab.recover(&input);
+    assert_eq!(reverse_code, 5, "{reverse_stderr}; {reverse_decision}");
+    assert_eq!(reverse_decision["outcome"], "definitive-pre-launch-failure");
+    assert_eq!(
+        reverse_decision["reconciliation_assignment_ids"],
         json!(["assignment-1"])
     );
 
@@ -1601,8 +1616,9 @@ fn finding1_public_cli_regressions_cover_unknown_delivery_writer_and_ids() {
     let mut newer_same = prelaunch_attempt();
     newer_same["observed_at"] = json!("2026-12-03T01:59:30Z");
     let input = lab.recovery_input(json!([trust, newer_same]));
-    let (code, _, _) = lab.recover(&input);
-    assert_eq!(code, 2);
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 4, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "blocked");
 
     let mut unknown = prelaunch_attempt();
     unknown["worktree_changes"] = json!("unknown");
@@ -1614,8 +1630,12 @@ fn finding1_public_cli_regressions_cover_unknown_delivery_writer_and_ids() {
     let mut clean_same = prelaunch_attempt();
     clean_same["observed_at"] = json!("2026-12-03T01:59:30Z");
     let input = lab.recovery_input(json!([unknown, clean_same]));
-    let (code, _, _) = lab.recover(&input);
-    assert_eq!(code, 2);
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(
+        decision["reconciliation_assignment_ids"],
+        json!(["assignment-1"])
+    );
 
     let mut quota = quota_attempt_with_pool("pool-a", "2026-12-03T03:00:00Z");
     quota.as_object_mut().unwrap().remove("launch_receipt");
@@ -1695,6 +1715,13 @@ fn fixed_wait_uses_only_applicable_pools_and_permanent_blockers_block() {
             .as_array()
             .unwrap()
             .contains(&json!(applicable)),
+        "{decision}"
+    );
+    assert!(
+        !decision["wait_candidates"][0]["pool_keys"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("pool-unrelated")),
         "{decision}"
     );
 
@@ -1802,4 +1829,171 @@ fn active_reservation_claimed_released_requires_store_and_verified_release_proce
     assert_eq!(code, 0, "{stderr}; {decision}");
     assert_eq!(decision["action"], "select");
     assert_eq!(decision["selected_template"], "second");
+}
+
+fn contradictory_prelaunch(assignment: &str, observed: &str) -> Value {
+    json!({
+        "assignment_id":assignment,
+        "template":"first",
+        "outcome":"definitive-pre-launch-failure",
+        "evidence_source":"native-launch-error",
+        "observed_at":observed,
+        "launch_receipt":{"started":true,"first_message_sent":"unknown"},
+        "worktree_changes":"confirmed-none"
+    })
+}
+
+#[test]
+fn contradictory_prelaunch_evidence_cannot_be_folded_away() {
+    let lab = SelectorLab::new();
+    let older = contradictory_prelaunch("assignment-1", "2026-12-03T01:59:00Z");
+    let mut newer = prelaunch_attempt();
+    newer["observed_at"] = json!("2026-12-03T01:59:30Z");
+    for attempts in [
+        json!([older.clone()]),
+        json!([older.clone(), newer.clone()]),
+        json!([newer.clone(), older.clone()]),
+    ] {
+        let input = lab.recovery_input(attempts);
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{stderr}; {decision}");
+        assert_eq!(decision["action"], "reconcile-required");
+        assert_eq!(
+            decision["reconciliation_assignment_ids"],
+            json!(["assignment-1"]),
+            "{decision}"
+        );
+    }
+}
+
+#[test]
+fn earlier_reserved_checkout_remains_in_recovery_gate() {
+    let mut value = input();
+    let mut older = prelaunch_attempt();
+    older["reservation_id"] = json!("rsv-earlier");
+    older["reservation_state"] = json!("reserved");
+    older["unused_reservation_confirmed"] = json!(true);
+    let mut newer = prelaunch_attempt();
+    newer["assignment_id"] = json!("assignment-2");
+    newer["template"] = json!("second");
+    newer["observed_at"] = json!("2026-12-03T01:59:30Z");
+    value["attempts"] = json!([older, newer]);
+    let decision = evaluate(&value);
+    assert_eq!(decision.action, RecoveryAction::ReconcileRequired);
+    assert_eq!(
+        decision.reconciliation_assignment_ids,
+        vec!["assignment-1".to_string()]
+    );
+    assert_eq!(decision.reservation_id.as_deref(), Some("rsv-earlier"));
+}
+
+#[test]
+fn opaque_extensions_do_not_change_duplicate_observation_equality() {
+    let lab = SelectorLab::new();
+    let mut first = contradictory_prelaunch("assignment-1", "2026-12-03T01:59:00Z");
+    first["future_attempt_extension"] = json!({"opaque": true});
+    first["launch_receipt"]["future_receipt_extension"] = json!({"opaque": true});
+    let second = contradictory_prelaunch("assignment-1", "2026-12-03T01:59:00Z");
+    let input = lab.recovery_input(json!([first, second]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 5, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "reconcile-required");
+    assert_eq!(
+        decision["reconciliation_assignment_ids"],
+        json!(["assignment-1"])
+    );
+}
+
+#[test]
+fn fixed_recovery_collects_live_allowance_for_fixed_context() {
+    let lab = SelectorLab::new();
+    let fixture = fs::read_to_string("tests/fixtures/json-v2-complete.json")
+        .unwrap()
+        .replace("\"provider\":\"codex\"", "\"provider\":\"devin\"")
+        .replace("\"provider\": \"codex\"", "\"provider\": \"devin\"");
+    let stub = lab.root.join("remainder-stub");
+    let calls = lab.root.join("remainder-calls");
+    fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
+            calls.display(),
+            fixture
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let helpers = lab.root.join("helpers-fixed-live.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-live",
+            "devin",
+            "--remainder-bin",
+            stub.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "select");
+    assert!(
+        calls.exists(),
+        "fixed recovery never invoked live collection"
+    );
+}
+
+#[test]
+fn rejected_argv_only_explicit_fallback_does_not_require_helper_file() {
+    let lab = SelectorLab::new();
+    let mut argv_attempt = prelaunch_attempt();
+    argv_attempt["template"] = json!("argv");
+    let input_path = lab.recovery_input(json!([argv_attempt]));
+    let mut input_value: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    input_value["pin"] = json!({"authorized_fallbacks":["second"]});
+    fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+    let (code, decision, stderr) = lab.recover(&input_path);
+    assert_eq!(code, 0, "{stderr}; {decision}");
+    assert_eq!(decision["selected_template"], "second");
+}
+
+#[test]
+fn fixed_recovery_rejects_foreign_allowance_provider_mapping() {
+    let lab = SelectorLab::new();
+    let evidence_path = lab.root.join("remainder-devin-foreign.json");
+    fs::write(
+        &evidence_path,
+        devin_remainder_evidence("verified", "fresh", None),
+    )
+    .unwrap();
+    let policy = lab.write_policy();
+    let mut policy_value: Value =
+        serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
+    policy_value["templates"]["second"]["allowance"] = json!({"provider":"grok"});
+    fs::write(&policy, serde_json::to_string(&policy_value).unwrap()).unwrap();
+    let helpers = lab.root.join("helpers-foreign-provider.json");
+    fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-file",
+            evidence_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 4, "{stderr}; {decision}");
+    assert!(
+        decision["launch_decision"]["candidates"][0]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("allowance-provider-foreign")),
+        "{decision}"
+    );
 }

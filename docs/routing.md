@@ -25,7 +25,9 @@ There is no service, startup hook, reset, or task-store migration to undo.
 2. A fixed legacy `helpers.json` entry (`template`, `argv`, or both) stays a pin.
 3. A `helpers.json` entry of `{"auto": true}`, or a Work launch with no helpers file, uses the standing policy only when no explicit user constraint applies.
 
-A pin is still inspected: a missing template, missing executable, a Codex command without `--no-daemon`, or a template that no longer matches its `helpers.json` argv refuses the launch instead of falling back.
+A pin is still inspected: a missing template, missing executable, or a Codex command without `--no-daemon` refuses the launch instead of falling back.
+During recovery-filtered fixed selection, a named template that no longer matches its same-name `helpers.json` argv also refuses the launch.
+Ordinary explicit user selection keeps explicit-pin precedence over lower-precedence helper data.
 Because the lower-precedence policy is not used for those launches, a malformed automatic policy or facts file does not disable a valid explicit pin or fixed helper.
 A factory role absent from `helpers.json` remains `role-not-configured`, as before.
 Malformed `helpers.json` document structure rejects the input before selection, but semantic validation is role-local: an invalid sibling role does not block a valid requested role, while an invalid requested role still exits 2.
@@ -163,6 +165,7 @@ A flat object merely calling itself v2, an unknown schema version, duplicate JSO
 Go's `null` slice forms for observations, windows, failures, metadata, and diagnostics are accepted as empty lists.
 
 `--remainder-live codex|grok|devin` invokes bounded one-shot `remainder --provider PROVIDER --profile PROFILE --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocesses for each repetition.
+Automatic selection collects only from frozen pre-quota-approved launch contexts; fixed recovery selection collects from the exact inspected fixed launch context when its harness matches the requested provider.
 Unlike file/offline selection, this live mode may refresh Remainder’s own cache under Remainder’s cache contract.
 Collection contexts come only from one frozen approved template inspection set that passes approval, machine, role, capability, quality, and other non-quota eligibility checks.
 The same frozen inspection set is used for live collection and the final decision; `fallback: "none"` never collects a later preference's account.
@@ -294,7 +297,8 @@ Outcome labels never override contradictory native evidence.
 A dispatchable outcome with `first_message_sent: false`, missing launch delivery evidence without completed settlement reconciliation, a non-native quota evidence source, or a pre-launch label contradicted by startup or worktree evidence is `reconcile-required` rather than a replacement trigger.
 Repeated rows for one `assignment_id` are sorted stably by parsed UTC `observed_at` before they fold into one attempt for the finite retry budget, and that same chronological contract orders cross-assignment partial-work and unresolved-state checks regardless of input array order.
 Template, launch kind, and reservation identity remain immutable within one assignment.
-No possibly-live earlier attempt, unknown worktree state, or unproven delivery/writer state may be hidden by a later row without an explicit matching verified reconciliation receipt.
+No possibly-live earlier attempt, unknown worktree state, classification contradiction, or unproven delivery/writer state may be hidden by a later row without an explicit matching verified reconciliation receipt.
+Duplicate-observation equality uses material typed state only; unknown extension data on an attempt or nested receipt neither makes duplicates distinct nor reconciles a difference.
 A reconciliation receipt carries typed `assignment_id`, `disposition`, `prior_outcome`, and `prior_observed_at` fields.
 Only `verified`, `verified-resolved`, `resolved`, or `reconciled` dispositions can reconcile history, and the prior outcome plus parsed UTC observation instant must match the exact older observation.
 Receipt-shaped keys left in unknown extension data have no effect.
@@ -313,7 +317,7 @@ A confirmed quota refusal with known pool keys also cooldowns untried automatic 
 A reset/retry timestamp earlier than or equal to the refusal establishes nothing.
 A demonstrated shared pool with no usable post-refusal timing blocks same-pool replacements as `shared-pool-exhausted-no-reset` for the chain.
 Without pool keys the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.
-For each otherwise authorized timed candidate, recovery first takes the latest applicable future cooldown on that candidate and then chooses the earliest of those per-candidate unblock times as the outer `wait_until`; `wait_candidates` records the supporting template, pools, and unblock time.
+For each otherwise authorized timed candidate, recovery first takes the latest applicable future cooldown on that candidate and then chooses the earliest of those per-candidate unblock times as the outer `wait_until`; `wait_candidates` records the supporting template, unblock time, and only the candidate pool keys intersecting active timed cooldowns.
 Elapsed time alone never settles an ambiguous launch, a reservation, a checkpoint, a worker, or an externally visible action.
 
 A pin can recover only to the pin itself or to templates named in its explicit `authorized_fallbacks` list.
@@ -326,6 +330,7 @@ Before replacing a post-launch attempt with partial work, the input must prove t
 Missing any one of those facts is `reconcile-required`, never a selection.
 Post-launch replacement without partial work still requires settled-writer and external-action reconciliation evidence.
 When a reservation is still live or uncertain after any post-launch outcome, recovery requires explicit admission reconciliation/release before replacement rather than bypassing the one-writer checkout invariant.
+An earlier non-latest reservation left in `reserved`, `active`, or `uncertain` state requires reconciliation for that exact assignment even when the newest independent attempt is a clean pre-launch failure.
 
 ## Local admission reservations
 

@@ -37,6 +37,11 @@ The public recovery CLI coverage includes these facts:
 - `fixed_product_pool_cooldown_and_mixed_untimed_exhaustion_block_or_wait_correctly` covers demonstrated product-pool timed waits, untimed blocking, and mixed timed/untimed exhaustion remaining blocked on fixed recovery pins.
 - `fixed_wait_uses_only_applicable_pools_and_permanent_blockers_block` covers fixed-pin wait isolation from unrelated pools and permanent helper-argv mismatches blocking rather than waiting.
 - `finding1_public_cli_regressions_cover_unknown_delivery_writer_and_ids` covers unknown worktrees, started-but-undelivered trust attempts, missing quota receipts, and non-empty affected assignment pointers.
+- `contradictory_prelaunch_evidence_cannot_be_folded_away` covers standalone, forward-folded, and reverse-folded contradictory pre-launch evidence all requiring reconciliation for the exact assignment.
+- `earlier_reserved_checkout_remains_in_recovery_gate` covers an earlier still-reserved checkout remaining in the recovery gate after a newer independent pre-launch failure.
+- `opaque_extensions_do_not_change_duplicate_observation_equality` covers additive unknown attempt and nested receipt extensions preserving the same reconciliation decision.
+- `fixed_recovery_collects_live_allowance_for_fixed_context` covers nonzero bounded live collection for a fixed recovery launch context, while `fixed_recovery_rejects_foreign_allowance_provider_mapping` covers provider-mapping validation.
+- `rejected_argv_only_explicit_fallback_does_not_require_helper_file` covers argv-only rejection recovering only through explicit authorized fallback without requiring the rejected helper file.
 - `fixed_recovery_pin_unknown_or_partial_freshness_never_preserves_account_boundary` covers complete and partial unknown-freshness evidence failing closed for fixed replacement account boundaries.
 - `ordinary_pin_never_reads_lower_precedence_helpers` covers missing, malformed, and same-name mismatched helper files having no effect on ordinary explicit selection.
 

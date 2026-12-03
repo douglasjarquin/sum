@@ -61,6 +61,12 @@ pub struct PoolCooldownFilter {
     pub wait_until: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixedLaunchKind {
+    Named,
+    ArgvOnly,
+}
+
 pub struct Inputs<'a> {
     pub policy: Option<(&'a Policy, String)>,
     pub helpers: Option<&'a Helpers>,
@@ -260,11 +266,15 @@ pub fn decide_filtered(
         return decision.refuse(&["machine-unverified"]);
     }
     if let Some(pin) = &request.pin {
-        let helper_argv = inputs
-            .helpers
-            .and_then(|helpers| helpers.get(&request.role))
-            .filter(|entry| entry.template.as_deref() == Some(pin.as_str()))
-            .and_then(|entry| entry.argv.as_deref());
+        let helper_argv = if recovery_filter.is_some() {
+            inputs
+                .helpers
+                .and_then(|helpers| helpers.get(&request.role))
+                .filter(|entry| entry.template.as_deref() == Some(pin.as_str()))
+                .and_then(|entry| entry.argv.as_deref())
+        } else {
+            None
+        };
         return pinned(
             request,
             inputs,
@@ -284,7 +294,7 @@ pub fn decide_filtered(
                 inputs,
                 Source::HelpersPin,
                 name,
-                entry.argv.as_deref(),
+                recovery_filter.and(entry.argv.as_deref()),
                 recovery_filter,
             );
         }
@@ -427,15 +437,17 @@ fn pinned(
         request,
         &facts,
         recovery_filter,
+        FixedLaunchKind::Named,
     ));
     problems.extend(fixed_recovery_problems(
         inputs,
         &facts,
         request,
         recovery_filter,
+        FixedLaunchKind::Named,
     ));
     if recovery_filter.is_some() {
-        let allowance = fixed_allowance_assessment(inputs, &facts, request);
+        let allowance = fixed_allowance_assessment(inputs, &facts, request, FixedLaunchKind::Named);
         decision.candidates.push(CandidateResult {
             template: name.to_string(),
             preference: 1,
@@ -486,15 +498,18 @@ fn argv_pin(
         request,
         &facts,
         recovery_filter,
+        FixedLaunchKind::ArgvOnly,
     ));
     problems.extend(fixed_recovery_problems(
         inputs,
         &facts,
         request,
         recovery_filter,
+        FixedLaunchKind::ArgvOnly,
     ));
     if recovery_filter.is_some() {
-        let allowance = fixed_allowance_assessment(inputs, &facts, request);
+        let allowance =
+            fixed_allowance_assessment(inputs, &facts, request, FixedLaunchKind::ArgvOnly);
         decision.candidates.push(CandidateResult {
             template: facts.template.clone(),
             preference: 1,
@@ -522,6 +537,7 @@ fn fixed_allowance_assessment<'a>(
     inputs: &Inputs<'a>,
     facts: &LaunchFacts,
     request: &Request,
+    launch_kind: FixedLaunchKind,
 ) -> Option<AllowanceAssessment> {
     let evidence = inputs.remainder?;
     let mut env_keys: Vec<String> = facts.env_keys.clone();
@@ -543,11 +559,15 @@ fn fixed_allowance_assessment<'a>(
         &empty
     };
     let role = &request.role;
-    let allowance_policy = inputs
-        .policy
-        .as_ref()
-        .and_then(|(policy, _)| policy.templates.get(&facts.template))
-        .and_then(|candidate| candidate.allowance.as_ref());
+    let allowance_policy = (launch_kind == FixedLaunchKind::Named)
+        .then(|| {
+            inputs
+                .policy
+                .as_ref()
+                .and_then(|(policy, _)| policy.templates.get(&facts.template))
+                .and_then(|candidate| candidate.allowance.as_ref())
+        })
+        .flatten();
     let mut require = request.require.clone();
     if let Some((policy, _)) = inputs.policy.as_ref()
         && let Some(rule) = policy.roles.get(role)
@@ -569,12 +589,25 @@ fn fixed_recovery_problems(
     facts: &LaunchFacts,
     request: &Request,
     filter: Option<&SelectionFilter>,
+    launch_kind: FixedLaunchKind,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(filter) = filter else {
         return problems;
     };
-    let fixed_allowance = fixed_allowance_assessment(inputs, facts, request);
+    if launch_kind == FixedLaunchKind::Named {
+        let foreign_provider = inputs
+            .policy
+            .as_ref()
+            .and_then(|(policy, _)| policy.templates.get(&facts.template))
+            .and_then(|candidate| candidate.allowance.as_ref())
+            .and_then(|allowance| allowance.provider.as_deref())
+            .is_some_and(|provider| provider != facts.harness);
+        if foreign_provider {
+            problems.push("allowance-provider-foreign".into());
+        }
+    }
+    let fixed_allowance = fixed_allowance_assessment(inputs, facts, request, launch_kind);
     let pools: BTreeSet<&str> = fixed_allowance
         .as_ref()
         .map(|assessment| {
@@ -605,6 +638,7 @@ fn fixed_authority_problems(
     request: &Request,
     facts: &LaunchFacts,
     filter: Option<&SelectionFilter>,
+    launch_kind: FixedLaunchKind,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(authority) = filter.and_then(|filter| filter.authority.as_ref()) else {
@@ -623,7 +657,7 @@ fn fixed_authority_problems(
         }
     }
     if !authority.allowed_accounts.is_empty() {
-        match fixed_allowance_assessment(inputs, facts, request) {
+        match fixed_allowance_assessment(inputs, facts, request, launch_kind) {
             Some(assessment)
                 if assessment
                     .account_identity

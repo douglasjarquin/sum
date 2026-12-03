@@ -172,6 +172,36 @@ fn local_machine() -> Option<String> {
     None
 }
 
+fn argv_revision(argv: &[String]) -> String {
+    let mut canonical = Vec::new();
+    digest::append_length_prefixed(&mut canonical, b"sum-route-argv-v2");
+    for part in argv {
+        digest::append_length_prefixed(&mut canonical, part.as_bytes());
+    }
+    digest::bytes(&canonical)
+}
+
+fn fixed_launch_facts(
+    args: &Args,
+    templates_dir: &std::path::Path,
+    helpers: Option<&policy::Helpers>,
+) -> Option<template::LaunchFacts> {
+    if let Some(pin) = &args.request.pin {
+        return template::load(templates_dir, pin)
+            .and_then(|template| template::inspect(&template))
+            .ok();
+    }
+    let entry = helpers?.get(&args.request.role)?;
+    if let Some(name) = &entry.template {
+        return template::load(templates_dir, name)
+            .and_then(|template| template::inspect(&template))
+            .ok();
+    }
+    let argv = entry.argv.as_ref()?;
+    let revision = argv_revision(argv);
+    template::inspect_argv("argv", &revision, &revision, argv, None).ok()
+}
+
 fn compute_decision(
     args: &Args,
     recovery_filter: Option<&select::SelectionFilter>,
@@ -254,6 +284,11 @@ fn compute_decision(
     } else {
         None
     };
+    let fixed_launch = if recovery_filter.is_some() && !automatic {
+        fixed_launch_facts(args, &templates_dir, helpers.as_ref())
+    } else {
+        None
+    };
     let remainder_evidence = if (automatic || recovery_filter.is_some())
         && (!args.remainder_files.is_empty() || !args.remainder_live.is_empty())
     {
@@ -279,6 +314,18 @@ fn compute_decision(
                     if !contexts.contains(&context) {
                         contexts.push(context);
                     }
+                }
+            }
+            if let Some(facts) = &fixed_launch
+                && facts.harness == *provider
+            {
+                let profile = facts
+                    .credential_profile
+                    .clone()
+                    .unwrap_or_else(|| "default".into());
+                let context = (profile, facts.env_overrides.clone());
+                if !contexts.contains(&context) {
+                    contexts.push(context);
                 }
             }
             for (profile, credential_env) in contexts {
@@ -627,6 +674,7 @@ fn real_recovery_decision(
 
     let mut fixed_pin_unavailable = pin_rejected && fallbacks.is_empty();
     if pin_label == Some(RecoveryPin::ArgvOnly)
+        && !use_authorized_fallbacks
         && helper_fixed_pin(&args, &input.role)? != Some(RecoveryPin::ArgvOnly)
     {
         fixed_pin_unavailable = true;
@@ -666,10 +714,18 @@ fn real_recovery_decision(
             .as_ref()
             .map(|launch| launch.permission.clone());
         output.selected_context = decision.context.clone();
+        let chosen_label = decision.template.clone().or_else(|| {
+            decision.argv_executable.as_ref().and_then(|_| {
+                decision
+                    .launch
+                    .as_ref()
+                    .map(|launch| launch.template.clone())
+            })
+        });
         let chosen = decision
             .candidates
             .iter()
-            .find(|candidate| Some(&candidate.template) == decision.template.as_ref());
+            .find(|candidate| Some(&candidate.template) == chosen_label.as_ref());
         selected_account_fresh_verified = chosen
             .and_then(|candidate| candidate.allowance.as_ref())
             .is_some_and(|allowance| {
@@ -771,6 +827,7 @@ fn real_recovery_decision(
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut timed_pool_keys = BTreeSet::new();
             let applicable: Vec<String> = filter
                 .pool_cooldowns
                 .iter()
@@ -780,7 +837,18 @@ fn real_recovery_decision(
                         .iter()
                         .any(|key| pools.contains(key.as_str()))
                 })
-                .filter_map(|cooldown| cooldown.wait_until.clone())
+                .filter_map(|cooldown| {
+                    if cooldown.wait_until.is_some() {
+                        timed_pool_keys.extend(
+                            cooldown
+                                .pool_keys
+                                .iter()
+                                .filter(|key| pools.contains(key.as_str()))
+                                .cloned(),
+                        );
+                    }
+                    cooldown.wait_until.clone()
+                })
                 .collect();
             let unblock_at = applicable
                 .into_iter()
@@ -791,7 +859,7 @@ fn real_recovery_decision(
                 wait_candidates.push(recovery::WaitCandidate {
                     template: candidate.template.clone(),
                     unblock_at,
-                    pool_keys: pools.iter().map(|key| (*key).to_string()).collect(),
+                    pool_keys: timed_pool_keys.into_iter().collect(),
                 });
             }
         }
