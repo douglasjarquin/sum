@@ -1387,6 +1387,13 @@ fn relative_workspace_writable_roots_are_launch_cwd_bound_or_unknown() {
     assert_eq!(b.permission_posture, PermissionPosture::Requested);
     assert_ne!(a.effective_permission, b.effective_permission);
     assert!(!a.effective_permission.contains("[\"out\"]"));
+
+    let mut tilde_argv = argv.clone();
+    tilde_argv[13] = "sandbox_workspace_write.writable_roots=[\"~/out\"]".into();
+    let tilde =
+        template::inspect_argv_with_cwd("argv", "rev", "launch", &tilde_argv, None, Some(&cwd_a))
+            .unwrap();
+    assert_eq!(tilde.permission_posture, PermissionPosture::Unknown);
 }
 
 #[test]

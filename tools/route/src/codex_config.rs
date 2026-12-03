@@ -119,10 +119,31 @@ fn resolve_config_path(raw: &str, base_dir: &Path, home: Option<&Path>) -> Optio
         }
     };
     let normalized = lexical_normalize(&path);
-    let canonical = std::fs::canonicalize(&normalized).unwrap_or(normalized);
+    let canonical = canonicalize_allow_missing(&normalized)?;
     canonical
         .is_absolute()
         .then(|| canonical.to_string_lossy().into_owned())
+}
+
+fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut missing = Vec::new();
+    let mut cursor = path.to_path_buf();
+    while let Some(name) = cursor.file_name().map(std::ffi::OsStr::to_os_string) {
+        missing.push(name);
+        if !cursor.pop() {
+            return None;
+        }
+        if let Ok(mut canonical) = std::fs::canonicalize(&cursor) {
+            for component in missing.iter().rev() {
+                canonical.push(component);
+            }
+            return Some(canonical);
+        }
+    }
+    None
 }
 
 fn digest_strings(values: &[String]) -> String {

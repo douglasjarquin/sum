@@ -1574,7 +1574,31 @@ fn interactive_args(harness: &str, args: &[String]) -> Result<InteractiveArgs, S
     interactive_args_with_cwd(harness, args, None)
 }
 
+fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut missing = Vec::new();
+    let mut cursor = path.to_path_buf();
+    while let Some(name) = cursor.file_name().map(std::ffi::OsStr::to_os_string) {
+        missing.push(name);
+        if !cursor.pop() {
+            return None;
+        }
+        if let Ok(mut canonical) = std::fs::canonicalize(&cursor) {
+            for component in missing.iter().rev() {
+                canonical.push(component);
+            }
+            return Some(canonical);
+        }
+    }
+    None
+}
+
 fn resolve_workspace_root(raw: &str, launch_cwd: Option<&Path>) -> Option<String> {
+    if raw == "~" || raw.starts_with("~/") {
+        return None;
+    }
     let path = PathBuf::from(raw);
     let path = if path.is_absolute() {
         path
@@ -1582,7 +1606,7 @@ fn resolve_workspace_root(raw: &str, launch_cwd: Option<&Path>) -> Option<String
         launch_cwd?.join(path)
     };
     let normalized = lexical_normalize(&path);
-    let canonical = std::fs::canonicalize(&normalized).unwrap_or(normalized);
+    let canonical = canonicalize_allow_missing(&normalized)?;
     canonical
         .is_absolute()
         .then(|| canonical.to_string_lossy().into_owned())
