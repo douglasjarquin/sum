@@ -180,8 +180,8 @@ def check_json_depth(data, maximum=MAX_JSON_DEPTH):
             depth -= 1
 
 
-def parse_json(data):
-    if len(data) > MAX_CONTRACT_BYTES:
+def parse_json(data, maximum=MAX_CONTRACT_BYTES):
+    if len(data) > maximum:
         raise ValueError("JSON input exceeds the discovery byte bound")
     # Helper output is UTF-8 JSON. Python's bytes decoder otherwise silently
     # accepts UTF-16/32, whose NUL bytes would bypass the raw structural scan.
@@ -834,7 +834,11 @@ def nonempty_string(value):
 
 
 def nonblank_string(value):
-    return nonempty_string(value) and bool(value.strip())
+    return (
+        nonempty_string(value)
+        and bool(value.strip())
+        and not any(ord(c) <= 0x1F or 0x7F <= ord(c) <= 0x9F for c in value)
+    )
 
 
 def absolute_path_string(value):
@@ -979,6 +983,77 @@ def valid_candidate(value):
     )
 
 
+def valid_template_name(value):
+    return (
+        type(value) is str
+        and bool(value)
+        and not value.startswith(".")
+        and len(value) <= 64
+        and value not in {".", ".."}
+        and all(c.isascii() and (c.isalnum() or c in "-_.") for c in value)
+    )
+
+
+def read_helpers_document(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except (OSError, AttributeError):
+        return None
+    try:
+        with os.fdopen(descriptor, "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return None
+            data = file.read(16 * 1024 * 1024 + 1)
+            if len(data) > 16 * 1024 * 1024:
+                return None
+        return parse_json(data, 16 * 1024 * 1024)
+    except (OSError, ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError):
+        return None
+
+
+def configured_helper_pin(argv, role):
+    path = option_value(argv, "--helpers")
+    if path is None or not role:
+        return None
+    data = read_helpers_document(path)
+    if type(data) is not dict or role not in data:
+        return None
+    entry = data[role]
+    if type(entry) is not dict:
+        return None
+    allowed = {"template", "argv", "auto"}
+    if any(key not in allowed for key in entry):
+        return None
+    template = entry.get("template")
+    argv_pin = entry.get("argv")
+    auto = entry.get("auto", False)
+    if template is not None and not valid_template_name(template):
+        return None
+    if argv_pin is not None and (
+        type(argv_pin) is not list
+        or not argv_pin
+        or not all(type(item) is str for item in argv_pin)
+        or not argv_pin[0].startswith("/")
+    ):
+        return None
+    if type(auto) is not bool or (auto and (template is not None or argv_pin is not None)):
+        return None
+    if not auto and template is None and argv_pin is None:
+        return None
+    if argv_pin is not None:
+        try:
+            digest_input = bytearray()
+            digest_input += frame_bytes(b"sum-route-argv-v2")
+            for part in argv_pin:
+                digest_input += frame_bytes(part.encode("utf-8", "strict"))
+            argv_digest = "sha256:" + hashlib.sha256(bytes(digest_input)).hexdigest()
+        except UnicodeEncodeError:
+            return None
+    else:
+        argv_digest = None
+    return {"template": template, "argv": argv_pin, "argv_digest": argv_digest, "auto": auto}
+
+
 def optional_string(value):
     return value is None or type(value) is str
 
@@ -1014,6 +1089,35 @@ def valid_decision_output(command, argv, output, exit_code):
         return False
     if type(output.get("source")) is not str or output["source"] not in {"user-pin", "helpers-pin", "policy", "none"}:
         return False
+    if requested_pin is not None and exit_code == 0:
+        launch = output.get("launch")
+        if type(launch) is not dict or launch.get("template") != requested_pin:
+            return False
+    if output.get("source") == "helpers-pin":
+        if requested_pin is not None:
+            return False
+        configured = configured_helper_pin(argv, requested_role)
+        if configured is None:
+            return False
+        if configured["template"] is not None:
+            if output.get("requested_pin") != configured["template"]:
+                return False
+            if output.get("template") is not None and output.get("template") != configured["template"]:
+                return False
+            launch = output.get("launch")
+            if (
+                type(launch) is dict
+                and launch.get("template") is not None
+                and launch.get("template") != configured["template"]
+            ):
+                return False
+        elif configured["argv"] is not None:
+            if output.get("requested_pin") is not None or output.get("argv_digest") != configured["argv_digest"]:
+                return False
+            if output.get("argv_executable") is not None and output.get("argv_executable") != configured["argv"][0]:
+                return False
+        else:
+            return False
     if not all(optional_string(output.get(key)) for key in ("template", "requested_pin", "argv_executable", "machine", "project", "context", "prefer_template", "prefer_machine")):
         return False
     if not optional_digest(output.get("argv_digest")):

@@ -979,3 +979,54 @@ fn stored_reservation_identity_fields_must_be_nonblank() {
         }
     }
 }
+
+#[test]
+fn stored_reservation_identity_fields_reject_control_characters() {
+    let (_root, dir) = lab();
+    let reservations = dir.join("reservations");
+    fs::create_dir_all(&reservations).unwrap();
+    fs::set_permissions(&reservations, fs::Permissions::from_mode(0o700)).unwrap();
+    for assignment in ["\u{001c}", "\u{001c}\u{2003}"] {
+        let mut record = serde_json::json!({
+            "schema":"sum-route-reservation-v1",
+            "reservation_id":"rsv_control",
+            "task_id":"task",
+            "assignment_id":"attempt",
+            "role":"dev",
+            "template":"worker",
+            "pool_key":"pool",
+            "pool_keys":["pool"],
+            "policy_revision":"policy",
+            "template_revision":"template",
+            "state":"uncertain",
+            "estimate":null,
+            "repository":null,
+            "checkout":null,
+            "limits":{"total":null,"per_repository":null,"per_pool":null,"per_checkout":null},
+            "created_at":"2026-01-01T00:00:00Z",
+            "updated_at":"2026-01-01T00:00:00Z"
+        });
+        record["assignment_id"] = assignment.into();
+        let path = reservations.join("rsv_control.json");
+        fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let coordination = dir.to_string_lossy().into_owned();
+        for command in ["check-reservations", "reservations"] {
+            let result = run(&[
+                command.into(),
+                "--coordination-dir".into(),
+                coordination.clone(),
+            ]);
+            assert_eq!(
+                result.0, 2,
+                "{command} accepted control identity {assignment:?}"
+            );
+            assert!(
+                result.2.contains("reservation-malformed")
+                    || result.2.contains("reservation-store-malformed"),
+                "{command} control identity {assignment:?}: {}",
+                result.2
+            );
+        }
+    }
+}

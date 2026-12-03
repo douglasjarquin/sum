@@ -71,6 +71,9 @@ The discovery tests cover:
 - unchanged settled and failed terminal receipts passing bounded release and cross-terminal reconciliation while the replacement reservation remains counted;
 - exact explicit-pin identity validation for both selected and refused decisions;
 - replayed explicit-pin selected and refused replies failing closed for unpinned `select` and `explain --json`, while genuine fixed-helper template and argv pins remain valid;
+- fixed-helper template receipts binding to the actual `--helpers` file, requested role, configured pin, and template or launch identity for both `select` and `explain --json` in selected and refused outcomes;
+- genuine fixed-template refusals preserving exit 3 semantics while forged fixed-template replies without a matching helpers pin fail closed;
+- control-character reservation identities failing `check-reservations`, discovery, and exact-ID bounded reads together for both `U+001C` alone and `U+001C` followed by `U+2003`;
 - valid missing-absolute-executable inspect diagnostics passing bounded validation, while omitted executable keys fail closed;
 - blank required reservation identity fields failing `check-reservations`, bounded authoritative reads, and discovery together;
 - artifact identity replacement during failed reservation preflight taking precedence over lock classification;
@@ -90,7 +93,7 @@ The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` w
 
 A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
 The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
-It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:e38c2552afdb341ad7f209effc7d2acb69d5e092f479c1d177607ac030d6a7f7`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:03d2cd22d36fdefd50f8692e267674a65275a774a038d2e0c979f9dd8ca5b351`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
 Controlled CLI tests also confirmed that helper file arguments reject FIFOs and symlinks without blocking, including immediate `select --previous <FIFO>` failure.
 The temporary directory was removed after the observation.
@@ -123,8 +126,8 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 234 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
-`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:e38c2552afdb341ad7f209effc7d2acb69d5e092f479c1d177607ac030d6a7f7`.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 238 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:03d2cd22d36fdefd50f8692e267674a65275a774a038d2e0c979f9dd8ca5b351`.
 New reservation records larger than 32 KiB are rejected before any reservation file is written.
 Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.
 Exact filtered or deterministically paged `reservations` reads provide bounded authoritative inspection without creating absent read-only state.

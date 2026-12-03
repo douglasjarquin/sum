@@ -647,6 +647,10 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+fn valid_identity(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
 fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
     for value in [
         &request.task_id,
@@ -654,7 +658,7 @@ fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
         &request.role,
         &request.template,
     ] {
-        if value.trim().is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+        if !valid_identity(value) {
             return Err("invalid reservation identity".into());
         }
     }
@@ -684,17 +688,15 @@ fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
 fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> {
     if reservation.schema != "sum-route-reservation-v1"
         || !valid_id(&reservation.reservation_id)
-        || reservation.task_id.trim().is_empty()
-        || reservation.assignment_id.trim().is_empty()
-        || reservation.role.trim().is_empty()
-        || reservation.template.trim().is_empty()
-        || reservation.task_id.len() > 512
-        || reservation.assignment_id.len() > 512
+        || !valid_identity(&reservation.task_id)
+        || !valid_identity(&reservation.assignment_id)
+        || !valid_identity(&reservation.role)
+        || !valid_identity(&reservation.template)
         || reservation.pool_key.len() > 512
         || reservation
             .pool_keys
             .iter()
-            .any(|key| key.is_empty() || key.len() > 512)
+            .any(|key| key.is_empty() || key.len() > 512 || key.chars().any(char::is_control))
         || reservation.estimate.as_ref().is_some_and(|e| !e.valid())
     {
         return Err("reservation-malformed".into());

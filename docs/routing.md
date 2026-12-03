@@ -63,7 +63,9 @@ Invalid resolver input exits 2 with a usage error rather than being misreported 
 `sum-route contract` is itself side-effect-free and prints `sum-route-contract-v1` JSON with the package version, CLI contract version, output schema version, decision and reservation schema identifiers, and a deterministic source digest.
 The resolver independently recomputes that `sha256-length-prefixed-source-v1` digest from the checkout's `Cargo.toml`, `Cargo.lock`, `build.rs`, and recursive regular files under `src/`.
 Symlinked source files or directories are unsupported compiled inputs: a build refuses them, and discovery fails closed as `incompatible` rather than skipping or traversing them.
-The digest input is the length-framed domain separator `sum-route-source-v1` followed, for `Cargo.toml`, `Cargo.lock`, and `build.rs` in that fixed order and then for each lexicographically sorted regular file under `src/`, by that file's UTF-8 relative path bytes and file bytes as separate frames, with every variable-length domain, path, or content frame encoded as an unsigned 64-bit big-endian length followed by its bytes.
+The first three path frames are the literal filenames `Cargo.toml`, `Cargo.lock`, and `build.rs` in that fixed order.
+Each Rust source file path under `src/` is encoded relative to `src/` itself, with no `src/` prefix.
+The digest input is the length-framed domain separator `sum-route-source-v1` followed, for those three literal filenames and then for each lexicographically sorted regular file under `src/`, by that file's UTF-8 relative path bytes and file bytes as separate frames, with every variable-length domain, path, or content frame encoded as an unsigned 64-bit big-endian length followed by its bytes.
 Relative path components are joined with forward slashes without rewriting literal backslashes or other filename bytes, so the Rust and Python encodings are component-exact.
 A binary built before a source edit is therefore stale and incompatible even when its package version did not change.
 The trusted-checkout boundary is the canonical applicable checkout plus the lexical canonical artifact path `tools/route/target/release/sum-route` beneath it.
@@ -105,6 +107,7 @@ The invocation mode emits strict `sum-route-invocation-v1` JSON with `state`, `a
 The owner validates the parsed response for the exact requested operation and role/template/reservation identity before trusting it, while unknown additive response fields remain opaque.
 When the request passes an explicit `--pin TEMPLATE`, a valid selected response must be a `user-pin` selection of that same template in its top-level and launch identity, and a valid no-route response must preserve that same `requested_pin`.
 Without an explicit `--pin`, a `user-pin` response is invalid, and `requested_pin` is valid only as fixed `helpers-pin` template identity.
+A `helpers-pin` response is valid only when the invocation supplied `--helpers`, that file configures a fixed pin for the requested role, and the receipt's pin, digest, template, and launch identity match that configured fixed template or fixed argv shape.
 A valid exit-0 helper result is `completed` and exits 0.
 A valid `select` exit-3 decision is `no-eligible` and exits 3, distinctly from helper crashes, invalid input, timeouts, oversized output, malformed JSON, schema mismatches, and artifact replacement.
 Every failure after a mutating admission command is spawned carries `reservation-effect-uncertain-reconcile-required`; reconcile the exact attempt before release, retry, or capacity accounting.
