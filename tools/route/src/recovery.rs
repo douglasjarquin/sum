@@ -1,10 +1,7 @@
 //! Bounded worker recovery decisions.
 //!
-//! The evaluator is deliberately small and deterministic. It consumes explicit
-//! evidence already reconciled by Work/Resume plus the currently authorized
-//! route inventory; it never inspects terminals, mutates reservations, replays
-//! provider traffic, or treats prose as a provider event. Unknown JSON fields
-//! are carried only as opaque extension data and never gain meaning here.
+//! The evaluator consumes typed, reconciled evidence. Unknown JSON fields are
+//! carried only as opaque extension data and never gain meaning here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,11 +43,95 @@ pub enum ReservationAction {
     ReconcileRequired,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EvidenceSource {
+    NativeLaunchError,
+    NativeProviderRefusal,
+    RemainderOnly,
+    TerminalProse,
+    NativeAuthOrTrust,
+    Missing,
+}
+
+impl<'de> Deserialize<'de> for EvidenceSource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "native-launch-error" => Ok(Self::NativeLaunchError),
+            "native-provider-refusal" => Ok(Self::NativeProviderRefusal),
+            "remainder-only" => Ok(Self::RemainderOnly),
+            "terminal-prose" => Ok(Self::TerminalProse),
+            "native-auth-or-trust" => Ok(Self::NativeAuthOrTrust),
+            "missing" => Ok(Self::Missing),
+            _ => Err(serde::de::Error::custom("unknown evidence source")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EvidenceBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl EvidenceBool {
+    fn is_false(self) -> bool {
+        self == Self::False
+    }
+
+    fn is_unknown(self) -> bool {
+        self == Self::Unknown
+    }
+}
+
+impl<'de> Deserialize<'de> for EvidenceBool {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::Bool(true) => Ok(Self::True),
+            serde_json::Value::Bool(false) => Ok(Self::False),
+            serde_json::Value::String(value) if value == "unknown" => Ok(Self::Unknown),
+            _ => Err(serde::de::Error::custom(
+                "expected true, false, or \"unknown\"",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeChanges {
+    ConfirmedNone,
+    PartialWork,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchReceipt {
+    #[serde(default)]
+    pub started: Option<EvidenceBool>,
+    #[serde(default)]
+    pub first_message_sent: Option<EvidenceBool>,
+    #[serde(default)]
+    pub native_address: Option<String>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryInput {
     pub schema: String,
     pub role: String,
-    /// Maximum number of launches in the attempt chain, including the original.
+    /// Maximum number of distinct launch assignments in the chain, including the original.
     pub max_attempts: u32,
     /// RFC 3339 time at which the caller froze this evaluation.
     pub evaluated_at: String,
@@ -58,9 +139,11 @@ pub struct RecoveryInput {
     pub authority: Authority,
     #[serde(default)]
     pub pin: Option<Pin>,
+    /// Legacy flattened routes are accepted for the pure evaluator but are not
+    /// a substitute for inspected selector inputs at the CLI boundary.
     #[serde(default)]
     pub routes: Vec<Route>,
-    #[serde(default)]
+    /// Attempt history. This array is required; omitting it is malformed input.
     pub attempts: Vec<Attempt>,
     /// Unknown or forward-compatible fields remain opaque to recovery logic.
     #[serde(flatten)]
@@ -69,18 +152,12 @@ pub struct RecoveryInput {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Authority {
-    /// Standing authorized replacement account bindings copied from routing
-    /// policy or explicit operator authority. An empty list means the assignment
-    /// has no account-binding restriction; it never means a missing route
-    /// identity can satisfy a nonempty restriction.
     #[serde(default)]
     pub account_bindings: Vec<String>,
     #[serde(default)]
     pub permission_profiles: Vec<String>,
     #[serde(default)]
     pub contexts: Vec<String>,
-    /// Standing paid-spend authorization copied from routing policy. A denied
-    /// or absent standing decision never becomes authorization during fallback.
     #[serde(default)]
     pub paid_authorization: SpendAuthorization,
     #[serde(flatten)]
@@ -89,7 +166,10 @@ pub struct Authority {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pin {
-    pub template: String,
+    /// Named template pins carry their template here. Fixed argv-only helper
+    /// pins omit it; recovery never invents a template name for them.
+    #[serde(default)]
+    pub template: Option<String>,
     /// Explicit operator/user fallback inside the pin. Without this list a
     /// quota or failure event never authorizes substitution of a pin.
     #[serde(default)]
@@ -101,11 +181,7 @@ pub struct Pin {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub template: String,
-    /// Explicit caller attestation that the route is eligible in the current
-    /// selection decision. There is no implicit fail-open default.
     pub eligible: bool,
-    /// Explicit caller attestation that the route satisfies the assignment's
-    /// account, model, machine, context, and permission constraints.
     pub constraints_match: bool,
     #[serde(default)]
     pub account_binding: Option<String>,
@@ -113,8 +189,6 @@ pub struct Route {
     pub permission_profile: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
-    /// Included allowance, paid, saved-reset, or none, copied from the typed
-    /// selector decision by the caller. Recovery compares but never redefines it.
     #[serde(default)]
     pub spend_route: Option<SpendRoute>,
     #[serde(default)]
@@ -129,13 +203,18 @@ pub struct Route {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
+    /// Stable identity of the launch assignment. Repeated observations for the
+    /// same launch fold into one attempt rather than consuming budget twice.
+    pub assignment_id: String,
     pub template: String,
     pub outcome: AttemptOutcome,
+    /// Typed provenance for the outcome classification.
+    pub evidence_source: EvidenceSource,
+    #[serde(default)]
+    pub launch_receipt: Option<LaunchReceipt>,
     #[serde(default)]
     pub observed_at: Option<String>,
-    /// Evidence category selected by the caller, such as native-exit,
-    /// native-status, remainder, report, or worktree. The string is audit
-    /// provenance only; recovery does not parse provider prose.
+    /// Legacy audit label. It is never classification evidence.
     #[serde(default)]
     pub evidence: Option<String>,
     #[serde(default)]
@@ -148,23 +227,22 @@ pub struct Attempt {
     pub reservation_id: Option<String>,
     #[serde(default)]
     pub reservation_state: Option<ReservationState>,
-    /// Explicit evidence that a pre-launch reservation capacity unit was never
-    /// consumed by a started worker.
     #[serde(default)]
     pub unused_reservation_confirmed: bool,
-    /// Explicit evidence that the old worker no longer writes the checkout.
     #[serde(default)]
     pub writer_settled: bool,
-    /// Explicit evidence that files changed before failure or refusal.
+    /// Legacy partial-work boolean. New inputs should use `worktree_changes`.
     #[serde(default)]
     pub partial_work: bool,
-    /// The compact checkpoint or durable task-note preservation required before
-    /// replacing a partial worker.
+    pub worktree_changes: WorktreeChanges,
+    /// Legacy checkpoint boolean. New inputs must carry `checkpoint_ref` for
+    /// partial-work replacement.
     #[serde(default)]
     pub checkpoint_saved: bool,
     #[serde(default)]
+    pub checkpoint_ref: Option<String>,
+    #[serde(default)]
     pub candidate_head: Option<String>,
-    /// Recheck of externally visible actions before any replay.
     #[serde(default)]
     pub external_actions_rechecked: bool,
     #[serde(flatten)]
@@ -198,8 +276,6 @@ pub struct RecoveryDecision {
     pub outcome: Option<AttemptOutcome>,
     #[serde(default)]
     pub selected_template: Option<String>,
-    /// Exact replacement identity copied from the selected route. Null means
-    /// unknown; recovery never invents account, context, or permission identity.
     #[serde(default)]
     pub selected_account_binding: Option<String>,
     #[serde(default)]
@@ -227,6 +303,18 @@ pub struct RecoveryDecision {
     #[serde(default)]
     pub preserved_candidate_head: Option<String>,
     pub permission_boundary: PermissionBoundary,
+    /// Full inspected launch decision when replacement selection used the real
+    /// selector. It is absent for reconciliation, malformed, or pure flattened
+    /// evaluations.
+    #[serde(default)]
+    pub launch_decision: Option<crate::select::Decision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolCooldown {
+    pub pool_keys: BTreeSet<String>,
+    pub usable_timing: bool,
+    pub wait_until: Option<String>,
 }
 
 pub fn parse_input(bytes: &[u8]) -> Result<RecoveryInput, String> {
@@ -242,6 +330,17 @@ fn valid_time(value: &Option<String>, field: &str) -> Result<(), String> {
         return Err(format!("invalid {field} timestamp"));
     }
     Ok(())
+}
+
+fn nonempty_pool_keys(keys: &[String], field: &str) -> Result<(), String> {
+    if keys.iter().any(|key| key.trim().is_empty()) {
+        return Err(format!("{field}-empty-pool-key"));
+    }
+    Ok(())
+}
+
+fn valid_commitish(value: &str) -> bool {
+    (7..=40).contains(&value.len()) && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 pub fn validate(input: &RecoveryInput) -> Result<(), String> {
@@ -265,19 +364,37 @@ pub fn validate(input: &RecoveryInput) -> Result<(), String> {
         if !route_names.insert(route.template.clone()) {
             return Err(format!("duplicate route {}", route.template));
         }
+        nonempty_pool_keys(&route.pool_keys, "route.pool_keys")?;
         valid_time(&route.reset_at, "route.reset_at")?;
         valid_time(&route.backoff_until, "route.backoff_until")?;
     }
     for attempt in &input.attempts {
+        if attempt.assignment_id.trim().is_empty() {
+            return Err("assignment-id-required".into());
+        }
         if attempt.template.is_empty() {
             return Err("attempt-template-required".into());
         }
+        nonempty_pool_keys(&attempt.pool_keys, "attempt.pool_keys")?;
         valid_time(&attempt.observed_at, "attempt.observed_at")?;
         valid_time(&attempt.reset_at, "attempt.reset_at")?;
         valid_time(&attempt.retry_at, "attempt.retry_at")?;
+        match (&attempt.reservation_id, &attempt.reservation_state) {
+            (Some(id), Some(_)) if !id.trim().is_empty() => {}
+            (None, None) => {}
+            _ => return Err("reservation-identity-state-mismatch".into()),
+        }
+        if let Some(head) = &attempt.candidate_head
+            && !valid_commitish(head)
+        {
+            return Err("candidate-head-not-commitish".into());
+        }
+        if attempt.partial_work && attempt.worktree_changes != WorktreeChanges::PartialWork {
+            return Err("partial-work-evidence-contradiction".into());
+        }
     }
     if let Some(pin) = &input.pin {
-        if pin.template.is_empty() {
+        if pin.template.as_deref().is_some_and(str::is_empty) {
             return Err("pin-template-required".into());
         }
         if pin.fallback_templates.iter().any(String::is_empty) {
@@ -339,7 +456,8 @@ fn boundary(input: &RecoveryInput, selected: Option<&Route>) -> PermissionBounda
             || authority.paid_authorization == SpendAuthorization::Standing,
         pin_preserved: input.pin.as_ref().is_none_or(|pin| {
             selected.is_none_or(|route| {
-                route.template == pin.template || pin.fallback_templates.contains(&route.template)
+                pin.template.as_deref() == Some(route.template.as_str())
+                    || pin.fallback_templates.contains(&route.template)
             })
         }),
         merge_authorization_changed: false,
@@ -347,8 +465,12 @@ fn boundary(input: &RecoveryInput, selected: Option<&Route>) -> PermissionBounda
     }
 }
 
-fn base_decision(input: &RecoveryInput, action: RecoveryAction) -> RecoveryDecision {
-    let latest = input.attempts.last();
+fn base_decision(
+    input: &RecoveryInput,
+    attempts: &[Attempt],
+    action: RecoveryAction,
+) -> RecoveryDecision {
+    let latest = attempts.last();
     RecoveryDecision {
         schema: OUTPUT_SCHEMA.into(),
         role: input.role.clone(),
@@ -363,7 +485,7 @@ fn base_decision(input: &RecoveryInput, action: RecoveryAction) -> RecoveryDecis
         wait_until: None,
         blockers: Vec::new(),
         excluded_routes: Vec::new(),
-        attempts_used: input.attempts.len() as u32,
+        attempts_used: attempts.len() as u32,
         max_attempts: input.max_attempts,
         reservation_action: ReservationAction::None,
         reservation_id: latest.and_then(|attempt| attempt.reservation_id.clone()),
@@ -373,6 +495,7 @@ fn base_decision(input: &RecoveryInput, action: RecoveryAction) -> RecoveryDecis
         replacement_reason: None,
         preserved_candidate_head: latest.and_then(|attempt| attempt.candidate_head.clone()),
         permission_boundary: boundary(input, None),
+        launch_decision: None,
     }
 }
 
@@ -403,107 +526,127 @@ fn add_exclusion(
     }
 }
 
-/// Evaluate one frozen recovery input. The result is deterministic and has no
-/// side effects; callers explicitly perform any reconciliation, release,
-/// checkpoint, or native launch through the owning workflow.
-pub fn evaluate(input: &RecoveryInput) -> RecoveryDecision {
-    if input.attempts.is_empty() {
-        let mut decision = base_decision(input, RecoveryAction::Blocked);
-        decision.blockers.push("no-attempt-outcome".into());
-        return decision;
+fn fold_attempts(input: &RecoveryInput) -> Result<Vec<Attempt>, String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut folded: BTreeMap<String, Attempt> = BTreeMap::new();
+    for attempt in &input.attempts {
+        if let Some(previous) = folded.get(&attempt.assignment_id) {
+            let live_contradiction = matches!(
+                previous.reservation_state,
+                Some(ReservationState::Active | ReservationState::Uncertain)
+            ) && attempt.outcome
+                == AttemptOutcome::DefinitivePreLaunchFailure;
+            if live_contradiction {
+                return Err("attempt-observation-contradicts-live-reservation".into());
+            }
+        }
+        if !folded.contains_key(&attempt.assignment_id) {
+            order.push(attempt.assignment_id.clone());
+        }
+        folded.insert(attempt.assignment_id.clone(), attempt.clone());
     }
-    let latest = input.attempts.last().expect("nonempty attempts");
-    let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, 0));
+    Ok(order
+        .into_iter()
+        .filter_map(|id| folded.get(&id).cloned())
+        .collect())
+}
 
+fn worktree_state(attempt: &Attempt) -> WorktreeChanges {
+    attempt.worktree_changes
+}
+
+fn evidence_bool(receipt: Option<&LaunchReceipt>, started: bool) -> EvidenceBool {
+    receipt
+        .map(|receipt| {
+            if started {
+                receipt.started
+            } else {
+                receipt.first_message_sent
+            }
+            .unwrap_or(EvidenceBool::Unknown)
+        })
+        .unwrap_or(EvidenceBool::Unknown)
+}
+
+fn classification_error(input: &RecoveryInput, attempts: &[Attempt]) -> Option<RecoveryDecision> {
+    let latest = attempts.last()?;
+    let receipt = latest.launch_receipt.as_ref();
+    let started = evidence_bool(receipt, true);
+    let first_message = evidence_bool(receipt, false);
+    let contradictory = |reason: &str| {
+        let mut decision = base_decision(input, attempts, RecoveryAction::ReconcileRequired);
+        decision.blockers.push(reason.into());
+        decision.writer_reconciliation_required = true;
+        decision.reservation_action = ReservationAction::ReconcileRequired;
+        decision
+    };
     match latest.outcome {
-        AttemptOutcome::UnavailableMeter => {
-            let mut decision = base_decision(input, RecoveryAction::Blocked);
-            decision
-                .blockers
-                .push("meter-unavailable-not-quota-or-auth-evidence".into());
-            return decision;
+        AttemptOutcome::ConfirmedNativeQuotaRefusal => {
+            if latest.evidence_source != EvidenceSource::NativeProviderRefusal {
+                return Some(contradictory(
+                    "quota-classification-requires-native-provider-refusal",
+                ));
+            }
+            if first_message.is_false() {
+                return Some(contradictory(
+                    "first-message-not-sent-contradicts-dispatchable-outcome",
+                ));
+            }
+            let settlement_proven = latest.writer_settled && latest.external_actions_rechecked;
+            if (started.is_unknown() || first_message.is_unknown()) && !settlement_proven {
+                return Some(contradictory("native-launch-delivery-state-unresolved"));
+            }
         }
-        AttemptOutcome::AuthOrTrustProblem => {
-            let mut decision = base_decision(input, RecoveryAction::Blocked);
-            decision
-                .blockers
-                .push("authentication-or-trust-requires-operator".into());
-            return decision;
-        }
-        AttemptOutcome::AmbiguousLaunch => {
-            let mut decision = base_decision(input, RecoveryAction::ReconcileRequired);
-            decision
-                .blockers
-                .push("inspect-native-address-status-report-and-worktree-before-retry".into());
-            decision.writer_reconciliation_required = true;
-            decision.reservation_action = ReservationAction::ReconcileRequired;
-            return decision;
+        AttemptOutcome::DefinitivePreLaunchFailure => {
+            let state = worktree_state(latest);
+            if latest.evidence_source != EvidenceSource::NativeLaunchError
+                || !started.is_false()
+                || !first_message.is_false()
+                || state != WorktreeChanges::ConfirmedNone
+            {
+                return Some(contradictory(
+                    "pre-launch-classification-contradicts-native-evidence",
+                ));
+            }
         }
         _ => {}
     }
+    None
+}
 
-    if input.attempts.len() as u32 >= input.max_attempts {
-        let mut decision = base_decision(input, RecoveryAction::Blocked);
-        decision.blockers.push("retry-budget-exhausted".into());
-        return decision;
-    }
-
-    if latest.partial_work {
-        if !latest.writer_settled {
-            let mut decision = base_decision(input, RecoveryAction::ReconcileRequired);
-            decision
-                .blockers
-                .push("previous-writer-not-proven-settled".into());
-            decision.writer_reconciliation_required = true;
-            decision.reservation_action = ReservationAction::ReconcileRequired;
-            return decision;
-        }
-        if !latest.checkpoint_saved {
-            let mut decision = base_decision(input, RecoveryAction::Blocked);
-            decision
-                .blockers
-                .push("checkpoint-or-durable-task-note-required-before-replacement".into());
-            decision.checkpoint_required = true;
-            return decision;
-        }
-    } else if latest.outcome != AttemptOutcome::DefinitivePreLaunchFailure && !latest.writer_settled
-    {
-        let mut decision = base_decision(input, RecoveryAction::ReconcileRequired);
-        decision
-            .blockers
-            .push("post-launch-writer-state-unreconciled".into());
-        decision.writer_reconciliation_required = true;
-        decision.reservation_action = ReservationAction::ReconcileRequired;
-        return decision;
-    }
-    if latest.outcome != AttemptOutcome::DefinitivePreLaunchFailure
-        && !latest.external_actions_rechecked
-    {
-        let mut decision = base_decision(input, RecoveryAction::Blocked);
-        decision
-            .blockers
-            .push("externally-visible-actions-unrechecked".into());
-        decision.external_action_recheck_required = true;
-        return decision;
-    }
-
-    let mut decision = base_decision(input, RecoveryAction::Blocked);
+fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<RecoveryDecision> {
+    let latest = attempts.last()?;
+    let mut decision = base_decision(input, attempts, RecoveryAction::Blocked);
     if latest.outcome == AttemptOutcome::DefinitivePreLaunchFailure {
         if latest.unused_reservation_confirmed {
-            if latest
-                .reservation_state
-                .as_ref()
-                .is_some_and(|state| *state != ReservationState::Released)
-            {
-                decision.reservation_action = ReservationAction::ReleaseAllowed;
+            match latest.reservation_state {
+                Some(ReservationState::Reserved) => {
+                    decision.reservation_action = ReservationAction::ReleaseAllowed;
+                }
+                Some(ReservationState::Released) => {
+                    decision.reservation_action = ReservationAction::None;
+                }
+                Some(ReservationState::Active | ReservationState::Uncertain) => {
+                    decision.action = RecoveryAction::ReconcileRequired;
+                    decision.reservation_action = ReservationAction::ReconcileRequired;
+                    decision
+                        .blockers
+                        .push("reservation-active-or-uncertain-requires-reconciliation".into());
+                    return Some(decision);
+                }
+                None => {}
             }
-        } else if latest.reservation_state.is_some() {
+        } else if latest
+            .reservation_state
+            .as_ref()
+            .is_some_and(|state| *state != ReservationState::Released)
+        {
             decision.action = RecoveryAction::ReconcileRequired;
             decision.reservation_action = ReservationAction::ReconcileRequired;
             decision
                 .blockers
                 .push("pre-launch-reservation-use-unconfirmed".into());
-            return decision;
+            return Some(decision);
         }
     } else if latest
         .reservation_state
@@ -515,37 +658,257 @@ pub fn evaluate(input: &RecoveryInput) -> RecoveryDecision {
         decision
             .blockers
             .push("reservation-not-reconciled-released".into());
-        return decision;
+        return Some(decision);
+    }
+    if decision.reservation_action == ReservationAction::ReleaseAllowed {
+        Some(decision)
+    } else {
+        None
+    }
+}
+
+/// Evaluate semantic gates that do not require route inventory. `None` means a
+/// replacement may be selected; `Some` is the final blocker/reconciliation
+/// decision, except that a release-allowed marker may still accompany a later
+/// retry-budget blocker.
+pub fn preflight(
+    input: &RecoveryInput,
+) -> Result<(Vec<Attempt>, Option<RecoveryDecision>), String> {
+    if input.attempts.is_empty() {
+        let attempts = Vec::new();
+        let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
+        decision.blockers.push("no-attempt-outcome".into());
+        return Ok((attempts, Some(decision)));
+    }
+    let attempts = fold_attempts(input)?;
+
+    // No possibly-live earlier attempt may be hidden by a later row.
+    if attempts.iter().any(|attempt| {
+        attempt.outcome == AttemptOutcome::AmbiguousLaunch
+            || matches!(
+                attempt.reservation_state,
+                Some(ReservationState::Active | ReservationState::Uncertain)
+            )
+    }) {
+        let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+        decision
+            .blockers
+            .push("unresolved-launch-or-admission-record-requires-reconciliation".into());
+        decision.writer_reconciliation_required = true;
+        decision.reservation_action = ReservationAction::ReconcileRequired;
+        return Ok((attempts, Some(decision)));
     }
 
-    // Failed or rejected routes are excluded for the remainder of this attempt
-    // chain. This is what makes retries finite and prevents oscillation.
-    let mut failed = BTreeSet::new();
-    for attempt in &input.attempts {
-        if matches!(
-            attempt.outcome,
-            AttemptOutcome::DefinitivePreLaunchFailure
-                | AttemptOutcome::ConfirmedNativeQuotaRefusal
-                | AttemptOutcome::SettledWorkerFailure
-        ) {
-            failed.insert(attempt.template.clone());
+    if let Some(decision) = classification_error(input, &attempts) {
+        return Ok((attempts, Some(decision)));
+    }
+
+    let latest = attempts.last().expect("nonempty attempts");
+    match latest.outcome {
+        AttemptOutcome::UnavailableMeter => {
+            let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
+            decision
+                .blockers
+                .push("meter-unavailable-not-quota-or-auth-evidence".into());
+            return Ok((attempts, Some(decision)));
+        }
+        AttemptOutcome::AuthOrTrustProblem => {
+            let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
+            decision
+                .blockers
+                .push("authentication-or-trust-requires-operator".into());
+            return Ok((attempts, Some(decision)));
+        }
+        _ => {}
+    }
+
+    let state = worktree_state(latest);
+    let post_launch = latest.outcome != AttemptOutcome::DefinitivePreLaunchFailure;
+    if state == WorktreeChanges::Unknown {
+        let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+        decision.blockers.push("worktree-state-uninspected".into());
+        decision.writer_reconciliation_required = true;
+        return Ok((attempts, Some(decision)));
+    }
+    if state == WorktreeChanges::PartialWork {
+        let missing = if !latest.writer_settled {
+            Some("previous-writer-not-proven-settled")
+        } else if latest
+            .candidate_head
+            .as_deref()
+            .is_none_or(|head| !valid_commitish(head))
+        {
+            Some("partial-work-candidate-head-required")
+        } else if latest.checkpoint_ref.as_deref().is_none_or(str::is_empty) {
+            Some("partial-work-checkpoint-ref-required")
+        } else if !latest.external_actions_rechecked {
+            Some("externally-visible-actions-unrechecked")
+        } else {
+            None
+        };
+        if let Some(reason) = missing {
+            let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+            decision.blockers.push(reason.into());
+            decision.checkpoint_required = reason == "partial-work-checkpoint-ref-required";
+            decision.writer_reconciliation_required =
+                reason == "previous-writer-not-proven-settled";
+            decision.external_action_recheck_required =
+                reason == "externally-visible-actions-unrechecked";
+            decision.reservation_action = ReservationAction::ReconcileRequired;
+            return Ok((attempts, Some(decision)));
+        }
+    } else if post_launch {
+        if !latest.writer_settled {
+            let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+            decision
+                .blockers
+                .push("post-launch-writer-state-unreconciled".into());
+            decision.writer_reconciliation_required = true;
+            decision.reservation_action = ReservationAction::ReconcileRequired;
+            return Ok((attempts, Some(decision)));
+        }
+        if !latest.external_actions_rechecked {
+            let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+            decision
+                .blockers
+                .push("externally-visible-actions-unrechecked".into());
+            decision.external_action_recheck_required = true;
+            return Ok((attempts, Some(decision)));
         }
     }
 
+    let release_marker = reservation_gate(input, &attempts);
+    if let Some(marker) = &release_marker
+        && marker.action == RecoveryAction::ReconcileRequired
+    {
+        return Ok((attempts, Some(marker.clone())));
+    }
+
+    if attempts.len() as u32 >= input.max_attempts {
+        let mut decision = base_decision(input, &attempts, RecoveryAction::Blocked);
+        decision.blockers.push("retry-budget-exhausted".into());
+        if let Some(marker) = release_marker {
+            decision.reservation_action = marker.reservation_action;
+            decision.reservation_id = marker.reservation_id;
+        }
+        return Ok((attempts, Some(decision)));
+    }
+
+    if let Some(marker) = release_marker {
+        // Carry release-allowed into the eventual selection decision. The pure
+        // evaluator merges it after route selection; the CLI does the same.
+        let mut decision = base_decision(input, &attempts, RecoveryAction::Select);
+        decision.reservation_action = marker.reservation_action;
+        decision.reservation_id = marker.reservation_id;
+        return Ok((attempts, Some(decision)));
+    }
+
+    Ok((attempts, None))
+}
+
+/// Empty typed output shell for a caller that is replacing flattened route
+/// selection with the inspected selector pipeline.
+pub fn decision_shell(input: &RecoveryInput, attempts: &[Attempt]) -> RecoveryDecision {
+    base_decision(input, attempts, RecoveryAction::Blocked)
+}
+
+pub fn rejected_templates(attempts: &[Attempt]) -> BTreeSet<String> {
+    attempts
+        .iter()
+        .filter(|attempt| {
+            matches!(
+                attempt.outcome,
+                AttemptOutcome::DefinitivePreLaunchFailure
+                    | AttemptOutcome::ConfirmedNativeQuotaRefusal
+                    | AttemptOutcome::SettledWorkerFailure
+            )
+        })
+        .map(|attempt| attempt.template.clone())
+        .collect()
+}
+
+/// Validated quota cooldown facts. Timing is usable only when it postdates the
+/// observed refusal; a stale timestamp never clears and never waits validly.
+pub fn pool_cooldowns(input: &RecoveryInput, attempts: &[Attempt]) -> Vec<PoolCooldown> {
+    let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, 0));
+    attempts
+        .iter()
+        .filter(|attempt| attempt.outcome == AttemptOutcome::ConfirmedNativeQuotaRefusal)
+        .filter(|attempt| !attempt.pool_keys.is_empty())
+        .map(|attempt| {
+            let observed = attempt.observed_at.as_deref().and_then(parse_time_precise);
+            let valid_times: Vec<String> = [&attempt.reset_at, &attempt.retry_at]
+                .into_iter()
+                .flatten()
+                .filter(|time| {
+                    observed.is_some_and(|seen| {
+                        parse_time_precise(time).is_some_and(|timing| timing > seen)
+                    })
+                })
+                .cloned()
+                .collect();
+            let wait_until = latest_time(
+                valid_times
+                    .iter()
+                    .filter(|time| future(&Some((*time).clone()), now))
+                    .cloned(),
+            );
+            PoolCooldown {
+                pool_keys: attempt.pool_keys.iter().cloned().collect(),
+                usable_timing: !valid_times.is_empty(),
+                wait_until,
+            }
+        })
+        .collect()
+}
+
+/// Evaluate one frozen flattened recovery input. This pure path exists for
+/// contract tests; the CLI replacement boundary uses the inspected selector.
+pub fn evaluate(input: &RecoveryInput) -> RecoveryDecision {
+    let Ok((attempts, gate)) = preflight(input) else {
+        let mut decision = base_decision(input, &[], RecoveryAction::ReconcileRequired);
+        decision
+            .blockers
+            .push("attempt-history-requires-reconciliation".into());
+        return decision;
+    };
+    if let Some(mut decision) = gate {
+        if decision.action != RecoveryAction::Select {
+            return decision;
+        }
+        // Release-allowed is a marker, not a final action; continue into route selection.
+        decision.action = RecoveryAction::Blocked;
+        return finish_flattened(input, attempts, decision);
+    }
+    let base_attempts = attempts.clone();
+    finish_flattened(
+        input,
+        attempts,
+        base_decision(input, &base_attempts, RecoveryAction::Blocked),
+    )
+}
+
+fn finish_flattened(
+    input: &RecoveryInput,
+    attempts: Vec<Attempt>,
+    mut decision: RecoveryDecision,
+) -> RecoveryDecision {
+    let latest = attempts.last().expect("nonempty attempts");
+    let now = parse_time_precise(&input.evaluated_at).unwrap_or((0, 0));
+    let failed = rejected_templates(&attempts);
+    let cooldowns = pool_cooldowns(input, &attempts);
+
     let mut pin_allowed: Option<BTreeSet<String>> = None;
     if let Some(pin) = &input.pin {
-        let mut allowed = BTreeSet::from([pin.template.clone()]);
+        let mut allowed = BTreeSet::new();
+        if let Some(template) = &pin.template {
+            allowed.insert(template.clone());
+        }
         allowed.extend(pin.fallback_templates.iter().cloned());
         pin_allowed = Some(allowed);
     }
 
-    let quota_attempts: Vec<&Attempt> = input
-        .attempts
-        .iter()
-        .filter(|attempt| attempt.outcome == AttemptOutcome::ConfirmedNativeQuotaRefusal)
-        .collect();
     let mut wait_candidates = Vec::new();
-
     for route in &input.routes {
         let mut permanent = Vec::new();
         let mut until_values = Vec::new();
@@ -598,23 +961,17 @@ pub fn evaluate(input: &RecoveryInput) -> RecoveryDecision {
                 until_values.push(time.clone());
             }
         }
-        for attempt in &quota_attempts {
-            let shared_pool = !attempt.pool_keys.is_empty()
-                && attempt
-                    .pool_keys
-                    .iter()
-                    .any(|key| route.pool_keys.contains(key));
-            if shared_pool {
-                let mut pool_wait = Vec::new();
-                for time in [&attempt.reset_at, &attempt.retry_at].into_iter().flatten() {
-                    if future(&Some(time.clone()), now) {
-                        pool_wait.push(time.clone());
-                    }
-                }
-                if !pool_wait.is_empty() {
-                    until_values.extend(pool_wait);
-                } else if attempt.reset_at.is_none() && attempt.retry_at.is_none() {
-                    permanent.push("shared-pool-quota-refusal-without-reset".to_string());
+        let route_pools: BTreeSet<&String> = route.pool_keys.iter().collect();
+        for cooldown in &cooldowns {
+            let shared = cooldown
+                .pool_keys
+                .iter()
+                .any(|key| route_pools.contains(key));
+            if shared {
+                if !cooldown.usable_timing {
+                    permanent.push("shared-pool-exhausted-no-reset".to_string());
+                } else if let Some(wait) = &cooldown.wait_until {
+                    until_values.push(wait.clone());
                 }
             }
         }
@@ -666,11 +1023,10 @@ pub fn evaluate(input: &RecoveryInput) -> RecoveryDecision {
         return decision;
     }
 
-    if input.pin.is_some()
-        && input
-            .pin
-            .as_ref()
-            .is_some_and(|pin| pin.fallback_templates.is_empty())
+    if input
+        .pin
+        .as_ref()
+        .is_some_and(|pin| pin.template.is_some() && pin.fallback_templates.is_empty())
     {
         decision
             .blockers

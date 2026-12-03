@@ -61,8 +61,63 @@ fn input() -> Value {
     })
 }
 
+fn typed_attempt(attempt: &mut Value, index: usize) {
+    if attempt.get("assignment_id").is_none() {
+        attempt["assignment_id"] = json!(format!("assignment-{}", index + 1));
+    }
+    if attempt.get("reservation_state").is_some() && attempt.get("reservation_id").is_none() {
+        attempt["reservation_id"] = json!(format!("rsv-witness-{}", index + 1));
+    }
+    if attempt.get("evidence_source").is_none() {
+        let outcome = attempt["outcome"].as_str().unwrap_or_default();
+        attempt["evidence_source"] = json!(match outcome {
+            "definitive-pre-launch-failure" => "native-launch-error",
+            "confirmed-native-quota-refusal" => "native-provider-refusal",
+            "auth-or-trust-problem" => "native-auth-or-trust",
+            "unavailable-meter" => "missing",
+            _ => "terminal-prose",
+        });
+    }
+    if attempt.get("observed_at").is_none() {
+        attempt["observed_at"] = json!("2026-12-03T01:59:00Z");
+    }
+    if attempt.get("worktree_changes").is_none() {
+        attempt["worktree_changes"] =
+            json!(if attempt["partial_work"].as_bool().unwrap_or(false) {
+                "partial-work"
+            } else {
+                "confirmed-none"
+            });
+    }
+    if attempt.get("launch_receipt").is_none() {
+        let outcome = attempt["outcome"].as_str().unwrap_or_default();
+        attempt["launch_receipt"] = if outcome == "definitive-pre-launch-failure" {
+            json!({"started": false, "first_message_sent": false})
+        } else {
+            json!({"started": true, "first_message_sent": true})
+        };
+    }
+    if attempt["outcome"] == "settled-worker-failure"
+        && attempt["partial_work"].as_bool().unwrap_or(false)
+        && attempt.get("checkpoint_ref").is_none()
+        && attempt["checkpoint_saved"].as_bool().unwrap_or(false)
+    {
+        attempt["checkpoint_ref"] = json!("checkpoint-1");
+    }
+}
+
+fn typed_input(value: &mut Value) {
+    if let Some(attempts) = value["attempts"].as_array_mut() {
+        for (index, attempt) in attempts.iter_mut().enumerate() {
+            typed_attempt(attempt, index);
+        }
+    }
+}
+
 fn evaluate(value: &Value) -> recovery::RecoveryDecision {
-    let input = recovery::parse_input(&serde_json::to_vec(value).unwrap()).unwrap();
+    let mut value = value.clone();
+    typed_input(&mut value);
+    let input = recovery::parse_input(&serde_json::to_vec(&value).unwrap()).unwrap();
     recovery::evaluate(&input)
 }
 
@@ -173,7 +228,7 @@ fn quota_refusal_uses_pool_cooldown_without_inventing_unknown_identity() {
     // External effects must be rechecked even when no file-changing partial work is recorded.
     value["attempts"][0]["external_actions_rechecked"] = json!(false);
     let decision = evaluate(&value);
-    assert_eq!(decision.action, RecoveryAction::Blocked);
+    assert_eq!(decision.action, RecoveryAction::ReconcileRequired);
     assert!(decision.external_action_recheck_required);
     value["attempts"][0]["external_actions_rechecked"] = json!(true);
 
@@ -192,7 +247,7 @@ fn quota_refusal_uses_pool_cooldown_without_inventing_unknown_identity() {
         route.template == "second"
             && route
                 .reasons
-                .contains(&"shared-pool-quota-refusal-without-reset".to_string())
+                .contains(&"shared-pool-exhausted-no-reset".to_string())
     }));
 }
 
@@ -231,7 +286,7 @@ fn partial_work_requires_checkpoint_settled_writer_and_external_recheck_before_h
     let mut value = input();
     value["attempts"] = attempt(false, true, true);
     let decision = evaluate(&value);
-    assert_eq!(decision.action, RecoveryAction::Blocked);
+    assert_eq!(decision.action, RecoveryAction::ReconcileRequired);
     assert!(decision.checkpoint_required);
 
     value["attempts"] = attempt(true, false, true);
@@ -241,7 +296,7 @@ fn partial_work_requires_checkpoint_settled_writer_and_external_recheck_before_h
 
     value["attempts"] = attempt(true, true, false);
     let decision = evaluate(&value);
-    assert_eq!(decision.action, RecoveryAction::Blocked);
+    assert_eq!(decision.action, RecoveryAction::ReconcileRequired);
     assert!(decision.external_action_recheck_required);
 
     value["attempts"] = attempt(true, true, true);
@@ -427,7 +482,9 @@ fn cli_prints_structured_json_and_precise_exit_codes() {
         "outcome":"definitive-pre-launch-failure",
         "unused_reservation_confirmed": true
     }]);
-    let path = lab_file(&serde_json::to_string_pretty(&value).unwrap());
+    let mut typed = value.clone();
+    typed_input(&mut typed);
+    let path = lab_file(&serde_json::to_string_pretty(&typed).unwrap());
     let (code, stdout, stderr) = run_recover(&[
         "recover".into(),
         "--input".into(),
@@ -440,7 +497,9 @@ fn cli_prints_structured_json_and_precise_exit_codes() {
     assert_eq!(output["selected_template"], "second");
 
     value["attempts"] = json!([{"template":"first", "outcome":"ambiguous-launch"}]);
-    let path = lab_file(&serde_json::to_string(&value).unwrap());
+    let mut typed = value.clone();
+    typed_input(&mut typed);
+    let path = lab_file(&serde_json::to_string(&typed).unwrap());
     let (code, _, _) = run_recover(&[
         "recover".into(),
         "--input".into(),
@@ -527,7 +586,9 @@ fn recovery_release_decision_composes_with_explicit_admission_release_and_single
         "reservation_state":"reserved",
         "unused_reservation_confirmed": true
     }]);
-    let input_path = lab_file(&serde_json::to_string(&value).unwrap());
+    let mut typed = value.clone();
+    typed_input(&mut typed);
+    let input_path = lab_file(&serde_json::to_string(&typed).unwrap());
     let (code, stdout, stderr) = run_recover(&[
         "recover".into(),
         "--input".into(),
@@ -560,7 +621,12 @@ fn recovery_release_decision_composes_with_explicit_admission_release_and_single
     assert!(stderr.contains("checkout-writer-active"));
 
     let mut release = admission_args(&coordination, "release");
-    release.extend(["--reservation-id".into(), reservation_id.into()]);
+    release.extend([
+        "--reservation-id".into(),
+        reservation_id.into(),
+        "--expect-state".into(),
+        "reserved".into(),
+    ]);
     let (code, _, stderr) = run_recover(&release);
     assert_eq!(code, 0, "{stderr}");
 
@@ -568,4 +634,252 @@ fn recovery_release_decision_composes_with_explicit_admission_release_and_single
     assert_eq!(code, 0, "{stderr}");
     let replacement: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(replacement["template"], "second");
+}
+
+struct SelectorLab {
+    root: PathBuf,
+}
+
+impl SelectorLab {
+    fn new() -> Self {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "recovery-selector-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("templates")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let devin = root.join("bin/devin");
+        fs::write(&devin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&devin, fs::Permissions::from_mode(0o755)).unwrap();
+        let lab = Self { root };
+        for name in ["first", "second"] {
+            lab.write_template(name, "Task body.\n");
+        }
+        lab
+    }
+
+    fn devin(&self) -> String {
+        self.root.join("bin/devin").to_string_lossy().into_owned()
+    }
+
+    fn write_template(&self, name: &str, body: &str) {
+        fs::write(
+            self.root.join("templates").join(format!("{name}.md")),
+            format!(
+                "---\ncommand: '{}' '--permission-mode' 'dangerous'\nsubmit: enter\n---\n{body}",
+                self.devin()
+            ),
+        )
+        .unwrap();
+    }
+
+    fn launch_digest(&self, name: &str) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+            .args([
+                "inspect",
+                "--templates-dir",
+                self.root.join("templates").to_str().unwrap(),
+                "--",
+                name,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_str::<Value>(&String::from_utf8(output.stdout).unwrap()).unwrap()
+            ["launch_digest"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn write_policy(&self) -> PathBuf {
+        let path = self.root.join("policy.json");
+        if path.exists() {
+            return path;
+        }
+        let first = self.launch_digest("first");
+        let second = self.launch_digest("second");
+        let devin = self.devin();
+        fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{second}"}}}}}},"roles":{{"build":{{"preference":["first","second"]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn recovery_input(&self, attempts: Value) -> PathBuf {
+        let path = self.root.join(format!(
+            "input-{}.json",
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::write(
+            &path,
+            serde_json::to_string(&json!({
+                "schema":"sum-route-recovery-input-v1",
+                "role":"build",
+                "max_attempts":3,
+                "evaluated_at":"2026-12-03T02:00:00Z",
+                "attempts":attempts
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    fn recover(&self, input: &Path) -> (i32, Value, String) {
+        let policy = self.write_policy();
+        let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+            .args([
+                "recover",
+                "--input",
+                input.to_str().unwrap(),
+                "--role",
+                "build",
+                "--policy",
+                policy.to_str().unwrap(),
+                "--templates-dir",
+                self.root.join("templates").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            serde_json::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap_or(Value::Null),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+}
+
+fn prelaunch_attempt() -> Value {
+    json!({
+        "assignment_id":"assignment-1",
+        "template":"first",
+        "outcome":"definitive-pre-launch-failure",
+        "evidence_source":"native-launch-error",
+        "observed_at":"2026-12-03T01:59:00Z",
+        "launch_receipt":{"started":false,"first_message_sent":false},
+        "worktree_changes":"confirmed-none"
+    })
+}
+
+#[test]
+fn recover_uses_real_inspected_selector_and_reselects_after_failure() {
+    let lab = SelectorLab::new();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(decision["action"], "select");
+    assert_eq!(decision["selected_template"], "second");
+    assert_eq!(decision["launch_decision"]["outcome"], "selected");
+    assert_eq!(decision["launch_decision"]["template"], "second");
+    assert!(
+        decision["launch_decision"]["policy_revision"]
+            .as_str()
+            .is_some_and(|revision| revision.starts_with("sha256:"))
+    );
+    assert!(
+        decision["launch_decision"]["launch"]["launch_digest"]
+            .as_str()
+            .is_some_and(|digest| !digest.is_empty())
+    );
+    let first = decision["launch_decision"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["template"] == "first")
+        .unwrap();
+    assert!(
+        first["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("route-rejected-in-attempt-chain"))
+    );
+}
+
+#[test]
+fn recover_fail_closed_when_replacement_template_or_authorization_changed() {
+    let lab = SelectorLab::new();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let _approved_policy = lab.write_policy();
+    lab.write_template("second", "Changed operative body.\n");
+    let (code, decision, _) = lab.recover(&input);
+    assert_eq!(code, 4);
+    assert_eq!(decision["action"], "blocked");
+    let second = decision["launch_decision"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["template"] == "second")
+        .unwrap();
+    assert!(
+        second["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("launch-changed"))
+    );
+}
+
+#[test]
+fn repeated_assignment_observations_fold_into_one_retry_budget_entry() {
+    let lab = SelectorLab::new();
+    let input = lab.recovery_input(json!([prelaunch_attempt(), prelaunch_attempt()]));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(decision["attempts_used"], 1);
+    assert_eq!(decision["selected_template"], "second");
+}
+
+#[test]
+fn dispatchable_quota_label_contradicted_by_native_receipt_requires_reconciliation() {
+    let lab = SelectorLab::new();
+    let input = lab.recovery_input(json!([{
+        "assignment_id":"assignment-1",
+        "template":"first",
+        "outcome":"confirmed-native-quota-refusal",
+        "evidence_source":"native-provider-refusal",
+        "observed_at":"2026-12-03T01:59:00Z",
+        "launch_receipt":{"started":true,"first_message_sent":false},
+        "worktree_changes":"confirmed-none",
+        "writer_settled":true,
+        "external_actions_rechecked":true
+    }]));
+    let (code, decision, _) = lab.recover(&input);
+    assert_eq!(code, 5);
+    assert_eq!(decision["action"], "reconcile-required");
+    assert!(decision["blockers"].as_array().unwrap().contains(&json!(
+        "first-message-not-sent-contradicts-dispatchable-outcome"
+    )));
+}
+
+#[test]
+fn recovery_input_requires_attempts_rejects_fifo_and_oversize() {
+    let lab = SelectorLab::new();
+    let missing = lab.root.join("missing-attempts.json");
+    fs::write(
+        &missing,
+        r#"{"schema":"sum-route-recovery-input-v1","role":"build","max_attempts":1,"evaluated_at":"2026-12-03T02:00:00Z"}"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = lab.recover(&missing);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("sum-route:"));
+
+    let fifo = lab.root.join("input.fifo");
+    Command::new("mkfifo").arg(&fifo).status().unwrap();
+    let (code, _, stderr) = lab.recover(&fifo);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("regular file"), "{stderr}");
+
+    let oversized = lab.root.join("oversized.json");
+    fs::write(&oversized, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    let (code, _, stderr) = lab.recover(&oversized);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("exceeds 1 MiB"), "{stderr}");
 }

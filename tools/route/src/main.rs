@@ -22,7 +22,7 @@ usage:
   sum-route select  --role ROLE [options] [--previous DECISION.json]
   sum-route reserve --coordination-dir DIR --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --policy-revision REV --template-revision REV [--pool-key KEY ...] [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
   sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [limits]
-  sum-route release --coordination-dir DIR --reservation-id ID
+  sum-route release --coordination-dir DIR --reservation-id ID --expect-state reserved|released
   sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
   sum-route reservations --coordination-dir DIR
   sum-route recover --input FILE|-
@@ -172,24 +172,15 @@ fn local_machine() -> Option<String> {
     None
 }
 
-fn run(args: Args) -> Result<ExitCode, String> {
+fn compute_decision(
+    args: &Args,
+    recovery_filter: Option<&select::SelectionFilter>,
+) -> Result<Decision, String> {
     let templates_dir = args
         .templates_dir
         .clone()
         .or_else(template::default_dir)
         .ok_or("cannot locate the HC template directory; pass --templates-dir")?;
-    if args.command == "inspect" {
-        let name = args.template.as_deref().unwrap_or_default();
-        let facts = template::load(&templates_dir, name)
-            .and_then(|t| template::inspect(&t))
-            .map_err(|e| e.to_string())?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&facts).expect("facts serialize")
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
-
     // Lower-priority automatic inputs are read only when automatic selection is
     // actually reachable. A malformed routing policy or facts file must not
     // disable a higher-precedence explicit pin or fixed helper entry.
@@ -243,12 +234,6 @@ fn run(args: Args) -> Result<ExitCode, String> {
         }
     } else {
         None
-    };
-    let previous: Option<Decision> = match &args.previous {
-        Some(path) => Some(
-            serde_json::from_slice(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?,
-        ),
-        None => None,
     };
     let inspected_machine = local_machine();
     let preflight_inputs = Inputs {
@@ -313,14 +298,39 @@ fn run(args: Args) -> Result<ExitCode, String> {
         templates_dir: &templates_dir,
         inspected_machine: inspected_machine.as_deref(),
     };
-    let decision = select::decide(&args.request, &inputs);
+    Ok(select::decide_filtered(
+        &args.request,
+        &inputs,
+        recovery_filter,
+    ))
+}
 
+fn run(args: Args) -> Result<ExitCode, String> {
+    if args.command == "inspect" {
+        let templates_dir = args
+            .templates_dir
+            .clone()
+            .or_else(template::default_dir)
+            .ok_or("cannot locate the HC template directory; pass --templates-dir")?;
+        let name = args.template.as_deref().unwrap_or_default();
+        let facts = template::load(&templates_dir, name)
+            .and_then(|t| template::inspect(&t))
+            .map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&facts).expect("facts serialize")
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let decision = compute_decision(&args, None)?;
     if args.command == "explain" && !args.json {
         print!("{}", select::render(&decision));
     } else {
         let mut value = serde_json::to_value(&decision).expect("decision serializes");
-        if let Some(previous) = &previous {
-            value["changes"] = serde_json::json!(select::changes(previous, &decision));
+        if let Some(path) = &args.previous {
+            let previous: Decision = serde_json::from_slice(&read(path)?)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            value["changes"] = serde_json::json!(select::changes(&previous, &decision));
         }
         println!("{}", serde_json::to_string_pretty(&value).expect("json"));
     }
@@ -330,32 +340,390 @@ fn run(args: Args) -> Result<ExitCode, String> {
     })
 }
 
-fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
-    if raw.len() != 3 || raw[1] != "--input" {
-        return Err("recover needs exactly --input FILE".into());
+const MAX_RECOVERY_INPUT_BYTES: u64 = 1024 * 1024;
+
+fn read_stdin_bounded() -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take(MAX_RECOVERY_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("stdin: {e}"))?;
+    if bytes.len() as u64 > MAX_RECOVERY_INPUT_BYTES {
+        return Err("recovery input exceeds 1 MiB".into());
     }
-    let bytes = if raw[2] == "-" {
-        use std::io::Read;
-        let mut input = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut input)
-            .map_err(|e| format!("stdin: {e}"))?;
-        input
-    } else {
-        fs::read(&raw[2]).map_err(|e| format!("{}: {e}", raw[2]))?
-    };
-    let input = recovery::parse_input(&bytes)?;
-    let decision = recovery::evaluate(&input);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&decision).expect("recovery decision serializes")
-    );
-    Ok(match decision.action {
+    Ok(bytes)
+}
+
+fn read_recovery_input(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if path == "-" {
+        return read_stdin_bounded();
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("{path}: cannot stat input: {e}"))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{path}: recovery input must be a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RECOVERY_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{path}: {e}"))?;
+    if bytes.len() as u64 > MAX_RECOVERY_INPUT_BYTES {
+        return Err("recovery input exceeds 1 MiB".into());
+    }
+    Ok(bytes)
+}
+
+struct RecoveryArgs {
+    input: String,
+    selection: Args,
+    coordination_dir: Option<PathBuf>,
+}
+
+fn empty_args(command: &str) -> Args {
+    Args {
+        command: command.into(),
+        template: None,
+        request: Request::default(),
+        policy: None,
+        helpers: None,
+        facts: None,
+        remainder_files: Vec::new(),
+        remainder_live: Vec::new(),
+        remainder_bin: "remainder".into(),
+        previous: None,
+        templates_dir: None,
+        json: false,
+    }
+}
+
+fn parse_recovery_args(raw: Vec<String>) -> Result<RecoveryArgs, String> {
+    let mut selection = empty_args("recover");
+    let mut input = None;
+    let mut coordination_dir = None;
+    let mut require = BTreeSet::new();
+    let mut it = raw.into_iter().skip(1);
+    while let Some(flag) = it.next() {
+        if flag == "-h" || flag == "--help" {
+            return Err("recovery help requested".into());
+        }
+        let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
+        match flag.as_str() {
+            "--input" => {
+                if input.replace(value("--input")?).is_some() {
+                    return Err("duplicate --input".into());
+                }
+            }
+            "--coordination-dir" => {
+                if coordination_dir
+                    .replace(PathBuf::from(value("--coordination-dir")?))
+                    .is_some()
+                {
+                    return Err("duplicate --coordination-dir".into());
+                }
+            }
+            "--role" => selection.request.role = value("--role")?,
+            "--policy" => selection.policy = Some(value("--policy")?.into()),
+            "--helpers" => selection.helpers = Some(value("--helpers")?.into()),
+            "--facts" => selection.facts = Some(value("--facts")?.into()),
+            "--remainder-file" => selection
+                .remainder_files
+                .push(value("--remainder-file")?.into()),
+            "--remainder-live" => selection.remainder_live.push(value("--remainder-live")?),
+            "--remainder-bin" => selection.remainder_bin = value("--remainder-bin")?.into(),
+            "--pin" => selection.request.pin = Some(value("--pin")?),
+            "--prefer-template" => {
+                selection.request.prefer_template = Some(value("--prefer-template")?)
+            }
+            "--prefer-machine" => {
+                selection.request.prefer_machine = Some(value("--prefer-machine")?)
+            }
+            "--machine" => selection.request.machine = Some(value("--machine")?),
+            "--project" => selection.request.project = Some(value("--project")?),
+            "--context" => selection.request.context = Some(value("--context")?),
+            "--require" => {
+                require.insert(value("--require")?);
+            }
+            "--min-quality" => {
+                let raw = value("--min-quality")?;
+                selection.request.min_quality = Some(
+                    raw.parse()
+                        .map_err(|_| format!("invalid --min-quality {raw}"))?,
+                );
+            }
+            "--templates-dir" => selection.templates_dir = Some(value("--templates-dir")?.into()),
+            other => return Err(format!("unexpected argument {other}")),
+        }
+    }
+    selection.request.require = require;
+    Ok(RecoveryArgs {
+        input: input.ok_or("--input is required")?,
+        selection,
+        coordination_dir,
+    })
+}
+
+fn uses_real_selector(args: &Args) -> bool {
+    args.policy.is_some()
+        || args.helpers.is_some()
+        || args.facts.is_some()
+        || !args.remainder_files.is_empty()
+        || !args.remainder_live.is_empty()
+        || args.request.pin.is_some()
+        || args.request.machine.is_some()
+        || args.request.project.is_some()
+        || args.request.context.is_some()
+        || !args.request.require.is_empty()
+        || args.request.min_quality.is_some()
+        || args.request.prefer_template.is_some()
+        || args.request.prefer_machine.is_some()
+        || args.templates_dir.is_some()
+}
+
+fn clone_args(args: &Args) -> Args {
+    Args {
+        command: args.command.clone(),
+        template: args.template.clone(),
+        request: args.request.clone(),
+        policy: args.policy.clone(),
+        helpers: args.helpers.clone(),
+        facts: args.facts.clone(),
+        remainder_files: args.remainder_files.clone(),
+        remainder_live: args.remainder_live.clone(),
+        remainder_bin: args.remainder_bin.clone(),
+        previous: args.previous.clone(),
+        templates_dir: args.templates_dir.clone(),
+        json: args.json,
+    }
+}
+
+fn recovery_exit(action: recovery::RecoveryAction) -> ExitCode {
+    match action {
         recovery::RecoveryAction::Select => ExitCode::SUCCESS,
         recovery::RecoveryAction::Wait => ExitCode::from(3),
         recovery::RecoveryAction::Blocked => ExitCode::from(4),
         recovery::RecoveryAction::ReconcileRequired => ExitCode::from(5),
-    })
+    }
+}
+
+fn real_recovery_decision(
+    input: &recovery::RecoveryInput,
+    selection_args: &Args,
+) -> Result<recovery::RecoveryDecision, String> {
+    let (attempts, gate) = recovery::preflight(input)?;
+    if let Some(marker) = &gate
+        && marker.action != recovery::RecoveryAction::Select
+    {
+        return Ok(marker.clone());
+    }
+    let mut args = clone_args(selection_args);
+    if args.request.role.is_empty() {
+        args.request.role = input.role.clone();
+    }
+    let rejected = recovery::rejected_templates(&attempts);
+    let cooldowns: Vec<select::PoolCooldownFilter> = recovery::pool_cooldowns(input, &attempts)
+        .into_iter()
+        .map(|cooldown| select::PoolCooldownFilter {
+            pool_keys: cooldown.pool_keys,
+            usable_timing: cooldown.usable_timing,
+            wait_until: cooldown.wait_until,
+        })
+        .collect();
+    let filter = select::SelectionFilter {
+        rejected_templates: rejected.clone(),
+        pool_cooldowns: cooldowns.clone(),
+    };
+
+    let explicit_pin = args
+        .request
+        .pin
+        .clone()
+        .or_else(|| input.pin.as_ref().and_then(|pin| pin.template.clone()));
+    let mut decision = if explicit_pin
+        .as_deref()
+        .is_some_and(|template| rejected.contains(template))
+    {
+        Decision::new_for_recovery(&args.request)
+    } else {
+        compute_decision(&args, Some(&filter))?
+    };
+
+    if decision.outcome == Outcome::NoEligibleRoute
+        && let Some(pin) = &input.pin
+    {
+        for fallback in &pin.fallback_templates {
+            if rejected.contains(fallback) {
+                continue;
+            }
+            let mut fallback_args = clone_args(&args);
+            fallback_args.request.pin = Some(fallback.clone());
+            fallback_args.helpers = None;
+            let candidate = compute_decision(&fallback_args, Some(&filter))?;
+            if candidate.outcome == Outcome::Selected {
+                decision = candidate;
+                break;
+            }
+            if decision.outcome == Outcome::NoEligibleRoute && decision.template.is_none() {
+                decision = candidate;
+            }
+        }
+    }
+
+    let mut output = if let Some(marker) = gate {
+        marker
+    } else {
+        recovery::decision_shell(input, &attempts)
+    };
+    output.launch_decision = Some(decision.clone());
+    output.attempts_used = attempts.len() as u32;
+    if decision.outcome == Outcome::Selected {
+        output.action = recovery::RecoveryAction::Select;
+        output.blockers.clear();
+        output.selected_template = decision.template.clone();
+        output.selected_permission_profile = decision
+            .launch
+            .as_ref()
+            .map(|launch| launch.permission.clone());
+        output.selected_context = decision.context.clone();
+        let chosen = decision
+            .candidates
+            .iter()
+            .find(|candidate| Some(&candidate.template) == decision.template.as_ref());
+        output.selected_account_binding = chosen
+            .and_then(|candidate| candidate.allowance.as_ref())
+            .map(|allowance| allowance.account_binding.clone())
+            .filter(|binding| !binding.is_empty());
+        output.selected_pool_keys = chosen
+            .and_then(|candidate| candidate.allowance.as_ref())
+            .map(|allowance| allowance.pool_keys.clone())
+            .unwrap_or_default();
+        output.selected_spend_route = chosen
+            .and_then(|candidate| candidate.spend.as_ref())
+            .map(|spend| spend.route);
+        output.replacement_reason = attempts
+            .last()
+            .map(|attempt| format!("{:?}", attempt.outcome))
+            .map(|name| {
+                name.chars()
+                    .enumerate()
+                    .flat_map(|(index, c)| {
+                        if c.is_uppercase() && index > 0 {
+                            vec!['-', c.to_ascii_lowercase()]
+                        } else {
+                            vec![c.to_ascii_lowercase()]
+                        }
+                    })
+                    .collect()
+            });
+        output.preserved_candidate_head = attempts
+            .last()
+            .and_then(|attempt| attempt.candidate_head.clone());
+    } else {
+        let waiting: Vec<String> = filter
+            .pool_cooldowns
+            .iter()
+            .filter_map(|cooldown| cooldown.wait_until.clone())
+            .collect();
+        let wait_only = decision.candidates.iter().any(|candidate| {
+            !filter.rejected_templates.contains(&candidate.template)
+                && !candidate.reasons.is_empty()
+                && candidate
+                    .reasons
+                    .iter()
+                    .all(|reason| reason == "route-backoff-or-reset-pending")
+        });
+        if wait_only && !waiting.is_empty() {
+            if let Some(wait) = waiting.iter().min().cloned() {
+                output.action = recovery::RecoveryAction::Wait;
+                output.wait_until = Some(wait);
+            }
+        } else {
+            output.action = recovery::RecoveryAction::Blocked;
+        }
+        output.selected_template = None;
+        output
+            .blockers
+            .push("no-eligible-route-within-authority".into());
+    }
+    output.excluded_routes = rejected
+        .iter()
+        .map(|template| recovery::ExcludedRoute {
+            template: template.clone(),
+            reasons: vec!["route-rejected-in-attempt-chain".into()],
+            until: None,
+        })
+        .collect();
+    output.permission_boundary = recovery::PermissionBoundary {
+        account_preserved: input.authority.account_bindings.is_empty()
+            || output
+                .selected_account_binding
+                .as_ref()
+                .is_some_and(|actual| input.authority.account_bindings.contains(actual)),
+        permission_profile_preserved: input.authority.permission_profiles.is_empty()
+            || output
+                .selected_permission_profile
+                .as_ref()
+                .is_some_and(|actual| input.authority.permission_profiles.contains(actual)),
+        context_preserved: input.authority.contexts.is_empty()
+            || output
+                .selected_context
+                .as_ref()
+                .is_some_and(|actual| input.authority.contexts.contains(actual)),
+        paid_route_within_standing_authorization: output.selected_spend_route
+            != Some(select::SpendRoute::Paid)
+            || input.authority.paid_authorization == policy::SpendAuthorization::Standing,
+        pin_preserved: input.pin.as_ref().is_none_or(|pin| {
+            output.selected_template.as_deref().is_none_or(|selected| {
+                pin.template.as_deref() == Some(selected)
+                    || pin
+                        .fallback_templates
+                        .iter()
+                        .any(|fallback| fallback == selected)
+            })
+        }),
+        merge_authorization_changed: false,
+        deployment_authorization_changed: false,
+    };
+    Ok(output)
+}
+
+fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
+    let args = parse_recovery_args(raw)?;
+    let bytes = read_recovery_input(&args.input)?;
+    let mut input = recovery::parse_input(&bytes)?;
+    if let Some(dir) = &args.coordination_dir {
+        let store = Store::new(dir)?;
+        let reservations = store.reservations()?;
+        for attempt in &mut input.attempts {
+            if let Some(id) = &attempt.reservation_id {
+                let Some(current) = reservations
+                    .iter()
+                    .find(|reservation| reservation.reservation_id == *id)
+                else {
+                    return Err(format!("reservation {id} not present in admission store"));
+                };
+                attempt.reservation_state = Some(current.state.clone());
+            }
+        }
+    }
+    let decision = if uses_real_selector(&args.selection) {
+        real_recovery_decision(&input, &args.selection)?
+    } else {
+        recovery::evaluate(&input)
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&decision).expect("recovery decision serializes")
+    );
+    Ok(recovery_exit(decision.action))
 }
 
 fn admission_options(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -447,7 +815,11 @@ fn validate_admission_keys(
                 "--template-revision",
             ])
             .collect(),
-        "release" => common.iter().copied().chain(["--reservation-id"]).collect(),
+        "release" => common
+            .iter()
+            .copied()
+            .chain(["--reservation-id", "--expect-state"])
+            .collect(),
         "reconcile" => common
             .iter()
             .copied()
@@ -544,8 +916,21 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
             &admission_limits(&options)?,
         )?)
         .expect("reservation serializes"),
-        "release" => serde_json::to_value(store.release(required(&options, "--reservation-id")?)?)
-            .expect("reservation serializes"),
+        "release" => {
+            let state = match required(&options, "--expect-state")? {
+                "reserved" => sum_route::admission::ReservationState::Reserved,
+                "active" => sum_route::admission::ReservationState::Active,
+                "uncertain" => sum_route::admission::ReservationState::Uncertain,
+                "released" => sum_route::admission::ReservationState::Released,
+                _ => {
+                    return Err(
+                        "--expect-state must be reserved, active, uncertain, or released".into(),
+                    );
+                }
+            };
+            serde_json::to_value(store.release(required(&options, "--reservation-id")?, state)?)
+                .expect("reservation serializes")
+        }
         "reconcile" => serde_json::to_value(store.reconcile(
             required(&options, "--reservation-id")?,
             required(&options, "--evidence")?,

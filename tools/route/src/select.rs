@@ -35,6 +35,21 @@ pub struct Request {
     pub prefer_machine: Option<String>,
 }
 
+/// Recovery exclusions applied after inspected eligibility evidence is known but
+/// before ranking. They never create eligibility; they only remove candidates.
+#[derive(Debug, Clone, Default)]
+pub struct SelectionFilter {
+    pub rejected_templates: BTreeSet<String>,
+    pub pool_cooldowns: Vec<PoolCooldownFilter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolCooldownFilter {
+    pub pool_keys: BTreeSet<String>,
+    pub usable_timing: bool,
+    pub wait_until: Option<String>,
+}
+
 pub struct Inputs<'a> {
     pub policy: Option<(&'a Policy, String)>,
     pub helpers: Option<&'a Helpers>,
@@ -140,6 +155,35 @@ pub enum SpendRoute {
 }
 
 impl Decision {
+    /// Empty refused decision used when recovery excludes a fixed pin before launch inspection.
+    pub fn new_for_recovery(request: &Request) -> Self {
+        Decision {
+            schema: DECISION_SCHEMA.to_string(),
+            role: request.role.clone(),
+            outcome: Outcome::NoEligibleRoute,
+            source: Source::None,
+            template: None,
+            requested_pin: request.pin.clone(),
+            argv_executable: None,
+            reasons: vec!["route-rejected-in-attempt-chain".into()],
+            observations: Vec::new(),
+            machine: request.machine.clone(),
+            project: request.project.clone(),
+            context: request.context.clone(),
+            require: request.require.clone(),
+            min_quality: request.min_quality,
+            prefer_template: request.prefer_template.clone(),
+            prefer_machine: request.prefer_machine.clone(),
+            effective_require: request.require.clone(),
+            effective_min_quality: request.min_quality.unwrap_or(0),
+            argv_digest: None,
+            policy_revision: None,
+            facts_revision: None,
+            launch: None,
+            candidates: Vec::new(),
+        }
+    }
+
     fn new(request: &Request, inputs: &Inputs, source: Source) -> Self {
         Decision {
             schema: DECISION_SCHEMA.to_string(),
@@ -184,6 +228,16 @@ fn machine_verified(request: &Request, inputs: &Inputs) -> bool {
 
 /// Selects a launch route for one role. Reads only the named inputs.
 pub fn decide(request: &Request, inputs: &Inputs) -> Decision {
+    decide_filtered(request, inputs, None)
+}
+
+/// Selects with additional pre-ranking exclusions while using the same
+/// inspection, authorization, policy, remainder, and ranking pipeline.
+pub fn decide_filtered(
+    request: &Request,
+    inputs: &Inputs,
+    recovery_filter: Option<&SelectionFilter>,
+) -> Decision {
     let mut effective = request.clone();
     if effective.machine.is_none() {
         effective.machine = inputs.inspected_machine.map(str::to_string);
@@ -218,7 +272,7 @@ pub fn decide(request: &Request, inputs: &Inputs) -> Decision {
                 .refuse(&["automatic-selection-disabled"]);
         }
     }
-    by_policy(request, inputs)
+    by_policy(request, inputs, recovery_filter)
 }
 
 /// Frozen template inspections and the pre-quota-approved live collection set.
@@ -411,7 +465,11 @@ fn restricted(
     }
 }
 
-fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
+fn by_policy(
+    request: &Request,
+    inputs: &Inputs,
+    recovery_filter: Option<&SelectionFilter>,
+) -> Decision {
     let mut decision = Decision::new(request, inputs, Source::Policy);
     let Some((policy, revision)) = &inputs.policy else {
         return decision.refuse(&["policy-absent"]);
@@ -663,6 +721,33 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
         }
         if matches!(spend_route, SpendRoute::SavedReset) {
             reasons.push("saved-reset-redemption-pending".into());
+        }
+        if let Some(filter) = recovery_filter {
+            if filter.rejected_templates.contains(name) {
+                reasons.push("route-rejected-in-attempt-chain".into());
+            }
+            let candidate_pools: BTreeSet<&str> = allowance_assessment
+                .as_ref()
+                .map(|assessment| {
+                    assessment
+                        .pool_keys
+                        .iter()
+                        .map(String::as_str)
+                        .chain(assessment.pool_key.as_deref())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for cooldown in &filter.pool_cooldowns {
+                let shared = cooldown
+                    .pool_keys
+                    .iter()
+                    .any(|key| candidate_pools.contains(key.as_str()));
+                if shared && !cooldown.usable_timing {
+                    reasons.push("shared-pool-exhausted-no-reset".into());
+                } else if shared && cooldown.wait_until.is_some() {
+                    reasons.push("route-backoff-or-reset-pending".into());
+                }
+            }
         }
         if let Some(reference) = &observed.reference {
             decision

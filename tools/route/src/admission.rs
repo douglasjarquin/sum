@@ -298,9 +298,25 @@ impl Store {
         Ok(reservation)
     }
 
-    pub fn release(&self, reservation_id: &str) -> Result<Reservation, String> {
+    /// Atomically release only the exact expected state. Releasing an active or
+    /// uncertain reservation requires the caller to reconcile it first; the
+    /// comparison and write happen under the same admission lock.
+    pub fn release(
+        &self,
+        reservation_id: &str,
+        expected_state: ReservationState,
+    ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
+        if reservation.state != expected_state {
+            return Err("reservation-state-changed".into());
+        }
+        if matches!(
+            reservation.state,
+            ReservationState::Active | ReservationState::Uncertain
+        ) {
+            return Err("reservation-not-releasable".into());
+        }
         reservation.state = ReservationState::Released;
         reservation.updated_at = now();
         self.write_atomic_locked(&reservation)?;
