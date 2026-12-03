@@ -25,6 +25,7 @@ flowchart TB
 ```
 
 The note and per-helper reports live outside disposable worktrees.
+The factory pass index and those records also feed the observational catch-up/status presentation in [Resume](../skills/sum-resume/SKILL.md#catch-up-and-status); that view adds no service or second task ledger.
 Native addresses are current observations, not durable conversation identity.
 One lead per workspace and one writer per checkout are instructions, not hard locking.
 Keep source stable for checks/review and use separate worktrees for concurrent writers.
