@@ -158,6 +158,58 @@ def strict_float(raw):
     return value
 
 
+def reject_non_finite_f64(raw):
+    try:
+        converted = float(raw)
+    except OverflowError as error:
+        raise ValueError("JSON number out of range") from error
+    if not math.isfinite(converted):
+        raise ValueError("JSON number out of range")
+
+
+def shape_float(raw):
+    try:
+        value = Decimal(raw)
+    except DecimalException as error:
+        mantissa, separator, exponent = raw.lower().partition("e")
+        significand = mantissa.lstrip("-").replace(".", "")
+        if separator and (exponent.startswith("-") or not any(digit != "0" for digit in significand)):
+            return Decimal(0)
+        raise ValueError("JSON number out of range") from error
+    if not value.is_finite():
+        raise ValueError("non-finite JSON number")
+    reject_non_finite_f64(raw)
+    return value
+
+
+def shape_int(raw):
+    value = int(raw)
+    negative = raw.startswith("-")
+    if (not negative and value <= (1 << 64) - 1) or (negative and value != 0 and value >= -(1 << 63)):
+        return value
+    reject_non_finite_f64(raw)
+    return Decimal(raw)
+
+
+def require_json_string(text):
+    try:
+        text.encode("utf-8", "strict")
+    except UnicodeEncodeError as error:
+        raise ValueError("JSON string is not Unicode scalar text") from error
+
+
+def validate_shape_scalars(value):
+    if type(value) is ShapeObject:
+        for key, item in value.pairs:
+            require_json_string(key)
+            validate_shape_scalars(item)
+    elif type(value) is list:
+        for item in value:
+            validate_shape_scalars(item)
+    elif type(value) is str:
+        require_json_string(value)
+
+
 def check_json_depth(data, maximum=MAX_JSON_DEPTH):
     depth = 0
     in_string = False
@@ -213,13 +265,15 @@ def parse_json_shape(data, maximum=MAX_CONTRACT_BYTES, depth_maximum=MAX_JSON_DE
     if text.startswith("\ufeff"):
         raise UnicodeDecodeError("utf-8", data, 0, 1, "byte-order mark is not part of the wire format")
     check_json_depth(data, depth_maximum)
-    return json.loads(
+    shape = json.loads(
         text,
         object_pairs_hook=ShapeObject,
         parse_constant=reject_non_finite_constant,
-        parse_float=strict_float,
-        parse_int=int,
+        parse_float=shape_float,
+        parse_int=shape_int,
     )
+    validate_shape_scalars(shape)
+    return shape
 
 
 def decimal_json_lexeme(value):
@@ -1189,6 +1243,26 @@ def fixed_argv_shape(argv_pin):
 
 
 def canonical_executable(path):
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+            try:
+                descriptor = os.open(path, getattr(os, "O_EVTONLY", os.O_RDONLY))
+            except OSError:
+                return None
+            try:
+                resolved = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytearray(1024))
+            except OSError:
+                return None
+            finally:
+                os.close(descriptor)
+            try:
+                return resolved.split(b"\0", 1)[0].decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                return None
     try:
         return str(Path(path).resolve(strict=True))
     except (OSError, RuntimeError):
