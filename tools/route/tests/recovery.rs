@@ -1447,6 +1447,168 @@ fn public_recovery_partial_work_erasure_requires_reconciliation_and_blank_checkp
     );
 }
 
+fn partial_collision_attempt(
+    writer_settled: bool,
+    checkpoint: &str,
+    candidate_head: &str,
+) -> Value {
+    json!({
+        "assignment_id":"assignment-1",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:51:00Z",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":"partial-work",
+        "writer_settled":writer_settled,
+        "external_actions_rechecked":true,
+        "candidate_head":candidate_head,
+        "checkpoint_ref":checkpoint
+    })
+}
+
+fn partial_collision_receipt() -> Value {
+    let mut clean = prelaunch_attempt();
+    clean["observed_at"] = json!("2026-12-03T01:52:00Z");
+    clean["reconciliation_receipt"] = json!({
+        "assignment_id":"assignment-1",
+        "disposition":"verified",
+        "prior_outcome":"settled-worker-failure",
+        "prior_observed_at":"2026-12-03T01:51:00Z"
+    });
+    clean
+}
+
+fn assert_partial_collision_blocked(lab: &SelectorLab, attempts: Value, context: &str) -> Value {
+    let input = lab.recovery_input(attempts);
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 5, "{context}: {stderr}; {decision}");
+    assert_eq!(decision["action"], "reconcile-required");
+    assert!(
+        decision["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("partial-work-erased-without-reconciliation")),
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["source_assignment_id"], "assignment-1",
+        "{context}: {decision}"
+    );
+    decision
+}
+
+fn assert_collision_preserves_handoff(
+    decision: &Value,
+    checkpoint: &str,
+    head: &str,
+    context: &str,
+) {
+    assert_eq!(
+        decision["handoff"]["checkpoint_ref"], checkpoint,
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["preserved_candidate_head"], head,
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["preserved_candidate_head"], head,
+        "{context}: {decision}"
+    );
+}
+
+fn three_row_permutations(rows: &[Value; 3]) -> Vec<Vec<Value>> {
+    [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ]
+    .into_iter()
+    .map(|order| order.into_iter().map(|index| rows[index].clone()).collect())
+    .collect()
+}
+
+#[test]
+fn mixed_settled_unsettled_partial_collision_makes_receipt_target_ambiguous() {
+    let lab = SelectorLab::new();
+    let rows = [
+        partial_collision_attempt(false, "checkpoint-b", "2222222"),
+        partial_collision_attempt(true, "different-checkpoint", "3333333"),
+        partial_collision_receipt(),
+    ];
+    for (index, permutation) in three_row_permutations(&rows).into_iter().enumerate() {
+        let decision = assert_partial_collision_blocked(
+            &lab,
+            Value::Array(permutation),
+            &format!("permutation-{index}"),
+        );
+        assert_collision_preserves_handoff(
+            &decision,
+            "different-checkpoint",
+            "3333333",
+            &format!("permutation-{index}"),
+        );
+    }
+}
+
+#[test]
+fn distinct_settled_partial_collision_makes_receipt_target_ambiguous() {
+    let lab = SelectorLab::new();
+    let first = partial_collision_attempt(true, "checkpoint-a", "1111111");
+    let second = partial_collision_attempt(true, "different-checkpoint", "3333333");
+    let receipt = partial_collision_receipt();
+    for reversed in [false, true] {
+        let attempts = if reversed {
+            Value::Array(vec![second.clone(), first.clone(), receipt.clone()])
+        } else {
+            Value::Array(vec![first.clone(), second.clone(), receipt.clone()])
+        };
+        let decision =
+            assert_partial_collision_blocked(&lab, attempts, &format!("reversed={reversed}"));
+        let checkpoint = decision["handoff"]["checkpoint_ref"].as_str().unwrap();
+        let handoff_head = decision["handoff"]["preserved_candidate_head"]
+            .as_str()
+            .unwrap();
+        let preserved_head = decision["preserved_candidate_head"].as_str().unwrap();
+        assert!(
+            (checkpoint == "checkpoint-a" && handoff_head == "1111111")
+                || (checkpoint == "different-checkpoint" && handoff_head == "3333333"),
+            "reversed={reversed}: {decision}"
+        );
+        assert_eq!(
+            handoff_head, preserved_head,
+            "reversed={reversed}: {decision}"
+        );
+    }
+}
+
+#[test]
+fn unique_and_duplicate_settled_partial_targets_remain_reconciled() {
+    let lab = SelectorLab::new();
+    let partial = partial_collision_attempt(true, "checkpoint-b", "2222222");
+    let receipt = partial_collision_receipt();
+    for (label, rows) in [
+        ("single", vec![partial.clone(), receipt.clone()]),
+        (
+            "duplicate",
+            vec![partial.clone(), partial.clone(), receipt.clone()],
+        ),
+    ] {
+        let input = lab.recovery_input(Value::Array(rows));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 0, "{label}: {stderr}; {decision}");
+        assert_eq!(decision["action"], "select", "{label}: {decision}");
+        assert_eq!(
+            decision["selected_template"], "second",
+            "{label}: {decision}"
+        );
+    }
+}
+
 #[test]
 fn public_recovery_fixed_named_pin_respects_shared_pool_cooldown() {
     let lab = SelectorLab::new();

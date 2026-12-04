@@ -681,12 +681,13 @@ fn resolution_verified(attempt: &Attempt, previous: &Attempt) -> bool {
         })
 }
 
-/// Count the materially distinct unresolved observations in the complete
-/// canonical history that a receipt could target. This deliberately ignores
-/// fold progress: a receipt whose key matches multiple distinct observations is
-/// ambiguous even when canonical content ordering has not yet presented all of
-/// those observations to the fold.
-fn matching_unresolved_target_count(ordered_input: &[Attempt], attempt: &Attempt) -> usize {
+/// Count the materially distinct observations in the complete canonical
+/// history that a receipt could target for unresolved-history reconciliation
+/// or partial-work erasure. This deliberately ignores fold progress: a receipt
+/// whose key matches multiple distinct observations is ambiguous even when
+/// canonical content ordering has not yet presented all of those observations
+/// to the fold.
+fn matching_receipt_target_count(ordered_input: &[Attempt], attempt: &Attempt) -> usize {
     let Some(receipt) = &attempt.reconciliation_receipt else {
         return 0;
     };
@@ -712,7 +713,8 @@ fn matching_unresolved_target_count(ordered_input: &[Attempt], attempt: &Attempt
     for candidate in ordered_input {
         if candidate.assignment_id != attempt.assignment_id
             || candidate.outcome != prior_outcome
-            || !open_reconciliation_evidence(candidate)
+            || !(open_reconciliation_evidence(candidate)
+                || candidate.worktree_changes == WorktreeChanges::PartialWork)
             || candidate
                 .observed_at
                 .as_deref()
@@ -1158,7 +1160,7 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
                 .iter()
                 .any(|processed| reconciliation_material_eq(processed, receipt));
             if !already_processed {
-                let target_count = matching_unresolved_target_count(&ordered_input, attempt);
+                let target_count = matching_receipt_target_count(&ordered_input, attempt);
                 let matches: Vec<usize> = open_unresolved
                     .iter()
                     .enumerate()
@@ -1414,7 +1416,8 @@ fn preflight_inner(
             partial_by_assignment.insert(attempt.assignment_id.as_str(), attempt)
             && previous.worktree_changes == WorktreeChanges::PartialWork
             && attempt.worktree_changes != WorktreeChanges::PartialWork
-            && !resolution_verified(attempt, previous)
+            && !(resolution_verified(attempt, previous)
+                && matching_receipt_target_count(&ordered_input, attempt) == 1)
         {
             let canonical: Vec<Attempt> = ordered_input
                 .iter()
