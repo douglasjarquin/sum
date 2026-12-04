@@ -16,6 +16,7 @@ It launches a native HC worker for implementation, investigation, builds, and CI
 
 There is no Sum executable, build, setup, initialization, generated runtime installation, or service.
 The optional `sum-verify` developer tool for the [verification contract](VERIFY.md) is separate and is never needed to use the instructions.
+The optional `sum-route` helper likewise has a checkout-scoped compatibility contract in [template routing](docs/routing.md); reading instructions never builds it, and direct startup plus manual or fixed launches work without it.
 Read [native prerequisites and qualification limits](docs/native-hc.md) before delegation.
 The currently inspected local artifacts are documented, but authenticated native acceptance remains unrun; do not read their version strings as a support guarantee.
 

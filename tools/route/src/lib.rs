@@ -5,6 +5,7 @@
 
 pub mod admission;
 pub mod codex_config;
+pub mod contract;
 pub mod digest;
 pub mod policy;
 pub mod recovery;

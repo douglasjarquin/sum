@@ -3958,3 +3958,169 @@ fn direct_library_user_pin_ignores_same_name_recovery_helper_argv() {
     assert_eq!(decision.outcome, Outcome::Selected);
     assert_eq!(decision.template.as_deref(), Some("devin-swe2-high"));
 }
+
+fn cli_bounded(
+    lab: &Lab,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> (Option<i32>, String, String, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args(args)
+        .env("PATH", lab.path_var())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut timed_out = false;
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => break,
+            None if started.elapsed() >= timeout => {
+                timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    (
+        if timed_out {
+            None
+        } else {
+            output.status.code()
+        },
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        started.elapsed(),
+    )
+}
+
+#[test]
+fn helper_file_inputs_reject_fifos_and_symlinks_without_blocking() {
+    let lab = Lab::new();
+    lab.inventory();
+    let templates = lab.root.join("templates");
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let fifo = lab.root.join("input.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fifo_arg = fifo.to_string_lossy().into_owned();
+    let timeout = std::time::Duration::from_secs(2);
+    let cases: Vec<(Vec<&str>, Vec<i32>)> = vec![
+        (
+            vec![
+                "select",
+                "--role",
+                "build",
+                "--policy",
+                &fifo_arg,
+                "--templates-dir",
+                &templates_arg,
+            ],
+            vec![2],
+        ),
+        (
+            vec![
+                "select",
+                "--role",
+                "build",
+                "--helpers",
+                &fifo_arg,
+                "--templates-dir",
+                &templates_arg,
+            ],
+            vec![2],
+        ),
+        (
+            vec![
+                "select",
+                "--role",
+                "build",
+                "--facts",
+                &fifo_arg,
+                "--templates-dir",
+                &templates_arg,
+            ],
+            vec![2],
+        ),
+        (
+            vec![
+                "select",
+                "--role",
+                "build",
+                "--previous",
+                &fifo_arg,
+                "--templates-dir",
+                &templates_arg,
+            ],
+            vec![2],
+        ),
+        (
+            vec![
+                "select",
+                "--role",
+                "build",
+                "--remainder-file",
+                &fifo_arg,
+                "--templates-dir",
+                &templates_arg,
+            ],
+            vec![2, 3],
+        ),
+    ];
+    for (args, expected) in cases {
+        let (code, _stdout, stderr, elapsed) = cli_bounded(&lab, &args, timeout);
+        assert!(
+            code.is_some_and(|code| expected.contains(&code)),
+            "args {args:?}: unexpected code {code:?}, stderr {stderr}"
+        );
+        assert!(elapsed < timeout, "args {args:?} blocked on FIFO input");
+    }
+
+    let template_fifo = templates.join("fifo.md");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&template_fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let args = [
+        "select",
+        "--role",
+        "build",
+        "--pin",
+        "fifo",
+        "--templates-dir",
+        &templates_arg,
+    ];
+    let (code, _stdout, _stderr, elapsed) = cli_bounded(&lab, &args, timeout);
+    assert_eq!(code, Some(3));
+    assert!(elapsed < timeout, "template FIFO blocked selection");
+
+    let real_policy = lab.root.join("real-policy.json");
+    fs::write(&real_policy, "{}\n").unwrap();
+    let policy_link = lab.root.join("policy-link.json");
+    std::os::unix::fs::symlink(&real_policy, &policy_link).unwrap();
+    let link_arg = policy_link.to_string_lossy().into_owned();
+    let args = [
+        "select",
+        "--role",
+        "build",
+        "--policy",
+        &link_arg,
+        "--templates-dir",
+        &templates_arg,
+    ];
+    let (code, _stdout, stderr, elapsed) = cli_bounded(&lab, &args, timeout);
+    assert_eq!(code, Some(2), "stderr: {stderr}");
+    assert!(elapsed < timeout, "symlinked input blocked selection");
+}

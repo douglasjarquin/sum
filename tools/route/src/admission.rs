@@ -15,13 +15,26 @@ use serde::{Deserialize, Serialize};
 use crate::digest;
 use crate::remainder;
 
+pub const MAX_RESERVATION_RECORD_BYTES: usize = 32 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReservationState {
     Reserved,
     Active,
     Uncertain,
+    Settled,
+    Failed,
     Released,
+}
+
+impl ReservationState {
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            ReservationState::Released | ReservationState::Settled | ReservationState::Failed
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +153,78 @@ impl Store {
         Ok(Store { root })
     }
 
+    /// Open coordination state for read-only inspection. Nothing is created:
+    /// an absent coordination directory or reservations child is simply empty.
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self, String> {
+        let root = root.as_ref().to_path_buf();
+        if root.as_os_str().is_empty() {
+            return Err("coordination directory is empty".into());
+        }
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("coordination directory must not be a symlink".into());
+                }
+                validate_private_dir(&root, "coordination directory")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot inspect coordination directory: {error}")),
+        }
+        Ok(Store { root })
+    }
+
+    /// Validate existing admission state without creating directories or files.
+    /// A present lock remains held for the whole read-only inspection.
+    pub fn check(root: impl AsRef<Path>) -> Result<(), String> {
+        let root = root.as_ref().to_path_buf();
+        if root.as_os_str().is_empty() {
+            return Err("coordination directory is empty".into());
+        }
+        let metadata = fs::symlink_metadata(&root)
+            .map_err(|e| format!("cannot inspect coordination directory: {e}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err("coordination directory must not be a symlink".into());
+        }
+        validate_private_dir(&root, "coordination directory")?;
+        let store = Store { root: root.clone() };
+        let lock_path = root.join("lock");
+        let _held_lock = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&lock_path)
+        {
+            Ok(file) => {
+                validate_file_metadata(
+                    &file.metadata().map_err(|e| e.to_string())?,
+                    "reservation lock",
+                )?;
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                        return Err("reservation lock is held".into());
+                    }
+                    return Err(format!("cannot inspect reservation lock: {error}"));
+                }
+                Some(file)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("cannot inspect reservation lock: {error}")),
+        };
+        let reservations = root.join("reservations");
+        match fs::symlink_metadata(&reservations) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Err("reservations directory must not be a symlink".into())
+            }
+            Ok(_) => {
+                validate_private_dir(&reservations, "reservations directory")?;
+                store.read_all_locked().map(|_| ())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot inspect reservations directory: {error}")),
+        }
+    }
+
     fn lock(&self) -> Result<Lock, String> {
         let path = self.root.join("lock");
         let file = OpenOptions::new()
@@ -147,7 +232,7 @@ impl Store {
             .write(true)
             .create(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(&path)
             .map_err(|e| format!("cannot lock reservations: {e}"))?;
         validate_file_metadata(
@@ -246,6 +331,10 @@ impl Store {
             created_at: now.clone(),
             updated_at: now,
         };
+        let bytes = serde_json::to_vec_pretty(&reservation).expect("reservation serializes");
+        if bytes.len() > MAX_RESERVATION_RECORD_BYTES {
+            return Err("reservation-record-oversized".into());
+        }
         self.write_atomic_locked(&reservation)?;
         Ok(reservation)
     }
@@ -259,9 +348,7 @@ impl Store {
     ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
-        if reservation.state != ReservationState::Reserved
-            && reservation.state != ReservationState::Uncertain
-        {
+        if reservation.state.is_terminal() || reservation.state == ReservationState::Active {
             return Err("reservation-not-committable".into());
         }
         if reservation.policy_revision != policy_revision {
@@ -308,8 +395,8 @@ impl Store {
     }
 
     /// Atomically release only the exact expected state. Releasing an active or
-    /// uncertain reservation requires the caller to reconcile it first; the
-    /// comparison and write happen under the same admission lock.
+    /// uncertain reservation requires reconciliation first; comparison and write
+    /// happen under the same admission lock. Terminal records remain immutable.
     pub fn release(
         &self,
         reservation_id: &str,
@@ -327,9 +414,6 @@ impl Store {
     ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
-        if reservation.state != expected_state {
-            return Err("reservation-state-changed".into());
-        }
         if identity
             .assignment_id
             .as_ref()
@@ -349,6 +433,15 @@ impl Store {
         {
             return Err("reservation-identity-mismatch".into());
         }
+        if reservation.state.is_terminal() {
+            if reservation.state == expected_state {
+                return Ok(reservation);
+            }
+            return Err("reservation-state-changed".into());
+        }
+        if reservation.state != expected_state {
+            return Err("reservation-state-changed".into());
+        }
         if matches!(
             reservation.state,
             ReservationState::Active | ReservationState::Uncertain
@@ -366,23 +459,27 @@ impl Store {
     pub fn reconcile(&self, reservation_id: &str, evidence: &str) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
+        if !matches!(evidence, "live" | "settled" | "failed" | "uncertain") {
+            return Err("unknown reconciliation evidence".into());
+        }
+        if reservation.state.is_terminal() {
+            return Ok(reservation);
+        }
         match evidence {
-            "live" => {
-                if reservation.state != ReservationState::Released {
-                    reservation.state = ReservationState::Active;
-                }
-            }
-            "settled" | "failed" => reservation.state = ReservationState::Released,
-            "uncertain" => {
-                if reservation.state != ReservationState::Released {
-                    reservation.state = ReservationState::Uncertain;
-                }
-            }
-            _ => return Err("unknown reconciliation evidence".into()),
+            "live" => reservation.state = ReservationState::Active,
+            "settled" => reservation.state = ReservationState::Settled,
+            "failed" => reservation.state = ReservationState::Failed,
+            "uncertain" => reservation.state = ReservationState::Uncertain,
+            _ => unreachable!("validated reconciliation evidence"),
         }
         reservation.updated_at = now();
         self.write_atomic_locked(&reservation)?;
         Ok(reservation)
+    }
+
+    pub fn reservations(&self) -> Result<Vec<Reservation>, String> {
+        let _lock = self.lock()?;
+        self.read_all_locked()
     }
 
     /// Read an existing initialized store without creating directories or taking the lock file.
@@ -402,8 +499,57 @@ impl Store {
         store.read_all_locked()
     }
 
-    pub fn reservations(&self) -> Result<Vec<Reservation>, String> {
-        let _lock = self.lock()?;
+    fn lock_existing(&self) -> Result<Option<Lock>, String> {
+        let path = self.root.join("lock");
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("cannot lock reservations: {error}")),
+        };
+        validate_file_metadata(
+            &file.metadata().map_err(|e| e.to_string())?,
+            "reservation lock",
+        )?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "cannot lock reservations: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Some(Lock { _file: file }))
+    }
+
+    /// Read reservations without creating the coordination directory,
+    /// reservations child, or lock. Existing state is still validated and a
+    /// present lock is held while records are read.
+    pub fn reservations_read_only(&self) -> Result<Vec<Reservation>, String> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("coordination directory must not be a symlink".into());
+                }
+                validate_private_dir(&self.root, "coordination directory")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("cannot inspect coordination directory: {error}")),
+        }
+        let _lock = self.lock_existing()?;
+        let reservations = self.root.join("reservations");
+        match fs::symlink_metadata(&reservations) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("reservations directory must not be a symlink".into());
+                }
+                validate_private_dir(&reservations, "reservations directory")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("cannot inspect reservations directory: {error}")),
+        }
         self.read_all_locked()
     }
 
@@ -485,7 +631,7 @@ impl Store {
         temporary_guard.disarm();
         let directory = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(self.root.join("reservations"))
             .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
         validate_dir_metadata(
@@ -564,10 +710,7 @@ fn check_limits(
 }
 
 fn live(reservation: &Reservation) -> bool {
-    matches!(
-        reservation.state,
-        ReservationState::Reserved | ReservationState::Active | ReservationState::Uncertain
-    )
+    !reservation.state.is_terminal()
 }
 
 fn valid_id(id: &str) -> bool {
@@ -578,15 +721,26 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+fn valid_identity(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
+fn valid_persisted_identity(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 512
+}
+
 fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
     for value in [
         &request.task_id,
         &request.assignment_id,
         &request.role,
         &request.template,
-        &request.policy_revision,
-        &request.template_revision,
     ] {
+        if !valid_identity(value) {
+            return Err("invalid reservation identity".into());
+        }
+    }
+    for value in [&request.policy_revision, &request.template_revision] {
         if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
             return Err("invalid reservation identity".into());
         }
@@ -612,13 +766,15 @@ fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
 fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> {
     if reservation.schema != "sum-route-reservation-v1"
         || !valid_id(&reservation.reservation_id)
-        || reservation.task_id.len() > 512
-        || reservation.assignment_id.len() > 512
+        || !valid_persisted_identity(&reservation.task_id)
+        || !valid_persisted_identity(&reservation.assignment_id)
+        || !valid_persisted_identity(&reservation.role)
+        || !valid_persisted_identity(&reservation.template)
         || reservation.pool_key.len() > 512
         || reservation
             .pool_keys
             .iter()
-            .any(|key| key.is_empty() || key.len() > 512)
+            .any(|key| !valid_persisted_identity(key))
         || reservation.estimate.as_ref().is_some_and(|e| !e.valid())
     {
         return Err("reservation-malformed".into());
@@ -629,7 +785,7 @@ fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> 
 fn validate_private_dir(path: &Path, what: &str) -> Result<(), String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| format!("cannot inspect {what}: {e}"))?;
     validate_dir_metadata(&file.metadata().map_err(|e| e.to_string())?, what)

@@ -5,8 +5,10 @@
 //! that HC prepends to the launch task. `command` is a POSIX-quoted argv string.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -144,7 +146,27 @@ pub fn load(dir: &Path, name: &str) -> Result<Template, TemplateError> {
         return Err(TemplateError::InvalidName(name.to_string()));
     }
     let path = dir.join(format!("{name}.md"));
-    let bytes = match fs::read(&path) {
+    let bytes = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)
+        .and_then(|file| {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "template too large",
+                ));
+            }
+            Ok(bytes)
+        }) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(TemplateError::Missing(name.to_string()));

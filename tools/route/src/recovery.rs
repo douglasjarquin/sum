@@ -1446,6 +1446,13 @@ fn classification_error(input: &RecoveryInput, attempts: &[Attempt]) -> Option<R
     None
 }
 
+fn reservation_terminal(state: &ReservationState) -> bool {
+    matches!(
+        state,
+        ReservationState::Released | ReservationState::Settled | ReservationState::Failed
+    )
+}
+
 fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<RecoveryDecision> {
     let latest = attempts.last()?;
     let mut decision = base_decision(input, attempts, RecoveryAction::Blocked);
@@ -1455,7 +1462,11 @@ fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<Recov
                 Some(ReservationState::Reserved) => {
                     decision.reservation_action = ReservationAction::ReleaseAllowed;
                 }
-                Some(ReservationState::Released) => {
+                Some(
+                    ReservationState::Released
+                    | ReservationState::Settled
+                    | ReservationState::Failed,
+                ) => {
                     decision.reservation_action = ReservationAction::None;
                 }
                 Some(ReservationState::Active | ReservationState::Uncertain) => {
@@ -1472,7 +1483,7 @@ fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<Recov
         } else if latest
             .reservation_state
             .as_ref()
-            .is_some_and(|state| *state != ReservationState::Released)
+            .is_some_and(|state| !reservation_terminal(state))
         {
             decision.action = RecoveryAction::ReconcileRequired;
             decision.reservation_action = ReservationAction::ReconcileRequired;
@@ -1485,7 +1496,7 @@ fn reservation_gate(input: &RecoveryInput, attempts: &[Attempt]) -> Option<Recov
     } else if latest
         .reservation_state
         .as_ref()
-        .is_some_and(|state| *state != ReservationState::Released)
+        .is_some_and(|state| !reservation_terminal(state))
     {
         decision.action = RecoveryAction::ReconcileRequired;
         decision.reservation_action = ReservationAction::ReconcileRequired;

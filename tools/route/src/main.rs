@@ -6,7 +6,10 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sum_route::admission::{Estimate, Limits, ReservationState, ReserveRequest, Store};
+use sum_route::admission::{
+    Estimate, Limits, MAX_RESERVATION_RECORD_BYTES, Reservation, ReservationState, ReserveRequest,
+    Store,
+};
 use sum_route::digest;
 use sum_route::policy::{self, Facts, Policy};
 use sum_route::recovery;
@@ -16,6 +19,8 @@ use sum_route::template;
 
 type CredentialOverrides = Vec<(String, Option<String>)>;
 
+const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
 const USAGE: &str = "\
 usage:
   sum-route inspect <template> [--templates-dir DIR]
@@ -23,10 +28,12 @@ usage:
   sum-route select  --role ROLE [options] [--previous DECISION.json]
   sum-route reserve --coordination-dir DIR --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --policy-revision REV --template-revision REV [--pool-key KEY ...] [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
   sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [limits]
-  sum-route release --coordination-dir DIR --reservation-id ID --expect-state reserved|released
+  sum-route release --coordination-dir DIR --reservation-id ID --expect-state reserved|active|uncertain|settled|failed|released [--expect-assignment-id ID --expect-role ROLE --expect-template TEMPLATE [--expect-task-id ID]]
   sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
-  sum-route reservations --coordination-dir DIR
+  sum-route reservations --coordination-dir DIR [--reservation-id ID] [--task-id ID] [--assignment-id ID] [--state STATE] [--limit N] [--after ID]
+  sum-route check-reservations --coordination-dir DIR
   sum-route recover --input FILE|-
+  sum-route contract
 
 options:
   --policy FILE        private routing policy (version 1)
@@ -51,9 +58,10 @@ options:
   --min-quality N      quality floor for this assignment
   --templates-dir DIR  HC template directory (default: herdr-core config templates)
 
-All commands only read their inputs. explain and select return the same decision;
-select prints the JSON record for the task note. Exit 0 selected, 3 no eligible route,
-2 invalid input.
+explain and select only read their inputs. The reservation subcommands maintain
+caller-owned local admission files only when explicitly used. explain and select return
+the same decision; select prints the JSON record for the task note. Exit 0 selected,
+3 no eligible route, 2 invalid input.
 
 recover evaluates a frozen recovery input without mutation and prints JSON.
 Its exits are 0 select, 3 wait, 4 blocked, 5 reconciliation required, 2 invalid input.";
@@ -175,13 +183,12 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
 }
 
 fn read_io(path: &PathBuf) -> std::io::Result<Vec<u8>> {
-    const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
@@ -192,8 +199,9 @@ fn read_io(path: &PathBuf) -> std::io::Result<Vec<u8>> {
         ));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_INPUT_BYTES {
+    file.take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_INPUT_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("input exceeds {MAX_INPUT_BYTES} bytes"),
@@ -1457,7 +1465,10 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
                 continue;
             }
             attempt.reservation_state = Some(current.state.clone());
-            if matches!(current.state, ReservationState::Released) {
+            if matches!(
+                current.state,
+                ReservationState::Released | ReservationState::Settled | ReservationState::Failed
+            ) {
                 verified_released.insert(pair);
             } else {
                 affected.insert(pair);
@@ -1502,6 +1513,50 @@ fn run_recovery(raw: Vec<String>) -> Result<ExitCode, String> {
         serde_json::to_string_pretty(&decision).expect("recovery decision serializes")
     );
     Ok(recovery_exit(decision.action))
+}
+
+fn effective_pool_keys(reservation: &Reservation) -> Vec<String> {
+    let mut keys = reservation.pool_keys.clone();
+    if keys.is_empty() && !reservation.pool_key.is_empty() {
+        keys.push(reservation.pool_key.clone());
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn pool_keys_digest(keys: &[String]) -> String {
+    let mut canonical = Vec::new();
+    digest::append_length_prefixed(&mut canonical, b"sum-route-reservation-pool-keys-v1");
+    for key in keys {
+        digest::append_length_prefixed(&mut canonical, key.as_bytes());
+    }
+    digest::bytes(&canonical)
+}
+
+fn reservation_output(reservation: &Reservation) -> serde_json::Value {
+    let full_bytes = serde_json::to_vec_pretty(reservation).expect("reservation serializes");
+    let mut value = serde_json::to_value(reservation).expect("reservation serializes");
+    if full_bytes.len() <= MAX_RESERVATION_RECORD_BYTES {
+        return value;
+    }
+    let keys = effective_pool_keys(reservation);
+    let object = value.as_object_mut().expect("reservation is an object");
+    object.remove("pool_keys");
+    object.insert("pool_keys_count".into(), keys.len().into());
+    object.insert("pool_keys_digest".into(), pool_keys_digest(&keys).into());
+    value
+}
+
+fn reservation_state_name(reservation: &Reservation) -> &'static str {
+    match reservation.state {
+        ReservationState::Reserved => "reserved",
+        ReservationState::Active => "active",
+        ReservationState::Uncertain => "uncertain",
+        ReservationState::Settled => "settled",
+        ReservationState::Failed => "failed",
+        ReservationState::Released => "released",
+    }
 }
 
 fn admission_options(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -1610,7 +1665,19 @@ fn validate_admission_keys(
             .copied()
             .chain(["--reservation-id", "--evidence"])
             .collect(),
-        "reservations" => common.to_vec(),
+        "reservations" => common
+            .iter()
+            .copied()
+            .chain([
+                "--reservation-id",
+                "--task-id",
+                "--assignment-id",
+                "--state",
+                "--limit",
+                "--after",
+            ])
+            .collect(),
+        "check-reservations" => common.to_vec(),
         _ => return Err(format!("unknown command {command}")),
     };
     for key in options.keys() {
@@ -1654,7 +1721,16 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
     };
     let options = admission_options(&arguments)?;
     validate_admission_keys(&command, &options)?;
-    let store = admission_store(&options)?;
+    if command == "check-reservations" {
+        Store::check(required(&options, "--coordination-dir")?)?;
+        println!("{}", serde_json::json!({"state": "compatible"}));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let store = if command == "reservations" {
+        Store::open_read_only(required(&options, "--coordination-dir")?)?
+    } else {
+        admission_store(&options)?
+    };
     let result = match command.as_str() {
         "reserve" => {
             let estimate = match (
@@ -1692,24 +1768,26 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 checkout: options.get("--checkout").cloned(),
                 limits: admission_limits(&options)?,
             })?;
-            serde_json::to_value(reservation).expect("reservation serializes")
+            reservation_output(&reservation)
         }
-        "commit" => serde_json::to_value(store.commit(
+        "commit" => reservation_output(&store.commit(
             required(&options, "--reservation-id")?,
             required(&options, "--policy-revision")?,
             required(&options, "--template-revision")?,
             &admission_limits(&options)?,
-        )?)
-        .expect("reservation serializes"),
+        )?),
         "release" => {
             let state = match required(&options, "--expect-state")? {
                 "reserved" => sum_route::admission::ReservationState::Reserved,
                 "active" => sum_route::admission::ReservationState::Active,
                 "uncertain" => sum_route::admission::ReservationState::Uncertain,
+                "settled" => sum_route::admission::ReservationState::Settled,
+                "failed" => sum_route::admission::ReservationState::Failed,
                 "released" => sum_route::admission::ReservationState::Released,
                 _ => {
                     return Err(
-                        "--expect-state must be reserved, active, uncertain, or released".into(),
+                        "--expect-state must be reserved, active, uncertain, settled, failed, or released"
+                            .into(),
                     );
                 }
             };
@@ -1729,20 +1807,44 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                         .into(),
                 );
             }
-            serde_json::to_value(store.release_with_identity(
+            reservation_output(&store.release_with_identity(
                 required(&options, "--reservation-id")?,
                 state,
                 &identity,
             )?)
-            .expect("reservation serializes")
         }
-        "reconcile" => serde_json::to_value(store.reconcile(
+        "reconcile" => reservation_output(&store.reconcile(
             required(&options, "--reservation-id")?,
             required(&options, "--evidence")?,
-        )?)
-        .expect("reservation serializes"),
+        )?),
         "reservations" => {
-            serde_json::to_value(store.reservations()?).expect("reservations serialize")
+            let mut records = store.reservations_read_only()?;
+            if let Some(id) = options.get("--reservation-id") {
+                records.retain(|record| &record.reservation_id == id);
+            }
+            if let Some(task_id) = options.get("--task-id") {
+                records.retain(|record| &record.task_id == task_id);
+            }
+            if let Some(assignment_id) = options.get("--assignment-id") {
+                records.retain(|record| &record.assignment_id == assignment_id);
+            }
+            if let Some(state) = options.get("--state") {
+                if !matches!(
+                    state.as_str(),
+                    "reserved" | "active" | "settled" | "failed" | "released" | "uncertain"
+                ) {
+                    return Err("invalid --state".into());
+                }
+                records.retain(|record| reservation_state_name(record) == state);
+            }
+            if let Some(after) = options.get("--after") {
+                records.retain(|record| &record.reservation_id > after);
+            }
+            if let Some(limit) = options.get("--limit") {
+                let limit: usize = limit.parse().map_err(|_| "invalid --limit".to_string())?;
+                records.truncate(limit);
+            }
+            serde_json::Value::Array(records.iter().map(reservation_output).collect())
         }
         _ => return Err(format!("unknown command {command}")),
     };
@@ -1756,6 +1858,18 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::from(2);
     }
+    if raw == ["contract"] {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&sum_route::contract::current())
+                .expect("contract serializes")
+        );
+        return ExitCode::SUCCESS;
+    }
+    if raw.first().map(String::as_str) == Some("contract") {
+        eprintln!("sum-route: contract takes no arguments");
+        return ExitCode::from(2);
+    }
     if raw.first().map(String::as_str) == Some("recover") {
         return match run_recovery(raw) {
             Ok(code) => code,
@@ -1767,7 +1881,9 @@ fn main() -> ExitCode {
     }
     if matches!(
         raw.first().map(String::as_str),
-        Some("reserve" | "commit" | "release" | "reconcile" | "reservations")
+        Some(
+            "reserve" | "commit" | "release" | "reconcile" | "reservations" | "check-reservations"
+        )
     ) {
         return match run_admission(raw) {
             Ok(code) => code,
