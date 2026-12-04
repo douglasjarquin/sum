@@ -546,13 +546,41 @@ fn handoff_source(attempts: &[Attempt]) -> Option<&Attempt> {
     valid_partial_handoff_source(attempts).or_else(|| attempts.last())
 }
 
+fn handoff_evidence(attempts: &[Attempt]) -> (Option<String>, HandoffEvidence) {
+    let handoff_source = handoff_source(attempts);
+    (
+        handoff_source.and_then(|attempt| attempt.candidate_head.clone()),
+        HandoffEvidence {
+            previous_assignment_id: handoff_source.map(|attempt| attempt.assignment_id.clone()),
+            source_assignment_id: valid_partial_handoff_source(attempts)
+                .map(|attempt| attempt.assignment_id.clone()),
+            checkpoint_ref: handoff_source.and_then(|attempt| {
+                attempt
+                    .checkpoint_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reference| !reference.is_empty())
+                    .map(str::to_string)
+            }),
+            preserved_candidate_head: handoff_source
+                .and_then(|attempt| attempt.candidate_head.clone()),
+        },
+    )
+}
+
+fn apply_handoff_history(decision: &mut RecoveryDecision, attempts: &[Attempt]) {
+    let (preserved_candidate_head, handoff) = handoff_evidence(attempts);
+    decision.preserved_candidate_head = preserved_candidate_head;
+    decision.handoff = handoff;
+}
+
 fn base_decision(
     input: &RecoveryInput,
     attempts: &[Attempt],
     action: RecoveryAction,
 ) -> RecoveryDecision {
     let latest = attempts.last();
-    let handoff_source = handoff_source(attempts);
+    let (preserved_candidate_head, handoff) = handoff_evidence(attempts);
     RecoveryDecision {
         schema: OUTPUT_SCHEMA.into(),
         role: input.role.clone(),
@@ -579,23 +607,9 @@ fn base_decision(
         reconciliation_assignment_ids: Vec::new(),
         reconciliation_reservations: Vec::new(),
         replacement_reason: None,
-        preserved_candidate_head: handoff_source.and_then(|attempt| attempt.candidate_head.clone()),
+        preserved_candidate_head,
         permission_boundary: boundary(input, None),
-        handoff: HandoffEvidence {
-            previous_assignment_id: handoff_source.map(|attempt| attempt.assignment_id.clone()),
-            source_assignment_id: valid_partial_handoff_source(attempts)
-                .map(|attempt| attempt.assignment_id.clone()),
-            checkpoint_ref: handoff_source.and_then(|attempt| {
-                attempt
-                    .checkpoint_ref
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|reference| !reference.is_empty())
-                    .map(str::to_string)
-            }),
-            preserved_candidate_head: handoff_source
-                .and_then(|attempt| attempt.candidate_head.clone()),
-        },
+        handoff,
         launch_decision: None,
     }
 }
@@ -1125,11 +1139,18 @@ fn validate_assignment_identity(input: &RecoveryInput) -> Result<(), String> {
     Ok(())
 }
 
-fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), String> {
+struct FoldedAttempts {
+    attempts: Vec<Attempt>,
+    open_unresolved: Vec<Attempt>,
+    ambiguous_receipt_assignments: BTreeSet<String>,
+}
+
+fn fold_attempts(input: &RecoveryInput) -> Result<FoldedAttempts, String> {
     let ordered_input = chronological_attempts(&input.attempts);
     let mut order: Vec<String> = Vec::new();
     let mut folded: BTreeMap<String, Attempt> = BTreeMap::new();
     let mut open_unresolved: Vec<Attempt> = Vec::new();
+    let mut ambiguous_receipt_assignments: BTreeSet<String> = BTreeSet::new();
     let mut processed_receipts: Vec<ReconciliationReceipt> = Vec::new();
     for (attempt_index, attempt) in ordered_input.iter().enumerate() {
         if let Some(previous) = folded.get(&attempt.assignment_id) {
@@ -1159,8 +1180,11 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
             let already_processed = processed_receipts
                 .iter()
                 .any(|processed| reconciliation_material_eq(processed, receipt));
+            let target_count = matching_receipt_target_count(&ordered_input, attempt);
+            if target_count > 1 {
+                ambiguous_receipt_assignments.insert(attempt.assignment_id.clone());
+            }
             if !already_processed {
-                let target_count = matching_receipt_target_count(&ordered_input, attempt);
                 let matches: Vec<usize> = open_unresolved
                     .iter()
                     .enumerate()
@@ -1235,7 +1259,11 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
         .filter_map(|id| folded.get(&id).cloned())
         .collect();
     attempts.sort_by(compare_attempts_chronologically);
-    Ok((attempts, open_unresolved))
+    Ok(FoldedAttempts {
+        attempts,
+        open_unresolved,
+        ambiguous_receipt_assignments,
+    })
 }
 
 fn worktree_state(attempt: &Attempt) -> WorktreeChanges {
@@ -1406,7 +1434,11 @@ fn preflight_inner(
     }
     // Receipt validation is structural input validation and must precede every
     // semantic gate, including the partial-work erasure gate below.
-    let (attempts, open_unresolved) = fold_attempts(input)?;
+    let FoldedAttempts {
+        attempts,
+        open_unresolved,
+        ambiguous_receipt_assignments,
+    } = fold_attempts(input)?;
     // A partial-work fact cannot be erased by a later clean-worktree claim for
     // the same assignment unless the exact prior state was reconciled.
     let ordered_input = chronological_attempts(&input.attempts);
@@ -1608,8 +1640,11 @@ fn preflight_inner(
         }
     }
 
-    if !open_unresolved.is_empty() {
+    if !open_unresolved.is_empty() || !ambiguous_receipt_assignments.is_empty() {
         let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+        if !ambiguous_receipt_assignments.is_empty() {
+            apply_handoff_history(&mut decision, &ordered_input);
+        }
         decision
             .blockers
             .push("unresolved-launch-or-admission-record-requires-reconciliation".into());
@@ -1617,6 +1652,9 @@ fn preflight_inner(
         decision.reservation_action = ReservationAction::ReconcileRequired;
         for attempt in &open_unresolved {
             mark_reconciliation(&mut decision, &attempt.assignment_id);
+        }
+        for assignment_id in &ambiguous_receipt_assignments {
+            mark_reconciliation(&mut decision, assignment_id);
         }
         return Ok((attempts, Some(decision)));
     }

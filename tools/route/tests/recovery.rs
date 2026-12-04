@@ -1519,17 +1519,7 @@ fn assert_collision_preserves_handoff(
 }
 
 fn three_row_permutations(rows: &[Value; 3]) -> Vec<Vec<Value>> {
-    [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ]
-    .into_iter()
-    .map(|order| order.into_iter().map(|index| rows[index].clone()).collect())
-    .collect()
+    permuted_rows(rows)
 }
 
 #[test]
@@ -1598,6 +1588,195 @@ fn unique_and_duplicate_settled_partial_targets_remain_reconciled() {
             vec![partial.clone(), partial.clone(), receipt.clone()],
         ),
     ] {
+        let input = lab.recovery_input(Value::Array(rows));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 0, "{label}: {stderr}; {decision}");
+        assert_eq!(decision["action"], "select", "{label}: {decision}");
+        assert_eq!(
+            decision["selected_template"], "second",
+            "{label}: {decision}"
+        );
+    }
+}
+
+fn permutation_orders(len: usize) -> Vec<Vec<usize>> {
+    let mut permutations = vec![Vec::new()];
+    for index in 0..len {
+        let mut next = Vec::new();
+        for prefix in permutations {
+            for position in 0..=prefix.len() {
+                let mut permutation = prefix.clone();
+                permutation.insert(position, index);
+                next.push(permutation);
+            }
+        }
+        permutations = next;
+    }
+    permutations
+}
+
+fn permuted_rows(rows: &[Value]) -> Vec<Vec<Value>> {
+    permutation_orders(rows.len())
+        .into_iter()
+        .map(|order| order.into_iter().map(|index| rows[index].clone()).collect())
+        .collect()
+}
+
+fn intermediate_partial_observation(
+    observed_at: &str,
+    checkpoint_ref: &str,
+    candidate_head: &str,
+) -> Value {
+    let mut attempt = partial_collision_attempt(true, checkpoint_ref, candidate_head);
+    attempt["assignment_id"] = json!("attempt-b");
+    attempt["observed_at"] = json!(observed_at);
+    attempt
+}
+
+fn settled_receipt_observation(
+    observed_at: &str,
+    target_observed_at: &str,
+    worktree_changes: &str,
+    checkpoint_ref: Option<&str>,
+    candidate_head: Option<&str>,
+) -> Value {
+    let mut attempt = json!({
+        "assignment_id":"attempt-b",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":observed_at,
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":worktree_changes,
+        "writer_settled":true,
+        "external_actions_rechecked":true,
+        "reconciliation_receipt":{
+            "assignment_id":"attempt-b",
+            "disposition":"verified",
+            "prior_outcome":"settled-worker-failure",
+            "prior_observed_at":target_observed_at
+        }
+    });
+    if let Some(checkpoint_ref) = checkpoint_ref {
+        attempt["checkpoint_ref"] = json!(checkpoint_ref);
+    }
+    if let Some(candidate_head) = candidate_head {
+        attempt["candidate_head"] = json!(candidate_head);
+    }
+    attempt
+}
+
+fn intermediate_receipt_history(identical_targets: bool, include_clean_row: bool) -> Vec<Value> {
+    let first = intermediate_partial_observation("2026-12-03T01:51:00Z", "checkpoint-b", "2222222");
+    let second = if identical_targets {
+        first.clone()
+    } else {
+        intermediate_partial_observation("2026-12-03T01:51:00Z", "different-checkpoint", "3333333")
+    };
+    let mut rows = vec![
+        first,
+        second,
+        settled_receipt_observation(
+            "2026-12-03T01:52:00Z",
+            "2026-12-03T01:51:00Z",
+            "partial-work",
+            Some("later-checkpoint"),
+            Some("4444444"),
+        ),
+    ];
+    if include_clean_row {
+        rows.push(settled_receipt_observation(
+            "2026-12-03T01:53:00Z",
+            "2026-12-03T01:52:00Z",
+            "confirmed-none",
+            None,
+            None,
+        ));
+    }
+    rows
+}
+
+fn assert_intermediate_receipt_requires_reconciliation(
+    lab: &SelectorLab,
+    rows: Vec<Value>,
+    context: &str,
+) {
+    let input = lab.recovery_input(Value::Array(rows));
+    let (code, decision, stderr) = lab.recover(&input);
+    assert_eq!(code, 5, "{context}: {stderr}; {decision}");
+    assert_eq!(
+        decision["action"], "reconcile-required",
+        "{context}: {decision}"
+    );
+    assert!(
+        decision["blockers"].as_array().unwrap().contains(&json!(
+            "unresolved-launch-or-admission-record-requires-reconciliation"
+        )),
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["reconciliation_assignment_ids"],
+        json!(["attempt-b"]),
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["selected_template"],
+        Value::Null,
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["source_assignment_id"], "attempt-b",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["checkpoint_ref"], "later-checkpoint",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["preserved_candidate_head"], "4444444",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["preserved_candidate_head"], "4444444",
+        "{context}: {decision}"
+    );
+}
+
+#[test]
+fn ambiguous_receipt_on_intermediate_partial_requires_reconciliation_in_three_row_permutations() {
+    let lab = SelectorLab::new();
+    let rows = intermediate_receipt_history(false, false);
+    let permutations = permuted_rows(&rows);
+    assert_eq!(permutations.len(), 6);
+    for (index, permutation) in permutations.into_iter().enumerate() {
+        assert_intermediate_receipt_requires_reconciliation(
+            &lab,
+            permutation,
+            &format!("three-row-permutation-{index}"),
+        );
+    }
+}
+
+#[test]
+fn ambiguous_receipt_on_intermediate_partial_requires_reconciliation_in_four_row_permutations() {
+    let lab = SelectorLab::new();
+    let rows = intermediate_receipt_history(false, true);
+    let permutations = permuted_rows(&rows);
+    assert_eq!(permutations.len(), 24);
+    for (index, permutation) in permutations.into_iter().enumerate() {
+        assert_intermediate_receipt_requires_reconciliation(
+            &lab,
+            permutation,
+            &format!("four-row-permutation-{index}"),
+        );
+    }
+}
+
+#[test]
+fn identical_intermediate_receipt_targets_remain_unambiguous_controls() {
+    let lab = SelectorLab::new();
+    for (label, include_clean_row) in [("three-row", false), ("four-row", true)] {
+        let rows = intermediate_receipt_history(true, include_clean_row);
         let input = lab.recovery_input(Value::Array(rows));
         let (code, decision, stderr) = lab.recover(&input);
         assert_eq!(code, 0, "{label}: {stderr}; {decision}");
