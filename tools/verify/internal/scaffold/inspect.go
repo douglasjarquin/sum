@@ -26,9 +26,9 @@ import (
 var (
 	checkTaskNames = []string{"test", "tests", "check", "lint", "typecheck", "build", "unit", "e2e", "spec"}
 	serveTaskNames = []string{"serve", "dev", "start", "run", "server", "preview"}
-	// Capabilities are real installed commands; a surface whose driver is absent stays `manual`, never a guessed recipe.
-	capabilityNames = []string{"python3", "node", "curl", "docker", "chrome-devtools-axi", "playwright", "tmux"}
-	browserDrivers  = []string{"chrome-devtools-axi", "playwright"}
+	// Capabilities are real executable commands; a surface whose driver is absent stays `manual`, never a guessed recipe.
+	capabilityNames = []string{"python3", "node", "curl", "docker", "chrome-devtools-axi", "e2e", "playwright", "tmux"}
+	browserDrivers  = []string{"chrome-devtools-axi", "e2e", "playwright"}
 )
 
 // Unicode-aware whitespace and word characters; RE2's \s and \w are ASCII-only.
@@ -93,6 +93,7 @@ type existing struct {
 
 type inspection struct {
 	Root             string         `json:"root"`
+	BrowserTooling   *value.Object  `json:"browser_tooling"`
 	Guidance         []string       `json:"guidance"`
 	Mise             miseTasks      `json:"mise"`
 	PackageScripts   *value.Object  `json:"package_scripts"`
@@ -236,6 +237,91 @@ func packageJSON(root string) map[string]json.RawMessage {
 	var data map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(read(filepath.Join(root, "package.json"))), &data)
 	return data
+}
+
+func packageDependency(root string, names ...string) bool {
+	manifest := packageJSON(root)
+	for _, section := range []string{"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"} {
+		var dependencies map[string]json.RawMessage
+		if json.Unmarshal(manifest[section], &dependencies) != nil {
+			continue
+		}
+		for _, name := range names {
+			if _, found := dependencies[name]; found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func anyProjectFile(root string, names ...string) bool {
+	for _, name := range names {
+		if pycompat.IsFile(filepath.Join(root, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+type browserToolingStatus struct {
+	Declared            bool     `json:"declared"`
+	EngineDeclared      bool     `json:"engine_declared"`
+	Locations           []string `json:"locations"`
+	InstalledExecutable bool     `json:"installed_executable"`
+}
+
+func executableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+}
+
+func appendLocation(locations []string, location string) []string {
+	if !slices.Contains(locations, location) {
+		return append(locations, location)
+	}
+	return locations
+}
+
+// packageLocations are the project manifests the scaffold understands: the Git root and a nested web package.
+func packageLocations(root string) []string {
+	locations := []string{"."}
+	if pycompat.IsDir(filepath.Join(root, "web")) {
+		locations = append(locations, "web")
+	}
+	return locations
+}
+
+// browserTooling records declarations separately from executable capabilities. In particular, @e2e-dev/web is only the engine; it is not the e2e runner executable.
+func browserTooling(root string) (e2eStatus, playwrightStatus browserToolingStatus) {
+	e2eStatus.Locations = []string{}
+	playwrightStatus.Locations = []string{}
+	for _, location := range packageLocations(root) {
+		project := filepath.Join(root, filepath.FromSlash(location))
+		e2eDriver := anyProjectFile(project, "e2e.config.ts", "e2e.config.mts", "e2e.config.js", "e2e.config.mjs") || packageDependency(project, "e2e")
+		e2eEngine := packageDependency(project, "@e2e-dev/web")
+		if e2eDriver {
+			e2eStatus.Declared = true
+			e2eStatus.Locations = appendLocation(e2eStatus.Locations, location)
+		}
+		if e2eEngine {
+			e2eStatus.EngineDeclared = true
+			e2eStatus.Locations = appendLocation(e2eStatus.Locations, location)
+		}
+		if (e2eDriver || e2eEngine) && executableFile(filepath.Join(project, "node_modules", ".bin", "e2e")) {
+			e2eStatus.InstalledExecutable = true
+		}
+
+		playwright := anyProjectFile(project, "playwright.config.ts", "playwright.config.mts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cts", "playwright.config.cjs") || packageDependency(project, "@playwright/test", "playwright")
+		if playwright {
+			playwrightStatus.Declared = true
+			playwrightStatus.Locations = appendLocation(playwrightStatus.Locations, location)
+		}
+		if playwright && executableFile(filepath.Join(project, "node_modules", ".bin", "playwright")) {
+			playwrightStatus.InstalledExecutable = true
+		}
+	}
+	return e2eStatus, playwrightStatus
 }
 
 // packageScripts keeps the string-valued scripts in the order package.json declares them.
@@ -578,7 +664,7 @@ func inspect(root string, requested []string) inspection {
 		Root: root, Guidance: guidance, Mise: tasks, PackageScripts: scripts, MakeTargets: makeTargets(root),
 		Containers: declaredContainers(root), Readiness: readinessHints(blob), CLIEntrypoints: cliEntrypoints(root, scripts), Routes: httpRoutes(root),
 		Tests: testLocations(root), CheckTasks: taskNames(tasks.Own, checkTaskNames), ServeTasks: taskNames(tasks.Own, serveTaskNames),
-		Capabilities: value.NewObject(), Surfaces: []string{}, ExistingContract: existingContract(root),
+		BrowserTooling: value.NewObject(), Capabilities: value.NewObject(), Surfaces: []string{}, ExistingContract: existingContract(root),
 		HasVerifyTask:   len(taskNames(tasks.Own, []string{"verify"})) > 0,
 		MentionsDist:    strings.Contains(blob, "dist"),
 		InheritedVerify: len(taskNames(tasks.Inherited, []string{"verify"})) > 0,
@@ -587,6 +673,15 @@ func inspect(root string, requested []string) inspection {
 	for _, name := range capabilityNames {
 		_, err := exec.LookPath(name)
 		info.Capabilities.Set(name, err == nil)
+	}
+	e2eTooling, playwrightTooling := browserTooling(root)
+	info.BrowserTooling.Set("e2e", e2eTooling)
+	info.BrowserTooling.Set("playwright", playwrightTooling)
+	// e2e is a Node executable. A project-local executable is real availability, but a declaration or config without that executable is not.
+	if info.Capabilities.Get("node") != true {
+		info.Capabilities.Set("e2e", false)
+	} else if e2eTooling.InstalledExecutable {
+		info.Capabilities.Set("e2e", true)
 	}
 	if len(info.Routes) > 0 || len(info.ServeTasks) > 0 || len(info.Readiness.Endpoints) > 0 {
 		info.Surfaces = append(info.Surfaces, "service")

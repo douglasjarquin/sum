@@ -780,7 +780,7 @@ impl SelectorLab {
         fs::write(
             &path,
             format!(
-                r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{second}"}}}}}},"roles":{{"build":{{"preference":["first","second"]}}}}}}"#
+                r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","effective_permission":"permission-mode=dangerous","permission_posture":"requested","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","effective_permission":"permission-mode=dangerous","permission_posture":"requested","launch_digest":"{second}"}}}}}},"roles":{{"build":{{"preference":["first","second"]}}}}}}"#
             ),
         )
         .unwrap();
@@ -1135,7 +1135,7 @@ fn devin_remainder_evidence(binding: &str, freshness: &str, observed_at: Option<
 
 fn assessed_devin(evidence: &str) -> sum_route::remainder::AllowanceAssessment {
     let path = lab_file(evidence);
-    let set = sum_route::remainder::read_file(&path);
+    let set = sum_route::remainder::read_file(&path).expect("remainder evidence");
     sum_route::remainder::assess(
         &set,
         "devin",
@@ -2636,7 +2636,7 @@ fn fixed_product_pool_cooldown_and_mixed_untimed_exhaustion_block_or_wait_correc
     let evidence = evidence_value.to_string();
     let evidence_path = lab.root.join("remainder-fixed-pool.json");
     fs::write(&evidence_path, &evidence).unwrap();
-    let set = sum_route::remainder::read_file(&evidence_path);
+    let set = sum_route::remainder::read_file(&evidence_path).expect("remainder evidence");
     let allowance_policy = sum_route::remainder::AllowancePolicy {
         product: Some("api".into()),
         windows: vec!["daily".into()],
@@ -4631,7 +4631,7 @@ fn recovery_explicit_pin_ignores_lower_precedence_helpers_for_authorized_fallbac
         fs::write(
             &policy,
             format!(
-                r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{second}"}}}},"third":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","launch_digest":"{third}"}}}}}},"roles":{{"build":{{"preference":["first","second","third"]}}}}}}"#
+                r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","effective_permission":"permission-mode=dangerous","permission_posture":"requested","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","effective_permission":"permission-mode=dangerous","permission_posture":"requested","launch_digest":"{second}"}}}},"third":{{"quality":1,"approved":{{"executable":"{devin}","permission":"permission-mode=dangerous","effective_permission":"permission-mode=dangerous","permission_posture":"requested","launch_digest":"{third}"}}}}}},"roles":{{"build":{{"preference":["first","second","third"]}}}}}}"#
             ),
         )
         .unwrap();
@@ -4746,7 +4746,7 @@ fn write_three_home_policy(lab: &SelectorLab) {
     fs::write(
         lab.root.join("policy.json"),
         format!(
-            r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","launch_digest":"{second}"}}}},"third":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","launch_digest":"{third}"}}}}}},"roles":{{"build":{{"preference":["first","second","third"]}}}}}}"#
+            r#"{{"version":1,"templates":{{"first":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","effective_permission":"permission-mode=dangerous","permission_posture":"requested","launch_digest":"{first}"}}}},"second":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","effective_permission":"permission-mode=dangerous","permission_posture":"requested","launch_digest":"{second}"}}}},"third":{{"quality":1,"approved":{{"executable":"{devin}","env_wrapper":"/usr/bin/env","permission":"permission-mode=dangerous","effective_permission":"permission-mode=dangerous","permission_posture":"requested","launch_digest":"{third}"}}}}}},"roles":{{"build":{{"preference":["first","second","third"]}}}}}}"#
         ),
     )
     .unwrap();

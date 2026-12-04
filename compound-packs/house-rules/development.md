@@ -30,5 +30,5 @@ Require independent review for a changed implementation candidate and independen
 Only the user merges or authorizes production changes unless explicitly delegated.
 
 The static Astro website uses `/sum/` and `sitePath()` for page routes.
-Read `web/AGENTS.md` and `web/DESIGN.md` for website changes, preserve readable HTML without JavaScript, and use the existing Playwright checks for browser behavior.
+Read `web/AGENTS.md` and `web/DESIGN.md` for website changes, preserve readable HTML without JavaScript, and use the existing e2e checks for browser behavior.
 Do not edit generated files by hand or add speculative abstractions, compatibility layers, or dependencies.

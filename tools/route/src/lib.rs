@@ -4,6 +4,7 @@
 //! coordinate local admission only when the caller explicitly uses them.
 
 pub mod admission;
+pub mod codex_config;
 pub mod digest;
 pub mod policy;
 pub mod recovery;

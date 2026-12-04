@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """A strict fake for the one mise call sum makes: `mise tasks ls --json`. Resolves tasks the way mise does, walking parent directories
-from the working directory: every `mise.toml` `[tasks]` entry and every executable file under a sibling `mise-tasks/` directory, nearer definitions winning.
+from the working directory: every `mise.toml` `[tasks]` entry and every executable file under a sibling `mise-tasks/` directory.
+A nested file `mise-tasks/judge/build` is the task `judge:build`.
+A file that is not executable is not a task.
+Nearer definitions win, and a `[tasks]` entry wins over a file task of the same name in that directory.
 Never runs a task. Set FAKE_MISE_MISSING=1 to behave as an absent binary."""
 import json, os, pathlib, sys, tomllib
 if os.environ.get("FAKE_MISE_MISSING"):
@@ -29,9 +32,16 @@ for directory in [cwd, *cwd.parents]:
                 found.setdefault(task, {"name": task, "source": str(config), "dir": str(directory), "run": run})
     tasks_dir = directory / "mise-tasks"
     if tasks_dir.is_dir():
-        for path in sorted(tasks_dir.iterdir()):
-            if path.is_file():
-                found.setdefault(path.name, {"name": path.name, "source": str(path), "file": str(path), "dir": str(directory)})
+        def file_tasks(folder, prefix):
+            for path in sorted(folder.iterdir()):
+                if path.name.startswith("."):
+                    continue
+                task_name = prefix + path.name
+                if path.is_dir():
+                    file_tasks(path, task_name + ":")
+                elif path.is_file() and os.access(path, os.X_OK):
+                    found.setdefault(task_name, {"name": task_name, "source": str(path), "file": str(path), "dir": str(directory)})
+        file_tasks(tasks_dir, "")
     if directory == stop:
         break
 if run_name is not None:

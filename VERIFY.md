@@ -21,9 +21,13 @@ commands = ["git", "mise", "go", "python3", "node", "aube"]
 
 Use the pinned tools with `mise install go python node aube` for repository development.
 Automatic `test`/`lint`/`verify` uses Rust `1.100.0` when Cargo is installed, either as `cargo` on PATH or as CI's `rust@1.100.0`; when Cargo is absent those tasks skip the optional Rust lane.
-Explicitly invoking `mise run route:build` requires Cargo.
+Explicitly invoking `mise run route:build` or `mise run judge:build` requires Cargo and builds inside the checkout.
+`mise run route:install` and `mise run judge:install` copy those locked release binaries into `${SUM_BIN_DIR:-$HOME/.local/bin}`.
+A custom `SUM_BIN_DIR` must be an absolute path.
+`mise run verify`, `mise run test`, and ordinary Sum startup do not run the install tasks.
 Hosted CI installs pinned Rust `1.100.0` with `rustfmt` and `clippy`.
 No Sum runtime is built or installed.
+Ordinary native Sum never requires Rust, Cargo, or an installed helper.
 Inside this repository the wrapper builds `sum-verify` from source with the pinned Go; adopting projects run a pinned release binary instead.
 
 ## Readiness
@@ -47,7 +51,9 @@ Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-ver
 
 `mise run lint` checks formatting and vets the `sum-verify` module and the standalone Go test module; when Cargo, rustfmt, or clippy is available it also checks the optional Rust helpers.
 `mise run test` runs retained Go/Python suites for iteration and runs the routing-helper and bounded-judgment tests when Cargo is available.
-`mise run web:test` runs website unit and Playwright E2E checks; `mise run web:deps` installs its optional Chromium browser once.
+`mise run web:test` runs website unit and e2e browser checks; `mise run web:deps` installs its optional Chromium browser once.
+Before opening a PR for a website change, run `mise run web:test` locally as a required browser lane separate from the canonical aggregate.
+For local browser repair, run `aube -C web run test:e2e` and inspect `web/.e2e/report.json` plus the failing attempt's trace.
 GitHub Actions uses the same canonical runner and separately runs the website E2E build workflow.
 A passing hosted job is not authenticated native workflow acceptance.
 

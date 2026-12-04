@@ -45,6 +45,7 @@ The public recovery CLI coverage includes these facts:
 - `rejected_argv_only_explicit_fallback_does_not_require_helper_file` covers argv-only rejection recovering only through explicit authorized fallback without requiring the rejected helper file.
 - `fixed_recovery_pin_unknown_or_partial_freshness_never_preserves_account_boundary` covers complete and partial unknown-freshness evidence failing closed for fixed replacement account boundaries.
 - `ordinary_pin_never_reads_lower_precedence_helpers` covers missing, malformed, and same-name mismatched helper files having no effect on ordinary explicit selection.
+- `recovery_reuses_exact_devin_task_grant_with_launch_bound_account_evidence`, `recovery_applies_exact_grant_scope_and_technical_boundaries`, and `recovery_reuses_observed_inherited_codex_permission_grant` in `tools/route/tests/permission_reuse.rs` cover exact task-grant reuse through the recovery command for automatic, named-fixed, and explicit-pin selection, task-id inheritance from recovery input, operation and trusted-launch-directory scoping, redacted launch-bound account evidence, explicit technical boundaries, and observed inherited Codex permission posture with its configuration revision.
 
 Existing `tools/route/tests/admission.rs` independently proves reservation persistence, revision-checked commit, explicit reconcile, atomic expected-state release, canonical checkout collision exclusion, and restart-shaped rereading.
 The release command accepts assignment, role, template, and task identity assertions under the same admission lock, and the locked `reserved` recovery release requires assignment, role, and template identity.
@@ -89,6 +90,7 @@ Recovery input outcomes are evidence classifications supplied by the owning work
 The helper does not parse arbitrary terminal prose into provider events.
 Remainder unavailability remains `unavailable-meter` and is not native exhaustion or authentication truth.
 The ordinary worker fallback contract does not qualify scheduled factory behavior owned by issue `#378`.
-Issue `#399` owns the parallel permission-reuse contract; this candidate keeps recovery modular and carries explicit permission-boundary metadata so the merge can reconcile those interfaces without hiding authority changes.
+The merged candidate applies the issue `#399` permission-reuse contract inside recovery rather than treating it as a parallel exception.
+Exact task grants, launch-bound account evidence, effective permission posture, inherited Codex configuration revisions, machine/project/context/operation scope, and explicit technical boundaries constrain automatic, fixed, pinned, and authorized fallback replacement selection through the same inspected selector rules as ordinary selection.
 
 Live native/provider recovery rows remain unrun in this repair and are not claimed as qualified.

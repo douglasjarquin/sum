@@ -28,6 +28,7 @@ Choose the scope from the user's words:
   Identify which sources were refreshed, and mark every unverified, missing, stale, or unavailable portion explicitly.
 - Both scopes are strictly observational.
   They never authorize unrelated work, mutations, worker dispatches, factory enrollment, or expanded permissions, and they never block already-authorized independent work.
+  Resume or a replacement worker inherits only still-valid authority for the same task, role, profile, account/context, repository, operation, and revisions; reselect or ask when that exact authority no longer applies.
 
 A plain recap or status answer leaves every task note byte-for-byte unchanged, including every `Presentation state` and `Presentation evidence` field.
 This read-only boundary holds even when the answer visibly includes a due, open, unpresented `pending` occurrence.

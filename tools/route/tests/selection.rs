@@ -1819,7 +1819,7 @@ fn nul_bytes_in_argv_fail_closed_redacted_and_policy_selection_falls_back() {
 }
 
 #[test]
-fn higher_precedence_pins_ignore_malformed_automatic_inputs() {
+fn user_pins_ignore_malformed_automatic_inputs_but_fixed_helpers_do_not() {
     let lab = Lab::new();
     lab.inventory();
     let bad_policy = lab.root.join("routing.json");
@@ -1853,9 +1853,8 @@ fn higher_precedence_pins_ignore_malformed_automatic_inputs() {
         &lab,
         &[&common[..], &["--helpers", helpers.to_str().unwrap()]].concat(),
     );
-    assert_eq!(code, 0, "{stderr}");
-    let decision: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(decision["source"], "helpers-pin");
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stderr.contains("routing policy"), "{stderr}");
 
     let good_policy = lab.root.join("good-routing.json");
     fs::write(&good_policy, lab.policy_json()).unwrap();
@@ -2766,7 +2765,6 @@ fn malformed_codex_config_values_fail_closed_and_policy_selection_falls_back() {
     lab.inventory();
     let codex = lab.bin("codex");
     for (name, config) in [
-        ("codex-untrusted-approval", r#"approval_policy="untrusted""#),
         (
             "codex-minimal-reasoning",
             r#"model_reasoning_effort="minimal""#,
