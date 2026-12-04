@@ -1,6 +1,7 @@
 //! Exact profile/task-authority reuse, inherited permission evidence, and technical boundaries.
 
 use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -3111,6 +3112,107 @@ fn ambient_relative_codex_home_resolves_against_launch_cwd_through_public_inspec
             .contains("config:sandbox_mode=read-only"),
         "{}",
         facts.effective_permission
+    );
+}
+
+#[test]
+fn ambient_non_utf8_codex_home_uses_implicit_home_through_public_workflow() {
+    let lab = Lab::new();
+    lab.inventory();
+    let home = lab.root.join("implicit-home");
+    write_read_only_implicit_config(&home);
+    lab.template(
+        "codex-inherited",
+        &format!(
+            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon'",
+            home.display(),
+            lab.bin("codex")
+        ),
+    );
+    let mut invalid = lab.root.as_os_str().as_bytes().to_vec();
+    invalid.extend_from_slice(b"/explicit-\xff");
+    let invalid = std::ffi::OsString::from_vec(invalid);
+    if fs::create_dir_all(PathBuf::from(invalid.clone())).is_ok() {
+        write_read_only_user_config(Path::new(&invalid));
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "inspect",
+            "codex-inherited",
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--launch-cwd",
+            lab.root.join("cwd").to_str().unwrap(),
+            "--require-technical-boundary",
+            "read-only-fs",
+        ])
+        .env("CODEX_HOME", &invalid)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let facts: template::LaunchFacts = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Observed,
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=read-only"),
+        "{}",
+        facts.effective_permission
+    );
+
+    let output = select_inherited_boundary_command(
+        &lab,
+        lab.root.join("cwd").to_str().unwrap(),
+        &facts,
+        &[],
+        None,
+    )
+    .env("CODEX_HOME", &invalid)
+    .output()
+    .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    fs::write(home.join(".codex/config.toml"), complete_workspace_config()).unwrap();
+    let output = select_inherited_boundary_command(
+        &lab,
+        lab.root.join("cwd").to_str().unwrap(),
+        &facts,
+        &[],
+        None,
+    )
+    .env("CODEX_HOME", &invalid)
+    .output()
+    .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("technical-boundary-unsupported:read-only-fs"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

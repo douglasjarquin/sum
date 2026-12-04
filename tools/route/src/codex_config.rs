@@ -150,8 +150,21 @@ fn implicit_home_path(path: PathBuf, launch_base: &Path) -> PathBuf {
     normalize_lexically(&spelled)
 }
 
+fn utf8_env_path(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    value
+        .to_str()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 fn codex_home(env_overrides: &[(String, Option<String>)], launch_base: &Path) -> Option<CodexHome> {
-    if let EffectiveEnvPath::Value(path) = effective_env_path(env_overrides, "CODEX_HOME") {
+    if let Some(value) = override_value(env_overrides, "CODEX_HOME") {
+        if let Some(value) = value.as_deref().filter(|value| !value.is_empty()) {
+            return explicit_codex_home(PathBuf::from(value), launch_base).map(CodexHome::Explicit);
+        }
+    } else if let Some(path) =
+        std::env::var_os("CODEX_HOME").and_then(|value| utf8_env_path(&value))
+    {
         return explicit_codex_home(path, launch_base).map(CodexHome::Explicit);
     }
     let spelled = match effective_env_path(env_overrides, "HOME") {
@@ -1059,6 +1072,21 @@ mod tests {
             Path::new("/c")
         );
         assert_eq!(normalize_lexically(Path::new("/../a")), Path::new("/a"));
+    }
+
+    #[test]
+    fn utf8_env_path_rejects_empty_and_non_utf8_values() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            utf8_env_path(std::ffi::OsStr::new("relative-home")),
+            Some(PathBuf::from("relative-home"))
+        );
+        assert_eq!(utf8_env_path(std::ffi::OsStr::new("")), None);
+        assert_eq!(
+            utf8_env_path(std::ffi::OsStr::from_bytes(b"nonutf8-\xff")),
+            None
+        );
     }
 
     #[test]
