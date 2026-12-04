@@ -493,8 +493,19 @@ def kill_process_group(process):
             pass
 
 
-def run_bounded(command, timeout_ms):
+def run_bounded(command, timeout_ms, deadline=None):
     started = time.monotonic()
+    if deadline is None:
+        deadline = started + timeout_ms / 1000.0
+    if deadline <= started:
+        return {
+            "timed_out": True,
+            "exit_code": None,
+            "stdout": b"",
+            "stderr": b"",
+            "elapsed_ms": 0,
+            "output_limited": False,
+        }
     try:
         process = subprocess.Popen(
             command,
@@ -513,7 +524,6 @@ def run_bounded(command, timeout_ms):
             "output_limited": False,
         }
 
-    deadline = started + timeout_ms / 1000.0
     stdout = bytearray()
     stderr = bytearray()
     output_limited = False
@@ -844,7 +854,7 @@ def classify_reservation_error(stderr):
     return "reservation-inaccessible"
 
 
-def reservation_compatibility(artifact, coordination, timeout_ms):
+def reservation_compatibility(artifact, coordination, timeout_ms, deadline=None):
     path = Path(coordination).expanduser()
     try:
         mode = os.lstat(path).st_mode
@@ -857,7 +867,9 @@ def reservation_compatibility(artifact, coordination, timeout_ms):
     if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
         return "incompatible", ["reservation-coordination-inaccessible"]
     completed = run_bounded(
-        [str(artifact), "check-reservations", "--coordination-dir", str(path)], timeout_ms
+        [str(artifact), "check-reservations", "--coordination-dir", str(path)],
+        timeout_ms,
+        deadline=deadline,
     )
     if completed["timed_out"]:
         return "incompatible", ["reservation-check-timed-out"]
@@ -887,7 +899,7 @@ def result_base(artifact):
     }
 
 
-def probe(args):
+def probe(args, deadline=None):
     target = resolve_existing_directory(args.target, "target")
     validate_git_worktree(target)
     checkout = resolve_checkout(args)
@@ -918,7 +930,7 @@ def probe(args):
         result["diagnostics"] = [f"canonical-artifact-uninspectable:{type(error).__name__}"]
         return result, artifact, checkout, None
 
-    completed = run_bounded([str(artifact), "contract"], args.timeout_ms)
+    completed = run_bounded([str(artifact), "contract"], args.timeout_ms, deadline=deadline)
     if artifact_changed(artifact, identity):
         result["state"] = "incompatible"
         result["diagnostics"] = ["artifact-changed-during-verification"]
@@ -976,7 +988,7 @@ def probe(args):
     reservation_diagnostics = []
     if args.coordination_dir:
         reservation_state, reservation_diagnostics = reservation_compatibility(
-            artifact, args.coordination_dir, args.timeout_ms
+            artifact, args.coordination_dir, args.timeout_ms, deadline=deadline
         )
         if artifact_changed(artifact, identity):
             result["state"] = "incompatible"
@@ -984,7 +996,10 @@ def probe(args):
             return result, artifact, checkout, None
     result["reservation"] = reservation_state
     if reservation_state == "incompatible":
-        result["state"] = "inaccessible-reservation"
+        if deadline is not None and "reservation-check-timed-out" in reservation_diagnostics:
+            result["state"] = "timed-out"
+        else:
+            result["state"] = "inaccessible-reservation"
         result["diagnostics"] = reservation_diagnostics
         return result, artifact, checkout, identity
     result["state"] = "available"
@@ -1762,7 +1777,7 @@ def add_uncertainty(result, command):
         result["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
 
 
-def invoke(args, artifact, discovery, identity):
+def invoke(args, artifact, discovery, identity, deadline=None):
     argv = list(args.invoke_args)
     command = argv[0] if argv else ""
     allowed = {
@@ -1779,7 +1794,12 @@ def invoke(args, artifact, discovery, identity):
     if command not in allowed:
         raise UsageError("--invoke needs an inspect, explain, select, or admission subcommand")
     if not discovery["available"]:
-        status = 2 if "artifact-changed-during-verification" in discovery["diagnostics"] else 0
+        status = (
+            2
+            if discovery["state"] == "timed-out"
+            or "artifact-changed-during-verification" in discovery["diagnostics"]
+            else 0
+        )
         return invocation_fallback_state(discovery), status
     result = {
         "schema": INVOCATION_SCHEMA,
@@ -1794,7 +1814,7 @@ def invoke(args, artifact, discovery, identity):
         result["state"] = "incompatible"
         result["diagnostics"] = ["artifact-changed-during-verification"]
         return result, 2
-    completed = run_bounded([str(artifact)] + argv, args.timeout_ms)
+    completed = run_bounded([str(artifact)] + argv, args.timeout_ms, deadline=deadline)
     result["exit_code"] = completed["exit_code"]
     changed_after_spawn = artifact_changed(artifact, identity)
     if changed_after_spawn:
@@ -1880,7 +1900,11 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     args.invoke_args = invocation
     if args.timeout_ms is None:
-        live = bool(invocation) and invocation[0] in {"select", "explain"} and "--remainder-live" in invocation
+        live = (
+            bool(invocation)
+            and invocation[0] in {"select", "explain"}
+            and "--remainder-live" in scan_helper_argv(invocation)[0]
+        )
         args.timeout_ms = DEFAULT_LIVE_TIMEOUT_MS if live else DEFAULT_TIMEOUT_MS
     if args.timeout_ms <= 0 or args.timeout_ms > MAX_TIMEOUT_MS:
         raise UsageError("--timeout-ms must be between 1 and 60000")
@@ -1896,11 +1920,14 @@ def main(argv=None):
                 file=sys.stderr,
             )
             return 2
-        discovery, artifact, _checkout, identity = probe(args)
+        invocation_deadline = None
+        if args.invoke_args is not None:
+            invocation_deadline = time.monotonic() + args.timeout_ms / 1000.0
+        discovery, artifact, _checkout, identity = probe(args, deadline=invocation_deadline)
         if args.invoke_args is None:
             emit_result(discovery)
             return 2 if "artifact-changed-during-verification" in discovery["diagnostics"] else 0
-        invocation, status = invoke(args, artifact, discovery, identity)
+        invocation, status = invoke(args, artifact, discovery, identity, deadline=invocation_deadline)
         mutation_uncertain = bool(args.invoke_args) and mutating(args.invoke_args[0])
         represented = emit_result(invocation, mutation_uncertain)
         if not represented:

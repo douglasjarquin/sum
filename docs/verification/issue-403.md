@@ -31,7 +31,7 @@ Post-spawn mutating admission failures carry `reservation-effect-uncertain-recon
 
 ## Automated controlled evidence
 
-`tools/route/tests/discovery.rs` contains sixty-seven controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
+`tools/route/tests/discovery.rs` contains seventy-three controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
 `tools/route/tests/admission.rs` contains controlled read-only, filtering, paging, nonblocking-special-file, oversized-record, and historical persisted-identity compatibility tests.
 The discovery tests cover:
 
@@ -95,7 +95,11 @@ The discovery tests cover:
 - artifact identity replacement during failed reservation preflight taking precedence over lock classification;
 - clean exit-2 usage handling for `--timeout-ms 0` without a Python traceback;
 - direct FIFO `--target`, `--sum-checkout`, and `--sum-skill` references plus a symlinked FIFO target failing promptly with exit 2 instead of blocking path validation;
-- `select --remainder-live` completing with fresh evidence under the bounded live default when a synthetic provider answer arrives after the ordinary 5000 ms deadline, while an explicit shorter `--timeout-ms` still fails closed as `timed-out`.
+- `select --remainder-live` completing with fresh evidence under the bounded live default when a synthetic provider answer arrives after the ordinary 5000 ms deadline, while an explicit shorter `--timeout-ms` still fails closed as `timed-out`;
+- mandatory contract verification timing out inside `--invoke` returning exit 2 while preserving the structured `contract-probe-timed-out` reason;
+- reservation preflight budget exhaustion inside `--invoke` returning exit 2 as structured `timed-out` rather than ordinary `inaccessible-reservation` fallback;
+- one shared monotonic `--invoke` deadline spanning contract verification and the requested operation rather than resetting the budget for each subprocess;
+- a `--policy` operand shaped exactly like `--remainder-live` retaining the ordinary 5000 ms non-live deadline while genuine `--remainder-live PROVIDER` use receives the bounded live default.
 
 `tests/test_route_discovery.py` adds three Cargo-free controlled tests proving that the resolver still returns structured `absent` and `explicitly-disabled` fallback states when no Rust toolchain or helper binary is present, while a missing explicit checkout remains a usage error rather than a helper state.
 The tests prove controlled CLI, discovery, compatibility, and fault-handling behavior.
@@ -145,8 +149,8 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 257 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
-The discovery suite contributed exactly 69 of those tests.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 261 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
+The discovery suite contributed exactly 73 of those tests.
 `mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:d53fde7d94d25e901cc1c360c4452f4735747c1025d6b445a7c790965cdf5c0a`.
 New reservation records larger than 32 KiB are rejected before any reservation file is written.
 Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.

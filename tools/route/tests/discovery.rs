@@ -208,6 +208,22 @@ impl Lab {
         extra.extend_from_slice(helper_args);
         self.discover_output_with_env(&extra, &[])
     }
+
+    fn invoke_output_in_dir(&self, helper_args: &[&str], directory: &Path) -> std::process::Output {
+        let mut command = Command::new(python_probe());
+        command
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
+            .arg("--target")
+            .arg(&self.target)
+            .arg("--sum-checkout")
+            .arg(&self.checkout)
+            .arg("--routing-policy")
+            .arg(&self.policy)
+            .arg("--invoke")
+            .args(helper_args)
+            .current_dir(directory);
+        command.output().unwrap()
+    }
 }
 
 impl Drop for Lab {
@@ -370,6 +386,97 @@ fn bounded_contract_probe_timeout_is_timed_out() {
     lab.install_script("#!/bin/sh\nsleep 2\n");
     let result = lab.discover(&["--timeout-ms", "50"]);
     assert_eq!(state(&result), "timed-out");
+}
+
+#[test]
+fn invoke_contract_probe_timeout_returns_exit_two_and_preserves_the_reason() {
+    let lab = Lab::new();
+    lab.install_script("#!/bin/sh\nsleep 2\n");
+    let output = lab.discover_output_with_env(
+        &["--timeout-ms", "100", "--invoke", "select", "--role", "dev"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "contract-probe-timed-out")
+    );
+}
+
+#[test]
+fn invoke_reservation_preflight_timeout_returns_exit_two_as_timed_out() {
+    let lab = Lab::new();
+    let contract = valid_contract_json();
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nif [ \"$1\" = check-reservations ]; then sleep 2; fi\nprintf 'unexpected\\n'\nexit 9\n",
+        contract
+    ));
+    let coordination = lab.root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+    let output = lab.discover_output_with_env(
+        &[
+            "--coordination-dir",
+            &coordination_arg,
+            "--timeout-ms",
+            "100",
+            "--invoke",
+            "select",
+            "--role",
+            "dev",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-check-timed-out")
+    );
+}
+
+#[test]
+fn invoke_uses_one_shared_deadline_across_contract_and_operation() {
+    let lab = Lab::new();
+    let contract = valid_contract_json();
+    let decision = strict_decision_json("dev", "no-eligible-route");
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then sleep 0.65; printf '%s\\n' '{}'; exit 0; fi\nsleep 0.65\nprintf '%s\\n' '{}'\nexit 3\n",
+        contract, decision
+    ));
+    let output = lab.discover_output_with_env(
+        &[
+            "--timeout-ms",
+            "1000",
+            "--invoke",
+            "select",
+            "--role",
+            "dev",
+            "--pin",
+            "worker",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "helper-invocation-timed-out")
+    );
 }
 
 #[test]
@@ -1399,6 +1506,50 @@ fn live_remainder_selection_uses_the_bounded_live_default_and_explicit_timeout_w
     assert_eq!(output.status.code(), Some(2));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["state"], "timed-out");
+}
+
+#[test]
+fn flag_shaped_policy_operand_keeps_the_non_live_default_deadline() {
+    let lab = Lab::new();
+    let real = lab.root.join("real-sum-route");
+    fs::copy(env!("CARGO_BIN_EXE_sum-route"), &real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then exec '{}' contract; fi\nsleep 6\nexec '{}' \"$@\"\n",
+        real.display(), real.display()
+    ));
+    let templates = install_selecting_template(&lab);
+    make_automatic_worker_template(&templates);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let policy = automatic_worker_policy(&lab, &templates);
+    fs::copy(policy, lab.root.join("--remainder-live")).unwrap();
+
+    let started = Instant::now();
+    let output = lab.invoke_output_in_dir(
+        &[
+            "select",
+            "--role",
+            "dev",
+            "--policy",
+            "--remainder-live",
+            "--templates-dir",
+            &templates_arg,
+        ],
+        &lab.root,
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out", "{result}");
+    assert!(
+        elapsed >= Duration::from_millis(4500) && elapsed < Duration::from_millis(8000),
+        "flag-shaped policy operand did not use the non-live default: {elapsed:?}"
+    );
 }
 
 fn strict_launch_json(template: &str) -> Value {

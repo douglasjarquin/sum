@@ -115,7 +115,9 @@ A valid `select` exit-3 decision is `no-eligible` and exits 3, distinctly from h
 A standalone probe and every helper invocation without live Remainder collection use a 5000 ms resolver deadline by default.
 When `select` or `explain` passes `--remainder-live` and the caller did not supply `--timeout-ms`, the resolver uses a bounded 60000 ms live default because approved provider contexts are collected sequentially and each Remainder subprocess has its own ten-second deadline.
 An explicit `--timeout-ms` remains authoritative within the inclusive 1 to 60000 ms range, including shorter live deadlines.
+For `--invoke`, that budget is one shared monotonic deadline across mandatory contract verification, any reservation preflight, and the requested helper operation; it is not reset for each subprocess.
 Reaching the enforced deadline kills the bounded helper invocation and returns exit 2 with the structured `timed-out` state.
+If mandatory discovery or contract verification times out before invocation, the invocation envelope preserves the discovery timeout reason and also exits 2.
 Every failure after a mutating admission command is spawned carries `reservation-effect-uncertain-reconcile-required`; reconcile the exact attempt before release, retry, or capacity accounting.
 `explain` invocations must pass `--json` so the bounded owner can validate machine-readable output.
 When discovery is not `available`, invocation emits the structured helper-unavailability state without invoking the artifact.
