@@ -1163,6 +1163,185 @@ fn cli_bound_codex_exact_account_grant_uses_launch_home_for_automatic_and_fixed(
 }
 
 #[test]
+fn cli_launch_bound_empty_clears_and_scrubbed_ambient_paths_collect_exact_live() {
+    for fixed in [false, true] {
+        for (case, expected) in [
+            ("empty-codex-home", "codex= home={home}\n"),
+            ("explicit-codex-home", "codex={home} home=unset\n"),
+            ("unset-codex-home", "codex=unset home={home}\n"),
+        ] {
+            let lab = Lab::new();
+            lab.inventory();
+            let template_name = format!("codex-account-{case}");
+            let home = lab.root.join(format!("home-{case}"));
+            fs::create_dir_all(&home).unwrap();
+            let prefix = match case {
+                "empty-codex-home" => format!("'CODEX_HOME=' 'HOME={}'", home.display()),
+                "explicit-codex-home" => format!("'CODEX_HOME={}'", home.display()),
+                _ => format!("'-u' 'CODEX_HOME' 'HOME={}'", home.display()),
+            };
+            lab.template(
+                &template_name,
+                &format!(
+                    "'/usr/bin/env' {prefix} '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
+                    lab.bin("codex")
+                ),
+            );
+            let args = codex_exact_cli_args(&lab, &template_name, fixed, None);
+            let (bin, log) = logging_fresh_remainder(&lab);
+            let ambient = lab.root.join(format!("ambient-{case}"));
+            fs::create_dir_all(&ambient).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+                .args(args)
+                .args([
+                    "--remainder-live",
+                    "codex",
+                    "--remainder-bin",
+                    bin.to_str().unwrap(),
+                ])
+                .env("CODEX_HOME", &ambient)
+                .env("HOME", "")
+                .env("XDG_DATA_HOME", "relative/xdg")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "fixed={fixed} case={case}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                expected.replace("{home}", &home.display().to_string()),
+                "fixed={fixed} case={case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_grok_and_devin_empty_clears_collect_exact_live_for_automatic_and_fixed() {
+    for fixed in [false, true] {
+        for provider in ["grok", "devin"] {
+            let lab = Lab::new();
+            lab.inventory();
+            let template_name = format!("{provider}-account-empty-clear");
+            let credential_home = lab.root.join(format!("{provider}-credentials"));
+            fs::create_dir_all(&credential_home).unwrap();
+            let command = if provider == "grok" {
+                format!(
+                    "'/usr/bin/env' 'GROK_AUTH=' 'GROK_AUTH_JSON=' 'GROK_AUTH_PATH={}' '{}' '--permission-mode' 'bypassPermissions'",
+                    credential_home.join("auth.json").display(),
+                    lab.bin("grok")
+                )
+            } else {
+                format!(
+                    "'/usr/bin/env' 'DEVIN_CREDENTIALS=' 'DEVIN_HOME={}' '{}' '--model' 'swe' '--permission-mode' 'dangerous'",
+                    credential_home.display(),
+                    lab.bin("devin")
+                )
+            };
+            lab.template(&template_name, &command);
+            let args = codex_exact_cli_args(&lab, &template_name, fixed, None);
+            let (bin, count) = counting_remainder(&lab, &fresh_account_script("account:test"));
+            let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+                .args(args)
+                .args([
+                    "--remainder-live",
+                    provider,
+                    "--remainder-bin",
+                    bin.to_str().unwrap(),
+                ])
+                .env("HOME", "")
+                .env("XDG_DATA_HOME", "relative/xdg")
+                .env("GROK_HOME", "relative-grok-home")
+                .env("DEVIN_HOME", "relative-devin-home")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "fixed={fixed} provider={provider}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(&count).unwrap().lines().count(),
+                1,
+                "fixed={fixed} provider={provider}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_exact_account_file_even_with_producer_context_fails_closed_but_live_succeeds() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let template_name = "codex-account-file-context";
+        let home = lab.root.join("file-context-home");
+        fs::create_dir_all(&home).unwrap();
+        lab.template(
+            template_name,
+            &format!(
+                "'/usr/bin/env' 'CODEX_HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
+                home.display(),
+                lab.bin("codex")
+            ),
+        );
+        let args = codex_exact_cli_args(&lab, template_name, fixed, None);
+        let facts = lab.facts(template_name);
+        let context = sum_route::remainder::collection_context_id(
+            "codex",
+            facts.credential_profile.as_deref().unwrap_or("default"),
+            &facts.env_overrides,
+        );
+        let observed_at = sum_route::remainder::current_time();
+        let captured = lab.root.join("producer-tagged.json");
+        fs::write(&captured, format!(
+            r#"{{"schema_version":"v1","provider":"codex","profile":"default","account":{{"last_observed":"account:test","binding":"verified"}},"source":{{"kind":"test","name":"test"}},"observed_at":"{observed_at}","freshness":"fresh","outcome":"complete","windows":[],"sum_route_collection_context":"{context}"}}"#
+        )).unwrap();
+        let output = run_cli(
+            args.clone(),
+            &[
+                "--remainder-file".into(),
+                captured.to_string_lossy().into_owned(),
+            ],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "fixed={fixed}: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("account-unverified"),
+            "fixed={fixed}: {stdout}"
+        );
+
+        let output = run_cli(
+            args,
+            &[
+                "--remainder-live".into(),
+                "codex".into(),
+                "--remainder-bin".into(),
+                write_fresh_remainder(&lab).to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "fixed={fixed}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn cli_no_route_is_precise_nonzero_and_redacts_account_context() {
     let lab = Lab::new();
     lab.inventory();

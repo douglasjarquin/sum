@@ -843,35 +843,38 @@ pub fn credential_paths_absolute(
     provider: &str,
     credential_env: &[(String, Option<String>)],
 ) -> bool {
-    credential_env
+    let launch_bound = credential_context_launch_bound(provider, credential_env);
+    let explicit_valid = credential_env
         .iter()
         .filter(|(key, _)| credential_selector(provider, key) && credential_path_key(key))
         .all(|(_key, value)| {
-            value
-                .as_ref()
-                .is_none_or(|path| !path.is_empty() && Path::new(path).is_absolute())
-        })
-        && [
-            "HOME",
-            "XDG_DATA_HOME",
-            "CODEX_HOME",
-            "GROK_HOME",
-            "GROK_AUTH_JSON",
-            "GROK_AUTH_PATH",
-            "DEVIN_CREDENTIALS",
-            "DEVIN_HOME",
-        ]
-        .into_iter()
-        .filter(|key| credential_selector(provider, key))
-        .filter(|key| {
-            !credential_env
-                .iter()
-                .any(|(override_key, _)| override_key == key)
-        })
-        .all(|key| {
-            std::env::var_os(key)
-                .is_none_or(|path| !path.is_empty() && Path::new(&path).is_absolute())
-        })
+            value.as_ref().is_none_or(|path| {
+                (launch_bound && path.is_empty()) || Path::new(path).is_absolute()
+            })
+        });
+    explicit_valid
+        && (launch_bound
+            || [
+                "HOME",
+                "XDG_DATA_HOME",
+                "CODEX_HOME",
+                "GROK_HOME",
+                "GROK_AUTH_JSON",
+                "GROK_AUTH_PATH",
+                "DEVIN_CREDENTIALS",
+                "DEVIN_HOME",
+            ]
+            .into_iter()
+            .filter(|key| credential_selector(provider, key))
+            .filter(|key| {
+                !credential_env
+                    .iter()
+                    .any(|(override_key, _)| override_key == key)
+            })
+            .all(|key| {
+                std::env::var_os(key)
+                    .is_none_or(|path| !path.is_empty() && Path::new(&path).is_absolute())
+            }))
 }
 
 pub fn invoke_with_context(
