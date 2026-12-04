@@ -1788,6 +1788,163 @@ fn identical_intermediate_receipt_targets_remain_unambiguous_controls() {
     }
 }
 
+fn uniquely_cleared_attempt_c_history() -> Vec<Value> {
+    let partial = json!({
+        "assignment_id":"attempt-c",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:54:00Z",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":"partial-work",
+        "writer_settled":true,
+        "external_actions_rechecked":true,
+        "checkpoint_ref":"checkpoint-c",
+        "candidate_head":"5555555"
+    });
+    let clean = json!({
+        "assignment_id":"attempt-c",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:55:00Z",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":"confirmed-none",
+        "writer_settled":true,
+        "external_actions_rechecked":true,
+        "reconciliation_receipt":{
+            "assignment_id":"attempt-c",
+            "disposition":"verified",
+            "prior_outcome":"settled-worker-failure",
+            "prior_observed_at":"2026-12-03T01:54:00Z"
+        }
+    });
+    vec![partial, clean]
+}
+
+fn unknown_worktree_attempt_c_observation() -> Value {
+    json!({
+        "assignment_id":"attempt-c",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2026-12-03T01:50:00Z",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "worktree_changes":"unknown",
+        "writer_settled":true,
+        "external_actions_rechecked":true
+    })
+}
+
+fn assert_attempt_b_handoff(decision: &Value, context: &str) {
+    assert_eq!(
+        decision["handoff"]["source_assignment_id"], "attempt-b",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["checkpoint_ref"], "later-checkpoint",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["preserved_candidate_head"], "4444444",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["preserved_candidate_head"], "4444444",
+        "{context}: {decision}"
+    );
+}
+
+#[test]
+fn mixed_assignment_cleared_partial_never_supplies_ambiguous_handoff_in_all_permutations() {
+    let lab = SelectorLab::new();
+    let mut rows = intermediate_receipt_history(false, true);
+    rows.extend(uniquely_cleared_attempt_c_history());
+    let permutations = permuted_rows(&rows);
+    assert_eq!(permutations.len(), 720);
+    for (index, permutation) in permutations.into_iter().enumerate() {
+        let context = format!("mixed-cleared-permutation-{index}");
+        let input = lab.recovery_input(Value::Array(permutation));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{context}: {stderr}; {decision}");
+        assert_eq!(
+            decision["action"], "reconcile-required",
+            "{context}: {decision}"
+        );
+        assert_eq!(
+            decision["reconciliation_assignment_ids"],
+            json!(["attempt-b"]),
+            "{context}: {decision}"
+        );
+        assert_attempt_b_handoff(&decision, &context);
+    }
+}
+
+#[test]
+fn mixed_assignment_unresolved_gate_includes_sticky_ambiguous_handoff_in_all_permutations() {
+    let lab = SelectorLab::new();
+    let mut rows = intermediate_receipt_history(false, true);
+    rows.push(unknown_worktree_attempt_c_observation());
+    let permutations = permuted_rows(&rows);
+    assert_eq!(permutations.len(), 120);
+    for (index, permutation) in permutations.into_iter().enumerate() {
+        let context = format!("mixed-unresolved-permutation-{index}");
+        let input = lab.recovery_input(Value::Array(permutation));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{context}: {stderr}; {decision}");
+        assert_eq!(
+            decision["action"], "reconcile-required",
+            "{context}: {decision}"
+        );
+        assert_eq!(
+            decision["reconciliation_assignment_ids"],
+            json!(["attempt-b", "attempt-c"]),
+            "{context}: {decision}"
+        );
+        assert_attempt_b_handoff(&decision, &context);
+    }
+}
+
+#[test]
+fn uniquely_cleared_and_identical_target_controls_select_with_null_handoff() {
+    let lab = SelectorLab::new();
+    let mut identical_mixed_rows = intermediate_receipt_history(true, true);
+    identical_mixed_rows.extend(uniquely_cleared_attempt_c_history());
+    for (label, rows) in [
+        ("cleared-alone", uniquely_cleared_attempt_c_history()),
+        ("identical-targets-mixed", identical_mixed_rows),
+    ] {
+        let input = lab.recovery_input(Value::Array(rows));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 0, "{label}: {stderr}; {decision}");
+        assert_eq!(decision["action"], "select", "{label}: {decision}");
+        assert_eq!(
+            decision["selected_template"], "second",
+            "{label}: {decision}"
+        );
+        assert_eq!(
+            decision["handoff"]["source_assignment_id"],
+            Value::Null,
+            "{label}: {decision}"
+        );
+        assert_eq!(
+            decision["handoff"]["checkpoint_ref"],
+            Value::Null,
+            "{label}: {decision}"
+        );
+        assert_eq!(
+            decision["handoff"]["preserved_candidate_head"],
+            Value::Null,
+            "{label}: {decision}"
+        );
+        assert_eq!(
+            decision["preserved_candidate_head"],
+            Value::Null,
+            "{label}: {decision}"
+        );
+    }
+}
+
 #[test]
 fn public_recovery_fixed_named_pin_respects_shared_pool_cooldown() {
     let lab = SelectorLab::new();

@@ -574,6 +574,49 @@ fn apply_handoff_history(decision: &mut RecoveryDecision, attempts: &[Attempt]) 
     decision.handoff = handoff;
 }
 
+/// Reconcile ambiguous receipt assignments against their own canonical
+/// partial-work history without letting unrelated cleared work leak into the
+/// replacement handoff. Unambiguous assignments contribute only their folded
+/// latest state; ambiguous assignments additionally contribute their canonical
+/// partial-work observations because a later clean row cannot validly erase
+/// that work while its receipt target remains ambiguous.
+fn apply_sticky_reconciliation_scope(input: &RecoveryInput, decision: &mut RecoveryDecision) {
+    let Ok(folded) = fold_attempts(input) else {
+        return;
+    };
+    if folded.ambiguous_receipt_assignments.is_empty() {
+        return;
+    }
+    for assignment_id in &folded.ambiguous_receipt_assignments {
+        mark_reconciliation(decision, assignment_id);
+    }
+    decision.reconciliation_assignment_ids.sort();
+    decision.reconciliation_assignment_ids.dedup();
+
+    let mut scoped: Vec<Attempt> = folded
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            !folded
+                .ambiguous_receipt_assignments
+                .contains(&attempt.assignment_id)
+        })
+        .cloned()
+        .collect();
+    scoped.extend(
+        chronological_attempts(&input.attempts)
+            .into_iter()
+            .filter(|attempt| {
+                folded
+                    .ambiguous_receipt_assignments
+                    .contains(&attempt.assignment_id)
+                    && attempt.worktree_changes == WorktreeChanges::PartialWork
+            }),
+    );
+    scoped.sort_by(compare_attempts_chronologically);
+    apply_handoff_history(decision, &scoped);
+}
+
 fn base_decision(
     input: &RecoveryInput,
     attempts: &[Attempt],
@@ -1642,9 +1685,6 @@ fn preflight_inner(
 
     if !open_unresolved.is_empty() || !ambiguous_receipt_assignments.is_empty() {
         let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
-        if !ambiguous_receipt_assignments.is_empty() {
-            apply_handoff_history(&mut decision, &ordered_input);
-        }
         decision
             .blockers
             .push("unresolved-launch-or-admission-record-requires-reconciliation".into());
@@ -1711,6 +1751,9 @@ pub fn preflight(
 ) -> Result<(Vec<Attempt>, Option<RecoveryDecision>), String> {
     let (attempts, gate) = preflight_inner(input)?;
     if let Some(mut decision) = gate {
+        if decision.action == RecoveryAction::ReconcileRequired {
+            apply_sticky_reconciliation_scope(input, &mut decision);
+        }
         if decision.action == RecoveryAction::ReconcileRequired
             && decision.reconciliation_assignment_ids.is_empty()
         {
@@ -1741,6 +1784,7 @@ pub fn reservation_store_unverified(input: &RecoveryInput) -> RecoveryDecision {
     {
         mark_reconciliation(&mut decision, &attempt.assignment_id);
     }
+    apply_sticky_reconciliation_scope(input, &mut decision);
     finalize_reconciliation(&mut decision, &attempts);
     decision
 }
@@ -1772,6 +1816,7 @@ pub fn reservation_reconciliation(
     assignment_ids.sort();
     assignment_ids.dedup();
     decision.reconciliation_assignment_ids = assignment_ids;
+    apply_sticky_reconciliation_scope(input, &mut decision);
     decision.reconciliation_reservations = reservations.clone();
     decision.reservation_id = if reservations.len() == 1 {
         Some(reservations[0].reservation_id.clone())
