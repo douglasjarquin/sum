@@ -86,6 +86,7 @@ fn passwd_home() -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum CodexHome {
     Explicit(PathBuf),
     Implicit(PathBuf),
@@ -140,15 +141,24 @@ fn explicit_codex_home(path: PathBuf, launch_base: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(&spelled).ok()
 }
 
+fn implicit_home_path(path: PathBuf, launch_base: &Path) -> PathBuf {
+    let spelled = if path.is_absolute() {
+        path
+    } else {
+        launch_base.join(path)
+    };
+    normalize_lexically(&spelled)
+}
+
 fn codex_home(env_overrides: &[(String, Option<String>)], launch_base: &Path) -> Option<CodexHome> {
     if let EffectiveEnvPath::Value(path) = effective_env_path(env_overrides, "CODEX_HOME") {
         return explicit_codex_home(path, launch_base).map(CodexHome::Explicit);
     }
-    let home = match effective_env_path(env_overrides, "HOME") {
-        EffectiveEnvPath::Value(path) if path.is_absolute() => path,
-        EffectiveEnvPath::Value(path) => normalize_lexically(&launch_base.join(path)),
+    let spelled = match effective_env_path(env_overrides, "HOME") {
+        EffectiveEnvPath::Value(path) => path,
         EffectiveEnvPath::Unset => passwd_home()?,
     };
+    let home = implicit_home_path(spelled, launch_base);
     implicit_home_entries_valid(&home).then(|| CodexHome::Implicit(home.join(".codex")))
 }
 
@@ -1049,6 +1059,84 @@ mod tests {
             Path::new("/c")
         );
         assert_eq!(normalize_lexically(Path::new("/../a")), Path::new("/a"));
+    }
+
+    #[test]
+    fn implicit_home_parent_spelling_uses_lexical_path() {
+        let root = unique_root("implicit-home-parent");
+        let launch = root.join("launch");
+        let physical = root.join("physical");
+        let jump_target = physical.join("jump-target");
+        let lexical_user = launch.join("user");
+        std::fs::create_dir_all(&jump_target).unwrap();
+        std::fs::create_dir_all(&lexical_user).unwrap();
+        std::os::unix::fs::symlink(&jump_target, launch.join("jump")).unwrap();
+        let spelled = launch.join("jump").join("..").join("user");
+        let env = vec![(
+            "HOME".to_string(),
+            Some(spelled.to_string_lossy().into_owned()),
+        )];
+        assert_eq!(
+            codex_home(&env, &launch),
+            Some(CodexHome::Implicit(lexical_user.join(".codex")))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn implicit_home_validation_inspects_normalized_leaf_and_ancestors() {
+        let root = unique_root("implicit-home-validation");
+        let launch = root.join("launch");
+        std::fs::create_dir_all(&launch).unwrap();
+        let home_env = |path: String| vec![("HOME".to_string(), Some(path))];
+
+        let fresh = root.join("fresh-home");
+        std::fs::create_dir_all(&fresh).unwrap();
+        assert!(matches!(
+            codex_home(&home_env(fresh.to_string_lossy().into_owned()), &launch),
+            Some(CodexHome::Implicit(_))
+        ));
+        for absent in [root.join("missing-home"), root.join("missing-parent/child")] {
+            assert!(matches!(
+                codex_home(&home_env(absent.to_string_lossy().into_owned()), &launch),
+                Some(CodexHome::Implicit(_))
+            ));
+        }
+
+        for (index, suffix) in ["", "/", "/.", "//", "/sub"].iter().enumerate() {
+            let target = root.join(format!("target-{index}"));
+            let moved = root.join(format!("moved-{index}"));
+            let link = root.join(format!("home-link-{index}"));
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let valid = format!("{}{suffix}", link.display());
+            assert!(
+                matches!(
+                    codex_home(&home_env(valid), &launch),
+                    Some(CodexHome::Implicit(_))
+                ),
+                "valid suffix {suffix:?}"
+            );
+            std::fs::rename(&target, &moved).unwrap();
+            let dangling = format!("{}{suffix}", link.display());
+            assert_eq!(
+                codex_home(&home_env(dangling.clone()), &launch),
+                None,
+                "dangling suffix {suffix:?}"
+            );
+        }
+
+        for (index, suffix) in ["", "/", "/.", "/sub"].iter().enumerate() {
+            let file = root.join(format!("home-file-{index}"));
+            std::fs::write(&file, "not a directory\n").unwrap();
+            let spelled = format!("{}{suffix}", file.display());
+            assert_eq!(
+                codex_home(&home_env(spelled), &launch),
+                None,
+                "file suffix {suffix:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

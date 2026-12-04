@@ -1942,13 +1942,13 @@ fn select_inherited_boundary_with_args(
     select_inherited_boundary_with_spelling(lab, cwd.to_str().unwrap(), facts, extra_args, None)
 }
 
-fn select_inherited_boundary_with_spelling(
+fn select_inherited_boundary_command(
     lab: &Lab,
     cwd: &str,
     facts: &template::LaunchFacts,
     extra_args: &[String],
     process_cwd: Option<&Path>,
-) -> std::process::Output {
+) -> Command {
     let mut policy = lab.policy();
     policy["templates"]["codex-inherited"] =
         lab.candidate_from_facts("codex-inherited", facts.clone());
@@ -1982,6 +1982,65 @@ fn select_inherited_boundary_with_spelling(
         .args(extra_args);
     if let Some(process_cwd) = process_cwd {
         command.current_dir(process_cwd);
+    }
+    command
+}
+
+fn select_inherited_boundary_with_spelling(
+    lab: &Lab,
+    cwd: &str,
+    facts: &template::LaunchFacts,
+    extra_args: &[String],
+    process_cwd: Option<&Path>,
+) -> std::process::Output {
+    select_inherited_boundary_command(lab, cwd, facts, extra_args, process_cwd)
+        .output()
+        .unwrap()
+}
+
+fn public_inspect_codex_inherited(lab: &Lab, process_home: Option<&Path>) -> template::LaunchFacts {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sum-route"));
+    command
+        .args([
+            "inspect",
+            "codex-inherited",
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--launch-cwd",
+            lab.root.join("cwd").to_str().unwrap(),
+            "--require-technical-boundary",
+            "read-only-fs",
+        ])
+        .env_remove("CODEX_HOME");
+    if let Some(home) = process_home {
+        command.env("HOME", home);
+    }
+    let output = command.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn select_inherited_boundary_with_home(
+    lab: &Lab,
+    facts: &template::LaunchFacts,
+    process_home: Option<&Path>,
+) -> std::process::Output {
+    let mut command = select_inherited_boundary_command(
+        lab,
+        lab.root.join("cwd").to_str().unwrap(),
+        facts,
+        &[],
+        None,
+    );
+    command.env_remove("CODEX_HOME");
+    if let Some(home) = process_home {
+        command.env("HOME", home);
     }
     command.output().unwrap()
 }
@@ -3090,6 +3149,146 @@ fn invalid_implicit_codex_home_entries_fail_closed_and_valid_symlinks_select() {
     let facts = lab.facts_boundary("codex-inherited");
     assert_eq!(facts.permission_posture, PermissionPosture::Requested);
     assert_boundary_selected(&lab, &facts);
+}
+
+#[test]
+fn implicit_home_parent_spelling_tracks_lexical_user_layer_after_approval() {
+    for wrapper in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let launch = lab.root.join("cwd");
+        let physical = lab.root.join("physical");
+        let jump_target = physical.join("jump-target");
+        fs::create_dir_all(&jump_target).unwrap();
+        std::os::unix::fs::symlink(&jump_target, launch.join("jump")).unwrap();
+        let lexical_user = launch.join("user");
+        let physical_user = physical.join("user");
+        write_read_only_implicit_config(&lexical_user);
+        write_read_only_implicit_config(&physical_user);
+        let spelled = launch.join("jump").join("..").join("user");
+        if wrapper {
+            lab.template(
+                "codex-inherited",
+                &format!(
+                    "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon'",
+                    spelled.display(),
+                    lab.bin("codex")
+                ),
+            );
+        } else {
+            lab.template(
+                "codex-inherited",
+                &format!("'{}' '--no-daemon'", lab.bin("codex")),
+            );
+        }
+        let wrong_ambient = lab.root.join("wrong-ambient-home");
+        fs::create_dir_all(&wrong_ambient).unwrap();
+        let process_home = if wrapper {
+            wrong_ambient.as_path()
+        } else {
+            spelled.as_path()
+        };
+        let facts = public_inspect_codex_inherited(&lab, Some(process_home));
+        assert_eq!(
+            facts.permission_posture,
+            PermissionPosture::Observed,
+            "wrapper={wrapper}: {}",
+            facts.effective_permission
+        );
+        assert!(
+            facts
+                .effective_permission
+                .contains("config:sandbox_mode=read-only"),
+            "wrapper={wrapper}: {}",
+            facts.effective_permission
+        );
+        let before = select_inherited_boundary_with_home(&lab, &facts, Some(process_home));
+        assert_eq!(
+            before.status.code(),
+            Some(0),
+            "wrapper={wrapper}: {} {}",
+            String::from_utf8_lossy(&before.stdout),
+            String::from_utf8_lossy(&before.stderr)
+        );
+
+        fs::write(
+            lexical_user.join(".codex/config.toml"),
+            complete_workspace_config()
+                .replace("writable_roots = []", "writable_roots = [\"out\"]"),
+        )
+        .unwrap();
+        let after = select_inherited_boundary_with_home(&lab, &facts, Some(process_home));
+        assert_eq!(
+            after.status.code(),
+            Some(3),
+            "wrapper={wrapper}: {} {}",
+            String::from_utf8_lossy(&after.stdout),
+            String::from_utf8_lossy(&after.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&after.stdout)
+                .contains("technical-boundary-unsupported:read-only-fs"),
+            "wrapper={wrapper}: {}",
+            String::from_utf8_lossy(&after.stdout)
+        );
+    }
+}
+
+#[test]
+fn decorated_implicit_home_dangling_transition_fails_closed() {
+    for suffix in ["/", "/.", "//"] {
+        let lab = Lab::new();
+        lab.inventory();
+        let target = lab.root.join("home-target");
+        let moved = lab.root.join("home-target-moved");
+        fs::create_dir_all(&target).unwrap();
+        let link = lab.root.join("home-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let spelling = format!("{}{suffix}", link.display());
+        implicit_read_only_template(&lab, Path::new(&spelling));
+        let facts = public_inspect_codex_inherited(&lab, None);
+        assert_eq!(
+            facts.permission_posture,
+            PermissionPosture::Requested,
+            "suffix={suffix:?}: {}",
+            facts.effective_permission
+        );
+        assert!(
+            facts.permission_config_digest.is_some(),
+            "suffix={suffix:?}"
+        );
+        let before = select_inherited_boundary_with_home(&lab, &facts, None);
+        assert_eq!(
+            before.status.code(),
+            Some(0),
+            "suffix={suffix:?}: {} {}",
+            String::from_utf8_lossy(&before.stdout),
+            String::from_utf8_lossy(&before.stderr)
+        );
+
+        fs::rename(&target, &moved).unwrap();
+        let invalid = public_inspect_codex_inherited(&lab, None);
+        assert_eq!(
+            invalid.permission_posture,
+            PermissionPosture::Unknown,
+            "suffix={suffix:?}: {}",
+            invalid.effective_permission
+        );
+        let after = select_inherited_boundary_with_home(&lab, &facts, None);
+        assert_eq!(
+            after.status.code(),
+            Some(3),
+            "suffix={suffix:?}: {} {}",
+            String::from_utf8_lossy(&after.stdout),
+            String::from_utf8_lossy(&after.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&after.stdout)
+                .contains("technical-boundary-unknown:read-only-fs"),
+            "suffix={suffix:?}: {}",
+            String::from_utf8_lossy(&after.stdout)
+        );
+    }
 }
 
 #[test]
