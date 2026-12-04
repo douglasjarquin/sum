@@ -37,6 +37,7 @@ class InstructionPackageTest(unittest.TestCase):
         documents += [
             ROOT / "docs/verification/issue-348.md",
             ROOT / "docs/verification/issue-393.md",
+            ROOT / "docs/verification/issue-400.md",
             ROOT / "skills/sum-project-factory/references/operations.md",
         ]
         for document in documents:

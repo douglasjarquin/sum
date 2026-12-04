@@ -212,6 +212,45 @@ fn stale_source_at_and_any_passed_applicable_reset_make_collection_stale() {
 }
 
 #[test]
+fn leap_second_reset_remains_fresh_until_the_projected_midnight_instant() {
+    let observation = serde_json::json!({
+        "schema_version":"v1","provider":"devin","profile":"default",
+        "account":{"binding":"verified","last_observed":"acct"},
+        "source":{"kind":"fixture","name":"context"},
+        "observed_at":"2016-12-31T23:59:58Z","freshness":"fresh","outcome":"complete",
+        "windows":[{"id":"daily","scope":"account","unit":"percent","limits":[{"id":"r","field":"remaining","state":"defined","amount":50,"reset_at":"2016-12-31T23:59:60Z"}]}]
+    })
+    .to_string();
+    let set = EvidenceSet::parse(
+        format!(r#"{{"observations":[{observation}]}}"#).as_bytes(),
+        "leap-reset",
+    );
+    for now in ["2016-12-31T23:59:58Z", "2016-12-31T23:59:59Z"] {
+        let assessment = sum_route::remainder::assess_at(
+            &set,
+            "devin",
+            None,
+            "build",
+            &Default::default(),
+            (&[], None, None),
+            sum_route::remainder::parse_time(now).unwrap(),
+        );
+        assert_eq!(assessment.status, AllowanceStatus::Fresh, "{now}");
+        assert_eq!(assessment.value, AllowanceValue::Defined, "{now}");
+    }
+    let assessment = sum_route::remainder::assess_at(
+        &set,
+        "devin",
+        None,
+        "build",
+        &Default::default(),
+        (&[], None, None),
+        sum_route::remainder::parse_time("2017-01-01T00:00:00Z").unwrap(),
+    );
+    assert_eq!(assessment.status, AllowanceStatus::Stale);
+}
+
+#[test]
 fn operator_product_labels_do_not_change_verified_account_pool_key() {
     let windows = serde_json::json!([
         {"id":"weekly","scope":"account","unit":"percent","limits":[{"id":"weekly_remaining","field":"remaining","state":"defined","amount":80,"reset_at":"2999-01-02T00:00:00Z"}]}

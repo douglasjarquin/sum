@@ -175,6 +175,13 @@ Record the selection's authorization source and exact task scope, requested pin 
 Redact private account/credential references rather than copying them.
 The `--machine` value must be the verified local hostname inspected by `sum-route`; do not use local executable facts for a remote launch target.
 If a role has no approved launch settings, or selection returns no eligible route, record the blocker for that assignment and continue other eligible work.
+
+Use [template routing recovery](../../../docs/routing.md#worker-recovery-evaluation) for a failed or exhausted factory helper, preserving the assignment's exact scoped selector inputs, including task id, operation, trusted launch directory, account evidence, and technical boundaries.
+A definitive pre-launch failure may release only its confirmed unused reservation and then evaluate one bounded authorized alternative; ambiguous launch or uncertain `first_message.sent` requires Resume reconciliation of the exact native address, status, report, and worktree before any second launch or release.
+A settled or quota-refused worker with partial work is replaced only after the checkpoint/task note preserves its candidate head and remaining effects, the old writer is proven quiescent, externally visible actions are rechecked, and admission state no longer claims the checkout.
+The one-live-writer-per-canonical-checkout invariant applies to every replacement.
+Record the typed outcome, fallback provenance, replacement identity, remaining work, and lane effect in the issue's task note while independent eligible work continues.
+Ordinary worker fallback passing here does not qualify the scheduled factory end-to-end workflow owned by issue `#378`.
 The wake script's fixed coordinator argv is not worker-selection configuration.
 Launch the approved role through [Work](../../sum-work/SKILL.md#brief-and-launch) with its assignment brief.
 

@@ -157,7 +157,7 @@ When the selected route has no pool evidence and only total, repository, or chec
 Never fabricate a pool key.
 When an effective per-pool limit applies and pool identity is unestablished because `pool_keys` is empty, fail closed with `pool-key-required` rather than inventing a synthetic key or using `--pool-limit` without a nonempty key.
 A reservation with empty `pool_keys` remains valid when no per-pool limit applies and only total, repository, or checkout limits are configured.
-Before commit, independently reread the current policy bytes and recompute their digest, rerun `sum-route inspect` for the selected template with the exact same trusted `--launch-cwd` and boundary inputs, and use those current revisions rather than stale placeholders; commit only after the launch is accepted and those freshly read revisions and persisted limits still match, release on definitive launch failure or settlement, and reconcile uncertain possibly-live attempts only from explicit evidence.
+Before commit, independently reread the current policy bytes and recompute their digest, rerun `sum-route inspect` for the selected template with the exact same trusted `--launch-cwd` and boundary inputs, and use those current revisions rather than stale placeholders; commit only after the launch is accepted and those freshly read revisions and persisted limits still match, release only a confirmed unused pre-launch reservation, use `reconcile --evidence settled` after post-launch settlement, and reconcile uncertain possibly-live attempts only from explicit evidence.
 After launch, rerun the same scoped selector check with unchanged policy, task, project, operation, launch directory, account evidence, and boundary inputs before relying on the worker; revocation, expiry, or any revision or permission-evidence mismatch closes the owned mismatched terminal and requires reselection.
 Follow the named-template verification and reselection boundary in [template routing](../../docs/routing.md#commands-and-records); native HC does not bind a launch to the selected template digest.
 For that named-template handoff, rerun the exact scoped `sum-route select` in the same launch context immediately before launch and compare its policy revision, authorization source, grant identity, expiry-bearing task scope, template, effective permission, permission posture, and permission-config revision with the decision being dispatched.
@@ -190,6 +190,30 @@ hc run --bg --name "task-template" --cwd "/absolute/task-worktree" -- "<template
 Record exact returned addresses; names aid discovery but do not establish ownership after recovery.
 Put the assignment in the launch where supported.
 For template launches read `first_message.sent`.
+
+### Recover a failed or exhausted helper launch
+
+Classify only documented evidence into the recovery outcomes in [template routing](../../docs/routing.md#worker-recovery-evaluation).
+Never classify arbitrary terminal prose as a provider quota event.
+Remainder collection failure alone is `unavailable-meter`; it is not native exhaustion, sign-out, or replacement evidence.
+An authentication or trust gate is `auth-or-trust-problem` and returns to the operator rather than bypassing the gate or switching account/profile.
+A launch receipt that verifies both `started: false` and `first_message_sent: false` is confirmed non-start evidence.
+Unknown, started-without-delivery, or contradictory receipt fields remain reconciliation evidence.
+
+For a `definitive-pre-launch-failure`, freeze typed attempt evidence, admission reservation state, authority, pool keys, and backoff/reset evidence into `sum-route-recovery-input-v1`, then evaluate `sum-route recover --input FILE` with the same policy, helpers, facts, remainder, template-directory, pin, machine, project, context, exact task id, operation, trusted launch directory, account evidence, technical-boundary, capability, and quality inputs used for selection.
+When any attempt carries a reservation identity, pass that admission store with `--coordination-dir`; JSON reservation assertions alone never authorize release.
+When it returns `release-allowed`, run explicit `sum-route release --expect-state reserved` with `--expect-assignment-id`, `--expect-role`, `--expect-template`, and `--expect-task-id` when present for that exact confirmed unused reservation before reserving the replacement.
+When it returns `select`, reserve and launch the selected replacement under the same policy and authority without asking the user to choose again.
+When it returns `wait` or `blocked`, record the exact timestamp or blocker and continue unrelated authorized work.
+`reconcile-required` transfers control to [Resume](../sum-resume/SKILL.md) before any second launch or reservation release.
+
+A lost launch response or uncertain `first_message.sent` is `ambiguous-launch`, not failure or success.
+Inspect the exact native address, status, report, and worktree under Resume before retrying, replacing, releasing, or replaying an externally visible action.
+Elapsed time and a missing notification never prove non-start or completion.
+
+For every replacement record fallback provenance in the existing task note: previous attempt and template, typed outcome, evidence category, why the route changed, remaining work assigned, the planned replacement route/account/context from the selector, separately labeled as planned rather than observed runtime identity, pool keys, reservation transitions, and candidate head preserved for handoff.
+Preserve explicit pins and fixed helper entries; only a pin's explicitly authorized fallback list may substitute.
+A quota event never authorizes another account, a more permissive permission profile, a paid route outside standing authorization, a merge, or a deployment.
 
 ## Receive reports and steer
 

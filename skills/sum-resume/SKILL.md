@@ -131,6 +131,36 @@ Reconcile what actually exists before launching or sending anything:
 - A message wake may precede actual incoming input; wait for the input rather than scraping it from the wait result.
 - A timeout, busy/blocked status, or returned shell is not success or a reason to force input through a dialog.
 
+### Failed or exhausted helper handoff
+
+Use the typed outcomes in [template routing](../../docs/routing.md#worker-recovery-evaluation) rather than inventing another lifecycle engine.
+`sum-route recover` only evaluates frozen structured evidence; Resume remains responsible for establishing that evidence from real state.
+Automatic recovery applies only to future helper launches and recoverable helper handoffs.
+Recovery of an exhausted live lead remains an explicit native Resume operation and is not automatic lead replacement.
+
+For `ambiguous-launch`, inspect the exact saved native address with `hc get`, relevant status/output, the expected report path, and the actual worktree before any retry, replacement, reservation release, or repeated external action.
+A native address is a current observation, never a permanent Thread ID.
+Bind the observation to the expected program, immediate parent, assignment identity, worktree, and report/candidate evidence before relying on it.
+Never adopt an unrelated terminal or infer non-start or completion from elapsed time or an absent notification.
+
+For `confirmed-native-quota-refusal` or `settled-worker-failure`, first establish whether the previous worker still writes the checkout.
+When partial work exists, save the compact recovery checkpoint, or the existing durable task-note equivalent until that checkpoint contract is available, before replacement.
+Preserve scope, decisions, branch/worktree, candidate head, evidence, unfinished effects, externally visible actions, and next action.
+Confirm quiescence and reconcile or release the admission reservation explicitly before a replacement uses the preserved worktree.
+If those facts cannot be established, keep the dependent step blocked and continue unrelated authorized work.
+
+Launch a replacement only from a fresh bounded brief grounded in the checkpoint and actual repository state.
+Preserve the immediate parent, independent reviewer boundary, permission boundary, authorized account/context constraints, report route, and user merge/adoption authority.
+Record planned route/account/context from the embedded real selector decision separately from observed replacement launch or runtime identity.
+Never copy planned selector values into observed facts; unknown observed account/context identity remains unknown rather than invented.
+Recheck prior pushes, PR edits, comments, deployments, or other externally visible actions before replaying any of them.
+Record why the route changed and exactly which remaining work was assigned.
+
+`unavailable-meter` and `auth-or-trust-problem` do not justify replacement by themselves.
+A meter outage is missing evidence, not exhaustion or sign-out.
+An authentication/trust problem returns to the operator without bypassing the gate.
+In the observational catch-up view, present the selected route, latest supported state, unresolved handoff, and blockers as ordinary task evidence; the view itself performs no recovery mutation.
+
 If the parent/report destination no longer hosts the intended active eligible agent, keep the report and deliberately reestablish the recipient before sending.
 Recovering an existing report does not transfer a live helper's parentage or cleanup authority.
 Do not type task instructions into a remembered shell or automatically restore an agent session.

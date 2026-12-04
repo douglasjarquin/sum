@@ -193,6 +193,7 @@ impl Lab {
             facts: facts.as_ref().map(|(f, r)| (f, r.clone())),
             remainder: None,
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -392,6 +393,7 @@ fn policy_preference_missing_template_fails_closed_without_panicking() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -461,10 +463,12 @@ fn legacy_helpers_entries_stay_pins_and_auto_opts_in() {
         r#"{{"build": {{"template": "devin-swe2-high", "argv": ["{}"]}}}}"#,
         lab.bin("devin")
     );
-    let refused = lab.decide_with(&request("build"), Some(&policy), Some(&mismatched), None);
-    assert_eq!(refused.outcome, Outcome::NoEligibleRoute);
+    // The same-name argv consistency assertion is recovery-only. Ordinary
+    // fixed helper selection still uses the exact named template.
+    let ordinary = lab.decide_with(&request("build"), Some(&policy), Some(&mismatched), None);
+    assert_eq!(ordinary.outcome, Outcome::Selected);
     assert!(
-        refused
+        !ordinary
             .reasons
             .contains(&"helpers-argv-mismatch".to_string())
     );
@@ -485,6 +489,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
             template: None,
             argv: None,
             auto: false,
+            allowance: None,
         },
     );
     let disabled_inputs = Inputs {
@@ -493,6 +498,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -508,6 +514,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -522,6 +529,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -1608,6 +1616,7 @@ fn hc_template_rejections_are_never_selected() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -3269,6 +3278,7 @@ fn decide_request_with_evidence(
         facts: None,
         remainder: Some(evidence),
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -3540,6 +3550,7 @@ fn fresh_unknown_effective_quota_is_denied_after_spend_evaluation() {
             facts: None,
             remainder: Some(&evidence),
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -3591,6 +3602,7 @@ fn fresh_non_default_profile_cannot_admit_default_template() {
             facts: None,
             remainder: Some(&evidence),
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -3928,4 +3940,21 @@ fn custom_home_requires_exact_approved_collection_context_and_profile() {
             candidate.allowance
         );
     }
+}
+
+#[test]
+fn direct_library_user_pin_ignores_same_name_recovery_helper_argv() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+    let devin = lab.bin("devin");
+    let helpers = format!(
+        r#"{{"build":{{"template":"devin-swe2-high","argv":["{}","--permission-mode","full-auto"]}}}}"#,
+        devin
+    );
+    let mut pinned = request("build");
+    pinned.pin = Some("devin-swe2-high".into());
+    let decision = lab.decide_with(&pinned, Some(&policy), Some(&helpers), None);
+    assert_eq!(decision.outcome, Outcome::Selected);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe2-high"));
 }

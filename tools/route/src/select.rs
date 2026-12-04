@@ -13,7 +13,7 @@ use crate::policy::{
     Facts, Fallback, Helpers, PaidSpend, Policy, Quota, QuotaUse, SavedResetCapability,
     SavedResetSpend, SpendAuthorization, SpendEnforcement, UnknownQuota,
 };
-use crate::remainder::{self, AllowanceAssessment, AllowanceStatus, EvidenceSet};
+use crate::remainder::{self, AllowanceAssessment, AllowanceStatus, EvidenceSet, PreciseInstant};
 use crate::template::{self, LaunchFacts, PermissionPosture};
 
 pub const DECISION_SCHEMA: &str = "sum-route-decision-v1";
@@ -47,6 +47,39 @@ pub struct Request {
     pub prefer_machine: Option<String>,
 }
 
+/// Recovery exclusions applied after inspected eligibility evidence is known but
+/// before ranking. They never create eligibility; they only remove candidates.
+#[derive(Debug, Clone, Default)]
+pub struct SelectionFilter {
+    pub rejected_templates: BTreeSet<String>,
+    pub pool_cooldowns: Vec<PoolCooldownFilter>,
+    /// Explicit authorized fallback subset. Absent means no subset restriction.
+    pub allowed_templates: Option<BTreeSet<String>>,
+    pub authority: Option<SelectionAuthority>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SelectionAuthority {
+    pub allowed_accounts: BTreeSet<String>,
+    pub allowed_permissions: BTreeSet<String>,
+    pub allowed_contexts: BTreeSet<String>,
+    pub paid_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolCooldownFilter {
+    pub pool_keys: BTreeSet<String>,
+    pub usable_timing: bool,
+    pub wait_until: Option<String>,
+    pub wait_instant: Option<PreciseInstant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixedLaunchKind {
+    Named,
+    ArgvOnly,
+}
+
 pub struct Inputs<'a> {
     pub policy: Option<(&'a Policy, String)>,
     pub helpers: Option<&'a Helpers>,
@@ -57,6 +90,8 @@ pub struct Inputs<'a> {
     /// Frozen pre-quota template inspections used for both live collection and
     /// final assessment when automatic selection collected or consumed evidence.
     pub prequota: Option<&'a PrequotaInspection>,
+    /// Frozen fixed-pin inspection captured before any live evidence collection.
+    pub fixed_launch: Option<&'a LaunchFacts>,
     pub templates_dir: &'a Path,
     /// Machine whose templates and executable search path were inspected.
     /// A named remote machine is never treated as locally verified.
@@ -216,6 +251,39 @@ fn default_eligibility() -> Eligibility {
 }
 
 impl Decision {
+    /// Empty refused decision used when recovery excludes a fixed pin before launch inspection.
+    pub fn new_for_recovery(request: &Request) -> Self {
+        Decision {
+            schema: DECISION_SCHEMA.to_string(),
+            role: request.role.clone(),
+            outcome: Outcome::NoEligibleRoute,
+            source: Source::None,
+            template: None,
+            requested_pin: request.pin.clone(),
+            argv_executable: None,
+            reasons: vec!["route-rejected-in-attempt-chain".into()],
+            observations: Vec::new(),
+            machine: request.machine.clone(),
+            project: request.project.clone(),
+            context: request.context.clone(),
+            require: request.require.clone(),
+            min_quality: request.min_quality,
+            task_id: request.task_id.clone(),
+            operation: request.operation.clone(),
+            technical_boundaries: request.technical_boundaries.clone(),
+            prefer_template: request.prefer_template.clone(),
+            prefer_machine: request.prefer_machine.clone(),
+            effective_require: request.require.clone(),
+            effective_min_quality: request.min_quality.unwrap_or(0),
+            argv_digest: None,
+            policy_revision: None,
+            facts_revision: None,
+            launch: None,
+            authorization: None,
+            candidates: Vec::new(),
+        }
+    }
+
     fn new(request: &Request, inputs: &Inputs, source: Source) -> Self {
         Decision {
             schema: DECISION_SCHEMA.to_string(),
@@ -264,6 +332,16 @@ fn machine_verified(request: &Request, inputs: &Inputs) -> bool {
 
 /// Selects a launch route for one role. Reads only the named inputs.
 pub fn decide(request: &Request, inputs: &Inputs) -> Decision {
+    decide_filtered(request, inputs, None)
+}
+
+/// Selects with additional pre-ranking exclusions while using the same
+/// inspection, authorization, policy, remainder, and ranking pipeline.
+pub fn decide_filtered(
+    request: &Request,
+    inputs: &Inputs,
+    recovery_filter: Option<&SelectionFilter>,
+) -> Decision {
     let mut effective = request.clone();
     if effective.machine.is_none() {
         effective.machine = inputs.inspected_machine.map(str::to_string);
@@ -275,7 +353,23 @@ pub fn decide(request: &Request, inputs: &Inputs) -> Decision {
         return decision.refuse(&["machine-unverified"]);
     }
     if let Some(pin) = &request.pin {
-        return pinned(request, inputs, Source::UserPin, pin, None);
+        let helper_argv = if recovery_filter.is_some() {
+            inputs
+                .helpers
+                .and_then(|helpers| helpers.get(&request.role))
+                .filter(|entry| entry.template.as_deref() == Some(pin.as_str()))
+                .and_then(|entry| entry.argv.as_deref())
+        } else {
+            None
+        };
+        return pinned(
+            request,
+            inputs,
+            Source::UserPin,
+            pin,
+            helper_argv,
+            recovery_filter,
+        );
     }
     if let Some(helpers) = inputs.helpers {
         let Some(entry) = helpers.get(&request.role) else {
@@ -287,18 +381,19 @@ pub fn decide(request: &Request, inputs: &Inputs) -> Decision {
                 inputs,
                 Source::HelpersPin,
                 name,
-                entry.argv.as_deref(),
+                recovery_filter.and(entry.argv.as_deref()),
+                recovery_filter,
             );
         }
         if let Some(argv) = &entry.argv {
-            return argv_pin(request, inputs, argv);
+            return argv_pin(request, inputs, argv, recovery_filter);
         }
         if !entry.auto {
             return Decision::new(request, inputs, Source::None)
                 .refuse(&["automatic-selection-disabled"]);
         }
     }
-    by_policy(request, inputs)
+    by_policy(request, inputs, recovery_filter)
 }
 
 /// Frozen template inspections and the pre-quota-approved live collection set.
@@ -310,7 +405,11 @@ pub struct PrequotaInspection {
 /// Inspect every policy template once and determine which approved candidates
 /// may collect live allowance evidence. Quota state is deliberately excluded;
 /// `fallback: none` never permits later preferences into the live set.
-pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaInspection> {
+pub fn inspect_prequota(
+    request: &Request,
+    inputs: &Inputs,
+    recovery_filter: Option<&SelectionFilter>,
+) -> Option<PrequotaInspection> {
     let mut effective = request.clone();
     if effective.machine.is_none() {
         effective.machine = inputs.inspected_machine.map(str::to_string);
@@ -380,7 +479,23 @@ pub fn inspect_prequota(request: &Request, inputs: &Inputs) -> Option<PrequotaIn
                 .and_then(|allowance| allowance.provider.as_deref())
                 .is_some_and(|provider| provider != facts.harness);
             let fallback_permitted = rule.fallback != crate::policy::Fallback::None || index == 0;
+            let recovery_excluded = recovery_filter.is_some_and(|filter| {
+                filter
+                    .allowed_templates
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(name))
+                    || filter.rejected_templates.contains(name)
+                    || filter.authority.as_ref().is_some_and(|authority| {
+                        (!authority.allowed_permissions.is_empty()
+                            && !authority.allowed_permissions.contains(&facts.permission))
+                            || (!authority.allowed_contexts.is_empty()
+                                && request.context.as_ref().is_none_or(|context| {
+                                    !authority.allowed_contexts.contains(context)
+                                }))
+                    })
+            });
             if fallback_permitted
+                && !recovery_excluded
                 && launch_problems(facts).is_empty()
                 && !permission_unverifiable(facts)
                 && approved_launch
@@ -548,7 +663,8 @@ pub fn fixed_live_collectible(
     {
         return false;
     }
-    let problems = fixed_template_problems(request, inputs, Source::HelpersPin, template, facts);
+    let problems =
+        fixed_template_problems(request, inputs, Source::HelpersPin, false, template, facts);
     if problems.iter().any(|reason| reason != "account-unverified") {
         return false;
     }
@@ -932,6 +1048,7 @@ fn fixed_template_problems(
     request: &Request,
     inputs: &Inputs,
     source: Source,
+    enforce_scoped_authority: bool,
     name: &str,
     facts: &LaunchFacts,
 ) -> Vec<String> {
@@ -946,7 +1063,7 @@ fn fixed_template_problems(
     if exact_revoked {
         problems.push("task-grant-revoked".into());
     }
-    if source != Source::HelpersPin {
+    if source != Source::HelpersPin && !enforce_scoped_authority {
         return problems;
     }
     let Some(candidate) = policy.templates.get(name) else {
@@ -997,6 +1114,7 @@ fn pinned(
     source: Source,
     name: &str,
     argv: Option<&[String]>,
+    recovery_filter: Option<&SelectionFilter>,
 ) -> Decision {
     let mut decision = Decision::new(request, inputs, source);
     decision.requested_pin = Some(name.to_string());
@@ -1004,25 +1122,29 @@ fn pinned(
         Source::UserPin => "user-pin",
         _ => "helpers-pin",
     };
-    let loaded = template::load(inputs.templates_dir, name).and_then(|t| {
-        template::inspect_with_cwd_and_enforcement(
-            &t,
-            request.launch_cwd.as_deref(),
-            !request.technical_boundaries.is_empty(),
-        )
-        .map(|f| (t, f))
-    });
-    let (tpl, facts) = match loaded {
-        Ok(found) => found,
-        Err(err) => return decision.refuse(&["pinned-template-unavailable", err.code()]),
+    let facts = match inputs
+        .fixed_launch
+        .filter(|facts| facts.template == name)
+        .cloned()
+    {
+        Some(facts) => facts,
+        None => match template::load(inputs.templates_dir, name).and_then(|t| {
+            template::inspect_with_cwd_and_enforcement(
+                &t,
+                request.launch_cwd.as_deref(),
+                !request.technical_boundaries.is_empty(),
+            )
+        }) {
+            Ok(facts) => facts,
+            Err(err) => return decision.refuse(&["pinned-template-unavailable", err.code()]),
+        },
     };
     observe_template(&mut decision, &facts);
     let mut problems = launch_problems(&facts);
-    if let Some(argv) = argv {
-        let command = template::split_command(&tpl.frontmatter["command"]).unwrap_or_default();
-        if command != argv {
-            problems.push("helpers-argv-mismatch".into());
-        }
+    if let Some(argv) = argv
+        && facts.command_argv != argv
+    {
+        problems.push("helpers-argv-mismatch".into());
     }
     for boundary in &request.technical_boundaries {
         if let Some(problem) = boundary_problem(&facts, boundary) {
@@ -1030,7 +1152,12 @@ fn pinned(
         }
     }
     problems.extend(fixed_template_problems(
-        request, inputs, source, name, &facts,
+        request,
+        inputs,
+        source,
+        recovery_filter.is_some(),
+        name,
+        &facts,
     ));
     problems.sort();
     problems.dedup();
@@ -1041,7 +1168,7 @@ fn pinned(
     {
         let grants = task_grants(policy, request);
         let fresh_account = fresh_remainder_account(inputs, &facts, candidate.allowance.as_ref());
-        let (grant, _) = task_grant_assessment(
+        let (grant, grant_reasons) = task_grant_assessment(
             &grants,
             name,
             candidate,
@@ -1049,11 +1176,30 @@ fn pinned(
             request,
             fresh_account.as_ref().map(|account| account.as_deref()),
         );
+        if recovery_filter.is_some() {
+            problems.extend(grant_reasons);
+            problems.sort();
+            problems.dedup();
+        }
         candidate_account = candidate.account_context.as_ref();
         matching_grant = grant;
     }
     decision.template = Some(name.to_string());
-    decision.authorization = Some(authorization(
+    problems.extend(fixed_authority_problems(
+        inputs,
+        request,
+        &facts,
+        recovery_filter,
+        FixedLaunchKind::Named,
+    ));
+    problems.extend(fixed_recovery_problems(
+        inputs,
+        &facts,
+        request,
+        recovery_filter,
+        FixedLaunchKind::Named,
+    ));
+    let authorization_record = authorization(
         match source {
             Source::UserPin => AuthorizationSource::UserPin,
             _ => AuthorizationSource::HelpersPin,
@@ -1063,7 +1209,25 @@ fn pinned(
         candidate_account,
         request,
         matching_grant,
-    ));
+    );
+    if recovery_filter.is_some() {
+        let allowance = fixed_allowance_assessment(inputs, &facts, request, FixedLaunchKind::Named);
+        decision.candidates.push(CandidateResult {
+            template: name.to_string(),
+            preference: 1,
+            eligible: problems.is_empty(),
+            eligibility: eligibility_state(
+                &problems,
+                facts.permission_posture == PermissionPosture::Unknown,
+            ),
+            authorization: Some(authorization_record.clone()),
+            quota: fixed_effective_quota(inputs, &facts.template, allowance.as_ref()),
+            allowance: allowance.clone(),
+            spend: fixed_spend_decision(inputs, &facts, allowance.as_ref(), FixedLaunchKind::Named),
+            reasons: problems.clone(),
+        });
+    }
+    decision.authorization = Some(authorization_record);
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-template-unavailable".into());
@@ -1075,7 +1239,12 @@ fn pinned(
     decision
 }
 
-fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
+fn argv_pin(
+    request: &Request,
+    inputs: &Inputs,
+    argv: &[String],
+    recovery_filter: Option<&SelectionFilter>,
+) -> Decision {
     let mut decision = Decision::new(request, inputs, Source::HelpersPin);
     let mut canonical = Vec::new();
     digest::append_length_prefixed(&mut canonical, b"sum-route-argv-v2");
@@ -1084,15 +1253,18 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
     }
     let revision = digest::bytes(&canonical);
     decision.argv_digest = Some(revision.clone());
-    let inspected = template::inspect_argv_with_cwd_and_enforcement(
-        "argv",
-        &revision,
-        &revision,
-        argv,
-        None,
-        request.launch_cwd.as_deref(),
-        !request.technical_boundaries.is_empty(),
-    );
+    let inspected = match inputs.fixed_launch {
+        Some(facts) => Ok(facts.clone()),
+        None => template::inspect_argv_with_cwd_and_enforcement(
+            "argv",
+            &revision,
+            &revision,
+            argv,
+            None,
+            request.launch_cwd.as_deref(),
+            !request.technical_boundaries.is_empty(),
+        ),
+    };
     let facts = match inspected {
         Ok(facts) => facts,
         Err(err) => return decision.refuse(&["pinned-argv-unavailable", err.code()]),
@@ -1102,6 +1274,28 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
         .observations
         .push(format!("argv@{}", digest::short(&facts.template_revision)));
     let mut problems = launch_problems(&facts);
+    problems.extend(fixed_authority_problems(
+        inputs,
+        request,
+        &facts,
+        recovery_filter,
+        FixedLaunchKind::ArgvOnly,
+    ));
+    problems.extend(fixed_recovery_problems(
+        inputs,
+        &facts,
+        request,
+        recovery_filter,
+        FixedLaunchKind::ArgvOnly,
+    ));
+    let authorization_record = authorization(
+        AuthorizationSource::HelpersPin,
+        inputs.policy.as_ref().map(|(_, rev)| rev.clone()),
+        &facts,
+        None,
+        request,
+        None,
+    );
     for boundary in &request.technical_boundaries {
         if let Some(problem) = boundary_problem(&facts, boundary) {
             problems.push(problem.into());
@@ -1114,14 +1308,28 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
     }
     problems.sort();
     problems.dedup();
-    decision.authorization = Some(authorization(
-        AuthorizationSource::HelpersPin,
-        inputs.policy.as_ref().map(|(_, rev)| rev.clone()),
-        &facts,
-        None,
-        request,
-        None,
-    ));
+    if recovery_filter.is_some() {
+        let allowance =
+            fixed_allowance_assessment(inputs, &facts, request, FixedLaunchKind::ArgvOnly);
+        decision.candidates.push(CandidateResult {
+            template: facts.template.clone(),
+            preference: 1,
+            eligible: problems.is_empty(),
+            eligibility: eligibility_state(
+                &problems,
+                facts.permission_posture == PermissionPosture::Unknown,
+            ),
+            authorization: Some(authorization_record.clone()),
+            quota: effective_quota_with_allowance(
+                crate::policy::Quota::Unknown,
+                allowance.as_ref(),
+            ),
+            allowance,
+            spend: None,
+            reasons: problems.clone(),
+        });
+    }
+    decision.authorization = Some(authorization_record);
     decision.launch = Some(facts);
     if !problems.is_empty() {
         decision.reasons.push("pinned-argv-unavailable".into());
@@ -1133,6 +1341,347 @@ fn argv_pin(request: &Request, inputs: &Inputs, argv: &[String]) -> Decision {
         .reasons
         .extend(["helpers-pin".into(), "argv".into()]);
     decision
+}
+
+fn effective_quota_with_allowance(
+    observed: Quota,
+    assessment: Option<&AllowanceAssessment>,
+) -> Quota {
+    let Some(assessment) = assessment else {
+        return observed;
+    };
+    match (assessment.status, assessment.value) {
+        _ if assessment.current_zero => Quota::Exhausted,
+        (
+            AllowanceStatus::Fresh
+            | AllowanceStatus::FreshHistoricalBinding
+            | AllowanceStatus::Partial,
+            remainder::AllowanceValue::Zero,
+        ) => Quota::Exhausted,
+        (
+            AllowanceStatus::Fresh
+            | AllowanceStatus::FreshHistoricalBinding
+            | AllowanceStatus::Partial,
+            remainder::AllowanceValue::Defined | remainder::AllowanceValue::Unlimited,
+        ) => Quota::Available,
+        _ => Quota::Unknown,
+    }
+}
+
+fn fixed_effective_quota(
+    inputs: &Inputs,
+    template: &str,
+    allowance: Option<&AllowanceAssessment>,
+) -> Quota {
+    let observed = inputs
+        .facts
+        .as_ref()
+        .and_then(|(facts, _)| facts.templates.get(template))
+        .map(|observed| observed.quota)
+        .unwrap_or(Quota::Unknown);
+    effective_quota_with_allowance(observed, allowance)
+}
+
+fn fixed_spend_decision(
+    inputs: &Inputs,
+    facts: &LaunchFacts,
+    allowance: Option<&AllowanceAssessment>,
+    launch_kind: FixedLaunchKind,
+) -> Option<SpendDecision> {
+    if launch_kind != FixedLaunchKind::Named {
+        return None;
+    }
+    let spend_policy = inputs
+        .policy
+        .as_ref()
+        .and_then(|(policy, _)| policy.templates.get(&facts.template))
+        .map(|candidate| candidate.spend.clone())
+        .unwrap_or_default();
+    let quota = fixed_effective_quota(inputs, &facts.template, allowance);
+    Some(spend_decision(
+        quota,
+        allowance,
+        spend_policy.prefer_included,
+        &spend_policy.paid,
+        &spend_policy.saved_reset,
+    ))
+}
+
+fn fixed_allowance_assessment<'a>(
+    inputs: &Inputs<'a>,
+    facts: &LaunchFacts,
+    request: &Request,
+    launch_kind: FixedLaunchKind,
+) -> Option<AllowanceAssessment> {
+    let evidence = inputs.remainder?;
+    let mut env_keys: Vec<String> = facts.env_keys.clone();
+    for (key, value) in &facts.env_overrides {
+        if value.is_none() && !env_keys.contains(key) {
+            env_keys.push(key.clone());
+        }
+    }
+    let profile = facts.credential_profile.as_deref();
+    let context = remainder::collection_context_id(
+        &facts.harness,
+        profile.unwrap_or("default"),
+        &facts.env_overrides,
+    );
+    let empty = remainder::EvidenceSet::default();
+    let evidence = if remainder::credential_paths_absolute(&facts.harness, &facts.env_overrides) {
+        evidence
+    } else {
+        &empty
+    };
+    let role = &request.role;
+    let allowance_policy = match launch_kind {
+        FixedLaunchKind::Named => inputs
+            .policy
+            .as_ref()
+            .and_then(|(policy, _)| policy.templates.get(&facts.template))
+            .and_then(|candidate| candidate.allowance.as_ref()),
+        FixedLaunchKind::ArgvOnly => inputs
+            .helpers
+            .and_then(|helpers| helpers.get(role))
+            .and_then(|entry| entry.allowance.as_ref()),
+    };
+    let mut require = request.require.clone();
+    if let Some((policy, _)) = inputs.policy.as_ref()
+        && let Some(rule) = policy.roles.get(role)
+    {
+        require.extend(rule.require.iter().cloned());
+    }
+    Some(remainder::assess_for_launch(
+        evidence,
+        &facts.harness,
+        allowance_policy,
+        role,
+        &require,
+        (&env_keys, profile, Some(context.as_str())),
+    ))
+}
+
+fn fixed_recovery_problems(
+    inputs: &Inputs,
+    facts: &LaunchFacts,
+    request: &Request,
+    filter: Option<&SelectionFilter>,
+    launch_kind: FixedLaunchKind,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(filter) = filter else {
+        return problems;
+    };
+    if launch_kind == FixedLaunchKind::Named
+        && let Some((policy, _)) = inputs.policy.as_ref()
+        && let Some(candidate) = policy.templates.get(&facts.template)
+    {
+        let approved = &candidate.approved;
+        if facts
+            .executable
+            .as_ref()
+            .is_some_and(|executable| *executable != approved.executable)
+        {
+            problems.push("executable-changed".into());
+        }
+        if facts.env_wrapper != approved.env_wrapper {
+            problems.push("env-wrapper-changed".into());
+        }
+        if facts.permission != approved.permission {
+            problems.push("permission-changed".into());
+        }
+        if approved.launch_digest != facts.launch_digest
+            && !problems
+                .iter()
+                .any(|reason| reason == "executable-changed" || reason == "permission-changed")
+        {
+            problems.push("launch-changed".into());
+        }
+        if let Some(rule) = policy.roles.get(&request.role) {
+            let floor = rule.min_quality.max(request.min_quality.unwrap_or(0));
+            if candidate.quality < floor {
+                problems.push("below-quality-floor".into());
+            }
+            for required in rule.require.iter().chain(&request.require) {
+                if !candidate.capabilities.contains(required) {
+                    problems.push(format!("capability-missing:{required}"));
+                }
+            }
+        }
+        problems.extend(restricted(&candidate.machines, &request.machine, "machine"));
+        problems.extend(restricted(&candidate.projects, &request.project, "project"));
+        problems.extend(restricted(&candidate.contexts, &request.context, "context"));
+        if let Some(limit) = candidate.max_concurrent {
+            let observed = inputs
+                .facts
+                .as_ref()
+                .and_then(|(observed_facts, _)| observed_facts.templates.get(&facts.template))
+                .cloned()
+                .unwrap_or_default();
+            match observed.active {
+                _ if limit == 0 => problems.push("concurrency-full".into()),
+                Some(active) if active >= limit => problems.push("concurrency-full".into()),
+                None => problems.push("concurrency-unknown".into()),
+                _ => {}
+            }
+        }
+    }
+    let configured_provider = match launch_kind {
+        FixedLaunchKind::Named => inputs
+            .policy
+            .as_ref()
+            .and_then(|(policy, _)| policy.templates.get(&facts.template))
+            .and_then(|candidate| candidate.allowance.as_ref()),
+        FixedLaunchKind::ArgvOnly => inputs
+            .helpers
+            .and_then(|helpers| helpers.get(&request.role))
+            .and_then(|entry| entry.allowance.as_ref()),
+    }
+    .and_then(|allowance| allowance.provider.as_deref());
+    if configured_provider.is_some_and(|provider| provider != facts.harness) {
+        problems.push("allowance-provider-foreign".into());
+    }
+    let fixed_allowance = fixed_allowance_assessment(inputs, facts, request, launch_kind);
+    let pools: BTreeSet<&str> = fixed_allowance
+        .as_ref()
+        .map(|assessment| {
+            assessment
+                .pool_keys
+                .iter()
+                .map(String::as_str)
+                .chain(assessment.pool_key.as_deref())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut untimed_shared_cooldown = false;
+    let mut timed_shared_cooldown = false;
+    for cooldown in &filter.pool_cooldowns {
+        let shared = cooldown
+            .pool_keys
+            .iter()
+            .any(|key| pools.contains(key.as_str()));
+        untimed_shared_cooldown |= shared && !cooldown.usable_timing;
+        timed_shared_cooldown |= shared && cooldown.wait_until.is_some();
+    }
+    if untimed_shared_cooldown {
+        problems.push("shared-pool-exhausted-no-reset".into());
+    }
+    if timed_shared_cooldown {
+        problems.push("route-backoff-or-reset-pending".into());
+    }
+    if launch_kind == FixedLaunchKind::ArgvOnly
+        && let Some(assessment) = fixed_allowance.as_ref()
+    {
+        if assessment.reserve_blocked {
+            problems.push("allowance-reserve-blocked".into());
+        }
+        if assessment.current_zero
+            || matches!(
+                (assessment.status, assessment.value),
+                (
+                    crate::remainder::AllowanceStatus::Fresh
+                        | crate::remainder::AllowanceStatus::FreshHistoricalBinding
+                        | crate::remainder::AllowanceStatus::Partial,
+                    crate::remainder::AllowanceValue::Zero
+                )
+            )
+        {
+            problems.push("allowance-zero".into());
+        }
+    }
+    if let Some(spend) = fixed_spend_decision(inputs, facts, fixed_allowance.as_ref(), launch_kind)
+    {
+        if spend.route == SpendRoute::SavedReset {
+            problems.push("saved-reset-redemption-pending".into());
+        }
+        if spend.route == SpendRoute::Paid
+            && filter
+                .authority
+                .as_ref()
+                .is_some_and(|authority| !authority.paid_allowed)
+        {
+            problems.push("paid-route-not-within-standing-authorization".into());
+        }
+        if spend.route == SpendRoute::None {
+            if let Some(assessment) = fixed_allowance.as_ref() {
+                if assessment.reserve_blocked {
+                    problems.push("allowance-reserve-blocked".into());
+                }
+                if assessment.current_zero
+                    || matches!(
+                        (assessment.status, assessment.value),
+                        (
+                            crate::remainder::AllowanceStatus::Fresh
+                                | crate::remainder::AllowanceStatus::FreshHistoricalBinding
+                                | crate::remainder::AllowanceStatus::Partial,
+                            crate::remainder::AllowanceValue::Zero
+                        )
+                    )
+                {
+                    problems.push("allowance-zero".into());
+                }
+            }
+            if fixed_effective_quota(inputs, &facts.template, fixed_allowance.as_ref())
+                == crate::policy::Quota::Exhausted
+                && !problems.iter().any(|reason| reason == "allowance-zero")
+            {
+                problems.push("quota-exhausted".into());
+            }
+        }
+    }
+    problems
+}
+
+fn fixed_authority_problems(
+    inputs: &Inputs,
+    request: &Request,
+    facts: &LaunchFacts,
+    filter: Option<&SelectionFilter>,
+    launch_kind: FixedLaunchKind,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let Some(authority) = filter.and_then(|filter| filter.authority.as_ref()) else {
+        return problems;
+    };
+    if !authority.allowed_permissions.is_empty()
+        && !authority.allowed_permissions.contains(&facts.permission)
+    {
+        problems.push("permission-profile-changed".into());
+    }
+    if !authority.allowed_contexts.is_empty() {
+        match &request.context {
+            Some(context) if authority.allowed_contexts.contains(context) => {}
+            Some(_) => problems.push("context-changed".into()),
+            None => problems.push("context-unknown".into()),
+        }
+    }
+    if !authority.allowed_accounts.is_empty() {
+        match fixed_allowance_assessment(inputs, facts, request, launch_kind) {
+            Some(assessment)
+                if assessment
+                    .account_identity
+                    .as_ref()
+                    .is_some_and(|account| authority.allowed_accounts.contains(account))
+                    && assessment.account_binding == "verified"
+                    && matches!(
+                        assessment.status,
+                        crate::remainder::AllowanceStatus::Fresh
+                            | crate::remainder::AllowanceStatus::Partial
+                    ) => {}
+            Some(assessment)
+                if assessment
+                    .account_identity
+                    .as_ref()
+                    .is_some_and(|account| authority.allowed_accounts.contains(account)) =>
+            {
+                problems.push("account-identity-not-fresh-verified".into());
+            }
+            Some(assessment) if assessment.account_identity.is_some() => {
+                problems.push("account-identity-changed".into());
+            }
+            _ => problems.push("account-identity-unknown".into()),
+        }
+    }
+    problems
 }
 
 /// Problems that make a template unusable regardless of policy.
@@ -1160,7 +1709,11 @@ fn restricted(
     }
 }
 
-fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
+fn by_policy(
+    request: &Request,
+    inputs: &Inputs,
+    recovery_filter: Option<&SelectionFilter>,
+) -> Decision {
     let mut decision = Decision::new(request, inputs, Source::Policy);
     let Some((policy, revision)) = &inputs.policy else {
         return decision.refuse(&["policy-absent"]);
@@ -1470,6 +2023,85 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
         }
         if matches!(spend_route, SpendRoute::SavedReset) {
             reasons.push("saved-reset-redemption-pending".into());
+        }
+        if let Some(filter) = recovery_filter {
+            if let Some(allowed) = &filter.allowed_templates
+                && !allowed.contains(name)
+            {
+                reasons.push("not-authorized-pin-or-explicit-pin-fallback".into());
+            }
+            if let Some(authority) = &filter.authority {
+                if !authority.allowed_permissions.is_empty() {
+                    match launch.as_ref().ok().map(|facts| &facts.permission) {
+                        Some(permission) if authority.allowed_permissions.contains(permission) => {}
+                        Some(_) => reasons.push("permission-profile-changed".into()),
+                        None => reasons.push("permission-profile-unknown".into()),
+                    }
+                }
+                if !authority.allowed_contexts.is_empty() {
+                    match &request.context {
+                        Some(context) if authority.allowed_contexts.contains(context) => {}
+                        Some(_) => reasons.push("context-changed".into()),
+                        None => reasons.push("context-unknown".into()),
+                    }
+                }
+                if !authority.allowed_accounts.is_empty() {
+                    match allowance_assessment.as_ref() {
+                        Some(assessment)
+                            if assessment.account_identity.as_ref().is_some_and(|account| {
+                                authority.allowed_accounts.contains(account)
+                            }) && assessment.account_binding == "verified"
+                                && matches!(
+                                    assessment.status,
+                                    AllowanceStatus::Fresh | AllowanceStatus::Partial
+                                ) => {}
+                        Some(assessment)
+                            if assessment.account_identity.as_ref().is_some_and(|account| {
+                                authority.allowed_accounts.contains(account)
+                            }) =>
+                        {
+                            reasons.push("account-identity-not-fresh-verified".into());
+                        }
+                        Some(assessment) if assessment.account_identity.is_some() => {
+                            reasons.push("account-identity-changed".into());
+                        }
+                        _ => reasons.push("account-identity-unknown".into()),
+                    }
+                }
+                if !authority.paid_allowed && spend_route == SpendRoute::Paid {
+                    reasons.push("paid-route-not-within-standing-authorization".into());
+                }
+            }
+            if filter.rejected_templates.contains(name) {
+                reasons.push("route-rejected-in-attempt-chain".into());
+            }
+            let candidate_pools: BTreeSet<&str> = allowance_assessment
+                .as_ref()
+                .map(|assessment| {
+                    assessment
+                        .pool_keys
+                        .iter()
+                        .map(String::as_str)
+                        .chain(assessment.pool_key.as_deref())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut untimed_shared_cooldown = false;
+            let mut timed_shared_cooldown = false;
+            for cooldown in &filter.pool_cooldowns {
+                let shared = cooldown
+                    .pool_keys
+                    .iter()
+                    .any(|key| candidate_pools.contains(key.as_str()));
+                untimed_shared_cooldown |= shared && !cooldown.usable_timing;
+                timed_shared_cooldown |= shared && cooldown.wait_until.is_some();
+            }
+            if untimed_shared_cooldown {
+                reasons.push("shared-pool-exhausted-no-reset".into());
+            }
+            if timed_shared_cooldown {
+                reasons.push("route-backoff-or-reset-pending".into());
+            }
         }
         if let Some(reference) = &observed.reference {
             decision

@@ -63,6 +63,10 @@ pub struct LaunchFacts {
     /// This is operational routing context and is not serialized into decisions.
     #[serde(skip)]
     pub credential_profile: Option<String>,
+    /// Exact frozen argv after template parsing. It is operational inspection
+    /// state and is never serialized into decisions.
+    #[serde(skip)]
+    pub command_argv: Vec<String>,
     /// Canonical permission flags requested by the argv, or `inherited` when none are present.
     pub permission: String,
     /// Canonical effective permission settings after supported inherited-settings inspection.
@@ -502,6 +506,7 @@ pub fn inspect_argv_with_cwd_and_enforcement(
         harness,
         env_keys: analyzed.env_keys,
         env_overrides,
+        command_argv: argv.to_vec(),
         submit,
     })
 }

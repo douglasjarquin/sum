@@ -27,12 +27,18 @@ There is no service, startup hook, reset, or task-store migration to undo.
 1. A current explicit user choice wins and is never substituted.
    A named template is passed as `--pin TEMPLATE`; a constraint on harness, account, model, or permission mode without a template name needs an inspected matching pin or the manual launch path because the selector request cannot express it.
 2. A fixed legacy `helpers.json` entry (`template`, `argv`, or both) stays a pin.
+   An argv-only entry may carry an optional `allowance` object using the same schema and validation as a policy template allowance; `allowance` is invalid on `auto` entries and named-template entries.
 3. A `helpers.json` entry of `{"auto": true}`, or a Work launch with no helpers file, uses the standing policy only when no explicit user constraint applies.
 
-A pin is still inspected: a missing template, missing executable, a Codex command without `--no-daemon`, or a template that no longer matches its `helpers.json` argv refuses the launch instead of falling back.
-An explicit current-turn `--pin` ignores missing or malformed lower-priority automatic policy or facts input because that input is not used to choose the pinned launch.
-A routing-enabled fixed `helpers.json` entry is different: when an enrolled `--policy` is supplied, unreadable or malformed policy fails closed with invalid input so scoped restrictions and revocations cannot be silently dropped.
-When valid policy evidence is present, a persistent fixed helper still honors applicable current-task restrictions: exact revoked grants, operation and machine/project/context restrictions, and explicit technical boundaries refuse rather than widening the persistent default.
+A pin is still inspected: a missing template, missing executable, a Codex command without `--no-daemon`, or a template that no longer matches its same-name `helpers.json` argv refuses the launch instead of falling back.
+Ordinary explicit user selection keeps explicit-pin precedence over lower-precedence helper data.
+Because the lower-precedence policy is not used for those ordinary launches, a malformed automatic policy or facts file does not disable a valid ordinary explicit pin.
+Recovery determines the authoritative launch pin with the same precedence: when `--pin` is present it is authoritative and `--helpers` is ignored completely, while helper data is consulted only when no explicit pin was supplied.
+Pinned recovery is stricter than ordinary explicit selection because recovery is consuming frozen task authority rather than making a fresh operator choice.
+When an enrolled `--policy` is supplied to recovery, unreadable or malformed policy is invalid input for every pinned recovery path.
+Valid policy evidence constrains explicit `--pin` recovery and non-helper recovery-input pins just as it constrains a helpers-only fixed pin: exact task grants, operation scope, launch-bound account attestation, expiry, effective permission posture, inherited Codex configuration digests, machine/project/context restrictions, and explicit technical boundaries fail closed rather than being dropped.
+A routing-enabled fixed `helpers.json` entry has the same policy fail-closed rule so scoped restrictions and revocations cannot be silently dropped.
+When valid policy evidence is present, a persistent fixed helper still honors applicable current-task restrictions: exact revoked grants, operation and machine/project/context restrictions, effective permission posture, and explicit technical boundaries refuse rather than widening the persistent default.
 The routing-disabled fixed path, with no enrolled policy and `--helpers` only, keeps its existing behavior unchanged.
 A factory role absent from `helpers.json` remains `role-not-configured`, as before.
 Malformed `helpers.json` document structure rejects the input before selection, but semantic validation is role-local: an invalid sibling role does not block a valid requested role, while an invalid requested role still exits 2.
@@ -120,6 +126,7 @@ Each `templates` key names an existing HC template; the role's `preference` list
 `machines`, `projects`, and `contexts` restrict eligibility when present; a candidate with a restriction is ineligible when the request omits that value.
 The selector inspects only the machine where it runs.
 Pass the exact local hostname as `--machine`; omit it only for a local launch, in which case the helper resolves and records the inspected hostname.
+That effective machine is resolved once and shared by fixed or automatic live-evidence collection and final selection.
 Any other machine name returns `machine-unverified` because local template and executable facts must never stand in for an uninspected remote machine.
 If no local hostname can be established, selection also returns `machine-unverified`.
 `fallback` is `next` (any later eligible preference) or `none` (only the first preference).
@@ -236,6 +243,7 @@ A flat object merely calling itself v2, an unknown schema version, duplicate JSO
 Go's `null` slice forms for observations, windows, failures, metadata, and diagnostics are accepted as empty lists.
 
 `--remainder-live codex|grok|devin` invokes bounded one-shot `remainder --provider PROVIDER --profile PROFILE --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocesses for each repetition.
+Automatic selection collects only from frozen pre-quota-approved launch contexts; fixed recovery selection collects from the exact inspected fixed launch context when its harness matches the requested provider.
 For Codex, `PROFILE` is always Remainder's `default` collection profile; a Codex CLI `--profile NAME` remains a Codex configuration profile for permission inspection, launch digests, and exact grant matching, but is never forwarded as Remainder's collection profile.
 Unlike file/offline selection, this live mode may refresh Remainder’s own cache under Remainder’s cache contract.
 Collection contexts come only from one frozen approved template inspection set that passes approval, machine, role, capability, quality, and other non-quota eligibility checks.
@@ -298,8 +306,135 @@ Eligibility-preserving caller hints still apply before configured preference ord
 
 `quota` is `available`, `low`, `exhausted`, or `unknown`; a missing file, template, or field is unknown.
 `active` counts live assignments against `max_concurrent`; a zero limit is always full, and a positive limit with unknown occupancy is ineligible as `concurrency-unknown` rather than silently unlimited.
+Recovery-filtered fixed named pins apply the same concurrency verdict before live allowance collection and again in final eligibility.
 `ref` is an opaque, non-secret observation reference echoed in the result.
 Remainder evidence, when explicitly supplied, supersedes these coarse quota labels for allowance ranking while `active` still supplies local occupancy facts.
+
+## Worker recovery evaluation
+
+`sum-route recover --input FILE` evaluates one frozen recovery record and prints a typed JSON decision.
+Use `--input -` to read the record from standard input.
+`FILE` must be a regular file opened read-only with nonblocking and no-controlling-terminal flags.
+FIFOs, sockets, devices, and directories are invalid input rather than blocking reads.
+Regular-file and standard-input records are limited to 1 MiB.
+
+Replacement selection uses the same inspected selector pipeline as `select`.
+Pass the ordinary selection inputs with `--role`, `--policy`, `--helpers`, `--facts`, `--remainder-file`, `--remainder-live`, `--remainder-bin`, `--pin`, `--prefer-template`, `--prefer-machine`, `--machine`, `--project`, `--context`, `--task-id`, `--operation`, `--launch-cwd`, repeatable `--account-evidence`, repeatable `--require-technical-boundary`, `--require`, `--min-quality`, and `--templates-dir`.
+When the recovery input names a `task_id` and the flag is omitted, recovery uses that identity for exact grant matching rather than widening the replacement to an unscoped launch.
+A caller-supplied `--task-id` that differs from a non-empty frozen input `task_id` is invalid input rather than a split between grant identity and reservation identity.
+Recovery adds rejected-route and demonstrated shared-pool cooldown exclusions before ranking inside that selector.
+It never treats self-attested route eligibility, template existence, executable identity, permission posture, quota, account binding, or paid authorization as proof.
+A successful decision embeds the complete real `select` record in `launch_decision`, including its policy revision, template revision, launch digest, executable facts, candidate reasons, allowance assessment, and spend decision.
+For a fixed pin that collects live allowance evidence, the fixed launch is inspected once before collection and that frozen inspection is the launch identity used by the final decision.
+A fixed launch already permanently ineligible because of executable, wrapper, argv, digest, static policy, or foreign allowance-provider evidence never reaches live collection.
+A fixed argv-only helper pin remains argv-only.
+Its optional helper-entry `allowance` is the only allowance policy applied to that launch; recovery never consults a same-named policy template or Remainder pace telemetry as authorization for it.
+Recovery never invents a template name for it, and fallback from any pin is limited to templates explicitly listed in the recovery record's `pin.authorized_fallbacks`.
+
+With `--coordination-dir`, recovery uses a strictly read-only admission-store lookup and replaces self-attested reservation states only when reservation, assignment, role, template, and available task identity match.
+When an attempt carries any reservation identity, omitting `--coordination-dir` cannot produce `release-allowed`; even a JSON-only `released` claim is unverified and requires reconciliation.
+A missing or uninitialized store is reported without creating the coordination directory, `reservations/`, or `lock`.
+The command otherwise remains read-only: it does not inspect terminals, read provider credentials, launch a replacement, write checkpoints, or mutate reservation files.
+A launcher applies any resulting reservation transition through the explicit `release` or `reconcile` subcommand after performing the reconciliation required by [Resume](../skills/sum-resume/SKILL.md).
+This separation keeps reservation mutation explicit and auditable while making route fallback deterministic.
+
+Exit status is 0 for `select`, 3 for `wait`, 4 for `blocked`, 5 for `reconcile-required`, and 2 for malformed input or an invalid recovery schema.
+
+The input schema is `sum-route-recovery-input-v1`.
+Unknown extension fields are accepted only as opaque data and never change classification or eligibility.
+The required top-level fields are `schema`, `role`, positive `max_attempts`, RFC 3339 `evaluated_at`, and the required `attempts` array.
+Omitting `attempts` is malformed input.
+Legacy flattened `routes` may be supplied to the pure evaluator, but they are not selection evidence for the real recovery command.
+`authority` records the standing authorized redacted account identities in `allowed_accounts`, permission profiles, contexts, and `paid_authorization` copied from the current approved routing decision and explicit operator constraints.
+`pin` records an explicit user pin or fixed `helpers.json` launch choice plus any fallback templates that pin explicitly authorizes.
+An argv-only fixed helper omits `pin.template`.
+
+Each attempt carries a stable nonempty `assignment_id`, template or fixed-launch label, optional typed `launch_kind`, typed outcome, typed `evidence_source`, optional structured native launch receipt, observed time, known pool keys, reset/retry evidence, optional admission reservation identity/state, writer/checkpoint/external-action facts, and candidate head.
+`launch_kind` is `named` or `argv-only`; legacy records that use the fixed-launch label `argv` without the field are treated as argv-only, while a real named template called `argv` must carry `launch_kind: "named"`.
+`launch_receipt.started` and `launch_receipt.first_message_sent` are `true`, `false`, or `"unknown"`.
+Every dispatchable post-launch outcome requires coherent native delivery evidence and its outcome-specific typed evidence source.
+`worktree_changes` is `confirmed-none`, `partial-work`, or `unknown`; it never conflates confirmed absence, partial changes, and uninspected state.
+A `reservation_id` and `reservation_state` must appear together.
+Empty pool keys, invalid timestamps, invalid commit-shaped candidate heads, missing assignment identities, and contradictory live admission observations are invalid or require reconciliation.
+Null selected identity means unknown; recovery never invents account, context, pool, or permission identity.
+
+A minimal typed pre-launch attempt has this shape:
+
+```json
+{
+  "assignment_id": "assignment-1",
+  "template": "first",
+  "outcome": "definitive-pre-launch-failure",
+  "evidence_source": "native-launch-error",
+  "observed_at": "2026-12-03T01:59:00Z",
+  "launch_receipt": {"started": false, "first_message_sent": false},
+  "worktree_changes": "confirmed-none"
+}
+```
+
+The typed outcomes are:
+
+| Outcome | Meaning |
+| --- | --- |
+| `definitive-pre-launch-failure` | Native launch evidence proves the worker never started, with no partial work or first message |
+| `confirmed-native-quota-refusal` | Documented native/provider evidence refused the specific route for quota after dispatch |
+| `unavailable-meter` | A meter cannot be read and is neither quota nor authentication evidence |
+| `auth-or-trust-problem` | Authentication or a trust gate requires operator resolution |
+| `ambiguous-launch` | Launch, reservation, or first-message state is uncertain and must be reconciled |
+| `settled-worker-failure` | The worker ran and is confirmed settled with no remaining writer |
+
+Outcome labels never override contradictory native evidence.
+A dispatchable outcome with `first_message_sent: false`, missing launch delivery evidence without completed settlement reconciliation, a non-native quota evidence source, or a pre-launch label contradicted by startup or worktree evidence is `reconcile-required` rather than a replacement trigger.
+Repeated rows for one `assignment_id` are sorted by parsed UTC `observed_at` before they fold into one attempt for the finite retry budget, and that same chronological contract orders cross-assignment partial-work and unresolved-state checks regardless of input array order.
+Equal or omitted observation times are ordered by deterministic typed attempt content rather than caller array position.
+Template, launch kind, and reservation identity remain immutable within one assignment.
+No possibly-live earlier attempt, unknown worktree state, classification contradiction, or unproven delivery/writer state may be hidden by a later row without an explicit matching verified reconciliation receipt.
+Duplicate-observation equality uses material typed state only; unknown extension data on an attempt or nested receipt neither makes duplicates distinct nor reconciles a difference.
+A reconciliation receipt carries typed `assignment_id`, `disposition`, `prior_outcome`, and `prior_observed_at` fields.
+Only `verified`, `verified-resolved`, `resolved`, or `reconciled` dispositions can reconcile history, and the prior outcome plus parsed UTC observation instant must match the exact older observation.
+A receipt clears exactly one matching observation; materially distinct intervening unresolved observations for the same assignment remain open and require reconciliation.
+When two materially distinct unresolved observations anywhere in the complete attempt history share the targeted outcome and parsed observation instant, every receipt targeting that key is ambiguous, clears nothing, and remains `reconcile-required`.
+Open unresolved observations and ambiguous receipt targets take precedence over generic unavailable-meter and authentication-or-trust blockers.
+Replaying an identical receipt after it already cleared its target is a strict no-op and never clears another observation.
+Receipt-shaped keys left in unknown extension data have no effect.
+
+The output schema is `sum-route-recovery-decision-v1`.
+Its `action` is `select`, `wait`, `blocked`, or `reconcile-required`.
+`reservation_action` is `release-allowed` only for a confirmed unused pre-launch reservation, `reconcile-required` when admission evidence is unresolved, or `none`.
+That release recommendation is evaluated independently of retry-budget exhaustion, while the replacement launch remains blocked when the budget is exhausted.
+A `select` decision names the selected template when one exists and copies identity provenance available from the embedded real launch decision.
+`replacement_reason`, `preserved_candidate_head`, checkpoint/external-action flags, blockers, and exclusion reasons provide fallback provenance.
+`reconciliation_reservations` is a typed array of `{assignment_id, reservation_id}` entries for reconciled assignments whose exact reservation reference requires admission reconciliation.
+Store verification preserves the exact reference that failed verification or remains unsettled rather than substituting another reservation observed for the same assignment.
+A reservation already verified `released` through the admission store is omitted from those fields when reconciliation is required only for writer, launch, worktree, or external-action evidence.
+The scalar `reservation_id` is populated only when one exact reservation remains in `reconciliation_reservations`; it is null when absent or ambiguous across multiple assignments or reservations.
+`permission_boundary` states whether the replacement stayed inside the recorded account, permission profile, context, pin, and standing paid authorization; merge and deployment authority are never expanded.
+
+Retries are finite because `max_attempts` counts distinct launch assignments in one attempt chain.
+Every route rejected by a definitive pre-launch failure, confirmed quota refusal, or settled worker failure is excluded for the rest of that chain, so recovery cannot cycle back to it.
+A confirmed quota refusal with known pool keys also cooldowns untried automatic or fixed routes sharing those demonstrated keys only when a `reset_at` or `retry_at` strictly after the observed refusal establishes clearing or future backoff.
+Only coherent native-confirmed quota evidence creates that cooldown, and the immutable attempt chain retains that cooldown even when a later same-assignment row folds over it for outcome accounting.
+A non-native or delivery-contradicted quota label imposes no shared-pool exclusion.
+A reset/retry timestamp earlier than or equal to the refusal establishes nothing.
+A demonstrated shared pool with no usable post-refusal timing blocks same-pool replacements as `shared-pool-exhausted-no-reset` for the chain.
+Without pool keys the failure excludes only the demonstrated route and never fabricates shared-pool exhaustion.
+Cooldown evidence is evaluated in canonical attempt order, independent of input array order.
+Reset and retry deadlines are emitted in canonical UTC RFC 3339 form, equal parsed instants have deterministic tie-breaking, and repeated cooldown reasons are deduplicated.
+Timestamps are valid only when their normalized UTC instant remains representable with a four-digit year from `0000` through `9999`.
+For each otherwise authorized timed candidate, recovery first takes the latest applicable future cooldown on that candidate and then chooses the earliest of those per-candidate unblock times as the outer `wait_until`; `wait_candidates` records the supporting template, unblock time, and only the candidate pool keys intersecting active timed cooldowns.
+Elapsed time alone never settles an ambiguous launch, a reservation, a checkpoint, a worker, or an externally visible action.
+
+A pin can recover only to the pin itself or to templates named in its explicit `authorized_fallbacks` list.
+Recovery enforces the authority exactly when standing account bindings, permission profiles, or contexts are present: a replacement outside that authorized set, or one with unknown identity, is ineligible.
+Account freshness is an independent affirmative axis: complete or partial evidence with unknown freshness, historical binding, stale evidence, or a mismatched account never proves the account boundary.
+A `paid` spend route is eligible only when `paid_authorization` is `standing`.
+Recovery never authorizes a different account, a more permissive permission profile, a paid route, a merge, or a deployment merely because quota was refused.
+
+Before replacing a post-launch attempt with partial work, the input must prove that the old writer is settled, a valid candidate head is recorded, a durable checkpoint reference is saved, and externally visible actions are rechecked.
+Missing any one of those facts is `reconcile-required`, never a selection.
+Post-launch replacement without partial work still requires settled-writer and external-action reconciliation evidence.
+When a reservation is still live or uncertain after any post-launch outcome, recovery requires explicit admission reconciliation/release before replacement rather than bypassing the one-writer checkout invariant.
+An earlier non-latest reservation left in `reserved`, `active`, or `uncertain` state requires reconciliation for that exact assignment even when the newest independent attempt is a clean pre-launch failure.
 
 ## Local admission reservations
 
@@ -308,7 +443,8 @@ Automatic launchers may coordinate concurrent admissions with the reservation su
 ```sh
 sum-route reserve --coordination-dir "$PRIVATE/reservations" --task-id TASK --assignment-id ATTEMPT --role build --template TEMPLATE --pool-key POOL [--pool-key POOL ...] --policy-revision REV --template-revision REV --total-limit 4 --repository owner/repo --repository-limit 1 --pool-limit 1 --checkout "$WORKTREE" --checkout-limit 1
 sum-route commit --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --policy-revision REV --template-revision REV
-sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV
+sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --expect-state reserved --expect-assignment-id ATTEMPT --expect-role build --expect-template TEMPLATE [--expect-task-id TASK]
+sum-route release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --expect-state released
 sum-route reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence live|settled|failed|uncertain
 sum-route reservations --coordination-dir "$PRIVATE/reservations"
 ```
@@ -328,7 +464,10 @@ Before calling `commit`, the operator or coordinator independently re-reads the 
 `commit` rechecks those persisted limits and both freshly supplied revisions before marking a reserved or uncertain attempt active.
 Supplying a different non-omitted limit at commit is a mismatch error; omitting limit flags at commit never weakens the stored policy.
 If that recheck fails, leave the reservation counted and reconcile or release it only from explicit evidence after inspecting policy/template input provenance.
-`release` is for a definitive failed launch or settled attempt.
+`release` requires `--expect-state` and atomically compares that exact state under the admission lock before writing.
+It is for a confirmed unused reserved launch or an idempotent already-released record.
+It never directly releases active or uncertain work; reconcile that work first from explicit evidence.
+When recovery returns `release-allowed`, the caller still invokes this subcommand explicitly for the exact confirmed unused reservation before reserving a replacement.
 `reconcile uncertain` keeps possibly-live work counted; elapsed time alone never expires a reservation.
 All five subcommands print JSON on success, use exit 0 for success and exit 2 for input/store/admission failure, reject unknown flags and positional arguments, and reject non-finite or negative estimates.
 
@@ -396,6 +535,7 @@ Compound Engineering work-engine and cross-model defaults stay off, as declared 
 
 ## Qualification
 
-Fixture tests in `tools/route/tests/` prove policy, allowance-evidence, and reservation behavior only.
+Fixture tests in `tools/route/tests/` prove policy, allowance-evidence, reservation, and recovery-policy behavior only.
 Live Remainder qualification is separate; see [issue 398 evidence](verification/issue-398.md).
+Worker recovery proof is deterministic fixture/admission proof only; see [issue 400 evidence](verification/issue-400.md).
 Each harness claimed as supported still needs an actual native launch recorded under [issue 397 evidence](verification/issue-397.md).
