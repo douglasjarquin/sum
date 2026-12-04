@@ -16,6 +16,7 @@ The coordinator reconciles durable task notes and performs a bounded pass.
 Builders, reviewers, and repair workers run in separate native assignments under [Work](../sum-work/SKILL.md).
 Read the operator's [private helper settings](references/operations.md#helper-launch) for each role before dispatch.
 The coordinator does not build, investigate failures, or wait for tests or CI in its own turn.
+It remains available for user and native messages while assignments run rather than blocking itself on helper output or CI.
 
 ## Operator catch-up and status
 
@@ -33,16 +34,16 @@ Decision clearing remains optional and follows Resume's one-at-a-time procedure 
    Read current GitHub, Git and HC evidence for existing claims.
    Resolve uncertainty using [Resume](../sum-resume/SKILL.md) before repeating any effect.
 2. Reconcile every outstanding assignment and account for its lane.
-   Refresh review, checks, and published evidence for every tracked open PR, including PRs whose board items are hidden or archived.
+   Reconcile terminal events for registered PRs, then refresh review, checks, and published evidence for every tracked open PR, including PRs whose board items are hidden or archived.
    Evaluate dated decision deferrals in enrolled task notes using [the decision-deferral contract](../../docs/decision-deferrals.md), surface eligible unresolved questions in the ordinary pass, suppress only confirmed duplicate presentation of the same occurrence, and treat a due `pending` row with current-occurrence `presented` or unresolved `uncertain` evidence as reconciliation rather than a fresh reminder.
    For each eligible question with no such current-occurrence evidence, record an occurrence-keyed `uncertain` attempt and evidence locator before surfacing it, with the locator unique to that attempt within the occurrence (for example an attempt fragment in a shared transcript), upgrade that occurrence to `presented` only after confirmed output, settle conclusive non-visibility as occurrence-qualified `absent` evidence before returning to `pending`, and reconcile that locator before retrying after a restart.
    Record each readiness decision or blocker and make confirmed readiness regressions visible on the board.
 3. Admit eligible active work with approved helper launch settings while both the global and repository caps allow it.
    Reserve a lane in the issue's task note before dispatch.
    Take ready follow-up or repair work before new issues in that repository.
-   Pick open `Ready` issues in board query order.
+   Unless the operator asked this pass to reconcile another lane first, pick open `Ready` issues in board query order.
 4. With a frozen candidate, hand off to an independent [Review](../sum-review/SKILL.md) reviewer and publish the current [Finish](../sum-finish/SKILL.md) evidence.
-   Follow the factory promotion and regression rules in [operations](references/operations.md).
+   Follow the factory draft PR review gate, promotion, regression, and terminal-event refill rules in [operations](references/operations.md).
 5. Save the pass completion time, lane accounting, PR dispositions, and concrete blockers with their next actions in `last-pass.md`.
    Leave the session available for native reports or another wake.
    If the coordinator exits, preserve its task notes and reconcile the prior attempts from the next qualified session.

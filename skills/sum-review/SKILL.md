@@ -8,6 +8,7 @@ Review retains the approved task's role and transport.
 For maintainer review under [Develop](../sum-develop/SKILL.md), use the current environment's supported independent reviewer and reporting route; no HC identity or `hc send` is required unless this is an actual HC assignment.
 A selected or granted task profile supplies only the exact launch authority recorded for that task; it does not authorize merging, production changes, new spending, another account, wider scope, or skipping independent review.
 A bounded reviewer remains a reviewer, even when inspecting Sum itself.
+When the immediate parent is a factory coordinator, [the draft PR review gate](../sum-project-factory/references/operations.md#review-and-promotion) also applies: the reviewer is a separate thread, covers the exact frozen head, and returns its verdict and findings to that coordinator rather than promoting or merging the PR.
 
 Remain the bounded reviewer named by your brief.
 Review independently in a separate agent from the builder; do not substitute the builder's self-review.

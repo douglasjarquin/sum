@@ -2,8 +2,11 @@
 
 ## Operator enrollment
 
-Use a single writer per board and one factory coordinator on this host.
-Authorize a board and exact repository allowlist, a global active-lane limit, and a positive maximum for each enrolled repository.
+Use one factory coordinator on this host as the only factory writer to a board, and use one writer per isolated checkout.
+Authorize a named board and exact repository allowlist, a global active-lane limit, and a positive maximum for each enrolled repository.
+The profile names that exact board; do not infer a board from an issue, repository, or prior run.
+The global and per-repository limits apply to active build, repair, review, and monitoring assignments together.
+A monitored PR uses no lane while it is only waiting for hosted CI, a human merge, or a decision after its active assignment has been accounted; an active babysitting or repair assignment does occupy its lanes.
 Use a private user-owned directory with mode `0700` and a short path that fits HC's Unix socket limit.
 Keep the checkout readable while helpers rely on absolute paths from their briefs.
 Verify access as the same user, account, and harness that the scheduler will use.
@@ -28,6 +31,16 @@ For example, with operator-selected paths and values:
   "board_qualification": "board-qualification.md"
 }
 ```
+
+### Cofactor Project 7 reference case
+
+Cofactor Project 7 is a worked reference case, not a default profile.
+For that run the operator explicitly selected the named Project 7 board, its repository allowlist, 12 total active lanes, and at most two active lanes per repository.
+Its lane order followed this contract: reconcile outstanding lanes first, take ready repair or follow-up work before new issues in that repository, then process `Ready` cards in board order unless the operator requested another lane first.
+The reference contract requires the coordinator to verify the Devin SWE-2 High preset with the explicitly authorized bypass permission mode before dispatching that run's build workers.
+Each worker brief for that run includes `/lfg` and `/ce-babysit-pr posture:target`.
+Those board, repository, lane, harness, model, account, and permission values are never global defaults.
+A new factory run must choose and verify each value explicitly in its own enrollment and helper settings before launch.
 
 Use the selected interactive executable and arguments that accept a startup prompt as the final argument.
 Choose a separately authorized HC session with a `sum-factory-` name.
@@ -103,6 +116,9 @@ Evaluating or surfacing one does not settle an outstanding attempt or change lan
 When a cap is lowered below existing use, finish or settle work already holding lanes and admit no work above the new cap.
 Take an eligible existing repair or follow-up ahead of a new `Ready` item in the same repository.
 
+Before claiming a `Ready` issue, check the live issue, board item, repository, existing delivery evidence, current owner or assignees, declared dependencies, and open PRs, whether factory-registered or externally owned, for overlapping scope.
+A card with credible prior delivery, active ownership outside the factory, an unsatisfied dependency, or overlapping open work is not eligible for a new claim; reconcile or record the blocker instead.
+Record what was checked before reserving a lane.
 For a new claim, save the task intent and a stable branch reference, re-read the authorized open `Ready` item, move it to `In progress`, then read back before dispatch.
 Use a distinct worktree for every concurrent writer.
 Before each native launch preserve the exact planned task, role, frozen candidate when applicable, worktree, report destination, and a unique attempt label.
@@ -206,23 +222,33 @@ Route current blocking findings to a fresh worker with the [repair brief](../../
 The repair worker follows [Finish's repair procedure](../../sum-finish/SKILL.md#capture-lessons-from-review-repairs) and records the result before handing off the replacement for the target repo's required checks and fresh independent review.
 
 When an early draft is needed, record the authorized issue, exact branch, default base, and intended closing behavior before opening it under [Finish's PR body rules](../../sum-finish/SKILL.md#pull-request-bodies).
-Use a standalone closing reference such as `Closes #N` for complete issue delivery and a non-closing reference such as `Refs #N` for partial delivery.
-After creation or an ambiguous result, look up the exact branch and base and confirm task ownership and actual GitHub closing linkage against the saved intent.
+Use a standalone closing reference such as `Closes #N` only when the candidate meets all issue acceptance, so GitHub can close the issue on merge and the card can reach `Done` through the qualified automation or the factory's verified status update.
+When acceptance still needs deployment, provider evidence, or an owner decision, use a non-closing reference such as `Refs #N` and state that remaining acceptance explicitly in the PR body.
+After creation or an ambiguous result, look up the exact branch and base, register the exact PR URL in the task note, and confirm task ownership and actual GitHub closing linkage against the saved intent.
 Check GitHub's closing issue references, the PR body, and closing keywords in the candidate's commits.
 A commit can close an issue on the default branch without a linked PR. See [GitHub's closing-keyword rules](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue#linking-a-pull-request-to-an-issue-using-a-keyword).
 Before promoting a PR or moving its issue to `Done`, recheck the current PR scope against the issue's acceptance, the recorded closing intent, and GitHub's actual linkage.
 If the intent is missing, stale, or conflicts with the current scope or linkage, hold promotion and entry to `Done` until the authorized intent and linkage are confirmed.
 Keep the PR ID for later reconciliation even if the issue disappears from visible project items.
 
+The builder reports the frozen head, applicable check evidence, and remaining acceptance to the coordinator.
+A babysitting worker or coordinator pass accounts for every applicable check, including checks outside GitHub Actions and any required test omitted by the default CI lane.
+Do not promote a draft merely to make a check run.
+If a required check cannot run while the PR is draft, record the exact check, provider, evidence, and concrete blocker and keep the PR in draft while continuing every draft-capable required check.
+The independent review runs on a separate native thread and returns its verdict and findings to the coordinator.
+Record that verdict, report path, and exact reviewed head in the task note before promotion.
+Keep the PR draft while independent review, required checks, or blocking findings remain outstanding.
+A push that changes the head supersedes the prior candidate; recheck affected CI and dispatch fresh independent review before relying on the new head.
+
 | Observed result | Factory action |
 | --- | --- |
 | Pre-promotion checks, evidence, or independent review are incomplete, or an explicit hold applies to an early draft | Keep the early PR in draft and record the reason. |
-| The draft passed current independent review and applicable pre-promotion checks, the evidence is published, and any explicit hold is cleared | Mark the PR ready and read back the result. Record any ready-only required check as pending and keep the issue out of `Done` until it passes. |
+| The draft passed current independent review and applicable pre-promotion checks, the evidence is published, and any explicit hold is cleared | Re-read GitHub's live PR immediately before promotion, verify that its head still equals the reviewed frozen head and that the recorded check results belong to that head, then mark the PR ready and read back the non-draft state. Record any ready-only required check as pending and keep the issue out of `Done` until it passes. |
 | A ready PR is a partial delivery | Keep the parent issue open outside `Done` and show its remaining acceptance. |
 | A ready PR completes the issue's acceptance, its current review and merge gates pass, and no explicit hold prevents board completion | Recheck the live PR and issue, confirm board qualification, and move the open issue to `Done`. Read back its status and that it remains open. |
 | A required read is incomplete or GitHub reports an unknown merge state | Record the gap and retry on a later pass. Keep the last confirmed result visible as stale. |
 | An open factory PR in `Done` has lost merge readiness, no longer completes the issue, or shows a confirmed closing-link mismatch | Move the issue back to `In review` under the qualified board workflow and record the failure. |
-| PR merged by the operator | End upkeep for that PR. Verify closure for a complete delivery, or verify that the parent of a partial delivery stays open outside `Done` with remaining work visible. Report any unexpected effect. |
+| PR merged by the human operator or separately authorized process | End upkeep for that PR. Verify closure for a complete delivery, or verify that the parent of a partial delivery stays open outside `Done` with remaining work visible. Report any unexpected effect. |
 | PR closed unmerged | Show the blocker on the issue and keep it outside `Done`. Do not reopen it or create a replacement without direction. |
 
 Use repository rules and GitHub's required checks for the live PR head or applicable test merge commit.
@@ -231,12 +257,31 @@ A GitHub mergeability flag by itself cannot establish passing required checks or
 A pending check is different from a confirmed failed check.
 When a new PR head supersedes prior review evidence, the current candidate has lost the corresponding verified gate.
 For every new head, repeat the affected local checks, independent review and required hosted checks. Update the Pipeline before the issue returns to `Done`.
-The operator merges. The factory keeps the linked issue open through `Done` and performs no merge or issue close.
+A human operator or separately authorized process merges. The factory keeps the linked issue open while its card is in `Done` before merge and performs no merge or issue close itself.
 For partial delivery, remind the operator to preserve the non-closing intent in the final merge or squash message.
+
+## Terminal events and refill
+
+Monitor terminal events only for PR URLs registered in factory task notes.
+A native message, board status, cached event, or worker claim is only a hint.
+Before acting, read the live PR and verify its exact open/merged/closed state, base, head SHA, merge commit SHA when merged, linked issue, closing linkage, and current board item status.
+Tie that read to the registered PR URL and repository so an unrelated or replaced PR cannot consume the receipt.
+
+Process each confirmed merge once.
+Record a durable terminal receipt keyed by the registered PR identity and exact merge commit before performing dependent effects.
+If the receipt already exists, treat a duplicate merge event as already processed and do not repeat board updates, issue accounting, worker cleanup, or refill.
+If receipt persistence is uncertain, reconcile the exact prior effects before repeating any of them.
+For a complete delivery, verify the linked issue closure and board status required by the qualified board workflow and recorded closing intent.
+For partial delivery, verify that the linked issue remains open outside `Done` and record the genuine remaining acceptance instead of treating the merge as completion.
+
+After a confirmed merge is accounted, refill at most one eligible `Ready` card when both lane caps permit it, after ready repair or follow-up precedence and the normal pre-claim checks.
+When the global or repository cap prevents admission, record the delayed refill and its reason in the task note or `last-pass.md` and try it on a later pass without exceeding the cap.
+For a PR closed without merge, preserve the branch, checkout, reports, review, CI, and closing evidence; reconcile its card outside `Done` and do not open or claim a replacement without direction.
+Preserve reports and checkouts through terminal reconciliation, collect completed one-time workers under [Finish](../../sum-finish/SKILL.md#cleanup), and keep pending receipts and uncertain effects available to [Resume](../../sum-resume/SKILL.md).
 
 ## Maintain the open PRs
 
-For every tracked open factory PR, read its current base, head, effective checks, and independent review on every pass, including when no worker is dispatched or the issue is archived.
+For every open PR registered in factory task notes, read its current base, head, effective checks, and independent review on every pass, including when no worker is dispatched or the issue is archived.
 Refresh the authorized Pipeline and review summary if that evidence changed.
 Tie each result to the candidate it covers and record unresolved checks, holds, or publication gaps with the next action.
 Read back any recorded effect before retrying it and skip writes whose intended result already holds.
@@ -250,6 +295,6 @@ Use the existing `Blocked` option when the operator authorized that transition f
 Handle unrelated repositories and PRs only when separately enrolled.
 
 For wake, claim or delivery uncertainty use [Resume](../../sum-resume/SKILL.md) against actual observations.
-Save `last-pass.md` beside the profile as a concise pass index: completion time, lane accounting, action summary, PR dispositions with blockers and next actions, and direct pointers to the owning task notes.
+Save `last-pass.md` beside the profile as a concise pass index: completion time, lane accounting, action summary, PR dispositions with blockers and next actions, terminal receipts or delayed refills, and direct pointers to the owning task notes.
 Keep per-issue history, attempt detail, and evidence in those task notes and reports rather than expanding `last-pass.md` into a second task ledger.
 For an operator catch-up or status request, consume that index through [Resume's catch-up and status mode](../../sum-resume/SKILL.md#catch-up-and-status), distinguish its recorded completion time from freshly refreshed sources, leave task-note bytes and `Presentation state` unchanged, and disclose any board, PR, lane, or task-note coverage that was not inspected.

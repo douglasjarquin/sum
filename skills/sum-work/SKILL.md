@@ -9,6 +9,7 @@ This procedure governs native HC operator work and bounded HC helpers.
 For maintenance of Sum itself, including issues and PRs, use [Develop](../sum-develop/SKILL.md) before applying HC prerequisites.
 Investigation, implementation, verification, or CI in a maintainer task does not by itself select this operator workflow.
 An explicit bounded helper keeps its assigned role and reporting route.
+When this assignment comes from an enrolled GitHub Projects factory, the coordinator applies [factory operations](../sum-project-factory/references/operations.md) to enrollment, claiming, lanes, draft PR registration, and terminal refill; this procedure still owns the individual brief, launch, report, and steering contract.
 
 The lead session stays free to send and receive messages.
 Read the approved goal, existing task note, and target repository instructions.

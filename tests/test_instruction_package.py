@@ -36,6 +36,7 @@ class InstructionPackageTest(unittest.TestCase):
         documents += list((ROOT / "templates").glob("*.md"))
         documents += [
             ROOT / "docs/verification/issue-348.md",
+            ROOT / "docs/verification/issue-378.md",
             ROOT / "docs/verification/issue-393.md",
             ROOT / "docs/verification/issue-400.md",
             ROOT / "skills/sum-project-factory/references/operations.md",

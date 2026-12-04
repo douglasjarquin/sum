@@ -121,6 +121,7 @@ Reconcile what actually exists before launching or sending anything:
 - Expand into historical helper rows only when identifying those attempts or resolving stale or missing evidence requires it.
 - Compare the recorded candidate identity with the actual inputs and published head; a difference makes it `superseded`.
 - Inspect the actual PR head/body and publication receipts before resuming delivery; an uncertain edit must be reconciled before republishing.
+  For a factory-registered PR, apply [terminal-event reconciliation](../sum-project-factory/references/operations.md#terminal-events-and-refill) before repeating merge accounting, refill, cleanup, or closure recovery.
 - A completed report is a claim to inspect against the actual attempt, candidate, and required checks.
   If the report is valid and its notice was missed, record that under Work's `reported` transition and collect it once.
 - If the turn ended without a final report, preserve the checkpoint and reconcile the worktree, saved proof, and any pushed head before resuming.
