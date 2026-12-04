@@ -26,6 +26,8 @@ INVOCATION_SCHEMA = "sum-route-invocation-v1"
 CONTRACT_SCHEMA = "sum-route-contract-v1"
 DECISION_SCHEMA = "sum-route-decision-v1"
 RESERVATION_SCHEMA = "sum-route-reservation-v1"
+RECOVERY_INPUT_SCHEMA = "sum-route-recovery-input-v1"
+RECOVERY_SCHEMA = "sum-route-recovery-decision-v1"
 EXPECTED_PACKAGE = "sum-route"
 EXPECTED_CLI_CONTRACT_VERSION = 1
 EXPECTED_OUTPUT_SCHEMA_VERSION = 1
@@ -915,6 +917,15 @@ def contract_valid(contract):
             return f"contract-{key.replace('_', '-')}-malformed"
         if contract[key] != expected:
             return f"contract-{key.replace('_', '-')}-mismatch"
+    for key, expected in (
+        ("recovery_input_schema", RECOVERY_INPUT_SCHEMA),
+        ("recovery_output_schema", RECOVERY_SCHEMA),
+    ):
+        if key in contract:
+            if type(contract[key]) is not str or not contract[key]:
+                return f"contract-{key.replace('_', '-')}-malformed"
+            if contract[key] != expected:
+                return f"contract-{key.replace('_', '-')}-mismatch"
     digest = contract.get("source_digest")
     if type(digest) is not str or not DIGEST_RE.fullmatch(digest):
         return "contract-source-digest-malformed"
@@ -1167,6 +1178,15 @@ VALUED_HELPER_OPTIONS = {
     "--facts",
     "--helpers",
     "--limit",
+    "--account-evidence",
+    "--expect-assignment-id",
+    "--expect-role",
+    "--expect-task-id",
+    "--expect-template",
+    "--input",
+    "--launch-cwd",
+    "--operation",
+    "--require-technical-boundary",
     "--machine",
     "--min-quality",
     "--pin",
@@ -1221,6 +1241,21 @@ def option_value(argv, name):
     return scan_helper_argv(argv)[0].get(name)
 
 
+def option_values(argv, name):
+    values = []
+    index = 1
+    end_of_options = False
+    while index < len(argv):
+        item = argv[index]
+        if not end_of_options and item == "--":
+            end_of_options = True
+        elif not end_of_options and item == name and index + 1 < len(argv):
+            values.append(argv[index + 1])
+            index += 1
+        index += 1
+    return values
+
+
 def valid_digest_string(value):
     return type(value) is str and bool(DIGEST_RE.fullmatch(value))
 
@@ -1273,6 +1308,14 @@ def valid_launch_facts(launch, template=None, allow_missing=False):
         return False
     if not valid_permission(launch.get("permission")):
         return False
+    if launch.get("effective_permission") is not None and not valid_permission(launch.get("effective_permission")):
+        return False
+    if launch.get("permission_posture") is not None and not valid_permission_posture(launch.get("permission_posture")):
+        return False
+    if launch.get("permission_config_digest") is not None and not valid_digest_string(launch.get("permission_config_digest")):
+        return False
+    if launch.get("exec_rules_present") is not None and type(launch.get("exec_rules_present")) is not bool:
+        return False
     if type(launch.get("no_daemon")) is not bool:
         return False
     if launch.get("submit") is not None and type(launch.get("submit")) is not str:
@@ -1294,14 +1337,95 @@ def valid_selected_launch_facts(launch, template=None):
     return True
 
 
+def valid_permission_posture(value):
+    return type(value) is str and value in {"requested", "observed", "unknown"}
+
+
+def valid_task_scope(value):
+    return (
+        type(value) is dict
+        and optional_string(value.get("grant_id"))
+        and optional_string(value.get("task_id"))
+        and nonempty_string(value.get("role"))
+        and optional_string(value.get("project"))
+        and optional_string(value.get("operation"))
+        and optional_nonnegative_int(value.get("expires_at"))
+    )
+
+
+def valid_authorization(value):
+    if value is None:
+        return True
+    return (
+        type(value) is dict
+        and type(value.get("source")) is str
+        and value["source"] in {"user-pin", "helpers-pin", "standing-policy", "task-grant", "none"}
+        and optional_digest(value.get("policy_revision"))
+        and optional_digest(value.get("template_revision"))
+        and optional_digest(value.get("launch_digest"))
+        and optional_digest(value.get("permission_config_digest"))
+        and valid_permission_posture(value.get("permission_posture"))
+        and type(value.get("account_context_redacted")) is bool
+        and (value.get("managed_policy_scope") is None or nonempty_string(value.get("managed_policy_scope")))
+        and (value.get("task_scope") is None or valid_task_scope(value.get("task_scope")))
+    )
+
+
+def valid_allowance(value):
+    if value is None:
+        return True
+    if type(value) is not dict:
+        return False
+    enum_values = {
+        "status": {"zero", "unknown", "unlimited", "partial", "stale", "unavailable", "fresh", "fresh-historical-binding"},
+        "value": {"defined", "zero", "unlimited", "unknown", "not-applicable"},
+    }
+    for key, allowed in enum_values.items():
+        if value.get(key) is not None and (type(value.get(key)) is not str or value[key] not in allowed):
+            return False
+    return (
+        nonempty_string(value.get("provider"))
+        and nonempty_string(value.get("account_binding"))
+        and (value.get("account_identity") is None or nonempty_string(value.get("account_identity")))
+        and nonempty_string(value.get("source_context"))
+        and nonempty_string(value.get("applicability"))
+        and (value.get("pace") is None or nonempty_string(value.get("pace")))
+        and strings_only(value.get("pool_keys"))
+        and strings_only(value.get("windows"))
+        and strings_only(value.get("metadata_keys"))
+        and strings_only(value.get("availability_control_keys"))
+        and strings_only(value.get("failures"))
+        and strings_only(value.get("diagnostic_categories"))
+        and type(value.get("reserve_blocked")) is bool
+        and type(value.get("current_zero")) is bool
+    )
+
+
+def valid_spend(value):
+    if value is None:
+        return True
+    return (
+        type(value) is dict
+        and type(value.get("route")) is str
+        and value["route"] in {"included-allowance", "paid", "saved-reset", "none"}
+        and type(value.get("included_preferred")) is bool
+        and type(value.get("paid_authorization")) is str
+        and value["paid_authorization"] in {"denied", "standing"}
+    )
+
+
 def valid_candidate(value):
     return (
         type(value) is dict
         and nonempty_string(value.get("template"))
         and type(value.get("preference")) is int
         and type(value.get("eligible")) is bool
+        and (value.get("eligibility") is None or (type(value.get("eligibility")) is str and value["eligibility"] in {"eligible", "ineligible", "missing_evidence"}))
+        and valid_authorization(value.get("authorization"))
         and type(value.get("quota")) is str
         and value["quota"] in {"available", "low", "exhausted", "unknown"}
+        and valid_allowance(value.get("allowance"))
+        and valid_spend(value.get("spend"))
         and strings_only(value.get("reasons"))
     )
 
@@ -1628,6 +1752,22 @@ def valid_decision_output(command, argv, output, exit_code, deadline=None):
     requested_role = option_value(argv, "--role")
     if not requested_role or output.get("role") != requested_role:
         return False
+    for flag, key in (
+        ("--task-id", "task_id"),
+        ("--operation", "operation"),
+        ("--project", "project"),
+        ("--context", "context"),
+    ):
+        requested_value = option_value(argv, flag)
+        if output.get(key) != requested_value:
+            return False
+    requested_boundaries = set(option_values(argv, "--require-technical-boundary"))
+    output_boundaries = output.get("technical_boundaries")
+    if output_boundaries is None:
+        if requested_boundaries:
+            return False
+    elif not strings_only(output_boundaries) or set(output_boundaries) != requested_boundaries:
+        return False
     requested_pin = option_value(argv, "--pin")
     if requested_pin is not None:
         if output.get("requested_pin") != requested_pin:
@@ -1693,6 +1833,8 @@ def valid_decision_output(command, argv, output, exit_code, deadline=None):
     if not optional_nonnegative_int(output.get("min_quality")) or type(output.get("effective_min_quality")) is not int or output["effective_min_quality"] < 0:
         return False
     if output.get("launch") is not None and type(output.get("launch")) is not dict:
+        return False
+    if not valid_authorization(output.get("authorization")):
         return False
     if not strings_only(output.get("reasons")) or not strings_only(output.get("observations")):
         return False
@@ -1820,6 +1962,62 @@ def valid_check_reservations_output(output):
     return type(output) is dict and output.get("state") == "compatible"
 
 
+def valid_recovery_output(command, argv, output, exit_code, deadline=None):
+    if type(output) is not dict or output.get("schema") != RECOVERY_SCHEMA:
+        return False
+    if option_value(argv, "--role") != output.get("role"):
+        return False
+    if type(output.get("action")) is not str or output["action"] not in {"select", "wait", "blocked", "reconcile-required"}:
+        return False
+    expected_exit = {"select": 0, "wait": 3, "blocked": 4, "reconcile-required": 5}
+    if exit_code != expected_exit[output["action"]]:
+        return False
+    if type(output.get("reservation_action")) is not str or output["reservation_action"] not in {"none", "release-allowed", "reconcile-required"}:
+        return False
+    if not strings_only(output.get("blockers")) or not strings_only(output.get("reconciliation_assignment_ids")):
+        return False
+    if type(output.get("attempts_used")) is not int or type(output.get("max_attempts")) is not int:
+        return False
+    for key in ("checkpoint_required", "writer_reconciliation_required", "external_action_recheck_required"):
+        if type(output.get(key)) is not bool:
+            return False
+    boundary = output.get("permission_boundary")
+    if type(boundary) is not dict or not all(type(boundary.get(key)) is bool for key in (
+        "account_preserved",
+        "permission_profile_preserved",
+        "context_preserved",
+        "paid_route_within_standing_authorization",
+        "pin_preserved",
+        "merge_authorization_changed",
+        "deployment_authorization_changed",
+    )):
+        return False
+    if not all(
+        type(item) is dict and nonempty_string(item.get("template")) and strings_only(item.get("reasons"))
+        for item in output.get("excluded_routes", [])
+    ):
+        return False
+    if not all(
+        type(item) is dict and nonempty_string(item.get("template")) and nonempty_string(item.get("unblock_at")) and strings_only(item.get("pool_keys"))
+        for item in output.get("wait_candidates", [])
+    ):
+        return False
+    if not all(
+        type(item) is dict and nonempty_string(item.get("assignment_id")) and nonempty_string(item.get("reservation_id"))
+        for item in output.get("reconciliation_reservations", [])
+    ):
+        return False
+    launch_decision = output.get("launch_decision")
+    if output["action"] == "select":
+        if type(launch_decision) is not dict:
+            return False
+        if not valid_decision_output("select", argv, launch_decision, 0, deadline):
+            return False
+    elif launch_decision is not None and type(launch_decision) is not dict:
+        return False
+    return True
+
+
 def validate_invocation_output(command, argv, output, exit_code, deadline=None):
     if command in {"reserve", "commit", "release", "reconcile"}:
         if not valid_reservation_output(output):
@@ -1892,6 +2090,8 @@ def validate_invocation_output(command, argv, output, exit_code, deadline=None):
         return all(ids[index] < ids[index + 1] for index in range(len(ids) - 1))
     if command == "check-reservations":
         return valid_check_reservations_output(output)
+    if command == "recover":
+        return valid_recovery_output(command, argv, output, exit_code, deadline)
     if command == "inspect":
         return valid_inspect_output(argv, output)
     if command in {"explain", "select"}:
@@ -1935,9 +2135,10 @@ def invoke(args, artifact, discovery, identity, deadline=None):
         "reconcile",
         "reservations",
         "check-reservations",
+        "recover",
     }
     if command not in allowed:
-        raise UsageError("--invoke needs an inspect, explain, select, or admission subcommand")
+        raise UsageError("--invoke needs an inspect, explain, select, recover, or admission subcommand")
     if not discovery["available"]:
         status = (
             2
@@ -2012,7 +2213,7 @@ def invoke(args, artifact, discovery, identity, deadline=None):
         return result, 2, spawned
     structured_status = completed["exit_code"] == 0 or (
         command in {"explain", "select"} and completed["exit_code"] == 3
-    )
+    ) or (command == "recover" and completed["exit_code"] in {3, 4, 5})
     if not structured_status:
         stderr = completed["stderr"].decode("utf-8", "replace").strip()
         result["diagnostics"] = ["helper-invocation-failed" + (f":{stderr[:160]}" if stderr else "")]
@@ -2052,6 +2253,9 @@ def invoke(args, artifact, discovery, identity, deadline=None):
     if command in {"explain", "select"} and completed["exit_code"] == 3:
         result["state"] = "no-eligible"
         return result, 3, spawned
+    if command == "recover" and completed["exit_code"] in {3, 4, 5}:
+        result["state"] = "completed"
+        return result, completed["exit_code"], spawned
     result["state"] = "failed"
     stderr = completed["stderr"].decode("utf-8", "replace").strip()
     result["diagnostics"] = ["helper-invocation-failed" + (f":{stderr[:160]}" if stderr else "")]
@@ -2086,7 +2290,7 @@ def parse_args(argv):
     if args.timeout_ms is None:
         live = (
             bool(invocation)
-            and invocation[0] in {"select", "explain"}
+            and invocation[0] in {"select", "explain", "recover"}
             and "--remainder-live" in scan_helper_argv(invocation)[0]
         )
         args.timeout_ms = DEFAULT_LIVE_TIMEOUT_MS if live else DEFAULT_TIMEOUT_MS

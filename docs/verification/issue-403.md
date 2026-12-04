@@ -14,7 +14,7 @@ The architecture text also described the whole helper as read-only even though e
 ## Implementation evidence
 
 The candidate adds `sum-route contract`, implemented by `tools/route/src/contract.rs` and dispatched in `tools/route/src/main.rs`.
-The command writes nothing and prints `sum-route-contract-v1` JSON containing the package version, CLI contract version `1`, output schema version `1`, decision schema, reservation schema, digest algorithm, and embedded source digest.
+The command writes nothing and prints `sum-route-contract-v1` JSON containing the package version, CLI contract version `1`, output schema version `1`, decision schema, reservation schema, recovery input/output schemas, digest algorithm, and embedded source digest.
 `tools/route/build.rs` embeds a deterministic `sha256-length-prefixed-source-v1` digest over `Cargo.toml`, `Cargo.lock`, `build.rs`, and the recursive `src/` sources.
 
 The candidate adds the self-contained standard-library resolver `tools/route/discover.py`.
@@ -23,7 +23,7 @@ It requires an explicit applicable checkout or an explicit `skills/*/SKILL.md` r
 Before and after helper execution it repeats the full `lstat` component check across `tools`, `route`, `target`, `release`, and `sum-route` and revalidates the artifact's descriptor-verified device, inode, size, modification time, and SHA-256 content digest so symlinked parents or replacement during verification or invocation fail closed.
 It never searches `PATH`, builds, installs, downloads, registers, or writes.
 Unknown additive JSON fields remain opaque under strict depth, size, duplicate-key, and finite-JSON limits.
-The same resolver provides the documented bounded `--invoke` contract used for validated `inspect`, `explain --json`, `select`, and admission operations through the verified canonical artifact.
+The same resolver provides the documented bounded `--invoke` contract used for validated `inspect`, `explain --json`, `select`, read-only `recover`, and admission operations through the verified canonical artifact.
 Invocation output is parsed and validated for the exact requested operation, role, template, reservation identity, required-field types, operation-specific revisions, reconciliation state, launch identity, strictly ordered reservation IDs, and terminal status before it is trusted; unknown additive fields remain opaque.
 Oversized already-persisted reservation records use compact receipts that preserve authoritative identity and reconciliation fields while replacing raw pool keys with their count and digest; the complete record remains on disk.
 Persisted reservation identity reads accept every non-empty identity within the base schema's 512-byte bound so historical base-created records remain inspectable and reconcilable, while new `reserve` writes retain the stricter nonblank no-control rule.
@@ -33,7 +33,7 @@ For `--invoke`, the same monotonic deadline also covers artifact rehashing, sour
 
 ## Automated controlled evidence
 
-`tools/route/tests/discovery.rs` contains seventy-eight controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
+`tools/route/tests/discovery.rs` contains eighty-two controlled integration tests that execute the real resolver and real or deliberately fake helper binaries in disposable directories.
 `tools/route/tests/admission.rs` contains controlled read-only, filtering, paging, nonblocking-special-file, oversized-record, and historical persisted-identity compatibility tests.
 The discovery tests cover:
 
@@ -106,7 +106,9 @@ The discovery tests cover:
 - a mutating `reserve` subprocess that actually starts and then crosses the shared deadline retaining `reservation-effect-uncertain-reconcile-required`, with phase logs proving the contract and mutation stages reached;
 - a completed `select` decision or spawned `reserve` receipt whose final envelope preparation crosses the shared deadline being replaced by a compact `timed-out` frame before stdout emission, with `reservation-effect-uncertain-reconcile-required` only for the spawned mutation;
 - reservation-preflight, shared-stage, read-only-operation, and mutating-operation timeout fixtures using generous shared budgets, deliberately held target stages, and exact phase-log assertions instead of tight 50 or 100 ms setup margins;
-- a `--policy` operand shaped exactly like `--remainder-live` retaining the ordinary 5000 ms non-live deadline while genuine `--remainder-live PROVIDER` use receives the bounded live default.
+- a `--policy` operand shaped exactly like `--remainder-live` retaining the ordinary 5000 ms non-live deadline while genuine `--remainder-live PROVIDER` use receives the bounded live default;
+- permission-reuse flags such as `--task-id`, `--operation`, `--launch-cwd`, repeatable `--account-evidence`, and repeatable `--require-technical-boundary` being forwarded intact and bound into validated selection receipts;
+- read-only recovery invocations forwarding the complete selector surface, accepting a valid typed decision, rejecting malformed recovery output, and never carrying mutating-reservation uncertainty when they time out.
 
 `tests/test_route_discovery.py` adds three Cargo-free controlled tests proving that the resolver still returns structured `absent` and `explicitly-disabled` fallback states when no Rust toolchain or helper binary is present, while a missing explicit checkout remains a usage error rather than a helper state.
 The tests prove controlled CLI, discovery, compatibility, and fault-handling behavior.
@@ -122,7 +124,7 @@ The build emitted the host toolchain's nonfatal `rust-objcopy` `libLLVM.dylib` w
 
 A separate temporary Git worktree was created outside the Sum checkout, with a temporary empty routing policy.
 The resolver was invoked from that target with `--sum-skill` pointing at this checkout's `skills/sum-work/SKILL.md`.
-It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:d53fde7d94d25e901cc1c360c4452f4735747c1025d6b445a7c790965cdf5c0a`.
+It exited 0 and returned `state: "available"`, `available: true`, the exact canonical artifact path in this checkout, CLI contract version `1`, output schema version `1`, and matching source digest `sha256:ac812e5bf38be23f0ee61357470afd4b5f0cb1d46b42e6057a7797fce350962d`.
 A direct `sum-route contract extra` invocation exited 2 with `sum-route: contract takes no arguments`, confirming that the compatibility command does not silently accept arguments.
 Controlled CLI tests also confirmed that helper file arguments reject FIFOs and symlinks without blocking, including immediate `select --previous <FIFO>` failure.
 Resolver path validation likewise rejected direct FIFO target, checkout, and skill references plus a symlinked FIFO target in well under one second while preserving the valid case-alias controls.
@@ -156,13 +158,13 @@ They do not exercise live reservation reconciliation because doing so would requ
 
 ## Repair-round local verification
 
-With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 266 tests across the route library, admission, contract/discovery, remainder, repair, and selection suites with zero failures.
-The discovery suite contributed exactly 78 of those tests.
-`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:d53fde7d94d25e901cc1c360c4452f4735747c1025d6b445a7c790965cdf5c0a`.
+With pinned Rust `1.100.0` and mise Python `3.13.5`, `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked` passed 510 tests across the route library, admission, contract/discovery, permission-reuse, recovery, remainder, repair, and selection suites with zero failures.
+The discovery suite contributed exactly 82 of those tests.
+`mise run route:build` exited 0 and produced the release artifact whose contract reported source digest `sha256:ac812e5bf38be23f0ee61357470afd4b5f0cb1d46b42e6057a7797fce350962d`.
 New reservation records larger than 32 KiB are rejected before any reservation file is written.
 Already-persisted oversized records remain bounded, inspectable, committable, releasable, and reconcilable through compact receipts while their complete on-disk records are preserved.
 Exact filtered or deterministically paged `reservations` reads provide bounded authoritative inspection without creating absent read-only state.
-`MISE_ENABLE_TOOLS=go,python,node,aube mise run test` exited 0, including the Go verify and portable suites, 156 Python tests, the Rust helper suites, and the workflow judgment integration.
+`MISE_ENABLE_TOOLS=go,python,node,aube mise run test` exited 0, including the Go verify and portable suites, 166 Python tests, the Rust helper suites, and the workflow judgment integration.
 `MISE_ENABLE_TOOLS=go,python,node,aube mise run lint` exited 0.
 A cargo-free run with `cargo` and `rustc` absent from `PATH` completed the Go and Python lanes and printed `cargo not found; skipping optional Rust helper tests` as designed.
 The system `/usr/bin/python3` 3.9.6 probe exits 2 with the Python 3.11+ diagnostic while its `--help` path exits 0.

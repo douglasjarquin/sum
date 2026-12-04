@@ -260,6 +260,8 @@ fn lifecycle_json_errors_limits_and_restart_recovery_work() {
         dir.to_string_lossy().into_owned(),
         "--reservation-id".into(),
         id,
+        "--expect-state".into(),
+        "settled".into(),
     ];
     assert_eq!(run(&release).0, 0);
     let missing = vec![
@@ -268,6 +270,8 @@ fn lifecycle_json_errors_limits_and_restart_recovery_work() {
         dir.to_string_lossy().into_owned(),
         "--reservation-id".into(),
         "rsv_missing".into(),
+        "--expect-state".into(),
+        "reserved".into(),
     ];
     assert_eq!(run(&missing).0, 2);
     let _ = fs::remove_dir_all(root);
@@ -301,6 +305,16 @@ fn separate_process_reserve_race_and_canonical_checkout_collision_are_excluded()
         dir.to_string_lossy().into_owned(),
         "--reservation-id".into(),
         id,
+        "--expect-state".into(),
+        "reserved".into(),
+        "--expect-assignment-id".into(),
+        "first".into(),
+        "--expect-role".into(),
+        "build".into(),
+        "--expect-template".into(),
+        "template".into(),
+        "--expect-task-id".into(),
+        "task".into(),
     ];
     assert_eq!(run(&release).0, 0);
     let mut children = Vec::new();
@@ -632,6 +646,60 @@ fn multi_key_pool_occupancy_is_counted_independently_per_key() {
 }
 
 #[test]
+fn release_requires_exact_releasable_expected_state() {
+    let (_root, dir) = lab();
+    let first = run(&reserve_args(
+        &dir,
+        _root.join("checkout").to_str().unwrap(),
+        "expect",
+    ));
+    assert_eq!(first.0, 0, "{}", first.2);
+    let reservation: serde_json::Value = serde_json::from_str(&first.1).unwrap();
+    let id = reservation["reservation_id"].as_str().unwrap();
+
+    let missing_expect = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.into(),
+    ];
+    assert_eq!(run(&missing_expect).0, 2);
+
+    let wrong_expect = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.into(),
+        "--expect-state".into(),
+        "active".into(),
+    ];
+    let (code, _, stderr) = run(&wrong_expect);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("reservation-state-changed"), "{stderr}");
+
+    let correct = vec![
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.into(),
+        "--expect-state".into(),
+        "reserved".into(),
+        "--expect-assignment-id".into(),
+        "expect".into(),
+        "--expect-role".into(),
+        "build".into(),
+        "--expect-template".into(),
+        "template".into(),
+        "--expect-task-id".into(),
+        "task".into(),
+    ];
+    assert_eq!(run(&correct).0, 0);
+}
+
+#[test]
 fn read_only_reservations_creates_nothing_and_fifo_child_never_blocks() {
     let (root, _dir) = lab();
     let absent = root.join("absent-coordination");
@@ -884,15 +952,17 @@ fn legacy_oversized_records_settle_with_compact_receipts_and_release_capacity() 
     assert!(receipt.get("pool_keys").is_none());
 
     let release = run(&[
-        "release".into(),
+        "reconcile".into(),
         "--coordination-dir".into(),
         dir.to_string_lossy().into_owned(),
         "--reservation-id".into(),
         "rsv_legacy070".into(),
+        "--evidence".into(),
+        "failed".into(),
     ]);
     assert_eq!(release.0, 0, "{}", release.2);
     let receipt: serde_json::Value = serde_json::from_str(&release.1).unwrap();
-    assert_eq!(receipt["state"], "released");
+    assert_eq!(receipt["state"], "failed");
     assert_eq!(receipt["pool_keys_count"], 70);
     assert!(receipt.get("pool_keys").is_none());
     assert!(

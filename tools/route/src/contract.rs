@@ -2,6 +2,9 @@
 
 use serde::Serialize;
 
+use crate::recovery::{
+    INPUT_SCHEMA as RECOVERY_INPUT_SCHEMA, OUTPUT_SCHEMA as RECOVERY_OUTPUT_SCHEMA,
+};
 use crate::select::DECISION_SCHEMA;
 
 pub const CONTRACT_SCHEMA: &str = "sum-route-contract-v1";
@@ -19,6 +22,8 @@ pub struct Contract {
     pub output_schema_version: u32,
     pub decision_schema: &'static str,
     pub reservation_schema: &'static str,
+    pub recovery_input_schema: &'static str,
+    pub recovery_output_schema: &'static str,
     pub source_digest_algorithm: &'static str,
     pub source_digest: &'static str,
 }
@@ -32,6 +37,8 @@ pub fn current() -> Contract {
         output_schema_version: OUTPUT_SCHEMA_VERSION,
         decision_schema: DECISION_SCHEMA,
         reservation_schema: RESERVATION_SCHEMA,
+        recovery_input_schema: RECOVERY_INPUT_SCHEMA,
+        recovery_output_schema: RECOVERY_OUTPUT_SCHEMA,
         source_digest_algorithm: SOURCE_DIGEST_ALGORITHM,
         source_digest: env!("SUM_ROUTE_SOURCE_DIGEST"),
     }

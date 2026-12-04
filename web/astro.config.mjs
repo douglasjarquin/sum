@@ -6,5 +6,10 @@ export default defineConfig({
   output: "static",
   site: "https://douglasjarquin.github.io",
   integrations: [sitemap()],
-  trailingSlash: "always"
+  trailingSlash: "always",
+  vite: {
+    preview: {
+      strictPort: true
+    }
+  }
 });

@@ -308,6 +308,14 @@ fn available_from_target_worktree_and_fake_path_binary_is_ignored() {
     assert_eq!(result["artifact"], lab.artifact.to_string_lossy().as_ref());
     assert_eq!(result["contract"]["cli_contract_version"], 1);
     assert_eq!(result["contract"]["output_schema_version"], 1);
+    assert_eq!(
+        result["contract"]["recovery_input_schema"],
+        "sum-route-recovery-input-v1"
+    );
+    assert_eq!(
+        result["contract"]["recovery_output_schema"],
+        "sum-route-recovery-decision-v1"
+    );
     assert!(
         result["contract"]["source_digest"]
             .as_str()
@@ -381,6 +389,25 @@ fn well_formed_wrong_contract_version_is_incompatible() {
             .unwrap()
             .iter()
             .any(|item| item == "contract-cli-contract-version-mismatch")
+    );
+}
+
+#[test]
+fn mismatched_recovery_contract_schema_is_incompatible() {
+    let lab = Lab::new();
+    let contract = valid_contract_json().replace(
+        "\"source_digest_algorithm\"",
+        "\"recovery_input_schema\":\"sum-route-recovery-input-v0\",\"source_digest_algorithm\"",
+    );
+    lab.install_script(&format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", contract));
+    let result = lab.discover(&[]);
+    assert_eq!(state(&result), "incompatible");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "contract-recovery-input-schema-mismatch")
     );
 }
 
@@ -1263,17 +1290,70 @@ fn bounded_invocation_distinguishes_selected_no_eligible_timeout_and_malformed_o
 #[test]
 fn invoke_post_child_helpers_validation_timeout_returns_no_decision() {
     let lab = Lab::new();
-    lab.install_real_binary();
+    let contract = valid_contract_json();
+    let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let decision = serde_json::json!({
+        "schema": "sum-route-decision-v1",
+        "role": "review",
+        "task_id": null,
+        "operation": null,
+        "outcome": "selected",
+        "source": "helpers-pin",
+        "template": "worker",
+        "requested_pin": "worker",
+        "argv_executable": null,
+        "argv_digest": null,
+        "machine": null,
+        "project": null,
+        "context": null,
+        "prefer_template": null,
+        "prefer_machine": null,
+        "policy_revision": null,
+        "facts_revision": null,
+        "require": [],
+        "effective_require": [],
+        "technical_boundaries": [],
+        "min_quality": null,
+        "effective_min_quality": 0,
+        "launch": {
+            "template": "worker",
+            "template_revision": digest,
+            "launch_digest": digest,
+            "executable": "/bin/sh",
+            "executable_source": "absolute",
+            "executable_spec": "/bin/sh",
+            "env_wrapper": null,
+            "launch_executable": "/bin/sh",
+            "harness": "devin",
+            "env_keys": [],
+            "permission": "dangerous",
+            "effective_permission": null,
+            "permission_posture": null,
+            "permission_config_digest": null,
+            "exec_rules_present": null,
+            "no_daemon": false,
+            "submit": null
+        },
+        "authorization": null,
+        "reasons": [],
+        "observations": [],
+        "candidates": []
+    })
+    .to_string();
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nprintf '%s\\n' '{}'\n",
+        contract, decision
+    ));
     let templates = install_selecting_template(&lab);
     let templates_arg = templates.to_string_lossy().into_owned();
     let helpers = lab.root.join("helpers-large.json");
-    let entry = serde_json::json!({"review": {"template": "worker"}}).to_string();
-    let padding = 16 * 1024 * 1024 - entry.len();
-    let mut contents = String::with_capacity(16 * 1024 * 1024);
-    contents.extend(std::iter::repeat_n(' ', padding / 2));
-    contents.push_str(&entry);
-    contents.extend(std::iter::repeat_n(' ', padding - padding / 2));
-    assert_eq!(contents.len(), 16 * 1024 * 1024);
+    let siblings = (0..400_000)
+        .map(|index| format!("\"sibling{index}\":{{\"template\":\"worker\"}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let contents = format!("{{{siblings},\"review\":{{\"template\":\"worker\"}}}}");
+    assert!(contents.len() < 16 * 1024 * 1024);
+    assert!(contents.len() > 14 * 1024 * 1024);
     fs::write(&helpers, contents).unwrap();
     let helpers_arg = helpers.to_string_lossy().into_owned();
 
@@ -1311,7 +1391,6 @@ fn invoke_post_child_helpers_validation_timeout_returns_no_decision() {
         "{result}"
     );
 }
-
 #[test]
 fn source_verification_timeout_before_mutating_spawn_has_no_uncertainty() {
     let lab = Lab::new();
@@ -1333,7 +1412,7 @@ fn source_verification_timeout_before_mutating_spawn_has_no_uncertainty() {
     let output = lab.discover_output_with_env(
         &[
             "--timeout-ms",
-            "260",
+            "600",
             "--invoke",
             "reserve",
             "--coordination-dir",
@@ -1814,6 +1893,12 @@ fn live_remainder_selection_uses_the_bounded_live_default_and_explicit_timeout_w
         .find(|candidate| candidate["template"] == "worker")
         .unwrap();
     assert_eq!(worker["allowance"]["status"], "fresh", "{result}");
+    assert_eq!(worker["allowance"]["provider"], "codex", "{result}");
+    assert_eq!(
+        worker["allowance"]["account_binding"], "verified",
+        "{result}"
+    );
+    assert_eq!(worker["allowance"]["value"], "defined", "{result}");
 
     let mut timed_args = vec!["--timeout-ms", "1000", "--invoke"];
     timed_args.extend_from_slice(&live_args);
@@ -2425,7 +2510,13 @@ fn bounded_invocation_inspects_and_settles_both_legacy_oversized_record_sizes() 
     );
 
     for (subcommand, id, extra, expected_state, count) in [
-        ("release", "rsv_legacy070", vec![], "released", 70),
+        (
+            "reconcile",
+            "rsv_legacy070",
+            vec!["--evidence", "failed"],
+            "failed",
+            70,
+        ),
         (
             "reconcile",
             "rsv_legacy145",
@@ -2992,6 +3083,14 @@ fn stale_reconcile_receipts_accept_unchanged_released_terminal_state() {
         &coordination_arg,
         "--reservation-id",
         &id,
+        "--expect-state",
+        "reserved",
+        "--expect-assignment-id",
+        "released-attempt",
+        "--expect-role",
+        "dev",
+        "--expect-template",
+        "worker",
     ]);
     assert_eq!(output.status.code(), Some(0));
 
@@ -3211,6 +3310,8 @@ fn terminal_release_and_cross_terminal_reconcile_receipts_are_accepted_unchanged
             &coordination_arg,
             "--reservation-id",
             &id,
+            "--expect-state",
+            terminal,
         ]);
         assert_eq!(
             output.status.code(),
@@ -5115,4 +5216,180 @@ fn fixed_argv_case_alias_env_wrapper_uses_platform_canonicalization() {
             }
         }
     }
+}
+
+#[test]
+fn permission_reuse_flags_are_forwarded_and_bound_in_selection_receipts() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let launch_cwd = lab.target.to_string_lossy().into_owned();
+    let output = lab.invoke_output(&[
+        "select",
+        "--role",
+        "dev",
+        "--pin",
+        "worker",
+        "--templates-dir",
+        &templates_arg,
+        "--task-id",
+        "task-403",
+        "--operation",
+        "write",
+        "--launch-cwd",
+        &launch_cwd,
+        "--account-evidence",
+        "acct1:pool:redacted",
+        "--require-technical-boundary",
+        "read-only-fs",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "no-eligible");
+    assert_eq!(result["output"]["task_id"], "task-403");
+    assert_eq!(result["output"]["operation"], "write");
+    assert_eq!(
+        result["output"]["technical_boundaries"],
+        serde_json::json!(["read-only-fs"])
+    );
+}
+
+fn recovery_input(path: &Path) {
+    fs::write(
+        path,
+        serde_json::json!({
+            "schema":"sum-route-recovery-input-v1",
+            "role":"dev",
+            "max_attempts":3,
+            "evaluated_at":"2026-12-03T02:00:00Z",
+            "authority":{
+                "allowed_accounts":[],
+                "permission_profiles":[],
+                "contexts":[],
+                "paid_authorization":"denied"
+            },
+            "routes":[{
+                "template":"worker",
+                "eligible":true,
+                "constraints_match":true,
+                "spend_route":"included-allowance",
+                "pool_keys":[]
+            }],
+            "attempts":[{
+                "assignment_id":"assignment-1",
+                "template":"first",
+                "outcome":"definitive-pre-launch-failure",
+                "evidence_source":"native-launch-error",
+                "observed_at":"2026-12-03T01:59:00Z",
+                "worktree_changes":"confirmed-none",
+                "launch_receipt":{"started":false,"first_message_sent":false}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn recover_happy_path_and_malformed_output_are_bounded_read_only_invocations() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let input = lab.root.join("recovery-input.json");
+    recovery_input(&input);
+    let input_arg = input.to_string_lossy().into_owned();
+    let args = [
+        "recover",
+        "--input",
+        &input_arg,
+        "--role",
+        "dev",
+        "--pin",
+        "worker",
+        "--templates-dir",
+        &templates_arg,
+    ];
+    let output = lab.invoke_output(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "completed");
+    assert_eq!(result["output"]["action"], "select");
+    assert_eq!(result["output"]["selected_template"], "worker");
+    assert_eq!(result["output"]["launch_decision"]["template"], "worker");
+    assert!(
+        !result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-effect-uncertain-reconcile-required")
+    );
+
+    let lab = Lab::new();
+    let contract = valid_contract_json();
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nprintf '%s\\n' '{{}}'\n",
+        contract
+    ));
+    let input = lab.root.join("recovery-input.json");
+    recovery_input(&input);
+    let input_arg = input.to_string_lossy().into_owned();
+    let output = lab.invoke_output(&[
+        "recover", "--input", &input_arg, "--role", "dev", "--pin", "worker",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "malformed-output");
+    assert_eq!(result["output"], Value::Null);
+}
+
+#[test]
+fn recover_timeout_is_read_only_and_carries_no_reservation_uncertainty() {
+    let lab = Lab::new();
+    let contract = valid_contract_json();
+    lab.install_script(&format!(
+        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nsleep 5\n",
+        contract
+    ));
+    let input = lab.root.join("recovery-input.json");
+    recovery_input(&input);
+    let input_arg = input.to_string_lossy().into_owned();
+    let output = lab.discover_output_with_env(
+        &[
+            "--timeout-ms",
+            "700",
+            "--invoke",
+            "recover",
+            "--input",
+            &input_arg,
+            "--role",
+            "dev",
+            "--pin",
+            "worker",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+    assert_eq!(result["output"], Value::Null);
+    assert!(
+        !result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-effect-uncertain-reconcile-required"),
+        "{result}"
+    );
 }

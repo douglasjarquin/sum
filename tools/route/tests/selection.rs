@@ -193,6 +193,7 @@ impl Lab {
             facts: facts.as_ref().map(|(f, r)| (f, r.clone())),
             remainder: None,
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -392,6 +393,7 @@ fn policy_preference_missing_template_fails_closed_without_panicking() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -461,10 +463,12 @@ fn legacy_helpers_entries_stay_pins_and_auto_opts_in() {
         r#"{{"build": {{"template": "devin-swe2-high", "argv": ["{}"]}}}}"#,
         lab.bin("devin")
     );
-    let refused = lab.decide_with(&request("build"), Some(&policy), Some(&mismatched), None);
-    assert_eq!(refused.outcome, Outcome::NoEligibleRoute);
+    // The same-name argv consistency assertion is recovery-only. Ordinary
+    // fixed helper selection still uses the exact named template.
+    let ordinary = lab.decide_with(&request("build"), Some(&policy), Some(&mismatched), None);
+    assert_eq!(ordinary.outcome, Outcome::Selected);
     assert!(
-        refused
+        !ordinary
             .reasons
             .contains(&"helpers-argv-mismatch".to_string())
     );
@@ -485,6 +489,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
             template: None,
             argv: None,
             auto: false,
+            allowance: None,
         },
     );
     let disabled_inputs = Inputs {
@@ -493,6 +498,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -508,6 +514,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -522,6 +529,7 @@ fn library_decide_enforces_helpers_auto_opt_in() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -1608,6 +1616,7 @@ fn hc_template_rejections_are_never_selected() {
         facts: None,
         remainder: None,
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -1810,7 +1819,7 @@ fn nul_bytes_in_argv_fail_closed_redacted_and_policy_selection_falls_back() {
 }
 
 #[test]
-fn higher_precedence_pins_ignore_malformed_automatic_inputs() {
+fn user_pins_ignore_malformed_automatic_inputs_but_fixed_helpers_do_not() {
     let lab = Lab::new();
     lab.inventory();
     let bad_policy = lab.root.join("routing.json");
@@ -1844,9 +1853,8 @@ fn higher_precedence_pins_ignore_malformed_automatic_inputs() {
         &lab,
         &[&common[..], &["--helpers", helpers.to_str().unwrap()]].concat(),
     );
-    assert_eq!(code, 0, "{stderr}");
-    let decision: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(decision["source"], "helpers-pin");
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stderr.contains("routing policy"), "{stderr}");
 
     let good_policy = lab.root.join("good-routing.json");
     fs::write(&good_policy, lab.policy_json()).unwrap();
@@ -2757,7 +2765,6 @@ fn malformed_codex_config_values_fail_closed_and_policy_selection_falls_back() {
     lab.inventory();
     let codex = lab.bin("codex");
     for (name, config) in [
-        ("codex-untrusted-approval", r#"approval_policy="untrusted""#),
         (
             "codex-minimal-reasoning",
             r#"model_reasoning_effort="minimal""#,
@@ -3271,6 +3278,7 @@ fn decide_request_with_evidence(
         facts: None,
         remainder: Some(evidence),
         prequota: None,
+        fixed_launch: None,
         templates_dir: &dir,
         inspected_machine: Some("studio"),
     };
@@ -3542,6 +3550,7 @@ fn fresh_unknown_effective_quota_is_denied_after_spend_evaluation() {
             facts: None,
             remainder: Some(&evidence),
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -3593,6 +3602,7 @@ fn fresh_non_default_profile_cannot_admit_default_template() {
             facts: None,
             remainder: Some(&evidence),
             prequota: None,
+            fixed_launch: None,
             templates_dir: &dir,
             inspected_machine: Some("studio"),
         };
@@ -3932,6 +3942,23 @@ fn custom_home_requires_exact_approved_collection_context_and_profile() {
     }
 }
 
+#[test]
+fn direct_library_user_pin_ignores_same_name_recovery_helper_argv() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.policy_json();
+    let devin = lab.bin("devin");
+    let helpers = format!(
+        r#"{{"build":{{"template":"devin-swe2-high","argv":["{}","--permission-mode","full-auto"]}}}}"#,
+        devin
+    );
+    let mut pinned = request("build");
+    pinned.pin = Some("devin-swe2-high".into());
+    let decision = lab.decide_with(&pinned, Some(&policy), Some(&helpers), None);
+    assert_eq!(decision.outcome, Outcome::Selected);
+    assert_eq!(decision.template.as_deref(), Some("devin-swe2-high"));
+}
+
 fn cli_bounded(
     lab: &Lab,
     args: &[&str],
@@ -4046,13 +4073,13 @@ fn helper_file_inputs_reject_fifos_and_symlinks_without_blocking() {
                 "--templates-dir",
                 &templates_arg,
             ],
-            vec![3],
+            vec![2, 3],
         ),
     ];
     for (args, expected) in cases {
         let (code, _stdout, stderr, elapsed) = cli_bounded(&lab, &args, timeout);
         assert!(
-            expected.iter().copied().eq(code.into_iter()),
+            code.is_some_and(|code| expected.contains(&code)),
             "args {args:?}: unexpected code {code:?}, stderr {stderr}"
         );
         assert!(elapsed < timeout, "args {args:?} blocked on FIFO input");

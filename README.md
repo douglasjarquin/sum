@@ -46,6 +46,7 @@ Use separate Git worktrees for concurrent writers and freeze candidate inputs fo
 ## Adoption and development
 
 Use [independent adoption](docs/update.md) between sessions; preserve any serving legacy installation and its callbacks.
+[Update](skills/sum-update/SKILL.md) fast-forwards a clean instruction checkout between sessions and refreshes optional helpers that are already installed or explicitly requested.
 The excluded [Grok Bot packs and legacy software factory](docs/legacy.md) keep their existing contracts and a separate legacy target.
 
 Every implementation candidate receives independent review.

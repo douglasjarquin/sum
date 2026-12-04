@@ -6,6 +6,7 @@ description: Independently inspect a specified stable candidate and report concr
 
 Review retains the approved task's role and transport.
 For maintainer review under [Develop](../sum-develop/SKILL.md), use the current environment's supported independent reviewer and reporting route; no HC identity or `hc send` is required unless this is an actual HC assignment.
+A selected or granted task profile supplies only the exact launch authority recorded for that task; it does not authorize merging, production changes, new spending, another account, wider scope, or skipping independent review.
 A bounded reviewer remains a reviewer, even when inspecting Sum itself.
 
 Remain the bounded reviewer named by your brief.

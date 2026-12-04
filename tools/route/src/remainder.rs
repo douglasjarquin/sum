@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -366,6 +365,13 @@ pub struct EvidenceSet {
     /// Live producer outcome scoped to `provider\0profile\0collection-context`.
     /// Exact collection-context outcomes never leak across credential homes.
     pub scoped_context_outcomes: BTreeMap<String, String>,
+    /// Exact live refresh scopes that did not prove a fresh verified account.
+    /// This account-only verdict must not alter independent allowance evidence.
+    pub scoped_account_failures: BTreeSet<String>,
+    /// Exact live refresh scopes attempted by this routing decision. Once a live
+    /// refresh was attempted, pre-refresh captured account evidence cannot substitute
+    /// for that exact current-account scope.
+    pub attempted_live_scopes: BTreeSet<String>,
 }
 
 pub fn scoped_outcome_key(provider: &str, profile: &str) -> String {
@@ -431,7 +437,11 @@ impl EvidenceSet {
             .filter(|observation| observation.provider == provider)
             .collect();
         found.sort_by_key(|observation| {
-            std::cmp::Reverse(parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
+            std::cmp::Reverse(parse_time_precise(&observation.observed_at).unwrap_or((
+                i64::MIN,
+                false,
+                0,
+            )))
         });
         found
     }
@@ -752,34 +762,32 @@ fn valid_control_or_unknown(value: &str) -> bool {
     matches!(value, "true" | "false" | "unknown")
 }
 
-pub fn read_file(path: &Path) -> EvidenceSet {
+pub fn read_file(path: &Path) -> Result<EvidenceSet, String> {
     let label = format!(
         "evidence-file:{}",
         digest::short(&digest::bytes(path.display().to_string().as_bytes()))
     );
-    let bytes = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .and_then(|file| {
-            if !file.metadata()?.is_file() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "not a regular file",
-                ));
-            }
-            let mut bytes = Vec::new();
-            file.take(MAX_EVIDENCE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        });
-    match bytes {
-        Ok(bytes) => EvidenceSet::parse(&bytes, &label),
-        _ => EvidenceSet {
-            diagnostics: vec![format!("{label}:evidence-unavailable")],
-            ..EvidenceSet::default()
-        },
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
+    let file = options
+        .open(path)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_EVIDENCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(EvidenceSet::parse(&bytes, &label))
 }
 
 pub fn merge(sets: impl IntoIterator<Item = EvidenceSet>) -> EvidenceSet {
@@ -801,6 +809,12 @@ pub fn merge(sets: impl IntoIterator<Item = EvidenceSet>) -> EvidenceSet {
                 merged.scoped_context_outcomes.insert(scope, outcome);
             }
         }
+        merged
+            .scoped_account_failures
+            .append(&mut set.scoped_account_failures);
+        merged
+            .attempted_live_scopes
+            .append(&mut set.attempted_live_scopes);
         if merged.envelope_outcome.is_none() {
             merged.envelope_outcome = set.envelope_outcome;
         } else if set.envelope_outcome.is_some() {
@@ -833,35 +847,38 @@ pub fn credential_paths_absolute(
     provider: &str,
     credential_env: &[(String, Option<String>)],
 ) -> bool {
-    credential_env
+    let launch_bound = credential_context_launch_bound(provider, credential_env);
+    let explicit_valid = credential_env
         .iter()
         .filter(|(key, _)| credential_selector(provider, key) && credential_path_key(key))
         .all(|(_key, value)| {
-            value
-                .as_ref()
-                .is_none_or(|path| !path.is_empty() && Path::new(path).is_absolute())
-        })
-        && [
-            "HOME",
-            "XDG_DATA_HOME",
-            "CODEX_HOME",
-            "GROK_HOME",
-            "GROK_AUTH_JSON",
-            "GROK_AUTH_PATH",
-            "DEVIN_CREDENTIALS",
-            "DEVIN_HOME",
-        ]
-        .into_iter()
-        .filter(|key| credential_selector(provider, key))
-        .filter(|key| {
-            !credential_env
-                .iter()
-                .any(|(override_key, _)| override_key == key)
-        })
-        .all(|key| {
-            std::env::var_os(key)
-                .is_none_or(|path| !path.is_empty() && Path::new(&path).is_absolute())
-        })
+            value.as_ref().is_none_or(|path| {
+                (launch_bound && path.is_empty()) || Path::new(path).is_absolute()
+            })
+        });
+    explicit_valid
+        && (launch_bound
+            || [
+                "HOME",
+                "XDG_DATA_HOME",
+                "CODEX_HOME",
+                "GROK_HOME",
+                "GROK_AUTH_JSON",
+                "GROK_AUTH_PATH",
+                "DEVIN_CREDENTIALS",
+                "DEVIN_HOME",
+            ]
+            .into_iter()
+            .filter(|key| credential_selector(provider, key))
+            .filter(|key| {
+                !credential_env
+                    .iter()
+                    .any(|(override_key, _)| override_key == key)
+            })
+            .all(|key| {
+                std::env::var_os(key)
+                    .is_none_or(|path| !path.is_empty() && Path::new(&path).is_absolute())
+            }))
 }
 
 pub fn invoke_with_context(
@@ -920,20 +937,127 @@ pub fn credential_selector(provider: &str, key: &str) -> bool {
         }
 }
 
-pub fn collection_context_id(
-    provider: &str,
-    profile: &str,
-    credential_env: &[(String, Option<String>)],
-) -> String {
-    let mut parts: Vec<String> = credential_env
+fn canonical_credential_value(key: &str, value: &std::ffi::OsStr) -> String {
+    let raw = value.to_string_lossy();
+    if matches!(
+        key,
+        "HOME"
+            | "XDG_DATA_HOME"
+            | "CODEX_HOME"
+            | "GROK_HOME"
+            | "GROK_AUTH_PATH"
+            | "DEVIN_CREDENTIALS"
+            | "DEVIN_HOME"
+    ) {
+        let path = std::path::Path::new(raw.as_ref());
+        if path.is_absolute()
+            && let Ok(canonical) = std::fs::canonicalize(path)
+        {
+            return canonical.to_string_lossy().into_owned();
+        }
+    }
+    raw.into_owned()
+}
+
+fn credential_binding<'a>(
+    credential_env: &'a [(String, Option<String>)],
+    key: &str,
+) -> Option<&'a Option<String>> {
+    credential_env
         .iter()
-        .filter(|(key, _)| credential_selector(provider, key))
-        .map(|(key, value)| match value {
-            Some(value) => format!("set:{key}={value}"),
-            None => format!("unset:{key}"),
-        })
-        .collect();
-    for key in [
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
+
+fn credential_nonempty_absolute(credential_env: &[(String, Option<String>)], key: &str) -> bool {
+    credential_binding(credential_env, key)
+        .and_then(Option::as_deref)
+        .is_some_and(|value| !value.is_empty() && Path::new(value).is_absolute())
+}
+
+fn credential_cleared(credential_env: &[(String, Option<String>)], key: &str) -> bool {
+    credential_binding(credential_env, key)
+        .is_some_and(|value| value.as_deref().is_none_or(str::is_empty))
+}
+
+fn credential_explicitly_unset(credential_env: &[(String, Option<String>)], key: &str) -> bool {
+    credential_binding(credential_env, key).is_some_and(Option::is_none)
+}
+
+/// Resolves the collection profile understood by Remainder. Codex configuration
+/// profiles are launch-local permission settings; Remainder's native Codex
+/// credential source has only the default collection profile.
+pub fn remainder_collection_profile<'a>(
+    provider: &str,
+    config_profile: Option<&'a str>,
+) -> &'a str {
+    if provider == "codex" {
+        "default"
+    } else {
+        config_profile.unwrap_or("default")
+    }
+}
+
+/// Whether the validated launch argv explicitly binds every credential selector
+/// that can redirect this provider's account evidence in the HC core launch.
+pub fn credential_context_launch_bound(
+    provider: &str,
+    credential_env: &[(String, Option<String>)],
+) -> bool {
+    match provider {
+        "codex" => {
+            credential_nonempty_absolute(credential_env, "CODEX_HOME")
+                || (credential_cleared(credential_env, "CODEX_HOME")
+                    && credential_nonempty_absolute(credential_env, "HOME"))
+        }
+        "grok" => {
+            // Remainder treats any present GROK_AUTH as unsupported inline
+            // authentication and treats empty path variables as terminal errors.
+            // Only explicit launch unsets fall through to the next file source.
+            if !credential_explicitly_unset(credential_env, "GROK_AUTH") {
+                return false;
+            }
+            if credential_nonempty_absolute(credential_env, "GROK_AUTH_JSON") {
+                return true;
+            }
+            if !credential_explicitly_unset(credential_env, "GROK_AUTH_JSON") {
+                return false;
+            }
+            if credential_nonempty_absolute(credential_env, "GROK_AUTH_PATH") {
+                return true;
+            }
+            if !credential_explicitly_unset(credential_env, "GROK_AUTH_PATH") {
+                return false;
+            }
+            if credential_nonempty_absolute(credential_env, "GROK_HOME") {
+                return true;
+            }
+            credential_explicitly_unset(credential_env, "GROK_HOME")
+                && credential_nonempty_absolute(credential_env, "HOME")
+        }
+        "devin" => {
+            if credential_nonempty_absolute(credential_env, "DEVIN_CREDENTIALS") {
+                return true;
+            }
+            if !credential_explicitly_unset(credential_env, "DEVIN_CREDENTIALS") {
+                return false;
+            }
+            // Remainder v0.6.0 does not consume DEVIN_HOME. Because it may
+            // redirect a native launch without redirecting collection, no custom
+            // DEVIN_HOME form is an exact shared credential binding.
+            if !credential_explicitly_unset(credential_env, "DEVIN_HOME") {
+                return false;
+            }
+            credential_nonempty_absolute(credential_env, "XDG_DATA_HOME")
+                || (credential_cleared(credential_env, "XDG_DATA_HOME")
+                    && credential_nonempty_absolute(credential_env, "HOME"))
+        }
+        _ => false,
+    }
+}
+
+fn provider_credential_keys(provider: &str) -> impl Iterator<Item = &'static str> {
+    [
         "HOME",
         "XDG_DATA_HOME",
         "CODEX_HOME",
@@ -943,16 +1067,53 @@ pub fn collection_context_id(
         "GROK_AUTH_PATH",
         "DEVIN_CREDENTIALS",
         "DEVIN_HOME",
-    ] {
-        if !credential_selector(provider, key)
-            || credential_env
-                .iter()
-                .any(|(override_key, _)| override_key == key)
-        {
-            continue;
-        }
-        if let Some(value) = std::env::var_os(key) {
-            parts.push(format!("set:{key}={}", value.to_string_lossy()));
+    ]
+    .into_iter()
+    .filter(move |key| credential_selector(provider, key))
+}
+
+pub fn collection_context_id(
+    provider: &str,
+    profile: &str,
+    credential_env: &[(String, Option<String>)],
+) -> String {
+    let launch_bound = credential_context_launch_bound(provider, credential_env);
+    let mut parts: Vec<String> = credential_env
+        .iter()
+        .filter(|(key, _)| credential_selector(provider, key))
+        .map(|(key, value)| match value {
+            Some(value) => format!(
+                "set:{key}={}",
+                canonical_credential_value(key, std::ffi::OsStr::new(value))
+            ),
+            None => format!("unset:{key}"),
+        })
+        .collect();
+    if !launch_bound {
+        for key in [
+            "HOME",
+            "XDG_DATA_HOME",
+            "CODEX_HOME",
+            "GROK_HOME",
+            "GROK_AUTH",
+            "GROK_AUTH_JSON",
+            "GROK_AUTH_PATH",
+            "DEVIN_CREDENTIALS",
+            "DEVIN_HOME",
+        ] {
+            if !credential_selector(provider, key)
+                || credential_env
+                    .iter()
+                    .any(|(override_key, _)| override_key == key)
+            {
+                continue;
+            }
+            if let Some(value) = std::env::var_os(key) {
+                parts.push(format!(
+                    "set:{key}={}",
+                    canonical_credential_value(key, &value)
+                ));
+            }
         }
     }
     parts.sort();
@@ -974,6 +1135,9 @@ fn invocation_failure(
 ) -> EvidenceSet {
     let context = collection_context_id(provider, profile, credential_env);
     EvidenceSet {
+        attempted_live_scopes: BTreeSet::from([scoped_context_outcome_key(
+            provider, profile, &context,
+        )]),
         scoped_context_outcomes: BTreeMap::from([(
             scoped_context_outcome_key(provider, profile, &context),
             "unavailable".to_string(),
@@ -1046,6 +1210,13 @@ fn invoke_format(
             command.env_remove(key);
         }
     }
+    if credential_context_launch_bound(provider, credential_env) {
+        for key in provider_credential_keys(provider) {
+            if !credential_env.iter().any(|(bound, _)| bound == key) {
+                command.env_remove(key);
+            }
+        }
+    }
     let mut child = command.spawn().map_err(|_| (1, false))?;
     let mut stdout = child
         .stdout
@@ -1103,6 +1274,8 @@ fn invoke_format(
     }
     let mut set = EvidenceSet::parse(&stdout, &format!("remainder:{provider}"));
     let context = collection_context_id(provider, profile, credential_env);
+    set.attempted_live_scopes
+        .insert(scoped_context_outcome_key(provider, profile, &context));
     let scoped_outcome = set
         .scoped_outcomes
         .get(&scoped_outcome_key(provider, profile))
@@ -1121,6 +1294,20 @@ fn invoke_format(
     }
     for observation in &mut set.observations {
         observation.collection_context = Some(context.clone());
+    }
+    let verified_account = set.observations.iter().any(|observation| {
+        observation.provider == provider
+            && observation.profile == profile
+            && observation.collection_context.as_deref() == Some(context.as_str())
+            && observation.outcome == "complete"
+            && observation.freshness == "fresh"
+            && observation.account.binding == "verified"
+            && !observation.account.last_observed.is_empty()
+            && !observation.account.disputed
+    });
+    if !verified_account {
+        set.scoped_account_failures
+            .insert(scoped_context_outcome_key(provider, profile, &context));
     }
     if set.observations.is_empty()
         && set.typed_diagnostics.is_empty()
@@ -1186,6 +1373,9 @@ pub struct AllowanceAssessment {
     #[serde(default)]
     pub pool_keys: Vec<String>,
     pub account_binding: String,
+    /// Redacted supported account identity, distinct from the binding status word.
+    #[serde(default)]
+    pub account_identity: Option<String>,
     /// Redacted source identity: an exact opaque sbv1 reference when available,
     /// otherwise only a digest of the local source identity.
     pub source_context: String,
@@ -1924,7 +2114,9 @@ fn reconcile_equal_time_observations(observations: &[&Observation]) -> Observati
         ordered
             .iter()
             .filter_map(|observation| observation.source_at.as_deref())
-            .min_by_key(|source_at| parse_time_precise(source_at).unwrap_or((i64::MAX, u32::MAX)))
+            .min_by_key(|source_at| {
+                parse_time_precise(source_at).unwrap_or((i64::MAX, true, u32::MAX))
+            })
             .map(str::to_string)
     };
     merged.freshness = if ordered
@@ -2036,14 +2228,14 @@ pub fn assess_at(
                     launch_env_keys,
                     launch_profile,
                     collection_context,
+                    false,
                 )
             })
             .collect()
     };
-    let Some(newest_time) = observations
-        .first()
-        .map(|observation| parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)))
-    else {
+    let Some(newest_time) = observations.first().map(|observation| {
+        parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, false, 0))
+    }) else {
         return absent_assessment(
             &provider,
             evidence,
@@ -2055,7 +2247,8 @@ pub fn assess_at(
     let newest_observations: Vec<_> = observations
         .into_iter()
         .filter(|observation| {
-            parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, 0)) == newest_time
+            parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, false, 0))
+                == newest_time
         })
         .collect();
     let reconciled = reconcile_equal_time_observations(&newest_observations);
@@ -2063,6 +2256,10 @@ pub fn assess_at(
     let context_ok = true;
     let mut status = match observation.freshness.as_str() {
         "stale" => AllowanceStatus::Stale,
+        // Freshness is an independent affirmative axis. Complete or partial
+        // observations with unknown freshness never become usable merely
+        // because their value collection succeeded.
+        "unknown" => AllowanceStatus::Unknown,
         _ if matches!(observation.outcome.as_str(), "unavailable") => AllowanceStatus::Unavailable,
         _ if observation.outcome == "partial" => AllowanceStatus::Partial,
         "fresh" if observation.account.binding == "historical" => {
@@ -2252,6 +2449,8 @@ pub fn assess_at(
     assessment.pool_keys = pool_keys;
     assessment.pool_key = primary_pool.or_else(|| assessment.pool_keys.first().cloned());
     assessment.account_binding = observation.account.binding.clone();
+    assessment.account_identity = (!observation.account.last_observed.is_empty())
+        .then(|| redacted_opaque(&observation.account.last_observed));
     assessment.source_context = source_context(observation);
     assessment.windows = window_names;
     assessment.unit = unit.as_deref().map(safe_unit);
@@ -2344,6 +2543,7 @@ fn absent_assessment(
         pool_key: None,
         pool_keys: Vec::new(),
         account_binding: "unknown".into(),
+        account_identity: None,
         source_context: "unknown".into(),
         windows: Vec::new(),
         unit: None,
@@ -2364,6 +2564,170 @@ fn absent_assessment(
     }
 }
 
+/// Returns the current verified account identity for one exact launch credential
+/// context. Only complete, fresh, same-context evidence is identity proof; stale,
+/// unavailable, partial, historical, unknown, mismatched, or conflicting account
+/// evidence is not a fallback identity source.
+pub enum LaunchAccountEvidence {
+    Absent,
+    Unusable,
+    Fresh(String),
+}
+
+fn replay_time_eligible(observation: &Observation, now: i64) -> bool {
+    let Some(observed) = parse_time(&observation.observed_at) else {
+        return false;
+    };
+    let source_observed = observation
+        .source_at
+        .as_deref()
+        .and_then(parse_time)
+        .unwrap_or(observed);
+    let evidence_time = observed.min(source_observed);
+    observed <= now + 60
+        && source_observed <= now + 60
+        && now.saturating_sub(evidence_time) <= REPLAY_MAX_AGE_SECONDS
+}
+
+pub fn verified_fresh_account_for_launch(
+    evidence: &EvidenceSet,
+    harness: &str,
+    policy: Option<&AllowancePolicy>,
+    launch_context: (&[String], Option<&str>, Option<&str>),
+) -> LaunchAccountEvidence {
+    let (launch_env_keys, launch_profile, collection_context) = launch_context;
+    let provider = policy
+        .and_then(|policy| policy.provider.clone())
+        .unwrap_or_else(|| harness.to_string());
+    if provider != harness || !matches!(provider.as_str(), "codex" | "grok" | "devin") {
+        return LaunchAccountEvidence::Absent;
+    }
+    let profile = launch_profile.unwrap_or("default");
+    let unscoped_allowed = unscoped_outcome_allowed(&provider, policy, launch_env_keys);
+    let exact_scope =
+        scoped_context_outcome_key(&provider, profile, collection_context.unwrap_or_default());
+    let live_attempted =
+        collection_context.is_some() && evidence.attempted_live_scopes.contains(&exact_scope);
+    let scoped_unavailable = collection_context.is_some_and(|context| {
+        evidence
+            .scoped_account_failures
+            .contains(&scoped_context_outcome_key(&provider, profile, context))
+    }) || collection_context
+        .and_then(|context| {
+            evidence
+                .scoped_context_outcomes
+                .get(&scoped_context_outcome_key(&provider, profile, context))
+        })
+        .map(String::as_str)
+        .or_else(|| {
+            (!live_attempted && unscoped_allowed).then_some(())?;
+            evidence
+                .scoped_outcomes
+                .get(&scoped_outcome_key(&provider, profile))
+                .map(String::as_str)
+        })
+        == Some("unavailable");
+    // A failed same-scope refresh is newer authority than any pre-refresh
+    // captured identity for that scope. Once live collection was attempted,
+    // unscoped captured outcomes and observations never substitute for the live
+    // result; unrelated provider/profile/context keys remain isolated.
+    if scoped_unavailable {
+        return LaunchAccountEvidence::Unusable;
+    }
+    let observations: Vec<_> = evidence
+        .for_provider(&provider)
+        .into_iter()
+        .filter(|observation| {
+            (!live_attempted
+                || collection_context.is_some_and(|context| {
+                    observation.collection_context.as_deref() == Some(context)
+                }))
+                && template_context_matches(
+                    &provider,
+                    observation,
+                    policy,
+                    launch_env_keys,
+                    launch_profile,
+                    collection_context,
+                    true,
+                )
+        })
+        .collect();
+    let now = unix_now();
+    let current_observations: Vec<_> = if live_attempted {
+        observations
+            .iter()
+            .copied()
+            .filter(|observation| replay_time_eligible(observation, now))
+            .collect()
+    } else {
+        observations.clone()
+    };
+    if live_attempted {
+        let accounts: BTreeSet<&str> = current_observations
+            .iter()
+            .filter(|observation| {
+                observation.outcome == "complete"
+                    && observation.freshness == "fresh"
+                    && observation.account.binding == "verified"
+                    && !observation.account.disputed
+                    && !observation.account.last_observed.is_empty()
+            })
+            .map(|observation| observation.account.last_observed.as_str())
+            .collect();
+        if accounts.len() > 1 {
+            return LaunchAccountEvidence::Unusable;
+        }
+    }
+    let Some(newest_time) = current_observations.first().map(|observation| {
+        parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, false, 0))
+    }) else {
+        if live_attempted {
+            return LaunchAccountEvidence::Unusable;
+        }
+        let scoped = collection_context
+            .and_then(|context| {
+                evidence
+                    .scoped_context_outcomes
+                    .get(&scoped_context_outcome_key(&provider, profile, context))
+            })
+            .map(String::as_str)
+            .or_else(|| {
+                unscoped_allowed.then_some(())?;
+                evidence
+                    .scoped_outcomes
+                    .get(&scoped_outcome_key(&provider, profile))
+                    .map(String::as_str)
+            });
+        return if scoped == Some("unavailable") {
+            LaunchAccountEvidence::Unusable
+        } else {
+            LaunchAccountEvidence::Absent
+        };
+    };
+    let newest: Vec<_> = current_observations
+        .into_iter()
+        .filter(|observation| {
+            parse_time_precise(&observation.observed_at).unwrap_or((i64::MIN, false, 0))
+                == newest_time
+        })
+        .collect();
+    let observation = reconcile_equal_time_observations(&newest);
+    if observation.freshness != "fresh"
+        || observation.outcome != "complete"
+        || observation.account.binding != "verified"
+        || observation.account.disputed
+        || observation.account.last_observed.is_empty()
+    {
+        return LaunchAccountEvidence::Unusable;
+    }
+    let now = unix_now();
+    if !replay_time_eligible(&observation, now) {
+        return LaunchAccountEvidence::Unusable;
+    }
+    LaunchAccountEvidence::Fresh(observation.account.last_observed)
+}
+
 fn template_context_matches(
     provider: &str,
     observation: &Observation,
@@ -2371,6 +2735,7 @@ fn template_context_matches(
     launch_env_keys: &[String],
     launch_profile: Option<&str>,
     collection_context: Option<&str>,
+    account_identity: bool,
 ) -> bool {
     let custom_context = launch_env_keys
         .iter()
@@ -2393,12 +2758,18 @@ fn template_context_matches(
     };
     if !provenance_matches
         || observation.profile != effective_profile
-        || observation.account.binding == "mismatch"
+        || (!account_identity && observation.account.binding == "mismatch")
     {
         return false;
     }
     match expected {
-        None | Some("default") => !custom_context,
+        None | Some("default") => {
+            if account_identity && custom_context {
+                observed_context.is_some()
+            } else {
+                !custom_context
+            }
+        }
         Some(reference) if valid_source_reference(reference) => {
             established_reference == Some(reference)
         }
@@ -3213,10 +3584,10 @@ pub fn format_time(seconds: i64) -> String {
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
     let day = doy - (153 * mp + 2) / 5 + 1;
     format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
@@ -3226,29 +3597,43 @@ pub fn format_time(seconds: i64) -> String {
     )
 }
 
+pub type PreciseInstant = (i64, bool, u32);
+
+pub fn format_instant(seconds: i64, nanos: u32) -> String {
+    format_precise_instant((seconds, false, nanos))
+}
+
+pub fn format_precise_instant((seconds, leap_second, nanos): PreciseInstant) -> String {
+    let mut formatted = format_time(seconds);
+    if leap_second {
+        formatted.replace_range(17..19, "60");
+    }
+    if nanos != 0 {
+        let mut fraction = format!("{nanos:09}");
+        while fraction.ends_with('0') {
+            fraction.pop();
+        }
+        formatted.pop();
+        formatted.push('.');
+        formatted.push_str(&fraction);
+        formatted.push('Z');
+    }
+    formatted
+}
+
 pub fn current_time() -> String {
     format_time(unix_now())
 }
 
-pub fn parse_time_precise(value: &str) -> Option<(i64, u32)> {
-    let seconds = parse_time(value)?;
-    let bytes = value.as_bytes();
-    if bytes.get(19) != Some(&b'.') {
-        return Some((seconds, 0));
-    }
-    let mut end = 20;
-    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-        end += 1;
-    }
-    let digits = std::str::from_utf8(&bytes[20..end]).ok()?;
-    let mut nanos = digits.parse::<u32>().ok()?;
-    for _ in digits.len()..9 {
-        nanos *= 10;
-    }
-    Some((seconds, nanos))
+pub fn parse_time_precise(value: &str) -> Option<PreciseInstant> {
+    parse_time_parts(value)
 }
 
 pub fn parse_time(value: &str) -> Option<i64> {
+    parse_time_parts(value).map(|(seconds, leap_second, _)| seconds + i64::from(leap_second))
+}
+
+fn parse_time_parts(value: &str) -> Option<PreciseInstant> {
     let bytes = value.as_bytes();
     if bytes.len() < 20
         || bytes.get(4) != Some(&b'-')
@@ -3292,8 +3677,7 @@ pub fn parse_time(value: &str) -> Option<i64> {
         30,
         31,
     ];
-    if year == 0
-        || !(1..=12).contains(&month)
+    if !(1..=12).contains(&month)
         || day == 0
         || day > i64::from(days_in_month[(month - 1) as usize])
         || hour > 23
@@ -3303,6 +3687,7 @@ pub fn parse_time(value: &str) -> Option<i64> {
         return None;
     }
     let mut index = 19;
+    let mut nanos = 0u32;
     if bytes.get(index) == Some(&b'.') {
         index += 1;
         let start = index;
@@ -3311,6 +3696,11 @@ pub fn parse_time(value: &str) -> Option<i64> {
         }
         if index == start || index - start > 9 {
             return None;
+        }
+        let digits = std::str::from_utf8(&bytes[start..index]).ok()?;
+        nanos = digits.parse::<u32>().ok()?;
+        for _ in digits.len()..9 {
+            nanos *= 10;
         }
     }
     let offset = if bytes.get(index) == Some(&b'Z') {
@@ -3336,8 +3726,15 @@ pub fn parse_time(value: &str) -> Option<i64> {
     if index != bytes.len() {
         return None;
     }
+    let leap_second = second == 60;
+    let effective_second = if leap_second { 59 } else { second };
     let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + effective_second - offset;
+    let minimum = days_from_civil(0, 1, 1) * 86_400;
+    let maximum = days_from_civil(9999, 12, 31) * 86_400 + 86_399;
+    (minimum..=maximum)
+        .contains(&seconds)
+        .then_some((seconds, leap_second, nanos))
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {

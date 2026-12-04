@@ -5,7 +5,7 @@ There is no required Sum executable, registry, task database, receipt protocol, 
 The `sum-verify` binary under `tools/verify/` is a separate, optional developer tool for the [verification contract](../VERIFY.md); ordinary instruction use never builds, installs, or runs it.
 The `sum-judge` helper under `tools/judge/` is likewise an optional bounded-judgment tool documented in [Bounded judgments](judgments.md); ordinary instruction use never builds, installs, or runs it.
 The optional `sum-route` helper under `tools/route/` is a short-lived command that can select an approved HC template before a native launch; see [template routing](routing.md).
-Its `contract` and `inspect` commands are read-only and side-effect-free; `explain` and `select` write nothing and never maintain admission state, although an explicit `--remainder-live` request may refresh Remainder's own cache.
+Its `contract` and `inspect` commands are read-only and side-effect-free; `explain`, `select`, and `recover` write nothing and never maintain admission state, although an explicit `--remainder-live` request may refresh Remainder's own cache.
 Explicit local admission reservation commands maintain caller-owned local admission files only when explicitly used.
 It runs no service, daemon, startup wrapper, worker transport, task registry, or background coordinator, and Work and factory launches without it keep their manual or fixed choices.
 The already-running native agent remains the caller: it reads the task and standing policy, supplies facts through the established owners, optionally invokes the compatible helper, receives a structured decision or unavailability result, performs the existing HC launch itself, and records the assignment evidence.

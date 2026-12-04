@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::digest;
+use crate::remainder;
 
 pub const MAX_RESERVATION_RECORD_BYTES: usize = 32 * 1024;
 
@@ -113,6 +114,14 @@ pub struct ReserveRequest {
     pub repository: Option<String>,
     pub checkout: Option<String>,
     pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseIdentity {
+    pub assignment_id: Option<String>,
+    pub role: Option<String>,
+    pub template: Option<String>,
+    pub task_id: Option<String>,
 }
 
 pub struct Store {
@@ -385,11 +394,59 @@ impl Store {
         Ok(reservation)
     }
 
-    pub fn release(&self, reservation_id: &str) -> Result<Reservation, String> {
+    /// Atomically release only the exact expected state. Releasing an active or
+    /// uncertain reservation requires reconciliation first; comparison and write
+    /// happen under the same admission lock. Terminal records remain immutable.
+    pub fn release(
+        &self,
+        reservation_id: &str,
+        expected_state: ReservationState,
+    ) -> Result<Reservation, String> {
+        self.release_with_identity(reservation_id, expected_state, &ReleaseIdentity::default())
+    }
+
+    /// Atomically release only the exact expected state and assignment identity.
+    pub fn release_with_identity(
+        &self,
+        reservation_id: &str,
+        expected_state: ReservationState,
+        identity: &ReleaseIdentity,
+    ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
+        if identity
+            .assignment_id
+            .as_ref()
+            .is_some_and(|expected| *expected != reservation.assignment_id)
+            || identity
+                .role
+                .as_ref()
+                .is_some_and(|expected| *expected != reservation.role)
+            || identity
+                .template
+                .as_ref()
+                .is_some_and(|expected| *expected != reservation.template)
+            || identity
+                .task_id
+                .as_ref()
+                .is_some_and(|expected| *expected != reservation.task_id)
+        {
+            return Err("reservation-identity-mismatch".into());
+        }
         if reservation.state.is_terminal() {
-            return Ok(reservation);
+            if reservation.state == expected_state {
+                return Ok(reservation);
+            }
+            return Err("reservation-state-changed".into());
+        }
+        if reservation.state != expected_state {
+            return Err("reservation-state-changed".into());
+        }
+        if matches!(
+            reservation.state,
+            ReservationState::Active | ReservationState::Uncertain
+        ) {
+            return Err("reservation-not-releasable".into());
         }
         reservation.state = ReservationState::Released;
         reservation.updated_at = now();
@@ -423,6 +480,23 @@ impl Store {
     pub fn reservations(&self) -> Result<Vec<Reservation>, String> {
         let _lock = self.lock()?;
         self.read_all_locked()
+    }
+
+    /// Read an existing initialized store without creating directories or taking the lock file.
+    pub fn reservations_readonly(root: impl AsRef<Path>) -> Result<Vec<Reservation>, String> {
+        let root = root.as_ref().to_path_buf();
+        let metadata =
+            fs::symlink_metadata(&root).map_err(|_| "coordination-store-missing".to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err("coordination directory must not be a symlink".into());
+        }
+        if !metadata.is_dir() {
+            return Err("coordination-store-missing".into());
+        }
+        validate_private_dir(&root, "coordination directory")?;
+        validate_private_dir(&root.join("reservations"), "reservations directory")?;
+        let store = Store { root };
+        store.read_all_locked()
     }
 
     fn lock_existing(&self) -> Result<Option<Lock>, String> {
@@ -866,21 +940,5 @@ fn now() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        day_seconds / 3600,
-        day_seconds % 3600 / 60,
-        day_seconds % 60
-    )
+    remainder::format_time(seconds)
 }

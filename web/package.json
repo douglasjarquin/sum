@@ -12,15 +12,16 @@
     "preview": "astro preview",
     "check": "astro check",
     "test:unit": "node --test test/*.test.mjs",
-    "test:e2e": "playwright test",
+    "test:e2e": "e2e run --reporter list,junit",
     "test": "aubr test:unit && aubr test:e2e"
   },
   "devDependencies": {
     "@astrojs/check": "0.9.12",
     "@astrojs/sitemap": "3.7.5",
-    "@playwright/test": "1.62.1",
+    "@e2e-dev/web": "0.17.2",
     "@types/node": "25.2.3",
     "astro": "7.4.12",
+    "e2e": "0.26.1",
     "typescript": "5.9.3"
   }
 }

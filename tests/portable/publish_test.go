@@ -227,27 +227,28 @@ func screenshot(t *testing.T, width, height int, r, g, b uint8) mediaFile {
 }
 
 // tinyVideo is a real, probe-able clip when the tool under test can find ffmpeg (mp4); otherwise webm bytes the publisher accepts by declared type.
+// The lab appends its PATH after the inherited environment, and os/exec keeps the last value. That is the PATH the tool sees.
 func (l *publishLab) tinyVideo(color string) mediaFile {
 	l.t.Helper()
 	meta := map[string]any{"role": "screencast-converted", "derived": true, "frames": 4, "duration_ms": 400}
+	var path string
 	for _, entry := range l.env {
-		path, isPath := strings.CutPrefix(entry, "PATH=")
-		if !isPath {
+		if value, ok := strings.CutPrefix(entry, "PATH="); ok {
+			path = value
+		}
+	}
+	for _, dir := range filepath.SplitList(path) {
+		ffmpeg := filepath.Join(dir, "ffmpeg")
+		if info, err := os.Stat(ffmpeg); err != nil || info.IsDir() {
 			continue
 		}
-		for _, dir := range filepath.SplitList(path) {
-			ffmpeg := filepath.Join(dir, "ffmpeg")
-			if info, err := os.Stat(ffmpeg); err != nil || info.IsDir() {
-				continue
-			}
-			out := filepath.Join(l.t.TempDir(), "clip.mp4")
-			cmd := exec.Command(ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c="+color+":s=32x32:d=0.4:r=10", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out)
-			if output, err := cmd.CombinedOutput(); err != nil {
-				l.t.Fatalf("ffmpeg: %v\n%s", err, output)
-			}
-			meta["type"] = "video/mp4"
-			return mediaFile{"screencast.mp4", []byte(readFile(l.t, out)), meta}
+		out := filepath.Join(l.t.TempDir(), "clip.mp4")
+		cmd := exec.Command(ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c="+color+":s=32x32:d=0.4:r=10", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			l.t.Fatalf("ffmpeg: %v\n%s", err, output)
 		}
+		meta["type"] = "video/mp4"
+		return mediaFile{"screencast.mp4", []byte(readFile(l.t, out)), meta}
 	}
 	meta["type"] = "video/webm"
 	return mediaFile{"screencast.webm", append([]byte("\x1aE\xdf\xa3"), bytes.Repeat([]byte(color), 40)...), meta}
