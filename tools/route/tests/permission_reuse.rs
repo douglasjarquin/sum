@@ -2900,6 +2900,198 @@ fn missing_implicit_codex_home_is_an_absent_user_layer_not_invalid_config() {
     );
 }
 
+fn write_read_only_user_config(home: &Path) {
+    fs::create_dir_all(home).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"disabled\"\n",
+    )
+    .unwrap();
+}
+
+fn write_read_only_implicit_config(home: &Path) {
+    write_read_only_user_config(&home.join(".codex"));
+}
+
+fn implicit_read_only_template(lab: &Lab, home: &Path) {
+    lab.template(
+        "codex-inherited",
+        &format!(
+            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
+            home.display(),
+            lab.bin("codex")
+        ),
+    );
+}
+
+fn assert_boundary_selected(lab: &Lab, facts: &template::LaunchFacts) {
+    let output = select_inherited_boundary(lab, &lab.root.join("cwd"), facts);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_boundary_unknown(lab: &Lab, facts: &template::LaunchFacts) {
+    let output = select_inherited_boundary(lab, &lab.root.join("cwd"), facts);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("technical-boundary-unknown:read-only-fs"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn relative_wrapper_codex_home_resolves_against_launch_cwd() {
+    let lab = Lab::new();
+    lab.inventory();
+    let launch_cwd = lab.root.join("cwd");
+    write_read_only_user_config(&launch_cwd.join("relative-home"));
+    lab.template(
+        "codex-inherited",
+        &format!(
+            "'/usr/bin/env' 'CODEX_HOME=relative-home' '{}' '--no-daemon'",
+            lab.bin("codex")
+        ),
+    );
+    let facts = lab.facts_boundary("codex-inherited");
+    assert_eq!(
+        facts.permission_posture,
+        PermissionPosture::Observed,
+        "{}",
+        facts.effective_permission
+    );
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=read-only"),
+        "{}",
+        facts.effective_permission
+    );
+    assert_boundary_selected(&lab, &facts);
+}
+
+#[test]
+fn wrapper_unset_and_empty_codex_home_use_implicit_home() {
+    for prefix in ["'-u' 'CODEX_HOME'", "'CODEX_HOME='"] {
+        let lab = Lab::new();
+        lab.inventory();
+        let home = lab.root.join("implicit-home");
+        write_read_only_implicit_config(&home);
+        lab.template(
+            "codex-inherited",
+            &format!(
+                "'/usr/bin/env' {} 'HOME={}' '{}' '--no-daemon'",
+                prefix,
+                home.display(),
+                lab.bin("codex")
+            ),
+        );
+        let facts = lab.facts_boundary("codex-inherited");
+        assert_eq!(
+            facts.permission_posture,
+            PermissionPosture::Observed,
+            "{prefix}: {}",
+            facts.effective_permission
+        );
+        assert!(
+            facts
+                .effective_permission
+                .contains("config:sandbox_mode=read-only"),
+            "{prefix}: {}",
+            facts.effective_permission
+        );
+        assert_boundary_selected(&lab, &facts);
+    }
+}
+
+#[test]
+fn ambient_relative_codex_home_resolves_against_launch_cwd_through_public_inspect() {
+    let lab = Lab::new();
+    lab.inventory();
+    let launch_cwd = lab.root.join("cwd");
+    write_read_only_user_config(&launch_cwd.join("relative-home"));
+    lab.template(
+        "codex-ambient-relative",
+        &format!("'{}' '--no-daemon'", lab.bin("codex")),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+        .args([
+            "inspect",
+            "codex-ambient-relative",
+            "--templates-dir",
+            lab.root.join("templates").to_str().unwrap(),
+            "--launch-cwd",
+            launch_cwd.to_str().unwrap(),
+        ])
+        .env("CODEX_HOME", "relative-home")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let facts: template::LaunchFacts = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+    assert!(
+        facts
+            .effective_permission
+            .contains("config:sandbox_mode=read-only"),
+        "{}",
+        facts.effective_permission
+    );
+}
+
+#[test]
+fn invalid_implicit_codex_home_entries_fail_closed_and_valid_symlinks_select() {
+    let lab = Lab::new();
+    lab.inventory();
+
+    let dangling_entry_home = lab.root.join("dangling-entry-home");
+    fs::create_dir_all(&dangling_entry_home).unwrap();
+    std::os::unix::fs::symlink(
+        lab.root.join("missing-codex-target"),
+        dangling_entry_home.join(".codex"),
+    )
+    .unwrap();
+    implicit_read_only_template(&lab, &dangling_entry_home);
+    let facts = lab.facts_boundary("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
+    assert_boundary_unknown(&lab, &facts);
+
+    let dangling_home = lab.root.join("dangling-home");
+    std::os::unix::fs::symlink(lab.root.join("missing-home-target"), &dangling_home).unwrap();
+    implicit_read_only_template(&lab, &dangling_home);
+    let facts = lab.facts_boundary("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
+    assert_boundary_unknown(&lab, &facts);
+
+    let config_store = lab.root.join("valid-config-store");
+    fs::create_dir_all(&config_store).unwrap();
+    let physical_home = lab.root.join("valid-physical-home");
+    fs::create_dir_all(&physical_home).unwrap();
+    std::os::unix::fs::symlink(&config_store, physical_home.join(".codex")).unwrap();
+    let home_alias = lab.root.join("valid-home-alias");
+    std::os::unix::fs::symlink(&physical_home, &home_alias).unwrap();
+    implicit_read_only_template(&lab, &home_alias);
+    let facts = lab.facts_boundary("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Requested);
+    assert_boundary_selected(&lab, &facts);
+}
+
 #[test]
 fn inherited_writable_roots_use_physical_symlinked_codex_home() {
     let lab = Lab::new();

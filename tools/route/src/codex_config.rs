@@ -42,9 +42,48 @@ fn override_value<'a>(
         .map(|(_, value)| value)
 }
 
-fn absolute_env_path(value: Option<&String>) -> Option<PathBuf> {
-    let path = PathBuf::from(value?);
-    path.is_absolute().then_some(path)
+enum EffectiveEnvPath {
+    Unset,
+    Value(PathBuf),
+}
+
+fn effective_env_path(env_overrides: &[(String, Option<String>)], key: &str) -> EffectiveEnvPath {
+    let value = match override_value(env_overrides, key) {
+        Some(value) => value.as_ref().map(std::ffi::OsString::from),
+        None => std::env::var_os(key),
+    };
+    match value {
+        Some(value) if !value.is_empty() => EffectiveEnvPath::Value(PathBuf::from(value)),
+        _ => EffectiveEnvPath::Unset,
+    }
+}
+
+#[cfg(unix)]
+fn passwd_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let mut result = std::ptr::null_mut();
+        let mut buffer = vec![0_u8; 16 * 1024];
+        let status = libc::getpwuid_r(
+            libc::geteuid(),
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        );
+        if status != 0 || result.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        let bytes = std::ffi::CStr::from_ptr(entry.pw_dir).to_bytes();
+        (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
+    }
+}
+
+#[cfg(not(unix))]
+fn passwd_home() -> Option<PathBuf> {
+    None
 }
 
 enum CodexHome {
@@ -52,24 +91,65 @@ enum CodexHome {
     Implicit(PathBuf),
 }
 
-fn codex_home(env_overrides: &[(String, Option<String>)]) -> Option<CodexHome> {
-    if let Some(value) = override_value(env_overrides, "CODEX_HOME") {
-        return absolute_env_path(value.as_ref()).map(CodexHome::Explicit);
+fn existing_directory_or_creatable_descendant(path: &Path) -> bool {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                return std::fs::metadata(ancestor)
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
     }
-    if let Some(path) = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        return Some(CodexHome::Explicit(path));
+    false
+}
+
+fn implicit_home_entries_valid(home: &Path) -> bool {
+    if !existing_directory_or_creatable_descendant(home) {
+        return false;
     }
-    if let Some(value) = override_value(env_overrides, "HOME") {
-        return absolute_env_path(value.as_ref())
-            .map(|home| CodexHome::Implicit(home.join(".codex")));
+    match std::fs::metadata(home) {
+        Ok(metadata) if metadata.is_dir() => {
+            let codex_home = home.join(".codex");
+            match std::fs::symlink_metadata(&codex_home) {
+                Ok(_) => std::fs::metadata(&codex_home)
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        }
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|home| CodexHome::Implicit(home.join(".codex")))
+}
+
+fn explicit_codex_home(path: PathBuf, launch_base: &Path) -> Option<PathBuf> {
+    let spelled = if path.is_absolute() {
+        path
+    } else {
+        launch_base.join(path)
+    };
+    let metadata = std::fs::metadata(&spelled).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    std::fs::canonicalize(&spelled).ok()
+}
+
+fn codex_home(env_overrides: &[(String, Option<String>)], launch_base: &Path) -> Option<CodexHome> {
+    if let EffectiveEnvPath::Value(path) = effective_env_path(env_overrides, "CODEX_HOME") {
+        return explicit_codex_home(path, launch_base).map(CodexHome::Explicit);
+    }
+    let home = match effective_env_path(env_overrides, "HOME") {
+        EffectiveEnvPath::Value(path) if path.is_absolute() => path,
+        EffectiveEnvPath::Value(path) => normalize_lexically(&launch_base.join(path)),
+        EffectiveEnvPath::Unset => passwd_home()?,
+    };
+    implicit_home_entries_valid(&home).then(|| CodexHome::Implicit(home.join(".codex")))
 }
 
 fn read_regular_with_flags(
@@ -789,12 +869,6 @@ fn inspect_with_managed_path(
     launch_cwd: Option<&Path>,
     managed_path: &Path,
 ) -> Result<CodexConfigEvidence, CodexConfigError> {
-    let home = match codex_home(env_overrides).ok_or(CodexConfigError::HomeUnavailable)? {
-        CodexHome::Explicit(home) => {
-            std::fs::canonicalize(&home).map_err(|_| CodexConfigError::Invalid)?
-        }
-        CodexHome::Implicit(home) => home,
-    };
     let launch_cwd = launch_cwd.ok_or(CodexConfigError::LaunchCwdMissing)?;
     let launch_cwd = if launch_cwd.is_absolute() {
         launch_cwd.to_path_buf()
@@ -807,6 +881,10 @@ fn inspect_with_managed_path(
     if !launch_cwd.is_dir() {
         return Err(CodexConfigError::Invalid);
     }
+    let home =
+        match codex_home(env_overrides, &launch_cwd).ok_or(CodexConfigError::HomeUnavailable)? {
+            CodexHome::Explicit(home) | CodexHome::Implicit(home) => home,
+        };
     unmodeled_input_present(&home)?;
     // Codex 0.173.0 orders system below user, selected v2 profile, trusted
     // project layers, and CLI runtime input. The legacy managed layer is above
