@@ -1945,6 +1945,180 @@ fn uniquely_cleared_and_identical_target_controls_select_with_null_handoff() {
     }
 }
 
+fn unreceipted_erased_attempt_c_history() -> Vec<Value> {
+    let mut rows = uniquely_cleared_attempt_c_history();
+    rows[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("reconciliation_receipt");
+    rows
+}
+
+fn checkpointless_intermediate_receipt_history() -> Vec<Value> {
+    let mut rows = intermediate_receipt_history(false, true);
+    for row in &mut rows {
+        row.as_object_mut().unwrap().remove("checkpoint_ref");
+    }
+    rows
+}
+
+fn assert_attempt_c_handoff(decision: &Value, context: &str) {
+    assert_eq!(
+        decision["handoff"]["source_assignment_id"], "attempt-c",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["checkpoint_ref"], "checkpoint-c",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["handoff"]["preserved_candidate_head"], "5555555",
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["preserved_candidate_head"], "5555555",
+        "{context}: {decision}"
+    );
+}
+
+fn assert_sticky_unreceipted_attempt_c_handoff(rows: Vec<Value>, context: &str) {
+    let lab = SelectorLab::new();
+    let permutations = permuted_rows(&rows);
+    assert_eq!(permutations.len(), 720);
+    for (index, permutation) in permutations.into_iter().enumerate() {
+        let context = format!("{context}-permutation-{index}");
+        let input = lab.recovery_input(Value::Array(permutation));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{context}: {stderr}; {decision}");
+        assert_eq!(
+            decision["reconciliation_assignment_ids"],
+            json!(["attempt-b", "attempt-c"]),
+            "{context}: {decision}"
+        );
+        assert_attempt_c_handoff(&decision, &context);
+    }
+}
+
+#[test]
+fn checkpointless_sticky_ambiguity_preserves_unreceipted_partial_in_all_permutations() {
+    let mut rows = checkpointless_intermediate_receipt_history();
+    rows.extend(unreceipted_erased_attempt_c_history());
+    assert_sticky_unreceipted_attempt_c_handoff(rows, "checkpointless-sticky");
+}
+
+#[test]
+fn checkpointed_sticky_ambiguity_preserves_newest_unreceipted_partial_in_all_permutations() {
+    let mut rows = intermediate_receipt_history(false, true);
+    rows.extend(unreceipted_erased_attempt_c_history());
+    assert_sticky_unreceipted_attempt_c_handoff(rows, "checkpointed-sticky");
+}
+
+fn reservation_attempt_d() -> Value {
+    let mut attempt = prelaunch_attempt();
+    attempt["assignment_id"] = json!("attempt-d");
+    attempt["observed_at"] = json!("2026-12-03T01:56:00Z");
+    attempt["reservation_id"] = json!("rsv-attempt-d");
+    attempt["reservation_state"] = json!("reserved");
+    attempt
+}
+
+fn assert_null_handoff(decision: &Value, context: &str) {
+    for key in [
+        "source_assignment_id",
+        "checkpoint_ref",
+        "preserved_candidate_head",
+    ] {
+        assert_eq!(
+            decision["handoff"][key],
+            Value::Null,
+            "{context}: handoff.{key}: {decision}"
+        );
+    }
+    assert_eq!(
+        decision["preserved_candidate_head"],
+        Value::Null,
+        "{context}: {decision}"
+    );
+}
+
+fn assert_reservation_reconciliation_decision(decision: &Value, context: &str) {
+    assert_eq!(
+        decision["reconciliation_assignment_ids"],
+        json!(["attempt-d"]),
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["reconciliation_reservations"],
+        json!([{"assignment_id":"attempt-d","reservation_id":"rsv-attempt-d"}]),
+        "{context}: {decision}"
+    );
+    assert_eq!(
+        decision["reservation_id"], "rsv-attempt-d",
+        "{context}: {decision}"
+    );
+}
+
+#[test]
+fn unverified_reservation_store_never_leaks_cleared_partial_in_all_permutations() {
+    let lab = SelectorLab::new();
+    let mut rows = uniquely_cleared_attempt_c_history();
+    rows.push(reservation_attempt_d());
+    let permutations = permuted_rows(&rows);
+    assert_eq!(permutations.len(), 6);
+    for (index, permutation) in permutations.into_iter().enumerate() {
+        let context = format!("unverified-store-permutation-{index}");
+        let input = lab.recovery_input(Value::Array(permutation));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{context}: {stderr}; {decision}");
+        assert_reservation_reconciliation_decision(&decision, &context);
+        assert_null_handoff(&decision, &context);
+    }
+}
+
+#[test]
+fn missing_reservation_store_never_leaks_cleared_partial_in_all_permutations() {
+    let lab = SelectorLab::new();
+    let coordination = lab.root.join("missing-reservation-coordination");
+    fs::create_dir_all(coordination.join("reservations")).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        coordination.join("reservations"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let mut rows = uniquely_cleared_attempt_c_history();
+    rows.push(reservation_attempt_d());
+    let permutations = permuted_rows(&rows);
+    assert_eq!(permutations.len(), 6);
+    for (index, permutation) in permutations.into_iter().enumerate() {
+        let context = format!("missing-store-permutation-{index}");
+        let input = lab.recovery_input(Value::Array(permutation));
+        let coordination_arg = coordination.to_string_lossy().into_owned();
+        let (code, decision, stderr) = recover_with_extra(
+            &lab,
+            &input,
+            &["--coordination-dir", coordination_arg.as_str()],
+        );
+        assert_eq!(code, 5, "{context}: {stderr}; {decision}");
+        assert_reservation_reconciliation_decision(&decision, &context);
+        assert_null_handoff(&decision, &context);
+    }
+}
+
+#[test]
+fn unverified_reservation_store_preserves_unreceipted_partial_control() {
+    let lab = SelectorLab::new();
+    let mut rows = unreceipted_erased_attempt_c_history();
+    rows.push(reservation_attempt_d());
+    for (index, permutation) in permuted_rows(&rows).into_iter().enumerate() {
+        let context = format!("unverified-unreceipted-control-{index}");
+        let input = lab.recovery_input(Value::Array(permutation));
+        let (code, decision, stderr) = lab.recover(&input);
+        assert_eq!(code, 5, "{context}: {stderr}; {decision}");
+        assert_attempt_c_handoff(&decision, &context);
+    }
+}
+
 #[test]
 fn public_recovery_fixed_named_pin_respects_shared_pool_cooldown() {
     let lab = SelectorLab::new();

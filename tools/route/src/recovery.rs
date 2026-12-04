@@ -574,47 +574,80 @@ fn apply_handoff_history(decision: &mut RecoveryDecision, attempts: &[Attempt]) 
     decision.handoff = handoff;
 }
 
-/// Reconcile ambiguous receipt assignments against their own canonical
-/// partial-work history without letting unrelated cleared work leak into the
-/// replacement handoff. Unambiguous assignments contribute only their folded
-/// latest state; ambiguous assignments additionally contribute their canonical
-/// partial-work observations because a later clean row cannot validly erase
-/// that work while its receipt target remains ambiguous.
-fn apply_sticky_reconciliation_scope(input: &RecoveryInput, decision: &mut RecoveryDecision) {
-    let Ok(folded) = fold_attempts(input) else {
-        return;
-    };
-    if folded.ambiguous_receipt_assignments.is_empty() {
-        return;
+fn partial_work_receipt_cleared(
+    ordered_input: &[Attempt],
+    partial_index: usize,
+    ambiguous_receipt_assignments: &BTreeSet<String>,
+) -> bool {
+    let partial = &ordered_input[partial_index];
+    if partial.worktree_changes != WorktreeChanges::PartialWork
+        || ambiguous_receipt_assignments.contains(&partial.assignment_id)
+    {
+        return false;
     }
-    for assignment_id in &folded.ambiguous_receipt_assignments {
-        mark_reconciliation(decision, assignment_id);
+    ordered_input
+        .iter()
+        .skip(partial_index + 1)
+        .filter(|attempt| attempt.assignment_id == partial.assignment_id)
+        .any(|attempt| {
+            resolution_verified(attempt, partial)
+                && matching_receipt_target_count(ordered_input, attempt) == 1
+        })
+}
+
+/// Canonical handoff observations with exactly the partial-work rows removed
+/// that a unique verified receipt cleared. Ambiguous receipts never clear any
+/// partial work for their assignment, so checkpoint evidence remains fail-closed.
+fn receipt_aware_handoff_history(
+    ordered_input: &[Attempt],
+    ambiguous_receipt_assignments: &BTreeSet<String>,
+) -> Vec<Attempt> {
+    ordered_input
+        .iter()
+        .enumerate()
+        .filter(|(index, attempt)| {
+            attempt.worktree_changes != WorktreeChanges::PartialWork
+                || !partial_work_receipt_cleared(
+                    ordered_input,
+                    *index,
+                    ambiguous_receipt_assignments,
+                )
+        })
+        .map(|(_, attempt)| attempt.clone())
+        .collect()
+}
+
+fn receipt_aware_scope(input: &RecoveryInput) -> (Vec<Attempt>, BTreeSet<String>) {
+    let ordered_input = chronological_attempts(&input.attempts);
+    match fold_attempts(input) {
+        Ok(folded) => {
+            let history = receipt_aware_handoff_history(
+                &ordered_input,
+                &folded.ambiguous_receipt_assignments,
+            );
+            (history, folded.ambiguous_receipt_assignments)
+        }
+        // Malformed history already requires reconciliation; do not let any
+        // receipt erase partial-work evidence while the fold cannot validate it.
+        Err(_) => (ordered_input, BTreeSet::new()),
     }
+}
+
+fn sort_reconciliation_assignment_ids(decision: &mut RecoveryDecision) {
     decision.reconciliation_assignment_ids.sort();
     decision.reconciliation_assignment_ids.dedup();
+}
 
-    let mut scoped: Vec<Attempt> = folded
-        .attempts
-        .iter()
-        .filter(|attempt| {
-            !folded
-                .ambiguous_receipt_assignments
-                .contains(&attempt.assignment_id)
-        })
-        .cloned()
-        .collect();
-    scoped.extend(
-        chronological_attempts(&input.attempts)
-            .into_iter()
-            .filter(|attempt| {
-                folded
-                    .ambiguous_receipt_assignments
-                    .contains(&attempt.assignment_id)
-                    && attempt.worktree_changes == WorktreeChanges::PartialWork
-            }),
-    );
-    scoped.sort_by(compare_attempts_chronologically);
-    apply_handoff_history(decision, &scoped);
+/// Apply the single receipt-aware handoff derivation shared by every
+/// reconciliation path. Validly cleared partial work is excluded; ambiguous or
+/// failed erasure keeps its canonical partial-work observations eligible.
+fn apply_sticky_reconciliation_scope(input: &RecoveryInput, decision: &mut RecoveryDecision) {
+    let (handoff_history, ambiguous_receipt_assignments) = receipt_aware_scope(input);
+    for assignment_id in &ambiguous_receipt_assignments {
+        mark_reconciliation(decision, assignment_id);
+    }
+    sort_reconciliation_assignment_ids(decision);
+    apply_handoff_history(decision, &handoff_history);
 }
 
 fn base_decision(
@@ -622,8 +655,17 @@ fn base_decision(
     attempts: &[Attempt],
     action: RecoveryAction,
 ) -> RecoveryDecision {
+    base_decision_with_handoff(input, attempts, action, attempts)
+}
+
+fn base_decision_with_handoff(
+    input: &RecoveryInput,
+    attempts: &[Attempt],
+    action: RecoveryAction,
+    handoff_attempts: &[Attempt],
+) -> RecoveryDecision {
     let latest = attempts.last();
-    let (preserved_candidate_head, handoff) = handoff_evidence(attempts);
+    let (preserved_candidate_head, handoff) = handoff_evidence(handoff_attempts);
     RecoveryDecision {
         schema: OUTPUT_SCHEMA.into(),
         role: input.role.clone(),
@@ -1498,7 +1540,14 @@ fn preflight_inner(
                 .iter()
                 .map(|attempt| (*attempt).clone())
                 .collect();
-            let mut decision = base_decision(input, &canonical, RecoveryAction::ReconcileRequired);
+            let handoff_history =
+                receipt_aware_handoff_history(&canonical, &ambiguous_receipt_assignments);
+            let mut decision = base_decision_with_handoff(
+                input,
+                &canonical,
+                RecoveryAction::ReconcileRequired,
+                &handoff_history,
+            );
             decision
                 .blockers
                 .push("partial-work-erased-without-reconciliation".into());
@@ -1773,7 +1822,13 @@ pub fn preflight(
 /// store for a reservation that may still be live or releasable.
 pub fn reservation_store_unverified(input: &RecoveryInput) -> RecoveryDecision {
     let attempts = chronological_attempts(&input.attempts);
-    let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+    let (handoff_history, _) = receipt_aware_scope(input);
+    let mut decision = base_decision_with_handoff(
+        input,
+        &attempts,
+        RecoveryAction::ReconcileRequired,
+        &handoff_history,
+    );
     decision
         .blockers
         .push("reservation-store-verification-required".into());
@@ -1798,7 +1853,13 @@ pub fn reservation_reconciliation(
     reservations: &[ReconciliationReservation],
 ) -> RecoveryDecision {
     let attempts = chronological_attempts(&input.attempts);
-    let mut decision = base_decision(input, &attempts, RecoveryAction::ReconcileRequired);
+    let (handoff_history, _) = receipt_aware_scope(input);
+    let mut decision = base_decision_with_handoff(
+        input,
+        &attempts,
+        RecoveryAction::ReconcileRequired,
+        &handoff_history,
+    );
     decision.blockers.push(blocker.into());
     decision.reservation_action = ReservationAction::ReconcileRequired;
     let mut reservations = reservations.to_vec();
@@ -1921,6 +1982,7 @@ pub fn evaluate(input: &RecoveryInput) -> RecoveryDecision {
         for attempt in &canonical {
             mark_reconciliation(&mut decision, &attempt.assignment_id);
         }
+        apply_sticky_reconciliation_scope(input, &mut decision);
         return decision;
     };
     if let Some(mut decision) = gate {
