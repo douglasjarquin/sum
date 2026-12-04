@@ -965,12 +965,6 @@ fn credential_binding<'a>(
         .map(|(_, value)| value)
 }
 
-fn credential_nonempty(credential_env: &[(String, Option<String>)], key: &str) -> bool {
-    credential_binding(credential_env, key)
-        .and_then(Option::as_deref)
-        .is_some_and(|value| !value.is_empty())
-}
-
 fn credential_nonempty_absolute(credential_env: &[(String, Option<String>)], key: &str) -> bool {
     credential_binding(credential_env, key)
         .and_then(Option::as_deref)
@@ -980,6 +974,24 @@ fn credential_nonempty_absolute(credential_env: &[(String, Option<String>)], key
 fn credential_cleared(credential_env: &[(String, Option<String>)], key: &str) -> bool {
     credential_binding(credential_env, key)
         .is_some_and(|value| value.as_deref().is_none_or(str::is_empty))
+}
+
+fn credential_explicitly_unset(credential_env: &[(String, Option<String>)], key: &str) -> bool {
+    credential_binding(credential_env, key).is_some_and(Option::is_none)
+}
+
+/// Resolves the collection profile understood by Remainder. Codex configuration
+/// profiles are launch-local permission settings; Remainder's native Codex
+/// credential source has only the default collection profile.
+pub fn remainder_collection_profile<'a>(
+    provider: &str,
+    config_profile: Option<&'a str>,
+) -> &'a str {
+    if provider == "codex" {
+        "default"
+    } else {
+        config_profile.unwrap_or("default")
+    }
 }
 
 /// Whether the validated launch argv explicitly binds every credential selector
@@ -995,43 +1007,46 @@ pub fn credential_context_launch_bound(
                     && credential_nonempty_absolute(credential_env, "HOME"))
         }
         "grok" => {
-            if credential_nonempty(credential_env, "GROK_AUTH") {
-                return true;
+            // Remainder treats any present GROK_AUTH as unsupported inline
+            // authentication and treats empty path variables as terminal errors.
+            // Only explicit launch unsets fall through to the next file source.
+            if !credential_explicitly_unset(credential_env, "GROK_AUTH") {
+                return false;
             }
             if credential_nonempty_absolute(credential_env, "GROK_AUTH_JSON") {
-                return credential_cleared(credential_env, "GROK_AUTH");
+                return true;
+            }
+            if !credential_explicitly_unset(credential_env, "GROK_AUTH_JSON") {
+                return false;
             }
             if credential_nonempty_absolute(credential_env, "GROK_AUTH_PATH") {
-                return credential_cleared(credential_env, "GROK_AUTH")
-                    && credential_cleared(credential_env, "GROK_AUTH_JSON");
+                return true;
+            }
+            if !credential_explicitly_unset(credential_env, "GROK_AUTH_PATH") {
+                return false;
             }
             if credential_nonempty_absolute(credential_env, "GROK_HOME") {
-                return credential_cleared(credential_env, "GROK_AUTH")
-                    && credential_cleared(credential_env, "GROK_AUTH_JSON")
-                    && credential_cleared(credential_env, "GROK_AUTH_PATH");
+                return true;
             }
-            credential_cleared(credential_env, "GROK_AUTH")
-                && credential_cleared(credential_env, "GROK_AUTH_JSON")
-                && credential_cleared(credential_env, "GROK_AUTH_PATH")
-                && credential_cleared(credential_env, "GROK_HOME")
+            credential_explicitly_unset(credential_env, "GROK_HOME")
                 && credential_nonempty_absolute(credential_env, "HOME")
-                && (credential_nonempty_absolute(credential_env, "XDG_DATA_HOME")
-                    || credential_cleared(credential_env, "XDG_DATA_HOME"))
         }
         "devin" => {
             if credential_nonempty_absolute(credential_env, "DEVIN_CREDENTIALS") {
                 return true;
             }
-            if credential_cleared(credential_env, "DEVIN_CREDENTIALS")
-                && credential_nonempty_absolute(credential_env, "DEVIN_HOME")
-            {
-                return true;
+            if !credential_explicitly_unset(credential_env, "DEVIN_CREDENTIALS") {
+                return false;
             }
-            credential_cleared(credential_env, "DEVIN_CREDENTIALS")
-                && credential_cleared(credential_env, "DEVIN_HOME")
-                && credential_nonempty_absolute(credential_env, "HOME")
-                && (credential_nonempty_absolute(credential_env, "XDG_DATA_HOME")
-                    || credential_cleared(credential_env, "XDG_DATA_HOME"))
+            // Remainder v0.6.0 does not consume DEVIN_HOME. Because it may
+            // redirect a native launch without redirecting collection, no custom
+            // DEVIN_HOME form is an exact shared credential binding.
+            if !credential_explicitly_unset(credential_env, "DEVIN_HOME") {
+                return false;
+            }
+            credential_nonempty_absolute(credential_env, "XDG_DATA_HOME")
+                || (credential_cleared(credential_env, "XDG_DATA_HOME")
+                    && credential_nonempty_absolute(credential_env, "HOME"))
         }
         _ => false,
     }

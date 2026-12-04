@@ -860,7 +860,10 @@ fn legacy_account_attestation(
 ) -> String {
     let context = sum_route::remainder::collection_context_id(
         &facts.harness,
-        facts.credential_profile.as_deref().unwrap_or("default"),
+        sum_route::remainder::remainder_collection_profile(
+            &facts.harness,
+            facts.credential_profile.as_deref(),
+        ),
         &facts.env_overrides,
     );
     let launch_cwd = fs::canonicalize(launch_cwd).unwrap();
@@ -983,29 +986,30 @@ fn credential_context_launch_bound_follows_remainder_selector_precedence() {
         "/tmp/home"
     };
 
-    assert!(credential_context_launch_bound(
-        "grok",
-        &env(&[("GROK_AUTH", Some("inline"))])
-    ));
-    assert!(!credential_context_launch_bound(
-        "grok",
-        &env(&[("GROK_AUTH_JSON", Some(absolute))])
-    ));
+    for entries in [
+        &[("GROK_AUTH", Some("inline"))][..],
+        &[("GROK_AUTH", Some(""))][..],
+        &[("GROK_AUTH", None), ("GROK_AUTH_JSON", Some(""))][..],
+        &[
+            ("GROK_AUTH", None),
+            ("GROK_AUTH_JSON", None),
+            ("GROK_AUTH_PATH", Some("")),
+        ][..],
+        &[
+            ("GROK_AUTH", None),
+            ("GROK_AUTH_JSON", None),
+            ("GROK_AUTH_PATH", None),
+            ("GROK_HOME", Some("")),
+        ][..],
+    ] {
+        assert!(
+            !credential_context_launch_bound("grok", &env(entries)),
+            "{entries:?}"
+        );
+    }
     assert!(credential_context_launch_bound(
         "grok",
         &env(&[("GROK_AUTH", None), ("GROK_AUTH_JSON", Some(absolute))])
-    ));
-    assert!(!credential_context_launch_bound(
-        "grok",
-        &env(&[("GROK_AUTH", None), ("GROK_AUTH_JSON", Some("relative"))])
-    ));
-    assert!(!credential_context_launch_bound(
-        "grok",
-        &env(&[("GROK_AUTH_PATH", Some(absolute))])
-    ));
-    assert!(!credential_context_launch_bound(
-        "grok",
-        &env(&[("GROK_AUTH", None), ("GROK_AUTH_PATH", Some(absolute))])
     ));
     assert!(credential_context_launch_bound(
         "grok",
@@ -1014,10 +1018,6 @@ fn credential_context_launch_bound_follows_remainder_selector_precedence() {
             ("GROK_AUTH_JSON", None),
             ("GROK_AUTH_PATH", Some(absolute)),
         ])
-    ));
-    assert!(!credential_context_launch_bound(
-        "grok",
-        &env(&[("GROK_HOME", Some(absolute))])
     ));
     assert!(credential_context_launch_bound(
         "grok",
@@ -1036,7 +1036,6 @@ fn credential_context_launch_bound_follows_remainder_selector_precedence() {
             ("GROK_AUTH_PATH", None),
             ("GROK_HOME", None),
             ("HOME", Some(home)),
-            ("XDG_DATA_HOME", None),
         ])
     ));
 
@@ -1044,13 +1043,32 @@ fn credential_context_launch_bound_follows_remainder_selector_precedence() {
         "devin",
         &env(&[("DEVIN_CREDENTIALS", Some(absolute))])
     ));
-    assert!(!credential_context_launch_bound(
+    for entries in [
+        &[("DEVIN_CREDENTIALS", Some(""))][..],
+        &[("DEVIN_CREDENTIALS", None), ("DEVIN_HOME", Some(absolute))][..],
+        &[("DEVIN_CREDENTIALS", None), ("DEVIN_HOME", Some(""))][..],
+    ] {
+        assert!(
+            !credential_context_launch_bound("devin", &env(entries)),
+            "{entries:?}"
+        );
+    }
+    assert!(credential_context_launch_bound(
         "devin",
-        &env(&[("DEVIN_HOME", Some(absolute))])
+        &env(&[
+            ("DEVIN_CREDENTIALS", None),
+            ("DEVIN_HOME", None),
+            ("XDG_DATA_HOME", Some(absolute)),
+        ])
     ));
     assert!(credential_context_launch_bound(
         "devin",
-        &env(&[("DEVIN_CREDENTIALS", None), ("DEVIN_HOME", Some(absolute)),])
+        &env(&[
+            ("DEVIN_CREDENTIALS", None),
+            ("DEVIN_HOME", None),
+            ("XDG_DATA_HOME", Some("")),
+            ("HOME", Some(home)),
+        ])
     ));
     assert!(!credential_context_launch_bound("claude", &env(&[])));
 }
@@ -1221,23 +1239,23 @@ fn cli_launch_bound_empty_clears_and_scrubbed_ambient_paths_collect_exact_live()
 }
 
 #[test]
-fn cli_grok_and_devin_empty_clears_collect_exact_live_for_automatic_and_fixed() {
+fn cli_grok_and_devin_explicit_unsets_collect_exact_live_for_automatic_and_fixed() {
     for fixed in [false, true] {
         for provider in ["grok", "devin"] {
             let lab = Lab::new();
             lab.inventory();
-            let template_name = format!("{provider}-account-empty-clear");
+            let template_name = format!("{provider}-account-explicit-unset");
             let credential_home = lab.root.join(format!("{provider}-credentials"));
             fs::create_dir_all(&credential_home).unwrap();
             let command = if provider == "grok" {
                 format!(
-                    "'/usr/bin/env' 'GROK_AUTH=' 'GROK_AUTH_JSON=' 'GROK_AUTH_PATH={}' '{}' '--permission-mode' 'bypassPermissions'",
+                    "'/usr/bin/env' '-u' 'GROK_AUTH' '-u' 'GROK_AUTH_JSON' 'GROK_AUTH_PATH={}' '{}' '--permission-mode' 'bypassPermissions'",
                     credential_home.join("auth.json").display(),
                     lab.bin("grok")
                 )
             } else {
                 format!(
-                    "'/usr/bin/env' 'DEVIN_CREDENTIALS=' 'DEVIN_HOME={}' '{}' '--model' 'swe' '--permission-mode' 'dangerous'",
+                    "'/usr/bin/env' '-u' 'DEVIN_CREDENTIALS' '-u' 'DEVIN_HOME' 'XDG_DATA_HOME={}' '{}' '--model' 'swe' '--permission-mode' 'dangerous'",
                     credential_home.display(),
                     lab.bin("devin")
                 )
@@ -1254,7 +1272,6 @@ fn cli_grok_and_devin_empty_clears_collect_exact_live_for_automatic_and_fixed() 
                     bin.to_str().unwrap(),
                 ])
                 .env("HOME", "")
-                .env("XDG_DATA_HOME", "relative/xdg")
                 .env("GROK_HOME", "relative-grok-home")
                 .env("DEVIN_HOME", "relative-devin-home")
                 .output()
@@ -1272,6 +1289,137 @@ fn cli_grok_and_devin_empty_clears_collect_exact_live_for_automatic_and_fixed() 
                 "fixed={fixed} provider={provider}"
             );
         }
+    }
+}
+
+#[test]
+fn cli_grok_and_devin_empty_clears_refuse_before_collection_for_automatic_and_fixed() {
+    for fixed in [false, true] {
+        for provider in ["grok", "devin"] {
+            let lab = Lab::new();
+            lab.inventory();
+            let template_name = format!("{provider}-account-empty-clear");
+            let credential_home = lab.root.join(format!("{provider}-credentials"));
+            fs::create_dir_all(&credential_home).unwrap();
+            let command = if provider == "grok" {
+                format!(
+                    "'/usr/bin/env' 'GROK_AUTH=' 'GROK_AUTH_JSON=' 'GROK_AUTH_PATH={}' '{}' '--permission-mode' 'bypassPermissions'",
+                    credential_home.join("auth.json").display(),
+                    lab.bin("grok")
+                )
+            } else {
+                format!(
+                    "'/usr/bin/env' '-u' 'DEVIN_HOME' 'DEVIN_CREDENTIALS=' 'XDG_DATA_HOME={}' '{}' '--model' 'swe' '--permission-mode' 'dangerous'",
+                    credential_home.display(),
+                    lab.bin("devin")
+                )
+            };
+            lab.template(&template_name, &command);
+            let invalid_ref = format!("acct1:{}:account:test", "0".repeat(64));
+            let args = codex_exact_cli_args(&lab, &template_name, fixed, Some(invalid_ref));
+            let (bin, count) = counting_remainder(&lab, &fresh_account_script("account:test"));
+            let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+                .args(args)
+                .args([
+                    "--remainder-live",
+                    provider,
+                    "--remainder-bin",
+                    bin.to_str().unwrap(),
+                ])
+                .env("HOME", "")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                output.status.code(),
+                Some(3),
+                "fixed={fixed} provider={provider}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                stdout.contains("account-unverified"),
+                "fixed={fixed} provider={provider}: {stdout}"
+            );
+            assert!(
+                !count.exists(),
+                "fixed={fixed} provider={provider}: invalid empty clear collected"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_codex_named_config_profile_uses_default_remainder_profile_for_automatic_and_fixed() {
+    for fixed in [false, true] {
+        let lab = Lab::new();
+        lab.inventory();
+        let config = r#"
+sandbox_mode = "read-only"
+approval_policy = "never"
+approvals_reviewer = "user"
+web_search = "disabled"
+"#;
+        let home = write_codex_home(&lab, Some(config));
+        fs::write(home.join("restricted-fixture.config.toml"), config).unwrap();
+        lab.template(
+            "codex-restricted-profile",
+            &format!(
+                "'/usr/bin/env' 'CODEX_HOME={}' '{}' '--no-daemon' '--profile' 'restricted-fixture'",
+                home.display(),
+                lab.bin("codex")
+            ),
+        );
+        let facts = lab.facts("codex-restricted-profile");
+        assert_eq!(
+            facts.credential_profile.as_deref(),
+            Some("restricted-fixture")
+        );
+        assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+        let args = codex_exact_cli_args(&lab, "codex-restricted-profile", fixed, None);
+        let log = lab.root.join("named-profile-collector.log");
+        let bin = lab.root.join("remainder-profile-logging");
+        fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+printf 'profile=%s codex=%s
+' "$4" "${{CODEX_HOME-unset}}" > '{}'
+{}
+"#,
+                log.display(),
+                fresh_account_script("account:test")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
+            .args(args)
+            .args([
+                "--remainder-live",
+                "codex",
+                "--remainder-bin",
+                bin.to_str().unwrap(),
+            ])
+            .env("CODEX_HOME", lab.root.join("ambient-codex"))
+            .env("HOME", lab.root.join("ambient-home"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "fixed={fixed}: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!(
+                "profile=default codex={}
+",
+                home.display()
+            ),
+            "fixed={fixed}"
+        );
     }
 }
 
@@ -1295,7 +1443,10 @@ fn cli_exact_account_file_even_with_producer_context_fails_closed_but_live_succe
         let facts = lab.facts(template_name);
         let context = sum_route::remainder::collection_context_id(
             "codex",
-            facts.credential_profile.as_deref().unwrap_or("default"),
+            sum_route::remainder::remainder_collection_profile(
+                &facts.harness,
+                facts.credential_profile.as_deref(),
+            ),
             &facts.env_overrides,
         );
         let observed_at = sum_route::remainder::current_time();
@@ -4400,7 +4551,10 @@ fn live_tagged_evidence(lab: &Lab, template_name: &str, evidence: &EvidenceSet) 
     let facts = lab.facts(template_name);
     let context = sum_route::remainder::collection_context_id(
         &facts.harness,
-        facts.credential_profile.as_deref().unwrap_or("default"),
+        sum_route::remainder::remainder_collection_profile(
+            &facts.harness,
+            facts.credential_profile.as_deref(),
+        ),
         &facts.env_overrides,
     );
     let mut tagged = evidence.clone();

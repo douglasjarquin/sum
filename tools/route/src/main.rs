@@ -424,10 +424,11 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
                         if facts.harness != *provider {
                             continue;
                         }
-                        let profile = facts
-                            .credential_profile
-                            .clone()
-                            .unwrap_or_else(|| "default".into());
+                        let profile = remainder::remainder_collection_profile(
+                            &facts.harness,
+                            facts.credential_profile.as_deref(),
+                        )
+                        .to_string();
                         let context = (profile, facts.env_overrides.clone());
                         if !contexts.contains(&context) {
                             contexts.push(context);
@@ -466,10 +467,11 @@ fn run(mut args: Args) -> Result<ExitCode, String> {
                         )
                     })
                 {
-                    let profile = facts
-                        .credential_profile
-                        .clone()
-                        .unwrap_or_else(|| "default".into());
+                    let profile = remainder::remainder_collection_profile(
+                        &facts.harness,
+                        facts.credential_profile.as_deref(),
+                    )
+                    .to_string();
                     let context = (profile, facts.env_overrides.clone());
                     if !contexts.contains(&context) {
                         contexts.push(context);

@@ -161,9 +161,13 @@ When any grant exists for the request's `--task-id` and role, only the granted t
 The grant must exactly match task, role, template, complete template revision, launch/profile revision, canonical executable, exact env-wrapper presence and path, effective permission, permission posture, inherited permission configuration digest, machine, context, project/repository, operation, revocation state, and expiry.
 `account_ref` is a strict redacted launch-account attestation.
 Exact account-bound grant reuse requires the selected launch command's validated `env` wrapper to bind every credential selector that can redirect the provider account in the HC core launch environment.
-For Codex, bind a nonempty absolute `CODEX_HOME`, or explicitly clear or empty `CODEX_HOME` and bind a nonempty absolute `HOME` in the same wrapper.
-For Grok, a nonempty `GROK_AUTH` binds the highest-precedence selector; otherwise bind a nonempty absolute `GROK_AUTH_JSON` or `GROK_AUTH_PATH` credential file and explicitly clear or empty every higher-precedence selector, bind a nonempty absolute `GROK_HOME` only after clearing or emptying all three credential-file selectors, or clear or empty all four and bind a nonempty absolute `HOME` with `XDG_DATA_HOME` explicitly absolute or cleared.
-For Devin, bind a nonempty absolute `DEVIN_CREDENTIALS`, or clear or empty it and bind a nonempty absolute `DEVIN_HOME`, or clear or empty both and bind a nonempty absolute `HOME` with `XDG_DATA_HOME` explicitly absolute or cleared.
+For Codex, bind a nonempty absolute `CODEX_HOME`, or explicitly unset or empty `CODEX_HOME` and bind a nonempty absolute `HOME` in the same wrapper.
+For Grok, bind a nonempty absolute `GROK_AUTH_JSON` after explicitly unsetting `GROK_AUTH`, bind a nonempty absolute `GROK_AUTH_PATH` after explicitly unsetting both higher-precedence selectors, bind a nonempty absolute `GROK_HOME` after explicitly unsetting all three credential-file selectors, or explicitly unset all four and bind a nonempty absolute `HOME`.
+Any present `GROK_AUTH` is unsupported for exact collection because Remainder treats it as inline authentication rather than a credential file, and empty `GROK_AUTH=`, `GROK_AUTH_JSON=`, `GROK_AUTH_PATH=`, or `GROK_HOME=` values stop Remainder rather than falling through.
+Grok does not use `XDG_DATA_HOME` for this credential file resolution.
+For Devin, bind a nonempty absolute `DEVIN_CREDENTIALS`, or explicitly unset both `DEVIN_CREDENTIALS` and `DEVIN_HOME` and either bind a nonempty absolute `XDG_DATA_HOME` or use an explicitly unset or empty `XDG_DATA_HOME` with a nonempty absolute `HOME`.
+Remainder resolves those fallback files as `$XDG_DATA_HOME/devin/credentials.toml` and `$HOME/.local/share/devin/credentials.toml`.
+A custom `DEVIN_HOME` is not an exact shared binding because Remainder does not consume it, and empty `DEVIN_CREDENTIALS=` stops Remainder rather than falling through.
 An unwrapped or partially inherited credential context is `account-unverified` even when the selector caller's ambient variables and Remainder evidence appear to match, because HC may launch the harness with a different core environment.
 Exact account-bound grant reuse requires fresh, verified, current-account, same-context Remainder evidence supplied through explicit bounded `--remainder-live` collection for that launch-bound credential context.
 `--remainder-file` remains valid for ordinary quota/headroom ranking and non-account-bound selection, but file-only evidence cannot satisfy an exact account-bound grant and fails closed as `account-unverified` even when it is otherwise fresh and verified.
@@ -228,6 +232,7 @@ A flat object merely calling itself v2, an unknown schema version, duplicate JSO
 Go's `null` slice forms for observations, windows, failures, metadata, and diagnostics are accepted as empty lists.
 
 `--remainder-live codex|grok|devin` invokes bounded one-shot `remainder --provider PROVIDER --profile PROFILE --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocesses for each repetition.
+For Codex, `PROFILE` is always Remainder's `default` collection profile; a Codex CLI `--profile NAME` remains a Codex configuration profile for permission inspection, launch digests, and exact grant matching, but is never forwarded as Remainder's collection profile.
 Unlike file/offline selection, this live mode may refresh Remainder’s own cache under Remainder’s cache contract.
 Collection contexts come only from one frozen approved template inspection set that passes approval, machine, role, capability, quality, and other non-quota eligibility checks.
 The same frozen inspection set is used for live collection and the final decision; `fallback: "none"` never collects a later preference's account.
@@ -237,7 +242,8 @@ The credential context digest covers the supported Remainder selectors `CODEX_HO
 When those launch operations fully bind the provider credential context, the digest covers only the validated launch bindings, and live collection scrubs every unbound provider credential selector from the Remainder child so unrelated ambient selector or HC core variables cannot redirect or rekey that evidence.
 Credential-selector inheritance still applies only to ordinary non-account quota evidence for an ambient default context; exact account-bound grants never use it.
 When launch operations fully bind the provider credential context, path validation considers the validated launch bindings rather than scrubbed ambient selectors that never reach the Remainder child.
-Within that context explicit empty clears remain distinct from explicit unsets and are valid; every nonempty path value must still be absolute.
+Within a fully bound context explicit empty clears remain distinct from explicit unsets; Codex accepts the verified empty `CODEX_HOME=` form, while Grok and Devin empty higher-precedence assignments are rejected before collection because Remainder treats them as terminal credential errors.
+Every nonempty path value must still be absolute.
 Otherwise path-valued credential selectors must be nonempty and absolute in both approved wrappers and the inherited environment; a relative or empty value is rejected so neither live collection nor ambient captured file evidence can depend on the caller's working directory.
 The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2, empty stdout, and the producer's exact quoted unsupported-format diagnostic for `"json-v2"` on stderr.
 When exit 1, 2, 3, or 130 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.

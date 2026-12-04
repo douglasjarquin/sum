@@ -422,7 +422,10 @@ pub fn account_attestation(
     let launch_cwd = std::fs::canonicalize(launch_cwd).ok()?;
     let context = remainder::collection_context_id(
         &facts.harness,
-        facts.credential_profile.as_deref().unwrap_or("default"),
+        remainder::remainder_collection_profile(
+            &facts.harness,
+            facts.credential_profile.as_deref(),
+        ),
         &facts.env_overrides,
     );
     let mut canonical = Vec::new();
@@ -723,17 +726,14 @@ fn fresh_remainder_account(
             env_keys.push(key.clone());
         }
     }
-    let profile = facts.credential_profile.as_deref();
-    let context = remainder::collection_context_id(
-        &facts.harness,
-        profile.unwrap_or("default"),
-        &facts.env_overrides,
-    );
+    let config_profile = facts.credential_profile.as_deref();
+    let profile = remainder::remainder_collection_profile(&facts.harness, config_profile);
+    let context = remainder::collection_context_id(&facts.harness, profile, &facts.env_overrides);
     match remainder::verified_fresh_account_for_launch(
         evidence,
         &facts.harness,
         allowance,
-        (&env_keys, profile, Some(&context)),
+        (&env_keys, Some(profile), Some(&context)),
     ) {
         remainder::LaunchAccountEvidence::Absent => None,
         remainder::LaunchAccountEvidence::Unusable => Some(None),
@@ -1365,13 +1365,10 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                     }
                 }
             }
-            let profile = facts.and_then(|facts| facts.credential_profile.as_deref());
+            let config_profile = facts.and_then(|facts| facts.credential_profile.as_deref());
+            let profile = remainder::remainder_collection_profile(&harness, config_profile);
             let context = facts.map(|facts| {
-                remainder::collection_context_id(
-                    &harness,
-                    profile.unwrap_or("default"),
-                    &facts.env_overrides,
-                )
+                remainder::collection_context_id(&harness, profile, &facts.env_overrides)
             });
             let empty = remainder::EvidenceSet::default();
             let selector_paths_absolute = facts.is_some_and(|facts| {
@@ -1391,7 +1388,7 @@ fn by_policy(request: &Request, inputs: &Inputs) -> Decision {
                 candidate.allowance.as_ref(),
                 &request.role,
                 &decision.effective_require,
-                (&env_keys, profile, context.as_deref()),
+                (&env_keys, Some(profile), context.as_deref()),
             )
         });
         let mut effective_quota = observed.quota;
