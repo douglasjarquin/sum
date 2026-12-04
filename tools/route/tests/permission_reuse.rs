@@ -3190,6 +3190,136 @@ fn wrapper_unset_and_empty_codex_home_use_implicit_home() {
 }
 
 #[test]
+fn codex_boundary_requires_launch_bound_home_for_fixed_and_named_launches() {
+    let lab = Lab::new();
+    lab.inventory();
+    let ambient_codex = lab.root.join("ambient-codex");
+    let ambient_home = lab.root.join("ambient-home");
+    fs::create_dir_all(&ambient_home).unwrap();
+    write_read_only_user_config(&ambient_codex);
+    let bin = lab.bin("codex");
+
+    let select_with_helpers = |helpers: Value| {
+        let helpers_path = lab.root.join("boundary-helpers.json");
+        fs::write(&helpers_path, serde_json::to_vec(&helpers).unwrap()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_sum-route"))
+            .args([
+                "select",
+                "--role",
+                "build",
+                "--helpers",
+                helpers_path.to_str().unwrap(),
+                "--templates-dir",
+                lab.root.join("templates").to_str().unwrap(),
+                "--machine",
+                &local_machine(),
+                "--project",
+                "example/app",
+                "--context",
+                "work",
+                "--operation",
+                "implement",
+                "--launch-cwd",
+                lab.root.join("cwd").to_str().unwrap(),
+                "--require-technical-boundary",
+                "read-only-fs",
+            ])
+            .env("CODEX_HOME", &ambient_codex)
+            .env("HOME", &ambient_home)
+            .output()
+            .unwrap()
+    };
+    let assert_unknown = |case: &str, helpers: Value| {
+        let output = select_with_helpers(helpers);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{case}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("technical-boundary-unknown:read-only-fs"),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    };
+
+    assert_unknown(
+        "unwrapped fixed argv",
+        json!({"build": {"argv": [bin.clone(), "--no-daemon"]}}),
+    );
+    lab.template("codex-unwrapped", &format!("'{bin}' '--no-daemon'"));
+    assert_unknown(
+        "unwrapped named template",
+        json!({"build": {"template": "codex-unwrapped"}}),
+    );
+    lab.template(
+        "codex-home-only",
+        &format!(
+            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon'",
+            ambient_home.display(),
+            bin
+        ),
+    );
+    assert_unknown(
+        "HOME without a CODEX_HOME operation",
+        json!({"build": {"template": "codex-home-only"}}),
+    );
+    for (name, cleared) in [
+        ("codex-unset-without-home", "'-u' 'CODEX_HOME'"),
+        ("codex-empty-without-home", "'CODEX_HOME='"),
+    ] {
+        lab.template(
+            name,
+            &format!("'/usr/bin/env' {cleared} '{}' '--no-daemon'", bin),
+        );
+        assert_unknown(name, json!({"build": {"template": name}}));
+    }
+
+    let bound_codex = lab.root.join("bound-codex");
+    write_read_only_user_config(&bound_codex);
+    fs::write(
+        ambient_codex.join("config.toml"),
+        complete_workspace_config(),
+    )
+    .unwrap();
+    let output = select_with_helpers(json!({"build": {"argv": [
+        "/usr/bin/env",
+        format!("CODEX_HOME={}", bound_codex.display()),
+        bin.clone(),
+        "--no-daemon",
+    ]}}));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "bound explicit fixed argv: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let implicit_home = lab.root.join("bound-implicit-home");
+    write_read_only_implicit_config(&implicit_home);
+    lab.template(
+        "codex-bound-implicit",
+        &format!(
+            "'/usr/bin/env' '-u' 'CODEX_HOME' 'HOME={}' '{}' '--no-daemon'",
+            implicit_home.display(),
+            bin
+        ),
+    );
+    let output = select_with_helpers(json!({"build": {"template": "codex-bound-implicit"}}));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "bound implicit named template: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn ambient_relative_codex_home_is_not_launch_evidence() {
     let lab = Lab::new();
     lab.inventory();
