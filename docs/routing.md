@@ -32,9 +32,12 @@ There is no service, startup hook, reset, or task-store migration to undo.
 
 A pin is still inspected: a missing template, missing executable, a Codex command without `--no-daemon`, or a template that no longer matches its same-name `helpers.json` argv refuses the launch instead of falling back.
 Ordinary explicit user selection keeps explicit-pin precedence over lower-precedence helper data.
+Because the lower-precedence policy is not used for those ordinary launches, a malformed automatic policy or facts file does not disable a valid ordinary explicit pin.
 Recovery determines the authoritative launch pin with the same precedence: when `--pin` is present it is authoritative and `--helpers` is ignored completely, while helper data is consulted only when no explicit pin was supplied.
-Because the lower-precedence policy is not used for those launches, a malformed automatic policy or facts file does not disable a valid explicit pin.
-A routing-enabled fixed `helpers.json` entry is different: when an enrolled `--policy` is supplied, unreadable or malformed policy fails closed with invalid input so scoped restrictions and revocations cannot be silently dropped.
+Pinned recovery is stricter than ordinary explicit selection because recovery is consuming frozen task authority rather than making a fresh operator choice.
+When an enrolled `--policy` is supplied to recovery, unreadable or malformed policy is invalid input for every pinned recovery path.
+Valid policy evidence constrains explicit `--pin` recovery and non-helper recovery-input pins just as it constrains a helpers-only fixed pin: exact task grants, operation scope, launch-bound account attestation, expiry, effective permission posture, inherited Codex configuration digests, machine/project/context restrictions, and explicit technical boundaries fail closed rather than being dropped.
+A routing-enabled fixed `helpers.json` entry has the same policy fail-closed rule so scoped restrictions and revocations cannot be silently dropped.
 When valid policy evidence is present, a persistent fixed helper still honors applicable current-task restrictions: exact revoked grants, operation and machine/project/context restrictions, effective permission posture, and explicit technical boundaries refuse rather than widening the persistent default.
 The routing-disabled fixed path, with no enrolled policy and `--helpers` only, keeps its existing behavior unchanged.
 A factory role absent from `helpers.json` remains `role-not-configured`, as before.
@@ -318,6 +321,7 @@ Regular-file and standard-input records are limited to 1 MiB.
 Replacement selection uses the same inspected selector pipeline as `select`.
 Pass the ordinary selection inputs with `--role`, `--policy`, `--helpers`, `--facts`, `--remainder-file`, `--remainder-live`, `--remainder-bin`, `--pin`, `--prefer-template`, `--prefer-machine`, `--machine`, `--project`, `--context`, `--task-id`, `--operation`, `--launch-cwd`, repeatable `--account-evidence`, repeatable `--require-technical-boundary`, `--require`, `--min-quality`, and `--templates-dir`.
 When the recovery input names a `task_id` and the flag is omitted, recovery uses that identity for exact grant matching rather than widening the replacement to an unscoped launch.
+A caller-supplied `--task-id` that differs from a non-empty frozen input `task_id` is invalid input rather than a split between grant identity and reservation identity.
 Recovery adds rejected-route and demonstrated shared-pool cooldown exclusions before ranking inside that selector.
 It never treats self-attested route eligibility, template existence, executable identity, permission posture, quota, account binding, or paid authorization as proof.
 A successful decision embeds the complete real `select` record in `launch_decision`, including its policy revision, template revision, launch digest, executable facts, candidate reasons, allowance assessment, and spend decision.

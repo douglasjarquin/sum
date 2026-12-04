@@ -663,7 +663,8 @@ pub fn fixed_live_collectible(
     {
         return false;
     }
-    let problems = fixed_template_problems(request, inputs, Source::HelpersPin, template, facts);
+    let problems =
+        fixed_template_problems(request, inputs, Source::HelpersPin, false, template, facts);
     if problems.iter().any(|reason| reason != "account-unverified") {
         return false;
     }
@@ -1047,6 +1048,7 @@ fn fixed_template_problems(
     request: &Request,
     inputs: &Inputs,
     source: Source,
+    enforce_scoped_authority: bool,
     name: &str,
     facts: &LaunchFacts,
 ) -> Vec<String> {
@@ -1061,7 +1063,7 @@ fn fixed_template_problems(
     if exact_revoked {
         problems.push("task-grant-revoked".into());
     }
-    if source != Source::HelpersPin {
+    if source != Source::HelpersPin && !enforce_scoped_authority {
         return problems;
     }
     let Some(candidate) = policy.templates.get(name) else {
@@ -1150,7 +1152,12 @@ fn pinned(
         }
     }
     problems.extend(fixed_template_problems(
-        request, inputs, source, name, &facts,
+        request,
+        inputs,
+        source,
+        recovery_filter.is_some(),
+        name,
+        &facts,
     ));
     problems.sort();
     problems.dedup();
@@ -1161,7 +1168,7 @@ fn pinned(
     {
         let grants = task_grants(policy, request);
         let fresh_account = fresh_remainder_account(inputs, &facts, candidate.allowance.as_ref());
-        let (grant, _) = task_grant_assessment(
+        let (grant, grant_reasons) = task_grant_assessment(
             &grants,
             name,
             candidate,
@@ -1169,6 +1176,11 @@ fn pinned(
             request,
             fresh_account.as_ref().map(|account| account.as_deref()),
         );
+        if recovery_filter.is_some() {
+            problems.extend(grant_reasons);
+            problems.sort();
+            problems.dedup();
+        }
         candidate_account = candidate.account_context.as_ref();
         matching_grant = grant;
     }
@@ -1284,6 +1296,18 @@ fn argv_pin(
         request,
         None,
     );
+    for boundary in &request.technical_boundaries {
+        if let Some(problem) = boundary_problem(&facts, boundary) {
+            problems.push(problem.into());
+        }
+    }
+    if let Some((policy, _)) = inputs.policy
+        && !task_grants(policy, request).is_empty()
+    {
+        problems.push("task-grant-required".into());
+    }
+    problems.sort();
+    problems.dedup();
     if recovery_filter.is_some() {
         let allowance =
             fixed_allowance_assessment(inputs, &facts, request, FixedLaunchKind::ArgvOnly);
@@ -1305,18 +1329,6 @@ fn argv_pin(
             reasons: problems.clone(),
         });
     }
-    for boundary in &request.technical_boundaries {
-        if let Some(problem) = boundary_problem(&facts, boundary) {
-            problems.push(problem.into());
-        }
-    }
-    if let Some((policy, _)) = inputs.policy
-        && !task_grants(policy, request).is_empty()
-    {
-        problems.push("task-grant-required".into());
-    }
-    problems.sort();
-    problems.dedup();
     decision.authorization = Some(authorization_record);
     decision.launch = Some(facts);
     if !problems.is_empty() {

@@ -468,10 +468,16 @@ fn compute_decision_with_machine(
         Some(path) => {
             let bytes = match read(path) {
                 Ok(bytes) => bytes,
-                // A genuine current-turn user pin outranks optional lower-priority
-                // automatic inputs. Persistent fixed helpers remain constrained by
-                // the enrolled policy file, so their missing input fails closed.
-                Err(_) if args.request.pin.is_some() => Vec::new(),
+                // Outside recovery, a genuine current-turn user pin outranks optional
+                // lower-priority automatic inputs. Persistent fixed helpers and every
+                // recovery pin remain constrained by the enrolled policy file, so
+                // their missing input fails closed.
+                Err(err) if args.request.pin.is_some() => {
+                    if recovery_filter.is_some() {
+                        return Err(err);
+                    }
+                    Vec::new()
+                }
                 Err(err) => return Err(format!("{}: {err}", path.display())),
             };
             if bytes.is_empty() && args.request.pin.is_some() {
@@ -479,10 +485,13 @@ fn compute_decision_with_machine(
             } else {
                 match Policy::parse(&bytes) {
                     Ok(parsed) => Some((parsed, digest::bytes(&bytes))),
-                    // A fixed helper is still constrained by scoped policy and exact
-                    // task grants, so malformed policy can never be discarded on that
-                    // path. Only an explicit user pin outranks malformed automatic input.
-                    Err(err) if automatic || fixed_helper => return Err(err),
+                    // Fixed helpers and recovery pins are still constrained by scoped
+                    // policy and exact task grants, so malformed policy can never be
+                    // discarded on those paths. Only an ordinary explicit user pin
+                    // outranks malformed automatic input.
+                    Err(err) if automatic || fixed_helper || recovery_filter.is_some() => {
+                        return Err(err);
+                    }
                     Err(_) => None,
                 }
             }
@@ -1014,8 +1023,12 @@ fn real_recovery_decision(
     if args.request.context.is_none() && input.authority.contexts.len() == 1 {
         args.request.context = Some(input.authority.contexts[0].clone());
     }
-    if args.request.task_id.is_none() {
-        args.request.task_id = input.task_id.clone();
+    match (&args.request.task_id, &input.task_id) {
+        (None, _) => args.request.task_id = input.task_id.clone(),
+        (Some(caller), Some(frozen)) if caller != frozen && !frozen.is_empty() => {
+            return Err("recovery task_id does not match --task-id".into());
+        }
+        _ => {}
     }
     // Rejected-route history is a union over the immutable attempt chain, not
     // only the latest folded observation for each assignment.

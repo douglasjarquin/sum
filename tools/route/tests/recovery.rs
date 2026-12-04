@@ -5464,3 +5464,84 @@ fn offset_equivalent_leap_second_receipt_reconciles_leap_second_observation() {
     assert_eq!(code, 0, "{stderr}; {decision}");
     assert_eq!(decision["action"], "select");
 }
+
+#[test]
+fn argv_only_recovery_snapshot_includes_boundary_refusal_before_wait_classification() {
+    let lab = SelectorLab::new();
+    let evidence = devin_remainder_evidence("verified", "fresh", None);
+    let pool = assessed_devin(&evidence)
+        .pool_keys
+        .first()
+        .expect("pool key")
+        .clone();
+    let evidence_path = lab.root.join("remainder-argv-boundary-order.json");
+    fs::write(&evidence_path, evidence).unwrap();
+    let quota = quota_attempt_with_pool(&pool, "2026-12-03T03:00:00Z");
+    let input = lab.recovery_input(json!([quota]));
+    let helpers = lab.root.join("helpers-argv-boundary-order.json");
+    fs::write(
+        &helpers,
+        format!(
+            r#"{{"build":{{"argv":["{}","--permission-mode","dangerous"]}}}}"#,
+            lab.devin()
+        ),
+    )
+    .unwrap();
+    let (code, decision, stderr) = recover_with_extra(
+        &lab,
+        &input,
+        &[
+            "--helpers",
+            helpers.to_str().unwrap(),
+            "--remainder-file",
+            evidence_path.to_str().unwrap(),
+            "--require-technical-boundary",
+            "read-only-fs",
+        ],
+    );
+    assert_eq!(code, 4, "{stderr}; {decision}");
+    assert_eq!(decision["action"], "blocked");
+    let candidate = decision["launch_decision"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["template"] == "argv")
+        .unwrap();
+    let reasons = candidate["reasons"].as_array().unwrap();
+    assert!(
+        reasons.contains(&json!("route-backoff-or-reset-pending")),
+        "{decision}"
+    );
+    assert!(
+        reasons.contains(&json!("technical-boundary-unsupported:read-only-fs")),
+        "{decision}"
+    );
+}
+
+#[test]
+fn recovery_rejects_caller_task_id_conflicting_with_frozen_input() {
+    let lab = SelectorLab::new();
+    let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
+    let mut input_value: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    input_value["task_id"] = json!("frozen-task");
+    fs::write(&input_path, serde_json::to_string(&input_value).unwrap()).unwrap();
+    let (code, decision, stderr) =
+        recover_with_extra(&lab, &input_path, &["--task-id", "caller-task"]);
+    assert_eq!(code, 2, "{stderr}; {decision}");
+    assert!(
+        stderr.contains("recovery task_id does not match --task-id"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn recovery_explicit_pin_rejects_malformed_policy_instead_of_dropping_scope() {
+    let lab = SelectorLab::new();
+    let policy = lab.write_policy();
+    fs::write(&policy, br#"{"version":1,"templates":{},"roles":{},"#).unwrap();
+    let input = lab.recovery_input(json!([prelaunch_attempt()]));
+    let (code, decision, stderr) = recover_with_extra(&lab, &input, &["--pin", "second"]);
+    assert_eq!(code, 2, "{stderr}; {decision}");
+    assert!(stderr.contains("routing policy"), "{stderr}");
+}

@@ -6274,3 +6274,193 @@ web_search = "disabled"
         "{decision}"
     );
 }
+
+fn mutate_exact_recovery_policy(policy_path: &Path, mutation: &str) {
+    let mut policy: Value = serde_json::from_slice(&fs::read(policy_path).unwrap()).unwrap();
+    let grant = &mut policy["task_grants"]["g1"];
+    match mutation {
+        "expired" => grant["expires_at"] = json!(1_u64),
+        "missing-expiry" => {
+            grant.as_object_mut().unwrap().remove("expires_at");
+        }
+        "template-identity" => grant["template"] = json!("grok-bypass"),
+        "template-revision" => {
+            grant["template_revision"] =
+                json!("sha256:1111111111111111111111111111111111111111111111111111111111111111")
+        }
+        "launch-digest" => {
+            grant["launch_digest"] =
+                json!("sha256:1111111111111111111111111111111111111111111111111111111111111111")
+        }
+        "config-digest" => {
+            grant["permission_config_digest"] =
+                json!("sha256:1111111111111111111111111111111111111111111111111111111111111111")
+        }
+        "effective-permission" => grant["effective_permission"] = json!("bogus-permission"),
+        "posture" => grant["permission_posture"] = json!("observed"),
+        "executable" => grant["executable"] = json!("/bogus/executable"),
+        "env-wrapper" => grant["env_wrapper"] = json!(null),
+        _ => {}
+    }
+    fs::write(policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+}
+
+fn write_input_named_pin(input: &Path, template: &str) {
+    let mut value: Value = serde_json::from_slice(&fs::read(input).unwrap()).unwrap();
+    value["pin"] = json!({"template": template, "authorized_fallbacks": []});
+    fs::write(input, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+}
+
+fn pinned_recovery_negative_case(mode: &str, mutation: &str) -> (i32, Value, String) {
+    let lab = Lab::new();
+    lab.inventory();
+    let fixed = mode == "helpers-fixed";
+    let (mut select_args, policy_path) = exact_cli_args(&lab, fixed);
+    mutate_exact_recovery_policy(&policy_path, mutation);
+    if mode == "explicit-pin" {
+        select_args.push("--pin".into());
+        select_args.push("devin-dangerous".into());
+    }
+    match mutation {
+        "operation-omitted" => {
+            let index = select_args
+                .iter()
+                .position(|arg| arg == "--operation")
+                .unwrap();
+            select_args.drain(index..=index + 1);
+        }
+        "operation-exceeds" => {
+            let index = select_args
+                .iter()
+                .position(|arg| arg == "--operation")
+                .unwrap();
+            select_args[index + 1] = "repair".into();
+        }
+        "launch-cwd" => {
+            let other = lab.root.join("other-cwd");
+            fs::create_dir_all(&other).unwrap();
+            let index = select_args
+                .iter()
+                .position(|arg| arg == "--launch-cwd")
+                .unwrap();
+            select_args[index + 1] = other.to_string_lossy().into_owned();
+        }
+        _ => {}
+    }
+    let input = write_recovery_input(&lab, "permission-mode=dangerous");
+    if mode == "input-pin" {
+        write_input_named_pin(&input, "devin-dangerous");
+    }
+    let mut args = exact_recovery_args(select_args, &input);
+    if mutation == "boundary" {
+        args.push("--require-technical-boundary".into());
+        args.push("read-only-fs".into());
+    }
+    let (bin, _) = counting_remainder(&lab, &fresh_account_script("account:test"));
+    let evidence = vec![
+        "--remainder-live".into(),
+        "devin".into(),
+        "--remainder-bin".into(),
+        bin.to_string_lossy().into_owned(),
+    ];
+    run_exact_recovery(&lab, args, &evidence)
+}
+
+fn recovery_candidate_reasons(decision: &Value, template: &str) -> Vec<String> {
+    decision["launch_decision"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["template"] == template)
+        .unwrap()["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn recovery_named_pins_fail_closed_on_exact_grant_and_operation_scope() {
+    let cases = [
+        ("operation-omitted", "operation-unknown"),
+        ("operation-exceeds", "operation-scope-exceeded"),
+        ("launch-cwd", "account-unverified"),
+        ("expired", "task-grant-expired"),
+        ("missing-expiry", "task-grant-expiry-unknown"),
+        ("template-identity", "task-grant-required"),
+        ("template-revision", "task-template-revised"),
+        ("launch-digest", "task-profile-revised"),
+        ("config-digest", "task-permission-config-changed"),
+        ("effective-permission", "task-effective-permission-changed"),
+        ("posture", "task-permission-posture-changed"),
+        ("executable", "task-executable-changed"),
+        ("env-wrapper", "task-env-wrapper-changed"),
+        ("boundary", "technical-boundary-unsupported:read-only-fs"),
+    ];
+    for mode in ["explicit-pin", "input-pin", "helpers-fixed"] {
+        for (mutation, expected) in cases {
+            let (code, decision, stderr) = pinned_recovery_negative_case(mode, mutation);
+            assert_eq!(
+                code, 4,
+                "{mode}/{mutation}: expected blocked recovery: {stderr}; {decision}"
+            );
+            assert_ne!(
+                decision["action"], "select",
+                "{mode}/{mutation}: mismatched exact authority selected: {decision}"
+            );
+            let reasons = recovery_candidate_reasons(&decision, "devin-dangerous");
+            assert!(
+                reasons.iter().any(|reason| reason == expected),
+                "{mode}/{mutation}: missing {expected} in {reasons:?}; {decision}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recovery_named_pins_fail_closed_on_inherited_codex_config_digest() {
+    for mode in ["explicit-pin", "input-pin", "helpers-fixed"] {
+        let lab = Lab::new();
+        lab.inventory();
+        let complete = r#"
+sandbox_mode = "read-only"
+approval_policy = "never"
+approvals_reviewer = "user"
+web_search = "disabled"
+"#;
+        let home = write_codex_home(&lab, Some(complete));
+        inherited_codex(&lab, &home);
+        let fixed = mode == "helpers-fixed";
+        let mut select_args = codex_exact_cli_args(&lab, "codex-inherited", fixed, None);
+        let policy_path = lab.root.join("routing.json");
+        mutate_exact_recovery_policy(&policy_path, "config-digest");
+        if mode == "explicit-pin" {
+            select_args.push("--pin".into());
+            select_args.push("codex-inherited".into());
+        }
+        let input = write_recovery_input(&lab, "inherited");
+        if mode == "input-pin" {
+            write_input_named_pin(&input, "codex-inherited");
+        }
+        let args = exact_recovery_args(select_args, &input);
+        let (bin, _) = counting_remainder(&lab, &fresh_account_script("account:test"));
+        let evidence = vec![
+            "--remainder-live".into(),
+            "codex".into(),
+            "--remainder-bin".into(),
+            bin.to_string_lossy().into_owned(),
+        ];
+        let (code, decision, stderr) = run_exact_recovery(&lab, args, &evidence);
+        assert_eq!(code, 4, "{mode}: {stderr}; {decision}");
+        assert_ne!(decision["action"], "select", "{mode}: {decision}");
+        let reasons = recovery_candidate_reasons(&decision, "codex-inherited");
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "task-permission-config-changed"),
+            "{mode}: missing digest mismatch in {reasons:?}; {decision}"
+        );
+    }
+}
