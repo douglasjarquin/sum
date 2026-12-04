@@ -39,8 +39,7 @@ tools/route/target/
 web/node_modules/
 web/dist/
 web/.astro/
-web/test-results/
-web/playwright-report/
+web/.e2e/
 
 # Rust build output for the optional bounded-judgment helper.
 tools/judge/target/

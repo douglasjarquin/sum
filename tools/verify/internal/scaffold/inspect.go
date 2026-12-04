@@ -26,9 +26,9 @@ import (
 var (
 	checkTaskNames = []string{"test", "tests", "check", "lint", "typecheck", "build", "unit", "e2e", "spec"}
 	serveTaskNames = []string{"serve", "dev", "start", "run", "server", "preview"}
-	// Capabilities are real installed commands; a surface whose driver is absent stays `manual`, never a guessed recipe.
-	capabilityNames = []string{"python3", "node", "curl", "docker", "chrome-devtools-axi", "playwright", "tmux"}
-	browserDrivers  = []string{"chrome-devtools-axi", "playwright"}
+	// Capabilities are real installed commands, plus browser drivers the project declares; a surface whose driver is absent stays `manual`, never a guessed recipe.
+	capabilityNames = []string{"python3", "node", "curl", "docker", "chrome-devtools-axi", "e2e", "playwright", "tmux"}
+	browserDrivers  = []string{"chrome-devtools-axi", "e2e", "playwright"}
 )
 
 // Unicode-aware whitespace and word characters; RE2's \s and \w are ASCII-only.
@@ -236,6 +236,39 @@ func packageJSON(root string) map[string]json.RawMessage {
 	var data map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(read(filepath.Join(root, "package.json"))), &data)
 	return data
+}
+
+func packageDependency(root string, names ...string) bool {
+	manifest := packageJSON(root)
+	for _, section := range []string{"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"} {
+		var dependencies map[string]json.RawMessage
+		if json.Unmarshal(manifest[section], &dependencies) != nil {
+			continue
+		}
+		for _, name := range names {
+			if _, found := dependencies[name]; found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func anyProjectFile(root string, names ...string) bool {
+	for _, name := range names {
+		if pycompat.IsFile(filepath.Join(root, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func usesE2E(root string) bool {
+	return anyProjectFile(root, "e2e.config.ts", "e2e.config.mts", "e2e.config.js", "e2e.config.mjs") || packageDependency(root, "e2e", "@e2e-dev/web")
+}
+
+func usesPlaywright(root string) bool {
+	return anyProjectFile(root, "playwright.config.ts", "playwright.config.mts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cts", "playwright.config.cjs") || packageDependency(root, "@playwright/test", "playwright")
 }
 
 // packageScripts keeps the string-valued scripts in the order package.json declares them.
@@ -587,6 +620,12 @@ func inspect(root string, requested []string) inspection {
 	for _, name := range capabilityNames {
 		_, err := exec.LookPath(name)
 		info.Capabilities.Set(name, err == nil)
+	}
+	if usesE2E(root) {
+		info.Capabilities.Set("e2e", true)
+	}
+	if usesPlaywright(root) {
+		info.Capabilities.Set("playwright", true)
 	}
 	if len(info.Routes) > 0 || len(info.ServeTasks) > 0 || len(info.Readiness.Endpoints) > 0 {
 		info.Surfaces = append(info.Surfaces, "service")

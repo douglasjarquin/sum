@@ -9,8 +9,8 @@ description = "Install web dependencies from aube-lock.yaml"
 run = "aube -C web install"
 
 [tasks."web:deps"]
-description = "Install the Playwright Chromium browser for local e2e runs"
-run = "aube -C web exec playwright install chromium"
+description = "Install the e2e Chromium browser for local runs"
+run = "aube -C web exec e2e-web install chromium"
 
 [tasks."web:dev"]
 description = "Start the Astro development server"

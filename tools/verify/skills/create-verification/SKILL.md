@@ -27,7 +27,7 @@ Run the scaffold in its default inspect mode (`--root` accepts any directory ins
 ```
 
 It reports without writing or running anything.
-The report lists guidance files (README, AGENTS, ARCHITECTURE, CONTRIBUTING, CODEOWNERS, CI workflow directories), the repository's own mise tasks against inherited ones, package scripts, make/just targets, declared containers, readiness endpoints and ports the repository already mentions, CLI entrypoints, HTTP routes found in source, test locations, and which driver capabilities are actually installed (`python3`, `node`, `curl`, `docker`, `chrome-devtools-axi`, `playwright`, `tmux`).
+The report lists guidance files (README, AGENTS, ARCHITECTURE, CONTRIBUTING, CODEOWNERS, CI workflow directories), the repository's own mise tasks against inherited ones, package scripts, make/just targets, declared containers, readiness endpoints and ports the repository already mentions, CLI entrypoints, HTTP routes found in source, test locations, and which driver capabilities are actually installed or declared by the project (`python3`, `node`, `curl`, `docker`, `chrome-devtools-axi`, `e2e`, `playwright`, `tmux`).
 It also lists a `readme_map` of task to owner to example to check (`kind` is `observed` or `gap`), and `verify_cycle` when a `verify` task would call `mise run verify` again.
 File existence is observation, not enforcement.
 Read the guidance files it lists yourself.

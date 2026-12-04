@@ -47,7 +47,7 @@ Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-ver
 
 `mise run lint` checks formatting and vets the `sum-verify` module and the standalone Go test module; when Cargo, rustfmt, or clippy is available it also checks the optional Rust helpers.
 `mise run test` runs retained Go/Python suites for iteration and runs the routing-helper and bounded-judgment tests when Cargo is available.
-`mise run web:test` runs website unit and Playwright E2E checks; `mise run web:deps` installs its optional Chromium browser once.
+`mise run web:test` runs website unit and e2e browser checks; `mise run web:deps` installs its optional Chromium browser once.
 GitHub Actions uses the same canonical runner and separately runs the website E2E build workflow.
 A passing hosted job is not authenticated native workflow acceptance.
 
