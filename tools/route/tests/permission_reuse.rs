@@ -3292,6 +3292,50 @@ fn decorated_implicit_home_dangling_transition_fails_closed() {
 }
 
 #[test]
+fn implicit_home_invalid_ancestors_and_decorations_fail_closed_publicly() {
+    let lab = Lab::new();
+    lab.inventory();
+    let dangling = lab.root.join("dangling-home-link");
+    std::os::unix::fs::symlink(lab.root.join("missing-home-target"), &dangling).unwrap();
+    let file = lab.root.join("home-file");
+    fs::write(&file, "not a directory\n").unwrap();
+    let spellings = vec![
+        dangling.join("sub").to_string_lossy().into_owned(),
+        file.to_string_lossy().into_owned(),
+        format!("{}/", file.display()),
+        format!("{}/.", file.display()),
+        dangling.to_string_lossy().into_owned(),
+        format!("{}/", dangling.display()),
+        format!("{}/.", dangling.display()),
+        format!("{}//", dangling.display()),
+    ];
+    for spelling in spellings {
+        implicit_read_only_template(&lab, Path::new(&spelling));
+        let facts = public_inspect_codex_inherited(&lab, None);
+        assert_eq!(
+            facts.permission_posture,
+            PermissionPosture::Unknown,
+            "{spelling}: {}",
+            facts.effective_permission
+        );
+        let output = select_inherited_boundary_with_home(&lab, &facts, None);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{spelling}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("technical-boundary-unknown:read-only-fs"),
+            "{spelling}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
 fn inherited_writable_roots_use_physical_symlinked_codex_home() {
     let lab = Lab::new();
     lab.inventory();
