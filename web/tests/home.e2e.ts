@@ -1,12 +1,11 @@
 import { test } from "@e2e-dev/web";
 import { expect } from "e2e";
+import { openExpectingOK } from "./browser-response.ts";
 import { openWithoutJavaScript } from "./no-javascript.ts";
 import { textContents } from "./dom-text.ts";
 
-test("home route renders under the pages base", async ({ app, browser, request }) => {
-  const response = await request.get("./");
-  expect(response.status).toBe(200);
-  await app.open("./");
+test("home route renders under the pages base", async ({ app, browser }) => {
+  await openExpectingOK(app, "./");
   await expect(browser).toHaveTitle(/sum/);
 });
 
@@ -25,8 +24,9 @@ test("home renders the hero, rail, features, quick start, and foot", async ({ ap
 
   const features = browser.locator(".band .feature");
   await expect(features).toHaveCount(6);
-  await expect(browser.locator(".band .feature .n").nth(5)).toHaveText("06");
-  await expect(browser.locator(".band .feature .t").nth(5)).toHaveText("Portable verification");
+  const sixth = features.nth(5);
+  await expect(sixth.filter({ has: browser.locator(".n").filter({ hasText: /^06$/ }) })).toHaveCount(1);
+  await expect(sixth.filter({ has: browser.locator(".t").filter({ hasText: /^Portable verification$/ }) })).toHaveCount(1);
 
   await expect(browser.locator(".codeblock")).toContainText("codex --no-daemon");
   await expect(browser.locator("main")).toContainText("Authenticated native acceptance remains unrun");

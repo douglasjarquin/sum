@@ -28,3 +28,4 @@ Existing `.mjs` files do not need proactive migration.
   The optional e2e skill or MCP can drive the same app session, but committed CI coverage stays locator-only.
 - `node_modules/`, `.astro/`, `dist/`, and `.e2e/` are generated output, never source.
 - The canonical verifier (`mise run verify`) installs web deps from the frozen lockfile, runs `check`, `test:unit`, `build`, and asserts every route was emitted to `dist/`; the e2e suite also runs in the deploy workflow.
+  That aggregate does not replace the required local pre-PR browser lane: after `mise run web:deps` has installed Chromium once, run `mise run web:test` before opening a website PR.

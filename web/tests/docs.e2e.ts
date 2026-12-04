@@ -1,5 +1,6 @@
 import { test } from "@e2e-dev/web";
 import { expect } from "e2e";
+import { openExpectingOK } from "./browser-response.ts";
 import { textContent, textContents } from "./dom-text.ts";
 
 const pages = [
@@ -12,10 +13,8 @@ const pages = [
 ];
 
 for (const { route, h1 } of pages) {
-  test(`${route} renders its heading`, async ({ app, browser, request }) => {
-    const response = await request.get(route);
-    expect(response.status).toBe(200);
-    await app.open(route);
+  test(`${route} renders its heading`, async ({ app, browser }) => {
+    await openExpectingOK(app, route);
     await expect(browser.locator("h1")).toHaveText(h1);
   });
 
@@ -38,10 +37,8 @@ for (const { route, h1 } of pages) {
   });
 }
 
-test("docs index links the seven sections and the docs/*.md sources", async ({ app, browser, request }) => {
-  const response = await request.get("docs/");
-  expect(response.status).toBe(200);
-  await app.open("docs/");
+test("docs index links the seven sections and the docs/*.md sources", async ({ app, browser }) => {
+  await openExpectingOK(app, "docs/");
   const cards = browser.locator(".cells a");
   await expect(cards).toHaveCount(7);
   expect(await cards.all().then((links) => Promise.all(links.map((link) => link.getAttribute("href"))))).toEqual([
