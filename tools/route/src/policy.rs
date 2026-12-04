@@ -11,7 +11,7 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::remainder::AllowancePolicy;
-use crate::template::valid_name;
+use crate::template::{PermissionPosture, valid_name};
 
 pub const POLICY_VERSION: u32 = 1;
 pub const FACTS_VERSION: u32 = 1;
@@ -24,6 +24,10 @@ pub struct Policy {
     pub version: u32,
     pub templates: BTreeMap<String, Candidate>,
     pub roles: BTreeMap<String, RolePolicy>,
+    /// Exact, operator-recorded task-scoped authority. Grants narrow standing
+    /// policy for their task; they never widen an unapproved template or scope.
+    #[serde(default)]
+    pub task_grants: BTreeMap<String, TaskGrant>,
 }
 
 /// One existing HC template and the facts the operator approved for it.
@@ -39,6 +43,12 @@ pub struct Candidate {
     pub projects: Option<BTreeSet<String>>,
     pub contexts: Option<BTreeSet<String>>,
     pub max_concurrent: Option<u32>,
+    /// Non-secret operator reference for the account/credential context this
+    /// complete profile is approved to use. Values are never echoed in decisions.
+    pub account_context: Option<String>,
+    /// Operation names this standing profile covers. Absent means ordinary
+    /// launch operations are covered by the standing policy itself.
+    pub operations: Option<BTreeSet<String>>,
     pub approved: Approval,
     /// Optional Remainder applicability mapping. Without it the selector uses
     /// the harness provider and conservative provider-included windows only.
@@ -59,10 +69,69 @@ pub struct Approval {
     /// Resolved `env` wrapper path, or absent when the command uses no wrapper.
     #[serde(default)]
     pub env_wrapper: Option<String>,
-    /// Permission profile as reported by `sum-route inspect` (`inherited` when none).
+    /// Permission profile requested by the argv as reported by `sum-route inspect`.
     pub permission: String,
+    /// Effective permission after supported inherited-settings inspection. When
+    /// absent, the request-bound `permission` is the complete approved posture.
+    #[serde(default)]
+    pub effective_permission: Option<String>,
+    /// Required evidence class when the operator relies on inherited-settings inspection.
+    #[serde(default)]
+    pub permission_posture: Option<PermissionPosture>,
+    /// Exact inherited permission configuration revision, when one is part of the profile.
+    #[serde(default)]
+    pub permission_config_digest: Option<String>,
     /// Required strict pin on the effective launch, including its operative body.
     pub launch_digest: String,
+}
+
+/// Exact authority for one bounded task attempt. Every scoped field must match;
+/// omitted optional fields mean the grant requires that fact to be absent.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGrant {
+    /// Private policy map key copied during parsing for non-secret authorization comparison.
+    #[serde(skip)]
+    pub grant_id: String,
+    pub task_id: String,
+    pub role: String,
+    pub template: String,
+    /// Complete template file revision observed when the operator authorized the task.
+    pub template_revision: String,
+    /// Launch/profile revision observed when the operator authorized the task.
+    pub launch_digest: String,
+    /// Canonical resolved executable authorized for this exact grant.
+    #[serde(default)]
+    pub executable: Option<String>,
+    /// Resolved env wrapper authorized for this exact grant; absent means none.
+    #[serde(default)]
+    pub env_wrapper: Option<String>,
+    /// Complete effective permission posture authorized for this exact grant.
+    #[serde(default)]
+    pub effective_permission: Option<String>,
+    /// Evidence class observed when the operator authorized the task.
+    #[serde(default)]
+    pub permission_posture: Option<PermissionPosture>,
+    #[serde(default)]
+    pub permission_config_digest: Option<String>,
+    /// Redacted launch-account evidence reference authorized for this exact grant.
+    #[serde(default)]
+    pub account_ref: Option<String>,
+    #[serde(default)]
+    pub account_context: Option<String>,
+    /// Machine context authorized for this exact grant; absent means none.
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Launch context authorized for this exact grant; absent means none.
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    pub operation: String,
+    /// Unix seconds after which the grant must not be reused.
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -195,8 +264,11 @@ pub enum QuotaUse {
 
 impl Policy {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let policy: Policy =
+        let mut policy: Policy =
             serde_json::from_slice(bytes).map_err(|e| format!("routing policy: {e}"))?;
+        for (grant_id, grant) in &mut policy.task_grants {
+            grant.grant_id = grant_id.clone();
+        }
         policy.validate()?;
         Ok(policy)
     }
@@ -260,12 +332,38 @@ impl Policy {
             {
                 return Err(format!("routing policy: {name} paid estimate is invalid"));
             }
-            let digest = &candidate.approved.launch_digest;
-            let hex = digest.strip_prefix("sha256:").unwrap_or("");
-            if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Some(operations) = &candidate.operations
+                && (operations.is_empty()
+                    || operations.iter().any(|operation| operation.is_empty()))
+            {
                 return Err(format!(
-                    "routing policy: {name} approved.launch_digest must be a sha256 digest"
+                    "routing policy: {name} operations must be non-empty operation names"
                 ));
+            }
+            if candidate
+                .account_context
+                .as_deref()
+                .is_some_and(str::is_empty)
+            {
+                return Err(format!(
+                    "routing policy: {name} account_context must be non-empty"
+                ));
+            }
+            for (field, digest) in [
+                ("launch_digest", Some(&candidate.approved.launch_digest)),
+                (
+                    "permission_config_digest",
+                    candidate.approved.permission_config_digest.as_ref(),
+                ),
+            ] {
+                if let Some(digest) = digest {
+                    let hex = digest.strip_prefix("sha256:").unwrap_or("");
+                    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err(format!(
+                            "routing policy: {name} approved.{field} must be a sha256 digest"
+                        ));
+                    }
+                }
             }
         }
         for (role, rule) in &self.roles {
@@ -282,6 +380,49 @@ impl Policy {
                 if !seen.insert(name) {
                     return Err(format!("routing policy: role {role} lists {name} twice"));
                 }
+            }
+        }
+        for (id, grant) in &self.task_grants {
+            if id.is_empty()
+                || grant.task_id.is_empty()
+                || grant.role.is_empty()
+                || grant.operation.is_empty()
+            {
+                return Err(
+                    "routing policy: task grant identifiers and operation are required".into(),
+                );
+            }
+            if !self.roles.contains_key(&grant.role) {
+                return Err(format!(
+                    "routing policy: task grant {id} names an undefined role"
+                ));
+            }
+            if !self.templates.contains_key(&grant.template) {
+                return Err(format!(
+                    "routing policy: task grant {id} names an undefined template"
+                ));
+            }
+            for (field, digest) in [
+                ("template_revision", Some(&grant.template_revision)),
+                ("launch_digest", Some(&grant.launch_digest)),
+                (
+                    "permission_config_digest",
+                    grant.permission_config_digest.as_ref(),
+                ),
+            ] {
+                if let Some(digest) = digest {
+                    let hex = digest.strip_prefix("sha256:").unwrap_or("");
+                    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err(format!(
+                            "routing policy: task grant {id} {field} must be a sha256 digest"
+                        ));
+                    }
+                }
+            }
+            if grant.expires_at == Some(0) {
+                return Err(format!(
+                    "routing policy: task grant {id} expires_at is invalid"
+                ));
             }
         }
         Ok(())

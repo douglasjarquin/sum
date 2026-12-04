@@ -1,7 +1,8 @@
 //! `sum-route`: short-lived, read-only command interface over the routing library.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -36,8 +37,14 @@ options:
   --prefer-template T  prefer an already eligible template as a tie-breaker only
   --prefer-machine M   prefer already eligible candidates restricted to M as a tie-breaker only
   --machine NAME       verified local hostname the launch will run on; remote names are refused
-  --project NAME       target project, for project-restricted candidates
+  --project NAME       target project/repository, for project-restricted candidates
   --context NAME       launch context, for example work or factory
+  --task-id ID         bounded task identity for exact task-grant matching
+  --launch-cwd DIR      trusted working directory used for inherited config inspection
+  --account-evidence REF redacted launch account evidence for exact grant matching (repeatable)
+  --operation NAME     bounded operation for exact task-grant/operation matching
+  --require-technical-boundary B
+                        require enforcement boundary B, for example read-only-fs (repeatable)
   --require CAP        required capability (repeatable)
   --min-quality N      quality floor for this assignment
   --templates-dir DIR  HC template directory (default: herdr-core config templates)
@@ -85,6 +92,7 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
         json: false,
     };
     let mut require = BTreeSet::new();
+    let mut technical_boundaries = BTreeSet::new();
     let mut end_of_options = false;
     while let Some(flag) = it.next() {
         if end_of_options {
@@ -119,6 +127,17 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
             "--machine" => args.request.machine = Some(value("--machine")?),
             "--project" => args.request.project = Some(value("--project")?),
             "--context" => args.request.context = Some(value("--context")?),
+            "--task-id" => args.request.task_id = Some(value("--task-id")?),
+            "--launch-cwd" => args.request.launch_cwd = Some(value("--launch-cwd")?.into()),
+            "--account-evidence" => {
+                args.request
+                    .account_evidence
+                    .insert(value("--account-evidence")?);
+            }
+            "--operation" => args.request.operation = Some(value("--operation")?),
+            "--require-technical-boundary" => {
+                technical_boundaries.insert(value("--require-technical-boundary")?);
+            }
             "--require" => {
                 require.insert(value("--require")?);
             }
@@ -142,6 +161,7 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
         }
     }
     args.request.require = require;
+    args.request.technical_boundaries = technical_boundaries;
     match args.command.as_str() {
         "inspect" if args.template.is_none() => Err("inspect needs a template name".into()),
         "explain" | "select" if args.request.role.is_empty() => Err("--role is required".into()),
@@ -149,8 +169,55 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
     }
 }
 
+fn read_io(path: &PathBuf) -> std::io::Result<Vec<u8>> {
+    const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("input exceeds {MAX_INPUT_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read(path: &PathBuf) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    read_io(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn exact_grant_consumes_remainder(request: &Request, policy: &Policy, template: &str) -> bool {
+    let Some(task_id) = request.task_id.as_deref() else {
+        return false;
+    };
+    policy.task_grants.values().any(|grant| {
+        grant.task_id == task_id
+            && grant.role == request.role
+            && grant.template == template
+            && grant.account_ref.is_some()
+    })
+}
+
+fn explicit_pin_consumes_remainder(request: &Request, policy: &Policy) -> bool {
+    request
+        .pin
+        .as_deref()
+        .is_some_and(|pin| exact_grant_consumes_remainder(request, policy, pin))
 }
 
 fn local_machine() -> Option<String> {
@@ -167,7 +234,13 @@ fn local_machine() -> Option<String> {
     None
 }
 
-fn run(args: Args) -> Result<ExitCode, String> {
+fn run(mut args: Args) -> Result<ExitCode, String> {
+    if args.request.now_unix.is_none() {
+        args.request.now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+    }
     let templates_dir = args
         .templates_dir
         .clone()
@@ -176,13 +249,24 @@ fn run(args: Args) -> Result<ExitCode, String> {
     if args.command == "inspect" {
         let name = args.template.as_deref().unwrap_or_default();
         let facts = template::load(&templates_dir, name)
-            .and_then(|t| template::inspect(&t))
+            .and_then(|t| {
+                template::inspect_with_cwd_and_enforcement(
+                    &t,
+                    args.request.launch_cwd.as_deref(),
+                    !args.request.technical_boundaries.is_empty(),
+                )
+            })
             .map_err(|e| e.to_string())?;
         println!(
             "{}",
             serde_json::to_string_pretty(&facts).expect("facts serialize")
         );
         return Ok(ExitCode::SUCCESS);
+    }
+
+    let inspected_machine = local_machine();
+    if args.request.machine.is_none() {
+        args.request.machine = inspected_machine.clone();
     }
 
     // Lower-priority automatic inputs are read only when automatic selection is
@@ -204,6 +288,12 @@ fn run(args: Args) -> Result<ExitCode, String> {
     } else {
         None
     };
+    let fixed_helper = args.request.pin.is_none()
+        && args.helpers.is_some()
+        && helpers
+            .as_ref()
+            .and_then(|helpers| helpers.get(&args.request.role))
+            .is_some_and(|entry| !entry.auto);
     let automatic = if args.request.pin.is_some() {
         false
     } else if args.helpers.is_some() {
@@ -214,20 +304,34 @@ fn run(args: Args) -> Result<ExitCode, String> {
     } else {
         true
     };
-    let policy = if automatic {
-        match &args.policy {
-            Some(path) => {
-                let bytes = read(path)?;
-                Some((Policy::parse(&bytes)?, digest::bytes(&bytes)))
+    let policy = match &args.policy {
+        Some(path) => {
+            let bytes = match read(path) {
+                Ok(bytes) => bytes,
+                // A genuine current-turn user pin outranks optional lower-priority
+                // automatic inputs. Persistent fixed helpers remain constrained by
+                // the enrolled policy file, so their missing input fails closed.
+                Err(_) if args.request.pin.is_some() => Vec::new(),
+                Err(err) => return Err(format!("{}: {err}", path.display())),
+            };
+            if bytes.is_empty() && args.request.pin.is_some() {
+                None
+            } else {
+                match Policy::parse(&bytes) {
+                    Ok(parsed) => Some((parsed, digest::bytes(&bytes))),
+                    // A fixed helper is still constrained by scoped policy and exact
+                    // task grants, so malformed policy can never be discarded on that
+                    // path. Only an explicit user pin outranks malformed automatic input.
+                    Err(err) if automatic || fixed_helper => return Err(err),
+                    Err(_) => None,
+                }
             }
-            None => None,
         }
-    } else {
-        None
+        None => None,
     };
     let facts = if automatic {
         match &args.facts {
-            Some(path) => match fs::read(path) {
+            Some(path) => match read_io(path) {
                 Ok(bytes) => Some((Facts::parse(&bytes)?, digest::bytes(&bytes))),
                 // The documented capacity contract treats a missing facts file as unknown,
                 // not invalid input. Other read failures remain configuration errors.
@@ -245,12 +349,60 @@ fn run(args: Args) -> Result<ExitCode, String> {
         ),
         None => None,
     };
-    let inspected_machine = local_machine();
+    let pin_needs_remainder = policy
+        .as_ref()
+        .is_some_and(|(policy, _)| explicit_pin_consumes_remainder(&args.request, policy));
+    let fixed_needs_remainder = fixed_helper
+        && helpers
+            .as_ref()
+            .and_then(|helpers| helpers.get(&args.request.role))
+            .and_then(|entry| entry.template.as_deref())
+            .is_some_and(|template| {
+                let Some((fixed_policy, _)) = policy.as_ref() else {
+                    return false;
+                };
+                if !exact_grant_consumes_remainder(&args.request, fixed_policy, template) {
+                    return false;
+                }
+                let facts = template::load(&templates_dir, template).and_then(|template_file| {
+                    template::inspect_with_cwd_and_enforcement(
+                        &template_file,
+                        args.request.launch_cwd.as_deref(),
+                        !args.request.technical_boundaries.is_empty(),
+                    )
+                });
+                let Ok(facts) = facts else {
+                    return false;
+                };
+                // Non-account fixed-pin restrictions are inputs to this decision, not
+                // damage a remainder capture can repair. Evaluate them before opening
+                // optional evidence files so a refused pin never consumes missing input.
+                let preflight = Inputs {
+                    policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
+                    helpers: helpers.as_ref(),
+                    facts: None,
+                    remainder: None,
+                    prequota: None,
+                    templates_dir: &templates_dir,
+                    inspected_machine: inspected_machine.as_deref(),
+                };
+                select::fixed_live_collectible(&args.request, &preflight, template, &facts)
+            });
+    let skip_remainder_files = (args.request.pin.is_some() && !pin_needs_remainder)
+        || (fixed_helper && !fixed_needs_remainder);
+    let mut remainder_sets = Vec::new();
+    if !skip_remainder_files {
+        for path in &args.remainder_files {
+            remainder_sets.push(remainder::read_file(path)?);
+        }
+    }
+    let file_remainder =
+        (!remainder_sets.is_empty()).then(|| remainder::merge(remainder_sets.iter().cloned()));
     let preflight_inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),
         facts: facts.as_ref().map(|(f, rev)| (f, rev.clone())),
-        remainder: None,
+        remainder: file_remainder.as_ref(),
         prequota: None,
         templates_dir: &templates_dir,
         inspected_machine: inspected_machine.as_deref(),
@@ -260,14 +412,10 @@ fn run(args: Args) -> Result<ExitCode, String> {
     } else {
         None
     };
-    let remainder_evidence =
-        if automatic && (!args.remainder_files.is_empty() || !args.remainder_live.is_empty()) {
-            let mut sets = Vec::new();
-            for path in &args.remainder_files {
-                sets.push(remainder::read_file(path));
-            }
-            for provider in &args.remainder_live {
-                let mut contexts: Vec<(String, CredentialOverrides)> = Vec::new();
+    if !args.remainder_live.is_empty() {
+        for provider in &args.remainder_live {
+            let mut contexts: Vec<(String, CredentialOverrides)> = Vec::new();
+            if automatic {
                 if let Some(prequota) = &prequota {
                     for name in &prequota.live_templates {
                         let Some(Ok(facts)) = prequota.launches.get(name) else {
@@ -276,29 +424,77 @@ fn run(args: Args) -> Result<ExitCode, String> {
                         if facts.harness != *provider {
                             continue;
                         }
-                        let profile = facts
-                            .credential_profile
-                            .clone()
-                            .unwrap_or_else(|| "default".into());
+                        let profile = remainder::remainder_collection_profile(
+                            &facts.harness,
+                            facts.credential_profile.as_deref(),
+                        )
+                        .to_string();
                         let context = (profile, facts.env_overrides.clone());
                         if !contexts.contains(&context) {
                             contexts.push(context);
                         }
                     }
                 }
-                for (profile, credential_env) in contexts {
-                    sets.push(remainder::invoke_with_context(
-                        provider,
-                        &args.remainder_bin,
-                        &profile,
-                        &credential_env,
-                    ));
+            } else if fixed_helper
+                && let Some(entry) = helpers
+                    .as_ref()
+                    .and_then(|helpers| helpers.get(&args.request.role))
+                && entry.template.is_some()
+            {
+                // Probe the fixed pin once with any file evidence already supplied.
+                // Live collection is bounded to a pin whose only blocker is exact
+                // current-account evidence; unrelated authorization failures never
+                // trigger provider access.
+                let probe = select::decide(&args.request, &preflight_inputs);
+                let needs_account = policy.as_ref().is_some_and(|(policy, _)| {
+                    policy.task_grants.values().any(|grant| {
+                        grant.task_id.as_str()
+                            == args.request.task_id.as_deref().unwrap_or_default()
+                            && grant.role == args.request.role
+                            && Some(&grant.template) == entry.template.as_ref()
+                            && grant.account_ref.is_some()
+                    })
+                });
+                if needs_account
+                    && let Some(facts) = &probe.launch
+                    && facts.harness == *provider
+                    && entry.template.as_deref().is_some_and(|template| {
+                        select::fixed_live_collectible(
+                            &args.request,
+                            &preflight_inputs,
+                            template,
+                            facts,
+                        )
+                    })
+                {
+                    let profile = remainder::remainder_collection_profile(
+                        &facts.harness,
+                        facts.credential_profile.as_deref(),
+                    )
+                    .to_string();
+                    let context = (profile, facts.env_overrides.clone());
+                    if !contexts.contains(&context) {
+                        contexts.push(context);
+                    }
                 }
             }
-            Some(remainder::merge(sets))
-        } else {
-            None
-        };
+            for (profile, credential_env) in contexts {
+                remainder_sets.push(remainder::invoke_with_context(
+                    provider,
+                    &args.remainder_bin,
+                    &profile,
+                    &credential_env,
+                ));
+            }
+        }
+    }
+    if !args.remainder_live.is_empty() {
+        args.request.now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+    }
+    let remainder_evidence = (!remainder_sets.is_empty()).then(|| remainder::merge(remainder_sets));
     let inputs = Inputs {
         policy: policy.as_ref().map(|(p, rev)| (p, rev.clone())),
         helpers: helpers.as_ref(),

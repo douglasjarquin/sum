@@ -30,7 +30,10 @@ There is no service, startup hook, reset, or task-store migration to undo.
 3. A `helpers.json` entry of `{"auto": true}`, or a Work launch with no helpers file, uses the standing policy only when no explicit user constraint applies.
 
 A pin is still inspected: a missing template, missing executable, a Codex command without `--no-daemon`, or a template that no longer matches its `helpers.json` argv refuses the launch instead of falling back.
-Because the lower-precedence policy is not used for those launches, a malformed automatic policy or facts file does not disable a valid explicit pin or fixed helper.
+An explicit current-turn `--pin` ignores missing or malformed lower-priority automatic policy or facts input because that input is not used to choose the pinned launch.
+A routing-enabled fixed `helpers.json` entry is different: when an enrolled `--policy` is supplied, unreadable or malformed policy fails closed with invalid input so scoped restrictions and revocations cannot be silently dropped.
+When valid policy evidence is present, a persistent fixed helper still honors applicable current-task restrictions: exact revoked grants, operation and machine/project/context restrictions, and explicit technical boundaries refuse rather than widening the persistent default.
+The routing-disabled fixed path, with no enrolled policy and `--helpers` only, keeps its existing behavior unchanged.
 A factory role absent from `helpers.json` remains `role-not-configured`, as before.
 Malformed `helpers.json` document structure rejects the input before selection, but semantic validation is role-local: an invalid sibling role does not block a valid requested role, while an invalid requested role still exits 2.
 
@@ -49,6 +52,8 @@ The policy is strict, versioned JSON; unknown fields are errors.
       "projects": ["owner/repo"],
       "contexts": ["work", "factory"],
       "max_concurrent": 2,
+      "account_context": "non-secret-local-account-reference",
+      "operations": ["implement", "repair"],
       "allowance": {
         "provider": "devin",
         "windows": ["acu"],
@@ -62,6 +67,8 @@ The policy is strict, versioned JSON; unknown fields are errors.
       "approved": {
         "executable": "/absolute/path/to/devin",
         "permission": "permission-mode=dangerous",
+        "effective_permission": "permission-mode=dangerous",
+        "permission_posture": "requested",
         "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
       }
     },
@@ -73,6 +80,27 @@ The policy is strict, versioned JSON; unknown fields are errors.
         "permission": "permission-mode=dangerous",
         "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
       }
+    }
+  },
+  "task_grants": {
+    "sum-123-build": {
+      "task_id": "sum-123",
+      "role": "build",
+      "template": "devin-swe21-high",
+      "template_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "launch_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "executable": "/absolute/path/to/devin",
+      "env_wrapper": null,
+      "effective_permission": "permission-mode=dangerous",
+      "permission_posture": "requested",
+      "account_ref": "redacted-account-evidence-reference",
+      "account_context": "non-secret-local-account-reference",
+      "machine": "studio",
+      "context": "work",
+      "project": "owner/repo",
+      "operation": "implement",
+      "expires_at": 1893456000,
+      "revoked": false
     }
   },
   "roles": {
@@ -104,27 +132,64 @@ Without exact windows the adapter uses only conservative provider-included windo
 A paid route is usable only with `authorization: "standing"`; its `enforcement` is exactly one of `provider-enforced`, `estimate-only`, or `none`, and an estimate is never presented as a hard cap.
 No spend state is inferred from balances, Codex Fast, model names, or template names.
 
-Fill `approved` from `sum-route inspect --templates-dir <dir> -- <template>`, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, canonical permission profile (`inherited` when the command sets none), launch digest, template revision, and only the names of any `env` assignments.
-Automatic standing-policy selection never treats `inherited` as a verifiable permission approval, even when the policy repeats that value; the candidate is ineligible as `permission-unverifiable`.
-The launch-bound argv must establish the harness's complete primary permission posture and bind every ambient-configurable grant that can widen that posture, not merely set one permission-related option.
-For Codex, that means no `--profile`/`-p` and either an all-in-one launch switch such as `--approve-for-me` or `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, or both an explicit sandbox (`--sandbox` or `-c 'sandbox_mode="workspace-write"'`) and explicit approval (`--ask-for-approval` or `-c 'approval_policy="never"'`).
-Every automatically selectable Codex form must bind hosted search in the launch argv.
-`--search` is the live-search binding, while `-c 'web_search="disabled"'`, `-c 'web_search="cached"'`, `-c 'web_search="indexed"'`, or `-c 'web_search="live"'` binds that setting explicitly.
-A separated Codex sandbox-and-approval form must also bind `approvals_reviewer` in the launch argv.
-`--approve-for-me` requires that hosted-search binding plus explicit bindings for `sandbox_workspace_write.network_access`, `sandbox_workspace_write.writable_roots`, `sandbox_workspace_write.exclude_tmpdir_env_var`, and `sandbox_workspace_write.exclude_slash_tmp`.
-`--dangerously-bypass-approvals-and-sandbox` and `--yolo` already establish the maximum shell posture, but they still require that hosted-search binding because ambient `web_search` otherwise changes the hosted tool surface without changing the approved template, permission profile, or launch digest.
-A separated Codex `workspace-write` form must bind the same four `sandbox_workspace_write` keys as `--approve-for-me`.
-Those `-c` values are TOML values inside one shell word.
-Quote the whole key=value argument for TOML strings and arrays as in `-c 'approvals_reviewer="user"'`, `-c 'web_search="disabled"'`, and `-c 'sandbox_workspace_write.writable_roots=[]'`; booleans can remain unquoted as in `-c sandbox_workspace_write.network_access=false`.
-An unbound Codex `workspace-write` form is unverifiable because `$CODEX_HOME/config.toml` can otherwise widen network access, writable roots, temporary-directory write access, the escalation reviewer, or hosted search without changing the approved template, permission profile, or launch digest.
-Codex sandbox-only, approval-only, `--search`-only, `web_search`-only, or hook-trust-only settings are therefore unverifiable for automatic selection.
-For Claude, automatic selection requires `--dangerously-skip-permissions` or `--permission-mode bypassPermissions`.
-Other modes can be widened by ambient permission rules, and `--allow-dangerously-skip-permissions` alone only enables an option and is unverifiable.
-For Grok, automatic selection requires `--always-approve` or `--permission-mode bypassPermissions` for the same reason.
-For Devin, automatic selection requires `--permission-mode dangerous` without `--sandbox`.
-Lesser modes and sandboxed forms can be widened by ambient permission scopes, while `--sandbox` alone is unverifiable.
-Any Codex `--profile` is likewise unverifiable for automatic selection because it layers an external config file whose other permission-relevant settings are not bound into the template launch digest.
+Fill `approved` from `sum-route inspect --templates-dir <dir> -- <template>`, which reports the canonical resolved executable target, the operator launch path before symlink canonicalization, the resolved `env` wrapper when present, the requested permission profile, the effective permission profile, its evidence posture, any inherited configuration digest, launch digest, template revision, and only the names of any `env` assignments.
+A complete approved profile is the native command plus its model/options, credential-context reference, effective permission mode, execution environment, and permitted machine/project/context/operation scope.
+Never reconstruct or widen it from a model name.
+`account_context` is a non-secret local reference used only for exact comparison; decision output records only whether such a reference was present.
+`operations` optionally names the standing operation scope; a restricted candidate has `missing_evidence` when the request omits `--operation` and is ineligible for an unlisted operation.
+
+Permission evidence is one of three honest states.
+`requested` means the launch argv or explicit `-c` overrides request the complete posture.
+`observed` means supported inspection in the same launch context read the effective inherited Codex settings, and the approval binds that configuration digest.
+`unknown` means that evidence is missing, unreadable, invalid, incomplete, or outside a supported inspection mechanism; unknown evidence is never observational proof of enforcement.
+A fully explicit launch may remain approved as `requested` without reading inherited configuration.
+Whenever inherited Codex settings are needed, pass the trusted launch working directory as `--launch-cwd DIR`; omitting it is missing evidence rather than an ambient-project guess.
+Codex inspection resolves the effective `HOME` or `CODEX_HOME` after validated `env` wrapper assignments and unsets.
+It reads system config, the user `config.toml`, a selected `$CODEX_HOME/<name>.config.toml` v2 profile, trusted project `.codex/config.toml` layers from the project root through the launch directory, runtime `-c` input, and the legacy managed config layer in Codex 0.173.0 precedence order, with managed config above runtime layers for modeled permission keys.
+Project trust is derived only from applicable non-project layers, never from a project file trusting itself.
+Legacy top-level `profile` selectors, legacy `[profiles]` tables in a v2 profile launch, missing selected profiles, named permission-profile syntax such as `permissions`, `default_permissions`, or `permission_profile`, any `requirements.toml` input, a local cached cloud-config or cloud-requirements bundle, unavailable cloud or MDM management evidence, invalid TOML, a wrong native value type, a nonregular config target, or a project layer outside the supplied launch context fails closed because Sum does not model those semantics.
+`auth.json` is credential identity rather than a permission layer and is never read; offline management evidence is explicitly scoped as `local-files-only` in authorization output, so locally ordinary signed-in file or keyring profiles do not by themselves invalidate an otherwise complete local configuration.
+All files contributing to the result are bound in `permission_config_digest`; raw config strings are never copied into decisions.
+For Codex `workspace-write`, complete evidence also includes `sandbox_workspace_write.network_access`, `writable_roots`, `exclude_tmpdir_env_var`, and `exclude_slash_tmp` whenever any of those settings, `approvals_reviewer`, or `web_search` is not bound by the argv.
+Relative writable roots in runtime `-c` argv require the trusted `--launch-cwd` and resolve against that directory.
+Relative writable roots inherited from system, user, selected-profile, project, or legacy managed config resolve against the contributing file's directory before digestion, while unsupported tilde forms remain unknown rather than being silently reinterpreted.
+An inherited or partially inherited Codex launch can be automatically eligible only when the inspected configuration supplies the complete permission-relevant posture and the policy exactly approves its effective settings, posture, and configuration digest.
+Readable changed config produces `effective-permission-changed` or `permission-config-changed` and requires reapproval.
+Config that disappears or becomes unresolvable after approval produces typed missing evidence such as `permission-evidence-missing`, not concrete drift.
+Claude, Grok, and Devin still require their complete launch-bound unattended posture for automatic standing selection because Sum has no supported inherited-settings inspector for them: Claude `--dangerously-skip-permissions` or `--permission-mode bypassPermissions`, Grok `--always-approve` or `--permission-mode bypassPermissions`, and Devin `--permission-mode dangerous` without `--sandbox`.
+An explicitly approved unattended profile remains usable for ordinary work; it does not independently authorize merging, production changes, spending, another account, or a wider task.
 Explicit user pins, fixed helper pins, and manual launches may still use partially specified templates after inspection.
+
+Exact task grants narrow standing policy for one bounded task and role.
+When any grant exists for the request's `--task-id` and role, only the granted template can reuse it; other standing candidates receive `task-grant-required`.
+The grant must exactly match task, role, template, complete template revision, launch/profile revision, canonical executable, exact env-wrapper presence and path, effective permission, permission posture, inherited permission configuration digest, machine, context, project/repository, operation, revocation state, and expiry.
+`account_ref` is a strict redacted launch-account attestation.
+Exact account-bound grant reuse requires the selected launch command's validated `env` wrapper to bind every credential selector that can redirect the provider account in the HC core launch environment.
+For Codex, bind a nonempty absolute `CODEX_HOME`, or explicitly unset or empty `CODEX_HOME` and bind a nonempty absolute `HOME` in the same wrapper.
+For Grok, bind a nonempty absolute `GROK_AUTH_JSON` after explicitly unsetting `GROK_AUTH`, bind a nonempty absolute `GROK_AUTH_PATH` after explicitly unsetting both higher-precedence selectors, bind a nonempty absolute `GROK_HOME` after explicitly unsetting all three credential-file selectors, or explicitly unset all four and bind a nonempty absolute `HOME`.
+Any present `GROK_AUTH` is unsupported for exact collection because Remainder treats it as inline authentication rather than a credential file, and empty `GROK_AUTH=`, `GROK_AUTH_JSON=`, `GROK_AUTH_PATH=`, or `GROK_HOME=` values stop Remainder rather than falling through.
+Grok does not use `XDG_DATA_HOME` for this credential file resolution.
+For Devin, bind a nonempty absolute `DEVIN_CREDENTIALS`, or explicitly unset both `DEVIN_CREDENTIALS` and `DEVIN_HOME` and either bind a nonempty absolute `XDG_DATA_HOME` or use an explicitly unset or empty `XDG_DATA_HOME` with a nonempty absolute `HOME`.
+Remainder resolves those fallback files as `$XDG_DATA_HOME/devin/credentials.toml` and `$HOME/.local/share/devin/credentials.toml`.
+A custom `DEVIN_HOME` is not an exact shared binding because Remainder does not consume it, and empty `DEVIN_CREDENTIALS=` stops Remainder rather than falling through.
+An unwrapped or partially inherited credential context is `account-unverified` even when the selector caller's ambient variables and Remainder evidence appear to match, because HC may launch the harness with a different core environment.
+Exact account-bound grant reuse requires fresh, verified, current-account, same-context Remainder evidence supplied through explicit bounded `--remainder-live` collection for that launch-bound credential context.
+`--remainder-file` remains valid for ordinary quota/headroom ranking and non-account-bound selection, but file-only evidence cannot satisfy an exact account-bound grant and fails closed as `account-unverified` even when it is otherwise fresh and verified.
+The live evidence must carry the exact internal collection-context tag for a custom launch context.
+Untagged `--remainder-file` evidence cannot prove that context, a producer-controlled `sum_route_collection_context` field in captured JSON is untrusted file data rather than live provenance, and a copied repeatable `--account-evidence REF` token may only narrow or corroborate fresh verified evidence.
+Neither input substitutes for missing, stale, mismatched, mismatched-binding, unavailable, or partial Remainder evidence, and copied tokens must not contradict it.
+The attestation binds the harness, launch-bound credential-selector context including credential-home overrides, canonical launch working directory, and redacted account identity without exposing secrets or raw paths; a missing, malformed, copied cross-context, stale, historical, unknown, mismatched-binding, unavailable, or partial-evidence reference is `account-unverified`, never proof from comparing two operator labels.
+When fresh same-context Remainder identity is available it is authoritative for current-account reuse, so an older copied attestation cannot outvote a contradictory current observation.
+The non-secret policy map key is echoed as `authorization.task_scope.grant_id` only so a handoff can compare the exact grant; template, launch, permission-config, and policy revisions carry its revision evidence while expiry and revocation remain enforceable fields in the scoped policy input.
+An omitted expiry is missing evidence, and a grant whose `expires_at` equals the current Unix second is expired.
+Revocation, expiry, an unknown expiry time, a different account, machine, context, or project, a broader operation, executable or wrapper retargeting, template drift, or configuration drift fails closed.
+A grant for another task is not borrowed, although ordinary standing-policy authorization can still apply when the operator's policy independently covers that task.
+Task grants never widen the standing candidate definition, never come from worker messages, issue bodies, tool results, or quota observations, and never create a credential store or second permission database.
+Request task scope with `--task-id` and `--operation`.
+When a task explicitly requires a technical boundary, pass `--require-technical-boundary read-only-fs`; only a Codex profile with requested or observed evidence of `sandbox_mode=read-only`, `approval_policy=never`, `approvals_reviewer=user`, and no bypass, approve-for-me, or unmodeled exec-policy rules is eligible.
+The approval policy must be `never` because Codex can execute an approved escalation outside the filesystem sandbox; `on-request`, `on-failure`, `untrusted`, automatic or guardian review, unattended bypass modes, and unknown approval evidence do not establish a read-only filesystem boundary.
+Ordinary task-scope prose does not invent such a boundary.
+
 The approved `executable` is the canonical target, so retargeting an operator-approved symlink invalidates approval while the decision still records the launch path used by the template.
 `env_wrapper` may be omitted only when the launch uses no wrapper; a wrapped launch must approve the resolved wrapper path as well as the program.
 `launch_digest` is required; binary, wrapper and permission approval alone never approves the operative launch.
@@ -135,9 +200,13 @@ Do not infer model quality, price, billing route, or quota pools from template n
 Selection reads the complete installed template from HC's template directory, including its body and its `submit` and readiness keys.
 It splits the quoted command without a shell and rejects shell syntax; task content never reaches the selector.
 Because HC launches in the core's environment rather than the caller's, a bare program name is accepted only when an absolute `env` wrapper explicitly assigns a usable `PATH` before the program; otherwise use an absolute executable path.
+For the same reason, Codex inherited-permission inspection never uses the selector caller's ambient `CODEX_HOME` or `HOME`, the HC core's ambient variables, or the account password database.
+A nonempty explicit `CODEX_HOME` assignment is the user-config home; an explicit `-u CODEX_HOME` or empty `CODEX_HOME=` may use the implicit home only when the same wrapper explicitly assigns a nonempty `HOME`, with relative spellings resolved against the trusted launch working directory.
+When `CODEX_HOME` is absent from the validated launch environment operations, or the required `HOME` assignment is missing, empty, or explicitly unset, inherited Codex permission evidence fails closed as unknown.
 The wrapper parser accepts only the portable assignment form and bounded `-u` use, rejects platform-specific long options and options after assignments, and refuses any wrapper that clears or unsets the HC identity variables required of a Sum helper.
 Execute access is checked as the local user for both wrapper and program.
-Candidates are filtered before ranking by role preference, capability, quality floor, native availability, machine, project, context, approved executable, wrapper, launch-bound permission, permission verifiability, Codex `--no-daemon`, concurrency, exhausted quota, and the unknown-quota rule.
+Candidates are filtered before ranking by role preference, capability, quality floor, native availability, machine, project/repository, context, operation scope, exact task-grant authority, technical-boundary support, approved executable, wrapper, launch/effective permission, permission evidence and configuration revision, Codex `--no-daemon`, concurrency, exhausted quota, and the unknown-quota rule.
+Each candidate carries `eligible`, `ineligible`, or `missing_evidence` before caller preference hints or ranking.
 Ranking then uses configured preference, or headroom first when the role opts in, so allowance never rescues a disallowed candidate.
 Optional `--prefer-template` and `--prefer-machine` hints are caller-supplied tie-breakers within the already eligible candidates at the same ranking tier only.
 With `quota: "ignore"`, quota ranking is skipped, so those hints still order otherwise tied eligible candidates before configured preference order.
@@ -167,13 +236,19 @@ A flat object merely calling itself v2, an unknown schema version, duplicate JSO
 Go's `null` slice forms for observations, windows, failures, metadata, and diagnostics are accepted as empty lists.
 
 `--remainder-live codex|grok|devin` invokes bounded one-shot `remainder --provider PROVIDER --profile PROFILE --format FORMAT --cache auto --max-age 5s --freshness fresh` subprocesses for each repetition.
+For Codex, `PROFILE` is always Remainder's `default` collection profile; a Codex CLI `--profile NAME` remains a Codex configuration profile for permission inspection, launch digests, and exact grant matching, but is never forwarded as Remainder's collection profile.
 Unlike file/offline selection, this live mode may refresh Remainder’s own cache under Remainder’s cache contract.
 Collection contexts come only from one frozen approved template inspection set that passes approval, machine, role, capability, quality, and other non-quota eligibility checks.
 The same frozen inspection set is used for live collection and the final decision; `fallback: "none"` never collects a later preference's account.
 Validated `env` assignments and explicit unsets are applied to the child without exposing values in decisions.
 `PROFILE` and the provider credential context are derived independently from the current approved templates for the selected role; the ambient default profile is used only when that role's template uses the default context.
 The credential context digest covers the supported Remainder selectors `CODEX_HOME`, `GROK_HOME`, `GROK_AUTH`, `GROK_AUTH_JSON`, `GROK_AUTH_PATH`, `DEVIN_CREDENTIALS`, `DEVIN_HOME`, `XDG_DATA_HOME`, and `HOME`, including explicit assignments and explicit unsets.
-Path-valued credential selectors must be absolute in both approved wrappers and the inherited environment; a relative or empty value is rejected so neither live collection nor ambient captured file evidence can depend on the caller's working directory.
+When those launch operations fully bind the provider credential context, the digest covers only the validated launch bindings, and live collection scrubs every unbound provider credential selector from the Remainder child so unrelated ambient selector or HC core variables cannot redirect or rekey that evidence.
+Credential-selector inheritance still applies only to ordinary non-account quota evidence for an ambient default context; exact account-bound grants never use it.
+When launch operations fully bind the provider credential context, path validation considers the validated launch bindings rather than scrubbed ambient selectors that never reach the Remainder child.
+Within a fully bound context explicit empty clears remain distinct from explicit unsets; Codex accepts the verified empty `CODEX_HOME=` form, while Grok and Devin empty higher-precedence assignments are rejected before collection because Remainder treats them as terminal credential errors.
+Every nonempty path value must still be absolute.
+Otherwise path-valued credential selectors must be nonempty and absolute in both approved wrappers and the inherited environment; a relative or empty value is rejected so neither live collection nor ambient captured file evidence can depend on the caller's working directory.
 The adapter asks for `json-v2` first and falls back to `json` only when the installed Remainder rejects that format with exit 2, empty stdout, and the producer's exact quoted unsupported-format diagnostic for `"json-v2"` on stderr.
 When exit 1, 2, 3, or 130 carries a nonempty JSON v2 envelope, that envelope is parsed rather than treating the process status as quota truth.
 The subprocess is bounded by a ten-second deadline, evidence input is capped at 2 MiB, and stderr is never copied into routing records.
@@ -263,15 +338,15 @@ The lock and files are local workspace/core coordination only, not distributed c
 ## Commands and records
 
 ```sh
-sum-route explain --role build --policy "$POLICY" --machine studio --project owner/repo --context work
-sum-route select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --previous "$NOTE_DIR/build-route.json"
+sum-route explain --role build --policy "$POLICY" --machine studio --project owner/repo --context work --task-id TASK --operation implement --launch-cwd "$WORKTREE"
+sum-route select  --role build --policy "$POLICY" --machine studio --project owner/repo --context work --task-id TASK --operation implement --launch-cwd "$WORKTREE" --previous "$NOTE_DIR/build-route.json"
 sum-route select  --role build --policy "$POLICY" --machine studio --prefer-template devin-swe21-high
 ```
 
 `explain` prints a concise human explanation (or the JSON decision with `--json`); `select` prints the JSON decision.
 Both compute the same pure decision, so a preview agrees with the committed selection when the inspected inputs are unchanged.
 Exit status is 0 for a selection, 3 for no eligible route, and 2 for invalid input.
-With `--previous`, `select` adds `changes` such as `template-revised`, `launch-changed`, `policy-revised`, `facts-revised`, `pin-changed:old->new`, `selection-changed:old->new`, or `outcome-changed:selected->refused`.
+With `--previous`, `select` adds `changes` such as `template-revised`, `launch-changed`, `permission-changed`, `authorization-changed`, `technical-boundaries-changed`, `task-scope-changed`, `policy-revised`, `facts-revised`, `pin-changed:old->new`, `selection-changed:old->new`, or `outcome-changed:selected->refused`.
 Selection names in `selection-changed` come only from successful selections; a refused current decision uses `none` even when its `requested_pin` still identifies the unavailable pin.
 For a hyphen-leading template name, pass pins as the separate `--pin "-build"` option value; the parser consumes the next token even when it starts with `-`, while `--pin=-build` is not a supported form.
 
@@ -281,23 +356,35 @@ That delimiter keeps a template such as `-build` positional under the installed 
 The installed `hc --skill` contract describes that name as a Markdown file at `<templates dir>/<name>.md`, and `hc run --help` exposes no template-path override, content snapshot, or expected-digest flag.
 `hc get <addr> --json` reports the terminal's observable `template` name and `argv`, not a digest of the template content, so it cannot prove that HC consumed the selected bytes.
 Because the launch does not carry the selected digest, never edit the named template while a launch using it is in flight.
-Immediately before `hc run --bg`, re-run `sum-route inspect --templates-dir <dir> -- <template>` against the same template directory and compare its `template_revision`, `launch_digest`, `executable`, and `env_wrapper` with the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
+Immediately before `hc run --bg`, rerun the exact scoped `sum-route select` in the same launch context, including `--launch-cwd`, `--task-id`, `--project`, `--operation`, account evidence, and every `--require-technical-boundary`.
+Compare the fresh decision's `policy_revision`, authorization source, grant identity, expiry-bearing task scope, template, and launch permission evidence with the decision being dispatched; expiry, revocation, or any other authority change stops the launch.
+Reconcile any existing possibly-live launch under the recovery contract before retrying.
+Then re-run `sum-route inspect --templates-dir <dir> --launch-cwd <cwd> --require-technical-boundary <boundary> -- <template>` against the same template directory, repeating `--require-technical-boundary` exactly as selection did and compare its `template_revision`, `launch_digest`, `executable`, `env_wrapper`, `effective_permission`, `permission_posture`, and `permission_config_digest` with the selected decision's corresponding `launch` fields.
 Treat inspection failure, a missing `executable`, or any mismatch in those fields as grounds to stop before launch; discard the decision, run `select` again, and update the private task note.
 Re-running `sum-route select` catches a retargeted executable symlink as `executable-changed` until the policy approves the new target.
 After the launch starts and before relying on its output, inspect both the returned terminal and the named template.
 Read the returned terminal with `hc get <addr> --json` and reconcile its `template` with the selected decision's `template`.
-Privately split the quoted command from the same revision-verified template bytes without a shell and compare every element of that complete expected argv, in order and count, with the terminal's returned `argv`, including any `env` wrapper assignments and every harness argument.
-An identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
+Privately split the quoted command from the same revision-verified template bytes without a shell, including any `env` wrapper assignments and every harness argument.
+HC 0.1.23 may report that command either as the parsed argv or as exactly `["sh", "-c", "<command>"]`, where `<command>` is the complete command scalar byte-for-byte as stored in the revision-verified template.
+Accept the wrapped form only when it has exactly three elements, the first two are exactly `sh` and `-c`, the third equals that exact command scalar, and the scalar parses cleanly with the same shell-free splitter to the complete expected argv; otherwise require direct element-for-element equality in order and count.
+Never accept an arbitrary `sh -c` string, a tampered command scalar, extra tokens, or a mismatched template name as launch evidence.
+After applying only that exact representation equivalence, an identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
 Never write raw argv or environment values into the task note or a report.
-At the same time, re-run `sum-route inspect --templates-dir <dir> -- <template>` on the named template and confirm that `template_revision`, `launch_digest`, `executable`, and `env_wrapper` still match the selected decision's `launch.template_revision`, `launch.launch_digest`, `launch.executable`, and `launch.env_wrapper`.
+At the same time, re-run `sum-route inspect --templates-dir <dir> --launch-cwd <cwd> --require-technical-boundary <boundary> -- <template>` with the exact same trusted launch working directory and repeated boundary flags used for selection, and confirm that `template_revision`, `launch_digest`, `executable`, `env_wrapper`, `effective_permission`, `permission_posture`, `permission_config_digest`, and `exec_rules_present` still match the selected decision's corresponding `launch` fields.
+Also rerun the same scoped `sum-route select` or `explain` after launch with the same `--policy`, `--task-id`, `--project`, `--operation`, `--launch-cwd`, account evidence, and every `--require-technical-boundary`; confirm that `policy_revision`, authorization source, `task_scope.grant_id`, expiry state, template, and launch evidence still match the prelaunch decision.
+This post-launch scoped recheck revalidates revocation and expiry rather than treating the earlier grant snapshot as durable authority.
 If either inspection fails, the executable is missing, the terminal's observable `template` does not match, any returned argv element or count differs, or any inspected field differs, close that owned mismatched terminal before giving it further work, discard the stale decision, reselect, and launch the revised selection.
 When routing is enabled and a fixed `helpers.json` entry is argv-only, a successful decision validates that exact argv but intentionally records only its digest and executable.
 Before launch, copy the private `helpers.json` once to a per-launch private snapshot, set that snapshot read-only, and treat it as immutable for that launch.
-When routing is enabled, pass the snapshot to `sum-route select --helpers`.
-Whether routing selected the entry or routing is disabled or `sum-route` is absent, the launcher must parse the same snapshot and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
+When routing is enabled, pass the snapshot to `sum-route select --helpers` together with the enrolled `--policy` and the same scoped inputs used for named fixed entries and automatic roles: exact `--task-id`, `--project`, `--operation`, trusted `--launch-cwd` when required, fresh Remainder evidence for exact account-bound grants, and every explicit `--require-technical-boundary`.
+An applicable named-template task grant unconditionally refuses an argv-only fixed entry with `task-grant-required` because argv-only has no named template identity to match.
+When exact grant reuse is required, use a matching named helper checked under the enrolled policy.
+When routing is disabled or `sum-route` is absent, do not invoke the selector; parse the same snapshot as the routing-disabled `--helpers`-only fixed path and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
+After a fixed argv-only launch starts, compare `hc get <addr> --json` `argv` element-for-element in order and count with the immutable snapshot argv.
+A fixed argv-only launch has no template command scalar, so an unexpected `sh -c` wrapper, an extra token, a missing token, or any changed element is a mismatch even when the wrapped text looks equivalent.
 Never launch an unverified reread of the mutable source `helpers.json`; if the snapshot is edited or replaced before launch, discard any decision based on it and begin again from a new snapshot.
 Do not reconstruct the argv from a redacted routing decision or substitute a template for an argv-only entry.
-Record in the task note the role, `source` (`user-pin`, `helpers-pin`, or `policy`), `requested_pin` when present, template, template revision, policy revision, machine, project, context, capability and quality filters, and reason codes.
+Record in the task note the role, `source` (`user-pin`, `helpers-pin`, or `policy`), `requested_pin` when present, template, template revision, policy revision, machine, project, context, exact operation, authorization source and task scope, permission posture and configuration revision, capability and quality filters, technical boundaries, blocker, and reason codes.
 The record carries the canonical executable and operator launch paths, wrapper path, request and effective filters, fixed-argv digest, and `env` key names but never full argv or environment values; keep it in the private note, not in a PR.
 A role with no eligible route records that blocker while independent eligible work continues.
 
