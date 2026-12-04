@@ -1172,7 +1172,7 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
                     let still_open = open_unresolved
                         .iter()
                         .any(|open| open.assignment_id == attempt.assignment_id);
-                    if !still_open && !ever_matched {
+                    if target_count == 0 && !still_open && !ever_matched {
                         return Err("attempt-observation-contradicts-unresolved-history".into());
                     }
                 }
