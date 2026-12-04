@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       MISE_ENABLE_TOOLS: node,aube
+      E2E_TELEMETRY_DISABLED: "1"
     steps:
       - name: Check out candidate
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -41,18 +42,19 @@ jobs:
       - name: Build
         run: aube -C web run build
 
-      - name: Install Playwright Chromium
-        run: aube -C web exec playwright install --with-deps chromium
+      - name: Install e2e Chromium
+        run: aube -C web exec e2e-web install --with-deps chromium
 
       - name: End-to-end tests
         run: aube -C web run test:e2e
 
-      - name: Upload Playwright report
+      - name: Upload e2e report
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: playwright-report-${{ github.run_id }}
-          path: web/playwright-report/
+          name: e2e-report-${{ github.run_id }}
+          path: web/.e2e/
+          include-hidden-files: true
 
       - name: Upload Pages artifact
         if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
