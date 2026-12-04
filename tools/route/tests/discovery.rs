@@ -187,9 +187,22 @@ impl Lab {
         extra: &[&str],
         env: &[(&str, String)],
     ) -> std::process::Output {
+        self.program_output_with_env(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"),
+            extra,
+            env,
+        )
+    }
+
+    fn program_output_with_env(
+        &self,
+        program: &Path,
+        extra: &[&str],
+        env: &[(&str, String)],
+    ) -> std::process::Output {
         let mut command = Command::new(python_probe());
         command
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
+            .arg(program)
             .arg("--target")
             .arg(&self.target)
             .arg("--sum-checkout")
@@ -1421,6 +1434,106 @@ fn spawned_mutating_timeout_keeps_reservation_uncertainty() {
 }
 
 #[test]
+fn final_frame_deadline_suppresses_select_decision_without_uncertainty() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let harness = install_final_frame_clock_harness(&lab);
+
+    let output = lab.program_output_with_env(
+        &harness,
+        &[
+            "--timeout-ms",
+            "30000",
+            "--invoke",
+            "select",
+            "--role",
+            "dev",
+            "--pin",
+            "worker",
+            "--templates-dir",
+            &templates_arg,
+        ],
+        &[],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["schema"], "sum-route-invocation-v1");
+    assert_eq!(result["state"], "timed-out");
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["output"], Value::Null);
+    assert_eq!(
+        result["diagnostics"],
+        serde_json::json!(["helper-response-validation-timed-out"])
+    );
+}
+
+#[test]
+fn final_frame_deadline_marks_spawned_reserve_receipt_uncertain() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let harness = install_final_frame_clock_harness(&lab);
+    let coordination = lab.root.join("coordination");
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+
+    let output = lab.program_output_with_env(
+        &harness,
+        &[
+            "--timeout-ms",
+            "30000",
+            "--invoke",
+            "reserve",
+            "--coordination-dir",
+            &coordination_arg,
+            "--task-id",
+            "task",
+            "--assignment-id",
+            "attempt",
+            "--role",
+            "dev",
+            "--template",
+            "worker",
+            "--policy-revision",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--template-revision",
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ],
+        &[],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["schema"], "sum-route-invocation-v1");
+    assert_eq!(result["state"], "timed-out");
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["output"], Value::Null);
+    assert_eq!(
+        result["diagnostics"],
+        serde_json::json!([
+            "helper-response-validation-timed-out",
+            "reservation-effect-uncertain-reconcile-required"
+        ])
+    );
+    assert_eq!(
+        fs::read_dir(coordination.join("reservations"))
+            .unwrap()
+            .count(),
+        1,
+        "the spawned reserve mutation did not persist its reservation"
+    );
+}
+
+#[test]
 fn select_previous_fifo_fails_immediately_through_the_bounded_invocation() {
     let lab = Lab::new();
     lab.install_real_binary();
@@ -1807,6 +1920,37 @@ fn strict_decision_json(role: &str, outcome: &str) -> String {
         value["launch"] = strict_launch_json("worker");
     }
     value.to_string()
+}
+
+fn install_final_frame_clock_harness(lab: &Lab) -> PathBuf {
+    let discover = Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py");
+    let discover_literal = serde_json::to_string(discover.to_str().unwrap()).unwrap();
+    let harness = lab.root.join("final-frame-clock.py");
+    fs::write(
+        &harness,
+        format!(
+            r#"import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("discover_under_test", {discover_literal})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+real_dumps = module.strict_json_dumps
+real_monotonic = module.time.monotonic
+
+def advancing_dumps(value):
+    module.strict_json_dumps = real_dumps
+    rendered = real_dumps(value)
+    module.time.monotonic = lambda: real_monotonic() + 120.0
+    return rendered
+
+module.strict_json_dumps = advancing_dumps
+sys.exit(module.main())
+"#
+        ),
+    )
+    .unwrap();
+    harness
 }
 
 fn install_branching_script(lab: &Lab, branches: &[(&str, String, i32)]) {

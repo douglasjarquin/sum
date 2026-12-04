@@ -483,6 +483,21 @@ def invocation_fallback(result, diagnostic):
     }
 
 
+def invocation_timeout_fallback(result, mutation_uncertain=False):
+    diagnostics = ["helper-response-validation-timed-out"]
+    if mutation_uncertain:
+        diagnostics.append("reservation-effect-uncertain-reconcile-required")
+    return {
+        "schema": INVOCATION_SCHEMA,
+        "state": "timed-out",
+        "available": bool(result.get("available")),
+        "artifact": result.get("artifact"),
+        "exit_code": result.get("exit_code"),
+        "output": None,
+        "diagnostics": diagnostics,
+    }
+
+
 def discovery_fallback(result, diagnostic):
     return {
         "schema": result.get("schema", DISCOVERY_SCHEMA),
@@ -504,11 +519,24 @@ def write_stdout_frame(output):
     sys.stdout.buffer.flush()
 
 
-def emit_result(result, mutation_uncertain=False):
+def bounded_fallback_frame(fallback):
+    output = strict_json_dumps(fallback).encode("utf-8")
+    if len(output) + 1 > MAX_CONTRACT_BYTES or json_depth(fallback) > MAX_JSON_DEPTH:
+        # Keep every required key present while dropping only overlong
+        # path-like values that make the bounded frame impossible.
+        for key in ("artifact", "target", "sum_checkout", "routing_policy"):
+            fallback[key] = None
+            output = strict_json_dumps(fallback).encode("utf-8")
+            if len(output) + 1 <= MAX_CONTRACT_BYTES and json_depth(fallback) <= MAX_JSON_DEPTH:
+                break
+    return output
+
+
+def emit_result(result, mutation_uncertain=False, deadline=None, timeout_fallback=None):
     """Emit one UTF-8 frame whose newline-inclusive bytes and depth are bounded.
 
-    Return False when the requested result could not be represented and a
-    malformed-output fallback was emitted instead.
+    Return False when the requested result could not be represented or its
+    deadline expired before emission and a fallback was emitted instead.
     """
     try:
         output = strict_json_dumps(result).encode("utf-8")
@@ -524,16 +552,13 @@ def emit_result(result, mutation_uncertain=False):
                 fallback["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
         else:
             fallback = discovery_fallback(result, diagnostic)
-        output = strict_json_dumps(fallback).encode("utf-8")
-        if len(output) + 1 > MAX_CONTRACT_BYTES or json_depth(fallback) > MAX_JSON_DEPTH:
-            # Keep every required key present while dropping only overlong
-            # path-like values that make the bounded frame impossible.
-            for key in ("artifact", "target", "sum_checkout", "routing_policy"):
-                fallback[key] = None
-                output = strict_json_dumps(fallback).encode("utf-8")
-                if len(output) + 1 <= MAX_CONTRACT_BYTES and json_depth(fallback) <= MAX_JSON_DEPTH:
-                    break
-        write_stdout_frame(output)
+        write_stdout_frame(bounded_fallback_frame(fallback))
+        return False
+    try:
+        check_deadline(deadline)
+    except DeadlineExpired:
+        if timeout_fallback is not None:
+            write_stdout_frame(bounded_fallback_frame(timeout_fallback()))
         return False
     write_stdout_frame(output)
     return True
@@ -2088,7 +2113,13 @@ def main(argv=None):
             return 2 if "artifact-changed-during-verification" in discovery["diagnostics"] else 0
         invocation, status, invocation_spawned = invoke(args, artifact, discovery, identity, deadline=invocation_deadline)
         mutation_uncertain = invocation_spawned and bool(args.invoke_args) and mutating(args.invoke_args[0])
-        represented = emit_result(invocation, mutation_uncertain)
+        consumable = invocation["state"] in {"completed", "no-eligible"}
+        represented = emit_result(
+            invocation,
+            mutation_uncertain,
+            deadline=invocation_deadline if consumable else None,
+            timeout_fallback=lambda: invocation_timeout_fallback(invocation, mutation_uncertain),
+        )
         if not represented:
             return 2
         return status
