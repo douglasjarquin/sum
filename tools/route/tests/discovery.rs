@@ -2683,14 +2683,18 @@ fn fixed_argv_digest(parts: &[&str]) -> String {
 }
 
 fn fixed_argv_decision_json(source: &str, launch_template: &str, matching_launch: bool) -> String {
-    let argv_digest = fixed_argv_digest(&["/bin/echo"]);
+    let program = "/bin/echo";
+    let canonical_executable = fs::canonicalize(program).unwrap();
+    let argv_digest = fixed_argv_digest(&[program]);
     let launch_digest = if matching_launch {
         argv_digest.clone()
     } else {
         format!("sha256:{}", "d".repeat(64))
     };
     let mut launch = strict_launch_json(launch_template);
-    launch["executable_spec"] = "/bin/echo".into();
+    launch["executable_spec"] = program.into();
+    launch["executable"] = canonical_executable.to_string_lossy().into_owned().into();
+    launch["launch_executable"] = program.into();
     launch["executable_source"] = "absolute".into();
     launch["template_revision"] = launch_digest.clone().into();
     launch["launch_digest"] = launch_digest.into();
@@ -2701,7 +2705,7 @@ fn fixed_argv_decision_json(source: &str, launch_template: &str, matching_launch
         "source": source,
         "template": null,
         "requested_pin": null,
-        "argv_executable": "/bin/echo",
+        "argv_executable": program,
         "reasons": ["helpers-pin", "argv"],
         "observations": [],
         "machine": null,
@@ -4045,6 +4049,75 @@ fn versioned_fixed_argv_selection_uses_the_complete_configured_argv_digest() {
         let receipt = fixed_argv_decision_json("helpers-pin", "argv", true);
         let result = invoke_decision_receipt(&lab, command, &receipt, 0, Some(&helpers));
         assert_eq!(result["state"], "completed", "{command}: {result}");
+    }
+}
+
+#[test]
+fn fixed_argv_selection_accepts_canonical_identity_through_symlinked_bin_directory() {
+    for command in ["select", "explain"] {
+        let lab = Lab::new();
+        lab.install_real_binary();
+        let usr_bin = lab.root.join("usr/bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        let real_program = usr_bin.join("codex");
+        fs::write(&real_program, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&real_program, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&usr_bin, lab.root.join("bin")).unwrap();
+        let linked_program = lab.root.join("bin/codex");
+        assert_ne!(fs::canonicalize(&linked_program).unwrap(), linked_program);
+
+        let linked_program_arg = linked_program.to_string_lossy().into_owned();
+        let helpers = lab.root.join("helpers-symlinked-bin.json");
+        fs::write(
+            &helpers,
+            serde_json::json!({
+                "version": 1,
+                "roles": {"dev": {"argv": [linked_program_arg, "--no-daemon"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut args = vec![
+            command,
+            "--role",
+            "dev",
+            "--helpers",
+            helpers.to_str().unwrap(),
+        ];
+        if command == "explain" {
+            args.push("--json");
+        }
+        let output = lab.invoke_output(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{command} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "completed", "{command}: {result}");
+        assert_eq!(
+            result["output"]["launch"]["launch_executable"],
+            linked_program.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            result["output"]["launch"]["executable"],
+            fs::canonicalize(&linked_program)
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+
+        let mut uncanonical = result["output"].clone();
+        uncanonical["launch"]["executable"] = linked_program.to_string_lossy().as_ref().into();
+        install_branching_script(&lab, &[(command, uncanonical.to_string(), 0)]);
+        let output = lab.invoke_output(&args);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            result["state"], "malformed-output",
+            "{command} uncanonical executable mutation: {result}"
+        );
     }
 }
 
