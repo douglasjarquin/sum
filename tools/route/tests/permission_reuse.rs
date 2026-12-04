@@ -2805,6 +2805,102 @@ fn inherited_writable_roots_resolve_against_contributing_file_or_fail_closed() {
 }
 
 #[test]
+fn implicit_codex_home_preserves_lexical_symlink_base_for_parent_relative_roots() {
+    let lab = Lab::new();
+    lab.inventory();
+    let separate_parent = lab.root.join("separate-parent");
+    let config_store = separate_parent.join("config-store");
+    fs::create_dir_all(&config_store).unwrap();
+    let config =
+        complete_workspace_config().replace("writable_roots = []", "writable_roots = [\"../out\"]");
+    fs::write(config_store.join("config.toml"), config).unwrap();
+    let physical_home = lab.root.join("physical-home");
+    fs::create_dir_all(&physical_home).unwrap();
+    std::os::unix::fs::symlink(&config_store, physical_home.join(".codex")).unwrap();
+    let home_alias = lab.root.join("home-alias");
+    std::os::unix::fs::symlink(&physical_home, &home_alias).unwrap();
+    let implicit_codex_home = home_alias.join(".codex");
+
+    lab.template(
+        "codex-implicit-home",
+        &format!(
+            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon'",
+            home_alias.display(),
+            lab.bin("codex")
+        ),
+    );
+    lab.template(
+        "codex-explicit-same-symlink",
+        &format!(
+            "'/usr/bin/env' 'CODEX_HOME={}' '{}' '--no-daemon'",
+            implicit_codex_home.display(),
+            lab.bin("codex")
+        ),
+    );
+
+    let implicit = lab.facts("codex-implicit-home");
+    let explicit = lab.facts("codex-explicit-same-symlink");
+    assert_eq!(implicit.permission_posture, PermissionPosture::Observed);
+    assert_eq!(explicit.permission_posture, PermissionPosture::Observed);
+    let implicit_root = digest_strings(&[home_alias.join("out").to_string_lossy().into_owned()]);
+    let explicit_root =
+        digest_strings(&[separate_parent.join("out").to_string_lossy().into_owned()]);
+    assert_ne!(implicit_root, explicit_root);
+    assert!(
+        implicit.effective_permission.contains(&implicit_root),
+        "{} missing {implicit_root}",
+        implicit.effective_permission
+    );
+    assert!(
+        !implicit.effective_permission.contains(&explicit_root),
+        "{} unexpectedly contains {explicit_root}",
+        implicit.effective_permission
+    );
+    assert!(
+        explicit.effective_permission.contains(&explicit_root),
+        "{} missing {explicit_root}",
+        explicit.effective_permission
+    );
+    assert!(
+        !explicit.effective_permission.contains(&implicit_root),
+        "{} unexpectedly contains {implicit_root}",
+        explicit.effective_permission
+    );
+}
+
+#[test]
+fn missing_implicit_codex_home_is_an_absent_user_layer_not_invalid_config() {
+    let lab = Lab::new();
+    lab.inventory();
+    let fresh_home = lab.root.join("fresh-home");
+    fs::create_dir_all(&fresh_home).unwrap();
+    lab.template(
+        "codex-inherited",
+        &format!(
+            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
+            fresh_home.display(),
+            lab.bin("codex")
+        ),
+    );
+    let facts = lab.facts_boundary("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Requested);
+
+    let output = select_inherited_boundary(&lab, &lab.root.join("cwd"), &facts);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("\"outcome\": \"selected\""),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn inherited_writable_roots_use_physical_symlinked_codex_home() {
     let lab = Lab::new();
     lab.inventory();

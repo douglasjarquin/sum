@@ -47,23 +47,29 @@ fn absolute_env_path(value: Option<&String>) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn codex_home(env_overrides: &[(String, Option<String>)]) -> Option<PathBuf> {
+enum CodexHome {
+    Explicit(PathBuf),
+    Implicit(PathBuf),
+}
+
+fn codex_home(env_overrides: &[(String, Option<String>)]) -> Option<CodexHome> {
     if let Some(value) = override_value(env_overrides, "CODEX_HOME") {
-        return absolute_env_path(value.as_ref());
+        return absolute_env_path(value.as_ref()).map(CodexHome::Explicit);
     }
     if let Some(path) = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
     {
-        return Some(path);
+        return Some(CodexHome::Explicit(path));
     }
     if let Some(value) = override_value(env_overrides, "HOME") {
-        return absolute_env_path(value.as_ref()).map(|home| home.join(".codex"));
+        return absolute_env_path(value.as_ref())
+            .map(|home| CodexHome::Implicit(home.join(".codex")));
     }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .map(|home| home.join(".codex"))
+        .map(|home| CodexHome::Implicit(home.join(".codex")))
 }
 
 fn read_regular_with_flags(
@@ -783,8 +789,12 @@ fn inspect_with_managed_path(
     launch_cwd: Option<&Path>,
     managed_path: &Path,
 ) -> Result<CodexConfigEvidence, CodexConfigError> {
-    let home = codex_home(env_overrides).ok_or(CodexConfigError::HomeUnavailable)?;
-    let home = std::fs::canonicalize(&home).map_err(|_| CodexConfigError::Invalid)?;
+    let home = match codex_home(env_overrides).ok_or(CodexConfigError::HomeUnavailable)? {
+        CodexHome::Explicit(home) => {
+            std::fs::canonicalize(&home).map_err(|_| CodexConfigError::Invalid)?
+        }
+        CodexHome::Implicit(home) => home,
+    };
     let launch_cwd = launch_cwd.ok_or(CodexConfigError::LaunchCwdMissing)?;
     let launch_cwd = if launch_cwd.is_absolute() {
         launch_cwd.to_path_buf()
