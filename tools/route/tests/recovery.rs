@@ -807,7 +807,7 @@ impl SelectorLab {
         path
     }
 
-    fn recover(&self, input: &Path) -> (i32, Value, String) {
+    fn recover_raw(&self, input: &Path) -> (i32, String, String) {
         let policy = self.write_policy();
         let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
             .args([
@@ -825,8 +825,17 @@ impl SelectorLab {
             .unwrap();
         (
             output.status.code().unwrap(),
-            serde_json::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap_or(Value::Null),
+            String::from_utf8(output.stdout).unwrap(),
             String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    fn recover(&self, input: &Path) -> (i32, Value, String) {
+        let (code, stdout, stderr) = self.recover_raw(input);
+        (
+            code,
+            serde_json::from_str(&stdout).unwrap_or(Value::Null),
+            stderr,
         )
     }
 }
@@ -4361,6 +4370,162 @@ fn invalid_or_orphan_reconciliation_receipts_fail_closed_in_both_input_orders() 
         assert!(
             reverse_stderr.contains("contradicts-unresolved-history"),
             "{reverse_stderr}"
+        );
+    }
+}
+
+#[test]
+fn processed_receipt_copied_to_another_assignment_fails_closed_in_both_input_orders() {
+    let lab = SelectorLab::new();
+    let target = leap_ambiguous("2016-12-31T23:59:60Z");
+    let matched = leap_settlement("2016-12-31T23:59:60Z");
+    let mut foreign = matched.clone();
+    foreign["assignment_id"] = json!("attempt-c");
+    foreign["observed_at"] = json!("2017-01-01T00:00:02Z");
+    foreign["checkpoint_ref"] = json!("checkpoint-c");
+    foreign["candidate_head"] = json!("3333333");
+    let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+        run_attempts_both_orders(&lab, vec![target, matched, foreign]);
+    assert_eq!(forward_code, 2, "{forward_stderr}; {forward}");
+    assert_eq!(reverse_code, 2, "{reverse_stderr}; {reverse}");
+    assert!(
+        forward_stderr.contains("contradicts-unresolved-history"),
+        "{forward_stderr}"
+    );
+    assert!(
+        reverse_stderr.contains("contradicts-unresolved-history"),
+        "{reverse_stderr}"
+    );
+}
+
+#[test]
+fn genuine_same_assignment_receipt_replay_is_byte_identical_in_both_input_orders() {
+    let lab = SelectorLab::new();
+    let target = leap_ambiguous("2016-12-31T23:59:60Z");
+    let matched = leap_settlement("2016-12-31T23:59:60Z");
+    for reverse in [false, true] {
+        let mut single_rows = vec![target.clone(), matched.clone()];
+        let mut replay_rows = vec![target.clone(), matched.clone(), matched.clone()];
+        if reverse {
+            single_rows.reverse();
+            replay_rows.reverse();
+        }
+        let single_input = lab.recovery_input(json!(single_rows));
+        let replay_input = lab.recovery_input(json!(replay_rows));
+        let (single_code, single_stdout, single_stderr) = lab.recover_raw(&single_input);
+        let (replay_code, replay_stdout, replay_stderr) = lab.recover_raw(&replay_input);
+        assert_eq!(
+            single_code, 0,
+            "reverse={reverse} {single_stderr}; {single_stdout}"
+        );
+        assert_eq!(
+            replay_code, 0,
+            "reverse={reverse} {replay_stderr}; {replay_stdout}"
+        );
+        assert_eq!(replay_stdout, single_stdout, "reverse={reverse}");
+        assert_eq!(replay_stderr, single_stderr, "reverse={reverse}");
+    }
+}
+
+fn partial_then_clean_rows(receipt: Option<Value>) -> Vec<Value> {
+    let mut partial = settled_partial_observation("checkpoint-a", "1111111", None);
+    partial["observed_at"] = json!("2017-01-01T00:00:01Z");
+    let mut clean = json!({
+        "assignment_id":"attempt-b",
+        "template":"first",
+        "outcome":"settled-worker-failure",
+        "evidence_source":"native-worker-failure",
+        "observed_at":"2017-01-01T00:00:02Z",
+        "worktree_changes":"confirmed-none",
+        "launch_receipt":{"started":true,"first_message_sent":true},
+        "writer_settled":true,
+        "external_actions_rechecked":true
+    });
+    if let Some(receipt) = receipt {
+        clean["reconciliation_receipt"] = receipt;
+    }
+    vec![partial, clean]
+}
+
+#[test]
+fn invalid_or_orphan_receipt_precedes_partial_erasure_gate_in_both_input_orders() {
+    for receipt in [
+        json!({
+            "assignment_id":"attempt-b",
+            "disposition":"verified",
+            "prior_observed_at":"2017-01-01T00:00:01Z"
+        }),
+        json!({
+            "assignment_id":"attempt-b",
+            "disposition":"unverified",
+            "prior_outcome":"settled-worker-failure",
+            "prior_observed_at":"2017-01-01T00:00:01Z"
+        }),
+        json!({
+            "assignment_id":"different-assignment",
+            "disposition":"verified",
+            "prior_outcome":"settled-worker-failure",
+            "prior_observed_at":"2017-01-01T00:00:01Z"
+        }),
+        json!({
+            "assignment_id":"attempt-b",
+            "disposition":"verified",
+            "prior_outcome":"settled-worker-failure",
+            "prior_observed_at":"2017-01-01T00:00:00Z"
+        }),
+    ] {
+        let lab = SelectorLab::new();
+        let rows = partial_then_clean_rows(Some(receipt));
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_attempts_both_orders(&lab, rows);
+        assert_eq!(forward_code, 2, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, 2, "{reverse_stderr}; {reverse}");
+        assert!(
+            forward_stderr.contains("contradicts-unresolved-history"),
+            "{forward_stderr}"
+        );
+        assert!(
+            reverse_stderr.contains("contradicts-unresolved-history"),
+            "{reverse_stderr}"
+        );
+    }
+}
+
+#[test]
+fn receipt_free_and_validly_targeted_mismatches_keep_partial_erasure_gate() {
+    let lab = SelectorLab::new();
+    let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+        run_attempts_both_orders(&lab, partial_then_clean_rows(None));
+    for (code, decision, stderr) in [
+        (forward_code, &forward, &forward_stderr),
+        (reverse_code, &reverse, &reverse_stderr),
+    ] {
+        assert_eq!(code, 5, "{stderr}; {decision}");
+        assert_eq!(
+            decision["blockers"],
+            json!(["partial-work-erased-without-reconciliation"])
+        );
+    }
+
+    let lab = SelectorLab::new();
+    let target = leap_ambiguous("2016-12-31T23:59:60Z");
+    let mut rows = partial_then_clean_rows(Some(json!({
+        "assignment_id":"attempt-b",
+        "disposition":"verified",
+        "prior_outcome":"ambiguous-launch",
+        "prior_observed_at":"2016-12-31T23:59:60Z"
+    })));
+    rows.insert(0, target);
+    let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+        run_attempts_both_orders(&lab, rows);
+    for (code, decision, stderr) in [
+        (forward_code, &forward, &forward_stderr),
+        (reverse_code, &reverse, &reverse_stderr),
+    ] {
+        assert_eq!(code, 5, "{stderr}; {decision}");
+        assert_eq!(
+            decision["blockers"],
+            json!(["partial-work-erased-without-reconciliation"])
         );
     }
 }

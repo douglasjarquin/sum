@@ -627,16 +627,40 @@ fn add_exclusion(
     }
 }
 
+fn valid_reconciliation_disposition(receipt: &ReconciliationReceipt) -> bool {
+    matches!(
+        receipt.disposition.as_str(),
+        "verified" | "verified-resolved" | "resolved" | "reconciled"
+    )
+}
+
+fn exact_receipt_target_fields_present(receipt: &ReconciliationReceipt) -> bool {
+    receipt.prior_outcome.is_some()
+        && receipt
+            .prior_observed_at
+            .as_deref()
+            .and_then(parse_time_precise)
+            .is_some()
+}
+
+fn validate_receipt_structure(attempt: &Attempt) -> Result<(), String> {
+    if let Some(receipt) = &attempt.reconciliation_receipt
+        && (receipt.assignment_id != attempt.assignment_id
+            || !valid_reconciliation_disposition(receipt)
+            || !exact_receipt_target_fields_present(receipt))
+    {
+        return Err("attempt-observation-contradicts-unresolved-history".into());
+    }
+    Ok(())
+}
+
 fn resolution_verified(attempt: &Attempt, previous: &Attempt) -> bool {
     attempt
         .reconciliation_receipt
         .as_ref()
         .is_some_and(|receipt| {
             if receipt.assignment_id != attempt.assignment_id
-                || !matches!(
-                    receipt.disposition.as_str(),
-                    "verified" | "verified-resolved" | "resolved" | "reconciled"
-                )
+                || !valid_reconciliation_disposition(receipt)
             {
                 return false;
             }
@@ -1129,26 +1153,11 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
         // observation for the same assignment, even when that intervening
         // row is the immediately preceding folded row.
         if let Some(receipt) = &attempt.reconciliation_receipt {
+            validate_receipt_structure(attempt)?;
             let already_processed = processed_receipts
                 .iter()
                 .any(|processed| reconciliation_material_eq(processed, receipt));
             if !already_processed {
-                let valid_disposition = matches!(
-                    receipt.disposition.as_str(),
-                    "verified" | "verified-resolved" | "resolved" | "reconciled"
-                );
-                let exact_target_present = receipt.prior_outcome.is_some()
-                    && receipt
-                        .prior_observed_at
-                        .as_deref()
-                        .and_then(parse_time_precise)
-                        .is_some();
-                if receipt.assignment_id != attempt.assignment_id
-                    || !valid_disposition
-                    || !exact_target_present
-                {
-                    return Err("attempt-observation-contradicts-unresolved-history".into());
-                }
                 let target_count = matching_unresolved_target_count(&ordered_input, attempt);
                 let matches: Vec<usize> = open_unresolved
                     .iter()
@@ -1393,6 +1402,9 @@ fn preflight_inner(
         decision.blockers.push("no-attempt-outcome".into());
         return Ok((attempts, Some(decision)));
     }
+    // Receipt validation is structural input validation and must precede every
+    // semantic gate, including the partial-work erasure gate below.
+    let (attempts, open_unresolved) = fold_attempts(input)?;
     // A partial-work fact cannot be erased by a later clean-worktree claim for
     // the same assignment unless the exact prior state was reconciled.
     let ordered_input = chronological_attempts(&input.attempts);
@@ -1418,7 +1430,6 @@ fn preflight_inner(
             return Ok((canonical, Some(decision)));
         }
     }
-    let (attempts, open_unresolved) = fold_attempts(input)?;
 
     // No possibly-live or unresolved earlier assignment may be hidden by a
     // later row. The decision names the actual assignments needing inspection,
