@@ -543,7 +543,7 @@ fn valid_partial_handoff_source(attempts: &[Attempt]) -> Option<&Attempt> {
 }
 
 fn handoff_source(attempts: &[Attempt]) -> Option<&Attempt> {
-    valid_partial_handoff_source(attempts).or_else(|| attempts.last())
+    valid_partial_handoff_source(attempts)
 }
 
 fn handoff_evidence(attempts: &[Attempt]) -> (Option<String>, HandoffEvidence) {
@@ -551,9 +551,8 @@ fn handoff_evidence(attempts: &[Attempt]) -> (Option<String>, HandoffEvidence) {
     (
         handoff_source.and_then(|attempt| attempt.candidate_head.clone()),
         HandoffEvidence {
-            previous_assignment_id: handoff_source.map(|attempt| attempt.assignment_id.clone()),
-            source_assignment_id: valid_partial_handoff_source(attempts)
-                .map(|attempt| attempt.assignment_id.clone()),
+            previous_assignment_id: attempts.last().map(|attempt| attempt.assignment_id.clone()),
+            source_assignment_id: handoff_source.map(|attempt| attempt.assignment_id.clone()),
             checkpoint_ref: handoff_source.and_then(|attempt| {
                 attempt
                     .checkpoint_ref
