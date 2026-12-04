@@ -61,8 +61,17 @@ class SourceUnsupportedError(Exception):
     pass
 
 
+class DeadlineExpired(Exception):
+    pass
+
+
 class DuplicateKeyError(ValueError):
     pass
+
+
+def check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise DeadlineExpired("shared monotonic deadline expired")
 
 
 def frame_bytes(data):
@@ -89,18 +98,54 @@ def reject_symlink(path):
     return mode
 
 
-def source_digest(checkout):
+def source_digest(checkout, deadline=None):
     """Compute the exact build.rs digest or refuse unsupported source inputs."""
     root = Path(checkout) / "tools" / "route"
-    digest_input = bytearray()
-    digest_input += frame_bytes(b"sum-route-source-v1")
+    digest = hashlib.sha256()
+
+    def frame(data):
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+
+    def hash_file(path):
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        try:
+            descriptor = os.open(path, flags)
+        except OSError as error:
+            raise SourceUnsupportedError(f"cannot read source input {path}: {error}") from error
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise SourceUnsupportedError(f"source input is not a regular file: {path}")
+            remaining = info.st_size
+            digest.update(remaining.to_bytes(8, "big"))
+            while remaining:
+                check_deadline(deadline)
+                chunk = os.read(descriptor, min(1024 * 1024, remaining))
+                if not chunk:
+                    raise SourceUnsupportedError(f"source input changed during verification: {path}")
+                digest.update(chunk)
+                remaining -= len(chunk)
+                check_deadline(deadline)
+            if os.read(descriptor, 1):
+                raise SourceUnsupportedError(f"source input changed during verification: {path}")
+        finally:
+            os.close(descriptor)
+
+    check_deadline(deadline)
+    frame(b"sum-route-source-v1")
     for fixed in ("Cargo.toml", "Cargo.lock", "build.rs"):
+        check_deadline(deadline)
         path = root / fixed
         mode = reject_symlink(path)
         if not stat.S_ISREG(mode):
             raise SourceUnsupportedError(f"required source input is not a regular file: {path}")
-        digest_input += frame_bytes(fixed.encode("utf-8"))
-        digest_input += frame_bytes(path.read_bytes())
+        frame(fixed.encode("utf-8"))
+        hash_file(path)
     src = root / "src"
     mode = reject_symlink(src)
     if not stat.S_ISDIR(mode):
@@ -113,15 +158,18 @@ def source_digest(checkout):
 
     files = []
     for directory, dirnames, filenames in os.walk(src, topdown=True, onerror=onerror, followlinks=False):
+        check_deadline(deadline)
         if walk_errors:
             raise SourceUnsupportedError(f"cannot enumerate source inputs: {walk_errors[0]}")
         dirnames.sort()
         filenames.sort()
         for dirname in dirnames:
+            check_deadline(deadline)
             mode = reject_symlink(Path(directory) / dirname)
             if not stat.S_ISDIR(mode):
                 raise SourceUnsupportedError(f"unsupported non-directory source input: {Path(directory) / dirname}")
         for filename in filenames:
+            check_deadline(deadline)
             path = Path(directory) / filename
             mode = reject_symlink(path)
             if stat.S_ISREG(mode):
@@ -132,9 +180,11 @@ def source_digest(checkout):
         raise SourceUnsupportedError(f"cannot enumerate source inputs: {walk_errors[0]}")
     files.sort(key=lambda item: item[0])
     for relative, path in files:
-        digest_input += frame_bytes(relative)
-        digest_input += frame_bytes(path.read_bytes())
-    return "sha256:" + hashlib.sha256(bytes(digest_input)).hexdigest()
+        check_deadline(deadline)
+        frame(relative)
+        hash_file(path)
+    check_deadline(deadline)
+    return "sha256:" + digest.hexdigest()
 
 
 def reject_duplicate_keys(pairs):
@@ -290,23 +340,26 @@ def require_json_string(text):
         raise ValueError("JSON string is not Unicode scalar text") from error
 
 
-def validate_shape_scalars(value):
+def validate_shape_scalars(value, deadline=None):
+    check_deadline(deadline)
     if type(value) is ShapeObject:
         for key, item in value.pairs:
             require_json_string(key)
-            validate_shape_scalars(item)
+            validate_shape_scalars(item, deadline)
     elif type(value) is list:
         for item in value:
-            validate_shape_scalars(item)
+            validate_shape_scalars(item, deadline)
     elif type(value) is str:
         require_json_string(value)
 
 
-def check_json_depth(data, maximum=MAX_JSON_DEPTH):
+def check_json_depth(data, maximum=MAX_JSON_DEPTH, deadline=None):
     depth = 0
     in_string = False
     escaped = False
-    for byte in data:
+    for index, byte in enumerate(data):
+        if index & 4095 == 0:
+            check_deadline(deadline)
         if in_string:
             if escaped:
                 escaped = False
@@ -350,13 +403,15 @@ class ShapeObject:
         self.pairs = pairs
 
 
-def parse_json_shape(data, maximum=MAX_CONTRACT_BYTES, depth_maximum=MAX_JSON_DEPTH - 1):
+def parse_json_shape(data, maximum=MAX_CONTRACT_BYTES, depth_maximum=MAX_JSON_DEPTH - 1, deadline=None):
     if len(data) > maximum:
         raise ValueError("JSON input exceeds the discovery byte bound")
+    check_deadline(deadline)
     text = data.decode("utf-8", "strict")
+    check_deadline(deadline)
     if text.startswith("\ufeff"):
         raise UnicodeDecodeError("utf-8", data, 0, 1, "byte-order mark is not part of the wire format")
-    check_json_depth(data, depth_maximum)
+    check_json_depth(data, depth_maximum, deadline)
     shape = json.loads(
         text,
         object_pairs_hook=ShapeObject,
@@ -364,7 +419,9 @@ def parse_json_shape(data, maximum=MAX_CONTRACT_BYTES, depth_maximum=MAX_JSON_DE
         parse_float=shape_float,
         parse_int=shape_int,
     )
-    validate_shape_scalars(shape)
+    check_deadline(deadline)
+    validate_shape_scalars(shape, deadline)
+    check_deadline(deadline)
     return shape
 
 
@@ -505,6 +562,7 @@ def run_bounded(command, timeout_ms, deadline=None):
             "stderr": b"",
             "elapsed_ms": 0,
             "output_limited": False,
+            "spawned": False,
         }
     try:
         process = subprocess.Popen(
@@ -522,6 +580,7 @@ def run_bounded(command, timeout_ms, deadline=None):
             "stderr": str(error).encode("utf-8", "replace"),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
             "output_limited": False,
+            "spawned": False,
         }
 
     stdout = bytearray()
@@ -592,6 +651,7 @@ def run_bounded(command, timeout_ms, deadline=None):
         "stderr": bytes(stderr),
         "elapsed_ms": int((time.monotonic() - started) * 1000),
         "output_limited": output_limited,
+        "spawned": True,
     }
 
 
@@ -756,7 +816,7 @@ def artifact_path_components_safe(path):
     return True
 
 
-def artifact_identity(path):
+def artifact_identity(path, deadline=None):
     if not artifact_path_components_safe(path):
         raise UsageError("canonical artifact path is unsafe")
     flags = os.O_RDONLY | os.O_NOFOLLOW
@@ -776,10 +836,12 @@ def artifact_identity(path):
             raise UsageError("canonical artifact is not executable")
         digest = hashlib.sha256()
         while True:
+            check_deadline(deadline)
             chunk = os.read(fd, 1024 * 1024)
             if not chunk:
                 break
             digest.update(chunk)
+        check_deadline(deadline)
         return {
             "dev": info.st_dev,
             "ino": info.st_ino,
@@ -791,9 +853,9 @@ def artifact_identity(path):
         os.close(fd)
 
 
-def artifact_changed(path, expected):
+def artifact_changed(path, expected, deadline=None):
     try:
-        return artifact_identity(path) != expected
+        return artifact_identity(path, deadline) != expected
     except UsageError:
         return True
 
@@ -877,7 +939,11 @@ def reservation_compatibility(artifact, coordination, timeout_ms, deadline=None)
         return "incompatible", ["reservation-check-output-oversized"]
     if completed["exit_code"] == 0:
         try:
+            check_deadline(deadline)
             output = parse_json(completed["stdout"])
+            check_deadline(deadline)
+        except DeadlineExpired:
+            return "incompatible", ["reservation-check-timed-out"]
         except (ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError):
             return "incompatible", ["reservation-check-malformed-output"]
         if not valid_check_reservations_output(output):
@@ -924,14 +990,26 @@ def probe(args, deadline=None):
         return result, artifact, checkout, identity
 
     try:
-        identity = artifact_identity(artifact)
+        identity = artifact_identity(artifact, deadline)
+    except DeadlineExpired:
+        result["state"] = "timed-out"
+        result["diagnostics"] = ["artifact-verification-timed-out"]
+        return result, artifact, checkout, None
     except UsageError as error:
         result["state"] = "incompatible"
         result["diagnostics"] = [f"canonical-artifact-uninspectable:{type(error).__name__}"]
         return result, artifact, checkout, None
 
     completed = run_bounded([str(artifact), "contract"], args.timeout_ms, deadline=deadline)
-    if artifact_changed(artifact, identity):
+    try:
+        changed_after_contract = artifact_changed(artifact, identity, deadline)
+    except DeadlineExpired:
+        result["state"] = "timed-out"
+        result["diagnostics"] = [
+            "contract-probe-timed-out" if completed["timed_out"] else "artifact-verification-timed-out"
+        ]
+        return result, artifact, checkout, identity
+    if changed_after_contract:
         result["state"] = "incompatible"
         result["diagnostics"] = ["artifact-changed-during-verification"]
         return result, artifact, checkout, None
@@ -953,7 +1031,13 @@ def probe(args, deadline=None):
         result["diagnostics"] = ["contract-probe-nonzero-exit"]
         return result, artifact, checkout, identity
     try:
+        check_deadline(deadline)
         contract = parse_json(completed["stdout"])
+        check_deadline(deadline)
+    except DeadlineExpired:
+        result["state"] = "timed-out"
+        result["diagnostics"] = ["contract-validation-timed-out"]
+        return result, artifact, checkout, identity
     except (ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError) as error:
         result["state"] = "malformed-output"
         result["diagnostics"] = [f"contract-json-malformed:{type(error).__name__}"]
@@ -969,7 +1053,12 @@ def probe(args, deadline=None):
         result["diagnostics"] = ["contract-package-version-mismatch"]
         return result, artifact, checkout, identity
     try:
-        digest = source_digest(checkout)
+        digest = source_digest(checkout, deadline)
+        check_deadline(deadline)
+    except DeadlineExpired:
+        result["state"] = "timed-out"
+        result["diagnostics"] = ["source-verification-timed-out"]
+        return result, artifact, checkout, identity
     except (SourceUnsupportedError, OSError) as error:
         result["state"] = "incompatible"
         result["diagnostics"] = [f"sum-checkout-unsupported-source:{type(error).__name__}"]
@@ -979,7 +1068,13 @@ def probe(args, deadline=None):
         result["diagnostics"] = ["contract-source-digest-mismatch"]
         return result, artifact, checkout, identity
 
-    if artifact_changed(artifact, identity):
+    try:
+        changed_after_source = artifact_changed(artifact, identity, deadline)
+    except DeadlineExpired:
+        result["state"] = "timed-out"
+        result["diagnostics"] = ["artifact-verification-timed-out"]
+        return result, artifact, checkout, identity
+    if changed_after_source:
         result["state"] = "incompatible"
         result["diagnostics"] = ["artifact-changed-during-verification"]
         return result, artifact, checkout, None
@@ -990,7 +1085,17 @@ def probe(args, deadline=None):
         reservation_state, reservation_diagnostics = reservation_compatibility(
             artifact, args.coordination_dir, args.timeout_ms, deadline=deadline
         )
-        if artifact_changed(artifact, identity):
+        try:
+            changed_after_preflight = artifact_changed(artifact, identity, deadline)
+        except DeadlineExpired:
+            result["state"] = "timed-out"
+            result["diagnostics"] = (
+                list(reservation_diagnostics)
+                if "reservation-check-timed-out" in reservation_diagnostics
+                else ["artifact-verification-timed-out"]
+            )
+            return result, artifact, checkout, identity
+        if changed_after_preflight:
             result["state"] = "incompatible"
             result["diagnostics"] = ["artifact-changed-during-verification"]
             return result, artifact, checkout, None
@@ -1187,7 +1292,8 @@ def valid_template_name(value):
     )
 
 
-def read_helpers_document(path):
+def read_helpers_document(path, deadline=None):
+    check_deadline(deadline)
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
     except (OSError, AttributeError):
@@ -1197,14 +1303,16 @@ def read_helpers_document(path):
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 return None
             data = file.read(16 * 1024 * 1024 + 1)
+            check_deadline(deadline)
             if len(data) > 16 * 1024 * 1024:
                 return None
-        return parse_json_shape(data, 16 * 1024 * 1024, HELPERS_INPUT_JSON_DEPTH)
+        return parse_json_shape(data, 16 * 1024 * 1024, HELPERS_INPUT_JSON_DEPTH, deadline)
     except (OSError, ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError):
         return None
 
 
-def helper_role_shape(document, role):
+def helper_role_shape(document, role, deadline=None):
+    check_deadline(deadline)
     if type(document) is not ShapeObject:
         return None
     envelope_keys = set()
@@ -1214,6 +1322,7 @@ def helper_role_shape(document, role):
     has_version = False
     has_roles = False
     for key, value in document.pairs:
+        check_deadline(deadline)
         if key in envelope_keys:
             return None
         envelope_keys.add(key)
@@ -1234,6 +1343,7 @@ def helper_role_shape(document, role):
             return None
         roles = {}
         for name, entry in versioned_roles.pairs:
+            check_deadline(deadline)
             if name in roles:
                 return None
             roles[name] = entry
@@ -1241,7 +1351,8 @@ def helper_role_shape(document, role):
     return legacy_roles.get(role)
 
 
-def helper_entry_from_shape(raw):
+def helper_entry_from_shape(raw, deadline=None):
+    check_deadline(deadline)
     if type(raw) is not ShapeObject:
         return None
     seen = set()
@@ -1249,6 +1360,7 @@ def helper_entry_from_shape(raw):
     argv_pin = None
     auto = False
     for field, value in raw.pairs:
+        check_deadline(deadline)
         if field in seen:
             return None
         seen.add(field)
@@ -1257,8 +1369,12 @@ def helper_entry_from_shape(raw):
                 return None
             template = value
         elif field == "argv":
-            if type(value) is not list or not all(type(item) is str for item in value):
+            if type(value) is not list:
                 return None
+            for item in value:
+                check_deadline(deadline)
+                if type(item) is not str:
+                    return None
             argv_pin = value
         elif field == "auto":
             if type(value) is not bool:
@@ -1269,12 +1385,14 @@ def helper_entry_from_shape(raw):
     return {"template": template, "argv": argv_pin, "auto": auto}
 
 
-def configured_helper_pin(argv, role):
+def configured_helper_pin(argv, role, deadline=None):
     path = option_value(argv, "--helpers")
     if path is None or not role:
         return None
-    raw = helper_role_shape(read_helpers_document(path), role)
-    entry = helper_entry_from_shape(raw)
+    raw = helper_role_shape(read_helpers_document(path, deadline), role, deadline)
+    check_deadline(deadline)
+    entry = helper_entry_from_shape(raw, deadline)
+    check_deadline(deadline)
     if entry is None:
         return None
     template = entry["template"]
@@ -1293,6 +1411,7 @@ def configured_helper_pin(argv, role):
             digest_input = bytearray()
             digest_input += frame_bytes(b"sum-route-argv-v2")
             for part in argv_pin:
+                check_deadline(deadline)
                 digest_input += frame_bytes(part.encode("utf-8", "strict"))
             argv_digest = "sha256:" + hashlib.sha256(bytes(digest_input)).hexdigest()
         except UnicodeEncodeError:
@@ -1310,7 +1429,7 @@ def executable_file(path):
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def fixed_argv_shape(argv_pin):
+def fixed_argv_shape(argv_pin, deadline=None):
     if os.path.basename(argv_pin[0]) != "env":
         return {"program": argv_pin[0], "wrapper": None, "env_keys": [], "search_path": None}
     if not executable_file(argv_pin[0]):
@@ -1325,6 +1444,7 @@ def fixed_argv_shape(argv_pin):
     search_path = None
     index = 1
     while index < len(argv_pin):
+        check_deadline(deadline)
         arg = argv_pin[index]
         if not assignments:
             if arg in {"-i", "-"}:
@@ -1424,12 +1544,12 @@ def fixed_argv_executable_facts(program, search_path):
     return {"source": "missing", "launch_executable": None}
 
 
-def fixed_argv_receipt_matches(output, configured, allow_missing=False):
+def fixed_argv_receipt_matches(output, configured, allow_missing=False, deadline=None):
     if output.get("template") is not None or output.get("requested_pin") is not None:
         return False
     if output.get("argv_digest") != configured["argv_digest"]:
         return False
-    shape = fixed_argv_shape(configured["argv"])
+    shape = fixed_argv_shape(configured["argv"], deadline)
     argv_executable = output.get("argv_executable")
     launch = output.get("launch")
     if argv_executable is None and launch is None:
@@ -1477,7 +1597,7 @@ def optional_nonnegative_int(value):
     return value is None or (type(value) is int and value >= 0)
 
 
-def valid_decision_output(command, argv, output, exit_code):
+def valid_decision_output(command, argv, output, exit_code, deadline=None):
     if type(output) is not dict or output.get("schema") != DECISION_SCHEMA:
         return False
     requested_role = option_value(argv, "--role")
@@ -1504,7 +1624,7 @@ def valid_decision_output(command, argv, output, exit_code):
         launch = output.get("launch")
         if type(launch) is not dict or launch.get("template") != requested_pin:
             return False
-    configured = configured_helper_pin(argv, requested_role) if requested_pin is None else None
+    configured = configured_helper_pin(argv, requested_role, deadline) if requested_pin is None else None
     if output.get("source") == "policy":
         if requested_pin is not None:
             return False
@@ -1533,7 +1653,7 @@ def valid_decision_output(command, argv, output, exit_code):
             ):
                 return False
         elif configured["argv"] is not None:
-            if not fixed_argv_receipt_matches(output, configured, allow_missing=exit_code == 3):
+            if not fixed_argv_receipt_matches(output, configured, allow_missing=exit_code == 3, deadline=deadline):
                 return False
         else:
             return False
@@ -1675,7 +1795,7 @@ def valid_check_reservations_output(output):
     return type(output) is dict and output.get("state") == "compatible"
 
 
-def validate_invocation_output(command, argv, output, exit_code):
+def validate_invocation_output(command, argv, output, exit_code, deadline=None):
     if command in {"reserve", "commit", "release", "reconcile"}:
         if not valid_reservation_output(output):
             return False
@@ -1752,7 +1872,7 @@ def validate_invocation_output(command, argv, output, exit_code):
     if command in {"explain", "select"}:
         if "--json" not in argv and command == "explain":
             return False
-        return valid_decision_output(command, argv, output, exit_code)
+        return valid_decision_output(command, argv, output, exit_code, deadline)
     return type(output) is dict
 
 
@@ -1772,8 +1892,8 @@ def mutating(command):
     return command in {"reserve", "commit", "release", "reconcile"}
 
 
-def add_uncertainty(result, command):
-    if mutating(command) and "reservation-effect-uncertain-reconcile-required" not in result["diagnostics"]:
+def add_uncertainty(result, command, spawned):
+    if spawned and mutating(command) and "reservation-effect-uncertain-reconcile-required" not in result["diagnostics"]:
         result["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
 
 
@@ -1800,7 +1920,7 @@ def invoke(args, artifact, discovery, identity, deadline=None):
             or "artifact-changed-during-verification" in discovery["diagnostics"]
             else 0
         )
-        return invocation_fallback_state(discovery), status
+        return invocation_fallback_state(discovery), status, False
     result = {
         "schema": INVOCATION_SCHEMA,
         "state": "failed",
@@ -1810,69 +1930,108 @@ def invoke(args, artifact, discovery, identity, deadline=None):
         "output": None,
         "diagnostics": [],
     }
-    if identity is None or artifact_changed(artifact, identity):
-        result["state"] = "incompatible"
-        result["diagnostics"] = ["artifact-changed-during-verification"]
-        return result, 2
+
+    def pre_spawn_timeout():
+        result["state"] = "timed-out"
+        result["diagnostics"] = ["helper-invocation-timed-out"]
+        return result, 2, False
+
+    def validation_timeout(spawned):
+        result["state"] = "timed-out"
+        result["output"] = None
+        result["diagnostics"] = ["helper-response-validation-timed-out"]
+        add_uncertainty(result, command, spawned)
+        return result, 2, spawned
+
+    try:
+        if identity is None or artifact_changed(artifact, identity, deadline):
+            result["state"] = "incompatible"
+            result["diagnostics"] = ["artifact-changed-during-verification"]
+            return result, 2, False
+    except DeadlineExpired:
+        return pre_spawn_timeout()
+
     completed = run_bounded([str(artifact)] + argv, args.timeout_ms, deadline=deadline)
+    spawned = completed["spawned"]
     result["exit_code"] = completed["exit_code"]
-    changed_after_spawn = artifact_changed(artifact, identity)
+    if completed["timed_out"] and not spawned:
+        return pre_spawn_timeout()
+    try:
+        changed_after_spawn = artifact_changed(artifact, identity, deadline)
+    except DeadlineExpired:
+        if completed["timed_out"]:
+            result["state"] = "timed-out"
+            result["diagnostics"] = ["helper-invocation-timed-out"]
+            add_uncertainty(result, command, spawned)
+            return result, 2, spawned
+        return validation_timeout(spawned)
     if changed_after_spawn:
         result["state"] = "incompatible"
         result["diagnostics"] = ["artifact-changed-during-verification"]
-        add_uncertainty(result, command)
-        return result, 2
+        add_uncertainty(result, command, spawned)
+        return result, 2, spawned
     if completed["timed_out"]:
         result["state"] = "timed-out"
         result["diagnostics"] = ["helper-invocation-timed-out"]
-        add_uncertainty(result, command)
-        return result, 2
+        add_uncertainty(result, command, spawned)
+        return result, 2, spawned
     if completed["exit_code"] is None:
         result["state"] = "failed"
         result["diagnostics"] = ["helper-invocation-spawn-failed"]
-        add_uncertainty(result, command)
-        return result, 2
+        add_uncertainty(result, command, spawned)
+        return result, 2, spawned
     if completed["output_limited"] or len(completed["stdout"]) > MAX_CONTRACT_BYTES:
         result["state"] = "malformed-output"
         result["diagnostics"] = ["helper-output-oversized"]
-        add_uncertainty(result, command)
-        return result, 2
+        add_uncertainty(result, command, spawned)
+        return result, 2, spawned
     structured_status = completed["exit_code"] == 0 or (
         command in {"explain", "select"} and completed["exit_code"] == 3
     )
     if not structured_status:
         stderr = completed["stderr"].decode("utf-8", "replace").strip()
         result["diagnostics"] = ["helper-invocation-failed" + (f":{stderr[:160]}" if stderr else "")]
-        add_uncertainty(result, command)
-        return result, 2
+        add_uncertainty(result, command, spawned)
+        return result, 2, spawned
     try:
+        check_deadline(deadline)
         output = parse_json(completed["stdout"])
+        check_deadline(deadline)
+    except DeadlineExpired:
+        return validation_timeout(spawned)
     except (ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError) as error:
         result["state"] = "malformed-output"
         result["diagnostics"] = [f"helper-json-malformed:{type(error).__name__}"]
-        add_uncertainty(result, command)
-        return result, 2
+        add_uncertainty(result, command, spawned)
+        return result, 2, spawned
     try:
-        valid_output = validate_invocation_output(command, argv, output, completed["exit_code"])
+        valid_output = validate_invocation_output(command, argv, output, completed["exit_code"], deadline)
+        check_deadline(deadline)
+    except DeadlineExpired:
+        return validation_timeout(spawned)
     except Exception:
         valid_output = False
     if not valid_output:
         result["state"] = "malformed-output"
         result["diagnostics"] = ["helper-output-schema-mismatch"]
-        add_uncertainty(result, command)
-        return result, 2
+        add_uncertainty(result, command, spawned)
+        return result, 2, spawned
+    try:
+        check_deadline(deadline)
+    except DeadlineExpired:
+        return validation_timeout(spawned)
     result["output"] = output
     if completed["exit_code"] == 0:
         result["state"] = "completed"
-        return result, 0
+        return result, 0, spawned
     if command in {"explain", "select"} and completed["exit_code"] == 3:
         result["state"] = "no-eligible"
-        return result, 3
+        return result, 3, spawned
     result["state"] = "failed"
     stderr = completed["stderr"].decode("utf-8", "replace").strip()
     result["diagnostics"] = ["helper-invocation-failed" + (f":{stderr[:160]}" if stderr else "")]
-    add_uncertainty(result, command)
-    return result, 2
+    add_uncertainty(result, command, spawned)
+    return result, 2, spawned
 
 
 def split_invocation(argv):
@@ -1927,8 +2086,8 @@ def main(argv=None):
         if args.invoke_args is None:
             emit_result(discovery)
             return 2 if "artifact-changed-during-verification" in discovery["diagnostics"] else 0
-        invocation, status = invoke(args, artifact, discovery, identity, deadline=invocation_deadline)
-        mutation_uncertain = bool(args.invoke_args) and mutating(args.invoke_args[0])
+        invocation, status, invocation_spawned = invoke(args, artifact, discovery, identity, deadline=invocation_deadline)
+        mutation_uncertain = invocation_spawned and bool(args.invoke_args) and mutating(args.invoke_args[0])
         represented = emit_result(invocation, mutation_uncertain)
         if not represented:
             return 2

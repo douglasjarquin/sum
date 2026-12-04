@@ -412,8 +412,10 @@ fn invoke_contract_probe_timeout_returns_exit_two_and_preserves_the_reason() {
 fn invoke_reservation_preflight_timeout_returns_exit_two_as_timed_out() {
     let lab = Lab::new();
     let contract = valid_contract_json();
+    let phases = lab.root.join("preflight-phases.log");
     lab.install_script(&format!(
-        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nif [ \"$1\" = check-reservations ]; then sleep 2; fi\nprintf 'unexpected\\n'\nexit 9\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nif [ \"$1\" = check-reservations ]; then sleep 5; fi\nprintf 'unexpected\\n'\nexit 9\n",
+        phases.display(),
         contract
     ));
     let coordination = lab.root.join("coordination");
@@ -425,7 +427,7 @@ fn invoke_reservation_preflight_timeout_returns_exit_two_as_timed_out() {
             "--coordination-dir",
             &coordination_arg,
             "--timeout-ms",
-            "100",
+            "1500",
             "--invoke",
             "select",
             "--role",
@@ -443,6 +445,9 @@ fn invoke_reservation_preflight_timeout_returns_exit_two_as_timed_out() {
             .iter()
             .any(|item| item == "reservation-check-timed-out")
     );
+    let phase_log = fs::read_to_string(&phases).unwrap();
+    let phase_rows: Vec<&str> = phase_log.lines().collect();
+    assert_eq!(phase_rows, ["contract", "check-reservations"]);
 }
 
 #[test]
@@ -450,14 +455,17 @@ fn invoke_uses_one_shared_deadline_across_contract_and_operation() {
     let lab = Lab::new();
     let contract = valid_contract_json();
     let decision = strict_decision_json("dev", "no-eligible-route");
+    let phases = lab.root.join("shared-deadline-phases.log");
     lab.install_script(&format!(
-        "#!/bin/sh\nif [ \"$1\" = contract ]; then sleep 0.65; printf '%s\\n' '{}'; exit 0; fi\nsleep 0.65\nprintf '%s\\n' '{}'\nexit 3\n",
-        contract, decision
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\nif [ \"$1\" = contract ]; then sleep 0.7; printf '%s\\n' '{}'; exit 0; fi\nsleep 1\nprintf '%s\\n' '{}'\nexit 3\n",
+        phases.display(),
+        contract,
+        decision
     ));
     let output = lab.discover_output_with_env(
         &[
             "--timeout-ms",
-            "1000",
+            "1500",
             "--invoke",
             "select",
             "--role",
@@ -477,6 +485,9 @@ fn invoke_uses_one_shared_deadline_across_contract_and_operation() {
             .iter()
             .any(|item| item == "helper-invocation-timed-out")
     );
+    let phase_log = fs::read_to_string(&phases).unwrap();
+    let phase_rows: Vec<&str> = phase_log.lines().collect();
+    assert_eq!(phase_rows, ["contract", "select"], "phase log: {phase_log}");
 }
 
 #[test]
@@ -1157,22 +1168,38 @@ fn bounded_invocation_distinguishes_selected_no_eligible_timeout_and_malformed_o
     assert_eq!(result["output"]["outcome"], "no-eligible-route");
 
     let contract = valid_contract_json();
+    let phases = lab.root.join("operation-phases.log");
     lab.install_script(&format!(
-        "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nsleep 2\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nsleep 5\n",
+        phases.display(),
         contract
     ));
     let output = lab.discover_output_with_env(
-        &["--timeout-ms", "50", "--invoke", "select", "--role", "dev"],
+        &[
+            "--timeout-ms",
+            "1500",
+            "--invoke",
+            "select",
+            "--role",
+            "dev",
+        ],
         &[],
     );
     assert_eq!(output.status.code(), Some(2));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["state"], "timed-out");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item != "reservation-effect-uncertain-reconcile-required")
+    );
 
     let output = lab.discover_output_with_env(
         &[
             "--timeout-ms",
-            "50",
+            "1500",
             "--invoke",
             "reserve",
             "--coordination-dir",
@@ -1202,6 +1229,13 @@ fn bounded_invocation_distinguishes_selected_no_eligible_timeout_and_malformed_o
             .iter()
             .any(|item| item == "reservation-effect-uncertain-reconcile-required")
     );
+    let phase_log = fs::read_to_string(&phases).unwrap();
+    let phase_rows: Vec<&str> = phase_log.lines().collect();
+    assert_eq!(
+        phase_rows,
+        ["contract", "select", "contract", "reserve"],
+        "phase log: {phase_log}"
+    );
 
     lab.install_script(&format!(
         "#!/bin/sh\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nprintf 'not json\\n'\n",
@@ -1211,6 +1245,179 @@ fn bounded_invocation_distinguishes_selected_no_eligible_timeout_and_malformed_o
     assert_eq!(output.status.code(), Some(2));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["state"], "malformed-output");
+}
+
+#[test]
+fn invoke_post_child_helpers_validation_timeout_returns_no_decision() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let templates = install_selecting_template(&lab);
+    let templates_arg = templates.to_string_lossy().into_owned();
+    let helpers = lab.root.join("helpers-large.json");
+    let entry = serde_json::json!({"review": {"template": "worker"}}).to_string();
+    let padding = 16 * 1024 * 1024 - entry.len();
+    let mut contents = String::with_capacity(16 * 1024 * 1024);
+    contents.extend(std::iter::repeat_n(' ', padding / 2));
+    contents.push_str(&entry);
+    contents.extend(std::iter::repeat_n(' ', padding - padding / 2));
+    assert_eq!(contents.len(), 16 * 1024 * 1024);
+    fs::write(&helpers, contents).unwrap();
+    let helpers_arg = helpers.to_string_lossy().into_owned();
+
+    let output = lab.discover_output_with_env(
+        &[
+            "--timeout-ms",
+            "500",
+            "--invoke",
+            "select",
+            "--role",
+            "review",
+            "--helpers",
+            &helpers_arg,
+            "--templates-dir",
+            &templates_arg,
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["output"], Value::Null);
+    let diagnostics = result["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|item| item == "helper-response-validation-timed-out"),
+        "{result}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item != "reservation-effect-uncertain-reconcile-required"),
+        "{result}"
+    );
+}
+
+#[test]
+fn source_verification_timeout_before_mutating_spawn_has_no_uncertainty() {
+    let lab = Lab::new();
+    let large = lab.route.join("src/large-source.bin");
+    let file = fs::File::create(&large).unwrap();
+    file.set_len(4u64 * 1024 * 1024 * 1024).unwrap();
+    drop(file);
+    let contract = valid_contract_json();
+    let phases = lab.root.join("pre-spawn-phases.log");
+    lab.install_script(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nsleep 5\n",
+        phases.display(),
+        contract
+    ));
+    let coordination = lab.root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+
+    let output = lab.discover_output_with_env(
+        &[
+            "--timeout-ms",
+            "260",
+            "--invoke",
+            "reserve",
+            "--coordination-dir",
+            &coordination_arg,
+            "--task-id",
+            "task",
+            "--assignment-id",
+            "attempt",
+            "--role",
+            "dev",
+            "--template",
+            "worker",
+            "--policy-revision",
+            "policy",
+            "--template-revision",
+            "template",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+    assert_eq!(result["output"], Value::Null);
+    let diagnostics = result["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|item| item == "source-verification-timed-out"),
+        "{result}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item != "reservation-effect-uncertain-reconcile-required"),
+        "{result}"
+    );
+    let phase_log = fs::read_to_string(&phases).unwrap();
+    let phase_rows: Vec<&str> = phase_log.lines().collect();
+    assert_eq!(phase_rows, ["contract"], "phase log: {phase_log}");
+    assert_eq!(fs::read_dir(&coordination).unwrap().count(), 0);
+}
+
+#[test]
+fn spawned_mutating_timeout_keeps_reservation_uncertainty() {
+    let lab = Lab::new();
+    let contract = valid_contract_json();
+    let phases = lab.root.join("spawned-mutation-phases.log");
+    lab.install_script(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\nif [ \"$1\" = contract ]; then printf '%s\\n' '{}'; exit 0; fi\nsleep 5\n",
+        phases.display(),
+        contract
+    ));
+    let coordination = lab.root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    let coordination_arg = coordination.to_string_lossy().into_owned();
+
+    let output = lab.discover_output_with_env(
+        &[
+            "--timeout-ms",
+            "1500",
+            "--invoke",
+            "reserve",
+            "--coordination-dir",
+            &coordination_arg,
+            "--task-id",
+            "task",
+            "--assignment-id",
+            "attempt",
+            "--role",
+            "dev",
+            "--template",
+            "worker",
+            "--policy-revision",
+            "policy",
+            "--template-revision",
+            "template",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "timed-out");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "reservation-effect-uncertain-reconcile-required"),
+        "{result}"
+    );
+    let phase_log = fs::read_to_string(&phases).unwrap();
+    let phase_rows: Vec<&str> = phase_log.lines().collect();
+    assert_eq!(
+        phase_rows,
+        ["contract", "reserve"],
+        "phase log: {phase_log}"
+    );
 }
 
 #[test]
