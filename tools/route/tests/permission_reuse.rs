@@ -2878,6 +2878,40 @@ fn inherited_writable_roots_use_physical_parent_after_symlink_dotdot_codex_home(
 }
 
 #[test]
+fn trusted_symlinked_project_codex_dir_preserves_project_layer_base() {
+    let lab = Lab::new();
+    lab.inventory();
+    let checkout = lab.root.join("cwd");
+    let sibling = lab.root.join("project-codex-sibling");
+    fs::create_dir_all(&sibling).unwrap();
+    let config = complete_workspace_config().replace(
+        "writable_roots = []",
+        "writable_roots = [\"../project-out\"]",
+    );
+    fs::write(sibling.join("config.toml"), config).unwrap();
+    std::os::unix::fs::symlink(&sibling, checkout.join(".codex")).unwrap();
+    let home = write_codex_home(&lab, Some(&trusted_project_base(&checkout)));
+    inherited_codex(&lab, &home);
+
+    let facts = lab.facts("codex-inherited");
+    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
+    let expected = digest_strings(&[checkout.join("project-out").to_string_lossy().into_owned()]);
+    let sibling_parent =
+        digest_strings(&[lab.root.join("project-out").to_string_lossy().into_owned()]);
+    assert_ne!(expected, sibling_parent);
+    assert!(
+        facts.effective_permission.contains(&expected),
+        "{} missing {expected}",
+        facts.effective_permission
+    );
+    assert!(
+        !facts.effective_permission.contains(&sibling_parent),
+        "{} unexpectedly contains {sibling_parent}",
+        facts.effective_permission
+    );
+}
+
+#[test]
 fn writable_roots_resolve_symlink_dotdot_lexically() {
     let lab = Lab::new();
     lab.inventory();

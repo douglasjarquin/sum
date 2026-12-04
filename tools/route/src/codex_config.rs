@@ -354,8 +354,10 @@ fn load_layer(label: &'static str, path: PathBuf) -> Result<Layer, CodexConfigEr
         let text = std::str::from_utf8(bytes).map_err(|_| CodexConfigError::Invalid)?;
         let value: toml::Value = toml::from_str(text).map_err(|_| CodexConfigError::Invalid)?;
         let table = value.as_table().ok_or(CodexConfigError::Invalid)?;
-        let base_dir = std::fs::canonicalize(path.parent().unwrap_or_else(|| Path::new("/")))
-            .map_err(|_| CodexConfigError::Invalid)?;
+        let base_dir = path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf();
         if unmodeled_permission_syntax(&value)
             || table.contains_key("project_root_markers")
             || !validate_profiles(table, &base_dir)
@@ -782,6 +784,7 @@ fn inspect_with_managed_path(
     managed_path: &Path,
 ) -> Result<CodexConfigEvidence, CodexConfigError> {
     let home = codex_home(env_overrides).ok_or(CodexConfigError::HomeUnavailable)?;
+    let home = std::fs::canonicalize(&home).map_err(|_| CodexConfigError::Invalid)?;
     let launch_cwd = launch_cwd.ok_or(CodexConfigError::LaunchCwdMissing)?;
     let launch_cwd = if launch_cwd.is_absolute() {
         launch_cwd.to_path_buf()
