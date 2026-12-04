@@ -42,50 +42,6 @@ fn override_value<'a>(
         .map(|(_, value)| value)
 }
 
-enum EffectiveEnvPath {
-    Unset,
-    Value(PathBuf),
-}
-
-fn effective_env_path(env_overrides: &[(String, Option<String>)], key: &str) -> EffectiveEnvPath {
-    let value = match override_value(env_overrides, key) {
-        Some(value) => value.as_ref().map(std::ffi::OsString::from),
-        None => std::env::var_os(key),
-    };
-    match value {
-        Some(value) if !value.is_empty() => EffectiveEnvPath::Value(PathBuf::from(value)),
-        _ => EffectiveEnvPath::Unset,
-    }
-}
-
-#[cfg(unix)]
-fn passwd_home() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-
-    unsafe {
-        let mut entry: libc::passwd = std::mem::zeroed();
-        let mut result = std::ptr::null_mut();
-        let mut buffer = vec![0_u8; 16 * 1024];
-        let status = libc::getpwuid_r(
-            libc::geteuid(),
-            &mut entry,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        );
-        if status != 0 || result.is_null() || entry.pw_dir.is_null() {
-            return None;
-        }
-        let bytes = std::ffi::CStr::from_ptr(entry.pw_dir).to_bytes();
-        (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
-    }
-}
-
-#[cfg(not(unix))]
-fn passwd_home() -> Option<PathBuf> {
-    None
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum CodexHome {
     Explicit(PathBuf),
@@ -150,28 +106,19 @@ fn implicit_home_path(path: PathBuf, launch_base: &Path) -> PathBuf {
     normalize_lexically(&spelled)
 }
 
-fn utf8_env_path(value: &std::ffi::OsStr) -> Option<PathBuf> {
-    value
-        .to_str()
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
 fn codex_home(env_overrides: &[(String, Option<String>)], launch_base: &Path) -> Option<CodexHome> {
-    if let Some(value) = override_value(env_overrides, "CODEX_HOME") {
-        if let Some(value) = value.as_deref().filter(|value| !value.is_empty()) {
-            return explicit_codex_home(PathBuf::from(value), launch_base).map(CodexHome::Explicit);
-        }
-    } else if let Some(path) =
-        std::env::var_os("CODEX_HOME").and_then(|value| utf8_env_path(&value))
-    {
-        return explicit_codex_home(path, launch_base).map(CodexHome::Explicit);
+    // HC launches in the core's environment, not the selector caller's. Only
+    // environment operations bound into the validated launch argv may therefore
+    // choose Codex's home; ambient process variables and passwd lookup would be
+    // evidence for a different process context.
+    let codex_home = override_value(env_overrides, "CODEX_HOME")?;
+    if let Some(value) = codex_home.as_deref().filter(|value| !value.is_empty()) {
+        return explicit_codex_home(PathBuf::from(value), launch_base).map(CodexHome::Explicit);
     }
-    let spelled = match effective_env_path(env_overrides, "HOME") {
-        EffectiveEnvPath::Value(path) => path,
-        EffectiveEnvPath::Unset => passwd_home()?,
-    };
-    let home = implicit_home_path(spelled, launch_base);
+    let home_value = override_value(env_overrides, "HOME")?
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
+    let home = implicit_home_path(PathBuf::from(home_value), launch_base);
     implicit_home_entries_valid(&home).then(|| CodexHome::Implicit(home.join(".codex")))
 }
 
@@ -1075,18 +1022,43 @@ mod tests {
     }
 
     #[test]
-    fn utf8_env_path_rejects_empty_and_non_utf8_values() {
-        use std::os::unix::ffi::OsStrExt;
+    fn codex_home_resolution_is_bound_to_launch_env_operations() {
+        let root = unique_root("launch-bound-home");
+        let launch = root.join("launch");
+        let home = root.join("home");
+        std::fs::create_dir_all(&launch).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.to_string_lossy().into_owned();
 
+        assert_eq!(codex_home(&[], &launch), None);
         assert_eq!(
-            utf8_env_path(std::ffi::OsStr::new("relative-home")),
-            Some(PathBuf::from("relative-home"))
+            codex_home(&[("HOME".to_string(), Some(home.clone()))], &launch),
+            None,
+            "HOME without an explicit CODEX_HOME operation is not launch evidence"
         );
-        assert_eq!(utf8_env_path(std::ffi::OsStr::new("")), None);
+        for cleared in [None, Some(String::new())] {
+            assert!(matches!(
+                codex_home(
+                    &[
+                        ("CODEX_HOME".to_string(), cleared),
+                        ("HOME".to_string(), Some(home.clone())),
+                    ],
+                    &launch
+                ),
+                Some(CodexHome::Implicit(_))
+            ));
+        }
         assert_eq!(
-            utf8_env_path(std::ffi::OsStr::from_bytes(b"nonutf8-\xff")),
+            codex_home(
+                &[
+                    ("CODEX_HOME".to_string(), Some(String::new())),
+                    ("HOME".to_string(), None),
+                ],
+                &launch
+            ),
             None
         );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1100,10 +1072,13 @@ mod tests {
         std::fs::create_dir_all(&lexical_user).unwrap();
         std::os::unix::fs::symlink(&jump_target, launch.join("jump")).unwrap();
         let spelled = launch.join("jump").join("..").join("user");
-        let env = vec![(
-            "HOME".to_string(),
-            Some(spelled.to_string_lossy().into_owned()),
-        )];
+        let env = vec![
+            ("CODEX_HOME".to_string(), None),
+            (
+                "HOME".to_string(),
+                Some(spelled.to_string_lossy().into_owned()),
+            ),
+        ];
         assert_eq!(
             codex_home(&env, &launch),
             Some(CodexHome::Implicit(lexical_user.join(".codex")))
@@ -1116,7 +1091,12 @@ mod tests {
         let root = unique_root("implicit-home-validation");
         let launch = root.join("launch");
         std::fs::create_dir_all(&launch).unwrap();
-        let home_env = |path: String| vec![("HOME".to_string(), Some(path))];
+        let home_env = |path: String| {
+            vec![
+                ("CODEX_HOME".to_string(), None),
+                ("HOME".to_string(), Some(path)),
+            ]
+        };
 
         let fresh = root.join("fresh-home");
         std::fs::create_dir_all(&fresh).unwrap();

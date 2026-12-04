@@ -184,6 +184,9 @@ Do not infer model quality, price, billing route, or quota pools from template n
 Selection reads the complete installed template from HC's template directory, including its body and its `submit` and readiness keys.
 It splits the quoted command without a shell and rejects shell syntax; task content never reaches the selector.
 Because HC launches in the core's environment rather than the caller's, a bare program name is accepted only when an absolute `env` wrapper explicitly assigns a usable `PATH` before the program; otherwise use an absolute executable path.
+For the same reason, Codex inherited-permission inspection never uses the selector caller's ambient `CODEX_HOME` or `HOME`, the HC core's ambient variables, or the account password database.
+A nonempty explicit `CODEX_HOME` assignment is the user-config home; an explicit `-u CODEX_HOME` or empty `CODEX_HOME=` may use the implicit home only when the same wrapper explicitly assigns a nonempty `HOME`, with relative spellings resolved against the trusted launch working directory.
+When `CODEX_HOME` is absent from the validated launch environment operations, or the required `HOME` assignment is missing, empty, or explicitly unset, inherited Codex permission evidence fails closed as unknown.
 The wrapper parser accepts only the portable assignment form and bounded `-u` use, rejects platform-specific long options and options after assignments, and refuses any wrapper that clears or unsets the HC identity variables required of a Sum helper.
 Execute access is checked as the local user for both wrapper and program.
 Candidates are filtered before ranking by role preference, capability, quality floor, native availability, machine, project/repository, context, operation scope, exact task-grant authority, technical-boundary support, approved executable, wrapper, launch/effective permission, permission evidence and configuration revision, Codex `--no-daemon`, concurrency, exhausted quota, and the unknown-quota rule.
@@ -339,8 +342,11 @@ Treat inspection failure, a missing `executable`, or any mismatch in those field
 Re-running `sum-route select` catches a retargeted executable symlink as `executable-changed` until the policy approves the new target.
 After the launch starts and before relying on its output, inspect both the returned terminal and the named template.
 Read the returned terminal with `hc get <addr> --json` and reconcile its `template` with the selected decision's `template`.
-Privately split the quoted command from the same revision-verified template bytes without a shell and compare every element of that complete expected argv, in order and count, with the terminal's returned `argv`, including any `env` wrapper assignments and every harness argument.
-An identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
+Privately split the quoted command from the same revision-verified template bytes without a shell, including any `env` wrapper assignments and every harness argument.
+HC 0.1.23 may report that command either as the parsed argv or as exactly `["sh", "-c", "<command>"]`, where `<command>` is the complete command scalar byte-for-byte as stored in the revision-verified template.
+Accept the wrapped form only when it has exactly three elements, the first two are exactly `sh` and `-c`, the third equals that exact command scalar, and the scalar parses cleanly with the same shell-free splitter to the complete expected argv; otherwise require direct element-for-element equality in order and count.
+Never accept an arbitrary `sh -c` string, a tampered command scalar, extra tokens, or a mismatched template name as launch evidence.
+After applying only that exact representation equivalence, an identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
 Never write raw argv or environment values into the task note or a report.
 At the same time, re-run `sum-route inspect --templates-dir <dir> --launch-cwd <cwd> --require-technical-boundary <boundary> -- <template>` with the exact same trusted launch working directory and repeated boundary flags used for selection, and confirm that `template_revision`, `launch_digest`, `executable`, `env_wrapper`, `effective_permission`, `permission_posture`, `permission_config_digest`, and `exec_rules_present` still match the selected decision's corresponding `launch` fields.
 Also rerun the same scoped `sum-route select` or `explain` after launch with the same `--policy`, `--task-id`, `--project`, `--operation`, `--launch-cwd`, account evidence, and every `--require-technical-boundary`; confirm that `policy_revision`, authorization source, `task_scope.grant_id`, expiry state, template, and launch evidence still match the prelaunch decision.
@@ -352,6 +358,8 @@ When routing is enabled, pass the snapshot to `sum-route select --helpers` toget
 An applicable named-template task grant unconditionally refuses an argv-only fixed entry with `task-grant-required` because argv-only has no named template identity to match.
 When exact grant reuse is required, use a matching named helper checked under the enrolled policy.
 When routing is disabled or `sum-route` is absent, do not invoke the selector; parse the same snapshot as the routing-disabled `--helpers`-only fixed path and pass the role's argv elements exactly as separate interactive-command words to native `hc run --bg`.
+After a fixed argv-only launch starts, compare `hc get <addr> --json` `argv` element-for-element in order and count with the immutable snapshot argv.
+A fixed argv-only launch has no template command scalar, so an unexpected `sh -c` wrapper, an extra token, a missing token, or any changed element is a mismatch even when the wrapped text looks equivalent.
 Never launch an unverified reread of the mutable source `helpers.json`; if the snapshot is edited or replaced before launch, discard any decision based on it and begin again from a new snapshot.
 Do not reconstruct the argv from a redacted routing decision or substitute a template for an argv-only entry.
 Record in the task note the role, `source` (`user-pin`, `helpers-pin`, or `policy`), `requested_pin` when present, template, template revision, policy revision, machine, project, context, exact operation, authorization source and task scope, permission posture and configuration revision, capability and quality filters, technical boundaries, blocker, and reason codes.

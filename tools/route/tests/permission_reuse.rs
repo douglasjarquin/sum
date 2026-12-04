@@ -254,6 +254,97 @@ fn candidate<'a>(
         .unwrap()
 }
 
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_string()).collect()
+}
+
+#[test]
+fn hc_named_template_argv_accepts_only_exact_direct_or_shell_wrapper_representations() {
+    let command = "'/usr/bin/env' 'CODEX_HOME=/private/codex-home' '/opt/codex' '--no-daemon' '-s' 'read-only'";
+    let parsed = template::split_command(command).unwrap();
+    let wrapped = strings(&["sh", "-c", command]);
+
+    assert!(template::verify_hc_named_launch_argv(
+        "codex-read-only",
+        command,
+        Some("codex-read-only"),
+        &wrapped
+    ));
+    assert!(template::verify_hc_named_launch_argv(
+        "codex-read-only",
+        command,
+        Some("codex-read-only"),
+        &parsed
+    ));
+
+    let tampered = command.replace("read-only", "workspace-write");
+    assert!(!template::verify_hc_named_launch_argv(
+        "codex-read-only",
+        command,
+        Some("codex-read-only"),
+        &strings(&["sh", "-c", &tampered])
+    ));
+    let mut extra = wrapped.clone();
+    extra.push("extra".into());
+    assert!(!template::verify_hc_named_launch_argv(
+        "codex-read-only",
+        command,
+        Some("codex-read-only"),
+        &extra
+    ));
+    let mut mismatched = parsed.clone();
+    *mismatched.last_mut().unwrap() = "workspace-write".into();
+    assert!(!template::verify_hc_named_launch_argv(
+        "codex-read-only",
+        command,
+        Some("codex-read-only"),
+        &mismatched
+    ));
+    assert!(!template::verify_hc_named_launch_argv(
+        "codex-read-only",
+        command,
+        Some("other-template"),
+        &wrapped
+    ));
+    assert!(!template::verify_hc_named_launch_argv(
+        "codex-read-only",
+        command,
+        Some("codex-read-only"),
+        &strings(&["sh", "-c", "echo plausible"])
+    ));
+    assert!(!template::verify_hc_named_launch_argv(
+        "codex-read-only",
+        "codex; rm -rf /",
+        Some("codex-read-only"),
+        &strings(&["sh", "-c", "codex; rm -rf /"])
+    ));
+}
+
+#[test]
+fn hc_fixed_argv_requires_exact_unwrapped_elements() {
+    let expected = strings(&[
+        "/usr/bin/env",
+        "CODEX_HOME=/private/codex-home",
+        "/opt/codex",
+        "--no-daemon",
+    ]);
+    assert!(template::verify_hc_fixed_launch_argv(&expected, &expected));
+
+    let mut changed = expected.clone();
+    *changed.last_mut().unwrap() = "--daemon".into();
+    for returned in [
+        strings(&[
+            "sh",
+            "-c",
+            "/usr/bin/env CODEX_HOME=/private/codex-home /opt/codex --no-daemon",
+        ]),
+        changed,
+        expected[..expected.len() - 1].to_vec(),
+    ] {
+        assert!(!template::verify_hc_fixed_launch_argv(&expected, &returned));
+    }
+}
+
 #[test]
 fn standing_policy_reuses_complete_unattended_profiles_without_reprompting() {
     let lab = Lab::new();
@@ -1055,7 +1146,7 @@ web_search = "disabled"
 }
 
 #[test]
-fn codex_wrapper_home_is_effective_home_for_config_resolution() {
+fn codex_wrapper_home_is_effective_home_only_when_codex_home_is_explicitly_cleared() {
     let lab = Lab::new();
     lab.inventory();
     let home_parent = lab.root.join("wrapped-home");
@@ -1066,20 +1157,43 @@ fn codex_wrapper_home_is_effective_home_for_config_resolution() {
         "sandbox_mode = \"read-only\"\napproval_policy = \"never\"\napprovals_reviewer = \"user\"\nweb_search = \"disabled\"\n",
     )
     .unwrap();
+    for (name, cleared) in [
+        ("codex-wrapped-home-unset", "'-u' 'CODEX_HOME'"),
+        ("codex-wrapped-home-empty", "'CODEX_HOME='"),
+    ] {
+        lab.template(
+            name,
+            &format!(
+                "'/usr/bin/env' {cleared} 'HOME={}' '{}' '--no-daemon'",
+                home_parent.display(),
+                lab.bin("codex")
+            ),
+        );
+        let facts = lab.facts(name);
+        assert_eq!(
+            facts.permission_posture,
+            PermissionPosture::Observed,
+            "{name}: {}",
+            facts.effective_permission
+        );
+        assert!(
+            facts
+                .effective_permission
+                .contains("config:sandbox_mode=read-only")
+        );
+    }
+
     lab.template(
-        "codex-wrapped-home",
+        "codex-ambient-home-only",
         &format!(
             "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon'",
             home_parent.display(),
             lab.bin("codex")
         ),
     );
-    let facts = lab.facts("codex-wrapped-home");
-    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
-    assert!(
-        facts
-            .effective_permission
-            .contains("config:sandbox_mode=read-only")
+    assert_eq!(
+        lab.facts("codex-ambient-home-only").permission_posture,
+        PermissionPosture::Unknown
     );
 }
 
@@ -2884,7 +2998,7 @@ fn implicit_codex_home_preserves_lexical_symlink_base_for_parent_relative_roots(
     lab.template(
         "codex-implicit-home",
         &format!(
-            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon'",
+            "'/usr/bin/env' '-u' 'CODEX_HOME' 'HOME={}' '{}' '--no-daemon'",
             home_alias.display(),
             lab.bin("codex")
         ),
@@ -2937,7 +3051,7 @@ fn missing_implicit_codex_home_is_an_absent_user_layer_not_invalid_config() {
     lab.template(
         "codex-inherited",
         &format!(
-            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
+            "'/usr/bin/env' '-u' 'CODEX_HOME' 'HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
             fresh_home.display(),
             lab.bin("codex")
         ),
@@ -2977,7 +3091,7 @@ fn implicit_read_only_template(lab: &Lab, home: &Path) {
     lab.template(
         "codex-inherited",
         &format!(
-            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
+            "'/usr/bin/env' '-u' 'CODEX_HOME' 'HOME={}' '{}' '--no-daemon' '-s' 'read-only' '-a' 'never' '-c' 'approvals_reviewer=\"user\"' '-c' 'web_search=\"disabled\"'",
             home.display(),
             lab.bin("codex")
         ),
@@ -3076,7 +3190,7 @@ fn wrapper_unset_and_empty_codex_home_use_implicit_home() {
 }
 
 #[test]
-fn ambient_relative_codex_home_resolves_against_launch_cwd_through_public_inspect() {
+fn ambient_relative_codex_home_is_not_launch_evidence() {
     let lab = Lab::new();
     lab.inventory();
     let launch_cwd = lab.root.join("cwd");
@@ -3105,18 +3219,13 @@ fn ambient_relative_codex_home_resolves_against_launch_cwd_through_public_inspec
         String::from_utf8_lossy(&output.stderr)
     );
     let facts: template::LaunchFacts = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(facts.permission_posture, PermissionPosture::Observed);
-    assert!(
-        facts
-            .effective_permission
-            .contains("config:sandbox_mode=read-only"),
-        "{}",
-        facts.effective_permission
-    );
+    assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
+    assert_eq!(facts.effective_permission, "inherited");
+    assert!(facts.permission_config_digest.is_none());
 }
 
 #[test]
-fn ambient_non_utf8_codex_home_uses_implicit_home_through_public_workflow() {
+fn launch_bound_implicit_home_ignores_ambient_non_utf8_codex_home() {
     let lab = Lab::new();
     lab.inventory();
     let home = lab.root.join("implicit-home");
@@ -3124,7 +3233,7 @@ fn ambient_non_utf8_codex_home_uses_implicit_home_through_public_workflow() {
     lab.template(
         "codex-inherited",
         &format!(
-            "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon'",
+            "'/usr/bin/env' '-u' 'CODEX_HOME' 'HOME={}' '{}' '--no-daemon'",
             home.display(),
             lab.bin("codex")
         ),
@@ -3272,7 +3381,7 @@ fn implicit_home_parent_spelling_tracks_lexical_user_layer_after_approval() {
             lab.template(
                 "codex-inherited",
                 &format!(
-                    "'/usr/bin/env' 'HOME={}' '{}' '--no-daemon'",
+                    "'/usr/bin/env' '-u' 'CODEX_HOME' 'HOME={}' '{}' '--no-daemon'",
                     spelled.display(),
                     lab.bin("codex")
                 ),
@@ -3291,6 +3400,29 @@ fn implicit_home_parent_spelling_tracks_lexical_user_layer_after_approval() {
             spelled.as_path()
         };
         let facts = public_inspect_codex_inherited(&lab, Some(process_home));
+        if !wrapper {
+            assert_eq!(
+                facts.permission_posture,
+                PermissionPosture::Unknown,
+                "ambient HOME must not be launch evidence: {}",
+                facts.effective_permission
+            );
+            let refused = select_inherited_boundary_with_home(&lab, &facts, Some(process_home));
+            assert_eq!(
+                refused.status.code(),
+                Some(3),
+                "{} {}",
+                String::from_utf8_lossy(&refused.stdout),
+                String::from_utf8_lossy(&refused.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&refused.stdout)
+                    .contains("technical-boundary-unknown:read-only-fs"),
+                "{}",
+                String::from_utf8_lossy(&refused.stdout)
+            );
+            continue;
+        }
         assert_eq!(
             facts.permission_posture,
             PermissionPosture::Observed,

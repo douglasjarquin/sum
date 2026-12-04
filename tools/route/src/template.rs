@@ -268,6 +268,42 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+/// Verifies HC 0.1.23's observable argv for a named-template launch.
+///
+/// HC may report either the parsed argv directly or its three-element
+/// `sh -c` representation. The wrapped representation is valid only when the
+/// command scalar is exactly the revision-verified template command and that
+/// scalar parses with Sum's shell-free splitter; caller template identity must
+/// also match the selected template.
+pub fn verify_hc_named_launch_argv(
+    selected_template: &str,
+    command: &str,
+    returned_template: Option<&str>,
+    returned_argv: &[String],
+) -> bool {
+    if returned_template != Some(selected_template) {
+        return false;
+    }
+    let Ok(expected) = split_command(command) else {
+        return false;
+    };
+    if returned_argv == expected {
+        return true;
+    }
+    returned_argv.len() == 3
+        && returned_argv[0] == "sh"
+        && returned_argv[1] == "-c"
+        && returned_argv[2] == command
+}
+
+/// Verifies HC's observable argv for a fixed argv-only launch.
+///
+/// Unlike a named template, a fixed launch has no command scalar HC may wrap in
+/// `sh -c`; every element and the count must match exactly.
+pub fn verify_hc_fixed_launch_argv(expected_argv: &[String], returned_argv: &[String]) -> bool {
+    returned_argv == expected_argv
+}
+
 /// Digest of the effective launch: the frontmatter fields HC acts on plus the
 /// first-message body exactly as HC composes it.
 pub fn launch_digest(template: &Template) -> Result<String, TemplateError> {
