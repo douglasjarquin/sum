@@ -4335,6 +4335,37 @@ fn post_launch_duplicate_rows(outcome: &str, receipt: Option<Value>) -> Vec<Valu
 }
 
 #[test]
+fn invalid_or_orphan_reconciliation_receipts_fail_closed_in_both_input_orders() {
+    for (assignment_id, disposition, prior_observed_at) in [
+        ("attempt-b", "unverified", "2026-12-03T01:59:00Z"),
+        ("different-assignment", "verified", "2026-12-03T01:59:00Z"),
+        ("attempt-b", "verified", "2026-12-03T01:58:00Z"),
+    ] {
+        let lab = SelectorLab::new();
+        let first = settled_partial_observation("checkpoint-a", "1111111", None);
+        let mut second = settled_partial_observation("checkpoint-b", "2222222", None);
+        second["reconciliation_receipt"] = json!({
+            "assignment_id":assignment_id,
+            "disposition":disposition,
+            "prior_outcome":"settled-worker-failure",
+            "prior_observed_at":prior_observed_at
+        });
+        let ((forward_code, forward, forward_stderr), (reverse_code, reverse, reverse_stderr)) =
+            run_attempts_both_orders(&lab, vec![first, second]);
+        assert_eq!(forward_code, 2, "{forward_stderr}; {forward}");
+        assert_eq!(reverse_code, 2, "{reverse_stderr}; {reverse}");
+        assert!(
+            forward_stderr.contains("contradicts-unresolved-history"),
+            "{forward_stderr}"
+        );
+        assert!(
+            reverse_stderr.contains("contradicts-unresolved-history"),
+            "{reverse_stderr}"
+        );
+    }
+}
+
+#[test]
 fn empty_and_opaque_only_post_launch_receipts_are_absent_in_both_input_orders() {
     for outcome in ["settled-worker-failure", "confirmed-native-quota-refusal"] {
         let lab = SelectorLab::new();

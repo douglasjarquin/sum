@@ -3264,7 +3264,7 @@ pub fn parse_time_precise(value: &str) -> Option<PreciseInstant> {
 }
 
 pub fn parse_time(value: &str) -> Option<i64> {
-    parse_time_parts(value).map(|(seconds, _, _)| seconds)
+    parse_time_parts(value).map(|(seconds, leap_second, _)| seconds + i64::from(leap_second))
 }
 
 fn parse_time_parts(value: &str) -> Option<PreciseInstant> {

@@ -1123,68 +1123,79 @@ fn fold_attempts(input: &RecoveryInput) -> Result<(Vec<Attempt>, Vec<Attempt>), 
             if regression && (unresolved_evidence(previous) || unresolved_evidence(attempt)) {
                 return Err("attempt-observation-regresses-unresolved-history".into());
             }
-            // A receipt is scoped to the exact prior observation it names. It
-            // must not erase a materially different intervening unresolved
-            // observation for the same assignment, even when that intervening
-            // row is the immediately preceding folded row.
-            if let Some(receipt) = &attempt.reconciliation_receipt {
-                let already_processed = processed_receipts
-                    .iter()
-                    .any(|processed| reconciliation_material_eq(processed, receipt));
-                if !already_processed {
-                    let target_count = matching_unresolved_target_count(&ordered_input, attempt);
-                    let matches: Vec<usize> = open_unresolved
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, open)| {
-                            open.assignment_id == attempt.assignment_id
-                                && resolution_verified(attempt, open)
-                        })
-                        .map(|(index, _)| index)
-                        .collect();
-                    if target_count == 1 && matches.len() == 1 {
-                        for index in matches.into_iter().rev() {
-                            open_unresolved.remove(index);
-                        }
-                        processed_receipts.push(receipt.clone());
-                    } else if target_count <= 1 && matches.is_empty() {
-                        let ever_matched = ordered_input[..attempt_index].iter().any(|previous| {
-                            previous.assignment_id == attempt.assignment_id
-                                && resolution_verified(attempt, previous)
-                        });
-                        let still_open = open_unresolved
-                            .iter()
-                            .any(|open| open.assignment_id == attempt.assignment_id);
-                        let exact_target_present = receipt.prior_outcome.is_some()
-                            && receipt
-                                .prior_observed_at
-                                .as_deref()
-                                .and_then(parse_time_precise)
-                                .is_some();
-                        if !exact_target_present && (!ever_matched || still_open) {
-                            return Err("attempt-observation-contradicts-unresolved-history".into());
-                        }
-                    }
-                    // More than one materially distinct matching observation in
-                    // the complete history makes the receipt target ambiguous.
-                    // Leave every matching observation open so the semantic gate
-                    // fails closed for reconciliation.
-                }
-                // A replay of an already-processed receipt is a strict no-op.
-            }
-            if !attempt_material_eq(attempt, previous)
-                && unresolved_evidence(previous)
-                && !resolution_verified(attempt, previous)
-            {
-                if open_reconciliation_evidence(attempt)
-                    && !open_unresolved
-                        .iter()
-                        .any(|open| attempt_material_eq(open, attempt))
+        }
+        // A receipt is scoped to the exact prior observation it names. It
+        // must not erase a materially different intervening unresolved
+        // observation for the same assignment, even when that intervening
+        // row is the immediately preceding folded row.
+        if let Some(receipt) = &attempt.reconciliation_receipt {
+            let already_processed = processed_receipts
+                .iter()
+                .any(|processed| reconciliation_material_eq(processed, receipt));
+            if !already_processed {
+                let valid_disposition = matches!(
+                    receipt.disposition.as_str(),
+                    "verified" | "verified-resolved" | "resolved" | "reconciled"
+                );
+                let exact_target_present = receipt.prior_outcome.is_some()
+                    && receipt
+                        .prior_observed_at
+                        .as_deref()
+                        .and_then(parse_time_precise)
+                        .is_some();
+                if receipt.assignment_id != attempt.assignment_id
+                    || !valid_disposition
+                    || !exact_target_present
                 {
-                    open_unresolved.push(attempt.clone());
+                    return Err("attempt-observation-contradicts-unresolved-history".into());
                 }
-                continue;
+                let target_count = matching_unresolved_target_count(&ordered_input, attempt);
+                let matches: Vec<usize> = open_unresolved
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, open)| {
+                        open.assignment_id == attempt.assignment_id
+                            && resolution_verified(attempt, open)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                if target_count == 1 && matches.len() == 1 {
+                    for index in matches.into_iter().rev() {
+                        open_unresolved.remove(index);
+                    }
+                    processed_receipts.push(receipt.clone());
+                } else if target_count <= 1 && matches.is_empty() {
+                    let ever_matched = ordered_input[..attempt_index].iter().any(|previous| {
+                        previous.assignment_id == attempt.assignment_id
+                            && resolution_verified(attempt, previous)
+                    });
+                    let still_open = open_unresolved
+                        .iter()
+                        .any(|open| open.assignment_id == attempt.assignment_id);
+                    if !still_open && !ever_matched {
+                        return Err("attempt-observation-contradicts-unresolved-history".into());
+                    }
+                }
+                // More than one materially distinct matching observation in
+                // the complete history makes the receipt target ambiguous.
+                // Leave every matching observation open so the semantic gate
+                // fails closed for reconciliation.
             }
+            // A replay of an already-processed receipt is a strict no-op.
+        }
+        if let Some(previous) = folded.get(&attempt.assignment_id)
+            && !attempt_material_eq(attempt, previous)
+            && unresolved_evidence(previous)
+            && !resolution_verified(attempt, previous)
+        {
+            if open_reconciliation_evidence(attempt)
+                && !open_unresolved
+                    .iter()
+                    .any(|open| attempt_material_eq(open, attempt))
+            {
+                open_unresolved.push(attempt.clone());
+            }
+            continue;
         }
         if open_reconciliation_evidence(attempt)
             && !open_unresolved
