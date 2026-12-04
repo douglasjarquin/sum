@@ -952,11 +952,110 @@ fn canonical_credential_value(key: &str, value: &std::ffi::OsStr) -> String {
     raw.into_owned()
 }
 
+fn credential_binding<'a>(
+    credential_env: &'a [(String, Option<String>)],
+    key: &str,
+) -> Option<&'a Option<String>> {
+    credential_env
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
+
+fn credential_nonempty(credential_env: &[(String, Option<String>)], key: &str) -> bool {
+    credential_binding(credential_env, key)
+        .and_then(Option::as_deref)
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn credential_nonempty_absolute(credential_env: &[(String, Option<String>)], key: &str) -> bool {
+    credential_binding(credential_env, key)
+        .and_then(Option::as_deref)
+        .is_some_and(|value| !value.is_empty() && Path::new(value).is_absolute())
+}
+
+fn credential_cleared(credential_env: &[(String, Option<String>)], key: &str) -> bool {
+    credential_binding(credential_env, key)
+        .is_some_and(|value| value.as_deref().is_none_or(str::is_empty))
+}
+
+/// Whether the validated launch argv explicitly binds every credential selector
+/// that can redirect this provider's account evidence in the HC core launch.
+pub fn credential_context_launch_bound(
+    provider: &str,
+    credential_env: &[(String, Option<String>)],
+) -> bool {
+    match provider {
+        "codex" => {
+            credential_nonempty_absolute(credential_env, "CODEX_HOME")
+                || (credential_cleared(credential_env, "CODEX_HOME")
+                    && credential_nonempty_absolute(credential_env, "HOME"))
+        }
+        "grok" => {
+            if credential_nonempty(credential_env, "GROK_AUTH") {
+                return true;
+            }
+            if credential_nonempty_absolute(credential_env, "GROK_AUTH_JSON") {
+                return credential_cleared(credential_env, "GROK_AUTH");
+            }
+            if credential_nonempty_absolute(credential_env, "GROK_AUTH_PATH") {
+                return credential_cleared(credential_env, "GROK_AUTH")
+                    && credential_cleared(credential_env, "GROK_AUTH_JSON");
+            }
+            if credential_nonempty_absolute(credential_env, "GROK_HOME") {
+                return credential_cleared(credential_env, "GROK_AUTH")
+                    && credential_cleared(credential_env, "GROK_AUTH_JSON")
+                    && credential_cleared(credential_env, "GROK_AUTH_PATH");
+            }
+            credential_cleared(credential_env, "GROK_AUTH")
+                && credential_cleared(credential_env, "GROK_AUTH_JSON")
+                && credential_cleared(credential_env, "GROK_AUTH_PATH")
+                && credential_cleared(credential_env, "GROK_HOME")
+                && credential_nonempty_absolute(credential_env, "HOME")
+                && (credential_nonempty_absolute(credential_env, "XDG_DATA_HOME")
+                    || credential_cleared(credential_env, "XDG_DATA_HOME"))
+        }
+        "devin" => {
+            if credential_nonempty_absolute(credential_env, "DEVIN_CREDENTIALS") {
+                return true;
+            }
+            if credential_cleared(credential_env, "DEVIN_CREDENTIALS")
+                && credential_nonempty_absolute(credential_env, "DEVIN_HOME")
+            {
+                return true;
+            }
+            credential_cleared(credential_env, "DEVIN_CREDENTIALS")
+                && credential_cleared(credential_env, "DEVIN_HOME")
+                && credential_nonempty_absolute(credential_env, "HOME")
+                && (credential_nonempty_absolute(credential_env, "XDG_DATA_HOME")
+                    || credential_cleared(credential_env, "XDG_DATA_HOME"))
+        }
+        _ => false,
+    }
+}
+
+fn provider_credential_keys(provider: &str) -> impl Iterator<Item = &'static str> {
+    [
+        "HOME",
+        "XDG_DATA_HOME",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "GROK_AUTH",
+        "GROK_AUTH_JSON",
+        "GROK_AUTH_PATH",
+        "DEVIN_CREDENTIALS",
+        "DEVIN_HOME",
+    ]
+    .into_iter()
+    .filter(move |key| credential_selector(provider, key))
+}
+
 pub fn collection_context_id(
     provider: &str,
     profile: &str,
     credential_env: &[(String, Option<String>)],
 ) -> String {
+    let launch_bound = credential_context_launch_bound(provider, credential_env);
     let mut parts: Vec<String> = credential_env
         .iter()
         .filter(|(key, _)| credential_selector(provider, key))
@@ -968,29 +1067,31 @@ pub fn collection_context_id(
             None => format!("unset:{key}"),
         })
         .collect();
-    for key in [
-        "HOME",
-        "XDG_DATA_HOME",
-        "CODEX_HOME",
-        "GROK_HOME",
-        "GROK_AUTH",
-        "GROK_AUTH_JSON",
-        "GROK_AUTH_PATH",
-        "DEVIN_CREDENTIALS",
-        "DEVIN_HOME",
-    ] {
-        if !credential_selector(provider, key)
-            || credential_env
-                .iter()
-                .any(|(override_key, _)| override_key == key)
-        {
-            continue;
-        }
-        if let Some(value) = std::env::var_os(key) {
-            parts.push(format!(
-                "set:{key}={}",
-                canonical_credential_value(key, &value)
-            ));
+    if !launch_bound {
+        for key in [
+            "HOME",
+            "XDG_DATA_HOME",
+            "CODEX_HOME",
+            "GROK_HOME",
+            "GROK_AUTH",
+            "GROK_AUTH_JSON",
+            "GROK_AUTH_PATH",
+            "DEVIN_CREDENTIALS",
+            "DEVIN_HOME",
+        ] {
+            if !credential_selector(provider, key)
+                || credential_env
+                    .iter()
+                    .any(|(override_key, _)| override_key == key)
+            {
+                continue;
+            }
+            if let Some(value) = std::env::var_os(key) {
+                parts.push(format!(
+                    "set:{key}={}",
+                    canonical_credential_value(key, &value)
+                ));
+            }
         }
     }
     parts.sort();
@@ -1085,6 +1186,13 @@ fn invoke_format(
     for (key, value) in credential_env {
         if value.is_none() {
             command.env_remove(key);
+        }
+    }
+    if credential_context_launch_bound(provider, credential_env) {
+        for key in provider_credential_keys(provider) {
+            if !credential_env.iter().any(|(bound, _)| bound == key) {
+                command.env_remove(key);
+            }
         }
     }
     let mut child = command.spawn().map_err(|_| (1, false))?;
@@ -2593,7 +2701,7 @@ fn template_context_matches(
     launch_env_keys: &[String],
     launch_profile: Option<&str>,
     collection_context: Option<&str>,
-    include_mismatch: bool,
+    account_identity: bool,
 ) -> bool {
     let custom_context = launch_env_keys
         .iter()
@@ -2616,12 +2724,18 @@ fn template_context_matches(
     };
     if !provenance_matches
         || observation.profile != effective_profile
-        || (!include_mismatch && observation.account.binding == "mismatch")
+        || (!account_identity && observation.account.binding == "mismatch")
     {
         return false;
     }
     match expected {
-        None | Some("default") => !custom_context,
+        None | Some("default") => {
+            if account_identity && custom_context {
+                observed_context.is_some()
+            } else {
+                !custom_context
+            }
+        }
         Some(reference) if valid_source_reference(reference) => {
             established_reference == Some(reference)
         }

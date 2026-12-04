@@ -416,6 +416,9 @@ pub fn account_attestation(
     if redacted_account.is_empty() || redacted_account.contains('\0') {
         return None;
     }
+    if !remainder::credential_context_launch_bound(&facts.harness, &facts.env_overrides) {
+        return None;
+    }
     let launch_cwd = std::fs::canonicalize(launch_cwd).ok()?;
     let context = remainder::collection_context_id(
         &facts.harness,
@@ -709,7 +712,9 @@ fn fresh_remainder_account(
     allowance: Option<&crate::remainder::AllowancePolicy>,
 ) -> Option<Option<String>> {
     let evidence = inputs.remainder?;
-    if !remainder::credential_paths_absolute(&facts.harness, &facts.env_overrides) {
+    if !remainder::credential_paths_absolute(&facts.harness, &facts.env_overrides)
+        || !remainder::credential_context_launch_bound(&facts.harness, &facts.env_overrides)
+    {
         return None;
     }
     let mut env_keys = facts.env_keys.clone();
