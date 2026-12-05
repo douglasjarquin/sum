@@ -158,6 +158,9 @@ Document structure stays strict, while launch-setting validation is role-local: 
 
 A role entry of `{"auto": true}` instead opts that role into automatic [template routing](../../../docs/routing.md) under a private `routing.json` beside `helpers.json`.
 Fixed `template` and `argv` entries stay pins and are never replaced by policy.
+A fixed entry may carry an operator-approved workspace-trust launch control for the exact approved task checkout when the harness provides one, such as Devin `--respect-workspace-trust false` or Grok `--trust`.
+That control remains part of the immutable argv or template launch digest, never substitutes for the approved permission mode, and never authorizes broad workspace trust.
+When no verified launch-time control exists, use [Work's bounded workspace-trust handoff](../../sum-work/SKILL.md#workspace-trust-at-launch) before first-message delivery.
 When routing is enabled, both named and argv-only fixed entries use the same scoped selector inputs as an automatic entry, including the enrolled `--policy` file: exact `--task-id`, `--project`, `--operation`, trusted `--launch-cwd`, fresh verified same-context Remainder evidence from explicit bounded `--remainder-live` collection for an exact account-bound grant, and every explicitly required `--require-technical-boundary`.
 File-only `--remainder-file` input cannot satisfy an exact account-bound grant even when otherwise fresh and verified or carrying a producer-controlled `sum_route_collection_context` field; it remains valid for ordinary quota/headroom ranking and non-account-bound selection.
 An argv-only fixed entry cannot satisfy an exact account-bound grant that names a template.

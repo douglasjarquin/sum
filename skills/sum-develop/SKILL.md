@@ -50,7 +50,8 @@ Actual HC operations and HC acceptance still require the qualified identity, add
 Grok-native acceptance requires the relevant authenticated Grok environment.
 Record unavailable scenarios as blocked or not run and continue unrelated maintenance.
 Static checks, a merged PR, or a saved report do not prove live native behavior.
-Never fabricate an address, launch a hidden lead, adopt a foreign terminal, restart a shared core, or bypass a permission dialog.
+Never fabricate an address, launch a hidden lead, adopt a foreign terminal, restart a shared core, or bypass an authentication, account, billing, or unrelated permission dialog.
+Workspace trust is not bypassed either; before first-message delivery it may be confirmed only through [Work's bounded approved-checkout procedure](../sum-work/SKILL.md#workspace-trust-at-launch).
 
 Development does not initialize, reset, upgrade, reconfigure, or take over a running installation.
 Merge and deployment/adoption remain separate user-authority decisions.

@@ -198,12 +198,40 @@ Record exact returned addresses; names aid discovery but do not establish owners
 Put the assignment in the launch where supported.
 For template launches read `first_message.sent`.
 
+### Workspace trust at launch
+
+Workspace trust for the exact approved task checkout or worktree is launch readiness, not broader permission elevation.
+An operator-approved HC template or fixed helper `argv` may use a harness launch-time trust control for that exact directory when the harness provides one.
+Use such a control only when the HC launch working directory is the canonical root of the approved checkout/worktree or a directory whose resulting folder-trust grant cannot escape that approved checkout/worktree.
+Devin supports `--respect-workspace-trust false`, and Grok supports `--trust`; a template or fixed `argv` using either control still requires its complete approved permission mode, exact launch digest, and routing approval.
+Codex can avoid its workspace prompt through operator-prepared trusted-project configuration in the exact launch-bound Codex home; Sum must not edit the user's ambient configuration to manufacture that state.
+Claude's print/non-interactive mode skips workspace trust but is not an interactive helper launch, and Sum has no verified general interactive Claude workspace-trust launch flag; do not invent one.
+
+When `first_message.sent` remains false, inspect readiness and output before delivering the brief.
+If `hc read <addr>` shows a dialog, confirm workspace trust only when every condition holds:
+
+1. The screen is strictly a workspace/directory trust prompt, with no authentication, account, billing, update, setup, or unrelated permission-elevation content.
+2. It names the exact canonical approved launch directory, or a spelling independently canonicalized to that same assigned checkout/worktree.
+3. The confirmation means trusting that directory only, not a parent directory, all workspaces, an account, or broader tool permissions.
+4. The prompt is otherwise unambiguous and the terminal is still the same verified helper launch.
+
+When all four conditions hold, use `hc keys <addr> ...` only for the prompt's required navigation and confirmation keys.
+Never use `--force`, paste the brief into the dialog, or type explanatory text into it.
+After confirming, read the terminal again.
+If the prompt remains, another dialog appears, or the screen is ambiguous, stop and treat the launch as unresolved rather than retrying blindly.
+Once the workspace-trust prompt is gone, wait for the same terminal to report `idle` under native HC status/wait semantics; a wait timeout is only a check-in and never permission to send.
+When the terminal is idle, deliver the initial brief once with `hc send --if idle <addr> "<complete brief>"`.
+A lost, refused, or uncertain send remains `uncertain`; reconcile the exact terminal under Resume before any repeat so the brief is neither lost nor duplicated.
+
+Authentication or login prompts, billing/account dialogs, unrelated permission elevations, broad workspace trust, and ambiguous or unrecognized terminal states remain fail-closed.
+Stop and escalate those states to the operator; do not confirm, bypass, or type through them.
+
 ### Recover a failed or exhausted helper launch
 
 Classify only documented evidence into the recovery outcomes in [template routing](../../docs/routing.md#worker-recovery-evaluation).
 Never classify arbitrary terminal prose as a provider quota event.
 Remainder collection failure alone is `unavailable-meter`; it is not native exhaustion, sign-out, or replacement evidence.
-An authentication or trust gate is `auth-or-trust-problem` and returns to the operator rather than bypassing the gate or switching account/profile.
+An authentication prompt or a trust gate outside the bounded approved-workspace confirmation is `auth-or-trust-problem` and returns to the operator rather than bypassing the gate or switching account/profile.
 A launch receipt that verifies both `started: false` and `first_message_sent: false` is confirmed non-start evidence.
 Unknown, started-without-delivery, or contradictory receipt fields remain reconciliation evidence.
 
@@ -273,5 +301,6 @@ Account for every finding against the current candidate before proceeding to Fin
 
 Use `hc send <returned-helper-address> "<answer or steering>"` only for the same verified live helper in `working` or `asking`, or to deliver an unsent first message.
 Read native send help for busy/conditional semantics; do not invent a done condition.
-Never default to force-input, type through a permission/trust/authentication dialog, or automatically accept it.
+Never default to force-input or type through a dialog.
+Use the bounded workspace-trust confirmation above only before first-message delivery; authentication, account, billing, unrelated permission, and unrecognized dialogs remain fail-closed.
 Route uncertainty or interruption through [Resume](../sum-resume/SKILL.md), then use [Finish](../sum-finish/SKILL.md).

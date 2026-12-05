@@ -46,6 +46,7 @@ For a native HC assignment use `hc send <actual-parent-address> "<concise result
 Use the parent from the brief, never your own `HC_TERMINAL_ID`.
 Follow the installed `hc --skill` and command help; automatic done status does not forward your answer.
 If the recipient is uncertain, busy in an incompatible program, or no longer an eligible agent, retain the report and follow [Resume](../sum-resume/SKILL.md) before a deliberate send.
-Never force input through dialogs or blindly retry uncertain sends.
+Never use force-input, answer a non-trust dialog, or blindly retry uncertain sends.
+A workspace-trust prompt before first-message delivery is handled only through [Work's bounded confirmation](../sum-work/SKILL.md#workspace-trust-at-launch).
 A complete report makes the assignment [`reported`](../sum-work/SKILL.md#assignment-lifecycle): wait for the parent to collect it and close this worker.
 A question or blocker leaves it `asking`.
