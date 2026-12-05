@@ -19,15 +19,16 @@ It shows the documented control flow, not an observed live run.
 | Report and review | The builder reports frozen head `H1`, check evidence, and remaining acceptance to the coordinator. The coordinator dispatches independent review on a separate native thread, and the reviewer returns its verdict and findings to that coordinator. | Work, Review, and factory operations |
 | Hold on a finding | A blocking review finding keeps the PR in draft. The coordinator routes the finding to a repair worker and does not reuse the `H1` review as evidence for a changed head. | Review, Finish repair procedure, and factory operations |
 | Correct the head | The repair worker publishes `H2`. The factory treats `H1` as superseded, rechecks affected local and hosted checks for `H2`, and dispatches fresh independent review of `H2`. | Finish candidate lifecycle and factory operations |
-| Green re-review | The fresh reviewer reports no blocking findings for `H2`. The coordinator verifies GitHub's live PR head is still `H2`, verifies that the recorded check results belong to `H2`, marks the PR ready, and reads back the non-draft state. | Factory operations review and promotion |
+| Green re-review | The fresh reviewer reports no blocking findings for `H2`. After every required check has a current passing result for `H2`, the coordinator verifies GitHub's live PR head is still `H2`, verifies that the recorded check results belong to `H2`, marks the PR ready, and reads back the non-draft state. | Factory operations review and promotion |
 | Owner merge | A human or separately authorized process merges the PR. The factory does not merge merely because the PR is ready. | Factory operations merge boundary |
 
 ## Contract walkthrough: duplicate merge event
 
 The factory receives two signals for the same registered PR merge.
 Before either signal has an effect, the pass reads live GitHub state and verifies the exact PR URL, merged state, head SHA, merge commit SHA, linked issue, closing linkage, and board item status.
-The first confirmed merge is accounted under a durable receipt keyed by that registered PR identity and merge commit.
-The second signal maps to the same receipt and causes no second board update, issue accounting, cleanup, or refill.
+The first confirmed merge applies its board, issue-accounting, cleanup, and refill or cap-delay effects idempotently, reads those effects back, and only then records a durable receipt keyed by that registered PR identity and merge commit.
+The second signal causes no second board update, issue accounting, cleanup, or refill only when the live PR and board state still match the effects recorded in that receipt.
+If the first pass was interrupted before the receipt, recovery compares live state with the intended effects and completes missing effects idempotently before writing it.
 If receipt persistence was uncertain, Resume reconciliation inspects the exact prior effects before any repeat.
 
 ## Contract walkthrough: closure without merge
@@ -43,7 +44,7 @@ It neither reopens the PR nor claims a replacement without operator direction.
 A confirmed merge is processed once and its dependent accounting is complete.
 The factory then considers at most one eligible `Ready` card after existing repair and follow-up precedence and the normal ownership, dependency, delivery, and overlap checks.
 If either the global or repository lane cap is full, no card is admitted.
-The delayed refill and its cap reason are recorded in the task note or `last-pass.md`, then reconsidered on a later pass when capacity exists.
+The delayed refill and its cap reason are recorded in the owning task note or another persistent factory record, not only in `last-pass.md`, then reconsidered on a later pass when capacity exists.
 A duplicate merge signal cannot create another refill.
 
 ## Boundary checks

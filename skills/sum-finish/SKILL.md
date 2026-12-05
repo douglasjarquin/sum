@@ -16,7 +16,7 @@ The optional [engineering rubric](../../.agents/skills/verify/references/enginee
 In the native operational workflow, the lead accounts for reports and delivery state; workers perform fixes, substantive review, evidence capture, checks, and CI monitoring.
 If any of that work remains, brief the appropriate worker under [Work](../sum-work/SKILL.md) and return to messages.
 Invoking a finishing or shipping skill does not transfer operational worker work into the lead session or reclassify a maintainer as an operator.
-When delivery belongs to an enrolled factory, apply [the draft PR review gate](../sum-project-factory/references/operations.md#review-and-promotion) for exact PR registration, closing or non-closing linkage, draft checks, ready handoff, and terminal reconciliation; this procedure still owns candidate marks, delivery authority, and cleanup.
+When delivery belongs to an enrolled factory, apply [the draft PR review gate](../sum-project-factory/references/operations.md#review-and-promotion) for exact PR registration, closing or non-closing linkage, draft checks, and ready handoff, plus [terminal events and refill](../sum-project-factory/references/operations.md#terminal-events-and-refill) for terminal reconciliation; this procedure still owns candidate marks, delivery authority, and cleanup.
 
 ## Candidate lifecycle
 

@@ -108,9 +108,9 @@ Before that visible surface, treat a due `pending` row with current-occurrence `
 
 The coordinator reserves capacity for one active assignment at a time per issue.
 Local `sum-route` reservation files coordinate only this workspace/core and user; they are not distributed cross-machine locks or provider-side global caps.
-Build, review, and repair occupy one global lane and one lane in their repository.
+Build, review, repair, and active babysitting or monitoring assignments occupy one global lane and one lane in their repository.
 Both live assignments and unresolved possibly-live dispatch attempts count.
-Waiting solely for hosted CI, a human merge, or a decision uses no lane once the active assignment has been accounted for.
+A passive wait for hosted CI, a human merge, or a decision does not occupy a lane once the active assignment has been accounted for.
 A future deferral likewise uses no lane, and a due deferral creates no dispatch authority.
 Evaluating or surfacing one does not settle an outstanding attempt or change lane accounting; already authorized independent work continues under the existing caps.
 When a cap is lowered below existing use, finish or settle work already holding lanes and admit no work above the new cap.
@@ -237,13 +237,13 @@ Do not promote a draft merely to make a check run.
 If a required check cannot run while the PR is draft, record the exact check, provider, evidence, and concrete blocker and keep the PR in draft while continuing every draft-capable required check.
 The independent review runs on a separate native thread and returns its verdict and findings to the coordinator.
 Record that verdict, report path, and exact reviewed head in the task note before promotion.
-Keep the PR draft while independent review, required checks, or blocking findings remain outstanding.
+Keep the PR draft while independent review, required checks, or blocking findings remain outstanding, including a ready-only required check that cannot run while the PR is draft.
 A push that changes the head supersedes the prior candidate; recheck affected CI and dispatch fresh independent review before relying on the new head.
 
 | Observed result | Factory action |
 | --- | --- |
-| Pre-promotion checks, evidence, or independent review are incomplete, or an explicit hold applies to an early draft | Keep the early PR in draft and record the reason. |
-| The draft passed current independent review and applicable pre-promotion checks, the evidence is published, and any explicit hold is cleared | Re-read GitHub's live PR immediately before promotion, verify that its head still equals the reviewed frozen head and that the recorded check results belong to that head, then mark the PR ready and read back the non-draft state. Record any ready-only required check as pending and keep the issue out of `Done` until it passes. |
+| Pre-promotion checks, evidence, or independent review are incomplete, any required check remains outstanding, or an explicit hold applies to an early draft | Keep the early PR in draft and record the reason. For a ready-only required check that cannot run while the PR is draft, record the exact check, provider, evidence, and concrete blocker; never mark the PR ready merely to start it. |
+| The draft passed current independent review and applicable pre-promotion checks, every required check has a current passing result for the reviewed frozen head, the evidence is published, and any explicit hold is cleared | Re-read GitHub's live PR immediately before promotion, verify that its head still equals the reviewed frozen head and that the recorded check results belong to that head, then mark the PR ready and read back the non-draft state. |
 | A ready PR is a partial delivery | Keep the parent issue open outside `Done` and show its remaining acceptance. |
 | A ready PR completes the issue's acceptance, its current review and merge gates pass, and no explicit hold prevents board completion | Recheck the live PR and issue, confirm board qualification, and move the open issue to `Done`. Read back its status and that it remains open. |
 | A required read is incomplete or GitHub reports an unknown merge state | Record the gap and retry on a later pass. Keep the last confirmed result visible as stale. |
@@ -257,7 +257,8 @@ A GitHub mergeability flag by itself cannot establish passing required checks or
 A pending check is different from a confirmed failed check.
 When a new PR head supersedes prior review evidence, the current candidate has lost the corresponding verified gate.
 For every new head, repeat the affected local checks, independent review and required hosted checks. Update the Pipeline before the issue returns to `Done`.
-A human operator or separately authorized process merges. The factory keeps the linked issue open while its card is in `Done` before merge and performs no merge or issue close itself.
+A human operator or separately authorized process merges.
+The factory keeps the linked issue open while its card is in `Done` before merge and performs no merge or issue close itself.
 For partial delivery, remind the operator to preserve the non-closing intent in the final merge or squash message.
 
 ## Terminal events and refill
@@ -268,14 +269,17 @@ Before acting, read the live PR and verify its exact open/merged/closed state, b
 Tie that read to the registered PR URL and repository so an unrelated or replaced PR cannot consume the receipt.
 
 Process each confirmed merge once.
-Record a durable terminal receipt keyed by the registered PR identity and exact merge commit before performing dependent effects.
-If the receipt already exists, treat a duplicate merge event as already processed and do not repeat board updates, issue accounting, worker cleanup, or refill.
+Apply the dependent board update, issue accounting, worker cleanup, and refill or cap-delay record as idempotent effects keyed by the registered PR identity and exact merge commit.
+Read back those effects before relying on them.
+Only after the applicable effects read back as complete, record a durable terminal receipt keyed by the registered PR identity and exact merge commit, with the effects it covers.
+If the receipt already exists, treat a duplicate merge event as already processed only when the live PR and board state still match the effects recorded in that receipt; otherwise reconcile the mismatch before repeating or skipping any effect.
+If processing is interrupted before the receipt exists, recover by comparing the live PR and board state with the intended effects, complete any missing effects idempotently, and then write the receipt.
 If receipt persistence is uncertain, reconcile the exact prior effects before repeating any of them.
 For a complete delivery, verify the linked issue closure and board status required by the qualified board workflow and recorded closing intent.
 For partial delivery, verify that the linked issue remains open outside `Done` and record the genuine remaining acceptance instead of treating the merge as completion.
 
 After a confirmed merge is accounted, refill at most one eligible `Ready` card when both lane caps permit it, after ready repair or follow-up precedence and the normal pre-claim checks.
-When the global or repository cap prevents admission, record the delayed refill and its reason in the task note or `last-pass.md` and try it on a later pass without exceeding the cap.
+When the global or repository cap prevents admission, record the delayed refill and its reason in the owning task note or another persistent factory record, not only in `last-pass.md`, and try it on a later pass without exceeding the cap.
 For a PR closed without merge, preserve the branch, checkout, reports, review, CI, and closing evidence; reconcile its card outside `Done` and do not open or claim a replacement without direction.
 Preserve reports and checkouts through terminal reconciliation, collect completed one-time workers under [Finish](../../sum-finish/SKILL.md#cleanup), and keep pending receipts and uncertain effects available to [Resume](../../sum-resume/SKILL.md).
 
@@ -295,6 +299,6 @@ Use the existing `Blocked` option when the operator authorized that transition f
 Handle unrelated repositories and PRs only when separately enrolled.
 
 For wake, claim or delivery uncertainty use [Resume](../../sum-resume/SKILL.md) against actual observations.
-Save `last-pass.md` beside the profile as a concise pass index: completion time, lane accounting, action summary, PR dispositions with blockers and next actions, terminal receipts or delayed refills, and direct pointers to the owning task notes.
+Save `last-pass.md` beside the profile as a concise pass index: completion time, lane accounting, action summary, PR dispositions with blockers and next actions, and direct pointers to the owning task notes, terminal receipts, and delayed refill records.
 Keep per-issue history, attempt detail, and evidence in those task notes and reports rather than expanding `last-pass.md` into a second task ledger.
 For an operator catch-up or status request, consume that index through [Resume's catch-up and status mode](../../sum-resume/SKILL.md#catch-up-and-status), distinguish its recorded completion time from freshly refreshed sources, leave task-note bytes and `Presentation state` unchanged, and disclose any board, PR, lane, or task-note coverage that was not inspected.

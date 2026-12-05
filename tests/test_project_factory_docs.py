@@ -6,6 +6,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 OPERATIONS = ROOT / "skills/sum-project-factory/references/operations.md"
 WALKTHROUGH = ROOT / "docs/verification/issue-378.md"
+VERIFICATION = ROOT / "docs/verification/project-factory.md"
 
 
 class ProjectFactoryDocsTest(unittest.TestCase):
@@ -13,6 +14,7 @@ class ProjectFactoryDocsTest(unittest.TestCase):
     def setUpClass(cls):
         cls.operations = OPERATIONS.read_text()
         cls.walkthrough = WALKTHROUGH.read_text()
+        cls.verification = VERIFICATION.read_text()
         cls.factory_skill = (ROOT / "skills/sum-project-factory/SKILL.md").read_text()
 
     def test_enrollment_and_claim_contract_is_documented(self):
@@ -61,13 +63,52 @@ class ProjectFactoryDocsTest(unittest.TestCase):
             "exact check, provider, evidence, and concrete blocker",
             "separate native thread and returns its verdict and findings to the coordinator",
             "Record that verdict, report path, and exact reviewed head in the task note before promotion",
-            "Keep the PR draft while independent review, required checks, or blocking findings remain outstanding",
+            "Keep the PR draft while independent review, required checks, or blocking findings remain outstanding, including a ready-only required check that cannot run while the PR is draft",
             "recheck affected CI and dispatch fresh independent review",
             "head still equals the reviewed frozen head",
             "read back the non-draft state",
         ):
             self.assertIn(phrase, self.operations)
         self.assertIn("A human operator or separately authorized process merges.", self.operations)
+
+        hold_row = next(
+            (line for line in self.operations.splitlines() if line.startswith("| Pre-promotion checks")),
+            "",
+        )
+        self.assertIn("any required check remains outstanding", hold_row)
+        self.assertIn("record the exact check, provider, evidence, and concrete blocker", hold_row)
+        self.assertIn("never mark the PR ready merely to start it", hold_row)
+
+        promotion_rows = []
+        for line in self.operations.splitlines():
+            action = line.split("|")[-2] if line.startswith("|") else line
+            action_without_negation = action.replace("never mark the PR ready merely to start it", "")
+            if "mark the PR ready" in action_without_negation:
+                promotion_rows.append(line)
+        self.assertTrue(promotion_rows)
+        for row in promotion_rows:
+            self.assertIn("every required check has a current passing result for the reviewed frozen head", row)
+            self.assertNotIn("pending", row)
+            self.assertNotIn("ready-only required check", row)
+
+    def test_ready_only_required_check_never_authorizes_promotion(self):
+        row = next(
+            (line for line in self.verification.splitlines() if line.startswith("| Review and delivery |")),
+            "",
+        )
+        self.assertIn("ready-only required check that cannot run while the PR is draft", row)
+        self.assertIn("does not cause promotion", row)
+        self.assertNotIn("Ready-only required CI starts", row)
+
+    def test_durable_lane_occupancy_includes_active_monitoring(self):
+        self.assertIn(
+            "Build, review, repair, and active babysitting or monitoring assignments occupy one global lane and one lane in their repository.",
+            self.operations,
+        )
+        self.assertIn(
+            "A passive wait for hosted CI, a human merge, or a decision does not occupy a lane",
+            self.operations,
+        )
 
     def test_terminal_events_and_refill_are_documented(self):
         for phrase in (
@@ -84,16 +125,40 @@ class ProjectFactoryDocsTest(unittest.TestCase):
         ):
             self.assertIn(phrase, self.operations)
 
+        lines = self.operations.splitlines()
+        receipt_line = next((line for line in lines if "durable terminal receipt" in line), "")
+        self.assertTrue(receipt_line.startswith("Only after the applicable effects read back as complete"))
+        self.assertIn("with the effects it covers", receipt_line)
+
+        duplicate_line = next((line for line in lines if "duplicate merge event" in line), "")
+        self.assertTrue(duplicate_line.startswith("If the receipt already exists"))
+        self.assertIn(
+            "only when the live PR and board state still match the effects recorded in that receipt",
+            duplicate_line,
+        )
+        self.assertIn(
+            "complete any missing effects idempotently, and then write the receipt",
+            self.operations,
+        )
+
+        cap_delay_line = next((line for line in lines if "cap prevents admission" in line), "")
+        self.assertIn("owning task note or another persistent factory record", cap_delay_line)
+        self.assertIn("not only in `last-pass.md`", cap_delay_line)
+
     def test_native_procedures_link_the_factory_contract(self):
         expectations = {
-            "sum-work": "../sum-project-factory/references/operations.md",
-            "sum-review": "../sum-project-factory/references/operations.md#review-and-promotion",
-            "sum-finish": "../sum-project-factory/references/operations.md#review-and-promotion",
-            "sum-resume": "../sum-project-factory/references/operations.md#terminal-events-and-refill",
+            "sum-work": ("../sum-project-factory/references/operations.md",),
+            "sum-review": ("../sum-project-factory/references/operations.md#review-and-promotion",),
+            "sum-finish": (
+                "../sum-project-factory/references/operations.md#review-and-promotion",
+                "../sum-project-factory/references/operations.md#terminal-events-and-refill",
+            ),
+            "sum-resume": ("../sum-project-factory/references/operations.md#terminal-events-and-refill",),
         }
-        for skill, target in expectations.items():
+        for skill, targets in expectations.items():
             text = (ROOT / "skills" / skill / "SKILL.md").read_text()
-            self.assertIn(target, text, skill)
+            for target in targets:
+                self.assertIn(target, text, skill)
 
     def test_issue_378_walkthroughs_cover_the_required_scenarios(self):
         for heading in (
@@ -110,7 +175,7 @@ class ProjectFactoryDocsTest(unittest.TestCase):
             "replacement head",
             "green re-review",
             "human or separately authorized process merges",
-            "same receipt and causes no second",
+            "only when the live PR and board state still match",
             "preserves the branch, checkout, reports",
             "no card is admitted",
             "do not prove live factory behavior",
