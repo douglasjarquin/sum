@@ -17,7 +17,8 @@ Sum adds no core launcher, supervisor, hidden lead, or bridge.
 An old Herdr TUI pane such as `wJ5:p5` is not an HC terminal address such as `t10`.
 A foreign PTY cannot be imported by inventing HC environment variables or mapping a remembered coordinator.
 If the supported native lead or status integration is missing, report that prerequisite and use the supported launch path.
-Do not restart the user's shared core or type through trust/authentication/permission dialogs.
+Do not restart the user's shared core or type through authentication, account, billing, unrelated permission, or unrecognized dialogs.
+A workspace/directory trust prompt for the exact approved task checkout may be confirmed before first-message delivery only through [Work's bounded procedure](../skills/sum-work/SKILL.md#workspace-trust-at-launch).
 
 ## Inspected combination and limits
 

@@ -31,7 +31,8 @@ The owner approved the following tradeoff instead of modifying upstream HC.
 If the observed Done recipient becomes working before input, Codex queues the Tab submission for its next turn.
 This does not provide an atomic Done guard.
 Qualification must establish the effective command and keymap; unqualified harnesses cannot use this path.
-It must not accept trust dialogs, change models or permissions, or rewrite global keymaps to obtain readiness.
+It must not change models or permissions or rewrite global keymaps to obtain readiness.
+It may confirm only a workspace/directory trust prompt for the exact approved launch directory under Work's deterministic handoff; authentication, account, billing, unrelated permission, broad trust, and unrecognized states remain fail-closed.
 
 Actual Codex 0.166.0 and unmodified published HC 0.1.14 passed isolated tests for a Done follow-up and an ordered submission queued during a FIFO-held working turn.
 The busy queue produced both expected application responses in order while HC counted one continuous working episode.

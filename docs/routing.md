@@ -281,6 +281,7 @@ Never reconstruct or widen it from a model name.
 `operations` optionally names the standing operation scope; a restricted candidate has `missing_evidence` when the request omits `--operation` and is ineligible for an unlisted operation.
 
 Permission evidence is one of three honest states.
+Workspace-trust launch controls are serialized with the launch's permission facts for approval, but they do not by themselves evidence a permission posture.
 `requested` means the launch argv or explicit `-c` overrides request the complete posture.
 `observed` means supported inspection in the same launch context read the effective inherited Codex settings, and the approval binds that configuration digest.
 `unknown` means that evidence is missing, unreadable, invalid, incomplete, or outside a supported inspection mechanism; unknown evidence is never observational proof of enforcement.
@@ -368,6 +369,10 @@ Harness identity is checked from both the operator's launch basename and the can
 The interactive argv grammar is a conservative recognized-option allowlist with checked arity.
 Positional prompts and subcommands, literals after an explicit `--`, help/version flags, print or single-turn forms, missing option values, unsupported permission values, and unknown options all make the launch malformed with a fixed redacted diagnostic rather than being ignored.
 The permission scanner serializes only canonical recognized modes across that validated argv.
+Devin's optional-value `--respect-workspace-trust` launch control is recognized with an explicit `true` or `false` value, while a bare occurrence serializes as `respect-workspace-trust=true`.
+Grok's bare `--trust` launch control is recognized and serializes as `trust`.
+The useful approved-checkout forms are Devin `--respect-workspace-trust false` and Grok `--trust`; neither implies or replaces any permission mode, and the exact launch digest and approval bind them like every other operative argument.
+No general interactive Claude or Codex workspace-trust flag is currently verified; unknown trust options remain malformed rather than being guessed.
 
 ## Allowance evidence and capacity facts
 
@@ -515,7 +520,7 @@ The typed outcomes are:
 | `definitive-pre-launch-failure` | Native launch evidence proves the worker never started, with no partial work or first message |
 | `confirmed-native-quota-refusal` | Documented native/provider evidence refused the specific route for quota after dispatch |
 | `unavailable-meter` | A meter cannot be read and is neither quota nor authentication evidence |
-| `auth-or-trust-problem` | Authentication or a trust gate requires operator resolution |
+| `auth-or-trust-problem` | Authentication, or a trust gate outside the bounded approved-workspace confirmation, requires operator resolution |
 | `ambiguous-launch` | Launch, reservation, or first-message state is uncertain and must be reconciled |
 | `settled-worker-failure` | The worker ran and is confirmed settled with no remaining writer |
 

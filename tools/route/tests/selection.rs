@@ -2382,10 +2382,24 @@ fn complete_permission_postures_are_automatically_selected() {
             true,
         ),
         (
+            "grok-always-approve-trust-complete",
+            "grok",
+            "'--always-approve' '--trust'",
+            "always-approve,trust",
+            true,
+        ),
+        (
             "devin-permission-mode-complete",
             "devin",
             "'--permission-mode' 'dangerous'",
             "permission-mode=dangerous",
+            true,
+        ),
+        (
+            "devin-permission-mode-trust-complete",
+            "devin",
+            "'--permission-mode' 'dangerous' '--respect-workspace-trust' 'false'",
+            "permission-mode=dangerous,respect-workspace-trust=false",
             true,
         ),
         (

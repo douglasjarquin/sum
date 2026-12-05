@@ -65,8 +65,9 @@ Keep issue 335 open until the selected authenticated harness combination and act
 Use a unique named lab HC session and private XDG roots, preserving the user's default/live core.
 Start the selected coordinator, dispatch two approved workers in isolated worktrees, and launch a separately addressed reviewer for the exact candidate.
 Exercise init, a saved question, one recorded answer, its application receipt, report, independent verification and review.
-Do not answer trust/auth dialogs automatically.
-Inspect an unready launch from an ordinary shell, resolve its dialog as the human, then run only the exact recorded legal recovery action.
+Do not answer authentication, account, billing, unrelated permission, or unrecognized dialogs automatically.
+Before first-message delivery, handle a strict workspace/directory trust prompt for the exact approved checkout only through [the bounded workspace-trust procedure](../../skills/sum-work/SKILL.md#workspace-trust-at-launch).
+Inspect an unready launch from an ordinary shell; when its dialog is outside that bounded workspace-trust handoff, resolve it as the human operator, then run only the exact recorded legal recovery action.
 In the associated desktop, verify the coordinator root, each worker/reviewer, peek, Keep-as-tab, window close/reopen and pane closure.
 Confirm ordinary promotion retains the same original receipt/process, and actual shell recovery fails old authority.
 Perform an explicitly authorized compatible HC-to-HC release A to B update and compatible rollback with pending work; retain exact helper identities, observer handoff and stable project paths.

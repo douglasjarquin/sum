@@ -9,6 +9,9 @@ execution: code
 
 # Explicit authorization for worker permission overrides - Plan
 
+> Historical record for issue #294.
+> Its unqualified "no automatic trust acceptance" boundary is superseded for exact approved task checkouts by issue #423's bounded workspace-trust contract; authentication, billing, unrelated permission, broad trust, and unrecognized dialogs remain fail-closed.
+
 ## Goal Capsule
 
 - **Objective:** Choosing a harness for a sum worker or reviewer never changes that harness's permission or trust behavior by itself. A permission or trust override reaches a launch only when the person authorized it for that launch, and every record and confirmation says which override was requested, where it came from, and that it is not runtime-verified.

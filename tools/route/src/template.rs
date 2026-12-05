@@ -69,7 +69,7 @@ pub struct LaunchFacts {
     /// state and is never serialized into decisions.
     #[serde(skip)]
     pub command_argv: Vec<String>,
-    /// Canonical permission flags requested by the argv, or `inherited` when none are present.
+    /// Canonical permission and workspace-trust flags requested by the argv, or `inherited` when none are present.
     pub permission: String,
     /// Canonical effective permission settings after supported inherited-settings inspection.
     /// For fully explicit launches this is the same as `permission`.
@@ -813,12 +813,15 @@ fn identify_harness(launch_name: &str, canonical_path: Option<&Path>) -> Result<
 enum OptionWidth {
     Switch,
     Valued,
+    OptionalValued,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OptionEffect {
     Benign,
     PermissionValue(&'static str),
+    WorkspaceTrustOptionalValue(&'static str),
+    WorkspaceTrustSwitch,
     PermissionSwitch,
     OpaquePermission(&'static str),
     CodexConfig,
@@ -840,6 +843,13 @@ const fn valued(effect: OptionEffect) -> OptionRule {
 const fn switch(effect: OptionEffect) -> OptionRule {
     OptionRule {
         width: OptionWidth::Switch,
+        effect,
+    }
+}
+
+const fn optional_valued(effect: OptionEffect) -> OptionRule {
+    OptionRule {
+        width: OptionWidth::OptionalValued,
         effect,
     }
 }
@@ -870,7 +880,11 @@ fn option_rule(harness: &str, name: &str) -> Option<OptionRule> {
         ("claude", "--dangerously-skip-permissions")
         | ("claude", "--allow-dangerously-skip-permissions") => Some(switch(PS)),
         ("grok", "--always-approve") => Some(switch(PS)),
+        ("grok", "--trust") => Some(switch(OptionEffect::WorkspaceTrustSwitch)),
         ("devin", "--sandbox") => Some(switch(PS)),
+        ("devin", "--respect-workspace-trust") => Some(optional_valued(
+            OptionEffect::WorkspaceTrustOptionalValue("respect-workspace-trust"),
+        )),
         _ => None,
     }
 }
@@ -899,6 +913,7 @@ fn canonical_mode(harness: &str, kind: &str, raw: &str) -> Option<String> {
             value,
             "normal" | "accept-edits" | "smart" | "dangerous" | "autonomous"
         ),
+        ("devin", "respect-workspace-trust") => matches!(value, "true" | "false"),
         ("codex", "sandbox") => matches!(
             value,
             "read-only" | "workspace-write" | "danger-full-access"
@@ -1151,6 +1166,7 @@ fn option_identity(name: &str) -> String {
 
 struct InteractiveArgs {
     permission: String,
+    permission_evidence_present: bool,
     no_daemon: bool,
     credential_profile: Option<String>,
     workspace_roots_unresolved: bool,
@@ -1181,7 +1197,7 @@ fn inspect_permission_evidence(
     if harness != "codex" {
         return PermissionEvidence {
             effective: parsed.permission.clone(),
-            posture: if parsed.permission == "inherited" {
+            posture: if parsed.permission == "inherited" || !parsed.permission_evidence_present {
                 PermissionPosture::Unknown
             } else {
                 PermissionPosture::Requested
@@ -1423,6 +1439,7 @@ fn interactive_args_with_cwd(
     let mut grok_permission_mode = None;
     let mut devin_sandbox = false;
     let mut devin_permission_mode = None;
+    let mut permission_evidence_present = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1451,33 +1468,55 @@ fn interactive_args_with_cwd(
             return Err("unrecognized harness option".into());
         };
         let mut consumed = 1;
-        let value = if rule.width == OptionWidth::Valued {
-            let value = match inline {
-                Some(value) if !value.is_empty() => value,
-                Some(_) => return Err("missing option value".into()),
-                None => {
-                    let Some(value) = args.get(i + 1) else {
-                        return Err("missing option value".into());
-                    };
-                    if value.starts_with('-') {
-                        return Err("missing option value".into());
+        let value = match rule.width {
+            OptionWidth::Valued => {
+                let value = match inline {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => return Err("missing option value".into()),
+                    None => {
+                        let Some(value) = args.get(i + 1) else {
+                            return Err("missing option value".into());
+                        };
+                        if value.starts_with('-') {
+                            return Err("missing option value".into());
+                        }
+                        consumed = 2;
+                        value.clone()
                     }
-                    consumed = 2;
-                    value.clone()
-                }
-            };
-            Some(value)
-        } else {
-            if inline.is_some() {
-                return Err("unrecognized harness option".into());
+                };
+                Some(value)
             }
-            None
+            OptionWidth::OptionalValued => match inline {
+                Some(value) if !value.is_empty() => Some(value),
+                Some(_) => return Err("missing option value".into()),
+                None => match args.get(i + 1) {
+                    Some(value) if !value.starts_with('-') => {
+                        consumed = 2;
+                        Some(value.clone())
+                    }
+                    _ => None,
+                },
+            },
+            OptionWidth::Switch => {
+                if inline.is_some() {
+                    return Err("unrecognized harness option".into());
+                }
+                None
+            }
         };
         if rule.effect != OptionEffect::CodexConfig && !seen_options.insert(option_identity(name)) {
             return Err("duplicate harness option".into());
         }
         match (rule.effect, value) {
+            (OptionEffect::WorkspaceTrustOptionalValue(kind), value) => {
+                let value = value.as_deref().unwrap_or("true");
+                found.push(
+                    canonical_mode(harness, kind, value)
+                        .ok_or("unsupported workspace-trust value")?,
+                );
+            }
             (OptionEffect::PermissionValue(kind), Some(value)) => {
+                permission_evidence_present = true;
                 found.push(
                     canonical_mode(harness, kind, &value).ok_or("unsupported permission mode")?,
                 );
@@ -1490,7 +1529,11 @@ fn interactive_args_with_cwd(
                     _ => {}
                 }
             }
+            (OptionEffect::WorkspaceTrustSwitch, _) => {
+                found.push(option_identity(name).trim_start_matches('-').to_string());
+            }
             (OptionEffect::PermissionSwitch, _) => {
+                permission_evidence_present = true;
                 let identity = option_identity(name);
                 let identity_key = identity.trim_start_matches('-');
                 match (harness, identity_key) {
@@ -1506,6 +1549,7 @@ fn interactive_args_with_cwd(
                 found.push(identity_key.to_string());
             }
             (OptionEffect::OpaquePermission(label), value) => {
+                permission_evidence_present = true;
                 if harness == "codex" && label == "profile" {
                     credential_profile = value;
                 }
@@ -1529,6 +1573,7 @@ fn interactive_args_with_cwd(
                     return Err("duplicate harness option".into());
                 }
                 if let Some(value) = override_value.permission {
+                    permission_evidence_present = true;
                     found.push(value);
                 }
             }
@@ -1626,6 +1671,7 @@ fn interactive_args_with_cwd(
     found.sort();
     found.dedup();
     Ok(InteractiveArgs {
+        permission_evidence_present,
         permission: if found.is_empty() {
             "inherited".into()
         } else {
@@ -1661,7 +1707,7 @@ fn resolve_workspace_root(raw: &str, launch_cwd: Option<&Path>) -> Option<String
         .then(|| normalized.to_string_lossy().into_owned())
 }
 
-/// Canonical, sorted permission-affecting flags; `inherited` when the argv sets none.
+/// Canonical, sorted permission-affecting and workspace-trust flags; `inherited` when the argv sets none.
 /// The whole argv must be a recognized interactive form; unsupported options,
 /// positional arguments, and literal tokens after `--` fail closed with fixed
 /// diagnostics that never copy argument values.
@@ -2120,6 +2166,70 @@ mod tests {
             .unwrap(),
             "permission-mode=autonomous,sandbox"
         );
+        assert_eq!(
+            permission_profile(
+                "devin",
+                &args(&[
+                    "--permission-mode",
+                    "dangerous",
+                    "--respect-workspace-trust",
+                    "false",
+                ])
+            )
+            .unwrap(),
+            "permission-mode=dangerous,respect-workspace-trust=false"
+        );
+        assert_eq!(
+            permission_profile("devin", &args(&["--respect-workspace-trust=false"])).unwrap(),
+            "respect-workspace-trust=false"
+        );
+        assert_eq!(
+            permission_profile("devin", &args(&["--respect-workspace-trust"])).unwrap(),
+            "respect-workspace-trust=true"
+        );
+        assert_eq!(
+            permission_profile("devin", &args(&["--respect-workspace-trust", "sometimes"])),
+            Err("unsupported workspace-trust value".into())
+        );
+        assert_eq!(
+            permission_profile("grok", &args(&["--trust"])).unwrap(),
+            "trust"
+        );
+        assert_eq!(
+            permission_profile("grok", &args(&["--trust=true"])),
+            Err("unrecognized harness option".into())
+        );
+    }
+
+    #[test]
+    fn devin_workspace_trust_alone_is_not_permission_posture_evidence() {
+        let (_root, devin) = fake_program("devin");
+        let trust_only = tpl(
+            &format!("'{devin}' '--respect-workspace-trust' 'false'"),
+            "",
+            "",
+        );
+        let facts = inspect(&trust_only).unwrap();
+        assert_eq!(facts.permission, "respect-workspace-trust=false");
+        assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
+
+        let complete = tpl(
+            &format!("'{devin}' '--permission-mode' 'dangerous' '--respect-workspace-trust=false'"),
+            "",
+            "",
+        );
+        let facts = inspect(&complete).unwrap();
+        assert_eq!(
+            facts.permission,
+            "permission-mode=dangerous,respect-workspace-trust=false"
+        );
+        assert_eq!(facts.permission_posture, PermissionPosture::Requested);
+
+        let (_root, grok) = fake_program("grok");
+        let grok_trust_only = tpl(&format!("'{grok}' '--trust'"), "", "");
+        let facts = inspect(&grok_trust_only).unwrap();
+        assert_eq!(facts.permission, "trust");
+        assert_eq!(facts.permission_posture, PermissionPosture::Unknown);
     }
 
     #[test]

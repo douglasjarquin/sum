@@ -135,6 +135,7 @@ Reconcile what actually exists before launching or sending anything:
   Reconcile the actual reservation files, terminal, report, and remote effects before capacity accounting or retry.
 - A message wake may precede actual incoming input; wait for the input rather than scraping it from the wait result.
 - A timeout, busy/blocked status, or returned shell is not success or a reason to force input through a dialog.
+  Before first-message delivery, workspace trust may be confirmed only through [Work's bounded procedure](../sum-work/SKILL.md#workspace-trust-at-launch).
 
 ### Failed or exhausted helper handoff
 
@@ -163,7 +164,7 @@ Record why the route changed and exactly which remaining work was assigned.
 
 `unavailable-meter` and `auth-or-trust-problem` do not justify replacement by themselves.
 A meter outage is missing evidence, not exhaustion or sign-out.
-An authentication/trust problem returns to the operator without bypassing the gate.
+An authentication problem or a trust gate outside the bounded approved-workspace confirmation returns to the operator without bypassing the gate.
 In the observational catch-up view, present the selected route, latest supported state, unresolved handoff, and blockers as ordinary task evidence; the view itself performs no recovery mutation.
 
 If the parent/report destination no longer hosts the intended active eligible agent, keep the report and deliberately reestablish the recipient before sending.
