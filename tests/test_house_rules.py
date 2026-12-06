@@ -4,6 +4,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOUSE_RULES = "compound-packs/house-rules/development.md"
+GRANDFATHERED_MJS = frozenset({
+    "tools/verify/skills/evidence/scripts/evidence_browser.mjs",
+    "web/astro.config.mjs",
+    "web/src/lib/links.mjs",
+    "web/src/lib/site-path.mjs",
+    "web/test/site-path.test.mjs",
+})
+MJS_SKIP_DIRS = {".git", "node_modules", ".artifacts"}
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 MARKDOWN_LINK = re.compile(
     r"(?<!!)(?<!\\)(?:\\\\)*\[(?:\\.|[^\]\n])*?(?<!\\)(?:\\\\)*\]"
@@ -85,6 +93,20 @@ ONE_OFF_SCRIPT_LINE = "Do not create one-off scripts."
 TYPESCRIPT_LINE = "Use TypeScript for new code you would otherwise write in JavaScript, including scripts, tests, and tooling."
 TYPESCRIPT_TOOLING_LINE = "Use the repository's supported TypeScript runtime and type-checking workflow."
 MIGRATION_LINE = "Existing `.mjs` files do not need proactive migration."
+
+
+def handwritten_mjs_files():
+    found = set()
+    for path in ROOT.rglob("*.mjs"):
+        relative = path.relative_to(ROOT)
+        if any(part in MJS_SKIP_DIRS for part in relative.parts):
+            continue
+        if path.is_symlink():
+            continue
+        if any((ROOT.joinpath(*relative.parts[:index])).is_symlink() for index in range(1, len(relative.parts))):
+            continue
+        found.add(relative.as_posix())
+    return found
 
 
 def strip_fenced_code_blocks(text):
@@ -414,6 +436,21 @@ class HouseRulesTest(unittest.TestCase):
         self.assertTrue(has_typescript_default(text))
         self.assertTrue(has_handwritten_mjs_prohibition(text))
         self.assertTrue(has_typescript_tooling_support(text))
+
+    def test_handwritten_mjs_files_stay_at_the_grandfathered_set(self):
+        found = handwritten_mjs_files()
+        extra = sorted(found - GRANDFATHERED_MJS)
+        missing = sorted(GRANDFATHERED_MJS - found)
+        self.assertEqual(
+            extra,
+            [],
+            "new hand-written .mjs files are not allowed; use TypeScript: " + ", ".join(extra),
+        )
+        self.assertEqual(
+            missing,
+            [],
+            "a grandfathered .mjs path disappeared; update GRANDFATHERED_MJS in the same change after migrating it to TypeScript: " + ", ".join(missing),
+        )
 
     def test_policy_predicates_reject_reversed_requirements(self):
         reversed_mise = replace_required(
