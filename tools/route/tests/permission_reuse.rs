@@ -1,11 +1,13 @@
 //! Exact profile/task-authority reuse, inherited permission evidence, and technical boundaries.
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use sum_route::digest;
@@ -14,25 +16,17 @@ use sum_route::remainder::EvidenceSet;
 use sum_route::select::{self, AuthorizationSource, Eligibility, Inputs, Outcome, Request, Source};
 use sum_route::template::{self, PermissionPosture};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
 struct Lab {
     root: PathBuf,
 }
 
 impl Lab {
     fn new() -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "permission-reuse-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = common::canonical_fixture_root("permission-reuse");
         fs::create_dir_all(root.join("templates")).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("cwd")).unwrap();
         fs::create_dir_all(root.join("empty-codex-home")).unwrap();
-        let root = fs::canonicalize(&root).unwrap();
         let lab = Lab { root };
         for program in ["devin", "grok", "codex"] {
             let path = lab.root.join("bin").join(program);

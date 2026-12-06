@@ -1,18 +1,18 @@
 //! Policy behavior against synthetic HC templates and fake executables.
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sum_route::digest;
 use sum_route::policy::{self, Facts, Policy};
 use sum_route::select::{self, Decision, Inputs, Outcome, Request, Source};
 use sum_route::template;
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// A disposable machine: HC template directory plus fake agent programs.
 struct Lab {
@@ -21,15 +21,9 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "lab-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = common::canonical_fixture_root("lab");
         fs::create_dir_all(root.join("templates")).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
-        let root = fs::canonicalize(&root).unwrap();
         let lab = Lab { root };
         for program in ["devin", "grok", "codex", "claude"] {
             lab.program(program);

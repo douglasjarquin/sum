@@ -1,15 +1,15 @@
 //! CLI regressions for Remainder provenance, applicability, and admission handoff.
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sum_route::template;
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 const REFERENCE: &str = "sbv1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct Lab {
@@ -20,14 +20,7 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "remainder-repair-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let root = fs::canonicalize(&root).unwrap();
+        let root = common::canonical_fixture_root("remainder-repair");
         fs::create_dir_all(root.join("templates")).unwrap();
         for provider in ["grok", "devin"] {
             let program = root.join(provider);

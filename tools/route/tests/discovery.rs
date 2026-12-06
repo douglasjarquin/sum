@@ -1,5 +1,8 @@
 //! Controlled discovery and compatibility probes for the optional CLI.
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -88,12 +91,7 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "discovery-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = common::canonical_fixture_root("discovery");
         let checkout = root.join("sum-checkout");
         let route = checkout.join("tools/route");
         fs::create_dir_all(&route).unwrap();
@@ -122,7 +120,6 @@ impl Lab {
         fs::create_dir_all(artifact.parent().unwrap()).unwrap();
         let policy = root.join("routing.json");
         fs::write(&policy, "{}\n").unwrap();
-        let root = fs::canonicalize(root).unwrap();
         Self {
             checkout: fs::canonicalize(checkout).unwrap(),
             route: fs::canonicalize(route).unwrap(),
@@ -756,8 +753,7 @@ fn ambient_git_repository_environment_never_selects_or_hides_the_target_worktree
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
     let _ = fs::remove_dir_all(&plain);
-    fs::create_dir_all(&plain).unwrap();
-    let plain = fs::canonicalize(&plain).unwrap();
+    let plain = common::canonicalize_directory(&plain);
     let git_dir = lab.target.join(".git");
     let output = lab.discover_output_with_env(
         &["--target", plain.to_str().unwrap()],
