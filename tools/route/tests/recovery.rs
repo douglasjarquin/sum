@@ -1,5 +1,8 @@
 //! Recovery policy transitions against frozen structured evidence.
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -525,11 +528,7 @@ fn missing_route_eligibility_attestation_is_invalid_and_multiple_waits_use_lates
 }
 
 fn lab_file(contents: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "recovery-{}-{}.json",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
+    let path = common::canonical_fixture_root("recovery").join("input.json");
     fs::write(&path, contents).unwrap();
     path
 }
@@ -716,15 +715,9 @@ struct SelectorLab {
 
 impl SelectorLab {
     fn new() -> Self {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "recovery-selector-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = common::canonical_fixture_root("recovery-selector");
         fs::create_dir_all(root.join("templates")).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
-        let root = fs::canonicalize(root).unwrap();
         let devin = root.join("bin/devin");
         fs::write(&devin, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&devin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1245,11 +1238,7 @@ fn public_recovery_without_coordination_store_never_allows_reserved_release() {
 
 #[test]
 fn reserved_release_requires_complete_identity_assertions() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "release-identity-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
+    let root = common::canonical_fixture_root("release-identity");
     let coordination = root.join("coordination");
     fs::create_dir_all(&coordination).unwrap();
     fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();

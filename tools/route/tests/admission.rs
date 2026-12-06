@@ -1,10 +1,10 @@
+#[path = "common/mod.rs"]
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn git_command() -> Command {
     let mut command = Command::new("git");
@@ -70,11 +70,7 @@ fn git_repo(path: &Path, commit: bool) {
 }
 
 fn lab() -> (PathBuf, PathBuf) {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "admission-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
+    let root = common::canonical_fixture_root("admission");
     let coordination = root.join("coordination");
     fs::create_dir_all(&coordination).unwrap();
     fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();

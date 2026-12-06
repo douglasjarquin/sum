@@ -1,3 +1,6 @@
+#[path = "common/mod.rs"]
+mod common;
+
 use sum_route::remainder::{AllowancePolicy, AllowanceStatus, AllowanceValue, EvidenceSet};
 
 fn fixture(name: &str) -> EvidenceSet {
@@ -315,10 +318,7 @@ fn malformed_timestamp_bytes_are_rejected_without_panicking() {
 #[test]
 fn exit_130_envelope_preserves_cancellation_and_unrelated_exit2_never_falls_back() {
     use std::os::unix::fs::PermissionsExt;
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("remainder-invoke-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::canonical_fixture_root("remainder-invoke");
     let cancel = root.join("cancel-remainder");
     let envelope = serde_json::json!({
         "schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],
