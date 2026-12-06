@@ -1,5 +1,5 @@
 import type { E2EConfig } from "e2e";
-import astroConfig from "./astro.config.mjs";
+import astroConfig from "./astro.config.ts";
 import { webEngine } from "./tests/web-engine.ts";
 
 export default {
