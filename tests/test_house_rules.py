@@ -6,7 +6,6 @@ ROOT = Path(__file__).resolve().parents[1]
 HOUSE_RULES = "compound-packs/house-rules/development.md"
 GRANDFATHERED_MJS = frozenset({
     "tools/verify/skills/evidence/scripts/evidence_browser.mjs",
-    "web/astro.config.mjs",
     "web/src/lib/links.mjs",
     "web/src/lib/site-path.mjs",
     "web/test/site-path.test.mjs",
