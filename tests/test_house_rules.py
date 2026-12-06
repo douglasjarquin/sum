@@ -431,6 +431,19 @@ class HouseRulesTest(unittest.TestCase):
         self.assertTrue(has_one_off_script_prohibition(text))
         self.assertTrue(has_reusable_implementation_guidance(text))
 
+    def test_repository_commands_live_under_mise_tasks(self):
+        scripts = ROOT / "scripts"
+        self.assertFalse(
+            scripts.exists(),
+            "repository command entry points belong in mise-tasks/, not scripts/",
+        )
+        for name in ("build-sum-verify-release", "fixture-git-env"):
+            task = ROOT / "mise-tasks" / name
+            self.assertTrue(
+                task.is_file(),
+                f"missing mise file task {task.relative_to(ROOT)}; do not recreate scripts/",
+            )
+
     def test_typescript_is_the_javascript_family_default(self):
         text = (ROOT / HOUSE_RULES).read_text()
         self.assertTrue(has_typescript_default(text))
