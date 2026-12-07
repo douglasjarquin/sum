@@ -47,36 +47,14 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	tx, err := db.Begin()
-	if err != nil {
+	if err = migrate(db, initialSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
-	defer tx.Rollback()
-	var version int
-	if err = tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
-		tx.Rollback()
-		db.Close()
-		return nil, err
-	}
-	if version > 1 {
-		tx.Rollback()
-		db.Close()
-		return nil, fmt.Errorf("unsupported database version %d", version)
-	}
-	if version == 0 {
-		var existing int
-		if err = tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).Scan(&existing); err != nil {
-			tx.Rollback()
-			db.Close()
-			return nil, err
-		}
-		if existing != 0 {
-			tx.Rollback()
-			db.Close()
-			return nil, errors.New("unrecognized nonempty database")
-		}
-		_, err = tx.Exec(`CREATE TABLE spaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+	return &Store{db: db}, nil
+}
+
+const initialSchema = `CREATE TABLE spaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 CREATE TABLE threads (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL UNIQUE REFERENCES spaces(id), revision INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE projects (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), name TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, UNIQUE(space_id,name));
 CREATE TABLE project_requests (space_id INTEGER NOT NULL REFERENCES spaces(id), request_id TEXT NOT NULL, name TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(space_id,request_id));
@@ -99,18 +77,43 @@ CREATE TABLE results (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENC
 CREATE TABLE result_requests (space_id INTEGER NOT NULL REFERENCES spaces(id), request_id TEXT NOT NULL, result_id INTEGER NOT NULL REFERENCES results(id), PRIMARY KEY(space_id,request_id));
 CREATE TABLE views (space_id INTEGER NOT NULL REFERENCES spaces(id), name TEXT NOT NULL, kind_filter TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(space_id,name));
 CREATE TABLE view_requests (space_id INTEGER NOT NULL REFERENCES spaces(id), request_id TEXT NOT NULL, name TEXT NOT NULL, kind_filter TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(space_id,request_id));
-PRAGMA user_version=1;`)
+PRAGMA user_version=1;`
+
+func migrate(db *sql.DB, schema string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var version int
+	if err = tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if version > 1 {
+		tx.Rollback()
+		return fmt.Errorf("unsupported database version %d", version)
+	}
+	if version == 0 {
+		var existing int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'`).Scan(&existing); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if existing != 0 {
+			tx.Rollback()
+			return errors.New("unrecognized nonempty database")
+		}
+		_, err = tx.Exec(schema)
 		if err != nil {
 			tx.Rollback()
-			db.Close()
-			return nil, err
+			return err
 		}
 	}
 	if err = tx.Commit(); err != nil {
-		db.Close()
-		return nil, err
+		return err
 	}
-	return &Store{db: db}, nil
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }

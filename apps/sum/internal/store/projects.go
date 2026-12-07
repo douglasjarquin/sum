@@ -22,6 +22,7 @@ func (s *Store) SaveProject(ctx context.Context, space, requestID, name, root st
 	if !validSpace(space) || requestID == "" || name == "" || len(name) > 128 || !filepath.IsAbs(root) || expected < 0 {
 		return project, errors.New("invalid project")
 	}
+	root = filepath.Clean(root)
 	payload, err := json.Marshal(struct {
 		Name, Root string
 		Revision   int64

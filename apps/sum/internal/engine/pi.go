@@ -45,7 +45,7 @@ type piEvent struct {
 func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (string, error)) (Outcome, error) {
 	var outcome Outcome
 	if err := ctx.Err(); err != nil {
-		return outcome, err
+		return Outcome{Status: "canceled"}, nil
 	}
 	if !filepath.IsAbs(p.Node) || !filepath.IsAbs(p.Script) || !filepath.IsAbs(p.Profile) || p.Model == "" || attempt.ID <= 0 || attempt.Message == "" {
 		return outcome, errors.New("invalid Pi sidecar configuration")
@@ -71,6 +71,9 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 	}
 	cmd.Stderr = io.Discard
 	if err = cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return Outcome{Status: "canceled"}, nil
+		}
 		return outcome, err
 	}
 	process := &piProcess{input: input}
@@ -101,6 +104,7 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 	ready := false
 	finished := false
 	var sessionID string
+	started := false
 	for scanner.Scan() {
 		var event piEvent
 		if err = json.Unmarshal(scanner.Bytes(), &event); err != nil {
@@ -111,11 +115,21 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 			if ready || event.SessionID == "" || len(event.SessionID) > 128 || !slices.Equal(event.Tools, []string{"lookup_memory", "propose_memory"}) {
 				return outcome, ErrUncertain
 			}
+			if ctx.Err() != nil {
+				return Outcome{Status: "canceled"}, nil
+			}
 			if _, err = emit(Event{Kind: "session", Text: event.SessionID}); err != nil {
+				if ctx.Err() != nil {
+					return Outcome{Status: "canceled"}, nil
+				}
 				return outcome, ErrUncertain
 			}
 			sessionID = event.SessionID
 			ready = true
+			if ctx.Err() != nil {
+				return Outcome{BackendSession: sessionID, Status: "canceled"}, nil
+			}
+			started = true
 			if err = process.send(map[string]any{"type": "start", "text": attempt.Message, "history": attempt.History}); err != nil {
 				return outcome, ErrUncertain
 			}
@@ -150,6 +164,9 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 		default:
 			return outcome, fmt.Errorf("%w: invalid sidecar response", ErrUncertain)
 		}
+	}
+	if !started && ctx.Err() != nil {
+		return Outcome{Status: "canceled"}, nil
 	}
 	return outcome, ErrUncertain
 }

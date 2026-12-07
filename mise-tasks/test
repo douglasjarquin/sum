@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Run optional portable-tool, routing-helper, and instruction/Bot package tests"
+#MISE description="Run optional Sum app, portable-tool, routing-helper, and instruction/Bot package tests"
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$(dirname "$(mise which go)"):$(dirname "$(mise which python)"):${PATH:-}"

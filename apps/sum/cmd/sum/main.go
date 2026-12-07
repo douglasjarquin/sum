@@ -44,7 +44,7 @@ func waitForHost(socket string, timeout time.Duration) error {
 }
 
 func run(args []string) error {
-	base, err := os.UserConfigDir()
+	base, err := service.StateDir()
 	if err != nil {
 		return err
 	}
@@ -144,31 +144,40 @@ func run(args []string) error {
 		close(done)
 		return errors.Join(err, h.Close())
 	case "status", "stop":
+		var serviceErr error
+		serviceStopped := false
 		if args[1] == "stop" {
 			configured, err := service.Configured()
 			if err != nil {
 				return err
 			}
 			if configured {
-				if err = service.Stop(); err != nil {
-					return err
+				serviceErr = service.Stop()
+				if serviceErr == nil {
+					serviceStopped = true
+				} else if errors.Is(serviceErr, service.ErrNotRunning) {
+					serviceErr = nil
 				}
-				fmt.Println("host service stopped")
-				return nil
 			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, err = protocol.Call(ctx, filepath.Join(dir, "host.sock"), protocol.Request{Command: args[1]})
 		if err != nil {
-			return err
+			if serviceStopped && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)) {
+				fmt.Println("host service stopped")
+				return serviceErr
+			}
+			return errors.Join(serviceErr, err)
 		}
 		if args[1] == "status" {
 			fmt.Println("host is running")
+		} else if serviceStopped {
+			fmt.Println("host service stopped; foreground host admission closed")
 		} else {
-			fmt.Println("host is stopping")
+			fmt.Println("foreground host admission closed")
 		}
-		return nil
+		return serviceErr
 	default:
 		return errors.New("usage: sum host setup|start|run|status|stop")
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -132,6 +133,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil {
 			m.notice = msg.err.Error()
+			var rejection *protocol.Rejection
+			if errors.As(msg.err, &rejection) {
+				if msg.send && m.pending != nil {
+					if err := clearPending(m.outbox, m.pending.RequestID); err != nil {
+						m.notice = err.Error()
+						return m, nil
+					}
+					pending, err := loadPending(m.outbox, m.space)
+					if err != nil {
+						m.notice = err.Error()
+						return m, nil
+					}
+					m.pending = pending
+				}
+				return m, nil
+			}
 			if msg.send {
 				m.notice += " — press ctrl+r to retry the same request"
 			}
@@ -503,13 +520,6 @@ func (m model) View() tea.View {
 			}
 		}
 	}
-	if id := m.continuableAttempt(); id != 0 {
-		fmt.Fprintf(&b, "Attempt %d has an unknown outcome.\nContinuing may repeat external effects.\nCtrl+E continues explicitly · Esc detaches\n", id)
-		if m.notice != "" {
-			fmt.Fprintln(&b, safeText(m.notice))
-		}
-		return tea.NewView(b.String())
-	}
 	engineStatus := "engine not configured"
 	if m.engineConfigured {
 		engineStatus = "engine configured"
@@ -534,6 +544,14 @@ func (m model) View() tea.View {
 		fmt.Fprintf(&b, "\nMemory %s (revision %d): %s\n", safeText(item.Name), item.Revision, safeText(item.Content))
 	}
 	footer := m.input.View() + "\nEnter send · PgUp/PgDn history · Ctrl+X cancel · Ctrl+R refresh · Esc detach · /help"
+	if id := m.continuableAttempt(); id != 0 {
+		footer = fmt.Sprintf("Attempt %d has an unknown outcome. Continuing may repeat external effects.\n", id)
+		if m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width {
+			footer += "Resize the terminal to continue explicitly."
+		} else {
+			footer += "Ctrl+E continues explicitly · PgUp/PgDn history · Esc detaches"
+		}
+	}
 	if m.busy {
 		footer += "\nWaiting for host…"
 	}

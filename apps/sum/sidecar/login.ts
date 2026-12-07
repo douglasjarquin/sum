@@ -3,6 +3,7 @@ import { emitKeypressEvents, type Key } from 'node:readline';
 import type { AuthPrompt } from '@earendil-works/pi-ai';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 
+process.umask(0o077);
 const profile = process.env.SUM_PI_PROFILE;
 if (!profile || !isAbsolute(profile) || !process.stdin.isTTY) throw new Error('login requires an isolated profile and an interactive terminal');
 

@@ -10,6 +10,14 @@ import (
 )
 
 func (s *Store) RefuseTool(ctx context.Context, space string, attemptID int64, callID, name string, input json.RawMessage) (ToolReceipt, error) {
+	return s.refuseTool(ctx, space, attemptID, callID, name, input, false)
+}
+
+func (s *Store) RefuseCanceledTool(ctx context.Context, space string, attemptID int64, callID, name string, input json.RawMessage) (ToolReceipt, error) {
+	return s.refuseTool(ctx, space, attemptID, callID, name, input, true)
+}
+
+func (s *Store) refuseTool(ctx context.Context, space string, attemptID int64, callID, name string, input json.RawMessage, canceled bool) (ToolReceipt, error) {
 	var receipt ToolReceipt
 	if !validSpace(space) || attemptID <= 0 || callID == "" || len(callID) > 256 || name == "" || len(name) > 128 || len(input) > 1024*1024 || !json.Valid(input) {
 		return receipt, errors.New("invalid tool request")
@@ -51,10 +59,13 @@ func (s *Store) RefuseTool(ctx context.Context, space string, attemptID int64, c
 	if !errors.Is(err, sql.ErrNoRows) {
 		return receipt, err
 	}
-	if state != "dispatching" {
+	if (!canceled && state != "dispatching") || (canceled && state != "cancel_requested") {
 		return receipt, ErrStale
 	}
-	const outcome = `{"error":"tool is not allowed"}`
+	outcome := `{"error":"tool is not allowed"}`
+	if canceled {
+		outcome = `{"error":"tool call canceled"}`
+	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO tool_receipts(attempt_id,call_id,name,fingerprint,outcome) VALUES(?,?,?,?,?)`, attemptID, callID, "refused:"+name, fingerprint, outcome)
 	if err != nil {
 		return receipt, err

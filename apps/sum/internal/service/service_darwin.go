@@ -18,18 +18,33 @@ func definition(executable string) ([]byte, error) {
 	if !filepath.IsAbs(executable) {
 		return nil, errors.New("host executable path must be absolute")
 	}
-	var escaped bytes.Buffer
+	name, err := serviceName(label)
+	if err != nil {
+		return nil, err
+	}
+	state, err := StateDir()
+	if err != nil {
+		return nil, err
+	}
+	var escaped, escapedState bytes.Buffer
+	if err := xml.EscapeText(&escapedState, []byte(state)); err != nil {
+		return nil, err
+	}
 	if err := xml.EscapeText(&escaped, []byte(executable)); err != nil {
 		return nil, err
 	}
-	return []byte(xml.Header + `<plist version="1.0"><dict><key>Label</key><string>` + label + `</string><key>ProgramArguments</key><array><string>` + escaped.String() + `</string><string>host</string><string>run</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>`), nil
+	return []byte(xml.Header + `<plist version="1.0"><dict><key>Label</key><string>` + name + `</string><key>ProgramArguments</key><array><string>` + escaped.String() + `</string><string>host</string><string>run</string></array><key>EnvironmentVariables</key><dict><key>SUM_STATE_DIR</key><string>` + escapedState.String() + `</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>`), nil
 }
 func agentPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, "Library", "LaunchAgents", label+".plist"), nil
+	name, err := serviceName(label)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", name+".plist"), nil
 }
 func domain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
 func Setup() error {
@@ -68,7 +83,11 @@ func Start() error {
 	if err != nil {
 		return err
 	}
-	target := domain() + "/" + label
+	name, err := serviceName(label)
+	if err != nil {
+		return err
+	}
+	target := domain() + "/" + name
 	if err = exec.Command("launchctl", "print", target).Run(); err == nil {
 		out, err := exec.Command("launchctl", "kickstart", target).CombinedOutput()
 		if err != nil {
@@ -97,8 +116,15 @@ func Configured() (bool, error) {
 	return err == nil, err
 }
 func Stop() error {
-	out, err := exec.Command("launchctl", "bootout", domain()+"/"+label).CombinedOutput()
+	name, err := serviceName(label)
 	if err != nil {
+		return err
+	}
+	out, err := exec.Command("launchctl", "bootout", domain()+"/"+name).CombinedOutput()
+	if err != nil {
+		if bytes.Contains(out, []byte("Could not find service")) || bytes.Contains(out, []byte("No such process")) {
+			return ErrNotRunning
+		}
 		return fmt.Errorf("launchctl bootout: %w: %s", err, bytes.TrimSpace(out))
 	}
 	return nil

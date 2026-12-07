@@ -22,6 +22,7 @@ func (s *Store) SaveSkillSource(ctx context.Context, space, requestID, name, roo
 	if !validSpace(space) || requestID == "" || name == "" || len(name) > 128 || !filepath.IsAbs(root) || !filepath.IsLocal(relative) || relative == "." || expectedRevision < 0 {
 		return source, errors.New("invalid Skill source")
 	}
+	root = filepath.Clean(root)
 	payload, err := json.Marshal(struct {
 		Name, Root, Relative string
 		Revision             int64

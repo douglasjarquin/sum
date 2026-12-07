@@ -24,7 +24,7 @@ func (s *Store) AttachBackendSession(ctx context.Context, id int64, dispatchRef,
 	if err != nil {
 		return err
 	}
-	if state != "dispatching" || ref != dispatchRef {
+	if (state != "dispatching" && state != "cancel_requested") || ref != dispatchRef {
 		return ErrStale
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE attempts SET backend_ref=? WHERE id=?`, sessionID, id); err != nil {

@@ -13,11 +13,15 @@ export function attachEvents(session: AgentSession, send: (message: unknown) => 
       if (seen.has(event.toolCallId)) throw new Error('duplicate tool call identity');
       seen.add(event.toolCallId);
       started.set(event.toolCallId, { name: event.toolName, args: event.args });
-      if (event.toolName !== 'lookup_memory' && event.toolName !== 'propose_memory') await invoke(event.toolName, event.toolCallId, event.args, signal);
+      if (event.toolName !== 'lookup_memory' && event.toolName !== 'propose_memory') {
+        try { await invoke(event.toolName, event.toolCallId, event.args ?? null, signal); } catch (err) { if (!signal?.aborted) throw err; }
+      }
     }
     if (event.type === 'tool_execution_end') {
       const call = started.get(event.toolCallId);
-      if (event.isError && call && !invoked.has(event.toolCallId)) await invoke(call.name, event.toolCallId, call.args, signal);
+      if (event.isError && call && !invoked.has(event.toolCallId)) {
+        try { await invoke(call.name, event.toolCallId, call.args ?? null, signal); } catch (err) { if (!signal?.aborted) throw err; }
+      }
       started.delete(event.toolCallId);
     }
     if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {

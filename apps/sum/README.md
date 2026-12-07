@@ -21,6 +21,9 @@ Stop the host before running `sum engine logout`; logout removes the local crede
 Restart a running host after login.
 
 Run `.artifacts/sum/sum host run` in the foreground, or opt into the user service with `sum host setup` and `sum host start`.
+Set `SUM_STATE_DIR` to an absolute, short path to isolate application state or avoid Unix socket path limits.
+Set `SUM_SERVICE_LABEL` to a distinct alphanumeric, dot, underscore, or hyphen label to use a separate user service; use the same values for setup, start, stop, and terminal attachment.
+The service definition carries its configured state directory into the host process.
 Use `sum tui` to select a space, or `sum tui --space NAME` to attach directly.
 The host retains messages before acknowledging them and shows uncertain attempts rather than replaying them.
 Later work in the same space waits until matching completion evidence or an explicit continuation resolves uncertainty.

@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
 // ConfigureBackend starts one serialized dispatcher; call it before serving clients.
@@ -93,7 +94,15 @@ func (h *Host) dispatchLoop() {
 					ordinal++
 					return "", h.store.AppendAssistantChunk(ctx, attempt.ID, ref, ordinal, event.Text)
 				case "tool_call":
-					return h.handleTool(ctx, attempt, event)
+					result, err := h.handleTool(ctx, attempt, event)
+					if errors.Is(err, store.ErrStale) {
+						receipt, refusalErr := h.store.RefuseCanceledTool(ctx, attempt.Space, attempt.ID, event.ToolCallID, event.ToolName, event.ToolInput)
+						if refusalErr != nil {
+							return "", refusalErr
+						}
+						return receipt.Outcome, nil
+					}
+					return result, err
 				default:
 					return "", errors.New("unsupported backend event")
 				}

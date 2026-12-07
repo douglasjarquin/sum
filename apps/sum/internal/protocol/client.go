@@ -7,6 +7,10 @@ import (
 	"net"
 )
 
+type Rejection struct{ Message string }
+
+func (r *Rejection) Error() string { return r.Message }
+
 // Call opens one local connection for one request and returns the host response.
 func Call(ctx context.Context, socket string, req Request) (Response, error) {
 	var result Response
@@ -28,7 +32,7 @@ func Call(ctx context.Context, socket string, req Request) (Response, error) {
 		return result, errors.New("unsupported host protocol version")
 	}
 	if result.Error != "" {
-		return result, errors.New(result.Error)
+		return result, &Rejection{Message: result.Error}
 	}
 	return result, nil
 }

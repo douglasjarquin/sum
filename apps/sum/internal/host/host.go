@@ -26,6 +26,7 @@ type Host struct {
 	mu           sync.Mutex
 	scopeMu      sync.RWMutex
 	closing      bool
+	stopAck      chan struct{}
 	active       map[net.Conn]struct{}
 	clients      sync.WaitGroup
 	closeOnce    sync.Once
@@ -139,6 +140,12 @@ func (h *Host) Serve() error {
 		conn, err := h.listener.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
+				h.mu.Lock()
+				ack := h.stopAck
+				h.mu.Unlock()
+				if ack != nil {
+					<-ack
+				}
 				return nil
 			}
 			return err
@@ -329,11 +336,27 @@ func (h *Host) serveClient(conn net.Conn) {
 				response.Error = "unknown command"
 			}
 		}
-		if out.Encode(response) != nil {
-			return
-		}
+		var ack chan struct{}
 		if stop {
+			h.mu.Lock()
+			if !h.closing {
+				h.closing = true
+				ack = make(chan struct{})
+				h.stopAck = ack
+				if err := h.listener.Close(); err != nil {
+					response.Error = err.Error()
+				}
+			} else {
+				response.Error = "host is stopping"
+			}
+			h.mu.Unlock()
+		}
+		err := out.Encode(response)
+		if ack != nil {
+			close(ack)
 			go h.Close()
+		}
+		if stop || err != nil {
 			return
 		}
 	}
@@ -345,6 +368,9 @@ func (h *Host) Close() error {
 		h.mu.Lock()
 		h.closing = true
 		err := h.listener.Close()
+		if errors.Is(err, net.ErrClosed) {
+			err = nil
+		}
 		for conn := range h.active {
 			conn.Close()
 		}

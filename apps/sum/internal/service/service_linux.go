@@ -16,15 +16,24 @@ func definition(executable string) ([]byte, error) {
 	if !filepath.IsAbs(executable) || strings.ContainsAny(executable, "\x00\r\n") {
 		return nil, errors.New("host executable path must be absolute and contain no line breaks")
 	}
-	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`, `$`, `$$`).Replace(executable)
-	return []byte("[Unit]\nDescription=Sum Thread host\n\n[Service]\nExecStart=\"" + escaped + "\" host run\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"), nil
+	state, err := StateDir()
+	if err != nil {
+		return nil, err
+	}
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`, `$`, `$$`)
+	escaped := replacer.Replace(executable)
+	return []byte("[Unit]\nDescription=Sum Thread host\n\n[Service]\nEnvironment=\"SUM_STATE_DIR=" + replacer.Replace(state) + "\"\nExecStart=\"" + escaped + "\" host run\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"), nil
 }
 func unitPath() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "systemd", "user", unitName), nil
+	name, err := serviceName(strings.TrimSuffix(unitName, ".service"))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "systemd", "user", name+".service"), nil
 }
 func systemctl(args ...string) error {
 	out, err := exec.Command("systemctl", append([]string{"--user"}, args...)...).CombinedOutput()
@@ -65,10 +74,35 @@ func Setup() error {
 	if err = systemctl("daemon-reload"); err != nil {
 		return err
 	}
-	return systemctl("enable", "--now", unitName)
+	name, err := serviceName(strings.TrimSuffix(unitName, ".service"))
+	if err != nil {
+		return err
+	}
+	return systemctl("enable", "--now", name+".service")
 }
-func Start() error { return systemctl("start", unitName) }
-func Stop() error  { return systemctl("stop", unitName) }
+func Start() error {
+	name, err := serviceName(strings.TrimSuffix(unitName, ".service"))
+	if err != nil {
+		return err
+	}
+	return systemctl("start", name+".service")
+}
+func Stop() error {
+	name, err := serviceName(strings.TrimSuffix(unitName, ".service"))
+	if err != nil {
+		return err
+	}
+	unit := name + ".service"
+	if err = systemctl("stop", unit); err == nil {
+		return nil
+	}
+	probe := exec.Command("systemctl", "--user", "is-active", "--quiet", unit).Run()
+	var exit *exec.ExitError
+	if errors.As(probe, &exit) && (exit.ExitCode() == 3 || exit.ExitCode() == 4) {
+		return ErrNotRunning
+	}
+	return err
+}
 func Configured() (bool, error) {
 	path, err := unitPath()
 	if err != nil {
