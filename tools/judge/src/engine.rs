@@ -55,11 +55,26 @@ impl Deadline {
     }
 
     pub fn remaining(&self) -> Option<Duration> {
-        self.budget.checked_sub(self.start.elapsed())
+        self.remaining_at(Instant::now())
+    }
+
+    fn remaining_at(&self, now: Instant) -> Option<Duration> {
+        self.budget.checked_sub(now.duration_since(self.start))
     }
 
     pub fn remaining_ms(&self) -> u64 {
-        self.remaining().map(|d| d.as_millis() as u64).unwrap_or(0)
+        self.remaining_ms_at(Instant::now())
+    }
+
+    fn remaining_ms_at(&self, now: Instant) -> u64 {
+        self.remaining_at(now)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn for_batch_item(&self, start: Instant, request_deadline_ms: u64) -> Self {
+        let budget_ms = self.remaining_ms_at(start).min(request_deadline_ms);
+        Self::from_start(start, budget_ms)
     }
 
     pub fn expired(&self) -> bool {
@@ -463,16 +478,24 @@ pub fn judgment_batch(
     budget: SharedBudget,
     cancellation: &CancellationToken,
 ) -> Vec<BatchJudgment> {
-    let shared_start = Instant::now();
-    let shared = Deadline::from_start(shared_start, budget.deadline_ms);
+    judgment_batch_with(requests, budget, Instant::now, |request, deadline| {
+        engine.judge_with_deadline(request, deadline, cancellation)
+    })
+}
+
+fn judgment_batch_with(
+    requests: &[JudgmentRequest],
+    budget: SharedBudget,
+    now: impl Fn() -> Instant,
+    mut judge: impl FnMut(&JudgmentRequest, &Deadline) -> JudgmentResult,
+) -> Vec<BatchJudgment> {
+    let shared = Deadline::from_start(now(), budget.deadline_ms);
     requests
         .iter()
         .map(|request| {
-            let remaining = shared.remaining_ms();
-            let budget_ms = request.deadline_ms.min(remaining);
-            let deadline = Deadline::from_start(Instant::now(), budget_ms);
+            let deadline = shared.for_batch_item(now(), request.deadline_ms);
             BatchJudgment {
-                result: engine.judge_with_deadline(request, &deadline, cancellation),
+                result: judge(request, &deadline),
                 application_deadline: deadline,
             }
         })
@@ -483,7 +506,53 @@ pub fn judgment_batch(
 mod tests {
     use super::*;
     use crate::{AnswererKind, JudgmentPolicy};
+    use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn batch_remaining_time_is_not_charged_twice() {
+        // docs/judgments.md: each item's remaining budget starts when that item starts.
+        let batch_start = Instant::now();
+        let second_start = batch_start + Duration::from_millis(80);
+        let clock = Cell::new(batch_start);
+        let mut dispatched = Vec::new();
+        let results = judgment_batch_with(
+            &[tag_request("req-first"), tag_request("req-second")],
+            SharedBudget::new(100),
+            || clock.get(),
+            |request, deadline| {
+                dispatched.push(*deadline);
+                if request.request_id == "req-first" {
+                    clock.set(second_start);
+                    failure_result(
+                        request,
+                        FailureDetail::new(FailureKind::Transport, "slow failure"),
+                        80,
+                        Vec::new(),
+                        false,
+                    )
+                } else {
+                    answered_result(
+                        request,
+                        AnswererKind::Native,
+                        "yes".into(),
+                        5,
+                        Vec::new(),
+                        false,
+                        ExtraUsage::Unknown,
+                    )
+                }
+            },
+        );
+
+        for (label, deadline) in [
+            ("dispatched", dispatched[1]),
+            ("retained", results[1].application_deadline),
+        ] {
+            assert_eq!(deadline.budget_ms(), 20, "{label} budget");
+            assert_eq!(deadline.start, second_start, "{label} start");
+        }
+    }
 
     #[test]
     fn cancellation_token_is_shared() {
@@ -509,11 +578,17 @@ mod tests {
                 panic!("must not be invoked")
             }
         }
-        let mut allowed = BTreeSet::new();
-        allowed.insert(AnswererKind::Native);
-        let request = JudgmentRequest {
+        let request = tag_request("");
+        let result =
+            JudgmentEngine::new(vec![Box::new(Never)]).judge(&request, &CancellationToken::new());
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert_eq!(result.failure.unwrap().kind, FailureKind::InvalidRequest);
+    }
+
+    fn tag_request(request_id: &str) -> JudgmentRequest {
+        JudgmentRequest {
             use_id: crate::UseId::Tags,
-            request_id: String::new(),
+            request_id: request_id.into(),
             question_id: "q".into(),
             question_version: 1,
             question: "q?".into(),
@@ -523,7 +598,7 @@ mod tests {
             policy: JudgmentPolicy {
                 enabled: true,
                 approved: true,
-                allowed_answerers: allowed,
+                allowed_answerers: BTreeSet::from([AnswererKind::Native]),
                 fallback_order: vec![AnswererKind::Native],
                 ..JudgmentPolicy::default()
             },
@@ -531,10 +606,6 @@ mod tests {
             task_revision: 1,
             policy_revision: 1,
             eligible_answers: vec!["yes".into()],
-        };
-        let result =
-            JudgmentEngine::new(vec![Box::new(Never)]).judge(&request, &CancellationToken::new());
-        assert_eq!(result.outcome, Outcome::Failed);
-        assert_eq!(result.failure.unwrap().kind, FailureKind::InvalidRequest);
+        }
     }
 }

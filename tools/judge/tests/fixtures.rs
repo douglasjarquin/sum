@@ -663,29 +663,6 @@ fn unavailable_native_and_provider_adapters_do_not_claim_provider_requests() {
 }
 
 #[test]
-fn batch_remaining_time_is_not_charged_twice() {
-    let first = base_request(UseId::Tags);
-    let mut second = base_request(UseId::Computer);
-    second.request_id = "req-second".into();
-    let native = ScriptedAnswerer::new(
-        AnswererKind::Native,
-        vec![
-            ScriptedStep::DelayFail(80, FailureKind::Transport, "slow failure"),
-            ScriptedStep::DelayAnswer(5, "small"),
-        ],
-    );
-    let engine = JudgmentEngine::new(vec![Box::new(native)]);
-    let results = judgment_batch(
-        &engine,
-        &[first, second],
-        SharedBudget::new(100),
-        &CancellationToken::new(),
-    );
-    assert_eq!(results[0].result.outcome, Outcome::Failed);
-    assert_eq!(results[1].result.outcome, Outcome::Answered);
-}
-
-#[test]
 fn application_rejects_results_delivered_after_the_caller_deadline() {
     let request = base_request(UseId::Tags);
     let deadline = Deadline::start(30);
