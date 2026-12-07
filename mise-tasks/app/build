@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+#MISE description="Build the optional Sum application"
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export PATH="$(dirname "$(mise which go)"):$(dirname "$(mise which node)"):${PATH:-}"
+unset GOROOT
+if [[ ! -d apps/sum/sidecar/node_modules ]]; then echo 'Run mise run app:deps first' >&2; exit 1; fi
+mkdir -p .artifacts
+stage="$(mktemp -d .artifacts/.sum-build.XXXXXX)"
+trap 'rm -rf "$stage"' EXIT
+(cd apps/sum && CGO_ENABLED=0 go build -o "../../$stage/sum" ./cmd/sum)
+cp "$(mise which node)" "$stage/node"
+mkdir "$stage/sidecar"
+cp apps/sum/sidecar/{main,policy,history,outcome,events,login,login-io}.ts "$stage/sidecar/"
+cp apps/sum/sidecar/{package.json,package-lock.json} "$stage/sidecar/"
+cp -R apps/sum/sidecar/node_modules "$stage/sidecar/node_modules"
+rm -rf .artifacts/sum
+mv "$stage" .artifacts/sum

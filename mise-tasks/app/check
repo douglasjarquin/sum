@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+#MISE description="Test the optional Sum application"
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export PATH="$(dirname "$(mise which go)"):$(dirname "$(mise which node)"):${PATH:-}"
+unset GOROOT
+if [[ ! -d apps/sum/sidecar/node_modules ]]; then echo 'Run mise run app:deps first' >&2; exit 1; fi
+(cd apps/sum && CGO_ENABLED=0 go test ./...)
+(cd apps/sum/sidecar && ./node_modules/.bin/tsc && node --check login.ts && node --test ./*.test.ts)

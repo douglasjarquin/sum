@@ -1,0 +1,182 @@
+package engine
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sync"
+	"syscall"
+)
+
+type Pi struct {
+	Node, Script, Profile, Model string
+	mu                           sync.Mutex
+	running                      map[int64]*piProcess
+}
+type piProcess struct {
+	mu    sync.Mutex
+	input io.WriteCloser
+}
+
+func (p *piProcess) send(value any) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return json.NewEncoder(p.input).Encode(value)
+}
+
+type piEvent struct {
+	Type      string          `json:"type"`
+	Tools     []string        `json:"tools"`
+	Text      string          `json:"text"`
+	Name      string          `json:"name"`
+	CallID    string          `json:"callId"`
+	Params    json.RawMessage `json:"params"`
+	Status    string          `json:"status"`
+	SessionID string          `json:"sessionId"`
+}
+
+func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (string, error)) (Outcome, error) {
+	var outcome Outcome
+	if err := ctx.Err(); err != nil {
+		return Outcome{Status: "canceled"}, nil
+	}
+	if !filepath.IsAbs(p.Node) || !filepath.IsAbs(p.Script) || !filepath.IsAbs(p.Profile) || p.Model == "" || attempt.ID <= 0 || attempt.Message == "" {
+		return outcome, errors.New("invalid Pi sidecar configuration")
+	}
+	info, err := os.Lstat(p.Profile)
+	if err != nil {
+		return outcome, err
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || info.Mode().Perm() != 0700 || owner.Uid != uint32(os.Getuid()) {
+		return outcome, errors.New("Pi profile must be owned by the current user and private")
+	}
+	cmd := exec.Command(p.Node, p.Script)
+	cmd.Dir = p.Profile
+	cmd.Env = []string{"HOME=" + p.Profile, "PATH=/usr/bin:/bin", "SUM_PI_PROFILE=" + p.Profile, "SUM_PI_CWD=" + p.Profile, "SUM_PI_MODEL=" + p.Model}
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return outcome, err
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		return outcome, err
+	}
+	cmd.Stderr = io.Discard
+	if err = cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return Outcome{Status: "canceled"}, nil
+		}
+		return outcome, err
+	}
+	process := &piProcess{input: input}
+	p.mu.Lock()
+	if p.running == nil {
+		p.running = make(map[int64]*piProcess)
+	}
+	if _, ok := p.running[attempt.ID]; ok {
+		p.mu.Unlock()
+		cmd.Process.Kill()
+		cmd.Wait()
+		return outcome, errors.New("attempt already running")
+	}
+	p.running[attempt.ID] = process
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.running, attempt.ID)
+		p.mu.Unlock()
+		input.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+	stop := context.AfterFunc(ctx, func() { _ = cmd.Process.Kill() })
+	defer stop()
+	scanner := bufio.NewScanner(output)
+	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	ready := false
+	finished := false
+	var sessionID string
+	started := false
+	for scanner.Scan() {
+		var event piEvent
+		if err = json.Unmarshal(scanner.Bytes(), &event); err != nil {
+			return outcome, ErrUncertain
+		}
+		switch event.Type {
+		case "ready":
+			if ready || event.SessionID == "" || len(event.SessionID) > 128 || !slices.Equal(event.Tools, []string{"lookup_memory", "propose_memory"}) {
+				return outcome, ErrUncertain
+			}
+			if ctx.Err() != nil {
+				return Outcome{Status: "canceled"}, nil
+			}
+			if _, err = emit(Event{Kind: "session", Text: event.SessionID}); err != nil {
+				if ctx.Err() != nil {
+					return Outcome{Status: "canceled"}, nil
+				}
+				return outcome, ErrUncertain
+			}
+			sessionID = event.SessionID
+			ready = true
+			if ctx.Err() != nil {
+				return Outcome{BackendSession: sessionID, Status: "canceled"}, nil
+			}
+			started = true
+			if err = process.send(map[string]any{"type": "start", "text": attempt.Message, "history": attempt.History}); err != nil {
+				return outcome, ErrUncertain
+			}
+		case "delta":
+			if !ready || finished || event.Text == "" {
+				return outcome, ErrUncertain
+			}
+			if _, err = emit(Event{Kind: "delta", Text: event.Text}); err != nil {
+				return outcome, ErrUncertain
+			}
+		case "tool_call":
+			if !ready || finished || event.CallID == "" || event.Name == "" || !json.Valid(event.Params) {
+				return outcome, ErrUncertain
+			}
+			text, e := emit(Event{Kind: "tool_call", ToolCallID: event.CallID, ToolName: event.Name, ToolInput: event.Params})
+			if e != nil {
+				return outcome, ErrUncertain
+			}
+			if err = process.send(map[string]string{"type": "tool_result", "callId": event.CallID, "text": text}); err != nil {
+				return outcome, ErrUncertain
+			}
+		case "finished":
+			if !ready || finished || (event.Status != "completed" && event.Status != "canceled" && event.Status != "uncertain") {
+				return outcome, ErrUncertain
+			}
+			finished = true
+			outcome = Outcome{BackendSession: sessionID, Status: event.Status}
+			if event.Status == "uncertain" {
+				return outcome, ErrUncertain
+			}
+			return outcome, nil
+		default:
+			return outcome, fmt.Errorf("%w: invalid sidecar response", ErrUncertain)
+		}
+	}
+	if !started && ctx.Err() != nil {
+		return Outcome{Status: "canceled"}, nil
+	}
+	return outcome, ErrUncertain
+}
+func (p *Pi) Cancel(_ context.Context, attempt Attempt) error {
+	p.mu.Lock()
+	process := p.running[attempt.ID]
+	p.mu.Unlock()
+	if process == nil {
+		return ErrUncertain
+	}
+	return process.send(map[string]string{"type": "cancel"})
+}
+func (p *Pi) Reconcile(context.Context, Attempt) (Outcome, error) { return Outcome{}, ErrUncertain }

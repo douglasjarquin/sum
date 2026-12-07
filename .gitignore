@@ -35,6 +35,9 @@ opencode.json
 # Cargo build output for the optional routing helper.
 tools/route/target/
 
+# Optional app sidecar dependencies are installed from its lockfile.
+apps/sum/sidecar/node_modules/
+
 # Web build and test output under web/.
 web/node_modules/
 web/dist/

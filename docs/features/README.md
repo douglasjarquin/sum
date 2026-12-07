@@ -1,8 +1,9 @@
 # Feature maps
 
-These maps describe the surviving instruction distribution and optional independent tools.
+These maps describe the instruction distribution, optional independent tools, and optional application.
 Automated rows run in mise run verify; manual rows remain not-run unless actually exercised.
 
+- [Optional Sum application](optional-app.md)
 - [Instruction package and native acceptance](native.md)
 - [Portable verification](verification.md)
 - [Template routing](routing.md)
