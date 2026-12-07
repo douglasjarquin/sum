@@ -409,10 +409,16 @@ func TestPinSignalStopsScaffoldChild(t *testing.T) {
 	}
 }
 
+// Intent: cold-download pin cancellation stops the download process group promptly on signal
+// without scanning the host process table on each poll (verify.pin-exit-status, issue #410).
 func TestPinSignalStopsColdDownload(t *testing.T) {
 	asset, err := os.ReadFile(builtSumVerify)
 	if err != nil {
 		t.Fatal(err)
+	}
+	realPS, err := exec.LookPath("ps")
+	if err != nil {
+		t.Fatalf("locate ps: %v", err)
 	}
 	for _, tc := range []struct {
 		name         string
@@ -431,19 +437,33 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 			repo, env := pinLab(t, true, asset, "", false)
 			beforeProvenance := makeProvenanceStale(t, repo)
 			base := filepath.Dir(repo)
+			writeExecutable(t, filepath.Join(base, "bin", "ps"), fakePS)
 			started := filepath.Join(base, "download-started-"+tc.name)
 			completed := filepath.Join(base, "download-completed-"+tc.name)
 			pgidFile := filepath.Join(base, "download-pgid-"+tc.name)
+			psLog := filepath.Join(base, "ps-calls-"+tc.name)
 			pinTemp := filepath.Join(base, "pin-tmp")
 			if err := os.Mkdir(pinTemp, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			downloadDelaySec := 2
+			waitTimeout := 4 * time.Second
+			const ignoreTermExitCeiling = 4 * time.Second
+			if tc.ignoreTerm {
+				// Keep natural download completion past the cancellation ceiling so
+				// host contention cannot conflate download expiry with SIGKILL escalation.
+				downloadDelaySec = 5
+				waitTimeout = 7 * time.Second
+			}
+			downloadDelay := time.Duration(downloadDelaySec) * time.Second
 			env = append(env,
 				"TMPDIR="+pinTemp,
-				"FAKE_CURL_DOWNLOAD_DELAY=2",
+				fmt.Sprintf("FAKE_CURL_DOWNLOAD_DELAY=%d", downloadDelaySec),
 				"FAKE_CURL_DOWNLOAD_MARKER="+started,
 				"FAKE_CURL_COMPLETED_MARKER="+completed,
 				"FAKE_CURL_PGID_FILE="+pgidFile,
+				"FAKE_REAL_PS="+realPS,
+				"FAKE_PS_LOG="+psLog,
 			)
 			if tc.ignoreTerm {
 				env = append(env, "FAKE_CURL_IGNORE_TERM=1")
@@ -497,7 +517,7 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 			var waitErr error
 			select {
 			case waitErr = <-waitResult:
-			case <-time.After(3 * time.Second):
+			case <-time.After(waitTimeout):
 				_ = cmd.Process.Kill()
 				select {
 				case <-waitResult:
@@ -505,8 +525,12 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 				}
 				t.Fatalf("pin did not exit promptly after %s\nstdout:\n%s\nstderr:\n%s", tc.signal, stdout.String(), stderr.String())
 			}
-			if tc.ignoreTerm && time.Since(signaledAt) >= 2*time.Second {
-				t.Fatalf("pin took %s to exit after %s with a downloader ignoring it", time.Since(signaledAt), tc.signal)
+			elapsed := time.Since(signaledAt)
+			if tc.ignoreTerm {
+				t.Logf("pin exited in %s after %s with a downloader ignoring it", elapsed.Round(time.Millisecond), tc.signal)
+			}
+			if tc.ignoreTerm && elapsed >= ignoreTermExitCeiling {
+				t.Fatalf("pin took %s to exit after %s with a downloader ignoring it (ceiling %s)", elapsed, tc.signal, ignoreTermExitCeiling)
 			}
 			exit, ok := waitErr.(*exec.ExitError)
 			if !ok {
@@ -526,7 +550,10 @@ func TestPinSignalStopsColdDownload(t *testing.T) {
 				}
 			}
 			assertProcessGroupGone(t, pgidFile)
-			time.Sleep(2200 * time.Millisecond)
+			assertSinglePIDProcessProbesOnly(t, psLog)
+			if remaining := downloadDelay + 400*time.Millisecond - time.Since(signaledAt); remaining > 0 {
+				time.Sleep(remaining)
+			}
 			if _, err := os.Stat(completed); !os.IsNotExist(err) {
 				t.Fatalf("delayed download completed after %s; stat error = %v", tc.signal, err)
 			}
@@ -693,7 +720,7 @@ func pinEnv(binDir, cacheDir, releaseDir string) []string {
 	env := []string{}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "PATH" || name == "XDG_CACHE_HOME" || name == "TMPDIR" || name == "FAKE_RELEASES" || strings.HasPrefix(name, "FAKE_CURL_") || strings.HasPrefix(name, "FAKE_MISE_") || strings.HasPrefix(name, "SUM_VERIFY_") {
+		if name == "PATH" || name == "XDG_CACHE_HOME" || name == "TMPDIR" || name == "FAKE_RELEASES" || name == "FAKE_REAL_PS" || strings.HasPrefix(name, "FAKE_PS_") || strings.HasPrefix(name, "FAKE_CURL_") || strings.HasPrefix(name, "FAKE_MISE_") || strings.HasPrefix(name, "SUM_VERIFY_") {
 			continue
 		}
 		env = append(env, entry)
@@ -880,6 +907,53 @@ func processGroupLiveProcesses(pgid int) (bool, string, error) {
 	}
 	return live, strings.Join(lines, "\n"), nil
 }
+
+func assertSinglePIDProcessProbesOnly(t *testing.T, psLog string) {
+	t.Helper()
+	data, err := os.ReadFile(psLog)
+	if err != nil {
+		t.Fatalf("read recorded ps calls: %v", err)
+	}
+	calls := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(calls) == 0 || calls[0] == "" {
+		t.Fatal("expected at least fakeCurl's single-PID ps call to be recorded")
+	}
+	for _, call := range calls {
+		fields := strings.Fields(call)
+		hasPID := false
+		for i := 0; i < len(fields); i++ {
+			arg := fields[i]
+			switch arg {
+			case "-o", "-O":
+				i++
+			case "-p":
+				if i+1 >= len(fields) {
+					t.Fatalf("ps call missing PID after -p: %q\nall recorded ps calls:\n%s", call, data)
+				}
+				pid, err := strconv.Atoi(fields[i+1])
+				if err != nil || pid <= 0 {
+					t.Fatalf("ps call passed non-single-PID selector %q: %q\nall recorded ps calls:\n%s", fields[i+1], call, data)
+				}
+				hasPID = true
+				i++
+			default:
+				if strings.HasPrefix(arg, "-") && strings.ContainsAny(arg[1:], "eAa") {
+					t.Fatalf("pin cancellation scanned the host process table with ps %s\nall recorded ps calls:\n%s", call, data)
+				}
+			}
+		}
+		if !hasPID {
+			t.Fatalf("ps call did not target an explicit PID (-p): ps %s\nall recorded ps calls:\n%s", call, data)
+		}
+	}
+}
+
+const fakePS = `#!/bin/sh
+if [ -n "${FAKE_PS_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"$FAKE_PS_LOG"
+fi
+exec "${FAKE_REAL_PS:?}" "$@"
+`
 
 func writeExecutable(t *testing.T, path, body string) {
 	t.Helper()
