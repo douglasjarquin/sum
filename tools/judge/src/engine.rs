@@ -55,11 +55,26 @@ impl Deadline {
     }
 
     pub fn remaining(&self) -> Option<Duration> {
-        self.budget.checked_sub(self.start.elapsed())
+        self.remaining_at(Instant::now())
+    }
+
+    fn remaining_at(&self, now: Instant) -> Option<Duration> {
+        self.budget.checked_sub(now.duration_since(self.start))
     }
 
     pub fn remaining_ms(&self) -> u64 {
-        self.remaining().map(|d| d.as_millis() as u64).unwrap_or(0)
+        self.remaining_ms_at(Instant::now())
+    }
+
+    fn remaining_ms_at(&self, now: Instant) -> u64 {
+        self.remaining_at(now)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn for_batch_item(&self, start: Instant, request_deadline_ms: u64) -> Self {
+        let budget_ms = self.remaining_ms_at(start).min(request_deadline_ms);
+        Self::from_start(start, budget_ms)
     }
 
     pub fn expired(&self) -> bool {
@@ -463,14 +478,11 @@ pub fn judgment_batch(
     budget: SharedBudget,
     cancellation: &CancellationToken,
 ) -> Vec<BatchJudgment> {
-    let shared_start = Instant::now();
-    let shared = Deadline::from_start(shared_start, budget.deadline_ms);
+    let shared = Deadline::start(budget.deadline_ms);
     requests
         .iter()
         .map(|request| {
-            let remaining = shared.remaining_ms();
-            let budget_ms = request.deadline_ms.min(remaining);
-            let deadline = Deadline::from_start(Instant::now(), budget_ms);
+            let deadline = shared.for_batch_item(Instant::now(), request.deadline_ms);
             BatchJudgment {
                 result: engine.judge_with_deadline(request, &deadline, cancellation),
                 application_deadline: deadline,
@@ -484,6 +496,18 @@ mod tests {
     use super::*;
     use crate::{AnswererKind, JudgmentPolicy};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn batch_remaining_time_is_not_charged_twice() {
+        // docs/judgments.md: each item's remaining budget starts when that item starts.
+        let batch_start = Instant::now();
+        let shared = Deadline::from_start(batch_start, 100);
+        let second_start = batch_start + Duration::from_millis(80);
+        let second = shared.for_batch_item(second_start, 1_000);
+
+        assert_eq!(second.budget_ms(), 20);
+        assert_eq!(second.start, second_start);
+    }
 
     #[test]
     fn cancellation_token_is_shared() {
