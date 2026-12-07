@@ -11,7 +11,7 @@ trap 'rm -rf "$stage"' EXIT
 (cd apps/sum && CGO_ENABLED=0 go build -o "../../$stage/sum" ./cmd/sum)
 cp "$(mise which node)" "$stage/node"
 mkdir "$stage/sidecar"
-cp apps/sum/sidecar/{main,policy,history,outcome,events,login}.ts "$stage/sidecar/"
+cp apps/sum/sidecar/{main,policy,history,outcome,events,login,login-io}.ts "$stage/sidecar/"
 cp apps/sum/sidecar/{package.json,package-lock.json} "$stage/sidecar/"
 cp -R apps/sum/sidecar/node_modules "$stage/sidecar/node_modules"
 rm -rf .artifacts/sum
