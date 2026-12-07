@@ -35,6 +35,9 @@ jobs:
       - name: Install Rust lint components
         run: mise exec -- rustup component add --toolchain "$MISE_RUST_VERSION" rustfmt clippy
 
+      - name: Install optional app sidecar dependencies
+        run: mise run app:deps
+
       - name: Run canonical verification
         env:
           VERIFY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

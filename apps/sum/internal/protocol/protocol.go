@@ -1,0 +1,51 @@
+// Package protocol defines the local host's versioned request and response types.
+package protocol
+
+import "github.com/douglasjarquin/sum/apps/sum/internal/store"
+
+const Version = 1
+
+type Skill struct {
+	Source  store.SkillSource `json:"source"`
+	Content string            `json:"content"`
+	Version string            `json:"version"`
+}
+
+type Request struct {
+	Version          int    `json:"version"`
+	Command          string `json:"command"`
+	Space            string `json:"space,omitempty"`
+	RequestID        string `json:"request_id,omitempty"`
+	Text             string `json:"text,omitempty"`
+	Name             string `json:"name,omitempty"`
+	DecisionID       int64  `json:"decision_id,omitempty"`
+	AttemptID        int64  `json:"attempt_id,omitempty"`
+	After            int64  `json:"after,omitempty"`
+	DecisionRevision int64  `json:"decision_revision,omitempty"`
+	TargetRevision   int64  `json:"target_revision,omitempty"`
+	Kind             string `json:"kind,omitempty"`
+	Origin           string `json:"origin,omitempty"`
+	ArtifactHost     string `json:"artifact_host,omitempty"`
+	ArtifactPath     string `json:"artifact_path,omitempty"`
+	Root             string `json:"root,omitempty"`
+	RelativePath     string `json:"relative_path,omitempty"`
+}
+
+type Response struct {
+	Version          int                 `json:"version"`
+	EngineConfigured bool                `json:"engine_configured,omitempty"`
+	Error            string              `json:"error,omitempty"`
+	Receipt          *store.Receipt      `json:"receipt,omitempty"`
+	Snapshot         *store.Snapshot     `json:"snapshot,omitempty"`
+	Decision         *store.Decision     `json:"decision,omitempty"`
+	Result           *store.Result       `json:"result,omitempty"`
+	View             *store.View         `json:"view,omitempty"`
+	Results          []store.Result      `json:"results,omitempty"`
+	Spaces           []string            `json:"spaces,omitempty"`
+	AttemptID        int64               `json:"attempt_id,omitempty"`
+	AttemptState     string              `json:"attempt_state,omitempty"`
+	Updates          *store.Updates      `json:"updates,omitempty"`
+	Skill            *Skill              `json:"skill,omitempty"`
+	SkillSources     []store.SkillSource `json:"skill_sources,omitempty"`
+	Projects         []store.Project     `json:"projects,omitempty"`
+}

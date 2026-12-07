@@ -1,0 +1,178 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
+)
+
+// ConfigureBackend starts one serialized dispatcher; call it before serving clients.
+func (h *Host) ConfigureBackend(backend engine.Backend) error {
+	if backend == nil || h.backend != nil {
+		return errors.New("backend must be configured exactly once")
+	}
+	h.backend = backend
+	h.workerCtx, h.workerCancel = context.WithCancel(context.Background())
+	h.worker.Add(1)
+	go h.dispatchLoop()
+	h.wakeWorker()
+	return nil
+}
+func (h *Host) wakeWorker() {
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+}
+func (h *Host) cancelBackend(id int64) {
+	if h.backend == nil {
+		return
+	}
+	if err := h.backend.Cancel(context.Background(), engine.Attempt{ID: id}); err != nil {
+		h.activeMu.Lock()
+		if h.activeID == id && h.activeCancel != nil {
+			h.activeCancel()
+		}
+		h.activeMu.Unlock()
+	}
+}
+func (h *Host) dispatchLoop() {
+	defer h.worker.Done()
+	for {
+		select {
+		case <-h.workerCtx.Done():
+			return
+		case <-h.wake:
+		}
+		for {
+			attempt, err := h.store.NextPending(h.workerCtx)
+			if err != nil || attempt.ID == 0 {
+				break
+			}
+			var token [16]byte
+			if _, err = rand.Read(token[:]); err != nil {
+				return
+			}
+			ref := hex.EncodeToString(token[:])
+			attempt.BackendRef = ref
+			ctx, cancel := context.WithCancel(h.workerCtx)
+			h.activeMu.Lock()
+			h.activeID = attempt.ID
+			h.activeCancel = cancel
+			h.activeMu.Unlock()
+			if err = h.store.BeginDispatch(ctx, attempt.ID, ref); err != nil {
+				cancel()
+				h.clearActive(attempt.ID)
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				continue
+			}
+			var ordinal int64
+			var eventMu sync.Mutex
+			outcome, dispatchErr := h.backend.Dispatch(ctx, attempt, func(event engine.Event) (string, error) {
+				eventMu.Lock()
+				defer eventMu.Unlock()
+				switch event.Kind {
+				case "session":
+					if err := h.store.AttachBackendSession(ctx, attempt.ID, ref, event.Text); err != nil {
+						return "", err
+					}
+					ref = event.Text
+					return "", nil
+				case "delta":
+					ordinal++
+					return "", h.store.AppendAssistantChunk(ctx, attempt.ID, ref, ordinal, event.Text)
+				case "tool_call":
+					return h.handleTool(ctx, attempt, event)
+				default:
+					return "", errors.New("unsupported backend event")
+				}
+			})
+			cancel()
+			h.clearActive(attempt.ID)
+			if dispatchErr == nil && outcome.Status == "completed" {
+				err = h.store.FinishAttempt(context.Background(), attempt.ID, ref, "completed")
+			} else if dispatchErr == nil && outcome.Status == "canceled" {
+				err = h.store.FinishCanceled(context.Background(), attempt.ID, ref)
+			} else {
+				fmt.Fprintln(os.Stderr, "sum: engine outcome could not be confirmed")
+				err = h.store.MarkUncertain(context.Background(), attempt.ID, ref)
+			}
+			if err != nil && !errors.Is(err, context.Canceled) {
+				_ = h.store.MarkUncertain(context.Background(), attempt.ID, ref)
+			}
+			if h.workerCtx.Err() != nil {
+				return
+			}
+		}
+	}
+}
+func (h *Host) clearActive(id int64) {
+	h.activeMu.Lock()
+	defer h.activeMu.Unlock()
+	if h.activeID == id {
+		h.activeID = 0
+		h.activeCancel = nil
+	}
+}
+func decodeTool(raw json.RawMessage, value any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return errors.New("invalid tool arguments")
+	}
+	return nil
+}
+func (h *Host) handleTool(ctx context.Context, attempt engine.Attempt, event engine.Event) (string, error) {
+	switch event.ToolName {
+	case "lookup_memory":
+		var input struct {
+			Name string `json:"name"`
+		}
+		if err := decodeTool(event.ToolInput, &input); err != nil || input.Name == "" || len(input.Name) > 128 {
+			return h.refuseTool(ctx, attempt, event)
+		}
+		receipt, err := h.store.LookupMemoryTool(ctx, attempt.Space, attempt.ID, event.ToolCallID, input.Name)
+		if err != nil {
+			return "", err
+		}
+		return receipt.Outcome, nil
+	case "propose_memory":
+		var input struct {
+			Name     string `json:"name"`
+			Content  string `json:"content"`
+			Revision int64  `json:"revision"`
+		}
+		if err := decodeTool(event.ToolInput, &input); err != nil || input.Name == "" || len(input.Name) > 128 || len(input.Content) > 64*1024 || input.Revision < 0 {
+			return h.refuseTool(ctx, attempt, event)
+		}
+		receipt, err := h.store.ProposeMemoryTool(ctx, attempt.Space, attempt.ID, event.ToolCallID, input.Name, input.Content, input.Revision)
+		if err != nil {
+			return "", err
+		}
+		return receipt.Outcome, nil
+	default:
+		return h.refuseTool(ctx, attempt, event)
+	}
+}
+func (h *Host) refuseTool(ctx context.Context, attempt engine.Attempt, event engine.Event) (string, error) {
+	receipt, err := h.store.RefuseTool(ctx, attempt.Space, attempt.ID, event.ToolCallID, event.ToolName, event.ToolInput)
+	if err != nil {
+		return "", err
+	}
+	return receipt.Outcome, nil
+}

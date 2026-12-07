@@ -1,0 +1,364 @@
+// Package host serves local Thread commands through an owner-only Unix socket.
+package host
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+	"golang.org/x/sys/unix"
+)
+
+type Host struct {
+	store        *store.Store
+	lock         *os.File
+	listener     net.Listener
+	mu           sync.Mutex
+	scopeMu      sync.RWMutex
+	closing      bool
+	active       map[net.Conn]struct{}
+	clients      sync.WaitGroup
+	closeOnce    sync.Once
+	closeErr     error
+	backend      engine.Backend
+	workerCtx    context.Context
+	workerCancel context.CancelFunc
+	worker       sync.WaitGroup
+	wake         chan struct{}
+	activeMu     sync.Mutex
+	activeID     int64
+	activeCancel context.CancelFunc
+}
+
+func Open(dir string) (*Host, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || info.Mode().Perm() != 0700 || stat.Uid != uint32(os.Getuid()) {
+		return nil, errors.New("runtime directory must be owned by the current user and have mode 0700")
+	}
+	lockFD, err := unix.Open(filepath.Join(dir, "host.lock"), unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	lock := os.NewFile(uintptr(lockFD), "host.lock")
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	lockOwner, ok := lockInfo.Sys().(*syscall.Stat_t)
+	if !ok || !lockInfo.Mode().IsRegular() || lockInfo.Mode().Perm()&0077 != 0 || lockOwner.Uid != uint32(os.Getuid()) {
+		lock.Close()
+		return nil, errors.New("host lock must be an owner-only regular file")
+	}
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("host lock: %w", err)
+	}
+	fail := func(e error) (*Host, error) { unix.Flock(int(lock.Fd()), unix.LOCK_UN); lock.Close(); return nil, e }
+	socket := filepath.Join(dir, "host.sock")
+	if len([]byte(socket)) >= 104 {
+		return fail(errors.New("runtime path is too long for a Unix socket"))
+	}
+	if info, err := os.Lstat(socket); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fail(errors.New("socket path is not a socket"))
+		}
+		conn, e := net.Dial("unix", socket)
+		if e == nil {
+			conn.Close()
+			return fail(errors.New("socket is active"))
+		}
+		if !errors.Is(e, unix.ECONNREFUSED) {
+			return fail(fmt.Errorf("check stale socket: %w", e))
+		}
+		if err = os.Remove(socket); err != nil {
+			return fail(err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fail(err)
+	}
+	databasePath := filepath.Join(dir, "state.sqlite")
+	info, err = os.Lstat(databasePath)
+	if errors.Is(err, os.ErrNotExist) {
+		file, e := os.OpenFile(databasePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if e != nil {
+			return fail(e)
+		}
+		if e = file.Close(); e != nil {
+			return fail(e)
+		}
+		info, err = os.Lstat(databasePath)
+	}
+	if err != nil {
+		return fail(err)
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || owner.Uid != uint32(os.Getuid()) {
+		return fail(errors.New("database must be an owner-only regular file"))
+	}
+	database, err := store.Open(databasePath)
+	if err != nil {
+		return fail(err)
+	}
+	if err = database.MarkInterrupted(context.Background()); err != nil {
+		database.Close()
+		return fail(err)
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		database.Close()
+		return fail(err)
+	}
+	if err = os.Chmod(socket, 0600); err != nil {
+		listener.Close()
+		database.Close()
+		return fail(err)
+	}
+	return &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), wake: make(chan struct{}, 1)}, nil
+}
+
+func (h *Host) Serve() error {
+	for {
+		conn, err := h.listener.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		peer, ok := conn.(*net.UnixConn)
+		if !ok || !ownerPeer(peer) {
+			conn.Close()
+			continue
+		}
+		h.mu.Lock()
+		if h.closing {
+			h.mu.Unlock()
+			conn.Close()
+			continue
+		}
+		h.clients.Add(1)
+		h.active[conn] = struct{}{}
+		h.mu.Unlock()
+		go func() {
+			defer h.clients.Done()
+			defer func() {
+				conn.Close()
+				h.mu.Lock()
+				delete(h.active, conn)
+				h.mu.Unlock()
+			}()
+			h.serveClient(conn)
+		}()
+	}
+}
+
+func (h *Host) serveClient(conn net.Conn) {
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	out := json.NewEncoder(conn)
+	for scanner.Scan() {
+		stop := false
+		var req protocol.Request
+		response := protocol.Response{Version: protocol.Version, EngineConfigured: h.backend != nil}
+		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			response.Error = "invalid request"
+		} else if req.Version != protocol.Version {
+			response.Error = "unsupported protocol version"
+		} else {
+			switch req.Command {
+			case "status":
+			case "list-spaces":
+				spaces, err := h.store.Spaces(context.Background())
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Spaces = spaces
+				}
+			case "stop":
+				stop = true
+			case "send":
+				receipt, err := h.store.Send(context.Background(), req.Space, req.RequestID, req.Text)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Receipt = &receipt
+					h.wakeWorker()
+				}
+			case "save-project":
+				h.scopeMu.Lock()
+				_, err := h.store.SaveProject(context.Background(), req.Space, req.RequestID, req.Name, req.Root, req.TargetRevision)
+				if err != nil {
+					response.Error = err.Error()
+				}
+				h.scopeMu.Unlock()
+			case "list-projects":
+				projects, err := h.store.Projects(context.Background(), req.Space)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Projects = projects
+				}
+			case "save-skill-source":
+				h.scopeMu.Lock()
+				_, err := h.store.SaveSkillSource(context.Background(), req.Space, req.RequestID, req.Name, req.Root, req.RelativePath, req.TargetRevision)
+				if err != nil {
+					response.Error = err.Error()
+				}
+				h.scopeMu.Unlock()
+			case "list-skills":
+				sources, err := h.store.SkillSources(context.Background(), req.Space)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.SkillSources = sources
+				}
+			case "read-skill":
+				h.scopeMu.RLock()
+				sources, err := h.store.SkillSources(context.Background(), req.Space)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					found := false
+					for _, source := range sources {
+						if source.Name == req.Name {
+							found = true
+							skill, e := readSkill(source)
+							if e != nil {
+								response.Error = e.Error()
+							} else {
+								response.Skill = &skill
+							}
+							break
+						}
+					}
+					if !found {
+						response.Error = "Skill source not found"
+					}
+				}
+				h.scopeMu.RUnlock()
+			case "cancel-attempt":
+				state, err := h.store.CancelAttempt(context.Background(), req.Space, req.RequestID, req.AttemptID)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.AttemptState = state
+					if state == "cancel_requested" {
+						h.cancelBackend(req.AttemptID)
+					}
+				}
+			case "continue-attempt":
+				id, err := h.store.ContinueAttempt(context.Background(), req.Space, req.RequestID, req.AttemptID)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.AttemptID = id
+					h.wakeWorker()
+				}
+			case "propose-memory":
+				decision, err := h.store.ProposeMemory(context.Background(), req.Space, req.RequestID, req.Name, req.Text, req.TargetRevision)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Decision = &decision
+				}
+			case "reject-memory":
+				err := h.store.RejectMemory(context.Background(), req.Space, req.DecisionID, req.DecisionRevision, req.TargetRevision, true)
+				if err != nil {
+					response.Error = err.Error()
+				}
+			case "accept-memory":
+				err := h.store.AcceptMemory(context.Background(), req.Space, req.DecisionID, req.DecisionRevision, req.TargetRevision, true)
+				if err != nil {
+					response.Error = err.Error()
+				}
+			case "add-result":
+				result, err := h.store.AddResult(context.Background(), req.Space, req.RequestID, req.Kind, req.Text, req.Origin, req.ArtifactHost, req.ArtifactPath)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Result = &result
+				}
+			case "save-view":
+				view, err := h.store.SaveView(context.Background(), req.Space, req.RequestID, req.Name, req.Kind, req.TargetRevision)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.View = &view
+				}
+			case "open-view":
+				view, results, err := h.store.OpenView(context.Background(), req.Space, req.Name)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.View = &view
+					response.Results = results
+				}
+			case "updates":
+				updates, err := h.store.Updates(context.Background(), req.Space, req.After)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Updates = &updates
+				}
+			case "snapshot":
+				snapshot, err := h.store.Snapshot(context.Background(), req.Space)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Snapshot = &snapshot
+				}
+			default:
+				response.Error = "unknown command"
+			}
+		}
+		if out.Encode(response) != nil {
+			return
+		}
+		if stop {
+			go h.Close()
+			return
+		}
+	}
+}
+
+// Close stops admission and disconnects attached clients before releasing the lock.
+func (h *Host) Close() error {
+	h.closeOnce.Do(func() {
+		h.mu.Lock()
+		h.closing = true
+		err := h.listener.Close()
+		for conn := range h.active {
+			conn.Close()
+		}
+		h.mu.Unlock()
+		h.clients.Wait()
+		if h.workerCancel != nil {
+			h.workerCancel()
+		}
+		h.worker.Wait()
+		interruptErr := h.store.MarkInterrupted(context.Background())
+		storeErr := h.store.Close()
+		lockErr := unix.Flock(int(h.lock.Fd()), unix.LOCK_UN)
+		closeErr := h.lock.Close()
+		h.closeErr = errors.Join(err, interruptErr, storeErr, lockErr, closeErr)
+	})
+	return h.closeErr
+}

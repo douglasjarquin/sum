@@ -37,7 +37,8 @@ Before actual native HC delegation or acceptance, follow the prerequisite check 
 For that native workflow, use an existing HC-backed Herdr terminal and the installed `hc --skill` contract.
 Codex running inside HC must use `--no-daemon` so its commands execute there.
 Missing identity or status support for actual HC operations requires supported-launch guidance, never an invented address or a hidden lead; independent maintenance can continue.
-There is no Sum build, setup, initialization, or service.
+For ordinary native Sum: There is no Sum build, setup, initialization, or service.
+The optional Go application is separate from native startup.
 Between sessions, [Update](skills/sum-update/SKILL.md) fast-forwards a clean instruction checkout and refreshes optional helpers that are already installed or explicitly requested.
 Ordinary Work, Review, Finish, and Resume do not invoke that procedure.
 

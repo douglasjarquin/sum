@@ -1,0 +1,175 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/host"
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/service"
+	"github.com/douglasjarquin/sum/apps/sum/internal/tui"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func waitForHost(socket string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		callCtx, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+		_, err := protocol.Call(callCtx, socket, protocol.Request{Command: "status"})
+		stop()
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("host did not become ready: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func run(args []string) error {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(base, "sum", "runtime")
+	if len(args) >= 2 && args[0] == "engine" {
+		switch args[1] {
+		case "login":
+			if len(args) > 3 {
+				return errors.New("usage: sum engine login [MODEL]")
+			}
+			model := defaultModel
+			if len(args) == 3 {
+				model = args[2]
+			}
+			return loginEngine(base, model)
+		case "logout":
+			if len(args) != 2 {
+				return errors.New("usage: sum engine logout")
+			}
+			profile := filepath.Join(base, "sum", "engine")
+			if err := privateDirectory(profile); errors.Is(err, os.ErrNotExist) {
+				fmt.Println("isolated local credential removed")
+				return nil
+			} else if err != nil {
+				return err
+			}
+			err := os.Remove(filepath.Join(profile, "auth.json"))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			fmt.Println("isolated local credential removed")
+			return nil
+		}
+		return errors.New("usage: sum engine login [MODEL] | logout")
+	}
+	if (len(args) == 1 && args[0] == "tui") || (len(args) == 3 && args[0] == "tui" && args[1] == "--space" && args[2] != "") {
+		socket := filepath.Join(dir, "host.sock")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, statusErr := protocol.Call(ctx, socket, protocol.Request{Command: "status"})
+		cancel()
+		if statusErr != nil {
+			configured, err := service.Configured()
+			if err != nil {
+				return err
+			}
+			if !configured {
+				return errors.New("host is not running; start it or opt in with sum host setup")
+			}
+			if err = service.Start(); err != nil {
+				return err
+			}
+			if err = waitForHost(socket, 5*time.Second); err != nil {
+				return err
+			}
+		}
+		space := ""
+		if len(args) == 3 {
+			space = args[2]
+		} else {
+			space, err = tui.Select(socket)
+			if err != nil {
+				return err
+			}
+			if space == "" {
+				return nil
+			}
+		}
+		return tui.Run(socket, space)
+	}
+	if len(args) != 2 || args[0] != "host" {
+		return errors.New("usage: sum host setup|start|run|status|stop | sum engine login [MODEL]|logout | sum tui [--space NAME]")
+	}
+	switch args[1] {
+	case "setup":
+		return service.Setup()
+	case "start":
+		return service.Start()
+	case "run":
+		h, err := host.Open(dir)
+		if err != nil {
+			return err
+		}
+		if err = configureEngine(h, base); err != nil {
+			return errors.Join(err, h.Close())
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				h.Close()
+			case <-done:
+			}
+		}()
+		err = h.Serve()
+		close(done)
+		return errors.Join(err, h.Close())
+	case "status", "stop":
+		if args[1] == "stop" {
+			configured, err := service.Configured()
+			if err != nil {
+				return err
+			}
+			if configured {
+				if err = service.Stop(); err != nil {
+					return err
+				}
+				fmt.Println("host service stopped")
+				return nil
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err = protocol.Call(ctx, filepath.Join(dir, "host.sock"), protocol.Request{Command: args[1]})
+		if err != nil {
+			return err
+		}
+		if args[1] == "status" {
+			fmt.Println("host is running")
+		} else {
+			fmt.Println("host is stopping")
+		}
+		return nil
+	default:
+		return errors.New("usage: sum host setup|start|run|status|stop")
+	}
+}

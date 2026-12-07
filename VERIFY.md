@@ -26,7 +26,8 @@ Explicitly invoking `mise run route:build` or `mise run judge:build` requires Ca
 A custom `SUM_BIN_DIR` must be an absolute path.
 `mise run verify`, `mise run test`, and ordinary Sum startup do not run the install tasks.
 Hosted CI installs pinned Rust `1.100.0` with `rustfmt` and `clippy`.
-No Sum runtime is built or installed.
+The optional Go application can be built with `mise run app:build` and checked with `mise run app:check`.
+These tasks do not install or start its host.
 Ordinary native Sum never requires Rust, Cargo, or an installed helper.
 Inside this repository the wrapper builds `sum-verify` from source with the pinned Go; adopting projects run a pinned release binary instead.
 
@@ -43,6 +44,7 @@ Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-ver
 
 | Check | Command | Proves |
 | --- | --- | --- |
+| Optional app | `mise run app:deps` once, then `mise run app:check` | Disposable SQLite, socket host, request identity, decision, terminal model, saved-view and offline Pi SDK policy checks; not authenticated engine or service acceptance |
 | Portable tools | `cd tools/verify && go test ./...`, `cd tests/portable && python3 ../../mise-tasks/fixture-git-env -- go test -count=1 ./...` | Scaffold, verifier, audit, capture, evidence, publication, and packaging behavior of the built `sum-verify` in disposable projects, without a Sum runtime |
 | Package and Bot contracts | `python3 mise-tasks/fixture-git-env -- python3 -m unittest discover -s tests -p 'test_*.py'` | Four native procedures plus maintainer discovery, entry packaging, protected immutable-baseline bytes, Bot recipe/invariant tests, Git isolation, active local links, and Cargo-free routing-helper absent/disabled fallback |
 | Routing helper | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` in `tools/route/` when Cargo is available, otherwise a documented skip | `sum-route` precedence, eligibility, deterministic ordering, unknown quota, changed templates, preview/select agreement, no-eligible-route results, side-effect-free contract metadata, checkout-scoped discovery compatibility, all eight structured fallback states, stale/fake binary refusal, bounded timeout, malformed-output rejection, and inaccessible-reservation handling against synthetic fixtures; not live native launch qualification |
@@ -50,7 +52,7 @@ Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-ver
 | Bounded judgments | `cargo test --manifest-path tools/judge/Cargo.toml` when Cargo is available, otherwise a documented skip | Optional typed judgment contract, loopback Jev adapter behavior, application guards, redaction, deadlines, cancellation, and fallback without live TypeSafe access |
 
 The optional `tools/route/discover.py` probe tests in the routing-helper lane require Python 3.11 or newer on `PATH` (or `SUM_ROUTE_PYTHON`); `mise run test` supplies the repository's pinned Python automatically, while standalone Cargo invocation needs that interpreter already available.
-`mise run lint` checks formatting and vets the `sum-verify` module and the standalone Go test module; when Cargo, rustfmt, or clippy is available it also checks the optional Rust helpers.
+`mise run lint` checks formatting and vets the optional app, the `sum-verify` module and the standalone Go test module; when Cargo, rustfmt, or clippy is available it also checks the optional Rust helpers.
 `mise run test` runs retained Go/Python suites for iteration and runs the routing-helper and bounded-judgment tests when Cargo is available.
 `mise run web:test` runs website unit and e2e browser checks; `mise run web:deps` installs its optional Chromium browser once.
 Before opening a PR for a website change, run `mise run web:test` locally as a required browser lane separate from the canonical aggregate.

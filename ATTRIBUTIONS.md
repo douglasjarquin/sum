@@ -4,7 +4,9 @@ I am building sum for myself, to the highest standard I can achieve. I am not tr
 
 This page distinguishes conceptual inspiration, direct dependency, adapted code, historical lineage, and integrations still being evaluated. Replacing a dependency later does not erase the credit recorded here. It supplements, and never replaces, the license and source notices carried alongside any copied material.
 
-The current package uses installed HC commands directly and ships no runtime or bundled dependencies.
+The native instruction package uses installed HC commands directly and bundles no HC runtime.
+The separate optional Go application uses [Bubble Tea](https://github.com/charmbracelet/bubbletea), [Bubbles](https://github.com/charmbracelet/bubbles), [Lip Gloss](https://github.com/charmbracelet/lipgloss), and [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite).
+Its experimental engine sidecar uses the [Pi SDK](https://github.com/earendil-works/pi) and [TypeBox](https://github.com/sinclairzx81/typebox); their licenses remain with their distributions.
 Descriptions of removed integrations below preserve historical credit rather than promise current capabilities.
 The retained evidence publisher keeps its adjacent source attribution and license notices.
 

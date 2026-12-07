@@ -7,7 +7,8 @@ tags: [sum, instructions, verification, astro]
 
 # Develop the current Sum product
 
-Sum distributes instructions and skills for native HC; it has no runtime to build, initialize, or install.
+Sum distributes instructions and skills for native HC; ordinary native use has no runtime to build, initialize, or install.
+The optional Go application is separate from native startup.
 Use the repository's current `AGENTS.md` and four procedures, preserving the user's role assignment and chosen harness, account, model, and permissions.
 Keep native HC prerequisites separate from offline developer verification; source checks do not qualify authenticated native conversations.
 
@@ -16,7 +17,8 @@ Use an existing mise task for repository commands.
 If the command needs a new entry point, add a file task under `mise-tasks/`.
 Do not create one-off scripts.
 Keep reusable implementation code and tests with the code they support.
-Keep Go limited to the `sum-verify` verification tool under `tools/verify/` and the portable tooling tests; do not rebuild the deleted runtime or introduce a transport service.
+Keep the optional Go application under `apps/sum/` and separate from the `sum-verify` tool and portable tooling tests.
+Do not make the application host or its transport a native startup prerequisite.
 Treat the Grok Bot packs and preserved software-factory contracts as separate products and change them only within explicit scope.
 Use TypeScript for new code you would otherwise write in JavaScript, including scripts, tests, and tooling.
 Do not add hand-written `.mjs` files.

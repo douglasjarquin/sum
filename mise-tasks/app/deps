@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+#MISE description="Install pinned optional app sidecar dependencies"
+set -euo pipefail
+cd "$(dirname "$0")/../../apps/sum/sidecar"
+export PATH="$(dirname "$(mise which node)"):${PATH:-}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+: > "$tmp/global.npmrc"
+npm_config_userconfig=/dev/null npm_config_globalconfig="$tmp/global.npmrc" \
+  npm_config_cache="$tmp/cache" npm_config_registry=https://registry.npmjs.org/ \
+  npm ci --ignore-scripts --no-audit --no-fund

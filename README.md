@@ -14,7 +14,9 @@ It launches a native HC worker for implementation, investigation, builds, and CI
 3. For Codex use `codex --no-daemon`; preserve your usual account, model, and permissions.
 4. Give the agent the task; [AGENTS.md](AGENTS.md) is the shared entry contract.
 
-There is no Sum executable, build, setup, initialization, generated runtime installation, or service.
+Ordinary native startup requires no Sum executable, build, setup, initialization, or service.
+The separate [optional Go application](apps/sum/README.md) is in development; its engine and service acceptance are not yet established.
+Its experimental Pi SDK sidecar requires the repository-pinned Node runtime and dependencies installed by `mise run app:deps`; native startup does not use them.
 The optional `sum-verify` developer tool for the [verification contract](VERIFY.md) is separate and is never needed to use the instructions.
 The optional `sum-route` helper likewise has a checkout-scoped compatibility contract in [template routing](docs/routing.md); reading instructions never builds it, and direct startup plus manual or fixed launches work without it.
 Read [native prerequisites and qualification limits](docs/native-hc.md) before delegation.

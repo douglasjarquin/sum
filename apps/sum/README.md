@@ -1,0 +1,31 @@
+# Optional Sum Thread application
+
+This application is experimental and separate from native Sum startup.
+The Pi engine and the macOS and Linux user-service journeys remain subject to live qualification.
+
+Build with the repository's pinned Go and Node versions:
+
+```sh
+mise run app:deps
+mise run app:build
+```
+
+The output directory contains the executable, its private Pi sidecar, Node, and the sidecar's pinned dependencies.
+Keep the directory together.
+Stop an installed host before rebuilding its output directory.
+
+To opt into the isolated Pi-managed sign-in, run `.artifacts/sum/sum engine login [MODEL]` in an interactive terminal.
+The default model is `gpt-6.1-terra`; the provider must make the selected model available to the account.
+Pi starts an OAuth flow and stores its credential in the private engine profile; the Go host does not read or copy the credential.
+Stop the host before running `sum engine logout`; logout removes the local credential but does not revoke it with the provider.
+Restart a running host after login.
+
+Run `.artifacts/sum/sum host run` in the foreground, or opt into the user service with `sum host setup` and `sum host start`.
+Use `sum tui` to select a space, or `sum tui --space NAME` to attach directly.
+The host retains messages before acknowledging them and shows uncertain attempts rather than replaying them.
+Later work in the same space waits until matching completion evidence or an explicit continuation resolves uncertainty.
+A completed continuation can allow later work; canceling it does not resolve the original uncertainty.
+
+Without an engine sign-in the host can retain and display Thread state, but it does not generate assistant responses.
+The engine currently restores completed text turns from the same space, not incomplete turns or hidden provider history.
+An interrupted provider turn cannot yet be reconciled from a backend session; the host marks it uncertain.
