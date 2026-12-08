@@ -1,0 +1,209 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"testing"
+)
+
+func TestApprovedTaskOperationsKeepFactsSeparate(t *testing.T) {
+	ctx := context.Background()
+	s := openWork(t)
+	now := int64(1_700_000_000_000)
+	queued, err := s.CreateTask(ctx, "work", "create-1", "Ship the board", "when-ready", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued.Lifecycle != "open" || queued.Group != GroupQueued {
+		t.Fatalf("queued task: %+v", queued)
+	}
+	backlog, err := s.CreateTask(ctx, "work", "create-2", "Wait for a word", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backlog.Group != GroupBacklog {
+		t.Fatalf("backlog group: %s", backlog.Group)
+	}
+	if _, err = s.QueueTask(ctx, "work", queued.ID, now); err != ErrAlreadyQueued {
+		t.Fatalf("queue of queued task: %v", err)
+	}
+	moved, err := s.QueueTask(ctx, "work", backlog.ID, now)
+	if err != nil || moved.StartPolicy != "when-ready" || moved.Group != GroupQueued {
+		t.Fatalf("queue: %+v %v", moved, err)
+	}
+	if _, err = s.StartTask(ctx, "work", moved.ID, now); err != ErrAlreadyQueued {
+		t.Fatalf("start of queued task: %v", err)
+	}
+	held, err := s.CreateTask(ctx, "work", "create-3", "Held", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err = s.AddHold(ctx, "work", held.ID, now, "needs a decision")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.StartTask(ctx, "work", held.ID, now); err != ErrHeld {
+		t.Fatalf("held start: %v", err)
+	}
+	if held.Group != GroupBacklog || held.Lifecycle != "open" {
+		t.Fatalf("hold changed lifecycle: %+v", held)
+	}
+	blocked, err := s.CreateTask(ctx, "work", "create-4", "Blocked", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.AddDependency(ctx, "work", blocked.ID, queued.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.StartTask(ctx, "work", blocked.ID, now); err != ErrBlocked {
+		t.Fatalf("blocked start: %v", err)
+	}
+	fresh, err := s.CreateTask(ctx, "work", "create-5", "Start me", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := s.StartTask(ctx, "work", fresh.ID, now+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started.Lifecycle != "active" || started.Activity != "starting" || started.Group != GroupQueued {
+		t.Fatalf("starting task is not queued: %+v", started)
+	}
+	spec := LaunchSpec{Profile: "codex-astra-62-med-fast", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: "/tmp/work"}
+	intent, err := s.BeginLaunch(ctx, "work", started.ID, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RecordLaunch(ctx, intent.ID, LaunchRecord{Kind: "started", Address: "t7"}); err != nil {
+		t.Fatal(err)
+	}
+	reported, err := s.RecordTurn(ctx, "work", started.ID, intent.ID, now+2, "report", "turn finished", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reported.Lifecycle != "active" || reported.Activity != "idle" || reported.Group != GroupWorking {
+		t.Fatalf("turn closed the task: %+v", reported)
+	}
+	if len(reported.Reports) != 1 || reported.Reports[0].Content != "turn finished" {
+		t.Fatalf("report provenance: %+v", reported.Reports)
+	}
+	if _, err = s.CloseTask(ctx, "work", started.ID, now+3, "", "lead"); err != ErrCloseEvidence {
+		t.Fatalf("empty close: %v", err)
+	}
+	closed, err := s.CloseTask(ctx, "work", started.ID, now+3, "report accepted", "lead")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closed.Lifecycle != "done" || closed.Group != GroupDone || closed.ClosureEvidence != "report accepted" {
+		t.Fatalf("close: %+v", closed)
+	}
+	again, err := s.CloseTask(ctx, "work", started.ID, now+4, "report accepted", "lead")
+	if err != nil || again.ClosedAt != closed.ClosedAt {
+		t.Fatalf("repeat close: %+v %v", again, err)
+	}
+	if _, err = s.CloseTask(ctx, "work", started.ID, now+5, "other evidence", "lead"); err != ErrConflict {
+		t.Fatalf("conflicting close: %v", err)
+	}
+	linked, err := s.LinkFactory(ctx, "work", queued.ID, now, "owner/name", 432)
+	if err != nil || linked.FactoryIssue != 432 || linked.Lifecycle != "open" {
+		t.Fatalf("factory link: %+v %v", linked, err)
+	}
+	var statusColumn int
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('work_tasks') WHERE name='factory_status' OR name='group'`).Scan(&statusColumn); err != nil {
+		t.Fatal(err)
+	}
+	if statusColumn != 0 {
+		t.Fatal("display group or factory status is stored")
+	}
+}
+
+func TestApprovedParkResumeAndDecision(t *testing.T) {
+	ctx := context.Background()
+	s := openWork(t)
+	now := int64(1_700_000_000_000)
+	task, err := s.CreateTask(ctx, "work", "create", "Park me", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = s.StartTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parked, err := s.ParkTask(ctx, "work", task.ID, now+1)
+	if err != nil || !parked.Parked || parked.Group != GroupBacklog || parked.Lifecycle != "active" {
+		t.Fatalf("park: %+v %v", parked, err)
+	}
+	resumed, err := s.ResumeTask(ctx, "work", task.ID, now+2)
+	if err != nil || resumed.Parked || resumed.Activity != "starting" {
+		t.Fatalf("resume: %+v %v", resumed, err)
+	}
+	asking, err := s.OpenDecision(ctx, "work", task.ID, now+3, "Continue?")
+	if err != nil || asking.Group != GroupWaiting || asking.Lifecycle != "active" {
+		t.Fatalf("decision group: %+v %v", asking, err)
+	}
+	settled, err := s.SettleDecision(ctx, "work", task.ID, asking.Decisions[0].ID, asking.Decisions[0].Revision, now+4, "yes")
+	if err != nil || settled.Group == GroupWaiting || settled.Decisions[0].State != "settled" {
+		t.Fatalf("settle: %+v %v", settled, err)
+	}
+}
+
+func TestApprovedCancelLeavesTheTaskOpen(t *testing.T) {
+	ctx := context.Background()
+	s := openWork(t)
+	now := int64(1_700_000_000_000)
+	task, err := s.CreateTask(ctx, "work", "create", "Cancel me", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = s.StartTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := s.InterruptTask(ctx, "work", task.ID, now+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Lifecycle != "active" || cancelled.Activity != "interrupted" || cancelled.Group != GroupWorking {
+		t.Fatalf("cancel closed or regrouped the task: %+v", cancelled)
+	}
+}
+
+func TestApprovedVersion1DatabaseGainsWorkTables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(initialSchema); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var version int
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 {
+		t.Fatalf("version %d", version)
+	}
+	if _, err = s.CreateTask(context.Background(), "work", "create", "Migrated", "on-request", 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func openWork(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}

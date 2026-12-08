@@ -12,23 +12,37 @@ type Skill struct {
 }
 
 type Request struct {
-	Version          int    `json:"version"`
-	Command          string `json:"command"`
-	Space            string `json:"space,omitempty"`
-	RequestID        string `json:"request_id,omitempty"`
-	Text             string `json:"text,omitempty"`
-	Name             string `json:"name,omitempty"`
-	DecisionID       int64  `json:"decision_id,omitempty"`
-	AttemptID        int64  `json:"attempt_id,omitempty"`
-	After            int64  `json:"after,omitempty"`
-	DecisionRevision int64  `json:"decision_revision,omitempty"`
-	TargetRevision   int64  `json:"target_revision,omitempty"`
-	Kind             string `json:"kind,omitempty"`
-	Origin           string `json:"origin,omitempty"`
-	ArtifactHost     string `json:"artifact_host,omitempty"`
-	ArtifactPath     string `json:"artifact_path,omitempty"`
-	Root             string `json:"root,omitempty"`
-	RelativePath     string `json:"relative_path,omitempty"`
+	Version          int      `json:"version"`
+	Command          string   `json:"command"`
+	Space            string   `json:"space,omitempty"`
+	RequestID        string   `json:"request_id,omitempty"`
+	Text             string   `json:"text,omitempty"`
+	Name             string   `json:"name,omitempty"`
+	DecisionID       int64    `json:"decision_id,omitempty"`
+	AttemptID        int64    `json:"attempt_id,omitempty"`
+	After            int64    `json:"after,omitempty"`
+	DecisionRevision int64    `json:"decision_revision,omitempty"`
+	TargetRevision   int64    `json:"target_revision,omitempty"`
+	Kind             string   `json:"kind,omitempty"`
+	Origin           string   `json:"origin,omitempty"`
+	ArtifactHost     string   `json:"artifact_host,omitempty"`
+	ArtifactPath     string   `json:"artifact_path,omitempty"`
+	Root             string   `json:"root,omitempty"`
+	RelativePath     string   `json:"relative_path,omitempty"`
+	TaskID           int64    `json:"task_id,omitempty"`
+	Policy           string   `json:"policy,omitempty"`
+	Profile          string   `json:"profile,omitempty"`
+	Harness          string   `json:"harness,omitempty"`
+	Parentage        string   `json:"parentage,omitempty"`
+	ParentAddress    string   `json:"parent_address,omitempty"`
+	Argv             []string `json:"argv,omitempty"`
+	Cwd              string   `json:"cwd,omitempty"`
+	Authority        string   `json:"authority,omitempty"`
+	Issue            int64    `json:"issue,omitempty"`
+	Repo             string   `json:"repo,omitempty"`
+	HoldID           int64    `json:"hold_id,omitempty"`
+	WaitsOn          int64    `json:"waits_on,omitempty"`
+	Now              int64    `json:"now,omitempty"`
 }
 
 type Response struct {
@@ -48,4 +62,7 @@ type Response struct {
 	Skill            *Skill              `json:"skill,omitempty"`
 	SkillSources     []store.SkillSource `json:"skill_sources,omitempty"`
 	Projects         []store.Project     `json:"projects,omitempty"`
+	Task             *store.WorkTask     `json:"task,omitempty"`
+	Board            *store.Board        `json:"board,omitempty"`
+	Screen           string              `json:"screen,omitempty"`
 }

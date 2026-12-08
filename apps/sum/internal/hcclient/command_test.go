@@ -1,0 +1,62 @@
+package hcclient
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+)
+
+func TestApprovedCodexLaunchUsesNoDaemonAndOutlivingParentage(t *testing.T) {
+	args, err := Command(store.LaunchSpec{Cwd: "/work", Parentage: "no_parent", Argv: []string{"codex", "--no-daemon", "brief"}}, "w1-1", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, "\n")
+	for _, want := range []string{"--bg", "--json", "--no-parent", "--", "codex", "--no-daemon"} {
+		if !contains(args, want) {
+			t.Fatalf("missing %s in %s", want, joined)
+		}
+	}
+	if contains(args, "--parent") {
+		t.Fatalf("no_parent named a parent: %s", joined)
+	}
+	parented, err := Command(store.LaunchSpec{Cwd: "/work", Parentage: "qualified_parent", ParentAddress: "t3", Argv: []string{"grok"}}, "w1-1", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(parented, "--outlive-parent") || !contains(parented, "t3") {
+		t.Fatalf("qualified parent: %v", parented)
+	}
+	if _, err = Command(store.LaunchSpec{Cwd: "/work", Argv: []string{"codex"}}, "w1-1", 1, 1); err == nil {
+		t.Fatal("default parentage was accepted")
+	}
+}
+
+func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
+	if got := ClassifyRun(1, "", "connection reset"); got.Kind != "ambiguous" {
+		t.Fatalf("lost response: %+v", got)
+	}
+	if got := ClassifyRun(1, `{"error":{"data":{"kind":"spawn_failed"}}}`, ""); got.Kind != "nonstart" {
+		t.Fatalf("spawn failure: %+v", got)
+	}
+	if got := ClassifyRun(0, `{"address":"t7","state":"live"}`, ""); got.Kind != "started" || got.Address != "t7" {
+		t.Fatalf("started: %+v", got)
+	}
+	known, status, finished := ParseStatus(`{"address":"t7","state":"live","status":{"state":"working"}}`)
+	if !known || status != "working" || finished {
+		t.Fatalf("status: %v %s %v", known, status, finished)
+	}
+	if known, _, _ = ParseStatus(`{"address":"t7","state":"live","status":{"state":"pondering"}}`); known {
+		t.Fatal("unsupported status was treated as known")
+	}
+}
+
+func contains(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
+}

@@ -39,6 +39,7 @@ type Host struct {
 	activeMu     sync.Mutex
 	activeID     int64
 	activeCancel context.CancelFunc
+	launcher     WorkerLauncher
 }
 
 func Open(dir string) (*Host, error) {
@@ -333,7 +334,13 @@ func (h *Host) serveClient(conn net.Conn) {
 					response.Snapshot = &snapshot
 				}
 			default:
-				response.Error = "unknown command"
+				if taskCommand(req.Command) {
+					taskResponse := h.handleTask(req)
+					taskResponse.EngineConfigured = response.EngineConfigured
+					response = taskResponse
+				} else {
+					response.Error = "unknown command"
+				}
 			}
 		}
 		var ack chan struct{}

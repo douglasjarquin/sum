@@ -90,7 +90,7 @@ func migrate(db *sql.DB, schema string) error {
 		tx.Rollback()
 		return err
 	}
-	if version > 1 {
+	if version > 2 {
 		tx.Rollback()
 		return fmt.Errorf("unsupported database version %d", version)
 	}
@@ -106,6 +106,17 @@ func migrate(db *sql.DB, schema string) error {
 		}
 		_, err = tx.Exec(schema)
 		if err != nil {
+			tx.Rollback()
+			return err
+		}
+		version = 1
+	}
+	if version == 1 {
+		if _, err = tx.Exec(workSchema); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err = tx.Exec(`PRAGMA user_version=2`); err != nil {
 			tx.Rollback()
 			return err
 		}

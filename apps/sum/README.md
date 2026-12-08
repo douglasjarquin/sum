@@ -26,6 +26,9 @@ Set `SUM_SERVICE_LABEL` to a distinct alphanumeric, dot, underscore, or hyphen l
 The service definition carries its configured state directory into the host process.
 Use `sum tui` to select a space, or `sum tui --space NAME` to attach directly.
 The host retains messages before acknowledging them and shows uncertain attempts rather than replaying them.
+Task board commands use the same socket: lifecycle, activity, start policy, dependencies, holds, decisions and closure stay separate, and the board groups are derived from those facts.
+A worker turn report does not close a task.
+A launch intent is stored before HC is asked to start a worker, and an unresolved launch is reconciled before a replacement.
 Later work in the same space waits until matching completion evidence or an explicit continuation resolves uncertainty.
 A completed continuation can allow later work; canceling it does not resolve the original uncertainty.
 
