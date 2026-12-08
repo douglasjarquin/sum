@@ -249,42 +249,48 @@ func ParseList(body string) ([]Listed, error) {
 }
 
 func ParseStatus(body string) (known bool, status string, finished bool) {
-	present, status, finished := TerminalStatus(body)
-	if !present || status == "" || status == "unreported" || status == "unknown" {
+	_, status, finished = TerminalStatus(body)
+	switch status {
+	case "idle", "working", "done", "blocked", "error":
+		return true, status, finished
+	default:
 		return false, "", finished
 	}
-	return true, status, finished
 }
 
-// TerminalStatus separates a live terminal from a reported agent status.
-// A null status is unreported, not proof that the terminal is gone.
-func TerminalStatus(body string) (present bool, status string, finished bool) {
+// TerminalStatus reports whether the terminal is live apart from its agent status.
+// HC 0.1.17 puts that status in a top-level string; older JSON nests it under status.state.
+func TerminalStatus(body string) (live bool, status string, finished bool) {
 	var payload map[string]any
 	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil {
 		return false, "", false
 	}
-	address, _ := payload["address"].(string)
 	state, _ := payload["state"].(string)
-	if address == "" && state == "" {
-		return false, "", false
-	}
 	finished = state == "finished"
-	raw, exists := payload["status"]
-	if !exists || raw == nil {
-		return true, "unreported", finished
+	live = state == "live"
+	return live, agentStatus(payload["status"]), finished
+}
+
+func agentStatus(raw any) string {
+	switch typed := raw.(type) {
+	case string:
+		return recognizedStatus(typed)
+	case map[string]any:
+		value, _ := typed["state"].(string)
+		return recognizedStatus(value)
+	default:
+		return ""
 	}
-	statusNode, ok := raw.(map[string]any)
-	if !ok {
-		return true, "unknown", finished
-	}
-	value, _ := statusNode["state"].(string)
+}
+
+func recognizedStatus(value string) string {
 	switch value {
 	case "idle", "working", "done", "blocked", "error":
-		return true, value, finished
+		return value
 	case "":
-		return true, "unreported", finished
+		return ""
 	default:
-		return true, "unknown", finished
+		return "unknown"
 	}
 }
 

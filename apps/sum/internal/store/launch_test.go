@@ -217,7 +217,10 @@ func TestApprovedLaunchArgvNamesTheHarnessOrVerifiedTemplate(t *testing.T) {
 	write("codex-open", "/opt/codex/bin/codex")
 	write("devin-pin", "/opt/devin/bin/devin --model swe")
 	write("grok-pin", "/opt/homebrew/bin/grok --model grok-4.7")
-	if err := os.WriteFile(filepath.Join(templates, "alias.md"), []byte("---\nname: other\ncommand: devin --model swe\n---\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(templates, "alias.md"), []byte("---\ncommand: other --model swe\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(templates, "devin-plain.md"), []byte("---\ncommand: \"/opt/devin/bin/devin --model swe\"\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	harnesses := []string{"codex", "devin", "grok"}
@@ -230,8 +233,7 @@ func TestApprovedLaunchArgvNamesTheHarnessOrVerifiedTemplate(t *testing.T) {
 			forms := [][]string{
 				append([]string{harness}, argvTail...),
 				append([]string{"/opt/" + harness + "/bin/" + harness}, argvTail...),
-				append([]string{"FOO=bar", harness}, argvTail...),
-				append([]string{"/usr/bin/env", "FOO=bar", "/opt/" + harness + "/bin/" + harness}, argvTail...),
+				append([]string{"/usr/bin/env", "-u", "FOO", "BAR=", "/opt/" + harness + "/bin/" + harness}, argvTail...),
 			}
 			wantAccept := harness != "codex" || daemon
 			for _, argv := range forms {
@@ -269,5 +271,21 @@ func TestApprovedLaunchArgvNamesTheHarnessOrVerifiedTemplate(t *testing.T) {
 	}
 	if err := validateLaunch(LaunchSpec{Profile: "devin-pin", Harness: "grok", Argv: []string{"devin-pin"}, Parentage: "no_parent", Cwd: "/tmp/work"}); !errors.Is(err, ErrLaunchRefused) {
 		t.Fatalf("template harness mismatch: %v", err)
+	}
+	if err := validateLaunch(LaunchSpec{Profile: "devin-plain", Harness: "devin", Argv: []string{"devin-plain"}, Parentage: "no_parent", Cwd: "/tmp/work"}); err != nil {
+		t.Fatalf("template without a name key: %v", err)
+	}
+	refused := []LaunchSpec{
+		{Profile: "pin", Harness: "devin", Argv: []string{"FOO=bar", "devin"}, Parentage: "no_parent", Cwd: "/tmp/work"},
+		{Profile: "pin", Harness: "devin", Argv: []string{"/usr/bin/env", "-i", "devin"}, Parentage: "no_parent", Cwd: "/tmp/work"},
+		{Profile: "pin", Harness: "devin", Argv: []string{"/usr/bin/env", "HC_TERMINAL_ID=other", "devin"}, Parentage: "no_parent", Cwd: "/tmp/work"},
+		{Profile: "pin", Harness: "devin", Argv: []string{"/usr/bin/env", "-u", "HC_SCOPE", "devin"}, Parentage: "no_parent", Cwd: "/tmp/work"},
+		{Profile: "devin-pin", Harness: "devin", Argv: []string{"/usr/bin/env", "FOO=bar", "devin-pin"}, Parentage: "no_parent", Cwd: "/tmp/work"},
+		{Profile: "pin", Harness: "codex", Argv: []string{"--no-daemon", "codex"}, Parentage: "no_parent", Cwd: "/tmp/work"},
+	}
+	for _, spec := range refused {
+		if err := validateLaunch(spec); !errors.Is(err, ErrLaunchRefused) {
+			t.Fatalf("argv %v accepted: %v", spec.Argv, err)
+		}
 	}
 }

@@ -2,7 +2,9 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -17,7 +19,7 @@ import (
 type WorkerLauncher interface {
 	Launch(ctx context.Context, args []string) (store.LaunchRecord, error)
 	List(ctx context.Context, name string) (bool, []store.ListedTerminal, error)
-	Get(ctx context.Context, address string) (known bool, status string, finished bool, err error)
+	Get(ctx context.Context, address string) (live bool, status string, finished bool, err error)
 	Send(ctx context.Context, address, text, guard string) error
 	Read(ctx context.Context, address string) (string, error)
 	Keys(ctx context.Context, address string, keys []string) error
@@ -76,8 +78,8 @@ func (r realLauncher) Get(ctx context.Context, address string) (bool, string, bo
 	if exit != 0 {
 		return false, "", false, hcclient.Failure(stdout, stderr, "hc get failed")
 	}
-	present, status, finished := hcclient.TerminalStatus(stdout)
-	return present, status, finished, nil
+	live, status, finished := hcclient.TerminalStatus(stdout)
+	return live, status, finished, nil
 }
 
 func (r realLauncher) Send(ctx context.Context, address, text, guard string) error {
@@ -312,10 +314,11 @@ func (h *Host) observeWorker(ctx context.Context, req protocol.Request, now int6
 	if task.Writer == nil || task.Writer.Address == "" {
 		return task, errors.New("task has no writer address")
 	}
-	known, status, finished, err := h.useLauncher().Get(ctx, task.Writer.Address)
+	live, status, finished, err := h.useLauncher().Get(ctx, task.Writer.Address)
 	if err != nil {
 		return task, err
 	}
+	known, status, finished := hcclient.ParseStatus(terminalJSON(live, status, finished))
 	if err = h.store.ApplyStatus(ctx, task.Writer.IntentID, known, status, finished); err != nil {
 		return task, err
 	}
@@ -342,13 +345,6 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 	if !present || finished {
 		return task, errors.New("send refused: writer is not live")
 	}
-	// A live terminal can exist before the agent reports a status. Waiting is how that status is learned; a timeout is not a send.
-	if status == "unreported" {
-		status, err = launcher.Wait(ctx, task.Writer.Address)
-		if err != nil {
-			return task, err
-		}
-	}
 	if !intent.FirstSent {
 		confirmed, err := h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd)
 		if err != nil {
@@ -356,13 +352,34 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 		}
 		if confirmed {
 			status = "idle"
+		} else if status == "" {
+			// A live terminal can exist before it reports a status or draws a dialog. A timeout is not a send.
+			status, err = launcher.Wait(ctx, task.Writer.Address)
+			if err != nil {
+				return task, err
+			}
+			confirmed, err = h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd)
+			if err != nil {
+				return task, err
+			}
+			if confirmed {
+				status = "idle"
+			}
 		}
 	}
 	guard, err := sendGuard(true, status, false)
 	if err != nil {
 		return task, err
 	}
-	if err = launcher.Send(ctx, task.Writer.Address, req.Text, guard); err != nil {
+	if err = launcher.Send(ctx, task.Writer.Address, req.Text, guard); err != nil && guard == "idle" && strings.Contains(err.Error(), "output has not settled") {
+		if _, waitErr := launcher.Wait(ctx, task.Writer.Address); waitErr == nil {
+			live, again, done, getErr := launcher.Get(ctx, task.Writer.Address)
+			if getErr == nil && live && !done && again == "idle" {
+				err = launcher.Send(ctx, task.Writer.Address, req.Text, guard)
+			}
+		}
+	}
+	if err != nil {
 		return task, err
 	}
 	if !intent.FirstSent {
@@ -421,7 +438,16 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 	if !present || finished || !trustMatchesDirectory(text, cwd) {
 		return false, errors.New("send refused: workspace trust did not match the launch directory")
 	}
-	if err = launcher.Keys(ctx, address, []string{"enter"}); err != nil {
+	key, ok := trustKey(text)
+	if !ok {
+		return false, errors.New("send refused: unrecognized dialog")
+	}
+	if err = launcher.Keys(ctx, address, []string{key}); err != nil {
+		return false, err
+	}
+	// Wait before reading again so a slow redraw is not treated as a cleared prompt.
+	status, err := launcher.Wait(ctx, address)
+	if err != nil {
 		return false, err
 	}
 	screen, err = launcher.Read(ctx, address)
@@ -431,30 +457,57 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 	if directoryTrustPrompt(hcclient.ScreenText(screen)) || unrecognizedDialog(hcclient.ScreenText(screen)) {
 		return false, errors.New("send refused: workspace trust prompt remained")
 	}
-	status, err := launcher.Wait(ctx, address)
-	if err != nil {
-		return false, err
-	}
 	if status != "idle" {
-		return false, errors.New("send refused: status " + status)
+		status, err = launcher.Wait(ctx, address)
+		if err != nil {
+			return false, err
+		}
+		if status != "idle" {
+			return false, errors.New("send refused: status " + status)
+		}
 	}
 	return true, nil
 }
 
 func directoryTrustPrompt(text string) bool {
 	lower := strings.ToLower(text)
-	if strings.Contains(lower, "sign in") || strings.Contains(lower, "log in") || strings.Contains(lower, "password") || strings.Contains(lower, "billing") || strings.Contains(lower, "payment") || strings.Contains(lower, "account") {
+	if trustExcluded(lower) {
 		return false
 	}
-	if strings.Contains(lower, "all workspaces") || strings.Contains(lower, "all directories") || strings.Contains(lower, "trust all") || strings.Contains(lower, "parent directory") {
-		return false
+	_, ok := trustKey(text)
+	return strings.Contains(lower, "trust") && (strings.Contains(lower, "directory") || strings.Contains(lower, "workspace") || strings.Contains(lower, "folder")) && ok
+}
+
+func trustExcluded(lower string) bool {
+	for _, phrase := range []string{"sign in", "log in", "password", "billing", "payment", "account", "api key", "token", "update", "setup", "bypass", "all workspaces", "all directories", "trust all", "parent directory"} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
 	}
-	return strings.Contains(lower, "trust") && (strings.Contains(lower, "directory") || strings.Contains(lower, "workspace") || strings.Contains(lower, "folder")) && strings.Contains(lower, "yes, trust")
+	return false
+}
+
+func trustKey(text string) (string, bool) {
+	for _, line := range strings.Split(text, "\n") {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "yes, trust") || strings.Contains(lower, "yes, proceed") || strings.Contains(lower, "yes, continue") {
+			return confirmationKey(line), true
+		}
+	}
+	return "", false
+}
+
+func confirmationKey(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) > 0 && len(fields[len(fields)-1]) == 1 {
+		return strings.ToLower(fields[len(fields)-1])
+	}
+	return "enter"
 }
 
 func unrecognizedDialog(text string) bool {
 	lower := strings.ToLower(text)
-	if strings.Contains(lower, "sign in") || strings.Contains(lower, "log in") || strings.Contains(lower, "password") || strings.Contains(lower, "billing") || strings.Contains(lower, "payment") {
+	if trustExcluded(lower) {
 		return true
 	}
 	return strings.Contains(lower, "yes,") && strings.Contains(lower, "no,")
@@ -465,20 +518,56 @@ func trustMatchesDirectory(text, cwd string) bool {
 	if err != nil {
 		want = filepath.Clean(cwd)
 	}
-	for _, token := range strings.Fields(text) {
-		if !strings.HasPrefix(token, "/") {
+	paths := absolutePaths(text)
+	if len(paths) == 0 {
+		return false
+	}
+	matched := false
+	for _, path := range paths {
+		got, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			if _, statErr := os.Stat(path); statErr != nil {
+				continue
+			}
+			got = filepath.Clean(path)
+		}
+		if got != want {
+			return false
+		}
+		matched = true
+	}
+	return matched
+}
+
+func terminalJSON(live bool, status string, finished bool) string {
+	state := ""
+	if live {
+		state = "live"
+	}
+	if finished {
+		state = "finished"
+	}
+	body, _ := json.Marshal(map[string]string{"state": state, "status": status})
+	return string(body)
+}
+
+func absolutePaths(text string) []string {
+	var paths []string
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		slash := strings.Index(trimmed, "/")
+		if slash < 0 {
 			continue
 		}
-		token = strings.TrimRight(token, ".,:);")
-		got, err := filepath.EvalSymlinks(token)
-		if err != nil {
-			got = filepath.Clean(token)
+		if slash > 0 && !strings.ContainsRune(" \t", rune(trimmed[slash-1])) && trimmed[0] != '/' {
+			continue
 		}
-		if got == want {
-			return true
+		path := strings.TrimRight(trimmed[slash:], ".,:);")
+		if path != "" {
+			paths = append(paths, path)
 		}
 	}
-	return false
+	return paths
 }
 
 func (h *Host) readWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, string, error) {
