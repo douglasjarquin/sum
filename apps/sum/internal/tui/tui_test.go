@@ -8,6 +8,8 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
 func TestApprovedComposerRetryUsesSameRequest(t *testing.T) {
@@ -64,5 +66,27 @@ func TestApprovedComposerRetryUsesSameRequest(t *testing.T) {
 	m = next.(model)
 	if len(m.messages) != 1 || m.messages[0].Text != "Inspect the build" {
 		t.Fatalf("history: %+v", m.messages)
+	}
+}
+
+func TestReconnectSnapshotKeepsLostAcknowledgementNotice(t *testing.T) {
+	// Issue #431: a reconnect must keep the lost-acknowledgement retry visible with the restored thread.
+	input := textinput.New()
+	pending := protocol.Request{Command: "send", Space: "work", RequestID: "0123456789abcdef0123456789abcdef", Text: "Remember the disconnect"}
+	m := model{space: "work", input: input, pending: &pending, notice: "Unacknowledged send found — press ctrl+r to retry", width: 80, height: 24}
+	next, cmd := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
+		ThreadID: 1, ThreadRevision: 2, Sequence: 1,
+		Messages: []store.Message{{ID: 1, Text: "Remember the disconnect"}},
+		Attempts: []store.Attempt{{ID: 1, MessageID: 1, State: "pending"}},
+	}}})
+	m = next.(model)
+	if cmd != nil {
+		t.Fatal("snapshot started another command")
+	}
+	if m.pending == nil || m.pending.RequestID != pending.RequestID {
+		t.Fatal("snapshot dropped the pending retry")
+	}
+	if m.notice != "Unacknowledged send found — press ctrl+r to retry" {
+		t.Fatalf("reconnect notice = %q", m.notice)
 	}
 }

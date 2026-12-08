@@ -158,6 +158,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.notice = ""
+		// The reconnect snapshot arrives after the pending request is loaded. Leaving the notice blank hides the only retry prompt.
+		if !msg.send && m.pending != nil && (msg.value.Snapshot == nil || len(msg.value.Snapshot.Decisions) == 0) {
+			m.notice = "Unacknowledged send found — press ctrl+r to retry"
+		}
 		if msg.send {
 			if m.pending != nil {
 				if err := clearPending(m.outbox, m.pending.RequestID); err != nil {
