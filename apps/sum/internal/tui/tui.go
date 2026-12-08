@@ -21,6 +21,8 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
+const lostSendNotice = "Unacknowledged send found"
+
 type response struct {
 	value       protocol.Response
 	err         error
@@ -72,7 +74,7 @@ func Run(socket, space string) error {
 	}
 	m := model{socket: socket, space: space, outbox: outbox, input: input, width: 80, pending: pending}
 	if pending != nil {
-		m.notice = "Unacknowledged send found — press ctrl+r to retry"
+		m.notice = lostSendNotice
 	}
 	_, err = tea.NewProgram(m).Run()
 	return err
@@ -149,12 +151,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			}
-			if msg.send {
-				m.notice += " — press ctrl+r to retry the same request"
-			}
-			if msg.decision {
-				m.notice += " — refresh to see the current decision state"
-			}
 			return m, nil
 		}
 		m.notice = ""
@@ -172,7 +168,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.pending = pending
 			if pending != nil {
-				m.notice = "Unacknowledged send found — press ctrl+r to retry"
+				m.notice = lostSendNotice
 			}
 			return m, m.snapshot()
 		}
@@ -265,7 +261,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notice = err.Error()
 				if _, e := os.Stat(filepath.Join(m.outbox, req.RequestID+".json")); e == nil {
 					m.pending = &req
-					m.notice += " — press ctrl+r to retry"
 				}
 				return m, nil
 			}
@@ -290,7 +285,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notice = err.Error()
 				if _, statErr := os.Stat(filepath.Join(m.outbox, req.RequestID+".json")); statErr == nil {
 					m.pending = &req
-					m.notice += " — press ctrl+r to retry"
 				}
 				return m, nil
 			}
@@ -410,7 +404,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if _, statErr := os.Stat(filepath.Join(m.outbox, req.RequestID+".json")); statErr == nil {
 					m.pending = &req
 					m.input.SetValue("")
-					m.notice += " — a pending record exists; press ctrl+r to retry"
+					m.notice += " — a pending record exists"
 				}
 				return m, nil
 			}
@@ -431,6 +425,29 @@ func (m model) cancelableAttempt() int64 {
 		}
 	}
 	return 0
+}
+
+func (m model) fitNoticeRow() string {
+	text := strings.Join(strings.Fields(safeText(m.notice)), " ")
+	width := m.width
+	if width > 1 {
+		width--
+	}
+	if width < 1 {
+		return text
+	}
+	return lipgloss.NewStyle().MaxWidth(width).MaxHeight(1).Render(text)
+}
+
+// Ctrl+R does nothing while a request is in flight, retries a loaded pending request, and otherwise refreshes. One rendered shortcut follows those conditions so a notice cannot offer a different key.
+func (m model) ctrlRShortcut() string {
+	if m.busy {
+		return ""
+	}
+	if m.pending != nil {
+		return "Ctrl+R retries the same request"
+	}
+	return "Ctrl+R refresh"
 }
 
 func (m model) continuableAttempt() int64 {
@@ -495,7 +512,11 @@ func (m model) View() tea.View {
 			}
 		}
 		if m.notice != "" {
-			fmt.Fprintln(&b, "Action failed; Ctrl+R refreshes.")
+			// The decision panel reserves one row for a notice. A wrapped socket error would push Ctrl+R below an 8-row screen.
+			fmt.Fprintln(&b, m.fitNoticeRow())
+		}
+		if shortcut := m.ctrlRShortcut(); shortcut != "" {
+			fmt.Fprintln(&b, shortcut)
 		}
 		return tea.NewView(b.String())
 	}
@@ -543,13 +564,21 @@ func (m model) View() tea.View {
 	for _, item := range m.memory {
 		fmt.Fprintf(&b, "\nMemory %s (revision %d): %s\n", safeText(item.Name), item.Revision, safeText(item.Content))
 	}
-	footer := m.input.View() + "\nEnter send · PgUp/PgDn history · Ctrl+X cancel · Ctrl+R refresh · Esc detach · /help"
+	shortcut := m.ctrlRShortcut()
+	keys := "Enter send · PgUp/PgDn history · Ctrl+X cancel"
+	if shortcut != "" {
+		keys += " · " + shortcut
+	}
+	footer := m.input.View() + "\n" + keys + " · Esc detach · /help"
 	if id := m.continuableAttempt(); id != 0 {
 		footer = fmt.Sprintf("Attempt %d has an unknown outcome. Continuing may repeat external effects.\n", id)
 		if m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width {
 			footer += "Resize the terminal to continue explicitly."
 		} else {
 			footer += "Ctrl+E continues explicitly · PgUp/PgDn history · Esc detaches"
+		}
+		if shortcut != "" {
+			footer += "\n" + shortcut
 		}
 	}
 	if m.busy {
