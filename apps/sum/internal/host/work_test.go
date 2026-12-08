@@ -3,8 +3,10 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -130,4 +132,84 @@ func TestApprovedHostLaunchKeepsOneWriterAcrossRestart(t *testing.T) {
 		t.Fatal("reconcile released the only writer")
 	}
 	reopened.Close()
+}
+
+type errorLauncher struct{ err error }
+
+func (e errorLauncher) Launch(context.Context, []string) (store.LaunchRecord, error) {
+	return store.LaunchRecord{}, e.err
+}
+func (errorLauncher) List(context.Context, string) (bool, []store.ListedTerminal, error) {
+	return false, nil, nil
+}
+func (errorLauncher) Get(context.Context, string) (bool, string, bool, error) {
+	return false, "", false, nil
+}
+func (errorLauncher) Send(context.Context, string, string) error      { return nil }
+func (errorLauncher) Read(context.Context, string) (string, error)    { return "", nil }
+func (errorLauncher) Interrupt(context.Context, string) (bool, error) { return false, nil }
+
+func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-lost-launch-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetLauncher(errorLauncher{err: errors.New("connection reset")})
+	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() { h.Close(); <-done }()
+	conn, err := net.Dial("unix", filepath.Join(dir, "host.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var out protocol.Response
+		if err := json.NewDecoder(conn).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Lost launch", Policy: "on-request"})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	if started.Error != "" {
+		t.Fatal(started.Error)
+	}
+	lost := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: t.TempDir()})
+	seen := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: created.Task.ID})
+	if lost.Error == "" || seen.Task == nil || len(seen.Task.Intents) == 0 || seen.Task.Intents[0].State != "ambiguous" {
+		t.Fatalf("lost launch: %+v inspect %+v", lost, seen)
+	}
+	duplicate := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: t.TempDir()})
+	if duplicate.Error == "" {
+		t.Fatal("ambiguous launch allowed a second writer")
+	}
+	other := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "other", Text: "Missing binary", Policy: "on-request"})
+	started = call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: other.Task.ID})
+	if started.Error != "" {
+		t.Fatal(started.Error)
+	}
+	h.SetLauncher(errorLauncher{err: exec.ErrNotFound})
+	missing := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: other.Task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: t.TempDir()})
+	missingSeen := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: other.Task.ID})
+	if missing.Error == "" || missingSeen.Task == nil || len(missingSeen.Task.Intents) == 0 || missingSeen.Task.Intents[0].State != "nonstart" {
+		t.Fatalf("missing binary: %+v inspect %+v", missing, missingSeen)
+	}
+	bin := filepath.Join(t.TempDir(), "hc")
+	if err = os.WriteFile(bin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, getErr := realLauncher{bin: bin}.Get(context.Background(), "t1")
+	if getErr == nil || getErr.Error() == "" {
+		t.Fatalf("empty get failure: %v", getErr)
+	}
 }

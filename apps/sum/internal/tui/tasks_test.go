@@ -61,4 +61,28 @@ func TestApprovedThreadCommandsShowTheBoardAndRefuseAttachWithoutAWriter(t *test
 	if attached.err == nil || attached.value.Attach != "" {
 		t.Fatalf("attach without a writer: %+v", attached)
 	}
+	m2, _ = m.Update(attached)
+	m = m2.(model)
+	input.SetValue("/task-inspect " + strconv.FormatInt(m.task.ID, 10))
+	m.input = input
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(model)
+	inspected := cmd().(response)
+	m2, _ = m.Update(inspected)
+	m = m2.(model)
+	view = m.View().Content
+	if !strings.Contains(view, "Task") || !strings.Contains(view, "backlog") {
+		t.Fatalf("inspect without a writer: %s", view)
+	}
+	input.SetValue("/task-launch")
+	m.input = input
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(model)
+	if cmd != nil || !strings.Contains(m.notice, "Usage:") {
+		t.Fatalf("malformed task command was sent: %v %s", cmd, m.notice)
+	}
+	req, ok := taskRequest("work", "/task-launch 3 pin grok no_parent /work -- grok brief", "id")
+	if !ok || req.Command != "launch-worker" || len(req.Argv) != 2 || req.Cwd != "/work" {
+		t.Fatalf("launch command: %+v %v", req, ok)
+	}
 }

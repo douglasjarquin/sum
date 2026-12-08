@@ -50,6 +50,7 @@ type model struct {
 	projects         []store.Project
 	board            *store.Board
 	task             *store.WorkTask
+	screen           string
 	skill            *protocol.Skill
 	sequence         int64
 	threadID         int64
@@ -132,6 +133,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			for _, item := range msg.updates.Items {
 				if item.Kind == "board" {
 					cmds = append(cmds, m.request(protocol.Request{Command: "board", Space: m.space}, false))
+					break
 				}
 			}
 			return m, tea.Batch(cmds...)
@@ -201,6 +203,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.value.Task != nil {
 			m.task = msg.value.Task
+		}
+		if msg.command == "inspect-task" || msg.command == "read-worker" {
+			m.screen = msg.value.Screen
 		}
 		if msg.command == "attach-worker" && msg.value.Attach != "" {
 			if cmd := attachCommand(msg.value.Attach); cmd != nil {
@@ -332,7 +337,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			text := m.input.Value()
 			parts := strings.Fields(text)
-			if req, ok := taskRequest(m.space, text, hex.EncodeToString(id[:])); ok {
+			if len(parts) > 0 && (parts[0] == "/board" || strings.HasPrefix(parts[0], "/task-")) {
+				req, ok := taskRequest(m.space, text, hex.EncodeToString(id[:]))
+				if !ok {
+					m.notice = taskUsage()
+					return m, nil
+				}
 				m.input.SetValue("")
 				m.busy = true
 				return m, m.request(req, false)
@@ -545,7 +555,7 @@ func (m model) View() tea.View {
 		return tea.NewView(b.String())
 	}
 	if m.help {
-		fmt.Fprintln(&b, "Commands: /board · /task-add TITLE on-request|when-ready · /task-start ID · /task-attach ID · /task-cancel ID · /projects · /skills · /view-open NAME")
+		fmt.Fprintln(&b, taskUsage()+" · /projects · /skills · /view-open NAME")
 	}
 	if m.board != nil {
 		fmt.Fprintln(&b, "Board")
@@ -560,8 +570,24 @@ func (m model) View() tea.View {
 			}
 		}
 	}
-	if m.task != nil && m.task.Writer != nil && m.task.Writer.Claimed {
-		fmt.Fprintf(&b, "Writer %s\n", safeText(m.task.Writer.Address))
+	if m.task != nil {
+		fmt.Fprintf(&b, "Task %d · %s · %s · %s\n", m.task.ID, safeText(m.task.Lifecycle), safeText(m.task.Activity), safeText(m.task.Group))
+		if m.task.Writer != nil {
+			claim := "unclaimed"
+			if m.task.Writer.Claimed {
+				claim = "claimed"
+			}
+			fmt.Fprintf(&b, "Writer %s · %s\n", safeText(m.task.Writer.Address), claim)
+		}
+		for _, intent := range m.task.Intents {
+			fmt.Fprintf(&b, "Launch %s · %s\n", safeText(intent.State), safeText(intent.Outcome))
+		}
+		for _, report := range m.task.Reports {
+			fmt.Fprintf(&b, "Report %s · %s\n", safeText(report.Kind), safeText(report.Content))
+		}
+	}
+	if m.screen != "" {
+		fmt.Fprintf(&b, "Screen\n%s\n", safeText(m.screen))
 	}
 	for _, project := range m.projects {
 		fmt.Fprintf(&b, "Project %s · revision %d · %s\n", safeText(project.Name), project.Revision, safeText(project.Root))

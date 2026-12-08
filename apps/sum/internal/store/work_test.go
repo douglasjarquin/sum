@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -172,6 +173,24 @@ func TestApprovedCancelDropsAnOpenTaskAndRejectsACycle(t *testing.T) {
 	}
 	if _, err = s.AddDependency(ctx, "work", first.ID, second.ID, now); err == nil {
 		t.Fatal("dependency cycle was accepted")
+	}
+	third, err := s.CreateTask(ctx, "work", "c", "C", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := s.StartTask(ctx, "work", third.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := s.BeginLaunch(ctx, "work", active.ID, LaunchSpec{Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: "/tmp/work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.DropTask(ctx, "work", active.ID, now); !errors.Is(err, ErrUnresolvedLaunch) {
+		t.Fatalf("drop during dispatch: %v", err)
+	}
+	if err = s.RecordLaunch(ctx, intent.ID, LaunchRecord{Kind: "nonstart"}); err != nil {
+		t.Fatal(err)
 	}
 	dropped, err := s.DropTask(ctx, "work", first.ID, now)
 	if err != nil || dropped.Lifecycle != "dropped" || dropped.Group != GroupHistory {

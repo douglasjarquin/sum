@@ -278,6 +278,13 @@ func (s *Store) DropTask(ctx context.Context, space string, id, now int64) (Work
 		if task.Lifecycle != "open" && task.Lifecycle != "active" {
 			return ErrNotStartable
 		}
+		var unresolved int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_intents WHERE task_id=? AND state IN ('dispatching','ambiguous')`, id).Scan(&unresolved); err != nil {
+			return err
+		}
+		if unresolved != 0 {
+			return ErrUnresolvedLaunch
+		}
 		var claimed int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed); err != nil {
 			return err
@@ -611,6 +618,19 @@ func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE work_tasks SET activity='running', revision=revision+1 WHERE id=? AND lifecycle='active'`, taskID); err != nil {
+			return err
+		}
+		if err = noteBoard(ctx, tx, taskID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if len(matches) == 1 && !matches[0].Live {
+		match := matches[0]
+		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='reconciled_lost', hc_address=?, outcome='finished' WHERE id=?`, match.Address, intentID); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO work_writers(task_id,intent_id,address,claimed) VALUES(?,?,?,0) ON CONFLICT(task_id) DO UPDATE SET intent_id=excluded.intent_id, address=excluded.address, claimed=0`, taskID, intentID, match.Address); err != nil {
 			return err
 		}
 		if err = noteBoard(ctx, tx, taskID); err != nil {

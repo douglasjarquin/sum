@@ -108,33 +108,51 @@ func kind(payload map[string]any) string {
 
 func metadataOf(body string) RunResult {
 	var result RunResult
+	var payload any
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) == nil {
+		absorbMeta(&result, payload)
+		return result
+	}
 	for _, line := range strings.Split(body, "\n") {
-		var payload map[string]any
 		if json.Unmarshal([]byte(strings.TrimSpace(line)), &payload) != nil {
 			continue
 		}
+		absorbMeta(&result, payload)
+	}
+	return result
+}
+
+func absorbMeta(result *RunResult, node any) {
+	switch typed := node.(type) {
+	case map[string]any:
 		if result.Host == "" {
-			result.Host = stringField(payload, "host")
+			result.Host = stringField(typed, "host")
 		}
 		if result.Workspace == "" {
-			result.Workspace = stringField(payload, "workspace")
+			result.Workspace = stringField(typed, "workspace")
 		}
 		if result.Conversation == "" {
-			result.Conversation = stringField(payload, "conversation")
+			result.Conversation = stringField(typed, "conversation")
 		}
 		if result.Model == "" {
-			result.Model = stringField(payload, "model")
+			result.Model = stringField(typed, "model")
 		}
 		if result.Account == "" {
-			result.Account = stringField(payload, "account")
+			result.Account = stringField(typed, "account")
 		}
-		if message, ok := payload["first_message"].(map[string]any); ok {
+		if message, ok := typed["first_message"].(map[string]any); ok {
 			if sent, ok := message["sent"].(bool); ok && sent {
 				result.FirstSent = true
 			}
 		}
+		for _, value := range typed {
+			absorbMeta(result, value)
+		}
+	case []any:
+		for _, value := range typed {
+			absorbMeta(result, value)
+		}
 	}
-	return result
 }
 
 func addressOf(body string) string {

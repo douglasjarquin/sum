@@ -55,28 +55,20 @@ func TestApprovedDisplayGroupsFollowTaskFacts(t *testing.T) {
 	}
 }
 
-// groupInvariant states the board facts independently of DeriveGroup's branch order.
+// groupInvariant checks each display group as its own boolean fact.
 func groupInvariant(got, lifecycle, activity, policy string, parked, ready bool, closedAt, now, window int64) bool {
-	switch {
-	case ready && (lifecycle == "open" || lifecycle == "active"):
-		return got == GroupWaiting
-	case lifecycle == "dropped":
-		return got == GroupHistory
-	case lifecycle == "done" && closedAt > 0 && now >= closedAt && now-closedAt <= window:
-		return got == GroupDone
-	case lifecycle == "done":
-		return got == GroupHistory
-	case lifecycle == "active" && activity == "starting":
-		return got == GroupQueued
-	case lifecycle == "active" && parked:
-		return got == GroupBacklog
-	case lifecycle == "active":
-		return got == GroupWorking
-	case lifecycle == "open" && policy == "on-request":
-		return got == GroupBacklog
-	case lifecycle == "open":
-		return got == GroupQueued
-	default:
-		return got == GroupHistory
-	}
+	openOrActive := lifecycle == "open" || lifecycle == "active"
+	recentDone := lifecycle == "done" && closedAt > 0 && now >= closedAt && now-closedAt <= window
+	waiting := ready && openOrActive
+	history := !waiting && (lifecycle == "dropped" || (lifecycle == "done" && !recentDone) || (!openOrActive && lifecycle != "done"))
+	done := !waiting && recentDone
+	queued := !waiting && !history && !done && ((lifecycle == "active" && activity == "starting") || (lifecycle == "open" && policy != "on-request"))
+	backlog := !waiting && !history && !done && !queued && ((lifecycle == "active" && parked) || (lifecycle == "open" && policy == "on-request"))
+	working := !waiting && !history && !done && !queued && !backlog && lifecycle == "active"
+	return (got == GroupWaiting) == waiting &&
+		(got == GroupHistory) == history &&
+		(got == GroupDone) == done &&
+		(got == GroupQueued) == queued &&
+		(got == GroupBacklog) == backlog &&
+		(got == GroupWorking) == working
 }

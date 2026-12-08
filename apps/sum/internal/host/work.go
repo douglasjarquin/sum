@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -67,7 +68,11 @@ func (r realLauncher) Get(ctx context.Context, address string) (bool, string, bo
 		return false, "", false, err
 	}
 	if exit != 0 {
-		return false, "", false, errors.New(strings.TrimSpace(stderr))
+		message := strings.TrimSpace(stderr)
+		if message == "" {
+			message = "hc get failed"
+		}
+		return false, "", false, errors.New(message)
 	}
 	known, status, finished := hcclient.ParseStatus(stdout)
 	return known, status, finished, nil
@@ -218,7 +223,11 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	defer cancel()
 	record, err := h.useLauncher().Launch(launchCtx, args)
 	if err != nil {
-		_ = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "nonstart"})
+		kind := "ambiguous"
+		if errors.Is(err, exec.ErrNotFound) {
+			kind = "nonstart"
+		}
+		_ = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: kind})
 		return store.WorkTask{}, err
 	}
 	if recordErr := h.store.RecordLaunch(ctx, intent.ID, record); recordErr != nil {

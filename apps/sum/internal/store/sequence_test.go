@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -35,19 +36,30 @@ func applySequence(t *testing.T, s *Store, events []string) {
 		t.Fatal(err)
 	}
 	var intentID int64
-	var claimed bool
+	var claimed, unresolved bool
+	spec := LaunchSpec{Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: "/tmp/work"}
 	for i, event := range events {
 		now++
 		switch event {
 		case "start":
 			task, err = s.StartTask(ctx, "work", task.ID, now)
-		case "launch":
-			if task.Lifecycle != "active" || claimed {
+		case "launch", "replace":
+			if task.Lifecycle != "active" {
 				continue
 			}
-			spec := LaunchSpec{Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: "/tmp/work"}
 			intent, launchErr := s.BeginLaunch(ctx, "work", task.ID, spec)
+			if claimed || unresolved {
+				if !errors.Is(launchErr, ErrWriterClaimed) && !errors.Is(launchErr, ErrUnresolvedLaunch) {
+					t.Fatalf("%v accepted another writer: %v", events, launchErr)
+				}
+				continue
+			}
 			if launchErr != nil {
+				continue
+			}
+			if event == "launch" {
+				intentID = intent.ID
+				unresolved = true
 				continue
 			}
 			if err = s.RecordLaunch(ctx, intent.ID, LaunchRecord{Kind: "started", Address: "t" + string(rune('a'+i))}); err != nil {
@@ -55,6 +67,7 @@ func applySequence(t *testing.T, s *Store, events []string) {
 			}
 			intentID = intent.ID
 			claimed = true
+			unresolved = false
 			task, err = s.InspectTask(ctx, "work", task.ID, now)
 		case "turn":
 			if intentID == 0 {
@@ -73,21 +86,6 @@ func applySequence(t *testing.T, s *Store, events []string) {
 			}
 			claimed = false
 			task, err = s.InspectTask(ctx, "work", task.ID, now)
-		case "replace":
-			if claimed || task.Lifecycle != "active" {
-				continue
-			}
-			spec := LaunchSpec{Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: "/tmp/work"}
-			intent, launchErr := s.BeginLaunch(ctx, "work", task.ID, spec)
-			if launchErr != nil {
-				continue
-			}
-			if err = s.RecordLaunch(ctx, intent.ID, LaunchRecord{Kind: "started", Address: "r" + string(rune('a'+i))}); err != nil {
-				t.Fatalf("replacement after %v: %v", events, err)
-			}
-			intentID = intent.ID
-			claimed = true
-			task, err = s.InspectTask(ctx, "work", task.ID, now)
 		case "close":
 			task, err = s.CloseTask(ctx, "work", task.ID, now, "accepted", "lead")
 		}
@@ -95,9 +93,12 @@ func applySequence(t *testing.T, s *Store, events []string) {
 			t.Fatalf("%v: %v", events, err)
 		}
 		err = nil
-		var writers int
+		var writers, openIntents int
 		if scanErr := s.db.QueryRow(`SELECT COUNT(*) FROM work_writers WHERE claimed=1`).Scan(&writers); scanErr != nil || writers > 1 {
 			t.Fatalf("%v claimed %d: %v", events, writers, scanErr)
+		}
+		if scanErr := s.db.QueryRow(`SELECT COUNT(*) FROM work_intents WHERE state IN ('dispatching','ambiguous')`).Scan(&openIntents); scanErr != nil || openIntents > 1 {
+			t.Fatalf("%v unresolved %d: %v", events, openIntents, scanErr)
 		}
 	}
 }

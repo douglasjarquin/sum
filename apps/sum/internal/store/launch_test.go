@@ -122,6 +122,21 @@ func TestApprovedFinishedWriterCanBeReplacedWithoutALiveDuplicate(t *testing.T) 
 	if err != nil || dead.Writer == nil || dead.Writer.Claimed {
 		t.Fatalf("finished terminal stayed claimed: %+v %v", dead.Writer, err)
 	}
+	unaddressed, err := s.BeginLaunch(ctx, "work", task.ID, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReconcileLaunch(ctx, unaddressed.ID, true, []ListedTerminal{{Address: "gone", Name: unaddressed.Name, Live: false, TaskID: task.ID, Attempt: unaddressed.Ordinal}}); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := s.InspectTask(ctx, "work", task.ID, now)
+	if err != nil || len(finished.Intents) == 0 {
+		t.Fatal(err)
+	}
+	last := finished.Intents[len(finished.Intents)-1]
+	if last.State == "reconciled_nonstart" || last.Address != "gone" || last.Outcome != "finished" {
+		t.Fatalf("finished unaddressed launch: %+v", last)
+	}
 }
 
 func TestApprovedRestartKeepsOneWriter(t *testing.T) {
