@@ -29,6 +29,12 @@ The host retains messages before acknowledging them and shows uncertain attempts
 Later work in the same space waits until matching completion evidence or an explicit continuation resolves uncertainty.
 A completed continuation can allow later work; canceling it does not resolve the original uncertainty.
 
+`sum tui` also accepts task commands such as `/board`, `/task-add`, `/task-start`, `/task-launch`, `/task-observe`, `/task-send`, `/task-read`, `/task-reconcile`, `/task-attach`, and `/task-cancel`.
+Those commands keep lifecycle, activity, start policy, dependencies, holds, decisions and closure separate, and the board groups are derived from those facts.
+A worker turn report does not close a task.
+A launch intent is stored before HC is asked to start a worker, and an unresolved launch is reconciled before a replacement.
+`/task-attach` runs `hc attach` only when that task has a claimed writer.
+
 Without an engine sign-in the host can retain and display Thread state, but it does not generate assistant responses.
 The engine currently restores completed text turns from the same space, not incomplete turns or hidden provider history.
 An interrupted provider turn cannot yet be reconciled from a backend session; the host marks it uncertain.

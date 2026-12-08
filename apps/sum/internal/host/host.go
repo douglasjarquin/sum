@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -39,6 +40,10 @@ type Host struct {
 	activeMu     sync.Mutex
 	activeID     int64
 	activeCancel context.CancelFunc
+	launcher     WorkerLauncher
+	now          func() time.Time
+	screenPause  time.Duration
+	screenBudget time.Duration
 }
 
 func Open(dir string) (*Host, error) {
@@ -333,7 +338,13 @@ func (h *Host) serveClient(conn net.Conn) {
 					response.Snapshot = &snapshot
 				}
 			default:
-				response.Error = "unknown command"
+				if taskCommand(req.Command) {
+					taskResponse := h.handleTask(req)
+					taskResponse.EngineConfigured = response.EngineConfigured
+					response = taskResponse
+				} else {
+					response.Error = "unknown command"
+				}
 			}
 		}
 		var ack chan struct{}
