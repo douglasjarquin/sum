@@ -69,6 +69,9 @@ func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
 	if !known || status != "done" || !finished {
 		t.Fatalf("finished string status: %v %s %v", known, status, finished)
 	}
+	if got := ScreenText(`{"complete":true,"text":""}`); got != "" {
+		t.Fatalf("blank screen text: %q", got)
+	}
 }
 
 func contains(args []string, want string) bool {

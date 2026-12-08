@@ -357,10 +357,8 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 		return task, errors.New("send refused: writer is not live")
 	}
 	if !intent.FirstSent {
-		hand, cancel := h.handoffContext(ctx)
-		defer cancel()
 		var text string
-		status, text, err = h.pollScreen(hand, launcher, task.Writer.Address, screenReady)
+		status, text, err = h.pollScreen(ctx, launcher, task.Writer.Address, screenReady)
 		if err != nil {
 			return task, err
 		}
@@ -368,7 +366,7 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 			return task, errors.New("send refused: unrecognized dialog")
 		}
 		if directoryTrustPrompt(text) {
-			confirmed, confirmErr := h.confirmDirectoryTrust(hand, launcher, task.Writer.Address, intent.Cwd, text, true)
+			confirmed, confirmErr := h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd, text, true)
 			if confirmErr != nil {
 				return task, confirmErr
 			}
@@ -382,25 +380,7 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 		return task, err
 	}
 	if err = launcher.Send(ctx, task.Writer.Address, req.Text, guard); err != nil && guard == "idle" && strings.Contains(err.Error(), "output has not settled") {
-		pauseFor, budget := h.screenTiming()
-		settle, cancel := context.WithTimeout(ctx, budget)
-		defer cancel()
-		for err != nil {
-			if err = pause(settle, pauseFor); err != nil {
-				if errors.Is(err, context.DeadlineExceeded) {
-					err = errors.New("t1 is still starting: its output has not settled")
-				}
-				break
-			}
-			live, again, done, getErr := launcher.Get(settle, task.Writer.Address)
-			if getErr != nil {
-				return task, getErr
-			}
-			if !live || done || again != "idle" {
-				break
-			}
-			err = launcher.Send(settle, task.Writer.Address, req.Text, guard)
-		}
+		err = h.retrySettledSend(ctx, launcher, task.Writer.Address, req.Text, guard, err)
 	}
 	if err != nil {
 		return task, err
@@ -474,12 +454,15 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 		return false, err
 	}
 	status, cleared, err := h.pollScreen(ctx, launcher, address, func(status, text string) bool {
-		return status == "idle" && !directoryTrustPrompt(text) && !unrecognizedDialog(text)
+		return !directoryTrustPrompt(text) && (status == "idle" || status == "error" || unrecognizedDialog(text))
 	})
 	if err != nil {
 		return false, err
 	}
-	if directoryTrustPrompt(cleared) || unrecognizedDialog(cleared) {
+	if unrecognizedDialog(cleared) {
+		return false, errors.New("send refused: unrecognized dialog")
+	}
+	if directoryTrustPrompt(cleared) {
 		return false, errors.New("send refused: workspace trust prompt remained")
 	}
 	if status != "idle" {
@@ -491,9 +474,35 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 	return true, nil
 }
 
-func (h *Host) handoffContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	_, budget := h.screenTiming()
-	return context.WithTimeout(ctx, budget*3)
+func (h *Host) retrySettledSend(ctx context.Context, launcher WorkerLauncher, address, text, guard string, sendErr error) error {
+	pauseFor, budget := h.screenTiming()
+	deadline := time.Now().Add(budget)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !time.Now().Before(deadline) {
+			return sendErr
+		}
+		if err := pause(ctx, pauseFor); err != nil {
+			return sendErr
+		}
+		if !time.Now().Before(deadline) {
+			return sendErr
+		}
+		live, again, done, err := launcher.Get(ctx, address)
+		if err != nil {
+			return err
+		}
+		if !live || done || again != "idle" {
+			_, refused := sendGuard(live && !done, again, done)
+			return refused
+		}
+		sendErr = launcher.Send(ctx, address, text, guard)
+		if sendErr == nil || !strings.Contains(sendErr.Error(), "output has not settled") {
+			return sendErr
+		}
+	}
 }
 
 func screenReady(status, text string) bool {
@@ -519,33 +528,38 @@ func recognizedWorkerStatus(status string) bool {
 
 func (h *Host) pollScreen(ctx context.Context, launcher WorkerLauncher, address string, done func(status, text string) bool) (string, string, error) {
 	pauseFor, budget := h.screenTiming()
-	pollCtx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
+	deadline := time.Now().Add(budget)
 	var status, text string
 	first := true
 	for {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
 		if !first {
-			if err := pause(pollCtx, pauseFor); err != nil {
-				if errors.Is(err, context.DeadlineExceeded) {
-					return status, text, nil
-				}
+			if !time.Now().Before(deadline) {
+				return status, text, nil
+			}
+			if err := pause(ctx, pauseFor); err != nil {
 				return "", "", err
 			}
 		}
 		first = false
-		live, next, finished, err := launcher.Get(pollCtx, address)
+		if !time.Now().Before(deadline) {
+			return status, text, nil
+		}
+		live, next, finished, err := launcher.Get(ctx, address)
 		if err != nil {
 			return "", "", err
 		}
 		if !live || finished {
 			return "", "", errors.New("send refused: writer is not live")
 		}
-		screen, err := launcher.Read(pollCtx, address)
+		screen, err := launcher.Read(ctx, address)
 		if err != nil {
 			return "", "", err
 		}
 		status, text = next, hcclient.ScreenText(screen)
-		if done(status, text) || pollCtx.Err() != nil {
+		if done(status, text) {
 			return status, text, nil
 		}
 	}

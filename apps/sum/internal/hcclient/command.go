@@ -344,7 +344,7 @@ func ScreenText(body string) string {
 	if json.Unmarshal([]byte(body), &payload) != nil {
 		return body
 	}
-	if text, ok := payload["text"].(string); ok && text != "" {
+	if text, ok := payload["text"].(string); ok {
 		return text
 	}
 	return body

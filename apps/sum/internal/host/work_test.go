@@ -17,22 +17,23 @@ import (
 )
 
 type scriptedLauncher struct {
-	t             *testing.T
-	dir           string
-	args          []string
-	guards        []string
-	keys          []string
-	screen        string
-	screens       []string
-	listOK        bool
-	found         []store.ListedTerminal
-	status        string
-	known         bool
-	finished      bool
-	sendFails     int
-	gets          int
-	idleAfterGets int
-	idleAfterKeys bool
+	t                *testing.T
+	dir              string
+	args             []string
+	guards           []string
+	keys             []string
+	screen           string
+	screens          []string
+	listOK           bool
+	found            []store.ListedTerminal
+	status           string
+	known            bool
+	finished         bool
+	sendFails        int
+	statusAfterFails string
+	gets             int
+	idleAfterGets    int
+	idleAfterKeys    bool
 }
 
 func (s *scriptedLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
@@ -66,6 +67,9 @@ func (s *scriptedLauncher) Send(_ context.Context, _, _, guard string) error {
 	s.guards = append(s.guards, guard)
 	if s.sendFails > 0 {
 		s.sendFails--
+		if s.statusAfterFails != "" {
+			s.status = s.statusAfterFails
+		}
 		return errors.New("t1 is still starting: its output has not settled")
 	}
 	return nil
@@ -540,5 +544,81 @@ func TestApprovedScreenBudgetCoversHarnessStartup(t *testing.T) {
 	pause, budget := h.screenTiming()
 	if budget < 5*time.Second || pause < 100*time.Millisecond {
 		t.Fatalf("screen timing %s / %s is too short for a harness", pause, budget)
+	}
+}
+
+func TestApprovedUndeliveredSendStaysUnsent(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-settle-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetScreenTiming(time.Millisecond, time.Second)
+	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "idle", sendFails: 1, statusAfterFails: "working"}
+	h.SetLauncher(scripted)
+	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() { h.Close(); <-done }()
+	conn, err := net.Dial("unix", filepath.Join(dir, "host.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var out protocol.Response
+		if err := json.NewDecoder(conn).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Settle", Policy: "on-request"})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	if started.Error != "" {
+		t.Fatal(started.Error)
+	}
+	launched := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: t.TempDir()})
+	if launched.Error != "" {
+		t.Fatal(launched.Error)
+	}
+	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
+	if sent.Error == "" || strings.Contains(sent.Error, "output has not settled") {
+		t.Fatalf("undelivered send looked successful: %+v", sent.Error)
+	}
+	inspected := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: created.Task.ID})
+	if inspected.Task == nil || len(inspected.Task.Intents) == 0 || inspected.Task.Intents[0].FirstSent {
+		t.Fatalf("undelivered brief was marked sent: %+v", inspected.Task)
+	}
+}
+
+func TestApprovedLoginAfterTrustIsNotARemainingPrompt(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-login-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	h.SetScreenTiming(time.Millisecond, time.Second)
+	cwd := t.TempDir()
+	canonical, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := "Do you trust this directory?\n" + canonical + "\nYes, trust"
+	scripted := &scriptedLauncher{known: true, status: "idle", screens: []string{prompt, "How would you like to log in?"}}
+	confirmed, err := h.confirmDirectoryTrust(context.Background(), scripted, "t3", cwd, "", false)
+	if confirmed || err == nil || err.Error() != "send refused: unrecognized dialog" {
+		t.Fatalf("login after trust: %v confirmed %v", err, confirmed)
 	}
 }
