@@ -74,6 +74,56 @@ func TestApprovedIntentIsDurableBeforeDispatchAndBlocksReplacement(t *testing.T)
 	}
 }
 
+func TestApprovedFinishedWriterCanBeReplacedWithoutALiveDuplicate(t *testing.T) {
+	ctx := context.Background()
+	s := openWork(t)
+	now := int64(1_700_000_000_000)
+	task, err := s.CreateTask(ctx, "work", "create", "Replace", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = s.StartTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := LaunchSpec{Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: "/tmp/work"}
+	first, err := s.BeginLaunch(ctx, "work", task.ID, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RecordLaunch(ctx, first.ID, LaunchRecord{Kind: "started", Address: "t1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ApplyStatus(ctx, first.ID, true, "idle", true); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.BeginLaunch(ctx, "work", task.ID, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RecordLaunch(ctx, second.ID, LaunchRecord{Kind: "started", Address: "t2", Host: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	seen, err := s.InspectTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen.Writer == nil || seen.Writer.Address != "t2" || !seen.Writer.Claimed || seen.Activity != "running" {
+		t.Fatalf("replacement writer: %+v activity %s", seen.Writer, seen.Activity)
+	}
+	var claimed int
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM work_writers WHERE claimed=1`).Scan(&claimed); err != nil || claimed != 1 {
+		t.Fatalf("claimed writers: %d %v", claimed, err)
+	}
+	if err = s.ReconcileLaunch(ctx, second.ID, true, []ListedTerminal{{Address: "t2", Name: "renamed", Live: false}}); err != nil {
+		t.Fatal(err)
+	}
+	dead, err := s.InspectTask(ctx, "work", task.ID, now)
+	if err != nil || dead.Writer == nil || dead.Writer.Claimed {
+		t.Fatalf("finished terminal stayed claimed: %+v %v", dead.Writer, err)
+	}
+}
+
 func TestApprovedRestartKeepsOneWriter(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.sqlite")

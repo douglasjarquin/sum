@@ -55,6 +55,7 @@ CREATE TABLE work_intents (
   model TEXT NOT NULL DEFAULT '',
   account TEXT NOT NULL DEFAULT '',
   outcome TEXT NOT NULL DEFAULT '',
+  first_sent INTEGER NOT NULL DEFAULT 0,
   name TEXT NOT NULL,
   UNIQUE(task_id, ordinal)
 );
@@ -62,11 +63,13 @@ CREATE TABLE work_reports (
   id INTEGER PRIMARY KEY,
   task_id INTEGER NOT NULL REFERENCES work_tasks(id),
   intent_id INTEGER NOT NULL REFERENCES work_intents(id),
+  request_id TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL,
   content TEXT NOT NULL,
   artifact_host TEXT NOT NULL DEFAULT '',
   artifact_path TEXT NOT NULL DEFAULT ''
 );
+CREATE UNIQUE INDEX work_reports_request ON work_reports(task_id, request_id) WHERE request_id!='';
 CREATE TABLE work_writers (
   task_id INTEGER PRIMARY KEY REFERENCES work_tasks(id),
   intent_id INTEGER NOT NULL REFERENCES work_intents(id),

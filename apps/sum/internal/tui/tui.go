@@ -48,6 +48,8 @@ type model struct {
 	results          []store.Result
 	skills           []store.SkillSource
 	projects         []store.Project
+	board            *store.Board
+	task             *store.WorkTask
 	skill            *protocol.Skill
 	sequence         int64
 	threadID         int64
@@ -85,7 +87,7 @@ func (m model) request(req protocol.Request, send bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects"}
+		return response{value: r, err: err, send: send, command: req.Command, decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects"}
 	}
 }
 func (m model) snapshot() tea.Cmd {
@@ -126,7 +128,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(m.snapshot(), nextPoll())
 		}
 		if len(msg.updates.Items) > 0 {
-			return m, tea.Batch(m.snapshot(), nextPoll())
+			cmds := []tea.Cmd{m.snapshot(), nextPoll()}
+			for _, item := range msg.updates.Items {
+				if item.Kind == "board" {
+					cmds = append(cmds, m.request(protocol.Request{Command: "board", Space: m.space}, false))
+				}
+			}
+			return m, tea.Batch(cmds...)
 		}
 		return m, nextPoll()
 	case response:
@@ -187,6 +195,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.value.View != nil {
 			m.view = msg.value.View
 			m.results = msg.value.Results
+		}
+		if msg.value.Board != nil {
+			m.board = msg.value.Board
+		}
+		if msg.value.Task != nil {
+			m.task = msg.value.Task
+		}
+		if msg.command == "attach-worker" && msg.value.Attach != "" {
+			if cmd := attachCommand(msg.value.Attach); cmd != nil {
+				return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return response{err: err, command: "attached"} })
+			}
 		}
 		if msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence {
 			if len(m.decisions) == 0 || len(msg.value.Snapshot.Decisions) == 0 || m.decisions[0].ID != msg.value.Snapshot.Decisions[0].ID || m.decisions[0].Revision != msg.value.Snapshot.Decisions[0].Revision {
@@ -313,6 +332,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			text := m.input.Value()
 			parts := strings.Fields(text)
+			if req, ok := taskRequest(m.space, text, hex.EncodeToString(id[:])); ok {
+				m.input.SetValue("")
+				m.busy = true
+				return m, m.request(req, false)
+			}
 			if text == "/help" {
 				m.help = !m.help
 				m.scroll = 0
@@ -521,7 +545,23 @@ func (m model) View() tea.View {
 		return tea.NewView(b.String())
 	}
 	if m.help {
-		fmt.Fprintln(&b, "Commands: /projects · /project-add JSON · /memory-propose JSON · /skills · /skill-add JSON · /skill-read NAME · /view-save NAME text|markdown|all · /view-open NAME")
+		fmt.Fprintln(&b, "Commands: /board · /task-add TITLE on-request|when-ready · /task-start ID · /task-attach ID · /task-cancel ID · /projects · /skills · /view-open NAME")
+	}
+	if m.board != nil {
+		fmt.Fprintln(&b, "Board")
+		for _, group := range []struct {
+			name  string
+			tasks []store.WorkTask
+		}{
+			{"Waiting on you", m.board.Waiting}, {"Backlog", m.board.Backlog}, {"Queued", m.board.Queued}, {"Working", m.board.Working}, {"Done", m.board.Done}, {"History", m.board.History},
+		} {
+			for _, task := range group.tasks {
+				fmt.Fprintf(&b, "%s · %d · %s\n", group.name, task.ID, safeText(task.Title))
+			}
+		}
+	}
+	if m.task != nil && m.task.Writer != nil && m.task.Writer.Claimed {
+		fmt.Fprintf(&b, "Writer %s\n", safeText(m.task.Writer.Address))
 	}
 	for _, project := range m.projects {
 		fmt.Fprintf(&b, "Project %s · revision %d · %s\n", safeText(project.Name), project.Revision, safeText(project.Root))

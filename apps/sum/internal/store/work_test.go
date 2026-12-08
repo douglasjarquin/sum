@@ -32,8 +32,9 @@ func TestApprovedTaskOperationsKeepFactsSeparate(t *testing.T) {
 	if err != nil || moved.StartPolicy != "when-ready" || moved.Group != GroupQueued {
 		t.Fatalf("queue: %+v %v", moved, err)
 	}
-	if _, err = s.StartTask(ctx, "work", moved.ID, now); err != ErrAlreadyQueued {
-		t.Fatalf("start of queued task: %v", err)
+	startedQueued, err := s.StartTask(ctx, "work", moved.ID, now)
+	if err != nil || startedQueued.Lifecycle != "active" || startedQueued.Activity != "starting" {
+		t.Fatalf("start of queued task: %+v %v", startedQueued, err)
 	}
 	held, err := s.CreateTask(ctx, "work", "create-3", "Held", "on-request", now)
 	if err != nil {
@@ -78,7 +79,7 @@ func TestApprovedTaskOperationsKeepFactsSeparate(t *testing.T) {
 	if err = s.RecordLaunch(ctx, intent.ID, LaunchRecord{Kind: "started", Address: "t7"}); err != nil {
 		t.Fatal(err)
 	}
-	reported, err := s.RecordTurn(ctx, "work", started.ID, intent.ID, now+2, "report", "turn finished", "", "")
+	reported, err := s.RecordTurn(ctx, "work", started.ID, intent.ID, now+2, "turn-1", "report", "turn finished", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +88,12 @@ func TestApprovedTaskOperationsKeepFactsSeparate(t *testing.T) {
 	}
 	if len(reported.Reports) != 1 || reported.Reports[0].Content != "turn finished" {
 		t.Fatalf("report provenance: %+v", reported.Reports)
+	}
+	if _, err = s.CloseTask(ctx, "work", started.ID, now+3, "report accepted", "lead"); err != ErrWriterClaimed {
+		t.Fatalf("close with a live writer: %v", err)
+	}
+	if err = s.ApplyStatus(ctx, intent.ID, true, "idle", true); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = s.CloseTask(ctx, "work", started.ID, now+3, "", "lead"); err != ErrCloseEvidence {
 		t.Fatalf("empty close: %v", err)
@@ -145,6 +152,30 @@ func TestApprovedParkResumeAndDecision(t *testing.T) {
 	settled, err := s.SettleDecision(ctx, "work", task.ID, asking.Decisions[0].ID, asking.Decisions[0].Revision, now+4, "yes")
 	if err != nil || settled.Group == GroupWaiting || settled.Decisions[0].State != "settled" {
 		t.Fatalf("settle: %+v %v", settled, err)
+	}
+}
+
+func TestApprovedCancelDropsAnOpenTaskAndRejectsACycle(t *testing.T) {
+	ctx := context.Background()
+	s := openWork(t)
+	now := int64(1_700_000_000_000)
+	first, err := s.CreateTask(ctx, "work", "a", "A", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.CreateTask(ctx, "work", "b", "B", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.AddDependency(ctx, "work", second.ID, first.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.AddDependency(ctx, "work", first.ID, second.ID, now); err == nil {
+		t.Fatal("dependency cycle was accepted")
+	}
+	dropped, err := s.DropTask(ctx, "work", first.ID, now)
+	if err != nil || dropped.Lifecycle != "dropped" || dropped.Group != GroupHistory {
+		t.Fatalf("drop: %+v %v", dropped, err)
 	}
 }
 

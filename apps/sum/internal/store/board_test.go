@@ -44,9 +44,8 @@ func TestApprovedDisplayGroupsFollowTaskFacts(t *testing.T) {
 					for _, ready := range []bool{false, true} {
 						for _, age := range []int64{0, now, now - window - 1} {
 							got := DeriveGroup(lifecycle, activity, policy, parked, ready, age, now)
-							want := expectedGroup(lifecycle, activity, policy, parked, ready, age, now, window)
-							if got != want {
-								t.Fatalf("bounded %s/%s/%s: got %s want %s", lifecycle, activity, policy, got, want)
+							if !groupInvariant(got, lifecycle, activity, policy, parked, ready, age, now, window) {
+								t.Fatalf("bounded %s/%s/%s parked=%v ready=%v age=%d: %s", lifecycle, activity, policy, parked, ready, age, got)
 							}
 						}
 					}
@@ -56,34 +55,28 @@ func TestApprovedDisplayGroupsFollowTaskFacts(t *testing.T) {
 	}
 }
 
-// expectedGroup is the board rule written as the expected answer, not a call into DeriveGroup.
-func expectedGroup(lifecycle, activity, policy string, parked, ready bool, closedAt, now, window int64) string {
-	if ready && (lifecycle == "open" || lifecycle == "active") {
-		return "waiting"
+// groupInvariant states the board facts independently of DeriveGroup's branch order.
+func groupInvariant(got, lifecycle, activity, policy string, parked, ready bool, closedAt, now, window int64) bool {
+	switch {
+	case ready && (lifecycle == "open" || lifecycle == "active"):
+		return got == GroupWaiting
+	case lifecycle == "dropped":
+		return got == GroupHistory
+	case lifecycle == "done" && closedAt > 0 && now >= closedAt && now-closedAt <= window:
+		return got == GroupDone
+	case lifecycle == "done":
+		return got == GroupHistory
+	case lifecycle == "active" && activity == "starting":
+		return got == GroupQueued
+	case lifecycle == "active" && parked:
+		return got == GroupBacklog
+	case lifecycle == "active":
+		return got == GroupWorking
+	case lifecycle == "open" && policy == "on-request":
+		return got == GroupBacklog
+	case lifecycle == "open":
+		return got == GroupQueued
+	default:
+		return got == GroupHistory
 	}
-	if lifecycle == "dropped" {
-		return "history"
-	}
-	if lifecycle == "done" {
-		if closedAt > 0 && now >= closedAt && now-closedAt <= window {
-			return "done"
-		}
-		return "history"
-	}
-	if lifecycle == "active" && activity == "starting" {
-		return "queued"
-	}
-	if lifecycle == "active" && parked {
-		return "backlog"
-	}
-	if lifecycle == "active" {
-		return "working"
-	}
-	if lifecycle == "open" && policy == "on-request" {
-		return "backlog"
-	}
-	if lifecycle == "open" {
-		return "queued"
-	}
-	return "history"
 }

@@ -112,22 +112,28 @@ func readTask(ctx context.Context, tx *sql.Tx, space string, id, now int64) (Wor
 	task.Held = held > 0
 	task.Blocked = blocked > 0
 	task.Group = DeriveGroup(task.Lifecycle, task.Activity, task.StartPolicy, task.Parked, task.ReadyDecision, task.ClosedAt, now)
-	rows, err := tx.QueryContext(ctx, `SELECT id,ordinal,profile,harness,argv_json,parentage,parent_address,cwd,state,hc_address,hc_host,workspace,conversation,model,account,outcome,name FROM work_intents WHERE task_id=? ORDER BY ordinal`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT id,ordinal,profile,harness,argv_json,parentage,parent_address,cwd,state,hc_address,hc_host,workspace,conversation,model,account,outcome,first_sent,name FROM work_intents WHERE task_id=? ORDER BY ordinal`, id)
 	if err != nil {
 		return task, err
 	}
 	for rows.Next() {
 		var intent WorkIntent
 		var argv string
-		if err = rows.Scan(&intent.ID, &intent.Ordinal, &intent.Profile, &intent.Harness, &argv, &intent.Parentage, &intent.Parent, &intent.Cwd, &intent.State, &intent.Address, &intent.Host, &intent.Workspace, &intent.Conversation, &intent.Model, &intent.Account, &intent.Outcome, &intent.Name); err != nil {
+		var firstSent int
+		if err = rows.Scan(&intent.ID, &intent.Ordinal, &intent.Profile, &intent.Harness, &argv, &intent.Parentage, &intent.Parent, &intent.Cwd, &intent.State, &intent.Address, &intent.Host, &intent.Workspace, &intent.Conversation, &intent.Model, &intent.Account, &intent.Outcome, &firstSent, &intent.Name); err != nil {
 			rows.Close()
 			return task, err
 		}
+		intent.FirstSent = firstSent == 1
 		if err = json.Unmarshal([]byte(argv), &intent.Argv); err != nil {
 			rows.Close()
 			return task, err
 		}
 		task.Intents = append(task.Intents, intent)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return task, err
 	}
 	if err = rows.Close(); err != nil {
 		return task, err
@@ -144,6 +150,10 @@ func readTask(ctx context.Context, tx *sql.Tx, space string, id, now int64) (Wor
 		}
 		task.Reports = append(task.Reports, report)
 	}
+	if err = reportRows.Err(); err != nil {
+		reportRows.Close()
+		return task, err
+	}
 	if err = reportRows.Close(); err != nil {
 		return task, err
 	}
@@ -158,6 +168,10 @@ func readTask(ctx context.Context, tx *sql.Tx, space string, id, now int64) (Wor
 			return task, err
 		}
 		task.Decisions = append(task.Decisions, decision)
+	}
+	if err = decisionRows.Err(); err != nil {
+		decisionRows.Close()
+		return task, err
 	}
 	if err = decisionRows.Close(); err != nil {
 		return task, err

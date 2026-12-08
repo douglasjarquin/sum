@@ -24,7 +24,12 @@ func Command(spec store.LaunchSpec, name string, taskID, ordinal int64) ([]strin
 	switch spec.Parentage {
 	case "no_parent":
 		args = append(args, "--no-parent")
-	case "outlive_parent", "qualified_parent":
+	case "qualified_parent":
+		if spec.ParentAddress == "" {
+			return nil, store.ErrLaunchRefused
+		}
+		args = append(args, "--parent", spec.ParentAddress)
+	case "outlive_parent":
 		if spec.ParentAddress == "" {
 			return nil, store.ErrLaunchRefused
 		}
@@ -38,10 +43,15 @@ func Command(spec store.LaunchSpec, name string, taskID, ordinal int64) ([]strin
 }
 
 type RunResult struct {
-	Kind    string
-	Address string
-	Host    string
-	Raw     string
+	Kind         string
+	Address      string
+	Host         string
+	Workspace    string
+	Conversation string
+	Model        string
+	Account      string
+	FirstSent    bool
+	Raw          string
 }
 
 // ClassifyRun treats a missing address as ambiguous unless HC names a definitive spawn failure.
@@ -55,7 +65,8 @@ func ClassifyRun(exit int, stdout, stderr string) RunResult {
 		address = addressOf(stderr)
 	}
 	if address != "" {
-		return RunResult{Kind: "started", Address: address, Raw: raw}
+		meta := metadataOf(stdout + "\n" + stderr)
+		return RunResult{Kind: "started", Address: address, Host: meta.Host, Workspace: meta.Workspace, Conversation: meta.Conversation, Model: meta.Model, Account: meta.Account, FirstSent: meta.FirstSent, Raw: raw}
 	}
 	if exit != 0 && definitiveNonStart(stdout, stderr) {
 		return RunResult{Kind: "nonstart", Raw: raw}
@@ -84,12 +95,46 @@ func kind(payload map[string]any) string {
 	if !ok {
 		return ""
 	}
+	if value, ok := errorNode["kind"].(string); ok {
+		return value
+	}
 	data, ok := errorNode["data"].(map[string]any)
 	if !ok {
 		return ""
 	}
 	value, _ := data["kind"].(string)
 	return value
+}
+
+func metadataOf(body string) RunResult {
+	var result RunResult
+	for _, line := range strings.Split(body, "\n") {
+		var payload map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &payload) != nil {
+			continue
+		}
+		if result.Host == "" {
+			result.Host = stringField(payload, "host")
+		}
+		if result.Workspace == "" {
+			result.Workspace = stringField(payload, "workspace")
+		}
+		if result.Conversation == "" {
+			result.Conversation = stringField(payload, "conversation")
+		}
+		if result.Model == "" {
+			result.Model = stringField(payload, "model")
+		}
+		if result.Account == "" {
+			result.Account = stringField(payload, "account")
+		}
+		if message, ok := payload["first_message"].(map[string]any); ok {
+			if sent, ok := message["sent"].(bool); ok && sent {
+				result.FirstSent = true
+			}
+		}
+	}
+	return result
 }
 
 func addressOf(body string) string {
@@ -124,6 +169,8 @@ type Listed struct {
 	Address string
 	Name    string
 	Live    bool
+	TaskID  int64
+	Attempt int64
 }
 
 func ParseList(body string) ([]Listed, error) {
@@ -150,9 +197,9 @@ func ParseList(body string) ([]Listed, error) {
 		if !ok {
 			continue
 		}
-		entry := Listed{Address: stringField(object, "address"), Name: stringField(object, "name")}
+		entry := Listed{Address: stringField(object, "address"), Name: stringField(object, "name"), TaskID: labelInt(object, "sum_task"), Attempt: labelInt(object, "sum_attempt")}
 		state := stringField(object, "state")
-		entry.Live = state == "" || state == "live"
+		entry.Live = state == "live"
 		if entry.Address != "" || entry.Name != "" {
 			listed = append(listed, entry)
 		}
@@ -186,4 +233,20 @@ func ParseStatus(body string) (known bool, status string, finished bool) {
 func stringField(object map[string]any, key string) string {
 	value, _ := object[key].(string)
 	return value
+}
+
+func labelInt(object map[string]any, key string) int64 {
+	labels, ok := object["labels"].(map[string]any)
+	if !ok {
+		return 0
+	}
+	switch value := labels[key].(type) {
+	case string:
+		n, _ := strconv.ParseInt(value, 10, 64)
+		return n
+	case float64:
+		return int64(value)
+	default:
+		return 0
+	}
 }

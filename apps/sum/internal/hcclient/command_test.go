@@ -25,7 +25,7 @@ func TestApprovedCodexLaunchUsesNoDaemonAndOutlivingParentage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(parented, "--outlive-parent") || !contains(parented, "t3") {
+	if contains(parented, "--outlive-parent") || !contains(parented, "t3") {
 		t.Fatalf("qualified parent: %v", parented)
 	}
 	if _, err = Command(store.LaunchSpec{Cwd: "/work", Argv: []string{"codex"}}, "w1-1", 1, 1); err == nil {
@@ -36,6 +36,9 @@ func TestApprovedCodexLaunchUsesNoDaemonAndOutlivingParentage(t *testing.T) {
 func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
 	if got := ClassifyRun(1, "", "connection reset"); got.Kind != "ambiguous" {
 		t.Fatalf("lost response: %+v", got)
+	}
+	if got := ClassifyRun(1, "", `{"error":{"kind":"spawn_failed"}}`); got.Kind != "nonstart" {
+		t.Fatalf("stderr spawn failure: %+v", got)
 	}
 	if got := ClassifyRun(1, `{"error":{"data":{"kind":"spawn_failed"}}}`, ""); got.Kind != "nonstart" {
 		t.Fatalf("spawn failure: %+v", got)

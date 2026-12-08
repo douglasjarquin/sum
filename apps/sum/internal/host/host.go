@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -40,6 +41,7 @@ type Host struct {
 	activeID     int64
 	activeCancel context.CancelFunc
 	launcher     WorkerLauncher
+	now          func() time.Time
 }
 
 func Open(dir string) (*Host, error) {

@@ -42,7 +42,6 @@ type Request struct {
 	Repo             string   `json:"repo,omitempty"`
 	HoldID           int64    `json:"hold_id,omitempty"`
 	WaitsOn          int64    `json:"waits_on,omitempty"`
-	Now              int64    `json:"now,omitempty"`
 }
 
 type Response struct {
@@ -65,4 +64,5 @@ type Response struct {
 	Task             *store.WorkTask     `json:"task,omitempty"`
 	Board            *store.Board        `json:"board,omitempty"`
 	Screen           string              `json:"screen,omitempty"`
+	Attach           string              `json:"attach,omitempty"`
 }

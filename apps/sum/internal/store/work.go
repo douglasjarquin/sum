@@ -72,6 +72,7 @@ type WorkIntent struct {
 	Model        string   `json:"model,omitempty"`
 	Account      string   `json:"account,omitempty"`
 	Outcome      string   `json:"outcome,omitempty"`
+	FirstSent    bool     `json:"first_sent,omitempty"`
 	Name         string   `json:"name"`
 }
 
@@ -149,6 +150,9 @@ func (s *Store) CreateTask(ctx context.Context, space, requestID, title, policy 
 	if _, err = tx.ExecContext(ctx, `INSERT INTO work_requests(space_id,request_id,task_id) VALUES(?,?,?)`, spaceID, requestID, id); err != nil {
 		return task, err
 	}
+	if err = noteBoard(ctx, tx, id); err != nil {
+		return task, err
+	}
 	if err = tx.Commit(); err != nil {
 		return task, err
 	}
@@ -184,9 +188,6 @@ func (s *Store) StartTask(ctx context.Context, space string, id, now int64) (Wor
 		if held {
 			return ErrHeld
 		}
-		if task.Lifecycle == "open" && task.StartPolicy == "when-ready" {
-			return ErrAlreadyQueued
-		}
 		if task.Lifecycle == "active" && task.BacklogSince == 0 {
 			return ErrNotStartable
 		}
@@ -214,9 +215,19 @@ func (s *Store) ResumeTask(ctx context.Context, space string, id, now int64) (Wo
 		if task.Lifecycle != "active" || task.BacklogSince == 0 {
 			return ErrNotParked
 		}
+		blocked, held, err := blocks(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return ErrBlocked
+		}
+		if held {
+			return ErrHeld
+		}
 		activity := "starting"
 		var claimed int
-		err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed)
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed)
 		if err != nil {
 			return err
 		}
@@ -250,7 +261,31 @@ func (s *Store) CloseTask(ctx context.Context, space string, id, now int64, evid
 		if unresolved != 0 {
 			return ErrUnresolvedLaunch
 		}
+		var claimed int
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed); err != nil {
+			return err
+		}
+		if claimed != 0 {
+			return ErrWriterClaimed
+		}
 		_, err = tx.ExecContext(ctx, `UPDATE work_tasks SET lifecycle='done', activity='', closed_at=?, closure_evidence=?, closure_authority=?, backlog_since=NULL, revision=revision+1 WHERE id=?`, now, evidence, authority, id)
+		return err
+	})
+}
+
+func (s *Store) DropTask(ctx context.Context, space string, id, now int64) (WorkTask, error) {
+	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
+		if task.Lifecycle != "open" && task.Lifecycle != "active" {
+			return ErrNotStartable
+		}
+		var claimed int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed); err != nil {
+			return err
+		}
+		if claimed != 0 {
+			return ErrWriterClaimed
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE work_tasks SET lifecycle='dropped', activity='', closed_at=?, backlog_since=NULL, revision=revision+1 WHERE id=?`, now, id)
 		return err
 	})
 }
@@ -267,6 +302,14 @@ func (s *Store) AddDependency(ctx context.Context, space string, id, waitsOn, no
 		}
 		if other != 1 {
 			return errors.New("dependency is not in this space")
+		}
+		var cycle int
+		err = tx.QueryRowContext(ctx, `WITH RECURSIVE chain(id) AS (SELECT ? UNION SELECT waits_on FROM work_dependencies JOIN chain ON work_dependencies.task_id=chain.id) SELECT COUNT(*) FROM chain WHERE id=?`, waitsOn, id).Scan(&cycle)
+		if err != nil {
+			return err
+		}
+		if cycle != 0 {
+			return errors.New("dependency would cycle")
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO work_dependencies(task_id,waits_on) VALUES(?,?) ON CONFLICT DO NOTHING`, id, waitsOn)
 		return err
@@ -350,13 +393,26 @@ func (s *Store) InterruptTask(ctx context.Context, space string, id, now int64) 
 	})
 }
 
-func (s *Store) RecordTurn(ctx context.Context, space string, id, intentID, now int64, kind, content, artifactHost, artifactPath string) (WorkTask, error) {
+func (s *Store) RecordTurn(ctx context.Context, space string, id, intentID, now int64, requestID, kind, content, artifactHost, artifactPath string) (WorkTask, error) {
 	if kind == "" || content == "" {
 		return WorkTask{}, errors.New("turn report requires a kind and content")
+	}
+	if (artifactHost == "") != (artifactPath == "") || len(artifactHost) > 256 || len(artifactPath) > 4096 {
+		return WorkTask{}, errors.New("artifact host and path must be paired and within size limits")
 	}
 	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
 		if task.Lifecycle != "active" {
 			return ErrNotActive
+		}
+		if requestID != "" {
+			var existing int
+			err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_reports WHERE task_id=? AND request_id=?`, id, requestID).Scan(&existing)
+			if err != nil {
+				return err
+			}
+			if existing != 0 {
+				return nil
+			}
 		}
 		var owner int64
 		err := tx.QueryRowContext(ctx, `SELECT task_id FROM work_intents WHERE id=?`, intentID).Scan(&owner)
@@ -366,10 +422,10 @@ func (s *Store) RecordTurn(ctx context.Context, space string, id, intentID, now 
 		if owner != id {
 			return errors.New("report intent belongs to another task")
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO work_reports(task_id,intent_id,kind,content,artifact_host,artifact_path) VALUES(?,?,?,?,?,?)`, id, intentID, kind, content, artifactHost, artifactPath); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO work_reports(task_id,intent_id,request_id,kind,content,artifact_host,artifact_path) VALUES(?,?,?,?,?,?,?)`, id, intentID, requestID, kind, content, artifactHost, artifactPath); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE work_tasks SET activity='idle', revision=revision+1 WHERE id=?`, id)
+		_, err = tx.ExecContext(ctx, `UPDATE work_tasks SET activity='idle', revision=revision+1 WHERE id=? AND activity IN ('starting','running')`, id)
 		return err
 	})
 }
@@ -393,6 +449,13 @@ func (s *Store) BeginLaunch(ctx context.Context, space string, id int64, spec La
 		return intent, err
 	}
 	if task.Lifecycle != "active" || task.BacklogSince != 0 {
+		return intent, ErrLaunchRefused
+	}
+	blocked, held, err := blocks(ctx, tx, id)
+	if err != nil {
+		return intent, err
+	}
+	if blocked || held {
 		return intent, ErrLaunchRefused
 	}
 	var claimed, unresolved int
@@ -424,6 +487,9 @@ func (s *Store) BeginLaunch(ctx context.Context, space string, id int64, spec La
 	if err != nil {
 		return intent, err
 	}
+	if err = noteBoard(ctx, tx, id); err != nil {
+		return intent, err
+	}
 	if err = tx.Commit(); err != nil {
 		return intent, err
 	}
@@ -439,6 +505,7 @@ type LaunchRecord struct {
 	Conversation string
 	Model        string
 	Account      string
+	FirstSent    bool
 }
 
 func (s *Store) RecordLaunch(ctx context.Context, intentID int64, record LaunchRecord) error {
@@ -461,10 +528,20 @@ func (s *Store) RecordLaunch(ctx context.Context, intentID int64, record LaunchR
 		if record.Address == "" {
 			return errors.New("started launch requires an address")
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='started', hc_address=?, hc_host=?, workspace=?, conversation=?, model=?, account=?, outcome='started' WHERE id=?`, record.Address, record.Host, record.Workspace, record.Conversation, record.Model, record.Account, intentID); err != nil {
+		firstSent := 0
+		if record.FirstSent {
+			firstSent = 1
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='started', hc_address=?, hc_host=?, workspace=?, conversation=?, model=?, account=?, first_sent=?, outcome='started' WHERE id=?`, record.Address, record.Host, record.Workspace, record.Conversation, record.Model, record.Account, firstSent, intentID); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO work_writers(task_id,intent_id,address,claimed) VALUES(?,?,?,1)`, taskID, intentID, record.Address); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO work_writers(task_id,intent_id,address,claimed) VALUES(?,?,?,1) ON CONFLICT(task_id) DO UPDATE SET intent_id=excluded.intent_id, address=excluded.address, claimed=1`, taskID, intentID, record.Address); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE work_tasks SET activity='running', revision=revision+1 WHERE id=? AND lifecycle='active'`, taskID); err != nil {
+			return err
+		}
+		if err = noteBoard(ctx, tx, taskID); err != nil {
 			return err
 		}
 	case "nonstart":
@@ -483,6 +560,8 @@ type ListedTerminal struct {
 	Address string
 	Name    string
 	Live    bool
+	TaskID  int64
+	Attempt int64
 }
 
 func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool, found []ListedTerminal) error {
@@ -491,9 +570,9 @@ func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool
 		return err
 	}
 	defer tx.Rollback()
-	var taskID int64
+	var taskID, ordinal int64
 	var state, name, address string
-	err = tx.QueryRowContext(ctx, `SELECT task_id,state,name,hc_address FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &state, &name, &address)
+	err = tx.QueryRowContext(ctx, `SELECT task_id,ordinal,state,name,hc_address FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &ordinal, &state, &name, &address)
 	if err != nil {
 		return err
 	}
@@ -510,7 +589,9 @@ func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool
 	}
 	var matches []ListedTerminal
 	for _, item := range found {
-		if item.Name == name || (address != "" && item.Address == address) {
+		byAddress := address != "" && item.Address == address
+		byLabel := address == "" && item.Name == name && item.TaskID == taskID && item.Attempt == ordinal
+		if byAddress || byLabel {
 			matches = append(matches, item)
 		}
 	}
@@ -521,19 +602,19 @@ func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool
 		}
 		return tx.Commit()
 	}
-	if len(matches) == 1 {
+	if len(matches) == 1 && matches[0].Live {
 		match := matches[0]
 		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='started', hc_address=?, outcome='reconciled' WHERE id=?`, match.Address, intentID); err != nil {
 			return err
 		}
-		var claimed int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, taskID).Scan(&claimed); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO work_writers(task_id,intent_id,address,claimed) VALUES(?,?,?,1) ON CONFLICT(task_id) DO UPDATE SET intent_id=excluded.intent_id, address=excluded.address, claimed=1`, taskID, intentID, match.Address); err != nil {
 			return err
 		}
-		if claimed == 0 {
-			if _, err = tx.ExecContext(ctx, `INSERT INTO work_writers(task_id,intent_id,address,claimed) VALUES(?,?,?,1) ON CONFLICT(task_id) DO UPDATE SET intent_id=excluded.intent_id, address=excluded.address, claimed=1`, taskID, intentID, match.Address); err != nil {
-				return err
-			}
+		if _, err = tx.ExecContext(ctx, `UPDATE work_tasks SET activity='running', revision=revision+1 WHERE id=? AND lifecycle='active'`, taskID); err != nil {
+			return err
+		}
+		if err = noteBoard(ctx, tx, taskID); err != nil {
+			return err
 		}
 		return tx.Commit()
 	}
@@ -542,6 +623,9 @@ func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE work_writers SET claimed=0 WHERE task_id=? AND intent_id=?`, taskID, intentID); err != nil {
+			return err
+		}
+		if err = noteBoard(ctx, tx, taskID); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -592,6 +676,9 @@ func (s *Store) ApplyStatus(ctx context.Context, intentID int64, known bool, sta
 		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET outcome='finished' WHERE id=? AND state='started'`, intentID); err != nil {
 			return err
 		}
+	}
+	if err = noteBoard(ctx, tx, taskID); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -657,6 +744,9 @@ func (s *Store) mutate(ctx context.Context, space string, id, now int64, fn func
 	if err = fn(tx, &task); err != nil {
 		return WorkTask{}, err
 	}
+	if err = noteBoard(ctx, tx, id); err != nil {
+		return WorkTask{}, err
+	}
 	if err = tx.Commit(); err != nil {
 		return WorkTask{}, err
 	}
@@ -681,6 +771,11 @@ func lockTask(ctx context.Context, tx *sql.Tx, space string, id int64) (rowTask,
 		task.StartedAt = started.Int64
 	}
 	return task, nil
+}
+
+func noteBoard(ctx context.Context, tx *sql.Tx, taskID int64) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO updates(space_id,sequence,kind) SELECT space_id, COALESCE((SELECT MAX(sequence) FROM updates WHERE space_id=work_tasks.space_id),0)+1, 'board' FROM work_tasks WHERE id=?`, taskID)
+	return err
 }
 
 func blocks(ctx context.Context, tx *sql.Tx, id int64) (blocked, held bool, err error) {

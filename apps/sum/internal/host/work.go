@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
@@ -22,6 +23,8 @@ type WorkerLauncher interface {
 
 func (h *Host) SetLauncher(launcher WorkerLauncher) { h.launcher = launcher }
 
+func (h *Host) SetClock(now func() time.Time) { h.now = now }
+
 func (h *Host) useLauncher() WorkerLauncher {
 	if h.launcher != nil {
 		return h.launcher
@@ -34,10 +37,10 @@ type realLauncher struct{ bin string }
 func (r realLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
 	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, args)
 	if err != nil {
-		return store.LaunchRecord{Kind: "ambiguous"}, err
+		return store.LaunchRecord{}, err
 	}
 	result := hcclient.ClassifyRun(exit, stdout, stderr)
-	return store.LaunchRecord{Kind: result.Kind, Address: result.Address, Host: result.Host}, nil
+	return store.LaunchRecord{Kind: result.Kind, Address: result.Address, Host: result.Host, Workspace: result.Workspace, Conversation: result.Conversation, Model: result.Model, Account: result.Account, FirstSent: result.FirstSent}, nil
 }
 
 func (r realLauncher) List(ctx context.Context, name string) (bool, []store.ListedTerminal, error) {
@@ -52,16 +55,19 @@ func (r realLauncher) List(ctx context.Context, name string) (bool, []store.List
 	var found []store.ListedTerminal
 	for _, item := range listed {
 		if name == "" || item.Name == name {
-			found = append(found, store.ListedTerminal{Address: item.Address, Name: item.Name, Live: item.Live})
+			found = append(found, store.ListedTerminal{Address: item.Address, Name: item.Name, Live: item.Live, TaskID: item.TaskID, Attempt: item.Attempt})
 		}
 	}
 	return true, found, nil
 }
 
 func (r realLauncher) Get(ctx context.Context, address string) (bool, string, bool, error) {
-	stdout, _, exit, err := hcclient.Exec(ctx, r.bin, []string{"get", address, "--json"})
-	if err != nil || exit != 0 {
+	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"get", address, "--json"})
+	if err != nil {
 		return false, "", false, err
+	}
+	if exit != 0 {
+		return false, "", false, errors.New(strings.TrimSpace(stderr))
 	}
 	known, status, finished := hcclient.ParseStatus(stdout)
 	return known, status, finished, nil
@@ -100,16 +106,16 @@ func (r realLauncher) Interrupt(ctx context.Context, address string) (bool, erro
 	return exit == 0, nil
 }
 
-func (h *Host) taskNow(req protocol.Request) int64 {
-	if req.Now != 0 {
-		return req.Now
+func (h *Host) taskNow() int64 {
+	if h.now != nil {
+		return h.now().UnixMilli()
 	}
 	return time.Now().UnixMilli()
 }
 
 func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	response := protocol.Response{Version: protocol.Version}
-	now := h.taskNow(req)
+	now := h.taskNow()
 	ctx := context.Background()
 	var task store.WorkTask
 	var err error
@@ -149,7 +155,18 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	case "link-factory":
 		task, err = h.store.LinkFactory(ctx, req.Space, req.TaskID, now, req.Repo, req.Issue)
 	case "record-turn":
-		task, err = h.store.RecordTurn(ctx, req.Space, req.TaskID, req.AttemptID, now, req.Kind, req.Text, req.ArtifactHost, req.ArtifactPath)
+		task, err = h.store.RecordTurn(ctx, req.Space, req.TaskID, req.AttemptID, now, req.RequestID, req.Kind, req.Text, req.ArtifactHost, req.ArtifactPath)
+	case "interrupt-worker":
+		task, err = h.interruptWorker(ctx, req, now)
+	case "attach-worker":
+		task, attach, attachErr := h.attachWorker(ctx, req, now)
+		if attachErr != nil {
+			response.Error = attachErr.Error()
+			return response
+		}
+		response.Task = &task
+		response.Attach = attach
+		return response
 	case "launch-worker":
 		task, err = h.launchWorker(ctx, req, now)
 	case "reconcile-worker":
@@ -183,20 +200,26 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 
 func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
 	spec := store.LaunchSpec{Profile: req.Profile, Harness: req.Harness, Argv: req.Argv, Parentage: req.Parentage, ParentAddress: req.ParentAddress, Cwd: req.Cwd}
+	if _, err := hcclient.Command(spec, "pending", req.TaskID, 1); err != nil {
+		return store.WorkTask{}, err
+	}
 	h.scopeMu.Lock()
-	defer h.scopeMu.Unlock()
 	intent, err := h.store.BeginLaunch(ctx, req.Space, req.TaskID, spec)
+	h.scopeMu.Unlock()
 	if err != nil {
 		return store.WorkTask{}, err
 	}
 	args, err := hcclient.Command(spec, intent.Name, req.TaskID, intent.Ordinal)
 	if err != nil {
-		_ = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "ambiguous"})
+		_ = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "nonstart"})
 		return store.WorkTask{}, err
 	}
-	record, err := h.useLauncher().Launch(ctx, args)
-	if err != nil && record.Kind == "" {
-		record.Kind = "ambiguous"
+	launchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	record, err := h.useLauncher().Launch(launchCtx, args)
+	if err != nil {
+		_ = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "nonstart"})
+		return store.WorkTask{}, err
 	}
 	if recordErr := h.store.RecordLaunch(ctx, intent.ID, record); recordErr != nil {
 		return store.WorkTask{}, recordErr
@@ -216,13 +239,13 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		return task, errors.New("task has no launch intent")
 	}
 	intent := task.Intents[len(task.Intents)-1]
-	ok, found, listErr := h.useLauncher().List(ctx, intent.Name)
+	ok, found, listErr := h.useLauncher().List(ctx, "")
 	if listErr != nil {
 		ok = false
 	}
 	var listed []store.ListedTerminal
 	for _, item := range found {
-		listed = append(listed, store.ListedTerminal{Address: item.Address, Name: item.Name, Live: item.Live})
+		listed = append(listed, store.ListedTerminal{Address: item.Address, Name: item.Name, Live: item.Live, TaskID: item.TaskID, Attempt: item.Attempt})
 	}
 	if err = h.store.ReconcileLaunch(ctx, intent.ID, ok, listed); err != nil {
 		return task, err
@@ -274,30 +297,42 @@ func (h *Host) readWorker(ctx context.Context, req protocol.Request, now int64) 
 	return task, screen, err
 }
 
-func (h *Host) cancelWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
+func (h *Host) interruptWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
 	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	if err != nil {
 		return task, err
 	}
-	if task.Lifecycle != "active" {
-		return task, store.ErrNotActive
+	if task.Writer == nil || !task.Writer.Claimed {
+		return task, errors.New("task has no claimed writer")
 	}
-	if task.Writer != nil && task.Writer.Claimed {
-		confirmed, interruptErr := h.useLauncher().Interrupt(ctx, task.Writer.Address)
-		if interruptErr != nil || !confirmed {
-			return task, errors.New("cancel is uncertain")
-		}
-		if err = h.store.ApplyStatus(ctx, task.Writer.IntentID, true, "blocked", true); err != nil {
-			return task, err
-		}
-		return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+	confirmed, interruptErr := h.useLauncher().Interrupt(ctx, task.Writer.Address)
+	if interruptErr != nil || !confirmed {
+		return task, errors.New("interrupt is uncertain")
 	}
-	return h.store.InterruptTask(ctx, req.Space, req.TaskID, now)
+	if err = h.store.ApplyStatus(ctx, task.Writer.IntentID, true, "blocked", false); err != nil {
+		return task, err
+	}
+	return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+}
+
+func (h *Host) attachWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, string, error) {
+	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+	if err != nil {
+		return task, "", err
+	}
+	if task.Writer == nil || !task.Writer.Claimed || task.Writer.Address == "" {
+		return task, "", errors.New("task has no claimed writer")
+	}
+	return task, task.Writer.Address, nil
+}
+
+func (h *Host) cancelWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
+	return h.store.DropTask(ctx, req.Space, req.TaskID, now)
 }
 
 func taskCommand(command string) bool {
 	switch command {
-	case "create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "inspect-task", "board", "add-dependency", "add-hold", "release-hold", "open-decision", "settle-decision", "link-factory", "record-turn", "launch-worker", "reconcile-worker", "observe-worker", "send-worker", "read-worker", "cancel-task":
+	case "create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "inspect-task", "board", "add-dependency", "add-hold", "release-hold", "open-decision", "settle-decision", "link-factory", "record-turn", "launch-worker", "reconcile-worker", "observe-worker", "send-worker", "read-worker", "interrupt-worker", "attach-worker", "cancel-task":
 		return true
 	default:
 		return false

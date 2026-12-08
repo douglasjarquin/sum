@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -64,6 +65,7 @@ func TestApprovedHostLaunchKeepsOneWriterAcrossRestart(t *testing.T) {
 	}
 	scripted := &scriptedLauncher{t: t, dir: dir, listOK: true}
 	h.SetLauncher(scripted)
+	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
 	done := make(chan error, 1)
 	go func() { done <- h.Serve() }()
 	conn, err := net.Dial("unix", filepath.Join(dir, "host.sock"))
@@ -81,16 +83,15 @@ func TestApprovedHostLaunchKeepsOneWriterAcrossRestart(t *testing.T) {
 		}
 		return out
 	}
-	now := int64(1_700_000_000_000)
-	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Native worker", Policy: "on-request", Now: now})
+	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Native worker", Policy: "on-request"})
 	if created.Error != "" || created.Task == nil || created.Task.Group != "backlog" {
 		t.Fatalf("create: %+v", created)
 	}
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, Now: now})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
 	if started.Error != "" || started.Task.Lifecycle != "active" || started.Task.Group != "queued" {
 		t.Fatalf("start: %+v", started)
 	}
-	launched := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Now: now, Profile: "codex-astra-62-med-fast", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: t.TempDir()})
+	launched := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "codex-astra-62-med-fast", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: t.TempDir()})
 	if launched.Error != "" || launched.Task.Writer == nil || launched.Task.Writer.Address != "t7" {
 		t.Fatalf("launch: %+v", launched)
 	}
@@ -112,16 +113,16 @@ func TestApprovedHostLaunchKeepsOneWriterAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inspected := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: created.Task.ID, Now: now})
+	inspected := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: created.Task.ID})
 	if inspected.Error != "" || inspected.Task.Writer == nil || inspected.Task.Writer.Address != "t7" || !inspected.Task.Writer.Claimed {
 		t.Fatalf("restart: %+v", inspected)
 	}
-	duplicate := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Now: now, Profile: "codex-astra-62-med-fast", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: t.TempDir()})
+	duplicate := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "codex-astra-62-med-fast", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: t.TempDir()})
 	if duplicate.Error == "" {
 		t.Fatal("restart launched a second writer")
 	}
 	scripted.found = []store.ListedTerminal{{Address: "t7", Name: inspected.Task.Intents[0].Name, Live: true}}
-	reconciled := call(protocol.Request{Version: protocol.Version, Command: "reconcile-worker", Space: "work", TaskID: created.Task.ID, Now: now})
+	reconciled := call(protocol.Request{Version: protocol.Version, Command: "reconcile-worker", Space: "work", TaskID: created.Task.ID})
 	if reconciled.Error != "" || reconciled.Task.Writer.Address != "t7" {
 		t.Fatalf("reconcile: %+v", reconciled)
 	}
