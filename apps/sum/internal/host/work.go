@@ -495,8 +495,11 @@ func (h *Host) retrySettledSend(ctx context.Context, launcher WorkerLauncher, ad
 			return err
 		}
 		if !live || done || again != "idle" {
-			_, refused := sendGuard(live && !done, again, done)
-			return refused
+			nextGuard, refused := sendGuard(live && !done, again, done)
+			if refused != nil {
+				return refused
+			}
+			return launcher.Send(ctx, address, text, nextGuard)
 		}
 		sendErr = launcher.Send(ctx, address, text, guard)
 		if sendErr == nil || !strings.Contains(sendErr.Error(), "output has not settled") {

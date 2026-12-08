@@ -598,6 +598,53 @@ func TestApprovedUndeliveredSendStaysUnsent(t *testing.T) {
 	}
 }
 
+func TestApprovedDoneDuringSettleStillSends(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-done-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetScreenTiming(time.Millisecond, time.Second)
+	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "idle", sendFails: 1, statusAfterFails: "done"}
+	h.SetLauncher(scripted)
+	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() { h.Close(); <-done }()
+	conn, err := net.Dial("unix", filepath.Join(dir, "host.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var out protocol.Response
+		if err := json.NewDecoder(conn).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Done", Policy: "on-request"})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	if started.Error != "" {
+		t.Fatal(started.Error)
+	}
+	launched := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: t.TempDir()})
+	if launched.Error != "" {
+		t.Fatal(launched.Error)
+	}
+	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
+	if sent.Error != "" || len(scripted.guards) != 2 || scripted.guards[1] != "" {
+		t.Fatalf("done settle: %+v guards %v", sent.Error, scripted.guards)
+	}
+}
+
 func TestApprovedLoginAfterTrustIsNotARemainingPrompt(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "sum-login-")
 	if err != nil {
