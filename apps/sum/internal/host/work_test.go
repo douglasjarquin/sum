@@ -29,11 +29,10 @@ type scriptedLauncher struct {
 	status        string
 	known         bool
 	finished      bool
-	waitStatus    string
-	waitCalls     int
 	sendFails     int
 	gets          int
 	idleAfterGets int
+	idleAfterKeys bool
 }
 
 func (s *scriptedLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
@@ -84,14 +83,10 @@ func (s *scriptedLauncher) Read(context.Context, string) (string, error) {
 }
 func (s *scriptedLauncher) Keys(_ context.Context, _ string, keys []string) error {
 	s.keys = append(s.keys, keys...)
-	return nil
-}
-func (s *scriptedLauncher) Wait(context.Context, string) (string, error) {
-	s.waitCalls++
-	if s.waitStatus != "" {
-		return s.waitStatus, nil
+	if s.idleAfterKeys {
+		s.status = "idle"
 	}
-	return "idle", nil
+	return nil
 }
 func (s *scriptedLauncher) Interrupt(context.Context, string) (bool, error) {
 	return true, nil
@@ -190,7 +185,6 @@ func (errorLauncher) Get(context.Context, string) (bool, string, bool, error) {
 func (errorLauncher) Send(context.Context, string, string, string) error { return nil }
 func (errorLauncher) Read(context.Context, string) (string, error)       { return "", nil }
 func (errorLauncher) Keys(context.Context, string, []string) error       { return nil }
-func (errorLauncher) Wait(context.Context, string) (string, error)       { return "", nil }
 func (errorLauncher) Interrupt(context.Context, string) (bool, error)    { return false, nil }
 
 func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) {
@@ -396,8 +390,8 @@ func TestApprovedUnreportedLiveStatusWaitsBeforeSend(t *testing.T) {
 		t.Fatal(launched.Error)
 	}
 	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
-	if sent.Error != "" || scripted.waitCalls != 0 || len(scripted.guards) != 1 || scripted.guards[0] != "idle" {
-		t.Fatalf("unreported send: %+v waits %d guards %v", sent.Error, scripted.waitCalls, scripted.guards)
+	if sent.Error != "" || len(scripted.guards) != 1 || scripted.guards[0] != "idle" {
+		t.Fatalf("unreported send: %+v guards %v", sent.Error, scripted.guards)
 	}
 }
 
@@ -411,6 +405,7 @@ func TestApprovedTrustPromptKeysAndSettlingSend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.SetScreenTiming(time.Millisecond, time.Second)
 	spaced := filepath.Join(t.TempDir(), "my work")
 	if err = os.Mkdir(spaced, 0o755); err != nil {
 		t.Fatal(err)
@@ -494,7 +489,8 @@ func TestApprovedPreStatusTrustDialogIsReadWithoutAStatusWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt := "Do you trust this directory?\n" + canonical + "\nYes, trust"
-	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "", idleAfterGets: 2, screens: []string{"booting", prompt, "ready"}}
+	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "blocked", idleAfterKeys: true, screens: []string{"splash", prompt, "ready"}}
+	h.SetScreenTiming(time.Millisecond, time.Second)
 	h.SetLauncher(scripted)
 	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
 	done := make(chan error, 1)
@@ -525,7 +521,24 @@ func TestApprovedPreStatusTrustDialogIsReadWithoutAStatusWait(t *testing.T) {
 		t.Fatal(launched.Error)
 	}
 	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
-	if sent.Error != "" || scripted.waitCalls != 0 || strings.Join(scripted.keys, " ") != "enter" {
-		t.Fatalf("pre-status trust: %+v waits %d keys %v", sent.Error, scripted.waitCalls, scripted.keys)
+	if sent.Error != "" || strings.Join(scripted.keys, " ") != "enter" || len(scripted.guards) != 1 {
+		t.Fatalf("blocked trust: %+v keys %v guards %v", sent.Error, scripted.keys, scripted.guards)
+	}
+}
+
+func TestApprovedScreenBudgetCoversHarnessStartup(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-budget-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	pause, budget := h.screenTiming()
+	if budget < 5*time.Second || pause < 100*time.Millisecond {
+		t.Fatalf("screen timing %s / %s is too short for a harness", pause, budget)
 	}
 }

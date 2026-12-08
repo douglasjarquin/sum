@@ -42,6 +42,8 @@ type Host struct {
 	activeCancel context.CancelFunc
 	launcher     WorkerLauncher
 	now          func() time.Time
+	screenPause  time.Duration
+	screenBudget time.Duration
 }
 
 func Open(dir string) (*Host, error) {

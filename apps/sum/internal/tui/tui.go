@@ -83,9 +83,18 @@ func Run(socket, space string) error {
 	return err
 }
 
+func requestTimeout(command string) time.Duration {
+	switch command {
+	case "launch-worker", "send-worker", "observe-worker", "read-worker", "reconcile-worker", "attach-worker", "interrupt-worker":
+		return 45 * time.Second
+	default:
+		return 5 * time.Second
+	}
+}
+
 func (m model) request(req protocol.Request, send bool) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
 		return response{value: r, err: err, send: send, command: req.Command, decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects"}

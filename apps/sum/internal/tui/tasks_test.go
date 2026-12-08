@@ -6,11 +6,18 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 )
+
+func TestApprovedWorkerCommandsOutlastStartup(t *testing.T) {
+	if requestTimeout("send-worker") <= 5*time.Second || requestTimeout("launch-worker") <= 5*time.Second {
+		t.Fatal("worker commands still use the short request timeout")
+	}
+}
 
 func TestApprovedTaskCommandsKeepSurroundingSpaceOutOfThePayload(t *testing.T) {
 	add, ok := taskRequest("work", " /task-add Ship the board on-request ", "id")

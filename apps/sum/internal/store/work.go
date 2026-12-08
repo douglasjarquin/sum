@@ -947,15 +947,6 @@ func splitCommand(command string) ([]string, error) {
 	return args, nil
 }
 
-func containsExact(argv []string, flag string) bool {
-	for _, arg := range argv {
-		if arg == flag {
-			return true
-		}
-	}
-	return false
-}
-
 type rowTask struct {
 	Lifecycle        string
 	StartPolicy      string

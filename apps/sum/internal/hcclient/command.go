@@ -350,20 +350,6 @@ func ScreenText(body string) string {
 	return body
 }
 
-// ParseWait reads hc wait JSON. A timeout is a check-in, not a status.
-func ParseWait(body string) (status string, timedOut bool) {
-	var payload map[string]any
-	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil {
-		return "", false
-	}
-	reason, _ := payload["reason"].(string)
-	if reason == "timeout" {
-		return "", true
-	}
-	status, _ = payload["status"].(string)
-	return status, false
-}
-
 func stringField(object map[string]any, key string) string {
 	value, _ := object[key].(string)
 	return value

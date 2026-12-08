@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -23,8 +22,32 @@ type WorkerLauncher interface {
 	Send(ctx context.Context, address, text, guard string) error
 	Read(ctx context.Context, address string) (string, error)
 	Keys(ctx context.Context, address string, keys []string) error
-	Wait(ctx context.Context, address string) (status string, err error)
 	Interrupt(ctx context.Context, address string) (confirmed bool, err error)
+}
+
+// A harness can take several seconds to draw a prompt, reach idle after trust, or clear a quiet gate.
+const defaultScreenPause = 250 * time.Millisecond
+
+const defaultScreenBudget = 12 * time.Second
+
+func (h *Host) SetScreenTiming(pause, budget time.Duration) {
+	h.mu.Lock()
+	h.screenPause = pause
+	h.screenBudget = budget
+	h.mu.Unlock()
+}
+
+func (h *Host) screenTiming() (time.Duration, time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	pause, budget := h.screenPause, h.screenBudget
+	if pause <= 0 {
+		pause = defaultScreenPause
+	}
+	if budget <= 0 {
+		budget = defaultScreenBudget
+	}
+	return pause, budget
 }
 
 func (h *Host) SetLauncher(launcher WorkerLauncher) { h.launcher = launcher }
@@ -127,21 +150,6 @@ func (r realLauncher) Keys(ctx context.Context, address string, keys []string) e
 		return hcclient.Failure(stdout, stderr, "keys were not accepted")
 	}
 	return nil
-}
-
-func (r realLauncher) Wait(ctx context.Context, address string) (string, error) {
-	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"wait", "--timeout", "30", "--json", "--", address})
-	if err != nil {
-		return "", err
-	}
-	if exit != 0 {
-		return "", hcclient.Failure(stdout, stderr, "wait was not accepted")
-	}
-	status, timedOut := hcclient.ParseWait(stdout)
-	if timedOut || status == "" {
-		return "", errors.New("wait checked in before idle")
-	}
-	return status, nil
 }
 
 func (r realLauncher) Interrupt(ctx context.Context, address string) (bool, error) {
@@ -314,11 +322,14 @@ func (h *Host) observeWorker(ctx context.Context, req protocol.Request, now int6
 	if task.Writer == nil || task.Writer.Address == "" {
 		return task, errors.New("task has no writer address")
 	}
-	live, status, finished, err := h.useLauncher().Get(ctx, task.Writer.Address)
+	_, status, finished, err := h.useLauncher().Get(ctx, task.Writer.Address)
 	if err != nil {
 		return task, err
 	}
-	known, status, finished := hcclient.ParseStatus(terminalJSON(live, status, finished))
+	known := recognizedWorkerStatus(status)
+	if !known {
+		status = ""
+	}
 	if err = h.store.ApplyStatus(ctx, task.Writer.IntentID, known, status, finished); err != nil {
 		return task, err
 	}
@@ -346,24 +357,20 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 		return task, errors.New("send refused: writer is not live")
 	}
 	if !intent.FirstSent {
-		confirmed, err := h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd, "", false)
+		hand, cancel := h.handoffContext(ctx)
+		defer cancel()
+		var text string
+		status, text, err = h.pollScreen(hand, launcher, task.Writer.Address, screenReady)
 		if err != nil {
 			return task, err
 		}
-		if confirmed {
-			status = "idle"
-		} else if status == "" {
-			// hc wait returns at once when a status is already set, and times out before a pre-status dialog is drawn.
-			var text string
-			status, text, err = h.pollScreen(ctx, launcher, task.Writer.Address, func(next, text string) bool {
-				return next != "" || directoryTrustPrompt(text) || excludedTrustPrompt(text) || unrecognizedDialog(text)
-			})
-			if err != nil {
-				return task, err
-			}
-			confirmed, err = h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd, text, true)
-			if err != nil {
-				return task, err
+		if unrecognizedDialog(text) && !directoryTrustPrompt(text) {
+			return task, errors.New("send refused: unrecognized dialog")
+		}
+		if directoryTrustPrompt(text) {
+			confirmed, confirmErr := h.confirmDirectoryTrust(hand, launcher, task.Writer.Address, intent.Cwd, text, true)
+			if confirmErr != nil {
+				return task, confirmErr
 			}
 			if confirmed {
 				status = "idle"
@@ -375,18 +382,24 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 		return task, err
 	}
 	if err = launcher.Send(ctx, task.Writer.Address, req.Text, guard); err != nil && guard == "idle" && strings.Contains(err.Error(), "output has not settled") {
-		for attempt := 0; err != nil && attempt < screenPolls-1; attempt++ {
-			if err = pause(ctx, screenPause); err != nil {
-				return task, err
+		pauseFor, budget := h.screenTiming()
+		settle, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		for err != nil {
+			if err = pause(settle, pauseFor); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					err = errors.New("t1 is still starting: its output has not settled")
+				}
+				break
 			}
-			live, again, done, getErr := launcher.Get(ctx, task.Writer.Address)
+			live, again, done, getErr := launcher.Get(settle, task.Writer.Address)
 			if getErr != nil {
 				return task, getErr
 			}
 			if !live || done || again != "idle" {
 				break
 			}
-			err = launcher.Send(ctx, task.Writer.Address, req.Text, guard)
+			err = launcher.Send(settle, task.Writer.Address, req.Text, guard)
 		}
 	}
 	if err != nil {
@@ -441,7 +454,7 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 		text = hcclient.ScreenText(screen)
 	}
 	if !directoryTrustPrompt(text) {
-		if unrecognizedDialog(text) || excludedTrustPrompt(text) {
+		if unrecognizedDialog(text) {
 			return false, errors.New("send refused: unrecognized dialog")
 		}
 		return false, nil
@@ -470,40 +483,72 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 		return false, errors.New("send refused: workspace trust prompt remained")
 	}
 	if status != "idle" {
+		if status == "" {
+			status = "unknown"
+		}
 		return false, errors.New("send refused: status " + status)
 	}
 	return true, nil
 }
 
-const screenPolls = 4
+func (h *Host) handoffContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	_, budget := h.screenTiming()
+	return context.WithTimeout(ctx, budget*3)
+}
 
-const screenPause = 40 * time.Millisecond
+func screenReady(status, text string) bool {
+	if directoryTrustPrompt(text) || unrecognizedDialog(text) {
+		return true
+	}
+	switch status {
+	case "idle", "done", "error":
+		return true
+	default:
+		return false
+	}
+}
+
+func recognizedWorkerStatus(status string) bool {
+	switch status {
+	case "idle", "working", "done", "blocked", "error":
+		return true
+	default:
+		return false
+	}
+}
 
 func (h *Host) pollScreen(ctx context.Context, launcher WorkerLauncher, address string, done func(status, text string) bool) (string, string, error) {
+	pauseFor, budget := h.screenTiming()
+	pollCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	var status, text string
-	for attempt := 0; attempt < screenPolls; attempt++ {
-		if attempt > 0 {
-			if err := pause(ctx, screenPause); err != nil {
+	first := true
+	for {
+		if !first {
+			if err := pause(pollCtx, pauseFor); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					return status, text, nil
+				}
 				return "", "", err
 			}
 		}
-		live, next, finished, err := launcher.Get(ctx, address)
+		first = false
+		live, next, finished, err := launcher.Get(pollCtx, address)
 		if err != nil {
 			return "", "", err
 		}
 		if !live || finished {
 			return "", "", errors.New("send refused: writer is not live")
 		}
-		screen, err := launcher.Read(ctx, address)
+		screen, err := launcher.Read(pollCtx, address)
 		if err != nil {
 			return "", "", err
 		}
 		status, text = next, hcclient.ScreenText(screen)
-		if done(status, text) {
+		if done(status, text) || pollCtx.Err() != nil {
 			return status, text, nil
 		}
 	}
-	return status, text, nil
 }
 
 func pause(ctx context.Context, delay time.Duration) error {
@@ -559,6 +604,9 @@ func confirmationKey(line string) string {
 }
 
 func unrecognizedDialog(text string) bool {
+	if excludedTrustPrompt(text) {
+		return true
+	}
 	lower := strings.ToLower(text)
 	for _, phrase := range []string{"sign in", "log in", "password", "billing", "payment", "api key", "paste a token"} {
 		if strings.Contains(lower, phrase) {
@@ -592,18 +640,6 @@ func trustMatchesDirectory(text, cwd string) bool {
 		matched = true
 	}
 	return matched
-}
-
-func terminalJSON(live bool, status string, finished bool) string {
-	state := ""
-	if live {
-		state = "live"
-	}
-	if finished {
-		state = "finished"
-	}
-	body, _ := json.Marshal(map[string]string{"state": state, "status": status})
-	return string(body)
 }
 
 func absolutePaths(text string) []string {
