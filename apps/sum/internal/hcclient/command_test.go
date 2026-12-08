@@ -57,6 +57,10 @@ func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
 	if known, _, _ = ParseStatus(`{"address":"t7","state":"live","status":{"state":"pondering"}}`); known {
 		t.Fatal("unsupported status was treated as known")
 	}
+	present, reported, done := TerminalStatus(`{"address":"t2","state":"live","status":null}`)
+	if !present || reported != "unreported" || done {
+		t.Fatalf("unreported live terminal: %v %s %v", present, reported, done)
+	}
 }
 
 func contains(args []string, want string) bool {

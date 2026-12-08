@@ -30,6 +30,7 @@ type scriptedLauncher struct {
 	known      bool
 	finished   bool
 	waitStatus string
+	waitCalls  int
 }
 
 func (s *scriptedLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
@@ -74,6 +75,7 @@ func (s *scriptedLauncher) Keys(_ context.Context, _ string, keys []string) erro
 	return nil
 }
 func (s *scriptedLauncher) Wait(context.Context, string) (string, error) {
+	s.waitCalls++
 	if s.waitStatus != "" {
 		return s.waitStatus, nil
 	}
@@ -319,7 +321,7 @@ func TestApprovedSendFollowsStatusAndConfirmsOnlyDirectoryTrust(t *testing.T) {
 		t.Fatalf("done send: %+v guards %v", follow, scripted.guards)
 	}
 	auth := &scriptedLauncher{screen: "Sign in to continue\npassword", known: true, status: "idle"}
-	if err = h.confirmDirectoryTrust(context.Background(), auth, "t7", cwd); err == nil || len(auth.keys) != 0 {
+	if _, err = h.confirmDirectoryTrust(context.Background(), auth, "t7", cwd); err == nil || len(auth.keys) != 0 {
 		t.Fatalf("auth dialog was confirmed: %v keys %v", err, auth.keys)
 	}
 	bin := filepath.Join(t.TempDir(), "hc")
@@ -338,5 +340,51 @@ func TestApprovedSendFollowsStatusAndConfirmsOnlyDirectoryTrust(t *testing.T) {
 	}
 	if !strings.Contains(string(recorded), "send --json --if idle -- t3 two words") || strings.Contains(string(recorded), "--force") {
 		t.Fatalf("send argv: %s", recorded)
+	}
+}
+
+func TestApprovedUnreportedLiveStatusWaitsBeforeSend(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-unreported-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "unreported", waitStatus: "idle"}
+	h.SetLauncher(scripted)
+	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() { h.Close(); <-done }()
+	conn, err := net.Dial("unix", filepath.Join(dir, "host.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var out protocol.Response
+		if err := json.NewDecoder(conn).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Wait", Policy: "on-request"})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	if started.Error != "" {
+		t.Fatal(started.Error)
+	}
+	launched := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: t.TempDir()})
+	if launched.Error != "" {
+		t.Fatal(launched.Error)
+	}
+	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
+	if sent.Error != "" || scripted.waitCalls != 1 || len(scripted.guards) != 1 || scripted.guards[0] != "idle" {
+		t.Fatalf("unreported send: %+v waits %d guards %v", sent.Error, scripted.waitCalls, scripted.guards)
 	}
 }

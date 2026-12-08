@@ -249,25 +249,42 @@ func ParseList(body string) ([]Listed, error) {
 }
 
 func ParseStatus(body string) (known bool, status string, finished bool) {
+	present, status, finished := TerminalStatus(body)
+	if !present || status == "" || status == "unreported" || status == "unknown" {
+		return false, "", finished
+	}
+	return true, status, finished
+}
+
+// TerminalStatus separates a live terminal from a reported agent status.
+// A null status is unreported, not proof that the terminal is gone.
+func TerminalStatus(body string) (present bool, status string, finished bool) {
 	var payload map[string]any
 	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil {
 		return false, "", false
 	}
+	address, _ := payload["address"].(string)
 	state, _ := payload["state"].(string)
+	if address == "" && state == "" {
+		return false, "", false
+	}
 	finished = state == "finished"
-	statusNode, ok := payload["status"].(map[string]any)
-	if !ok || statusNode == nil {
-		return false, "", finished
+	raw, exists := payload["status"]
+	if !exists || raw == nil {
+		return true, "unreported", finished
 	}
-	value, ok := statusNode["state"].(string)
-	if !ok || value == "" {
-		return false, "", finished
+	statusNode, ok := raw.(map[string]any)
+	if !ok {
+		return true, "unknown", finished
 	}
+	value, _ := statusNode["state"].(string)
 	switch value {
 	case "idle", "working", "done", "blocked", "error":
 		return true, value, finished
+	case "":
+		return true, "unreported", finished
 	default:
-		return false, "", finished
+		return true, "unknown", finished
 	}
 }
 

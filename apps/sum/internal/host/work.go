@@ -76,8 +76,8 @@ func (r realLauncher) Get(ctx context.Context, address string) (bool, string, bo
 	if exit != 0 {
 		return false, "", false, hcclient.Failure(stdout, stderr, "hc get failed")
 	}
-	known, status, finished := hcclient.ParseStatus(stdout)
-	return known, status, finished, nil
+	present, status, finished := hcclient.TerminalStatus(stdout)
+	return present, status, finished, nil
 }
 
 func (r realLauncher) Send(ctx context.Context, address, text, guard string) error {
@@ -335,16 +335,30 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 		return task, errors.New("task has no launch intent")
 	}
 	launcher := h.useLauncher()
-	if !intent.FirstSent {
-		if err = h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd); err != nil {
-			return task, err
-		}
-	}
-	known, status, finished, err := launcher.Get(ctx, task.Writer.Address)
+	present, status, finished, err := launcher.Get(ctx, task.Writer.Address)
 	if err != nil {
 		return task, err
 	}
-	guard, err := sendGuard(known, status, finished)
+	if !present || finished {
+		return task, errors.New("send refused: writer is not live")
+	}
+	// A live terminal can exist before the agent reports a status. Waiting is how that status is learned; a timeout is not a send.
+	if status == "unreported" {
+		status, err = launcher.Wait(ctx, task.Writer.Address)
+		if err != nil {
+			return task, err
+		}
+	}
+	if !intent.FirstSent {
+		confirmed, err := h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd)
+		if err != nil {
+			return task, err
+		}
+		if confirmed {
+			status = "idle"
+		}
+	}
+	guard, err := sendGuard(true, status, false)
 	if err != nil {
 		return task, err
 	}
@@ -388,43 +402,43 @@ func sendGuard(known bool, status string, finished bool) (string, error) {
 	}
 }
 
-func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLauncher, address, cwd string) error {
+func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLauncher, address, cwd string) (bool, error) {
 	screen, err := launcher.Read(ctx, address)
 	if err != nil {
-		return err
+		return false, err
 	}
 	text := hcclient.ScreenText(screen)
 	if !directoryTrustPrompt(text) {
 		if unrecognizedDialog(text) {
-			return errors.New("send refused: unrecognized dialog")
+			return false, errors.New("send refused: unrecognized dialog")
 		}
-		return nil
+		return false, nil
 	}
-	known, _, finished, err := launcher.Get(ctx, address)
+	present, _, finished, err := launcher.Get(ctx, address)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if !known || finished || !trustMatchesDirectory(text, cwd) {
-		return errors.New("send refused: workspace trust did not match the launch directory")
+	if !present || finished || !trustMatchesDirectory(text, cwd) {
+		return false, errors.New("send refused: workspace trust did not match the launch directory")
 	}
 	if err = launcher.Keys(ctx, address, []string{"enter"}); err != nil {
-		return err
+		return false, err
 	}
 	screen, err = launcher.Read(ctx, address)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if directoryTrustPrompt(hcclient.ScreenText(screen)) || unrecognizedDialog(hcclient.ScreenText(screen)) {
-		return errors.New("send refused: workspace trust prompt remained")
+		return false, errors.New("send refused: workspace trust prompt remained")
 	}
 	status, err := launcher.Wait(ctx, address)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if status != "idle" {
-		return errors.New("send refused: status " + status)
+		return false, errors.New("send refused: status " + status)
 	}
-	return nil
+	return true, nil
 }
 
 func directoryTrustPrompt(text string) bool {
