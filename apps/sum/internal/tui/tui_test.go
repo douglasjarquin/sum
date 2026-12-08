@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -83,18 +85,25 @@ func TestReconnectSnapshotShowsIdleRetry(t *testing.T) {
 		t.Fatalf("saved request = %+v %v", loaded, err)
 	}
 	input := textinput.New()
-	m := model{space: "work", outbox: filepath.Join(dir, "outbox"), input: input, pending: loaded, notice: lostSendNotice, width: 80, height: 24}
+	m := model{space: "work", outbox: filepath.Join(dir, "outbox"), input: input, pending: loaded, width: 80, height: 24}
+	dialErr := errors.New("dial unix /tmp/suma/sum/runtime/host.sock: connect: connection refused")
+	next, cmd := m.Update(response{err: dialErr, send: true, command: "send"})
+	m = next.(model)
+	if cmd != nil || m.notice != dialErr.Error() || m.pending == nil || m.pending.RequestID != id {
+		t.Fatalf("send error did not keep the pending request: notice %q", m.notice)
+	}
 	rendered := strings.Join(strings.Fields(m.View().Content), " ")
-	if m.notice != lostSendNotice || strings.Count(rendered, lostSendNotice) != 1 || strings.Count(rendered, "Ctrl+R retries the same request") != 1 || strings.Contains(rendered, "press ctrl+r") {
-		t.Fatalf("notice and shortcut disagree: notice %q view %q", m.notice, rendered)
+	if strings.Count(rendered, dialErr.Error()) != 1 || strings.Count(rendered, "Ctrl+R retries the same request") != 1 || strings.Contains(rendered, "press ctrl+r") {
+		t.Fatalf("send error and shortcut disagree: %q", rendered)
 	}
 	next, retry := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
 	m = next.(model)
-	if !m.busy || retry == nil || m.pending == nil || m.pending.RequestID != id {
-		t.Fatal("notice did not enter a retry of the saved request")
+	rendered = strings.Join(strings.Fields(m.View().Content), " ")
+	if !m.busy || retry == nil || m.pending == nil || m.pending.RequestID != id || strings.Contains(rendered, "Ctrl+R") || !strings.Contains(rendered, "connection refused") {
+		t.Fatalf("retry hint stayed visible while busy: %q", rendered)
 	}
 	m.busy = false
-	next, cmd := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
+	next, cmd = m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
 		ThreadID: 1, ThreadRevision: 2, Sequence: 1,
 		Messages: []store.Message{{ID: 1, Text: "Remember the disconnect"}},
 		Attempts: []store.Attempt{{ID: 1, MessageID: 1, State: "pending"}},
@@ -106,17 +115,6 @@ func TestReconnectSnapshotShowsIdleRetry(t *testing.T) {
 	rendered = strings.Join(strings.Fields(m.View().Content), " ")
 	if strings.Count(rendered, "Ctrl+R retries the same request") != 1 || strings.Contains(rendered, "Ctrl+R refresh") {
 		t.Fatalf("restored snapshot hid the retry: %q", rendered)
-	}
-	m.busy = true
-	m.notice = lostSendNotice
-	rendered = strings.Join(strings.Fields(m.View().Content), " ")
-	if strings.Contains(rendered, "Ctrl+R") || !strings.Contains(rendered, lostSendNotice) {
-		t.Fatalf("in-flight view offered a shortcut: %q", rendered)
-	}
-	next, ignored := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
-	m = next.(model)
-	if ignored != nil || !m.busy || m.pending.RequestID != id {
-		t.Fatal("in-flight Ctrl+R changed the pending request")
 	}
 }
 
@@ -141,5 +139,25 @@ func TestIdleRetryStaysVisibleBesideBlockedActions(t *testing.T) {
 	next, cmd = decision.Update(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl})
 	if cmd != nil || next.(model).pending.RequestID != id {
 		t.Fatal("Ctrl+Y answered a decision while a pending request blocked it")
+	}
+	compact := model{space: "work", width: 40, height: 8, pending: pending, decisions: []store.Decision{{ID: 1, Revision: 1, Name: "notes", Content: "Keep the review note"}}}
+	next, cmd = compact.Update(response{err: errors.New("dial unix /tmp/suma/sum/runtime/host.sock: connect: connection refused"), send: true, command: "send"})
+	compact = next.(model)
+	if cmd != nil {
+		t.Fatal("send error started another command")
+	}
+	content := compact.View().Content
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	if len(lines) > compact.height {
+		t.Fatalf("decision view is %d rows on an %d-row screen", len(lines), compact.height)
+	}
+	for _, line := range lines {
+		if lipgloss.Width(line) > compact.width-1 {
+			t.Fatalf("decision row wider than the screen: %q", line)
+		}
+	}
+	rendered = strings.Join(strings.Fields(content), " ")
+	if !strings.Contains(rendered, "Keep the review note") || !strings.Contains(rendered, "Ctrl+Y accepts") || !strings.Contains(rendered, "dial unix") || strings.Count(rendered, "Ctrl+R retries the same request") != 1 {
+		t.Fatalf("compact decision hid the retry: %q", rendered)
 	}
 }

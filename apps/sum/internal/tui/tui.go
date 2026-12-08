@@ -427,6 +427,18 @@ func (m model) cancelableAttempt() int64 {
 	return 0
 }
 
+func (m model) fitNoticeRow() string {
+	text := strings.Join(strings.Fields(safeText(m.notice)), " ")
+	width := m.width
+	if width > 1 {
+		width--
+	}
+	if width < 1 {
+		return text
+	}
+	return lipgloss.NewStyle().MaxWidth(width).MaxHeight(1).Render(text)
+}
+
 // Ctrl+R does nothing while a request is in flight, retries a loaded pending request, and otherwise refreshes. One rendered shortcut follows those conditions so a notice cannot offer a different key.
 func (m model) ctrlRShortcut() string {
 	if m.busy {
@@ -500,7 +512,8 @@ func (m model) View() tea.View {
 			}
 		}
 		if m.notice != "" {
-			fmt.Fprintln(&b, safeText(m.notice))
+			// The decision panel reserves one row for a notice. A wrapped socket error would push Ctrl+R below an 8-row screen.
+			fmt.Fprintln(&b, m.fitNoticeRow())
 		}
 		if shortcut := m.ctrlRShortcut(); shortcut != "" {
 			fmt.Fprintln(&b, shortcut)
