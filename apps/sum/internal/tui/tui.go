@@ -158,10 +158,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.notice = ""
-		// The reconnect snapshot arrives after the pending request is loaded. Leaving the notice blank hides the only retry prompt.
-		if !msg.send && m.pending != nil && (msg.value.Snapshot == nil || len(msg.value.Snapshot.Decisions) == 0) {
-			m.notice = "Unacknowledged send found — press ctrl+r to retry"
-		}
 		if msg.send {
 			if m.pending != nil {
 				if err := clearPending(m.outbox, m.pending.RequestID); err != nil {
@@ -547,7 +543,12 @@ func (m model) View() tea.View {
 	for _, item := range m.memory {
 		fmt.Fprintf(&b, "\nMemory %s (revision %d): %s\n", safeText(item.Name), item.Revision, safeText(item.Content))
 	}
-	footer := m.input.View() + "\nEnter send · PgUp/PgDn history · Ctrl+X cancel · Ctrl+R refresh · Esc detach · /help"
+	// Ctrl+R retries only while a pending request is loaded and no request is in flight. The footer must say that, or a reconnect looks like a plain refresh.
+	retryHint := "Ctrl+R refresh"
+	if m.pending != nil && !m.busy {
+		retryHint = "Ctrl+R retries the same request"
+	}
+	footer := m.input.View() + "\nEnter send · PgUp/PgDn history · Ctrl+X cancel · " + retryHint + " · Esc detach · /help"
 	if id := m.continuableAttempt(); id != 0 {
 		footer = fmt.Sprintf("Attempt %d has an unknown outcome. Continuing may repeat external effects.\n", id)
 		if m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width {

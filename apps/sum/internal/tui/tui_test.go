@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"charm.land/bubbles/v2/textinput"
@@ -69,11 +70,20 @@ func TestApprovedComposerRetryUsesSameRequest(t *testing.T) {
 	}
 }
 
-func TestReconnectSnapshotKeepsLostAcknowledgementNotice(t *testing.T) {
-	// Issue #431: a reconnect must keep the lost-acknowledgement retry visible with the restored thread.
+func TestReconnectSnapshotShowsIdleRetry(t *testing.T) {
+	// Issue #431: after a restored snapshot, the visible Ctrl+R action must match an idle pending request.
+	dir := t.TempDir()
+	const id = "0123456789abcdef0123456789abcdef"
+	req := protocol.Request{Command: "send", Space: "work", RequestID: id, Text: "Remember the disconnect"}
+	if err := savePending(filepath.Join(dir, "outbox"), req); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadPending(filepath.Join(dir, "outbox"), "work")
+	if err != nil || loaded == nil || loaded.RequestID != id {
+		t.Fatalf("saved request = %+v %v", loaded, err)
+	}
 	input := textinput.New()
-	pending := protocol.Request{Command: "send", Space: "work", RequestID: "0123456789abcdef0123456789abcdef", Text: "Remember the disconnect"}
-	m := model{space: "work", input: input, pending: &pending, notice: "Unacknowledged send found — press ctrl+r to retry", width: 80, height: 24}
+	m := model{space: "work", outbox: filepath.Join(dir, "outbox"), input: input, pending: loaded, width: 80, height: 24}
 	next, cmd := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
 		ThreadID: 1, ThreadRevision: 2, Sequence: 1,
 		Messages: []store.Message{{ID: 1, Text: "Remember the disconnect"}},
@@ -83,10 +93,16 @@ func TestReconnectSnapshotKeepsLostAcknowledgementNotice(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("snapshot started another command")
 	}
-	if m.pending == nil || m.pending.RequestID != pending.RequestID {
-		t.Fatal("snapshot dropped the pending retry")
+	if m.pending == nil || m.pending.RequestID != id {
+		t.Fatal("snapshot dropped the saved retry")
 	}
-	if m.notice != "Unacknowledged send found — press ctrl+r to retry" {
-		t.Fatalf("reconnect notice = %q", m.notice)
+	rendered := strings.Join(strings.Fields(m.View().Content), " ")
+	if !strings.Contains(rendered, "Ctrl+R retries the same request") || strings.Contains(rendered, "Ctrl+R refresh") {
+		t.Fatalf("idle retry hint missing: %q", rendered)
+	}
+	m.busy = true
+	rendered = strings.Join(strings.Fields(m.View().Content), " ")
+	if strings.Contains(rendered, "retries the same request") || !strings.Contains(rendered, "Ctrl+R refresh") {
+		t.Fatalf("in-flight view offered a retry: %q", rendered)
 	}
 }
