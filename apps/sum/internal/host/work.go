@@ -346,19 +346,22 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 		return task, errors.New("send refused: writer is not live")
 	}
 	if !intent.FirstSent {
-		confirmed, err := h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd)
+		confirmed, err := h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd, "", false)
 		if err != nil {
 			return task, err
 		}
 		if confirmed {
 			status = "idle"
 		} else if status == "" {
-			// A live terminal can exist before it reports a status or draws a dialog. A timeout is not a send.
-			status, err = launcher.Wait(ctx, task.Writer.Address)
+			// hc wait returns at once when a status is already set, and times out before a pre-status dialog is drawn.
+			var text string
+			status, text, err = h.pollScreen(ctx, launcher, task.Writer.Address, func(next, text string) bool {
+				return next != "" || directoryTrustPrompt(text) || excludedTrustPrompt(text) || unrecognizedDialog(text)
+			})
 			if err != nil {
 				return task, err
 			}
-			confirmed, err = h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd)
+			confirmed, err = h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd, text, true)
 			if err != nil {
 				return task, err
 			}
@@ -372,11 +375,18 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 		return task, err
 	}
 	if err = launcher.Send(ctx, task.Writer.Address, req.Text, guard); err != nil && guard == "idle" && strings.Contains(err.Error(), "output has not settled") {
-		if _, waitErr := launcher.Wait(ctx, task.Writer.Address); waitErr == nil {
-			live, again, done, getErr := launcher.Get(ctx, task.Writer.Address)
-			if getErr == nil && live && !done && again == "idle" {
-				err = launcher.Send(ctx, task.Writer.Address, req.Text, guard)
+		for attempt := 0; err != nil && attempt < screenPolls-1; attempt++ {
+			if err = pause(ctx, screenPause); err != nil {
+				return task, err
 			}
+			live, again, done, getErr := launcher.Get(ctx, task.Writer.Address)
+			if getErr != nil {
+				return task, getErr
+			}
+			if !live || done || again != "idle" {
+				break
+			}
+			err = launcher.Send(ctx, task.Writer.Address, req.Text, guard)
 		}
 	}
 	if err != nil {
@@ -419,14 +429,19 @@ func sendGuard(known bool, status string, finished bool) (string, error) {
 	}
 }
 
-func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLauncher, address, cwd string) (bool, error) {
-	screen, err := launcher.Read(ctx, address)
-	if err != nil {
-		return false, err
+func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLauncher, address, cwd, primed string, primedOK bool) (bool, error) {
+	text := primed
+	var err error
+	if !primedOK {
+		var screen string
+		screen, err = launcher.Read(ctx, address)
+		if err != nil {
+			return false, err
+		}
+		text = hcclient.ScreenText(screen)
 	}
-	text := hcclient.ScreenText(screen)
 	if !directoryTrustPrompt(text) {
-		if unrecognizedDialog(text) {
+		if unrecognizedDialog(text) || excludedTrustPrompt(text) {
 			return false, errors.New("send refused: unrecognized dialog")
 		}
 		return false, nil
@@ -445,35 +460,73 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 	if err = launcher.Keys(ctx, address, []string{key}); err != nil {
 		return false, err
 	}
-	// Wait before reading again so a slow redraw is not treated as a cleared prompt.
-	status, err := launcher.Wait(ctx, address)
+	status, cleared, err := h.pollScreen(ctx, launcher, address, func(status, text string) bool {
+		return status == "idle" && !directoryTrustPrompt(text) && !unrecognizedDialog(text)
+	})
 	if err != nil {
 		return false, err
 	}
-	screen, err = launcher.Read(ctx, address)
-	if err != nil {
-		return false, err
-	}
-	if directoryTrustPrompt(hcclient.ScreenText(screen)) || unrecognizedDialog(hcclient.ScreenText(screen)) {
+	if directoryTrustPrompt(cleared) || unrecognizedDialog(cleared) {
 		return false, errors.New("send refused: workspace trust prompt remained")
 	}
 	if status != "idle" {
-		status, err = launcher.Wait(ctx, address)
-		if err != nil {
-			return false, err
-		}
-		if status != "idle" {
-			return false, errors.New("send refused: status " + status)
-		}
+		return false, errors.New("send refused: status " + status)
 	}
 	return true, nil
 }
 
-func directoryTrustPrompt(text string) bool {
-	lower := strings.ToLower(text)
-	if trustExcluded(lower) {
-		return false
+const screenPolls = 4
+
+const screenPause = 40 * time.Millisecond
+
+func (h *Host) pollScreen(ctx context.Context, launcher WorkerLauncher, address string, done func(status, text string) bool) (string, string, error) {
+	var status, text string
+	for attempt := 0; attempt < screenPolls; attempt++ {
+		if attempt > 0 {
+			if err := pause(ctx, screenPause); err != nil {
+				return "", "", err
+			}
+		}
+		live, next, finished, err := launcher.Get(ctx, address)
+		if err != nil {
+			return "", "", err
+		}
+		if !live || finished {
+			return "", "", errors.New("send refused: writer is not live")
+		}
+		screen, err := launcher.Read(ctx, address)
+		if err != nil {
+			return "", "", err
+		}
+		status, text = next, hcclient.ScreenText(screen)
+		if done(status, text) {
+			return status, text, nil
+		}
 	}
+	return status, text, nil
+}
+
+func pause(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func directoryTrustPrompt(text string) bool {
+	return trustShape(text) && !trustExcluded(strings.ToLower(text))
+}
+
+func excludedTrustPrompt(text string) bool {
+	return trustShape(text) && trustExcluded(strings.ToLower(text))
+}
+
+func trustShape(text string) bool {
+	lower := strings.ToLower(text)
 	_, ok := trustKey(text)
 	return strings.Contains(lower, "trust") && (strings.Contains(lower, "directory") || strings.Contains(lower, "workspace") || strings.Contains(lower, "folder")) && ok
 }
@@ -507,10 +560,12 @@ func confirmationKey(line string) string {
 
 func unrecognizedDialog(text string) bool {
 	lower := strings.ToLower(text)
-	if trustExcluded(lower) {
-		return true
+	for _, phrase := range []string{"sign in", "log in", "password", "billing", "payment", "api key", "paste a token"} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
 	}
-	return strings.Contains(lower, "yes,") && strings.Contains(lower, "no,")
+	return strings.Contains(lower, "yes,") && strings.Contains(lower, "no,") && !directoryTrustPrompt(text)
 }
 
 func trustMatchesDirectory(text, cwd string) bool {

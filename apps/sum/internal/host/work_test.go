@@ -17,21 +17,23 @@ import (
 )
 
 type scriptedLauncher struct {
-	t          *testing.T
-	dir        string
-	args       []string
-	guards     []string
-	keys       []string
-	screen     string
-	screens    []string
-	listOK     bool
-	found      []store.ListedTerminal
-	status     string
-	known      bool
-	finished   bool
-	waitStatus string
-	waitCalls  int
-	sendFails  int
+	t             *testing.T
+	dir           string
+	args          []string
+	guards        []string
+	keys          []string
+	screen        string
+	screens       []string
+	listOK        bool
+	found         []store.ListedTerminal
+	status        string
+	known         bool
+	finished      bool
+	waitStatus    string
+	waitCalls     int
+	sendFails     int
+	gets          int
+	idleAfterGets int
 }
 
 func (s *scriptedLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
@@ -54,7 +56,12 @@ func (s *scriptedLauncher) List(context.Context, string) (bool, []store.ListedTe
 	return s.listOK, s.found, nil
 }
 func (s *scriptedLauncher) Get(context.Context, string) (bool, string, bool, error) {
-	return s.known, s.status, s.finished, nil
+	s.gets++
+	status := s.status
+	if s.idleAfterGets > 0 && s.gets >= s.idleAfterGets {
+		status = "idle"
+	}
+	return s.known, status, s.finished, nil
 }
 func (s *scriptedLauncher) Send(_ context.Context, _, _, guard string) error {
 	s.guards = append(s.guards, guard)
@@ -326,7 +333,7 @@ func TestApprovedSendFollowsStatusAndConfirmsOnlyDirectoryTrust(t *testing.T) {
 		t.Fatalf("done send: %+v guards %v", follow, scripted.guards)
 	}
 	auth := &scriptedLauncher{screen: "Sign in to continue\npassword", known: true, status: "idle"}
-	if _, err = h.confirmDirectoryTrust(context.Background(), auth, "t7", cwd); err == nil || len(auth.keys) != 0 {
+	if _, err = h.confirmDirectoryTrust(context.Background(), auth, "t7", cwd, "", false); err == nil || len(auth.keys) != 0 {
 		t.Fatalf("auth dialog was confirmed: %v keys %v", err, auth.keys)
 	}
 	bin := filepath.Join(t.TempDir(), "hc")
@@ -358,7 +365,7 @@ func TestApprovedUnreportedLiveStatusWaitsBeforeSend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "", waitStatus: "idle"}
+	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "", idleAfterGets: 2}
 	h.SetLauncher(scripted)
 	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
 	done := make(chan error, 1)
@@ -389,7 +396,7 @@ func TestApprovedUnreportedLiveStatusWaitsBeforeSend(t *testing.T) {
 		t.Fatal(launched.Error)
 	}
 	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
-	if sent.Error != "" || scripted.waitCalls != 1 || len(scripted.guards) != 1 || scripted.guards[0] != "idle" {
+	if sent.Error != "" || scripted.waitCalls != 0 || len(scripted.guards) != 1 || scripted.guards[0] != "idle" {
 		t.Fatalf("unreported send: %+v waits %d guards %v", sent.Error, scripted.waitCalls, scripted.guards)
 	}
 }
@@ -415,18 +422,19 @@ func TestApprovedTrustPromptKeysAndSettlingSend(t *testing.T) {
 	parent := filepath.Dir(canonical)
 	grok := &scriptedLauncher{known: true, status: "idle", screens: []string{
 		"Do you trust the contents of this directory?\n/p/tmp/header\n" + canonical + "\nYes, proceed y\nNo, quit n",
+		"Do you trust the contents of this directory?\n/p/tmp/header\n" + canonical + "\nYes, proceed y\nNo, quit n",
 		"ready",
 	}}
-	confirmed, err := h.confirmDirectoryTrust(context.Background(), grok, "t3", spaced)
+	confirmed, err := h.confirmDirectoryTrust(context.Background(), grok, "t3", spaced, "", false)
 	if err != nil || !confirmed || strings.Join(grok.keys, " ") != "y" {
 		t.Fatalf("grok trust: %v confirmed %v keys %v", err, confirmed, grok.keys)
 	}
 	broader := &scriptedLauncher{known: true, screen: "Do you trust this directory?\n" + parent + "\nYes, proceed y"}
-	if _, err = h.confirmDirectoryTrust(context.Background(), broader, "t3", spaced); err == nil {
+	if _, err = h.confirmDirectoryTrust(context.Background(), broader, "t3", spaced, "", false); err == nil {
 		t.Fatal("parent directory was trusted")
 	}
 	elevated := &scriptedLauncher{known: true, screen: "Do you trust this directory?\n" + canonical + "\nYes, proceed y\nbypass permissions"}
-	if _, err = h.confirmDirectoryTrust(context.Background(), elevated, "t3", spaced); err == nil {
+	if _, err = h.confirmDirectoryTrust(context.Background(), elevated, "t3", spaced, "", false); err == nil {
 		t.Fatal("permission elevation was trusted")
 	}
 	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "idle", sendFails: 1}
@@ -462,5 +470,62 @@ func TestApprovedTrustPromptKeysAndSettlingSend(t *testing.T) {
 	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
 	if sent.Error != "" || len(scripted.guards) != 2 || scripted.guards[0] != "idle" || scripted.guards[1] != "idle" {
 		t.Fatalf("settling send: %+v guards %v", sent.Error, scripted.guards)
+	}
+	footer := &scriptedLauncher{known: true, status: "idle", screen: "Grok\n--permission-mode bypassPermissions\n12% tokens"}
+	confirmed, err = h.confirmDirectoryTrust(context.Background(), footer, "t3", spaced, "", false)
+	if err != nil || confirmed || len(footer.keys) != 0 {
+		t.Fatalf("footer was treated as a dialog: %v confirmed %v keys %v", err, confirmed, footer.keys)
+	}
+}
+
+func TestApprovedPreStatusTrustDialogIsReadWithoutAStatusWait(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-trust-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	canonical, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := "Do you trust this directory?\n" + canonical + "\nYes, trust"
+	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "", idleAfterGets: 2, screens: []string{"booting", prompt, "ready"}}
+	h.SetLauncher(scripted)
+	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() { h.Close(); <-done }()
+	conn, err := net.Dial("unix", filepath.Join(dir, "host.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var out protocol.Response
+		if err := json.NewDecoder(conn).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Trust", Policy: "on-request"})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	if started.Error != "" {
+		t.Fatal(started.Error)
+	}
+	launched := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "pin", Harness: "devin", Argv: []string{"devin"}, Parentage: "no_parent", Cwd: canonical})
+	if launched.Error != "" {
+		t.Fatal(launched.Error)
+	}
+	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
+	if sent.Error != "" || scripted.waitCalls != 0 || strings.Join(scripted.keys, " ") != "enter" {
+		t.Fatalf("pre-status trust: %+v waits %d keys %v", sent.Error, scripted.waitCalls, scripted.keys)
 	}
 }
