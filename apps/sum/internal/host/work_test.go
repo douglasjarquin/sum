@@ -17,14 +17,19 @@ import (
 )
 
 type scriptedLauncher struct {
-	t        *testing.T
-	dir      string
-	args     []string
-	listOK   bool
-	found    []store.ListedTerminal
-	status   string
-	known    bool
-	finished bool
+	t          *testing.T
+	dir        string
+	args       []string
+	guards     []string
+	keys       []string
+	screen     string
+	screens    []string
+	listOK     bool
+	found      []store.ListedTerminal
+	status     string
+	known      bool
+	finished   bool
+	waitStatus string
 }
 
 func (s *scriptedLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
@@ -49,11 +54,34 @@ func (s *scriptedLauncher) List(context.Context, string) (bool, []store.ListedTe
 func (s *scriptedLauncher) Get(context.Context, string) (bool, string, bool, error) {
 	return s.known, s.status, s.finished, nil
 }
-func (s *scriptedLauncher) Send(context.Context, string, string) error { return nil }
+func (s *scriptedLauncher) Send(_ context.Context, _, _, guard string) error {
+	s.guards = append(s.guards, guard)
+	return nil
+}
 func (s *scriptedLauncher) Read(context.Context, string) (string, error) {
+	if len(s.screens) > 0 {
+		screen := s.screens[0]
+		s.screens = s.screens[1:]
+		return screen, nil
+	}
+	if s.screen != "" {
+		return s.screen, nil
+	}
 	return "worker screen", nil
 }
-func (s *scriptedLauncher) Interrupt(context.Context, string) (bool, error) { return true, nil }
+func (s *scriptedLauncher) Keys(_ context.Context, _ string, keys []string) error {
+	s.keys = append(s.keys, keys...)
+	return nil
+}
+func (s *scriptedLauncher) Wait(context.Context, string) (string, error) {
+	if s.waitStatus != "" {
+		return s.waitStatus, nil
+	}
+	return "idle", nil
+}
+func (s *scriptedLauncher) Interrupt(context.Context, string) (bool, error) {
+	return true, nil
+}
 
 func TestApprovedHostLaunchKeepsOneWriterAcrossRestart(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "sum-work-")
@@ -145,9 +173,11 @@ func (errorLauncher) List(context.Context, string) (bool, []store.ListedTerminal
 func (errorLauncher) Get(context.Context, string) (bool, string, bool, error) {
 	return false, "", false, nil
 }
-func (errorLauncher) Send(context.Context, string, string) error      { return nil }
-func (errorLauncher) Read(context.Context, string) (string, error)    { return "", nil }
-func (errorLauncher) Interrupt(context.Context, string) (bool, error) { return false, nil }
+func (errorLauncher) Send(context.Context, string, string, string) error { return nil }
+func (errorLauncher) Read(context.Context, string) (string, error)       { return "", nil }
+func (errorLauncher) Keys(context.Context, string, []string) error       { return nil }
+func (errorLauncher) Wait(context.Context, string) (string, error)       { return "", nil }
+func (errorLauncher) Interrupt(context.Context, string) (bool, error)    { return false, nil }
 
 func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "sum-lost-launch-")
@@ -211,5 +241,102 @@ func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) 
 	_, _, _, getErr := realLauncher{bin: bin}.Get(context.Background(), "t1")
 	if getErr == nil || getErr.Error() == "" {
 		t.Fatalf("empty get failure: %v", getErr)
+	}
+}
+
+// docs/decisions/hc-runtime.md and skills/sum-work: send follows idle or done, refuses other statuses, and confirms only a directory-trust prompt for the launch directory.
+func TestApprovedSendFollowsStatusAndConfirmsOnlyDirectoryTrust(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-send-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripted := &scriptedLauncher{t: t, dir: dir, known: true, status: "idle"}
+	h.SetLauncher(scripted)
+	h.SetClock(func() time.Time { return time.UnixMilli(1_700_000_000_000) })
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() { h.Close(); <-done }()
+	conn, err := net.Dial("unix", filepath.Join(dir, "host.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var out protocol.Response
+		if err := json.NewDecoder(conn).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Send", Policy: "on-request"})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	if started.Error != "" {
+		t.Fatal(started.Error)
+	}
+	cwd := t.TempDir()
+	canonical, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripted.screens = []string{
+		"Do you trust the authors of this directory?\n" + canonical + "\n1 Yes, trust\n2 No, exit",
+		"ready",
+	}
+	launched := call(protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: created.Task.ID, Profile: "pin", Harness: "devin", Argv: []string{"devin"}, Parentage: "no_parent", Cwd: cwd})
+	if launched.Error != "" {
+		t.Fatal(launched.Error)
+	}
+	sent := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "Reply with the single word ready."})
+	if sent.Error != "" || sent.Task == nil || len(sent.Task.Intents) == 0 || !sent.Task.Intents[0].FirstSent {
+		t.Fatalf("trust send: %+v", sent)
+	}
+	if strings.Join(scripted.keys, " ") != "enter" || len(scripted.guards) != 1 || scripted.guards[0] != "idle" {
+		t.Fatalf("keys %v guards %v", scripted.keys, scripted.guards)
+	}
+	before := len(scripted.guards)
+	for _, status := range []string{"working", "blocked", "error", ""} {
+		scripted.status = status
+		refused := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "again"})
+		want := status
+		if want == "" {
+			want = "unknown"
+		}
+		if refused.Error != "send refused: status "+want || len(scripted.guards) != before {
+			t.Fatalf("status %q: %+v guards %v", status, refused, scripted.guards)
+		}
+	}
+	scripted.status = "done"
+	follow := call(protocol.Request{Version: protocol.Version, Command: "send-worker", Space: "work", TaskID: created.Task.ID, Text: "follow up"})
+	if follow.Error != "" || len(scripted.guards) != before+1 || scripted.guards[before] != "" {
+		t.Fatalf("done send: %+v guards %v", follow, scripted.guards)
+	}
+	auth := &scriptedLauncher{screen: "Sign in to continue\npassword", known: true, status: "idle"}
+	if err = h.confirmDirectoryTrust(context.Background(), auth, "t7", cwd); err == nil || len(auth.keys) != 0 {
+		t.Fatalf("auth dialog was confirmed: %v keys %v", err, auth.keys)
+	}
+	bin := filepath.Join(t.TempDir(), "hc")
+	log := filepath.Join(t.TempDir(), "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\nprintf '%s\\n' '{\"error\":{\"kind\":\"status_mismatch\",\"message\":\"not idle\"}}'\nexit 10\n"
+	if err = os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sendErr := realLauncher{bin: bin}.Send(context.Background(), "t3", "two words", "idle")
+	if sendErr == nil || sendErr.Error() != "not idle" {
+		t.Fatalf("send error: %v", sendErr)
+	}
+	recorded, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(recorded), "send --json --if idle -- t3 two words") || strings.Contains(string(recorded), "--force") {
+		t.Fatalf("send argv: %s", recorded)
 	}
 }

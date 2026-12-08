@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -724,13 +726,115 @@ func validateLaunch(spec LaunchSpec) error {
 	default:
 		return fmt.Errorf("%w: parentage must outlive a short-lived launcher", ErrLaunchRefused)
 	}
-	if spec.Harness == "codex" && !containsExact(spec.Argv, "--no-daemon") {
-		return fmt.Errorf("%w: codex requires --no-daemon", ErrLaunchRefused)
+	token := commandToken(spec.Argv)
+	if token == "" {
+		return fmt.Errorf("%w: argv must name the harness or its verified template", ErrLaunchRefused)
 	}
-	if spec.Argv[0] != spec.Harness {
-		return fmt.Errorf("%w: argv must start with the harness", ErrLaunchRefused)
+	if filepath.Base(token) == spec.Harness {
+		if spec.Harness == "codex" && !containsExact(spec.Argv, "--no-daemon") {
+			return fmt.Errorf("%w: codex requires --no-daemon", ErrLaunchRefused)
+		}
+		return nil
 	}
-	return nil
+	if token == spec.Profile && templateMatches(spec) {
+		return nil
+	}
+	return fmt.Errorf("%w: argv must name the harness or its verified template", ErrLaunchRefused)
+}
+
+func (s *Store) MarkFirstSent(ctx context.Context, intentID int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE work_intents SET first_sent=1 WHERE id=?`, intentID)
+	return err
+}
+
+func commandToken(argv []string) string {
+	i := 0
+	for i < len(argv) && envAssignment(argv[i]) {
+		i++
+	}
+	if i < len(argv) && filepath.Base(argv[i]) == "env" {
+		i++
+		for i < len(argv) && envAssignment(argv[i]) {
+			i++
+		}
+	}
+	if i >= len(argv) {
+		return ""
+	}
+	return argv[i]
+}
+
+func envAssignment(arg string) bool {
+	name, value, ok := strings.Cut(arg, "=")
+	if !ok || name == "" || value == "" || strings.HasPrefix(name, "-") {
+		return false
+	}
+	for _, r := range name {
+		if (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func templateMatches(spec LaunchSpec) bool {
+	command, name, ok := readTemplate(spec.Profile)
+	if !ok || name != spec.Profile {
+		return false
+	}
+	fields := strings.Fields(command)
+	token := commandToken(fields)
+	if token == "" || filepath.Base(token) != spec.Harness {
+		return false
+	}
+	return spec.Harness != "codex" || containsExact(fields, "--no-daemon")
+}
+
+func readTemplate(profile string) (command, name string, ok bool) {
+	if profile == "" || strings.Contains(profile, "/") || strings.Contains(profile, "..") {
+		return "", "", false
+	}
+	for _, dir := range templateDirs() {
+		body, err := os.ReadFile(filepath.Join(dir, profile+".md"))
+		if err != nil {
+			continue
+		}
+		return frontMatter(string(body))
+	}
+	return "", "", false
+}
+
+func templateDirs() []string {
+	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
+		return []string{filepath.Join(dir, "herdr-core", "templates")}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	return []string{filepath.Join(home, ".config", "herdr-core", "templates")}
+}
+
+func frontMatter(body string) (command, name string, ok bool) {
+	body = strings.TrimPrefix(body, "---\n")
+	end := strings.Index(body, "\n---")
+	if end < 0 {
+		return "", "", false
+	}
+	for _, line := range strings.Split(body[:end], "\n") {
+		key, value, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+		value = strings.Trim(strings.TrimSpace(value), "\"")
+		switch strings.TrimSpace(key) {
+		case "name":
+			name = value
+		case "command":
+			command = value
+		}
+	}
+	return command, name, name != "" && command != ""
 }
 
 func containsExact(argv []string, flag string) bool {

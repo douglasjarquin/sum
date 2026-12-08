@@ -3,6 +3,7 @@ package hcclient
 
 import (
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -268,6 +269,76 @@ func ParseStatus(body string) (known bool, status string, finished bool) {
 	default:
 		return false, "", finished
 	}
+}
+
+// Failure keeps HC's structured error when a command is refused.
+func Failure(stdout, stderr, fallback string) error {
+	if message := errorMessage(stdout); message != "" {
+		return errors.New(message)
+	}
+	if message := errorMessage(stderr); message != "" {
+		return errors.New(message)
+	}
+	if message := strings.TrimSpace(stderr); message != "" {
+		return errors.New(message)
+	}
+	if message := strings.TrimSpace(stdout); message != "" {
+		return errors.New(message)
+	}
+	if fallback == "" {
+		fallback = "hc command failed"
+	}
+	return errors.New(fallback)
+}
+
+func errorMessage(body string) string {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ""
+	}
+	var payload map[string]any
+	if json.Unmarshal([]byte(body), &payload) != nil {
+		return ""
+	}
+	switch typed := payload["error"].(type) {
+	case string:
+		return strings.TrimSpace(typed)
+	case map[string]any:
+		if message, ok := typed["message"].(string); ok && strings.TrimSpace(message) != "" {
+			return strings.TrimSpace(message)
+		}
+		if kind, ok := typed["kind"].(string); ok && kind != "" {
+			return kind
+		}
+	}
+	return ""
+}
+
+// ScreenText reads a raw terminal or hc read JSON without treating the envelope as the prompt.
+func ScreenText(body string) string {
+	body = strings.TrimSpace(body)
+	var payload map[string]any
+	if json.Unmarshal([]byte(body), &payload) != nil {
+		return body
+	}
+	if text, ok := payload["text"].(string); ok && text != "" {
+		return text
+	}
+	return body
+}
+
+// ParseWait reads hc wait JSON. A timeout is a check-in, not a status.
+func ParseWait(body string) (status string, timedOut bool) {
+	var payload map[string]any
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil {
+		return "", false
+	}
+	reason, _ := payload["reason"].(string)
+	if reason == "timeout" {
+		return "", true
+	}
+	status, _ = payload["status"].(string)
+	return status, false
 }
 
 func stringField(object map[string]any, key string) string {

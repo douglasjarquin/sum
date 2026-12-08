@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,8 +18,10 @@ type WorkerLauncher interface {
 	Launch(ctx context.Context, args []string) (store.LaunchRecord, error)
 	List(ctx context.Context, name string) (bool, []store.ListedTerminal, error)
 	Get(ctx context.Context, address string) (known bool, status string, finished bool, err error)
-	Send(ctx context.Context, address, text string) error
+	Send(ctx context.Context, address, text, guard string) error
 	Read(ctx context.Context, address string) (string, error)
+	Keys(ctx context.Context, address string, keys []string) error
+	Wait(ctx context.Context, address string) (status string, err error)
 	Interrupt(ctx context.Context, address string) (confirmed bool, err error)
 }
 
@@ -45,9 +48,12 @@ func (r realLauncher) Launch(ctx context.Context, args []string) (store.LaunchRe
 }
 
 func (r realLauncher) List(ctx context.Context, name string) (bool, []store.ListedTerminal, error) {
-	stdout, _, exit, err := hcclient.Exec(ctx, r.bin, []string{"ls", "--all", "--json"})
-	if err != nil || exit != 0 {
+	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"ls", "--all", "--json"})
+	if err != nil {
 		return false, nil, err
+	}
+	if exit != 0 {
+		return false, nil, hcclient.Failure(stdout, stderr, "hc ls failed")
 	}
 	listed, err := hcclient.ParseList(stdout)
 	if err != nil {
@@ -63,39 +69,44 @@ func (r realLauncher) List(ctx context.Context, name string) (bool, []store.List
 }
 
 func (r realLauncher) Get(ctx context.Context, address string) (bool, string, bool, error) {
-	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"get", address, "--json"})
+	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"get", "--json", "--", address})
 	if err != nil {
 		return false, "", false, err
 	}
 	if exit != 0 {
-		message := strings.TrimSpace(stderr)
-		if message == "" {
-			message = "hc get failed"
-		}
-		return false, "", false, errors.New(message)
+		return false, "", false, hcclient.Failure(stdout, stderr, "hc get failed")
 	}
 	known, status, finished := hcclient.ParseStatus(stdout)
 	return known, status, finished, nil
 }
 
-func (r realLauncher) Send(ctx context.Context, address, text string) error {
-	_, _, exit, err := hcclient.Exec(ctx, r.bin, []string{"send", "--if", "idle", "--json", address, text})
+func (r realLauncher) Send(ctx context.Context, address, text, guard string) error {
+	args := []string{"send", "--json"}
+	switch guard {
+	case "":
+	case "idle":
+		args = append(args, "--if", "idle")
+	default:
+		return errors.New("send refused: unknown guard")
+	}
+	args = append(args, "--", address, text)
+	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, args)
 	if err != nil {
 		return err
 	}
 	if exit != 0 {
-		return errors.New("send was not accepted")
+		return hcclient.Failure(stdout, stderr, "send was not accepted")
 	}
 	return nil
 }
 
 func (r realLauncher) Read(ctx context.Context, address string) (string, error) {
-	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"read", address, "--json"})
+	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"read", "--json", "--", address})
 	if err != nil {
 		return "", err
 	}
 	if exit != 0 {
-		return "", errors.New("read was not accepted")
+		return "", hcclient.Failure(stdout, stderr, "read was not accepted")
 	}
 	if stdout != "" {
 		return stdout, nil
@@ -103,12 +114,43 @@ func (r realLauncher) Read(ctx context.Context, address string) (string, error) 
 	return stderr, nil
 }
 
+func (r realLauncher) Keys(ctx context.Context, address string, keys []string) error {
+	args := []string{"keys", "--json", "--", address}
+	args = append(args, keys...)
+	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, args)
+	if err != nil {
+		return err
+	}
+	if exit != 0 {
+		return hcclient.Failure(stdout, stderr, "keys were not accepted")
+	}
+	return nil
+}
+
+func (r realLauncher) Wait(ctx context.Context, address string) (string, error) {
+	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"wait", "--timeout", "30", "--json", "--", address})
+	if err != nil {
+		return "", err
+	}
+	if exit != 0 {
+		return "", hcclient.Failure(stdout, stderr, "wait was not accepted")
+	}
+	status, timedOut := hcclient.ParseWait(stdout)
+	if timedOut || status == "" {
+		return "", errors.New("wait checked in before idle")
+	}
+	return status, nil
+}
+
 func (r realLauncher) Interrupt(ctx context.Context, address string) (bool, error) {
-	_, _, exit, err := hcclient.Exec(ctx, r.bin, []string{"interrupt", address, "--json"})
+	stdout, stderr, exit, err := hcclient.Exec(ctx, r.bin, []string{"interrupt", "--json", "--", address})
 	if err != nil {
 		return false, err
 	}
-	return exit == 0, nil
+	if exit != 0 {
+		return false, hcclient.Failure(stdout, stderr, "interrupt was not accepted")
+	}
+	return true, nil
 }
 
 func (h *Host) taskNow() int64 {
@@ -288,10 +330,141 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 	if task.Writer == nil || !task.Writer.Claimed {
 		return task, errors.New("task has no claimed writer")
 	}
-	if err = h.useLauncher().Send(ctx, task.Writer.Address, req.Text); err != nil {
+	intent, ok := intentOf(task)
+	if !ok {
+		return task, errors.New("task has no launch intent")
+	}
+	launcher := h.useLauncher()
+	if !intent.FirstSent {
+		if err = h.confirmDirectoryTrust(ctx, launcher, task.Writer.Address, intent.Cwd); err != nil {
+			return task, err
+		}
+	}
+	known, status, finished, err := launcher.Get(ctx, task.Writer.Address)
+	if err != nil {
 		return task, err
 	}
-	return task, nil
+	guard, err := sendGuard(known, status, finished)
+	if err != nil {
+		return task, err
+	}
+	if err = launcher.Send(ctx, task.Writer.Address, req.Text, guard); err != nil {
+		return task, err
+	}
+	if !intent.FirstSent {
+		if err = h.store.MarkFirstSent(ctx, intent.ID); err != nil {
+			return task, err
+		}
+	}
+	return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+}
+
+func intentOf(task store.WorkTask) (store.WorkIntent, bool) {
+	if task.Writer == nil {
+		return store.WorkIntent{}, false
+	}
+	for _, intent := range task.Intents {
+		if intent.ID == task.Writer.IntentID {
+			return intent, true
+		}
+	}
+	return store.WorkIntent{}, false
+}
+
+func sendGuard(known bool, status string, finished bool) (string, error) {
+	if !known || finished {
+		return "", errors.New("send refused: writer is not live")
+	}
+	switch status {
+	case "idle":
+		return "idle", nil
+	case "done":
+		return "", nil
+	default:
+		if status == "" {
+			status = "unknown"
+		}
+		return "", errors.New("send refused: status " + status)
+	}
+}
+
+func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLauncher, address, cwd string) error {
+	screen, err := launcher.Read(ctx, address)
+	if err != nil {
+		return err
+	}
+	text := hcclient.ScreenText(screen)
+	if !directoryTrustPrompt(text) {
+		if unrecognizedDialog(text) {
+			return errors.New("send refused: unrecognized dialog")
+		}
+		return nil
+	}
+	known, _, finished, err := launcher.Get(ctx, address)
+	if err != nil {
+		return err
+	}
+	if !known || finished || !trustMatchesDirectory(text, cwd) {
+		return errors.New("send refused: workspace trust did not match the launch directory")
+	}
+	if err = launcher.Keys(ctx, address, []string{"enter"}); err != nil {
+		return err
+	}
+	screen, err = launcher.Read(ctx, address)
+	if err != nil {
+		return err
+	}
+	if directoryTrustPrompt(hcclient.ScreenText(screen)) || unrecognizedDialog(hcclient.ScreenText(screen)) {
+		return errors.New("send refused: workspace trust prompt remained")
+	}
+	status, err := launcher.Wait(ctx, address)
+	if err != nil {
+		return err
+	}
+	if status != "idle" {
+		return errors.New("send refused: status " + status)
+	}
+	return nil
+}
+
+func directoryTrustPrompt(text string) bool {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "sign in") || strings.Contains(lower, "log in") || strings.Contains(lower, "password") || strings.Contains(lower, "billing") || strings.Contains(lower, "payment") || strings.Contains(lower, "account") {
+		return false
+	}
+	if strings.Contains(lower, "all workspaces") || strings.Contains(lower, "all directories") || strings.Contains(lower, "trust all") || strings.Contains(lower, "parent directory") {
+		return false
+	}
+	return strings.Contains(lower, "trust") && (strings.Contains(lower, "directory") || strings.Contains(lower, "workspace") || strings.Contains(lower, "folder")) && strings.Contains(lower, "yes, trust")
+}
+
+func unrecognizedDialog(text string) bool {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "sign in") || strings.Contains(lower, "log in") || strings.Contains(lower, "password") || strings.Contains(lower, "billing") || strings.Contains(lower, "payment") {
+		return true
+	}
+	return strings.Contains(lower, "yes,") && strings.Contains(lower, "no,")
+}
+
+func trustMatchesDirectory(text, cwd string) bool {
+	want, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		want = filepath.Clean(cwd)
+	}
+	for _, token := range strings.Fields(text) {
+		if !strings.HasPrefix(token, "/") {
+			continue
+		}
+		token = strings.TrimRight(token, ".,:);")
+		got, err := filepath.EvalSymlinks(token)
+		if err != nil {
+			got = filepath.Clean(token)
+		}
+		if got == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Host) readWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, string, error) {
@@ -315,7 +488,10 @@ func (h *Host) interruptWorker(ctx context.Context, req protocol.Request, now in
 		return task, errors.New("task has no claimed writer")
 	}
 	confirmed, interruptErr := h.useLauncher().Interrupt(ctx, task.Writer.Address)
-	if interruptErr != nil || !confirmed {
+	if interruptErr != nil {
+		return task, errors.New("interrupt is uncertain: " + interruptErr.Error())
+	}
+	if !confirmed {
 		return task, errors.New("interrupt is uncertain")
 	}
 	if err = h.store.ApplyStatus(ctx, task.Writer.IntentID, true, "blocked", false); err != nil {

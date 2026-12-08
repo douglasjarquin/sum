@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -194,5 +195,79 @@ func TestApprovedRestartKeepsOneWriter(t *testing.T) {
 	var claimed int
 	if err = reopened.db.QueryRow(`SELECT COUNT(*) FROM work_writers WHERE claimed=1`).Scan(&claimed); err != nil || claimed != 1 {
 		t.Fatalf("claimed writers: %d %v", claimed, err)
+	}
+}
+
+// Issue #432 section 3 and docs/routing.md: a launch names the harness, a path or env wrapper for it, or its verified template, and Codex includes --no-daemon.
+func TestApprovedLaunchArgvNamesTheHarnessOrVerifiedTemplate(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	templates := filepath.Join(dir, "herdr-core", "templates")
+	if err := os.MkdirAll(templates, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, command string) {
+		t.Helper()
+		body := "---\nname: " + name + "\ncommand: " + command + "\n---\n"
+		if err := os.WriteFile(filepath.Join(templates, name+".md"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("codex-pin", "/opt/codex/bin/codex --no-daemon")
+	write("codex-open", "/opt/codex/bin/codex")
+	write("devin-pin", "/opt/devin/bin/devin --model swe")
+	write("grok-pin", "/opt/homebrew/bin/grok --model grok-4.7")
+	if err := os.WriteFile(filepath.Join(templates, "alias.md"), []byte("---\nname: other\ncommand: devin --model swe\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	harnesses := []string{"codex", "devin", "grok"}
+	for _, harness := range harnesses {
+		for _, daemon := range []bool{true, false} {
+			argvTail := []string(nil)
+			if daemon {
+				argvTail = []string{"--no-daemon"}
+			}
+			forms := [][]string{
+				append([]string{harness}, argvTail...),
+				append([]string{"/opt/" + harness + "/bin/" + harness}, argvTail...),
+				append([]string{"FOO=bar", harness}, argvTail...),
+				append([]string{"/usr/bin/env", "FOO=bar", "/opt/" + harness + "/bin/" + harness}, argvTail...),
+			}
+			wantAccept := harness != "codex" || daemon
+			for _, argv := range forms {
+				err := validateLaunch(LaunchSpec{Profile: "pin", Harness: harness, Argv: argv, Parentage: "no_parent", Cwd: "/tmp/work"})
+				if wantAccept && err != nil {
+					t.Fatalf("argv %v: %v", argv, err)
+				}
+				if !wantAccept && !errors.Is(err, ErrLaunchRefused) {
+					t.Fatalf("argv %v accepted: %v", argv, err)
+				}
+			}
+			err := validateLaunch(LaunchSpec{Profile: "pin", Harness: harness, Argv: append([]string{"/usr/bin/true"}, argvTail...), Parentage: "no_parent", Cwd: "/tmp/work"})
+			if !errors.Is(err, ErrLaunchRefused) {
+				t.Fatalf("other executable accepted for %s: %v", harness, err)
+			}
+		}
+		profile := harness + "-pin"
+		err := validateLaunch(LaunchSpec{Profile: profile, Harness: harness, Argv: []string{profile}, Parentage: "no_parent", Cwd: "/tmp/work"})
+		if harness == "codex" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = validateLaunch(LaunchSpec{Profile: "codex-open", Harness: "codex", Argv: []string{"codex-open"}, Parentage: "no_parent", Cwd: "/tmp/work"}); !errors.Is(err, ErrLaunchRefused) {
+				t.Fatalf("codex template without --no-daemon: %v", err)
+			}
+		} else if err != nil {
+			t.Fatalf("template %s: %v", profile, err)
+		}
+		if err = validateLaunch(LaunchSpec{Profile: "missing-pin", Harness: harness, Argv: []string{"missing-pin"}, Parentage: "no_parent", Cwd: "/tmp/work"}); !errors.Is(err, ErrLaunchRefused) {
+			t.Fatalf("missing template accepted for %s", harness)
+		}
+		if err = validateLaunch(LaunchSpec{Profile: "alias", Harness: harness, Argv: []string{"alias"}, Parentage: "no_parent", Cwd: "/tmp/work"}); !errors.Is(err, ErrLaunchRefused) {
+			t.Fatalf("mismatched template name accepted for %s", harness)
+		}
+	}
+	if err := validateLaunch(LaunchSpec{Profile: "devin-pin", Harness: "grok", Argv: []string{"devin-pin"}, Parentage: "no_parent", Cwd: "/tmp/work"}); !errors.Is(err, ErrLaunchRefused) {
+		t.Fatalf("template harness mismatch: %v", err)
 	}
 }
