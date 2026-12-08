@@ -83,26 +83,63 @@ func TestReconnectSnapshotShowsIdleRetry(t *testing.T) {
 		t.Fatalf("saved request = %+v %v", loaded, err)
 	}
 	input := textinput.New()
-	m := model{space: "work", outbox: filepath.Join(dir, "outbox"), input: input, pending: loaded, width: 80, height: 24}
+	m := model{space: "work", outbox: filepath.Join(dir, "outbox"), input: input, pending: loaded, notice: lostSendNotice, width: 80, height: 24}
+	rendered := strings.Join(strings.Fields(m.View().Content), " ")
+	if m.notice != lostSendNotice || strings.Count(rendered, lostSendNotice) != 1 || strings.Count(rendered, "Ctrl+R retries the same request") != 1 || strings.Contains(rendered, "press ctrl+r") {
+		t.Fatalf("notice and shortcut disagree: notice %q view %q", m.notice, rendered)
+	}
+	next, retry := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+	m = next.(model)
+	if !m.busy || retry == nil || m.pending == nil || m.pending.RequestID != id {
+		t.Fatal("notice did not enter a retry of the saved request")
+	}
+	m.busy = false
 	next, cmd := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
 		ThreadID: 1, ThreadRevision: 2, Sequence: 1,
 		Messages: []store.Message{{ID: 1, Text: "Remember the disconnect"}},
 		Attempts: []store.Attempt{{ID: 1, MessageID: 1, State: "pending"}},
 	}}})
 	m = next.(model)
-	if cmd != nil {
-		t.Fatal("snapshot started another command")
-	}
-	if m.pending == nil || m.pending.RequestID != id {
+	if cmd != nil || m.pending == nil || m.pending.RequestID != id {
 		t.Fatal("snapshot dropped the saved retry")
 	}
-	rendered := strings.Join(strings.Fields(m.View().Content), " ")
-	if !strings.Contains(rendered, "Ctrl+R retries the same request") || strings.Contains(rendered, "Ctrl+R refresh") {
-		t.Fatalf("idle retry hint missing: %q", rendered)
+	rendered = strings.Join(strings.Fields(m.View().Content), " ")
+	if strings.Count(rendered, "Ctrl+R retries the same request") != 1 || strings.Contains(rendered, "Ctrl+R refresh") {
+		t.Fatalf("restored snapshot hid the retry: %q", rendered)
 	}
 	m.busy = true
+	m.notice = lostSendNotice
 	rendered = strings.Join(strings.Fields(m.View().Content), " ")
-	if strings.Contains(rendered, "retries the same request") || !strings.Contains(rendered, "Ctrl+R refresh") {
-		t.Fatalf("in-flight view offered a retry: %q", rendered)
+	if strings.Contains(rendered, "Ctrl+R") || !strings.Contains(rendered, lostSendNotice) {
+		t.Fatalf("in-flight view offered a shortcut: %q", rendered)
+	}
+	next, ignored := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+	m = next.(model)
+	if ignored != nil || !m.busy || m.pending.RequestID != id {
+		t.Fatal("in-flight Ctrl+R changed the pending request")
+	}
+}
+
+func TestIdleRetryStaysVisibleBesideBlockedActions(t *testing.T) {
+	// A pending outbox can sit under an uncertain attempt or a Memory decision. Ctrl+R still retries that outbox; it does not continue the attempt or answer the decision.
+	const id = "0123456789abcdef0123456789abcdef"
+	pending := &protocol.Request{Command: "send", Space: "work", RequestID: id, Text: "Remember the disconnect"}
+	uncertain := model{space: "work", width: 80, height: 24, pending: pending, notice: lostSendNotice, attempts: []store.Attempt{{ID: 7, State: "uncertain"}}}
+	rendered := strings.Join(strings.Fields(uncertain.View().Content), " ")
+	if !strings.Contains(rendered, "unknown outcome") || !strings.Contains(rendered, "Continuing may repeat external effects") || strings.Count(rendered, "Ctrl+R retries the same request") != 1 {
+		t.Fatalf("uncertain view hid the retry: %q", rendered)
+	}
+	next, cmd := uncertain.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
+	if cmd != nil || next.(model).pending.RequestID != id {
+		t.Fatal("Ctrl+E ran while a pending request blocked it")
+	}
+	decision := model{space: "work", width: 80, height: 24, pending: pending, decisions: []store.Decision{{ID: 1, Revision: 1, Name: "notes", Content: "Keep the review note"}}}
+	rendered = strings.Join(strings.Fields(decision.View().Content), " ")
+	if !strings.Contains(rendered, "Keep the review note") || !strings.Contains(rendered, "Ctrl+Y accepts") || strings.Count(rendered, "Ctrl+R retries the same request") != 1 {
+		t.Fatalf("decision view hid the retry: %q", rendered)
+	}
+	next, cmd = decision.Update(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl})
+	if cmd != nil || next.(model).pending.RequestID != id {
+		t.Fatal("Ctrl+Y answered a decision while a pending request blocked it")
 	}
 }
