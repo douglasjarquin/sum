@@ -47,7 +47,7 @@ func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
 		t.Fatalf("started: %+v", got)
 	}
 	nested := "{\n  \"terminal\": {\n    \"address\": \"t9\",\n    \"host\": \"local\",\n    \"first_message\": {\"sent\": true}\n  }\n}"
-	if got := ClassifyRun(0, nested, ""); got.Address != "t9" || got.Host != "local" || !got.FirstSent {
+	if got := ClassifyRun(0, nested, "warning: extra\n"); got.Address != "t9" || got.Host != "local" || !got.FirstSent {
 		t.Fatalf("nested metadata: %+v", got)
 	}
 	known, status, finished := ParseStatus(`{"address":"t7","state":"live","status":{"state":"working"}}`)

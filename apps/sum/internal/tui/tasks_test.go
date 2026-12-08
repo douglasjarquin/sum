@@ -12,6 +12,17 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 )
 
+func TestApprovedTaskCommandsKeepSurroundingSpaceOutOfThePayload(t *testing.T) {
+	add, ok := taskRequest("work", " /task-add Ship the board on-request ", "id")
+	if !ok || add.Text != "Ship the board" || add.Policy != "on-request" {
+		t.Fatalf("add: %+v %v", add, ok)
+	}
+	send, ok := taskRequest("work", " /task-send 4  hello ", "id")
+	if !ok || send.Text != "hello" || send.TaskID != 4 {
+		t.Fatalf("send: %+v %v", send, ok)
+	}
+}
+
 func TestApprovedThreadCommandsShowTheBoardAndRefuseAttachWithoutAWriter(t *testing.T) {
 	if attachCommand("") != nil {
 		t.Fatal("an empty address built an attach command")

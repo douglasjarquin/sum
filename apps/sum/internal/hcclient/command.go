@@ -65,7 +65,7 @@ func ClassifyRun(exit int, stdout, stderr string) RunResult {
 		address = addressOf(stderr)
 	}
 	if address != "" {
-		meta := metadataOf(stdout + "\n" + stderr)
+		meta := mergeMeta(metadataOf(stdout), metadataOf(stderr))
 		return RunResult{Kind: "started", Address: address, Host: meta.Host, Workspace: meta.Workspace, Conversation: meta.Conversation, Model: meta.Model, Account: meta.Account, FirstSent: meta.FirstSent, Raw: raw}
 	}
 	if exit != 0 && definitiveNonStart(stdout, stderr) {
@@ -104,6 +104,28 @@ func kind(payload map[string]any) string {
 	}
 	value, _ := data["kind"].(string)
 	return value
+}
+
+func mergeMeta(base, extra RunResult) RunResult {
+	if base.Host == "" {
+		base.Host = extra.Host
+	}
+	if base.Workspace == "" {
+		base.Workspace = extra.Workspace
+	}
+	if base.Conversation == "" {
+		base.Conversation = extra.Conversation
+	}
+	if base.Model == "" {
+		base.Model = extra.Model
+	}
+	if base.Account == "" {
+		base.Account = extra.Account
+	}
+	if extra.FirstSent {
+		base.FirstSent = true
+	}
+	return base
 }
 
 func metadataOf(body string) RunResult {

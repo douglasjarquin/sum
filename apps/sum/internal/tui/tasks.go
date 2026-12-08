@@ -14,6 +14,7 @@ func taskUsage() string {
 }
 
 func taskRequest(space, text, requestID string) (protocol.Request, bool) {
+	text = strings.TrimSpace(text)
 	parts := strings.Fields(text)
 	if len(parts) == 0 || (parts[0] != "/board" && !strings.HasPrefix(parts[0], "/task-")) {
 		return protocol.Request{}, false
@@ -31,7 +32,7 @@ func taskRequest(space, text, requestID string) (protocol.Request, bool) {
 		}
 		req.Command = "create-task"
 		req.Policy = parts[len(parts)-1]
-		req.Text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(text, "/task-add"), parts[len(parts)-1]))
+		req.Text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(text, "/task-add"), req.Policy))
 	case "/task-queue", "/task-start", "/task-park", "/task-resume", "/task-cancel", "/task-interrupt", "/task-inspect", "/task-attach", "/task-observe", "/task-read", "/task-reconcile":
 		if len(parts) != 2 {
 			return protocol.Request{}, false
