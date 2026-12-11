@@ -35,12 +35,15 @@ A short address is meaningful only inside one core, so a service environment tha
 
 ## Solution
 
-The pending PR #441 repair performs a core-bound readback immediately before each post-launch mutation and before reporting a read.
-It requires the original core id and generation, terminal address and generated name, task and attempt labels, live state, unfinished state, and current host and account authority.
-It then invokes `terminal.send`, `terminal.keys`, `terminal.interrupt`, or `terminal.read` over the same verified HC connection rather than resolving the address again through the CLI.
+The PR #441 repair performs a core-bound readback immediately before each post-launch mutation and before reporting a read.
+Mutation requires the original core id and generation, terminal address and generated name, task and attempt labels, live state, unfinished state, and current host and account authority.
+Read-only access uses the same durable core, address, name, and label binding, and a correctly bound finished terminal remains readable because HC supports reads on finished terminals.
+The control operation then invokes `terminal.send`, `terminal.keys`, `terminal.interrupt`, or `terminal.read` over the same verified HC connection rather than resolving the address again through the CLI.
+Attach validates that same live binding and exports the verified socket so the interactive CLI cannot resolve a different core.
 
 The regression fixture uses two Unix-socket mock cores that reuse address `t3`.
 It proves that a foreign core, wrong task or attempt label, wrong generated name, or finished terminal receives no mutation, while the matching original core succeeds.
+A finished terminal on the correct core remains readable only when its durable identity matches.
 Removing the verified control wrapper in a throwaway copy makes those tests fail, and the current tree passes them.
 
 ## Why This Works
@@ -59,4 +62,4 @@ Performing the readback and control operation through the same verified connecti
 ## Related Issues
 
 - PR #441 round 2 finding R2-F1.
-- `apps/sum/internal/host/hc_control.go` and `apps/sum/internal/host/hc_control_test.go` in the pending repair.
+- `apps/sum/internal/host/hc_control.go` and `apps/sum/internal/host/hc_control_test.go`.

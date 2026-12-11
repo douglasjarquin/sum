@@ -217,7 +217,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.screen = msg.value.Screen
 		}
 		if msg.command == "attach-worker" && msg.value.Attach != "" {
-			if cmd := attachCommand(msg.value.Attach); cmd != nil {
+			if cmd := attachCommand(msg.value.Attach, msg.value.AttachSocket); cmd != nil {
 				return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return response{err: err, command: "attached"} })
 			}
 		}

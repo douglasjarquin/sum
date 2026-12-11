@@ -699,7 +699,8 @@ The private inspect returns that command string from the same template load as t
 A join of the parsed argv is not that scalar.
 Never accept an arbitrary `sh -c` string, a tampered command scalar, extra tokens, or a mismatched template name as launch evidence.
 After applying only that exact representation equivalence, an identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
-Reread that scalar from the revision-verified template at comparison. Do not store it on the attempt or in the public limits object.
+Reread that scalar from the revision-verified template at comparison.
+Do not store it on the attempt or in the public limits object.
 Never write raw argv or environment values into the task note or a report.
 At the same time, re-run the bounded `inspect --templates-dir <dir> --launch-cwd <cwd> --require-technical-boundary <boundary> -- <template>` invocation with the exact same trusted launch working directory and repeated boundary flags used for selection, and confirm that `output.template_revision`, `output.launch_digest`, `output.executable`, `output.env_wrapper`, `output.effective_permission`, `output.permission_posture`, `output.permission_config_digest`, and `output.exec_rules_present` still match the selected decision's corresponding `launch` fields.
 Also rerun the same scoped bounded `select` or `explain` invocation after launch with the same `--policy`, `--task-id`, `--project`, `--operation`, `--launch-cwd`, account evidence, and every `--require-technical-boundary`; confirm that `policy_revision`, authorization source, `task_scope.grant_id`, expiry state, template, and launch evidence still match the prelaunch decision.

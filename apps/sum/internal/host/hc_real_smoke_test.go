@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
 
@@ -215,5 +216,120 @@ func TestRealHCProductionLaunchReadbackAndObservationSmoke(t *testing.T) {
 	}
 	if _, err = h.interruptWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now); err != nil {
 		t.Fatalf("real HC interrupt: %v", err)
+	}
+}
+
+func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
+	fixture := startIsolatedHC(t)
+	t.Setenv("SUM_ACCOUNT_EVIDENCE", "work-account")
+	runtimeDir := filepath.Join(fixture.root, "sum-runtime-restart")
+	h, err := Open(runtimeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ctx := context.Background()
+	const now int64 = 1700000000000
+	task, err := h.store.CreateTask(ctx, "work", "create", "Real HC restart probe", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(fixture.root, "restart-checkout")
+	if err = os.Mkdir(checkout, 0700); err != nil {
+		t.Fatal(err)
+	}
+	worker := filepath.Join(fixture.root, "grok")
+	if err = os.WriteFile(worker, []byte("#!/bin/sh\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{worker}
+	task, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: argv, Parentage: "no_parent", Cwd: checkout}, now)
+	if err != nil {
+		t.Fatalf("real HC restart launch: %v", err)
+	}
+	if task.Writer == nil || !task.Writer.Claimed || len(task.Intents) != 1 {
+		t.Fatalf("restart probe writer was not published: %+v", task)
+	}
+	intent := task.Intents[0]
+	address := task.Writer.Address
+	*fixture.terminal = address
+	initial, err := h.readbackForIntent(ctx, intent, address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !initial.Live || initial.Finished || initial.CoreID != fixture.coreID || initial.CoreGeneration != 1 {
+		t.Fatalf("initial restart probe readback: %+v", initial)
+	}
+	runHC := func(args ...string) (string, string, error) {
+		cmdCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(cmdCtx, "hc", args...)
+		var stdout, stderr strings.Builder
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+	stdout, stderr, err := runHC("server", "stop", "--json")
+	if err != nil {
+		t.Fatalf("restart probe stop: %v stdout %s stderr %s", err, stdout, stderr)
+	}
+	var stopped struct {
+		Stopped bool `json:"stopped"`
+	}
+	if json.Unmarshal([]byte(stdout), &stopped) != nil || !stopped.Stopped {
+		t.Fatalf("restart probe stop output: %s", stdout)
+	}
+	stdout, stderr, err = runHC("server", "start", "--json")
+	if err != nil {
+		t.Fatalf("restart probe start: %v stdout %s stderr %s", err, stdout, stderr)
+	}
+	var started struct {
+		Core struct {
+			ID string `json:"id"`
+		} `json:"core"`
+	}
+	if json.Unmarshal([]byte(stdout), &started) != nil || started.Core.ID == "" {
+		t.Fatalf("restart probe start output: %s", stdout)
+	}
+	if started.Core.ID != fixture.coreID {
+		t.Fatalf("hc 0.1.23 core id changed across restart: before %s after %s", fixture.coreID, started.Core.ID)
+	}
+	identityCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	conn, err := hcclient.DialVerified(identityCtx, fixture.socket, hcclient.CoreIdentity{ID: fixture.coreID, Generation: 1})
+	cancel()
+	if err != nil {
+		t.Fatalf("hc 0.1.23 generation-1 core binding after restart: %v", err)
+	}
+	_ = conn.Close()
+	restarted, err := h.readbackForIntent(ctx, intent, address)
+	if err != nil {
+		t.Fatalf("core-bound readback after restart: %v", err)
+	}
+	canonicalCheckout, err := canonicalPath(checkout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.CoreID != fixture.coreID || restarted.CoreGeneration != 1 || restarted.Live || !restarted.Finished || restarted.Address != address || restarted.Name != intent.Name || restarted.TaskID != task.ID || restarted.Attempt != intent.Ordinal || restarted.Workspace != canonicalCheckout || len(restarted.Argv) != len(argv) {
+		t.Fatalf("restart readback did not preserve the finished bound terminal: %+v", restarted)
+	}
+	for i := range argv {
+		if restarted.Argv[i] != argv[i] {
+			t.Fatalf("restart argv readback: %+v", restarted.Argv)
+		}
+	}
+	if _, err = h.sendWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Text: "must-not-send"}, now); err == nil {
+		t.Fatal("mutation to the finished terminal after restart was accepted")
+	}
+	observedTask, err := h.observeWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+	if err != nil {
+		t.Fatalf("reconcile after core restart: %v", err)
+	}
+	if len(observedTask.Intents) != 1 || observedTask.Intents[0].Outcome != "finished" || observedTask.Intents[0].Address != address {
+		t.Fatalf("restart reconcile did not record the terminal as finished: %+v", observedTask.Intents)
 	}
 }

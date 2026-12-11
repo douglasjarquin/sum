@@ -91,5 +91,6 @@ type Response struct {
 	Board            *store.Board        `json:"board,omitempty"`
 	Screen           string              `json:"screen,omitempty"`
 	Attach           string              `json:"attach,omitempty"`
+	AttachSocket     string              `json:"attach_socket,omitempty"`
 	Advice           json.RawMessage     `json:"advice,omitempty"`
 }

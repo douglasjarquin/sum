@@ -32,7 +32,11 @@ type socketHCCore struct {
 	state             string
 	status            string
 	screen            string
+	observedArgv      []string
+	workspaceOverride *string
+	templateOverride  *string
 	clearOnKeys       bool
+	sendFailures      int
 	methodCounts      map[string]int
 	methodParams      map[string]map[string]any
 }
@@ -142,12 +146,18 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.recordSocketMethod(req.Method, params)
 			missing := f.runParams == nil || params["terminal"] != f.address
 			var result map[string]any
+			sendErr := ""
 			if !missing {
 				switch req.Method {
 				case "terminal.read":
 					result = map[string]any{"text": f.screen, "complete": true, "how": "screen"}
 				case "terminal.send":
-					result = map[string]any{"turn": 1, "started": true, "status": f.status}
+					if f.sendFailures > 0 {
+						f.sendFailures--
+						sendErr = "output has not settled"
+					} else {
+						result = map[string]any{"turn": 1, "started": true, "status": f.status}
+					}
 				case "terminal.keys":
 					if f.clearOnKeys {
 						f.screen = ""
@@ -163,6 +173,10 @@ func (f *socketHCCore) serve(conn net.Conn) {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "not_found"}})
 				continue
 			}
+			if sendErr != "" {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": sendErr}})
+				continue
+			}
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		default:
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "unsupported"}})
@@ -173,15 +187,26 @@ func (f *socketHCCore) serve(conn net.Conn) {
 func (f *socketHCCore) terminalLocked(params map[string]any) map[string]any {
 	name, _ := params["name"].(string)
 	cwd, _ := params["cwd"].(string)
+	if f.workspaceOverride != nil {
+		cwd = *f.workspaceOverride
+	}
 	labels, _ := params["labels"].(map[string]any)
+	template := "pin"
+	if f.templateOverride != nil {
+		template = *f.templateOverride
+	}
+	argv := f.observedArgv
+	if argv == nil {
+		argv = []string{"grok"}
+	}
 	state := f.state
 	if state == "" {
 		state = "live"
 	}
 	status := f.status
 	return map[string]any{
-		"address": f.address, "name": name, "argv": []string{"grok"}, "cwd": cwd, "state": state, "created_ms": 1,
-		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "template": "pin", "turn": 0, "notify": false,
+		"address": f.address, "name": name, "argv": argv, "cwd": cwd, "state": state, "created_ms": 1,
+		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "template": template, "turn": 0, "notify": false,
 		"status": map[string]any{"state": status},
 	}
 }
@@ -203,6 +228,18 @@ func (f *socketHCCore) setScreen(screen string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.screen = screen
+}
+
+func (f *socketHCCore) failSends(count int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sendFailures = count
+}
+
+func (f *socketHCCore) methodParam(method string) map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return copySocketParams(f.methodParams[method])
 }
 
 func (f *socketHCCore) methodCount(method string) int {
@@ -352,5 +389,30 @@ func TestApprovedSocketLaunchPublishesThroughRealGovernedReservation(t *testing.
 	}
 	if len(receipts) != 1 || receipts[0].ID != intent.ReservationID || receipts[0].State != admission.Settled || !claimOwned(receipts[0], intent.ID) {
 		t.Fatalf("governed settlement receipts: %+v", receipts)
+	}
+	firstReceipt := intent.ReservationID
+	second, err := h.store.CreateTask(ctx, "work", "create-second", "Socket governed second attempt", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err = h.store.StartTask(ctx, "work", second.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.store.SaveSelection(ctx, "work", second.ID, store.Selection{Role: "worker", State: "completed", Template: "pin", Harness: "grok", Launch: launch, AdmissionAttempt: string(attempt), HelperState: "completed", PolicyPath: policy, PolicyRevision: revision, TemplateRevision: "template", Text: "Qualified governed selection"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err = h.store.InspectTask(ctx, "work", second.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondReq := protocol.Request{Space: "work", TaskID: second.ID, Cwd: checkout, Coordination: namespace}
+	if err = h.reserveCheckout(ctx, secondReq, &second, checkout); err != nil {
+		t.Fatalf("second governed reserve after settlement: %v", err)
+	}
+	second, err = h.store.InspectTask(ctx, "work", second.ID, now)
+	if err != nil || second.Selection == nil || second.Selection.ReservationID == "" || second.Selection.ReservationID == firstReceipt || second.Selection.ReservationState != admission.Reserved {
+		t.Fatalf("later attempt did not receive a distinct reserved receipt: first %s second %+v error %v", firstReceipt, second.Selection, err)
 	}
 }

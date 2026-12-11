@@ -14,6 +14,7 @@ cargo_available=0
 if cargo --version >/dev/null 2>&1; then
   cargo_available=1
   mise run route:build >/dev/null
+  mise run judge:build >/dev/null
 fi
 hc_available=0
 if command -v hc >/dev/null 2>&1; then
@@ -33,6 +34,11 @@ if [ "$hc_available" -eq 1 ]; then
   record_lane hc executed
 else
   record_lane hc skipped
+fi
+if [ "$cargo_available" -eq 1 ] && [ "$hc_available" -eq 1 ]; then
+  record_lane cargo+hc executed
+else
+  record_lane cargo+hc skipped
 fi
 (cd tools/verify && go test ./...)
 # -count=1: these tests drive the binary built from tools/verify, which the Go test cache does not track.

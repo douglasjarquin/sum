@@ -37,6 +37,7 @@ type Use struct {
 type Gate struct {
 	Checkout      string
 	Pin           string
+	Endpoint      string
 	Qualified     []string
 	Answerers     []string
 	FallbackOrder []string
@@ -196,6 +197,9 @@ func (g Gate) Start(ctx context.Context, useID string, qualified []string, key s
 	cmd.Stdin = bytes.NewReader(body)
 	cmd.WaitDelay = 200 * time.Millisecond
 	cmd.Env = []string{"PATH=" + pathOrDefault(), "TYPESAFE_API_KEY=" + key}
+	if strings.TrimSpace(g.Endpoint) != "" {
+		cmd.Env = append(cmd.Env, "SUM_JEV_ENDPOINT="+strings.TrimSpace(g.Endpoint))
+	}
 	stdout := &limitedBuffer{limit: 2 << 20}
 	stderr := &limitedBuffer{limit: 2 << 20}
 	cmd.Stdout = stdout
@@ -261,6 +265,7 @@ func (g Gate) consumerInvocation(useID string, qualified []string, taskRevision 
 	if categories == nil {
 		categories = []string{}
 	}
+	categories = append([]string(nil), categories...)
 	for i := 1; i < len(categories); i++ {
 		for j := i; j > 0 && categories[j] < categories[j-1]; j-- {
 			categories[j], categories[j-1] = categories[j-1], categories[j]

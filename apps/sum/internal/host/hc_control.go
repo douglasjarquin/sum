@@ -28,7 +28,12 @@ func (l verifiedControlLauncher) identity() hcclient.CoreIdentity {
 	return hcclient.CoreIdentity{ID: l.intent.OriginalCoreID, Generation: l.intent.OriginalCoreGeneration}
 }
 
-func (l verifiedControlLauncher) target(ctx context.Context, address string) (*hcclient.VerifiedConn, terminalReadback, error) {
+func qualifiedBoundWorker(intent store.WorkIntent, taskID int64, address string, observed terminalReadback) bool {
+	row := store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
+	return row.Address == address && (row.Live || row.Terminal) && store.TerminalIdentityMatches(intent, taskID, row)
+}
+
+func (l verifiedControlLauncher) controlTarget(ctx context.Context, address string) (*hcclient.VerifiedConn, terminalReadback, error) {
 	if address == "" || (l.intent.Address != "" && address != l.intent.Address) {
 		return nil, terminalReadback{}, errors.New("HC control target does not match the verified launch")
 	}
@@ -41,6 +46,17 @@ func (l verifiedControlLauncher) target(ctx context.Context, address string) (*h
 		return nil, terminalReadback{}, err
 	}
 	observed, err := l.real.boundReadbackOn(conn, l.intent, address)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, terminalReadback{}, err
+	}
+	return conn, observed, nil
+}
+
+func (l verifiedControlLauncher) target(ctx context.Context, address string) (*hcclient.VerifiedConn, terminalReadback, error) {
+	conn, observed, err := l.controlTarget(ctx, address)
 	if err == nil {
 		observed, err = l.host.qualifyLiveAuthority(ctx, l.task, l.intent, observed)
 	}
@@ -48,7 +64,9 @@ func (l verifiedControlLauncher) target(ctx context.Context, address string) (*h
 		err = errors.New("HC control target does not match the verified launch")
 	}
 	if err != nil {
-		_ = conn.Close()
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return nil, terminalReadback{}, err
 	}
 	return conn, observed, nil
@@ -120,8 +138,14 @@ func (l verifiedControlLauncher) Send(ctx context.Context, address, text, guard 
 }
 
 func (l verifiedControlLauncher) Read(ctx context.Context, address string) (string, error) {
-	conn, _, err := l.target(ctx, address)
+	conn, observed, err := l.controlTarget(ctx, address)
+	if err == nil && !qualifiedBoundWorker(l.intent, l.task.ID, address, observed) {
+		err = errors.New("HC control target does not match the verified launch")
+	}
 	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return "", err
 	}
 	defer conn.Close()

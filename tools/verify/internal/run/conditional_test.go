@@ -40,6 +40,13 @@ func TestConditionalLaneCreditUsesOnlyTaskRecordedExecution(t *testing.T) {
 	}
 }
 
+func TestConditionalDriverAcceptsCombinedCargoHCLane(t *testing.T) {
+	match := conditionalDriver.FindStringSubmatch("automated when cargo+hc is available: `example_test.go`")
+	if len(match) != 2 || match[1] != "cargo+hc" {
+		t.Fatalf("combined conditional driver parse: %v", match)
+	}
+}
+
 func TestConditionalLaneObservationsFailClosed(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "lanes.txt")

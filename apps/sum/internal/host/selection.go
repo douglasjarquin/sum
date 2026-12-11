@@ -779,7 +779,7 @@ func (h *Host) judgeAdvice(ctx context.Context, req protocol.Request, now int64)
 	}
 	key := os.Getenv("TYPESAFE_API_KEY")
 	disabled := os.Getenv("SUM_JEV_DISABLED") != ""
-	gate := judge.Gate{Checkout: h.helperCheckout, Pin: h.judgePin, Qualified: h.judgeHooks}
+	gate := judge.Gate{Checkout: h.helperCheckout, Pin: h.judgePin, Endpoint: os.Getenv("SUM_JEV_ENDPOINT"), Qualified: h.judgeHooks}
 	if req.Text == "" {
 		return task, nil, gate.Admit(ctx, req.UseID, key, disabled)
 	}
