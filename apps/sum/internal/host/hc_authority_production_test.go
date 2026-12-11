@@ -266,6 +266,17 @@ func TestProductionLaunchAuthorityUsesSelectedGrantAccount(t *testing.T) {
 	if err != nil || authority.Account != "other-account" {
 		t.Fatalf("grant authority %+v error %v", authority, err)
 	}
+	matchingAttempt, _ := json.Marshal(map[string]string{"account": "other-account"})
+	selection.AdmissionAttempt = string(matchingAttempt)
+	if _, err = verifyAuthority(t, h, authorityLaunchTask(selection), hcclient.CoreIdentity{ID: "core-1", Generation: 1}); err != nil {
+		t.Fatalf("matching selected and grant accounts were refused: %v", err)
+	}
+	conflictingAttempt, _ := json.Marshal(map[string]string{"account": "work-account"})
+	selection.AdmissionAttempt = string(conflictingAttempt)
+	if _, err = verifyAuthority(t, h, authorityLaunchTask(selection), hcclient.CoreIdentity{ID: "core-1", Generation: 1}); err == nil {
+		t.Fatal("conflicting selected and grant accounts were accepted")
+	}
+	selection.AdmissionAttempt = ""
 	h.SetAccountEvidence("work-account")
 	if _, err = verifyAuthority(t, h, authorityLaunchTask(selection), hcclient.CoreIdentity{ID: "core-1", Generation: 1}); err == nil {
 		t.Fatal("unconfigured grant account was accepted")

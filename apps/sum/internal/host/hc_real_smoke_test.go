@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,8 +24,20 @@ type isolatedHC struct {
 	terminal *string
 }
 
+func socketAccepts(path string) bool {
+	conn, err := net.DialTimeout("unix", path, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 func startIsolatedHC(t *testing.T) isolatedHC {
 	t.Helper()
+	if os.Getenv("SUM_REAL_HC_SMOKE") != "1" {
+		t.Skip("real HC smoke requires SUM_REAL_HC_SMOKE=1")
+	}
 	binary, err := exec.LookPath("hc")
 	if err != nil {
 		t.Skip("real hc binary is not installed")
@@ -49,6 +62,10 @@ func startIsolatedHC(t *testing.T) isolatedHC {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(root, "run"))
 	t.Setenv("HC_SESSION", session)
+	t.Setenv("HC_SOCKET", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	t.Setenv("HC_TERMINAL_SOCKET", "")
+	t.Setenv("HC_SCOPE", "")
 	runHC := func(args ...string) (string, string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -59,6 +76,21 @@ func startIsolatedHC(t *testing.T) isolatedHC {
 		err := cmd.Run()
 		return stdout.String(), stderr.String(), err
 	}
+	terminal := ""
+	fixture.terminal = &terminal
+	fixture.socket = filepath.Join(root, "run", "herdr-core", session+".sock")
+	t.Cleanup(func() {
+		if terminal != "" {
+			_, _, _ = runHC("kill", terminal)
+			_, _, _ = runHC("rm", terminal)
+		}
+		stdout, stderr, stopErr := runHC("server", "stop", "--json")
+		if stopErr != nil && socketAccepts(fixture.socket) {
+			t.Errorf("isolated hc server stop: %v stdout %s stderr %s; leaving %s so the live core is not orphaned", stopErr, stdout, stderr, root)
+			return
+		}
+		_ = os.RemoveAll(root)
+	})
 	stdout, stderr, err := runHC("server", "start", "--json")
 	if err != nil {
 		t.Fatalf("isolated hc server start: %v stdout %s stderr %s", err, stdout, stderr)
@@ -72,29 +104,14 @@ func startIsolatedHC(t *testing.T) isolatedHC {
 		t.Fatalf("isolated hc server identity: %s", stdout)
 	}
 	fixture.coreID = status.Core.ID
-	fixture.socket = filepath.Join(root, "run", "herdr-core", session+".sock")
 	if info, err := os.Lstat(fixture.socket); err != nil || info.Mode()&os.ModeSocket == 0 {
 		t.Fatalf("isolated hc socket missing at %s: %v", fixture.socket, err)
 	}
-	t.Setenv("HC_SOCKET", "")
 	resolved, err := localHCSocket()
 	if err != nil || resolved != fixture.socket {
 		t.Fatalf("isolated hc session socket resolution: %q error %v socket %q", resolved, err, fixture.socket)
 	}
 	t.Setenv("HC_SOCKET", fixture.socket)
-	terminal := ""
-	fixture.terminal = &terminal
-	t.Cleanup(func() {
-		if terminal != "" {
-			_, _, _ = runHC("kill", terminal)
-			_, _, _ = runHC("rm", terminal)
-		}
-		stdout, stderr, err := runHC("server", "stop", "--json")
-		if err != nil {
-			t.Errorf("isolated hc server stop: %v stdout %s stderr %s", err, stdout, stderr)
-		}
-		_ = os.RemoveAll(root)
-	})
 	return fixture
 }
 

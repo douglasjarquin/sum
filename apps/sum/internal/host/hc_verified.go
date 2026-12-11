@@ -151,18 +151,21 @@ func (v productionLaunchAuthority) accountAuthority(task store.WorkTask) (string
 	if err != nil {
 		return "", err
 	}
-	if grantAccount != "" {
-		if stringAllowed(configured, grantAccount) {
-			return grantAccount, nil
-		}
-		return "", errors.New("task account is not configured as launch authority")
-	}
 	selected, err := selectedAccountEvidence(task.Selection)
 	if err != nil {
 		return "", err
 	}
 	if len(selected) > 1 {
 		return "", errors.New("task account evidence is ambiguous")
+	}
+	if grantAccount != "" {
+		if !stringAllowed(configured, grantAccount) {
+			return "", errors.New("task account is not configured as launch authority")
+		}
+		if len(selected) == 1 && selected[0] != grantAccount {
+			return "", errors.New("task account evidence is inconsistent")
+		}
+		return grantAccount, nil
 	}
 	if len(selected) == 1 {
 		if stringAllowed(configured, selected[0]) {
@@ -355,8 +358,16 @@ func (r realLauncher) boundReadback(ctx context.Context, intent store.WorkIntent
 		return terminalReadback{}, err
 	}
 	defer conn.Close()
+	return r.boundReadbackOn(conn, intent, address)
+}
+
+func (r realLauncher) boundReadbackOn(conn *hcclient.VerifiedConn, intent store.WorkIntent, address string) (terminalReadback, error) {
+	identity := hcclient.CoreIdentity{ID: intent.OriginalCoreID, Generation: intent.OriginalCoreGeneration}
+	if conn == nil || identity.ID == "" || identity.Generation != 1 || conn.Identity() != identity {
+		return terminalReadback{}, errors.New("readback has no original core binding")
+	}
 	var result json.RawMessage
-	if err = conn.Call(identity, "terminal.get", map[string]any{"terminal": address}, &result); err != nil {
+	if err := conn.Call(identity, "terminal.get", map[string]any{"terminal": address}, &result); err != nil {
 		return terminalReadback{}, err
 	}
 	observed, err := parseTerminalReadback(string(result), address)

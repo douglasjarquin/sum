@@ -40,7 +40,8 @@ Limit mise to relevant tools with `MISE_ENABLE_TOOLS=go,python,node,aube`.
 ## Automated checks
 
 Each verification role runs the canonical aggregate once for its final candidate; targeted iteration is separate.
-A passing aggregate does not record an independent root-policy disposition for a changed feature map. That disposition stays outstanding until the review that owns it records it.
+A passing aggregate does not record an independent root-policy disposition for a changed feature map.
+That disposition stays outstanding until the review that owns it records it.
 Use `MISE_ENABLE_TOOLS=go,python,node,aube .agents/skills/verify/scripts/sum-verify run --base <merge-base>` after committing.
 
 | Check | Command | Proves |

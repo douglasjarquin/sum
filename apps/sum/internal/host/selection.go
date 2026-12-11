@@ -1312,7 +1312,15 @@ func commitLimitArgs(raw json.RawMessage) []string {
 	return scopedLimitArgs(raw, true)
 }
 
+func fixedCommandLimitArgs(raw json.RawMessage) []string {
+	return scopedLimitArgsSelect(raw, true, false)
+}
+
 func scopedLimitArgs(raw json.RawMessage, commit bool) []string {
+	return scopedLimitArgsSelect(raw, !commit, !commit)
+}
+
+func scopedLimitArgsSelect(raw json.RawMessage, includeRepository, includeTemplate bool) []string {
 	var limits struct {
 		Total         *int   `json:"total"`
 		PerRepository *int   `json:"per_repository"`
@@ -1329,7 +1337,7 @@ func scopedLimitArgs(raw json.RawMessage, commit bool) []string {
 	if limits.Total != nil {
 		args = append(args, "--total-limit", strconv.Itoa(*limits.Total))
 	}
-	if !commit && limits.Repository != "" && limits.Repository != "unknown" {
+	if includeRepository && limits.Repository != "" && limits.Repository != "unknown" {
 		args = append(args, "--repository", limits.Repository)
 	}
 	if limits.PerRepository != nil && limits.Repository != "" && limits.Repository != "unknown" {
@@ -1341,7 +1349,7 @@ func scopedLimitArgs(raw json.RawMessage, commit bool) []string {
 	if limits.PerCheckout != nil {
 		args = append(args, "--checkout-limit", strconv.Itoa(*limits.PerCheckout))
 	}
-	if !commit && limits.Template != nil {
+	if includeTemplate && limits.Template != nil {
 		args = append(args, "--template-limit", strconv.Itoa(*limits.Template))
 	}
 	return args
@@ -3516,6 +3524,11 @@ func (h *Host) reserveFixedCommand(ctx context.Context, req protocol.Request, ta
 	if task.Selection.PolicyPath != "" {
 		args = append(args, "--policy", task.Selection.PolicyPath)
 	}
+	if err := refuseUnverifiedScope(task.Selection.Limits, storedPoolKeys(task.Selection.PoolKeys)); err != nil {
+		return err
+	}
+	args = append(args, poolArgs(task.Selection.PoolKeys)...)
+	args = append(args, fixedCommandLimitArgs(task.Selection.Limits)...)
 	attempt, err := json.Marshal(withFrozenScope(map[string]string{"operation": "reserve", "namespace": namespace, "checkout": checkout, "assignment": assignment, "role": task.Selection.Role, "template": reservationTemplate(task.Selection), "task": taskKey(*task), "policy_path": task.Selection.PolicyPath, "policy_revision": policyRevision, "template_revision": facts.Digest, "project": req.Repo}, task.Selection.AdmissionAttempt))
 	if err != nil {
 		return err

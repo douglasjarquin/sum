@@ -89,7 +89,12 @@ func (v *VerifiedConn) Call(expected CoreIdentity, method string, params any, re
 	if expected.ID == "" || expected != v.identity {
 		return fmt.Errorf("%w: no matching core binding", ErrNotSubmitted)
 	}
-	if (method != "terminal.get" && method != "terminal.run") || !v.methods[method] {
+	switch method {
+	case "terminal.get", "terminal.run", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt":
+	default:
+		return fmt.Errorf("%w: unsupported HC operation", ErrNotSubmitted)
+	}
+	if !v.methods[method] {
 		return fmt.Errorf("%w: unsupported HC operation", ErrNotSubmitted)
 	}
 	raw, err := json.Marshal(params)

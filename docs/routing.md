@@ -616,8 +616,10 @@ Matching bytes from a different file are not that source.
 Live reconcile also rechecks the saved template occupancy and capacity before it activates the receipt.
 A reservation made without a policy file still commits and reconciles from its identity.
 A fixed argv-only launch uses `--fixed-command` instead of a template name; its empty template identity is valid only in that explicit mode, and its verified argv digest is the template revision.
+That fixed receipt carries verified repository, pool, checkout, and total selection limits when present, but no template occupancy cap.
 `qualify-reservation` is read-only and rechecks an active governed receipt against the current bytes at its recorded policy source, the current template revision, template occupancy, and shared limits without activating, releasing, or rewriting the receipt.
-Live work that is still waiting for that file stays counted and is not activated. A pre-dispatch hold is uncertain, not reserved, and a failed activation leaves that hold counted.
+Live work that is still waiting for that file stays counted and is not activated.
+A pre-dispatch hold is uncertain, not reserved, and a failed activation leaves that hold counted.
 Finished, settled, or failed cleanup does not require the policy file, including an explicit reconcile for those outcomes.
 
 `--repository-limit` requires `--repository` in the same reservation; omitting repository identity is invalid rather than silently skipping that cap.

@@ -95,6 +95,7 @@ func (d DiscoverInvoker) Invoke(ctx context.Context, checkout, target string, ti
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, python, args...)
+	configureHelperProcess(cmd)
 	cmd.WaitDelay = 200 * time.Millisecond
 	cmd.Env = helperEnv()
 	stdout := &limitedBuffer{limit: maxOutputBytes}

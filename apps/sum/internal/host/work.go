@@ -2350,7 +2350,7 @@ func (h *Host) sendWorker(ctx context.Context, req protocol.Request, now int64) 
 	if err = h.writerStillHeld(ctx, req, task, intent); err != nil {
 		return task, err
 	}
-	launcher := h.useLauncher()
+	launcher := h.controlLauncher(task, intent)
 	present, status, finished, err := launcher.Get(ctx, task.Writer.Address)
 	if err != nil {
 		return task, err
@@ -2710,7 +2710,11 @@ func (h *Host) readWorker(ctx context.Context, req protocol.Request, now int64) 
 	if task.Writer == nil || task.Writer.Address == "" {
 		return task, "", errors.New("task has no writer address")
 	}
-	screen, err := h.useLauncher().Read(ctx, task.Writer.Address)
+	intent, ok := intentOf(task)
+	if !ok {
+		return task, "", errors.New("task has no launch intent")
+	}
+	screen, err := h.controlLauncher(task, intent).Read(ctx, task.Writer.Address)
 	return task, screen, err
 }
 
@@ -2729,7 +2733,7 @@ func (h *Host) interruptWorker(ctx context.Context, req protocol.Request, now in
 	if err = h.writerStillHeld(ctx, req, task, intent); err != nil {
 		return task, err
 	}
-	confirmed, interruptErr := h.useLauncher().Interrupt(ctx, task.Writer.Address)
+	confirmed, interruptErr := h.controlLauncher(task, intent).Interrupt(ctx, task.Writer.Address)
 	if interruptErr != nil {
 		return task, errors.New("interrupt is uncertain: " + interruptErr.Error())
 	}

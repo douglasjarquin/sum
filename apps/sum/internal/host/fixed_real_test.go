@@ -72,7 +72,7 @@ func fixedRealSelectionFixture(t *testing.T, governed bool) (*Host, store.WorkTa
 	if governed {
 		selectionRevision = "stale-selection-revision"
 	}
-	_, err = h.store.SaveSelection(ctx, "work", task.ID, store.Selection{Role: "worker", State: "completed", Harness: "grok", Launch: launch, HelperState: "completed", PolicyPath: policy, PolicyRevision: selectionRevision, Text: "Fixed command selection"})
+	_, err = h.store.SaveSelection(ctx, "work", task.ID, store.Selection{Role: "worker", State: "completed", Harness: "grok", Launch: launch, HelperState: "completed", PolicyPath: policy, PolicyRevision: selectionRevision, PoolKeys: []byte(`["pool-a"]`), Limits: []byte(`{"total":2,"repository":"owner/repo","per_repository":2,"pool":"pool-a","per_pool":2,"per_checkout":1,"template":1}`), Text: "Fixed command selection"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,13 +99,22 @@ func runFixedRealReservation(t *testing.T, governed bool) {
 		t.Fatal(err)
 	}
 	var rows []struct {
-		ID               string `json:"reservation_id"`
-		State            string `json:"state"`
-		Template         string `json:"template"`
-		PolicyRevision   string `json:"policy_revision"`
-		TemplateRevision string `json:"template_revision"`
-		FixedCommand     bool   `json:"fixed_command"`
-		Governed         bool   `json:"policy_governed"`
+		ID               string   `json:"reservation_id"`
+		State            string   `json:"state"`
+		Template         string   `json:"template"`
+		PolicyRevision   string   `json:"policy_revision"`
+		TemplateRevision string   `json:"template_revision"`
+		FixedCommand     bool     `json:"fixed_command"`
+		Governed         bool     `json:"policy_governed"`
+		Repository       string   `json:"repository"`
+		PoolKeys         []string `json:"pool_keys"`
+		Limits           struct {
+			Total         *int `json:"total"`
+			PerRepository *int `json:"per_repository"`
+			PerPool       *int `json:"per_pool"`
+			PerCheckout   *int `json:"per_checkout"`
+		} `json:"limits"`
+		TemplateLimit *int `json:"template_limit"`
 	}
 	if json.Unmarshal(out, &rows) != nil || len(rows) != 1 {
 		t.Fatalf("fixed-command receipt unreadable: %s", out)
@@ -113,6 +122,9 @@ func runFixedRealReservation(t *testing.T, governed bool) {
 	row := rows[0]
 	if row.ID != seen.Selection.ReservationID || row.State != admission.Reserved || row.Template != "" || !row.FixedCommand || row.TemplateRevision != "sha256:1111111111111111111111111111111111111111111111111111111111111111" {
 		t.Fatalf("wrong fixed-command receipt identity: %s", out)
+	}
+	if row.Repository != "owner/repo" || len(row.PoolKeys) != 1 || row.PoolKeys[0] != "pool-a" || row.Limits.Total == nil || *row.Limits.Total != 2 || row.Limits.PerRepository == nil || *row.Limits.PerRepository != 2 || row.Limits.PerPool == nil || *row.Limits.PerPool != 2 || row.Limits.PerCheckout == nil || *row.Limits.PerCheckout != 1 || row.TemplateLimit != nil {
+		t.Fatalf("fixed-command receipt scope and limits: %s", out)
 	}
 	if governed {
 		if !row.Governed || row.PolicyRevision != revision {

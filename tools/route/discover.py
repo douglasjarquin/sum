@@ -10,7 +10,6 @@ from decimal import Decimal, DecimalException
 from pathlib import Path
 import re
 import selectors
-import signal
 import stat
 import subprocess
 import sys
@@ -565,16 +564,11 @@ def emit_result(result, mutation_uncertain=False, deadline=None, timeout_fallbac
     write_stdout_frame(output)
     return True
 
-def kill_process_group(process):
+def kill_process(process):
     try:
-        os.killpg(process.pid, signal.SIGKILL)
+        process.kill()
     except ProcessLookupError:
-        return
-    except PermissionError:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
+        pass
 
 
 def run_bounded(command, timeout_ms, deadline=None):
@@ -597,7 +591,6 @@ def run_bounded(command, timeout_ms, deadline=None):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
         )
     except (OSError, ValueError) as error:
         return {
@@ -624,12 +617,12 @@ def run_bounded(command, timeout_ms, deadline=None):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
-                kill_process_group(process)
+                kill_process(process)
                 break
             events = selector.select(remaining)
             if not events:
                 timed_out = True
-                kill_process_group(process)
+                kill_process(process)
                 break
             for key, _mask in events:
                 stream = key.data
@@ -654,7 +647,7 @@ def run_bounded(command, timeout_ms, deadline=None):
                     except KeyError:
                         pass
             if output_limited:
-                kill_process_group(process)
+                kill_process(process)
                 break
 
         if not timed_out and not output_limited:
@@ -663,7 +656,7 @@ def run_bounded(command, timeout_ms, deadline=None):
                 process.wait(timeout=max(remaining, 0))
             except subprocess.TimeoutExpired:
                 timed_out = True
-                kill_process_group(process)
+                kill_process(process)
         if timed_out or output_limited:
             process.wait()
     finally:

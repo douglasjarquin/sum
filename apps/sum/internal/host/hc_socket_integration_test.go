@@ -18,8 +18,9 @@ import (
 )
 
 type socketHCCore struct {
-	socket string
-	coreID string
+	socket  string
+	coreID  string
+	address string
 
 	mu                sync.Mutex
 	runParams         map[string]any
@@ -28,11 +29,20 @@ type socketHCCore struct {
 	helloCount        int
 	foreignAfterHello int
 	foreignID         string
+	state             string
+	status            string
+	screen            string
+	clearOnKeys       bool
+	methodCounts      map[string]int
+	methodParams      map[string]map[string]any
 }
 
 func startSocketHCCore(t *testing.T, dir string) *socketHCCore {
 	t.Helper()
-	fixture := &socketHCCore{socket: filepath.Join(dir, "core.sock"), coreID: "socket-core"}
+	fixture := &socketHCCore{
+		socket: filepath.Join(dir, "core.sock"), coreID: "socket-core", address: "t1", state: "live", status: "idle",
+		methodCounts: map[string]int{}, methodParams: map[string]map[string]any{},
+	}
 	listener, err := net.Listen("unix", fixture.socket)
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +58,22 @@ func startSocketHCCore(t *testing.T, dir string) *socketHCCore {
 		}
 	}()
 	return fixture
+}
+
+func copySocketParams(params map[string]any) map[string]any {
+	if params == nil {
+		return nil
+	}
+	copied := map[string]any{}
+	for key, value := range params {
+		copied[key] = value
+	}
+	return copied
+}
+
+func (f *socketHCCore) recordSocketMethod(method string, params map[string]any) {
+	f.methodCounts[method]++
+	f.methodParams[method] = copySocketParams(params)
 }
 
 func (f *socketHCCore) serve(conn net.Conn) {
@@ -72,7 +98,7 @@ func (f *socketHCCore) serve(conn net.Conn) {
 				coreID = f.foreignID
 			}
 			f.mu.Unlock()
-			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23", "core": map[string]any{"id": coreID}, "methods": []string{"terminal.run", "terminal.get"}, "framed": false, "features": []string{}}})
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23", "core": map[string]any{"id": coreID}, "methods": []string{"terminal.run", "terminal.get", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt"}, "framed": false, "features": []string{}}})
 		case "terminal.run":
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
@@ -81,40 +107,108 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			}
 			f.mu.Lock()
 			f.runCount++
-			f.runParams = params
+			f.runParams = copySocketParams(params)
+			f.recordSocketMethod(req.Method, params)
+			result := f.terminalLocked(params)
 			f.mu.Unlock()
-			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": socketTerminal(params)})
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		case "terminal.get":
-			var params struct {
-				Terminal string `json:"terminal"`
-			}
-			if json.Unmarshal(req.Params, &params) != nil || params.Terminal != "t1" {
-				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "not_found"}})
+			var params map[string]any
+			if json.Unmarshal(req.Params, &params) != nil {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
 				continue
 			}
 			f.mu.Lock()
 			f.getCount++
-			run := f.runParams
+			f.recordSocketMethod(req.Method, params)
+			run := copySocketParams(f.runParams)
+			var result map[string]any
+			if run != nil && params["terminal"] == f.address {
+				result = f.terminalLocked(run)
+			}
 			f.mu.Unlock()
-			if run == nil {
+			if result == nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "not_found"}})
 				continue
 			}
-			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": socketTerminal(run)})
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		case "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt":
+			var params map[string]any
+			if json.Unmarshal(req.Params, &params) != nil {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
+				continue
+			}
+			f.mu.Lock()
+			f.recordSocketMethod(req.Method, params)
+			missing := f.runParams == nil || params["terminal"] != f.address
+			var result map[string]any
+			if !missing {
+				switch req.Method {
+				case "terminal.read":
+					result = map[string]any{"text": f.screen, "complete": true, "how": "screen"}
+				case "terminal.send":
+					result = map[string]any{"turn": 1, "started": true, "status": f.status}
+				case "terminal.keys":
+					if f.clearOnKeys {
+						f.screen = ""
+						f.status = "idle"
+					}
+					result = map[string]any{"turn": 1, "status": f.status}
+				case "terminal.interrupt":
+					result = map[string]any{"outcome": "stopped", "key": "esc"}
+				}
+			}
+			f.mu.Unlock()
+			if missing {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "not_found"}})
+				continue
+			}
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		default:
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "unsupported"}})
 		}
 	}
 }
 
-func socketTerminal(params map[string]any) map[string]any {
+func (f *socketHCCore) terminalLocked(params map[string]any) map[string]any {
 	name, _ := params["name"].(string)
 	cwd, _ := params["cwd"].(string)
 	labels, _ := params["labels"].(map[string]any)
-	return map[string]any{
-		"address": "t1", "name": name, "argv": []string{"grok"}, "cwd": cwd, "state": "live", "created_ms": 1,
-		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "template": "pin", "turn": 0, "notify": false,
+	state := f.state
+	if state == "" {
+		state = "live"
 	}
+	status := f.status
+	return map[string]any{
+		"address": f.address, "name": name, "argv": []string{"grok"}, "cwd": cwd, "state": state, "created_ms": 1,
+		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "template": "pin", "turn": 0, "notify": false,
+		"status": map[string]any{"state": status},
+	}
+}
+
+func (f *socketHCCore) seedTerminal(params map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runParams = copySocketParams(params)
+}
+
+func (f *socketHCCore) setTerminalState(state, status string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.state = state
+	f.status = status
+}
+
+func (f *socketHCCore) setScreen(screen string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.screen = screen
+}
+
+func (f *socketHCCore) methodCount(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.methodCounts[method]
 }
 
 func (f *socketHCCore) counts() (int, int, map[string]any) {

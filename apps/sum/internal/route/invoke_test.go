@@ -172,3 +172,37 @@ raise SystemExit(int((checkout / "tools" / "route" / "exit.txt").read_text()))
 	}
 	return checkout
 }
+
+func TestInvocationTimeoutKillsHelperProcessGroup(t *testing.T) {
+	checkout := t.TempDir()
+	script := filepath.Join(checkout, "tools", "route", "discover.py")
+	if err := os.MkdirAll(filepath.Dir(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	started := filepath.Join(checkout, "child-started")
+	alive := filepath.Join(checkout, "child-alive")
+	startedQuoted, _ := json.Marshal(started)
+	aliveQuoted, _ := json.Marshal(alive)
+	child := "import time; open(" + string(startedQuoted) + ", 'w').write('started'); time.sleep(0.7); open(" + string(aliveQuoted) + ", 'w').write('alive')"
+	childQuoted, _ := json.Marshal(child)
+	body := "import subprocess, sys, time\n" +
+		"subprocess.Popen([sys.executable, '-c', " + string(childQuoted) + "])\n" +
+		"time.sleep(30)\n"
+	if err := os.WriteFile(script, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (DiscoverInvoker{Root: checkout}).Invoke(context.Background(), checkout, checkout, 400*time.Millisecond, []string{"reserve"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "timed-out" {
+		t.Fatalf("helper invocation state: %+v", got)
+	}
+	if _, err = os.Stat(started); err != nil {
+		t.Fatalf("helper child did not start: %v", err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if _, err = os.Stat(alive); !os.IsNotExist(err) {
+		t.Fatalf("helper child survived the invocation timeout")
+	}
+}
