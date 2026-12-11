@@ -326,6 +326,23 @@ func recognizedStatus(value string) string {
 	}
 }
 
+func ParseInterrupt(body string) (bool, error) {
+	var payload struct {
+		Outcome string `json:"outcome"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil {
+		return false, errors.New("hc interrupt observation is not usable")
+	}
+	switch payload.Outcome {
+	case "stopped", "exited":
+		return true, nil
+	case "still_working", "unknown":
+		return false, nil
+	default:
+		return false, errors.New("hc interrupt observation is not usable")
+	}
+}
+
 // Failure keeps HC's structured error when a command is refused.
 func Failure(stdout, stderr, fallback string) error {
 	if message := errorMessage(stdout); message != "" {

@@ -89,3 +89,22 @@ func contains(args []string, want string) bool {
 	}
 	return false
 }
+
+func TestInterruptRequiresObservedStopEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		body      string
+		confirmed bool
+		wantErr   bool
+	}{
+		{`{"key":"ctrl+c","outcome":"stopped"}`, true, false},
+		{`{"key":"ctrl+c","outcome":"exited"}`, true, false},
+		{`{"key":"ctrl+c","outcome":"still_working"}`, false, false},
+		{`{"key":"ctrl+c","outcome":"unknown"}`, false, false},
+		{`{"key":"ctrl+c"}`, false, true},
+	} {
+		confirmed, err := ParseInterrupt(tc.body)
+		if confirmed != tc.confirmed || (err != nil) != tc.wantErr {
+			t.Fatalf("ParseInterrupt(%s)=%v,%v", tc.body, confirmed, err)
+		}
+	}
+}

@@ -47,6 +47,7 @@ func DialVerified(ctx context.Context, socket string, expected CoreIdentity) (*V
 	var hello struct {
 		Generation int    `json:"generation"`
 		Version    string `json:"version"`
+		Framed     bool   `json:"framed"`
 		Core       struct {
 			ID string `json:"id"`
 		} `json:"core"`
@@ -64,7 +65,7 @@ func DialVerified(ctx context.Context, socket string, expected CoreIdentity) (*V
 		patch, e3 := strconv.Atoi(parts[2])
 		versionOK = e1 == nil && e2 == nil && e3 == nil && major >= 0 && minor >= 0 && patch >= 0 && (major > 0 || minor > 1 || (minor == 1 && patch >= 14))
 	}
-	if !versionOK || hello.Generation != 1 || hello.Core.ID == "" || (expected.ID != "" && (expected.ID != hello.Core.ID || expected.Generation != hello.Generation)) || (expected.ID == "" && expected.Generation != 0) {
+	if hello.Framed || !versionOK || hello.Generation != 1 || hello.Core.ID == "" || (expected.ID != "" && (expected.ID != hello.Core.ID || expected.Generation != hello.Generation)) || (expected.ID == "" && expected.Generation != 0) {
 		v.Close()
 		return nil, errors.New("HC core identity or generation mismatch")
 	}

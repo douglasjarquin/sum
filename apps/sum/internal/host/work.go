@@ -278,7 +278,7 @@ func (r realLauncher) Interrupt(ctx context.Context, address string) (bool, erro
 	if exit != 0 {
 		return false, hcclient.Failure(stdout, stderr, "interrupt was not accepted")
 	}
-	return true, nil
+	return hcclient.ParseInterrupt(stdout)
 }
 
 func (h *Host) taskNow() int64 {

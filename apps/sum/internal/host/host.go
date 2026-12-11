@@ -152,6 +152,7 @@ func Open(dir string) (*Host, error) {
 	host.SetHelper(os.Getenv("SUM_HELPER_CHECKOUT"), os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"))
 	host.SetJudgmentGrants(os.Getenv("SUM_JUDGMENT_GRANTS"))
 	host.SetAccountEvidence(os.Getenv("SUM_ACCOUNT_EVIDENCE"))
+	host.launchAuthority = productionLaunchAuthority{host: host}
 	return host, nil
 }
 

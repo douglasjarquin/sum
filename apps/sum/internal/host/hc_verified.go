@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -23,6 +24,233 @@ type launchAuthority struct {
 
 type launchAuthorityVerifier interface {
 	VerifyLaunch(context.Context, store.WorkTask, hcclient.CoreIdentity) (launchAuthority, error)
+}
+
+type productionLaunchAuthority struct {
+	host *Host
+}
+
+func (v productionLaunchAuthority) VerifyLaunch(ctx context.Context, task store.WorkTask, core hcclient.CoreIdentity) (launchAuthority, error) {
+	if core.ID == "" || core.Generation != 1 {
+		return launchAuthority{}, errors.New("launch authority has no verified HC core identity")
+	}
+	socket, err := localHCSocket()
+	if err != nil {
+		return launchAuthority{}, err
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	conn, err := hcclient.DialVerified(verifyCtx, socket, core)
+	cancel()
+	if err != nil {
+		return launchAuthority{}, err
+	}
+	identity := conn.Identity()
+	_ = conn.Close()
+	if identity != core {
+		return launchAuthority{}, errors.New("launch authority HC core identity changed")
+	}
+	machine, err := localMachineIdentity()
+	if err != nil {
+		return launchAuthority{}, err
+	}
+	selected, err := selectedMachineIdentity(task.Selection)
+	if err != nil {
+		return launchAuthority{}, err
+	}
+	if selected != "" && selected != machine {
+		return launchAuthority{}, errors.New("selected machine does not match the local launch machine")
+	}
+	account, err := v.accountAuthority(task)
+	if err != nil {
+		return launchAuthority{}, err
+	}
+	if err = ctx.Err(); err != nil {
+		return launchAuthority{}, err
+	}
+	return launchAuthority{Core: core, Host: machine, Account: account}, nil
+}
+
+func localMachineIdentity() (string, error) {
+	name, err := os.Hostname()
+	if err != nil {
+		return "", err
+	}
+	if !validMachineIdentity(name) {
+		return "", errors.New("local machine identity is unavailable")
+	}
+	return name, nil
+}
+
+func validMachineIdentity(name string) bool {
+	return name != "" && strings.TrimSpace(name) == name && !strings.ContainsAny(name, "/\x00\r\n") && strings.IndexFunc(name, func(r rune) bool { return r < 32 || r == 127 }) < 0
+}
+
+func selectedMachineIdentity(selection *store.Selection) (string, error) {
+	if selection == nil {
+		return "", nil
+	}
+	var values []string
+	add := func(value string) error {
+		if value == "" {
+			return errors.New("selected machine identity is empty")
+		}
+		if !validMachineIdentity(value) {
+			return errors.New("selected machine is not a local machine identity")
+		}
+		for _, existing := range values {
+			if existing == value {
+				return nil
+			}
+		}
+		values = append(values, value)
+		return nil
+	}
+	if len(selection.Launch) > 0 && string(selection.Launch) != "{}" && string(selection.Launch) != "null" {
+		var launch map[string]json.RawMessage
+		if json.Unmarshal(selection.Launch, &launch) != nil {
+			return "", errors.New("selected machine evidence is unreadable")
+		}
+		if raw, ok := launch["host"]; ok {
+			var host string
+			if json.Unmarshal(raw, &host) != nil {
+				return "", errors.New("selected machine evidence is unreadable")
+			}
+			if err := add(host); err != nil {
+				return "", err
+			}
+		}
+	}
+	if selection.AdmissionAttempt != "" {
+		var attempt map[string]string
+		if json.Unmarshal([]byte(selection.AdmissionAttempt), &attempt) != nil {
+			return "", errors.New("selected machine evidence is unreadable")
+		}
+		for _, key := range []string{"host", "machine"} {
+			if value, ok := attempt[key]; ok {
+				if err := add(value); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	if len(values) > 1 {
+		return "", errors.New("selected machine evidence is inconsistent")
+	}
+	if len(values) == 0 {
+		return "", nil
+	}
+	return values[0], nil
+}
+
+func (v productionLaunchAuthority) accountAuthority(task store.WorkTask) (string, error) {
+	configured := uniqueStrings(v.host.accountEvidence)
+	if len(configured) == 0 {
+		return "", errors.New("account authority evidence is unavailable")
+	}
+	grantAccount, err := grantAccountAuthority(task)
+	if err != nil {
+		return "", err
+	}
+	if grantAccount != "" {
+		if stringAllowed(configured, grantAccount) {
+			return grantAccount, nil
+		}
+		return "", errors.New("task account is not configured as launch authority")
+	}
+	selected, err := selectedAccountEvidence(task.Selection)
+	if err != nil {
+		return "", err
+	}
+	if len(selected) > 1 {
+		return "", errors.New("task account evidence is ambiguous")
+	}
+	if len(selected) == 1 {
+		if stringAllowed(configured, selected[0]) {
+			return selected[0], nil
+		}
+		return "", errors.New("task account is not configured as launch authority")
+	}
+	if len(configured) == 1 {
+		return configured[0], nil
+	}
+	return "", errors.New("task account evidence is ambiguous")
+}
+
+func uniqueStrings(values []string) []string {
+	var result []string
+	for _, value := range values {
+		if value == "" || stringAllowed(result, value) {
+			continue
+		}
+		result = append(result, value)
+	}
+	return result
+}
+
+func stringAllowed(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func selectedAccountEvidence(selection *store.Selection) ([]string, error) {
+	if selection == nil || selection.AdmissionAttempt == "" {
+		return nil, nil
+	}
+	var attempt map[string]json.RawMessage
+	if json.Unmarshal([]byte(selection.AdmissionAttempt), &attempt) != nil {
+		return nil, errors.New("selected account evidence is unreadable")
+	}
+	raw, ok := attempt["account"]
+	if !ok {
+		return nil, nil
+	}
+	var encoded string
+	if json.Unmarshal(raw, &encoded) != nil {
+		return nil, errors.New("selected account evidence is unreadable")
+	}
+	var values []string
+	for _, item := range strings.Split(encoded, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			return nil, errors.New("selected account evidence is empty")
+		}
+		if !stringAllowed(values, item) {
+			values = append(values, item)
+		}
+	}
+	return values, nil
+}
+
+func grantAccountAuthority(task store.WorkTask) (string, error) {
+	selection := task.Selection
+	if selection == nil || !namedGrant(selection.Grant) {
+		return "", nil
+	}
+	if selection.PolicyPath == "" {
+		return "", errors.New("selected account authority is unreadable")
+	}
+	body, err := readBoundedPolicy(selection.PolicyPath)
+	if err != nil {
+		return "", errors.New("selected account authority is unreadable")
+	}
+	var policy struct {
+		Grants map[string]struct {
+			TaskID  string `json:"task_id"`
+			Account string `json:"account_context"`
+		} `json:"task_grants"`
+	}
+	if json.Unmarshal(body, &policy) != nil {
+		return "", errors.New("selected account authority is unreadable")
+	}
+	grant, ok := policy.Grants[selection.Grant]
+	if !ok || grant.TaskID != taskKey(task) {
+		return "", errors.New("selected account authority does not match the task")
+	}
+	return grant.Account, nil
 }
 
 func (r realLauncher) core(ctx context.Context, expected hcclient.CoreIdentity) (*hcclient.VerifiedConn, error) {

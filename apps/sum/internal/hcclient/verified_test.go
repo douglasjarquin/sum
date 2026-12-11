@@ -112,3 +112,40 @@ func TestVerifiedConnectionRejectsWrongCoreAndDoesNotReplayDisconnect(t *testing
 		})
 	}
 }
+
+func TestVerifiedConnectionRejectsFramedDowngrade(t *testing.T) {
+	dir, err := os.MkdirTemp("", "hct-framed-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "hc.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		dec := json.NewDecoder(conn)
+		enc := json.NewEncoder(conn)
+		var hello struct {
+			ID int `json:"id"`
+		}
+		if dec.Decode(&hello) != nil {
+			return
+		}
+		_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": hello.ID, "result": map[string]any{"generation": 1, "version": "0.1.23", "framed": true, "methods": []string{"terminal.get", "terminal.run"}, "core": map[string]any{"id": "core-1"}}})
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := DialVerified(ctx, socket, CoreIdentity{ID: "core-1", Generation: 1})
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("framed connection was accepted for line-protocol operations")
+	}
+}

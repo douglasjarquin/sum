@@ -40,7 +40,13 @@ A completed continuation can allow later work; canceling it does not resolve the
 
 `sum tui` also accepts task commands such as `/board`, `/task-add`, `/task-start`, `/task-select`, `/task-admit`, `/task-launch`, `/task-observe`, `/task-send`, `/task-read`, `/task-reconcile`, `/task-attach`, and `/task-cancel`.
 Selection and admission call the checkout-scoped route helper when it is qualified. A reserve keeps that helper's policy and template revisions and refuses a selection that has neither.
-A missing helper stays absent. Manual or pinned fallback requires settled custody, confirmed isolation, and current launch authority; real HC dispatch currently refuses when independent machine and account authority is unavailable.
+A missing helper stays absent.
+Manual or pinned fallback requires settled custody, confirmed isolation, and current launch authority.
+Production HC launch authority is local and fail-closed: the app verifies a fresh generation-1 identity handshake with the configured local HC socket, requires any selected host or machine evidence to match the local `os.Hostname` value, and binds a non-secret account name from `SUM_ACCOUNT_EVIDENCE`.
+A named launch grant supplies its account context.
+Otherwise exactly one configured account may stand in when the task carries no selected account, while multiple configured accounts require explicit task account evidence.
+The account must appear exactly in `SUM_ACCOUNT_EVIDENCE`; empty, ambiguous, mismatched, unreadable, remote, stale, or foreign authority refuses launch before `terminal.run`, and authority is rechecked before dispatch and before writer publication.
+`SUM_ACCOUNT_EVIDENCE` never contains credentials, and the verifier does not infer an account from a provider or fabricate a default.
 The app does not run Cargo or load a Rust library to build or start.
 Those commands keep lifecycle, activity, start policy, dependencies, holds, decisions and closure separate, and the board groups are derived from those facts.
 A worker turn report does not close a task.

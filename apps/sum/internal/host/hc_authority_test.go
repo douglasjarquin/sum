@@ -52,6 +52,7 @@ func TestApprovedLaunchRefusesUnboundMachineAndAccount(t *testing.T) {
 	}
 	defer h.Close()
 	h.SetHelper(filepath.Join(dir, "missing-helper"), "", "")
+	h.launchAuthority = nil
 	ctx := context.Background()
 	const now int64 = 1700000000000
 	task, err := h.store.CreateTask(ctx, "work", "create", "Authority unavailable", "on-request", now)
