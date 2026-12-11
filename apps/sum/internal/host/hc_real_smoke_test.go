@@ -243,7 +243,7 @@ func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := filepath.Join(fixture.root, "grok")
-	if err = os.WriteFile(worker, []byte("#!/bin/sh\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
+	if err = os.WriteFile(worker, []byte("#!/bin/sh\nprintf 'sum-restart-read-marker\\n'\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	argv := []string{worker}
@@ -263,6 +263,20 @@ func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
 	}
 	if !initial.Live || initial.Finished || initial.CoreID != fixture.coreID || initial.CoreGeneration != 1 {
 		t.Fatalf("initial restart probe readback: %+v", initial)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_, liveScreen, readErr := h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+		if readErr != nil {
+			t.Fatalf("real HC live read before restart: %v", readErr)
+		}
+		if strings.Contains(liveScreen, "sum-restart-read-marker") {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("real HC live screen did not contain the restart marker: %q", liveScreen)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	runHC := func(args ...string) (string, string, error) {
 		cmdCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -322,6 +336,27 @@ func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
 			t.Fatalf("restart argv readback: %+v", restarted.Argv)
 		}
 	}
+	_, finishedScreen, err := h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+	if err != nil {
+		t.Fatalf("real HC finished-terminal read after restart: %v", err)
+	}
+	if !strings.Contains(finishedScreen, "sum-restart-read-marker") {
+		t.Fatalf("real HC finished-terminal read lost the worker output: %q", finishedScreen)
+	}
+	foreignDir := filepath.Join(fixture.root, "foreign-core")
+	if err = os.Mkdir(foreignDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	foreign := startSocketHCCore(t, foreignDir)
+	configureSocketCore(foreign, "foreign-core", address)
+	t.Setenv("HC_SOCKET", foreign.socket)
+	if _, _, err = h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now); err == nil {
+		t.Fatal("finished-terminal read reached a foreign core")
+	}
+	if foreign.methodCount("terminal.get") != 0 || foreign.methodCount("terminal.read") != 0 {
+		t.Fatalf("foreign core received terminal traffic get=%d read=%d", foreign.methodCount("terminal.get"), foreign.methodCount("terminal.read"))
+	}
+	t.Setenv("HC_SOCKET", fixture.socket)
 	if _, err = h.sendWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Text: "must-not-send"}, now); err == nil {
 		t.Fatal("mutation to the finished terminal after restart was accepted")
 	}

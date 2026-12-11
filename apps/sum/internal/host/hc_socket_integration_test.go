@@ -35,6 +35,10 @@ type socketHCCore struct {
 	observedArgv      []string
 	workspaceOverride *string
 	templateOverride  *string
+	templateOmit      bool
+	templateNull      bool
+	hangGet           bool
+	delayGet          chan struct{}
 	clearOnKeys       bool
 	sendFailures      int
 	methodCounts      map[string]int
@@ -117,6 +121,18 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.mu.Unlock()
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		case "terminal.get":
+			f.mu.Lock()
+			hang := f.hangGet
+			f.mu.Unlock()
+			if hang {
+				var discard map[string]any
+				if json.Unmarshal(req.Params, &discard) == nil {
+					f.mu.Lock()
+					f.recordSocketMethod(req.Method, discard)
+					f.mu.Unlock()
+				}
+				select {}
+			}
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
@@ -191,9 +207,12 @@ func (f *socketHCCore) terminalLocked(params map[string]any) map[string]any {
 		cwd = *f.workspaceOverride
 	}
 	labels, _ := params["labels"].(map[string]any)
-	template := "pin"
+	template := any("pin")
 	if f.templateOverride != nil {
 		template = *f.templateOverride
+	}
+	if f.templateNull {
+		template = nil
 	}
 	argv := f.observedArgv
 	if argv == nil {
@@ -204,11 +223,15 @@ func (f *socketHCCore) terminalLocked(params map[string]any) map[string]any {
 		state = "live"
 	}
 	status := f.status
-	return map[string]any{
+	result := map[string]any{
 		"address": f.address, "name": name, "argv": argv, "cwd": cwd, "state": state, "created_ms": 1,
-		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "template": template, "turn": 0, "notify": false,
+		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "turn": 0, "notify": false,
 		"status": map[string]any{"state": status},
 	}
+	if !f.templateOmit {
+		result["template"] = template
+	}
+	return result
 }
 
 func (f *socketHCCore) seedTerminal(params map[string]any) {

@@ -74,14 +74,20 @@ class InstructionPackageTest(unittest.TestCase):
             body = (ROOT / "mise-tasks" / script).read_text()
             for phrase in ("judge:install", "route:install"):
                 self.assertNotIn(phrase, body, (script, phrase))
-            conditional = 'if cargo --version >/dev/null 2>&1; then\n  cargo_available=1\n  mise run route:build >/dev/null\n  mise run judge:build >/dev/null\nfi'
+            conditional = 'if cargo --version >/dev/null 2>&1; then\n  cargo_available=1\n  env -u CARGO_TARGET_DIR mise run route:build >/dev/null\n  env -u CARGO_TARGET_DIR mise run judge:build >/dev/null'
             self.assertIn(conditional, body, script)
-            self.assertLess(body.index("mise run route:build"), body.index("mise run app:check"), script)
-            self.assertLess(body.index("mise run judge:build"), body.index("mise run app:check"), script)
+            self.assertIn('route_artifact="tools/route/target/release/sum-route"', body, script)
+            self.assertIn('judge_artifact="tools/judge/target/release/sum-judge"', body, script)
+            self.assertIn('if [ ! -x "$route_artifact" ] || [ ! -x "$judge_artifact" ]; then', body, script)
+            self.assertLess(body.index("env -u CARGO_TARGET_DIR mise run route:build"), body.index("mise run app:check"), script)
+            self.assertLess(body.index("env -u CARGO_TARGET_DIR mise run judge:build"), body.index("mise run app:check"), script)
             self.assertIn("record_lane hc executed", body, script)
             self.assertIn("record_lane hc skipped", body, script)
             self.assertIn("record_lane cargo+hc executed", body, script)
             self.assertIn("record_lane cargo+hc skipped", body, script)
+        app_check = (ROOT / "mise-tasks/app/check").read_text()
+        self.assertIn("go test -count=1 ./...", app_check)
+        self.assertNotIn("go test ./...", app_check)
         feature_rows = (ROOT / "docs/features/optional-app.md").read_text().splitlines()
         rows = {line.split("`", 2)[1]: line for line in feature_rows if line.startswith("| `app.")}
         self.assertIn("automated when hc is available:", rows["app.hc-production-smoke"])

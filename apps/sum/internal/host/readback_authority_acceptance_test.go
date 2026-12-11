@@ -147,6 +147,12 @@ func TestReadbackAuthorityRefusesMissingOrDifferentObservations(t *testing.T) {
 		{name: "account differs", mutate: func(f *readbackAuthorityFixture) {
 			f.host.launchAuthority = staticLaunchAuthority{account: "other-account"}
 		}},
+		{name: "template missing", mutate: func(f *readbackAuthorityFixture) { f.core.templateOmit = true }},
+		{name: "template null", mutate: func(f *readbackAuthorityFixture) { f.core.templateNull = true }},
+		{name: "template empty", mutate: func(f *readbackAuthorityFixture) {
+			emptyTemplate := ""
+			f.core.templateOverride = &emptyTemplate
+		}},
 		{name: "template differs", mutate: func(f *readbackAuthorityFixture) {
 			other := "other-template"
 			f.core.templateOverride = &other

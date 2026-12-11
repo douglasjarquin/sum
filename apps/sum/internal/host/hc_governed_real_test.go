@@ -44,8 +44,21 @@ func TestRealHCGovernedDispatchReadbackCommitAndSettlementSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	worker := filepath.Join(binDir, "grok")
+	if err = os.WriteFile(worker, []byte("#!/bin/sh\nprintf '\\033]7501;state=idle\\007'\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	templateDir := filepath.Join(fixture.root, "config", "herdr-core", "templates")
+	if err = os.MkdirAll(templateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	templateScalar := worker + " --template-probe"
+	templateBody := "---\nname: pin\ndescription: isolated real HC template fixture\ncommand: " + templateScalar + "\nsubmit: enter\n---\nReal HC template body.\n"
+	if err = os.WriteFile(filepath.Join(templateDir, "pin.md"), []byte(templateBody), 0600); err != nil {
+		t.Fatal(err)
+	}
 	policy := filepath.Join(dir, "governed-policy.json")
-	body := []byte(`{"version":1,"templates":{"pin":{"max_concurrent":1,"approved":{"executable":"/bin/true","permission":"inherited","launch_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}},"roles":{}}`)
+	body := []byte(`{"version":1,"templates":{"pin":{"max_concurrent":1,"approved":{"executable":"` + worker + `","permission":"inherited","launch_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}},"roles":{}}`)
 	if err = os.WriteFile(policy, body, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -66,11 +79,7 @@ func TestRealHCGovernedDispatchReadbackCommitAndSettlementSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	worker := filepath.Join(binDir, "pin")
-	if err = os.WriteFile(worker, []byte("#!/bin/sh\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	argv := []string{"pin"}
+	argv := []string{worker, "--template-probe"}
 	machine, err := localMachineIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -131,13 +140,11 @@ func TestRealHCGovernedDispatchReadbackCommitAndSettlementSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if observed.CoreID != fixture.coreID || observed.CoreGeneration != 1 || observed.Address != address || observed.Name != intent.Name || observed.TaskID != task.ID || observed.Attempt != intent.Ordinal || !observed.Live || observed.Finished || observed.Workspace != canonicalCheckout || len(observed.Argv) != len(argv) {
+	if observed.CoreID != fixture.coreID || observed.CoreGeneration != 1 || observed.Address != address || observed.Name != intent.Name || observed.TaskID != task.ID || observed.Attempt != intent.Ordinal || !observed.Live || observed.Finished || observed.Workspace != canonicalCheckout || observed.Template != "pin" {
 		t.Fatalf("real HC governed verified readback: %+v", observed)
 	}
-	for i := range argv {
-		if observed.Argv[i] != argv[i] {
-			t.Fatalf("real HC governed argv readback: %+v", observed.Argv)
-		}
+	if !argvReadbackMatches(argv, observed.Argv, true, templateScalar) {
+		t.Fatalf("real HC governed template argv readback: expected %+v observed %+v scalar %q", argv, observed.Argv, templateScalar)
 	}
 	h.settleLaunchReservation(ctx, req, task, &intent, "finished")
 	owner, err := h.store.SelectionByReservation(ctx, task.ID, receiptID)

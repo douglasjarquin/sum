@@ -34,7 +34,7 @@ func (v productionLaunchAuthority) VerifyLaunch(ctx context.Context, task store.
 	if core.ID == "" || core.Generation != 1 {
 		return launchAuthority{}, errors.New("launch authority has no verified HC core identity")
 	}
-	socket, err := localHCSocket()
+	socket, err := canonicalHCSocket()
 	if err != nil {
 		return launchAuthority{}, err
 	}
@@ -257,11 +257,36 @@ func grantAccountAuthority(task store.WorkTask) (string, error) {
 }
 
 func (r realLauncher) core(ctx context.Context, expected hcclient.CoreIdentity) (*hcclient.VerifiedConn, error) {
-	socket, err := localHCSocket()
+	socket, err := canonicalHCSocket()
 	if err != nil {
 		return nil, err
 	}
 	return hcclient.DialVerified(ctx, socket, expected)
+}
+
+func canonicalHCSocket() (string, error) {
+	socket, err := localHCSocket()
+	if err != nil {
+		return "", err
+	}
+	return canonicalSocketPath(socket)
+}
+
+func canonicalSocketPath(socket string) (string, error) {
+	if socket == "" {
+		return "", errors.New("HC socket is not bound")
+	}
+	absolute, err := filepath.Abs(socket)
+	if err != nil {
+		return "", err
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(absolute); resolveErr == nil {
+		return resolved, nil
+	}
+	if parent, parentErr := filepath.EvalSymlinks(filepath.Dir(absolute)); parentErr == nil {
+		return filepath.Join(parent, filepath.Base(absolute)), nil
+	}
+	return absolute, nil
 }
 
 func localHCSocket() (string, error) {
@@ -376,6 +401,7 @@ func (r realLauncher) boundReadbackOn(conn *hcclient.VerifiedConn, intent store.
 	}
 	observed.CoreID = identity.ID
 	observed.CoreGeneration = identity.Generation
+	observed.Socket = conn.Socket()
 	return observed, nil
 }
 

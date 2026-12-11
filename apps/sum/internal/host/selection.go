@@ -2730,6 +2730,9 @@ func (h *Host) confirmedEvidence(ctx context.Context, task store.WorkTask, evide
 				return errors.New("reconcile evidence does not match HC")
 			}
 			scalar = probe.InspectedCommand
+			if scalar == "" {
+				scalar = namedTemplateScalar(attemptTemplate(owner))
+			}
 		}
 		expected := savedArgv(owner)
 		if len(expected) == 0 {
@@ -2749,7 +2752,7 @@ func (h *Host) confirmedEvidence(ctx context.Context, task store.WorkTask, evide
 		if intent.Account != "" && observed.Account != intent.Account {
 			return errors.New("reconcile evidence does not match HC")
 		}
-		if templateName != "" && observed.Template != templateName {
+		if templateName != "" && !templateReadbackMatches(templateName, observed.Template) {
 			return errors.New("reconcile evidence does not match HC")
 		}
 	case "settled", "failed":

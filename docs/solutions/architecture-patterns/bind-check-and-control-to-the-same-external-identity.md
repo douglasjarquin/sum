@@ -37,9 +37,12 @@ A short address is meaningful only inside one core, so a service environment tha
 
 The PR #441 repair performs a core-bound readback immediately before each post-launch mutation and before reporting a read.
 Mutation requires the original core id and generation, terminal address and generated name, task and attempt labels, live state, unfinished state, and current host and account authority.
-Read-only access uses the same durable core, address, name, and label binding, and a correctly bound finished terminal remains readable because HC supports reads on finished terminals.
+Read-only access uses the same durable core, address, name, and label binding, and a correctly bound finished terminal remains readable because isolated real HC 0.1.23 returned its preserved screen content after restart.
 The control operation then invokes `terminal.send`, `terminal.keys`, `terminal.interrupt`, or `terminal.read` over the same verified HC connection rather than resolving the address again through the CLI.
-Attach validates that same live binding and exports the verified socket so the interactive CLI cannot resolve a different core.
+Attach prevalidates that same live binding, bounds the readback, and returns only the canonical absolute socket used by the verified connection.
+The TUI refuses to start `hc attach` unless that socket is present and absolute, exports it for the attach process, and clears inherited terminal scope.
+That interactive handoff is best-effort rather than a verified transaction: HC 0.1.23 `hc attach` accepts only the terminal selector plus display options, so Sum cannot pass the expected core id, generation, terminal name, or labels into the separate attach process.
+Pinning the exact verified endpoint narrows endpoint selection, but it cannot close the time-of-check/time-of-use gap inside the external interactive CLI.
 
 The regression fixture uses two Unix-socket mock cores that reuse address `t3`.
 It proves that a foreign core, wrong task or attempt label, wrong generated name, or finished terminal receives no mutation, while the matching original core succeeds.
@@ -58,6 +61,7 @@ Performing the readback and control operation through the same verified connecti
 - Validate the object's durable identity immediately before the operation, and execute the operation through that same verified binding.
 - When two backends can reuse the same identifier, regression coverage needs both backends live with that identifier and must prove that the wrong one receives no mutation.
 - Extend the verified control wrapper when adding another HC control operation; do not add a bare-address CLI path beside it.
+- Treat an external interactive handoff as best-effort unless the handoff API can carry and enforce the same durable identity contract, and document that boundary instead of calling it verified.
 
 ## Related Issues
 

@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -298,7 +299,7 @@ func clearsBusy(command string) bool {
 }
 
 func attachCommand(address, socket string) *exec.Cmd {
-	if address == "" {
+	if address == "" || socket == "" || !filepath.IsAbs(socket) {
 		return nil
 	}
 	bin := os.Getenv("SUM_HC")

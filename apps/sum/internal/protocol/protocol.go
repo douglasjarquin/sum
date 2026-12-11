@@ -7,7 +7,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
-const Version = 1
+const Version = 2
 
 type Skill struct {
 	Source  store.SkillSource `json:"source"`

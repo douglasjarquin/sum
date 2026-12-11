@@ -11,6 +11,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
@@ -39,6 +40,40 @@ func TestAttachCommandPinsVerifiedSocketAndClearsInheritedHCScope(t *testing.T) 
 		if _, ok := env[key]; ok {
 			t.Fatalf("attach inherited %s: %+v", key, env)
 		}
+	}
+}
+
+func TestAttachCommandRefusesMissingEmptyAndRelativeSockets(t *testing.T) {
+	for _, socket := range []string{"", "relative.sock", "tmp/verified.sock"} {
+		if cmd := attachCommand("t3", socket); cmd != nil {
+			t.Fatalf("socket %q built attach argv %+v", socket, cmd.Args)
+		}
+	}
+	if cmd := attachCommand("t3", "/tmp/verified.sock"); cmd == nil {
+		t.Fatal("absolute verified socket did not build an attach command")
+	}
+}
+
+func TestAttachResponseWithoutVerifiedSocketSpawnsNoProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		socket string
+	}{
+		{name: "missing"},
+		{name: "empty", socket: ""},
+		{name: "relative", socket: "relative.sock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := model{}
+			next, cmd := m.Update(response{command: "attach-worker", value: protocol.Response{Attach: "t3", AttachSocket: tc.socket}})
+			if cmd != nil {
+				t.Fatalf("attach response socket %q spawned a process command", tc.socket)
+			}
+			updated := next.(model)
+			if !strings.Contains(updated.notice, "verified absolute HC socket") {
+				t.Fatalf("attach refusal notice %q", updated.notice)
+			}
+		})
 	}
 }
 

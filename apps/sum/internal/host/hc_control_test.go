@@ -346,8 +346,12 @@ func TestAttachWorkerReturnsVerifiedSocketAndRefusesUnverifiedTargets(t *testing
 			}
 			response := h.handleTask(protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})
 			if tc.wantSocket {
-				if response.Error != "" || response.Attach != "t3" || response.AttachSocket != core1.socket {
-					t.Fatalf("attach response: %+v socket %q", response, core1.socket)
+				wantSocket, socketErr := canonicalSocketPath(core1.socket)
+				if socketErr != nil {
+					t.Fatal(socketErr)
+				}
+				if response.Error != "" || response.Attach != "t3" || response.AttachSocket != wantSocket {
+					t.Fatalf("attach response: %+v socket %q", response, wantSocket)
 				}
 				return
 			}
@@ -358,6 +362,184 @@ func TestAttachWorkerReturnsVerifiedSocketAndRefusesUnverifiedTargets(t *testing
 				t.Fatalf("foreign core received terminal traffic get=%d read=%d", core2.methodCount("terminal.get"), core2.methodCount("terminal.read"))
 			}
 		})
+	}
+}
+
+func TestAttachWorkerReturnsCanonicalSocketForRelativeHCOverride(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-control-relative-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	coreDir := filepath.Join(dir, "core")
+	if err = os.Mkdir(coreDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	core := startSocketHCCore(t, coreDir)
+	configureSocketCore(core, "core-one", "t3")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(cwd, core.socket)
+	if err != nil || filepath.IsAbs(relative) {
+		t.Fatalf("relative socket fixture %q error %v", relative, err)
+	}
+	h := authorityTestHost(t, dir, relative, "work-account")
+	req, task := prepareAuthorityLaunch(t, h, dir, nil)
+	ctx := context.Background()
+	const now int64 = 1700000000000
+	task, err = h.launchWorker(ctx, req, now)
+	if err != nil {
+		t.Fatalf("launch for relative attach socket: %v", err)
+	}
+	response := h.handleTask(protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})
+	wantSocket, err := canonicalSocketPath(core.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Error != "" || response.Attach != "t3" || response.AttachSocket != wantSocket || !filepath.IsAbs(response.AttachSocket) {
+		t.Fatalf("relative socket attach response: %+v want %q", response, wantSocket)
+	}
+}
+
+func TestAttachWorkerKeepsTheVerifiedSocketWhenResolutionChanges(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-control-resolution-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	coreDir1 := filepath.Join(dir, "core-one")
+	coreDir2 := filepath.Join(dir, "core-two")
+	for _, path := range []string{coreDir1, coreDir2} {
+		if err = os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	core1 := startSocketHCCore(t, coreDir1)
+	core2 := startSocketHCCore(t, coreDir2)
+	configureSocketCore(core1, "core-one", "t3")
+	configureSocketCore(core2, "core-two", "t3")
+	h := authorityTestHost(t, dir, core1.socket, "work-account")
+	req, task := prepareAuthorityLaunch(t, h, dir, nil)
+	ctx := context.Background()
+	const now int64 = 1700000000000
+	task, err = h.launchWorker(ctx, req, now)
+	if err != nil {
+		t.Fatalf("launch for attach resolution change: %v", err)
+	}
+	core1.delayGet = make(chan struct{})
+	baseline := core1.methodCount("terminal.get")
+	type attachResult struct {
+		response protocol.Response
+	}
+	resultCh := make(chan attachResult, 1)
+	go func() {
+		resultCh <- attachResult{response: h.handleTask(protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})}
+	}()
+	for deadline := time.Now().Add(time.Second); core1.methodCount("terminal.get") == baseline; {
+		if !time.Now().Before(deadline) {
+			t.Fatal("attach did not start its delayed terminal.get")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Setenv("HC_SOCKET", core2.socket)
+	close(core1.delayGet)
+	var result attachResult
+	select {
+	case result = <-resultCh:
+	case <-time.After(time.Second):
+		t.Fatal("attach did not return after delayed readback")
+	}
+	wantSocket, err := canonicalSocketPath(core1.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.response.Error != "" || result.response.Attach != "t3" || result.response.AttachSocket != wantSocket {
+		t.Fatalf("resolution-change attach response: %+v want socket %q", result.response, wantSocket)
+	}
+	if core2.methodCount("terminal.get") != 0 || core2.methodCount("terminal.read") != 0 {
+		t.Fatalf("changed endpoint received terminal traffic get=%d read=%d", core2.methodCount("terminal.get"), core2.methodCount("terminal.read"))
+	}
+}
+
+func TestAttachWorkerReadbackTimeoutAndCloseCancellation(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-control-hung-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	coreDir := filepath.Join(dir, "core")
+	if err = os.Mkdir(coreDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	core := startSocketHCCore(t, coreDir)
+	configureSocketCore(core, "core-one", "t3")
+	h := authorityTestHost(t, dir, core.socket, "work-account")
+	h.attachReadbackTimeout = 50 * time.Millisecond
+	req, task := prepareAuthorityLaunch(t, h, dir, nil)
+	ctx := context.Background()
+	const now int64 = 1700000000000
+	task, err = h.launchWorker(ctx, req, now)
+	if err != nil {
+		t.Fatalf("launch for hung attach readback: %v", err)
+	}
+	core.mu.Lock()
+	core.hangGet = true
+	core.mu.Unlock()
+	started := time.Now()
+	response := h.handleTask(protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})
+	if response.Error == "" || response.Attach != "" || response.AttachSocket != "" {
+		t.Fatalf("hung attach response: %+v", response)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("hung attach readback did not time out promptly: %s", elapsed)
+	}
+	for deadline := time.Now().Add(time.Second); core.methodCount("terminal.get") == 0; {
+		if !time.Now().Before(deadline) {
+			t.Fatal("hung core did not receive the first terminal.get")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- h.Serve() }()
+	type callResult struct {
+		response protocol.Response
+		err      error
+	}
+	resultCh := make(chan callResult, 1)
+	go func() {
+		response, callErr := protocol.Call(context.Background(), filepath.Join(dir, "runtime", "host.sock"), protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})
+		resultCh <- callResult{response: response, err: callErr}
+	}()
+	for deadline := time.Now().Add(time.Second); core.methodCount("terminal.get") < 2; {
+		if !time.Now().Before(deadline) {
+			t.Fatal("hung core did not receive the shutdown terminal.get")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	closeStarted := time.Now()
+	if err = h.Close(); err != nil {
+		t.Fatalf("host close with hung attach readback: %v", err)
+	}
+	if elapsed := time.Since(closeStarted); elapsed > 2*time.Second {
+		t.Fatalf("host close wedged on hung attach readback: %s", elapsed)
+	}
+	select {
+	case serveErr := <-serveDone:
+		if serveErr != nil {
+			t.Fatalf("serve after close: %v", serveErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("host serve did not return after close")
+	}
+	select {
+	case result := <-resultCh:
+		if result.err == nil {
+			t.Fatalf("shutdown-canceled attach unexpectedly succeeded: %+v", result.response)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown-canceled attach client did not return")
 	}
 }
 

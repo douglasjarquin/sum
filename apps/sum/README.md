@@ -63,7 +63,9 @@ A launch intent is stored before HC is asked to start a worker, and an unresolve
 Before upgrading an existing installation, finish its known workers and reconcile their shared reservations while the previous version can still identify them.
 After upgrade, an unresolved worker without a trusted original core binding cannot qualify terminal evidence, including workers with older store-local names; the app keeps its writer and reservation unresolved.
 Do not clear a writer or reservation merely to bypass that hold; later observations cannot supply missing original identity.
-`/task-attach` runs `hc attach` only when that task has a claimed writer, exports the verified original HC socket for that attach process, and clears inherited terminal scope.
+`/task-attach` first revalidates the claimed writer on its original HC core and requires the canonical absolute socket used by that verified connection.
+It runs `hc attach` only with that socket exported and inherited terminal scope cleared; a missing, empty, or relative socket refuses the attach.
+The interactive HC handoff is still best-effort because `hc attach` cannot enforce the expected core id, generation, terminal name, or labels in the same operation.
 
 Without an engine sign-in the host can retain and display Thread state, but it does not generate assistant responses.
 The engine currently restores completed text turns from the same space, not incomplete turns or hidden provider history.

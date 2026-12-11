@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"path/filepath"
 )
 
 type Rejection struct{ Message string }
@@ -33,6 +34,9 @@ func Call(ctx context.Context, socket string, req Request) (Response, error) {
 	}
 	if result.Error != "" {
 		return result, &Rejection{Message: result.Error}
+	}
+	if req.Command == "attach-worker" && (result.Attach == "" || !filepath.IsAbs(result.AttachSocket)) {
+		return result, errors.New("host did not return a verified absolute HC attach socket")
 	}
 	return result, nil
 }

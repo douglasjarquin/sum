@@ -220,6 +220,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if cmd := attachCommand(msg.value.Attach, msg.value.AttachSocket); cmd != nil {
 				return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return response{err: err, command: "attached"} })
 			}
+			m.notice = "attach refused: host did not return a verified absolute HC socket"
 		}
 		if msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence {
 			if len(m.decisions) == 0 || len(msg.value.Snapshot.Decisions) == 0 || m.decisions[0].ID != msg.value.Snapshot.Decisions[0].ID || m.decisions[0].Revision != msg.value.Snapshot.Decisions[0].Revision {

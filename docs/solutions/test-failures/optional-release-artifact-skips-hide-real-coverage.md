@@ -39,6 +39,8 @@ The fixtures also omitted the production-shaped `--policy` reservation path, whi
 ## Solution
 
 Build the release resolver before `mise run app:check` whenever Cargo is available in `mise-tasks/test` and `mise-tasks/verify`.
+Those evidence builds ignore an inherited `CARGO_TARGET_DIR` and fail when the checkout-local release artifacts are absent, because the Go tests consume those exact paths rather than a redirected Cargo target.
+Force the application evidence lane uncached with `go test -count=1` so removal of an external artifact or HC prerequisite cannot inherit a cached pass.
 Keep the Cargo-free behavior conditional so ordinary native use still does not require Rust.
 Record each conditional lane for `sum-verify`, and mark the affected feature-map rows with the exact verifier-recognized driver `automated when <command> is available:`.
 Move tests that require an optional artifact or binary out of plain `automated` rows unless the canonical task records that prerequisite as executed.
@@ -48,7 +50,7 @@ The packaging contract now also checks the aggregate ordering:
 
 ```python
 self.assertIn(conditional, body, script)
-self.assertLess(body.index("mise run route:build"), body.index("mise run app:check"), script)
+self.assertLess(body.index("env -u CARGO_TARGET_DIR mise run route:build"), body.index("mise run app:check"), script)
 ```
 
 The same contract now checks that the HC smoke row uses the exact `hc` conditional driver and that Cargo-dependent socket coverage is absent from plain automated rows.
@@ -62,6 +64,7 @@ Governed fixtures reproduce the production-shaped input that creates the constra
 ## Prevention
 
 - When integration tests depend on an optional artifact or prerequisite binary, build or expose that prerequisite before the tests in every aggregate that claims their coverage.
+- Do not let user build redirection or test-result caching turn a current skip into recorded pass evidence; pin the consumed artifact path or force the evidence run uncached.
 - Treat a skip caused by a missing conditional prerequisite as an evidence gap, not as a pass.
 - Use the exact conditional-driver syntax the verifier parses, and record `executed` or `skipped` in every canonical task that claims the lane.
 - Include the production-shaped policy, identity, and authority inputs in at least one end-to-end fixture rather than testing only the simplest successful variant.
