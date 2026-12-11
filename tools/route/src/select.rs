@@ -2165,10 +2165,16 @@ fn by_policy(
             .spend
             .as_ref()
             .is_some_and(|spend| matches!(spend.route, SpendRoute::IncludedAllowance)),
-        Some("use-before-reset") => decision.candidates[i]
-            .spend
-            .as_ref()
-            .is_some_and(|spend| matches!(spend.route, SpendRoute::SavedReset)),
+        Some("use-before-reset") => {
+            decision.candidates[i]
+                .spend
+                .as_ref()
+                .is_some_and(|spend| matches!(spend.route, SpendRoute::IncludedAllowance))
+                && decision.candidates[i]
+                    .allowance
+                    .as_ref()
+                    .is_some_and(|assessment| assessment.reset_at.is_some())
+        }
         _ => false,
     };
     let preferred = |i: usize| {
@@ -2248,8 +2254,8 @@ fn by_policy(
             (
                 pre_hint.0,
                 pre_hint.1,
-                allowance_term,
                 !preferred(i),
+                allowance_term,
                 allowance.2.clone(),
                 allowance.3.clone(),
                 allowance.4,
@@ -2261,8 +2267,8 @@ fn by_policy(
             (
                 pre_hint.0,
                 pre_hint.1,
-                allowance_term,
                 !preferred(i),
+                allowance_term,
                 String::new(),
                 String::new(),
                 0,
@@ -2274,8 +2280,8 @@ fn by_policy(
             (
                 tier(candidate.quota),
                 0,
-                allowance_term,
                 !preferred(i),
+                allowance_term,
                 String::new(),
                 String::new(),
                 0,

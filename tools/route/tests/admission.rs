@@ -1839,3 +1839,162 @@ fn an_unclaimed_receipt_rejects_a_supplied_owner() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn fixed_command_reservation_identity_is_explicit_and_validated() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let args = vec![
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "fixed-task".into(),
+        "--assignment-id".into(),
+        "fixed-assignment".into(),
+        "--role".into(),
+        "build".into(),
+        "--policy-revision".into(),
+        "sha256:fixed".into(),
+        "--template-revision".into(),
+        "sha256:argv".into(),
+        "--checkout".into(),
+        checkout.clone(),
+        "--fixed-command".into(),
+    ];
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "fixed reserve: {stderr}");
+    let receipt: serde_json::Value = serde_json::from_str(&stdout).expect("fixed receipt");
+    assert_eq!(receipt["template"], "");
+    assert_eq!(receipt["fixed_command"], true);
+    assert_eq!(receipt["template_revision"], "sha256:argv");
+
+    let mut without_flag = args.clone();
+    without_flag.retain(|arg| arg != "--fixed-command");
+    if let Some(assignment) = without_flag
+        .iter_mut()
+        .skip_while(|item| item.as_str() != "--assignment-id")
+        .nth(1)
+    {
+        *assignment = "other-assignment".into();
+    }
+    let (code, stdout, stderr) = run(&without_flag);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("invalid reservation identity"), "{stderr}");
+    let refusal: serde_json::Value = serde_json::from_str(&stdout).expect("structured refusal");
+    assert_eq!(refusal["schema"], "sum-route-refusal-v1");
+    assert_eq!(refusal["phase"], "pre-mutation");
+    assert_eq!(refusal["command"], "reserve");
+    assert_eq!(refusal["diagnostic"], "invalid reservation identity");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn pre_mutation_capacity_refusal_is_structured_and_leaves_no_receipt() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let first = reserve_args(&dir, &checkout, "first");
+    let (code, _stdout, stderr) = run(&first);
+    assert_eq!(code, 0, "first reserve: {stderr}");
+    let second = reserve_args(&dir, &checkout, "second");
+    let (code, stdout, stderr) = run(&second);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("checkout-writer-active"), "{stderr}");
+    let refusal: serde_json::Value = serde_json::from_str(&stdout).expect("structured refusal");
+    assert_eq!(refusal["schema"], "sum-route-refusal-v1");
+    assert_eq!(refusal["phase"], "pre-mutation");
+    assert_eq!(refusal["command"], "reserve");
+    assert_eq!(refusal["diagnostic"], "checkout-writer-active");
+    let query = vec![
+        "reservations".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--assignment-id".into(),
+        "second".into(),
+    ];
+    let (code, stdout, stderr) = run(&query);
+    assert_eq!(code, 0, "reservation query: {stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!([])
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn qualify_active_checks_current_policy_source_digest_and_template_revision() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let policy = root.join("policy.json");
+    let bytes = br#"{"version":1,"templates":{"template":{"max_concurrent":1,"quality":1,"approved":{"executable":"/bin/true","permission":"ask","launch_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}},"roles":{"build":{"preference":["template"]}}}"#;
+    fs::write(&policy, bytes).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+    let mut args = reserve_args(&dir, &checkout, "governed-qualify");
+    if let Some(revision) = args
+        .iter_mut()
+        .skip_while(|item| item.as_str() != "--policy-revision")
+        .nth(1)
+    {
+        *revision = digest.clone();
+    }
+    args.push("--template-limit".into());
+    args.push("1".into());
+    args.push("--policy".into());
+    args.push(policy.to_string_lossy().into_owned());
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "governed reserve: {stderr}");
+    let reserved: serde_json::Value = serde_json::from_str(&stdout).expect("reserve json");
+    let id = reserved["reservation_id"]
+        .as_str()
+        .expect("reservation id")
+        .to_string();
+    let commit = vec![
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--policy-revision".into(),
+        digest.clone(),
+        "--template-revision".into(),
+        "template".into(),
+        "--policy".into(),
+        policy.to_string_lossy().into_owned(),
+    ];
+    let (code, _stdout, stderr) = run(&commit);
+    assert_eq!(code, 0, "governed commit: {stderr}");
+    let qualify = vec![
+        "qualify-reservation".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--policy".into(),
+        policy.to_string_lossy().into_owned(),
+        "--template-revision".into(),
+        "template".into(),
+    ];
+    let (code, stdout, stderr) = run(&qualify);
+    assert_eq!(code, 0, "current policy qualification: {stderr}");
+    let qualified: serde_json::Value = serde_json::from_str(&stdout).expect("qualification json");
+    assert_eq!(qualified["reservation_id"], id);
+    assert_eq!(qualified["state"], "active");
+
+    let mut wrong_revision = qualify.clone();
+    let last = wrong_revision.len() - 1;
+    wrong_revision[last] = "changed-template".into();
+    let (code, stdout, stderr) = run(&wrong_revision);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("template-revision-changed"), "{stderr}");
+    let refusal: serde_json::Value = serde_json::from_str(&stdout).expect("structured refusal");
+    assert_eq!(refusal["diagnostic"], "template-revision-changed");
+
+    let changed_bytes = br#"{"version":1,"templates":{"template":{"max_concurrent":2,"quality":1,"approved":{"executable":"/bin/true","permission":"ask","launch_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}},"roles":{"build":{"preference":["template"]}}}"#;
+    fs::write(&policy, changed_bytes).unwrap();
+    let (code, stdout, stderr) = run(&qualify);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("policy-revision-mismatch"), "{stderr}");
+    let refusal: serde_json::Value = serde_json::from_str(&stdout).expect("structured refusal");
+    assert_eq!(refusal["diagnostic"], "policy-revision-mismatch");
+    let _ = fs::remove_dir_all(root);
+}

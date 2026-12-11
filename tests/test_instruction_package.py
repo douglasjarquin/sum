@@ -71,8 +71,11 @@ class InstructionPackageTest(unittest.TestCase):
                 self.assertNotIn(phrase, text, (name, phrase))
         for script in ("verify", "test"):
             body = (ROOT / "mise-tasks" / script).read_text()
-            for phrase in ("judge:install", "route:install", "judge:build", "route:build"):
+            for phrase in ("judge:install", "route:install", "judge:build"):
                 self.assertNotIn(phrase, body, (script, phrase))
+            conditional = 'if cargo --version >/dev/null 2>&1; then\n  cargo_available=1\n  mise run route:build >/dev/null\nfi'
+            self.assertIn(conditional, body, script)
+            self.assertLess(body.index("mise run route:build"), body.index("mise run app:check"), script)
 
     def test_native_procedures_keep_bounded_judgment_helper_optional(self):
         self.assertTrue((ROOT / "tools/judge/Cargo.toml").is_file())

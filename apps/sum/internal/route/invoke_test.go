@@ -150,10 +150,12 @@ if len(sys.argv) > 1 and sys.argv[1] == "contract":
         "package_version": "0.0.0",
         "decision_schema": "sum-route-decision-v1",
         "reservation_schema": "sum-route-reservation-v1",
+        "refusal_schema": "sum-route-refusal-v1",
         "source_digest_algorithm": "sha256-length-prefixed-source-v1",
         "source_digest": discover.source_digest(checkout),
-        "cli_contract_version": 1,
+        "cli_contract_version": 2,
         "output_schema_version": 1,
+        "admission_features": ["expect-dispatch-id", "structured-pre-mutation-refusals", "fixed-command-identity", "governed-receipt-qualification"],
     }))
     raise SystemExit(0)
 sys.stderr.write((checkout / "tools" / "route" / "refusal.txt").read_text())

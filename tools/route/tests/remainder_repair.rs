@@ -4050,3 +4050,52 @@ fn utc_formatting_roundtrips_every_month_leap_dates_and_canonical_fractions() {
         "2016-12-31T23:59:60Z"
     );
 }
+
+#[test]
+fn cli_explicit_template_hint_outranks_generic_allowance_preference_in_one_evidence_tier() {
+    let mut lab = Lab::new();
+    lab.template("devin-included", "devin", &[], serde_json::Value::Null);
+    lab.template("grok-paid", "grok", &[], serde_json::Value::Null);
+    lab.candidates.get_mut("grok-paid").unwrap()["spend"] = serde_json::json!({
+        "prefer_included": false,
+        "paid": {"authorization": "standing", "enforcement": "none"},
+        "saved_reset": {"capability": "unsupported", "authorization": "denied"}
+    });
+    let policy_path = lab.policy(&["devin-included", "grok-paid"], "next", "allow");
+    let mut policy: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&policy_path).unwrap()).unwrap();
+    policy["roles"]["build"]["quota"] = "prefer-headroom".into();
+    fs::write(&policy_path, serde_json::to_string(&policy).unwrap()).unwrap();
+    let devin_file = lab.write_json("devin-included.json", observation("devin"));
+    let grok_file = lab.write_json("grok-paid.json", observation("grok"));
+    let base = vec![
+        "--remainder-file".into(),
+        devin_file.to_string_lossy().into_owned(),
+        "--remainder-file".into(),
+        grok_file.to_string_lossy().into_owned(),
+        "--allowance-preference".into(),
+        "balance-included-capacity".into(),
+    ];
+    let (code, decision, stderr) = lab.select(&policy_path, &base);
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(decision["template"], "devin-included", "{decision}");
+    assert_eq!(
+        candidate(&decision, "devin-included")["spend"]["route"],
+        "included-allowance"
+    );
+    assert_eq!(candidate(&decision, "grok-paid")["spend"]["route"], "paid");
+
+    let mut preferred = base.clone();
+    preferred.extend(["--prefer-template".into(), "grok-paid".into()]);
+    let (code, decision, stderr) = lab.select(&policy_path, &preferred);
+    assert_eq!(code, 0, "{stderr}: {decision}");
+    assert_eq!(decision["template"], "grok-paid", "{decision}");
+    assert!(
+        decision["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "caller-preference"),
+        "{decision}"
+    );
+}

@@ -91,6 +91,10 @@ pub struct Reservation {
     /// same bytes is not that source.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub policy_source: String,
+    /// Explicit fixed-argv admission. Fixed launches have no installed template;
+    /// their template revision is the verified argv digest instead.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fixed_command: bool,
     /// Dispatch attempt that moved this receipt to uncertain. A later attempt
     /// cannot reuse that reply as permission to launch.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -133,6 +137,7 @@ pub struct ReserveRequest {
     pub template_limit: Option<u32>,
     pub policy_governed: bool,
     pub policy_source: String,
+    pub fixed_command: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -368,6 +373,7 @@ impl Store {
             template_limit: request.template_limit,
             policy_governed: request.policy_governed,
             policy_source: request.policy_source,
+            fixed_command: request.fixed_command,
             dispatch_claim: String::new(),
             created_at: now.clone(),
             updated_at: now,
@@ -692,6 +698,84 @@ impl Store {
         Ok(reservation)
     }
 
+    /// Validate that an active policy-governed receipt still qualifies under
+    /// the current contents of its recorded policy source. This performs the
+    /// same policy, template-revision, template-cap, and shared-cap checks as
+    /// a live reconciliation, but never changes the receipt.
+    pub fn qualify_active(
+        &self,
+        reservation_id: &str,
+        policy_bytes: Option<&[u8]>,
+        policy_source: Option<&str>,
+        launch_revision: Option<&str>,
+    ) -> Result<Reservation, String> {
+        let _lock = self.lock()?;
+        let reservation = self.read_locked(reservation_id)?;
+        if reservation.state != ReservationState::Active {
+            return Err("reservation-state-changed".into());
+        }
+        if !reservation.policy_governed {
+            return Err("policy-source-required".into());
+        }
+        let Some(bytes) = policy_bytes else {
+            return Err("policy-source-required".into());
+        };
+        if crate::digest::bytes(bytes) != reservation.policy_revision {
+            return Err("policy-revision-mismatch".into());
+        }
+        let Some(path) = policy_source else {
+            return Err("policy-source-required".into());
+        };
+        if reservation.policy_source.is_empty() {
+            return Err("policy-source-required".into());
+        }
+        same_policy_source(&reservation.policy_source, path)?;
+        current_template_still_matches(bytes, &reservation)?;
+        if !reservation.template.is_empty()
+            && (launch_revision != Some(reservation.template_revision.as_str())
+                || reservation.template_revision.is_empty())
+        {
+            return Err("template-revision-changed".into());
+        }
+        let existing = self.read_all_locked()?;
+        if let Some(limit) = reservation.template_limit {
+            let held = existing
+                .iter()
+                .filter(|other| {
+                    other.reservation_id != reservation.reservation_id
+                        && live(other)
+                        && other.template == reservation.template
+                })
+                .count() as u32;
+            if held >= limit {
+                return Err("template occupancy is full".into());
+            }
+        }
+        require_limit_identity(
+            &reservation.limits,
+            &reservation_pool_keys(&reservation),
+            reservation.repository.as_deref(),
+            reservation.checkout.as_deref(),
+        )?;
+        let effective = shared_configured_limits(
+            &existing,
+            Some(reservation_id),
+            &reservation_pool_keys(&reservation),
+            reservation.repository.as_deref(),
+            reservation.checkout.as_deref(),
+            reservation.limits.clone(),
+        )?;
+        check_limits(
+            &existing,
+            Some(reservation_id),
+            &reservation_pool_keys(&reservation),
+            reservation.repository.as_ref(),
+            reservation.checkout.as_deref(),
+            &effective,
+        )?;
+        Ok(reservation)
+    }
+
     pub fn reservations(&self) -> Result<Vec<Reservation>, String> {
         let _lock = self.lock()?;
         self.read_all_locked()
@@ -841,8 +925,9 @@ impl Store {
                 .and_then(|_| file.sync_all())
                 .map_err(|e| format!("cannot write reservation: {e}"))?;
         }
-        fs::rename(&temporary, self.path(&reservation.reservation_id))
-            .map_err(|e| format!("cannot commit reservation write: {e}"))?;
+        fs::rename(&temporary, self.path(&reservation.reservation_id)).map_err(|e| {
+            format!("reservation-durability-uncertain-reconcile-required: cannot commit reservation write: {e}")
+        })?;
         temporary_guard.disarm();
         let directory = OpenOptions::new()
             .read(true)
@@ -850,13 +935,17 @@ impl Store {
             .open(self.root.join("reservations"))
             .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
         validate_dir_metadata(
-            &directory.metadata().map_err(|e| e.to_string())?,
+            &directory
+                .metadata()
+                .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?,
             "reservations directory",
-        )?;
+        )
+        .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
         directory
             .sync_all()
             .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
-        read_validated_file(&self.path(&reservation.reservation_id), "reservation")?;
+        read_validated_file(&self.path(&reservation.reservation_id), "reservation")
+            .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
         Ok(())
     }
 }
@@ -1044,15 +1133,17 @@ fn valid_persisted_identity(value: &str) -> bool {
 }
 
 fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
-    for value in [
-        &request.task_id,
-        &request.assignment_id,
-        &request.role,
-        &request.template,
-    ] {
+    for value in [&request.task_id, &request.assignment_id, &request.role] {
         if !valid_identity(value) {
             return Err("invalid reservation identity".into());
         }
+    }
+    if request.fixed_command {
+        if !request.template.is_empty() {
+            return Err("invalid reservation identity".into());
+        }
+    } else if !valid_identity(&request.template) {
+        return Err("invalid reservation identity".into());
     }
     for value in [&request.policy_revision, &request.template_revision] {
         if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
@@ -1083,7 +1174,8 @@ fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> 
         || !valid_persisted_identity(&reservation.task_id)
         || !valid_persisted_identity(&reservation.assignment_id)
         || !valid_persisted_identity(&reservation.role)
-        || !valid_persisted_identity(&reservation.template)
+        || (!reservation.fixed_command && !valid_persisted_identity(&reservation.template))
+        || (reservation.fixed_command && !reservation.template.is_empty())
         || reservation.pool_key.len() > 512
         || reservation
             .pool_keys

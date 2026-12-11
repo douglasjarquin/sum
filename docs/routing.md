@@ -59,13 +59,14 @@ Before running `contract`, the resolver opens the canonical artifact with `O_RDO
 It rechecks that path-chain-safe identity and content digest immediately after `contract`, before admission preflight, immediately before a requested `--invoke` operation, and after that operation.
 Any replacement or content change fails closed as `incompatible` with `artifact-changed-during-verification` and exit 2; if a mutating admission command had already been spawned, the invocation also carries `reservation-effect-uncertain-reconcile-required`.
 Discovery itself never builds, installs, downloads, registers, or writes anything; only an explicit mutating admission subcommand passed through `--invoke` writes caller-owned admission state.
-A `--routing-policy` argument is the explicit opt-in used by the probe; omitting it returns `explicitly-disabled` without invoking the helper.
+A `--routing-policy` argument is the explicit opt-in for standing-policy selection; omitting it returns `explicitly-disabled` for an ordinary discovery or selection invocation without invoking the helper.
+Explicit admission subcommands are the narrow exception because they do not evaluate the standing routing policy: their bounded `--invoke` still verifies the canonical artifact and admission preflight without a routing policy, but that result never enables policy selection.
 When the caller intends to use explicit local admission for the assignment, also pass that caller-owned directory as `--coordination-dir` so the probe can classify unreadable, unsafe, corrupt, or locked admission state without creating or modifying it.
 A not-yet-created coordination directory below a writable parent is compatible because the explicit mutating admission command is responsible for creating it with private permissions; an existing unsafe or unreadable path is not compatible.
 The read-only probe delegates existing admission validation to the same Rust admission implementation through `sum-route check-reservations`, uses no-follow descriptor checks, and never creates the coordination directory, reservations directory, lock, or reservation files.
 Invalid resolver input exits 2 with a usage error rather than being misreported as a helper state.
 
-`sum-route contract` is itself side-effect-free and prints `sum-route-contract-v1` JSON with the package version, CLI contract version, output schema version, decision, reservation, and recovery schema identifiers, and a deterministic source digest.
+`sum-route contract` is itself side-effect-free and prints `sum-route-contract-v1` JSON with the package version, CLI contract version, output schema version, decision, reservation, refusal, and recovery schema identifiers, admission feature identifiers, and a deterministic source digest.
 The resolver independently recomputes that `sha256-length-prefixed-source-v1` digest from the checkout's `Cargo.toml`, `Cargo.lock`, `build.rs`, and recursive regular files under `src/`.
 Symlinked source files or directories are unsupported compiled inputs: a build refuses them, and discovery fails closed as `incompatible` rather than skipping or traversing them.
 The first three path frames are the literal filenames `Cargo.toml`, `Cargo.lock`, and `build.rs` in that fixed order.
@@ -77,10 +78,11 @@ The trusted-checkout boundary is the canonical applicable checkout plus the lexi
 Every artifact path component below that checkout must be a real directory or regular file, never a symlink; a symlinked artifact or parent is `incompatible` even when its target has matching bytes.
 Contract and invocation JSON is bounded to 65536 input bytes including the final newline, rejects duplicate keys and non-strict or non-finite values, preserves additive numeric extension values without serializing `Infinity` or `NaN`, and is emitted as bounded strict JSON.
 Helper payloads are accepted only when the complete emitted discovery or invocation envelope remains within 64 nesting levels; unsupported wire encodings, arithmetic outside the parser's exact decimal range, oversized envelopes, and unserializable values fail closed as `malformed-output` rather than producing tracebacks or lossy JSON.
-The required contract fields are `schema`, `package`, `package_version`, `cli_contract_version`, `output_schema_version`, `decision_schema`, `reservation_schema`, `source_digest_algorithm`, and `source_digest`.
+The required contract fields are `schema`, `package`, `package_version`, `cli_contract_version`, `output_schema_version`, `decision_schema`, `reservation_schema`, `refusal_schema`, `source_digest_algorithm`, `admission_features`, and `source_digest`.
 The required discovery fields are `schema`, `target`, `sum_checkout`, `artifact`, `routing_policy`, `state`, `available`, `contract`, `reservation`, and `diagnostics`.
 Unknown additive fields in either JSON document are opaque extension data and are never interpreted.
-The required compatibility values currently are CLI contract version `1`, output schema version `1`, `sum-route-decision-v1`, and `sum-route-reservation-v1`.
+The required compatibility values currently are CLI contract version `2`, output schema version `1`, `sum-route-decision-v1`, `sum-route-reservation-v1`, and `sum-route-refusal-v1`.
+Contract version 2 admission features are `expect-dispatch-id`, `structured-pre-mutation-refusals`, `fixed-command-identity`, and `governed-receipt-qualification`.
 Missing required fields or wrongly typed required fields are `malformed-output`; well-formed but mismatched versions, schemas, package identity, or source digests are `incompatible`.
 
 A compatible artifact enables executable standing-policy selection, precise eligibility explanations, optional Remainder-backed ranking, and explicit local atomic admission commands.
@@ -123,7 +125,9 @@ Reaching the enforced deadline kills any bounded helper invocation still running
 If mandatory discovery, contract, or source verification times out before invocation, the invocation envelope preserves the discovery timeout reason and also exits 2 without spawning the requested operation.
 Response validation that crosses the same deadline likewise returns exit 2 with `timed-out` and no consumable decision, even when the helper child already exited successfully.
 A failure after a mutating admission command is spawned carries `reservation-effect-uncertain-reconcile-required`; reconcile the exact attempt before release, retry, or capacity accounting.
-The exception is a completed helper exit 2 with one exact pre-mutation refusal diagnostic, which confirms the mutation did not begin.
+The exception is a completed helper exit 2 whose stdout is the exact `sum-route-refusal-v1` object for that command with `phase: "pre-mutation"` and one bounded diagnostic; that schema confirms the mutation did not begin.
+When that structured object is absent, the resolver preserves the older explicit refusal-string allowlist as a compatibility fallback.
+Malformed, oversized, mismatched, or post-mutation output remains uncertain.
 A failure before that mutating subprocess starts never carries the uncertainty marker because no admission mutation could have begun.
 `explain` invocations must pass `--json` so the bounded owner can validate machine-readable output.
 When discovery is not `available`, invocation emits the structured helper-unavailability state without invoking the artifact.
@@ -355,6 +359,9 @@ Ranking then uses configured preference, or headroom first when the role opts in
 Optional `--prefer-template` and `--prefer-machine` hints are caller-supplied tie-breakers within the already eligible candidates at the same ranking tier only.
 With `quota: "ignore"`, quota ranking is skipped, so those hints still order otherwise tied eligible candidates before configured preference order.
 With `quota: "prefer-headroom"` and Remainder evidence present, allowance value state and collection quality rank before caller hints; within that same allowance tier, hints win before reset, pace, amount, quota tier, and configured preference.
+`--allowance-preference` accepts only `balance-included-capacity` or `use-before-reset`; any other value is invalid input.
+`balance-included-capacity` prefers candidates using included allowance, while `use-before-reset` prefers included-allowance candidates with a current reset timestamp and then uses the Remainder reset-time ordering so capacity closer to reset is consumed first.
+An exact `--prefer-template` hint is more specific than either generic allowance preference inside the same evidence tier and therefore wins first; neither hint can rescue an ineligible candidate or cross a better allowance-evidence tier.
 A template hint matches the candidate name exactly.
 A machine hint is local template affinity only: when it exactly names the inspected local machine, it prefers an already eligible candidate explicitly restricted to that machine over an unrestricted or differently restricted peer.
 A machine hint naming any other machine leaves local candidate order unchanged; it never uses local template facts to infer remote eligibility.
@@ -588,18 +595,28 @@ route_invoke reserve --coordination-dir "$PRIVATE/reservations" --policy "$POLIC
 route_invoke reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence uncertain --expect-dispatch-id DISPATCH --expect-assignment-id ASSIGNMENT --expect-role build --expect-template TEMPLATE --expect-task-id TASK
 route_invoke commit --coordination-dir "$PRIVATE/reservations" --policy "$POLICY" --reservation-id RSV --policy-revision REV --template-revision REV --expect-dispatch-id DISPATCH
 route_invoke reconcile --coordination-dir "$PRIVATE/reservations" --policy "$POLICY" --reservation-id RSV --evidence live --template-revision REV --expect-dispatch-id DISPATCH
+route_invoke qualify-reservation --coordination-dir "$PRIVATE/reservations" --policy "$POLICY" --reservation-id RSV --template-revision REV
 route_invoke reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence settled --expect-dispatch-id DISPATCH
 route_invoke reconcile --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --evidence failed --expect-dispatch-id DISPATCH
 route_invoke release --coordination-dir "$PRIVATE/reservations" --reservation-id RSV --expect-state reserved --expect-assignment-id ASSIGNMENT --expect-role build --expect-template TEMPLATE [--expect-task-id TASK]
 route_invoke reservations --coordination-dir "$PRIVATE/reservations" [--reservation-id RSV | --task-id TASK | --assignment-id ASSIGNMENT | --state STATE] [--limit N] [--after RSV]
 ```
 
-`ASSIGNMENT` is the reserve assignment. `DISPATCH` is the later launch attempt. They are not the same label. The uncertain reconcile is the pre-dispatch hold. Commit and live reconcile come after HC has accepted that attempt. A receipt that still holds and already names a dispatch can be settled only with that same dispatch id. A new attempt records an opened phase in the same write as the row, before the hold mark. Claimed cleanup finishes only when a fresh shared read shows that attempt's own terminal receipt. An unclaimed release does not prove a claimed attempt, and a claimed phase does not release an unclaimed receipt. A stale local terminal row does not finish a phase, skip the shared cleanup that phase still needs, or stand in for a finished worker's shared receipt. A refused settlement stays unresolved and does not record the worker as finished. A positive HC termination stays on the attempt until the shared receipt confirms settlement, and a live reply does not promote or erase that marker. A readable contradiction keeps the attempt unresolved until one uncontradicted terminal identity resolves it. A local nonstart is not proof the hold ended. The host journals each submitted mutation separately. The intended recovery requires a uniquely matching owned ledger read, a validated mutation reply, or a typed pre-mutation refusal to retire its operation; ambiguous matches and legacy reservation-wide flags remain unresolved. Some recovery and immediate-reply paths are not yet fully qualified. A readable contradiction keeps a saved termination unresolved, including when a later list is unreadable. One test reopens a disposable host store after a failed conflict write and checks that an unreadable list does not reuse the old terminal marker. A named launch uses the resolver's typed harness, executable, and no-daemon fact, so an alias identified by its canonical target is not refused for its launch spelling. A refusal counts only when a qualified envelope records the helper’s refusal exit and one exact pre-mutation diagnostic. A scripted timeout after a stand-in writes a marker keeps the pending effect. That store-reopen test uses scripted HC and receipt responses. It does not exercise a real resolver mutation, a lost reply, two racing writers, or operation-specific pending records. A rejected launch is not recorded as an ordinary finish. A confirmed finish is not opened again for another shared read. Close and cancel both refuse a reservation that is not terminal on the shared receipt. An explicit release that does not complete stays unresolved. An uncertain note does not replace a terminal row and is not reported as written. A reserve does not run when that attempt's journal was not written. An unused reserved release is not blocked by a stale local row, and an active or uncertain receipt is not released. Exact terminal cleanup does not need the policy file. An unused reserved release does not carry the dispatch id. A local pending publication is local evidence, not this shared ledger.
+`ASSIGNMENT` is the reserve assignment, and `DISPATCH` is the later launch attempt; they are not the same label.
+The uncertain reconcile is the pre-dispatch hold.
+Commit and live reconcile come after HC has accepted that attempt.
+A receipt that still holds and already names a dispatch can be settled only with that same dispatch id.
+An unused reserved release does not carry a dispatch id.
+A durable per-operation record is written before each mutating admission call, including reserve before a receipt exists.
+Only a uniquely matching owned ledger read, a validated mutation reply, or a typed structured pre-mutation refusal can retire that operation.
+Ambiguous matches, unreadable admission state, and uncertain post-mutation results require explicit reconciliation instead of replay.
 
 A reservation made under `--policy` must pass that same current file again on `commit` and on `reconcile --evidence live`.
 Matching bytes from a different file are not that source.
 Live reconcile also rechecks the saved template occupancy and capacity before it activates the receipt.
 A reservation made without a policy file still commits and reconciles from its identity.
+A fixed argv-only launch uses `--fixed-command` instead of a template name; its empty template identity is valid only in that explicit mode, and its verified argv digest is the template revision.
+`qualify-reservation` is read-only and rechecks an active governed receipt against the current bytes at its recorded policy source, the current template revision, template occupancy, and shared limits without activating, releasing, or rewriting the receipt.
 Live work that is still waiting for that file stays counted and is not activated. A pre-dispatch hold is uncertain, not reserved, and a failed activation leaves that hold counted.
 Finished, settled, or failed cleanup does not require the policy file, including an explicit reconcile for those outcomes.
 
@@ -614,6 +631,10 @@ Cross-process exclusion uses an `flock` lock descriptor rather than deleting sta
 
 `reserve` atomically rejects a duplicate live task/assignment pair and honors total, per-repository, per-pool, explicit per-checkout, and the always-on one-live-writer-per-canonical-checkout exclusion.
 The effective limits are persisted in the reservation record at admission.
+Those persisted limits are shared namespace configuration while any non-terminal peer exists.
+Before changing a configured total, repository, pool, checkout, or template cap in an existing namespace, drain the namespace by reconciling or releasing every non-terminal receipt from explicit current evidence; permanently uncertain work still requires that exact reconciliation path.
+After the old receipts are terminal, new admissions may use the new configured values.
+If values differ across live peers, admission fails closed with `configured-limit-mismatch` rather than guessing which configuration applies; do not edit or delete receipt files to force the transition.
 Before calling `commit`, the operator or coordinator independently re-reads the current policy bytes and recomputes their digest, reruns the bounded `inspect` invocation for the selected template, and uses those current revisions rather than copying stale placeholders from an earlier decision.
 `commit` rechecks those persisted limits and both freshly supplied revisions before marking a reserved or uncertain attempt active.
 Supplying a different non-omitted limit at commit is a mismatch error; omitting limit flags at commit never weakens the stored policy.

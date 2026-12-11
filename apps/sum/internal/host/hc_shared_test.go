@@ -207,7 +207,7 @@ func TestApprovedLostRunKeepsSharedClaimAcrossReopen(t *testing.T) {
 	t.Logf("the real resolver retained receipt %s with state %s and dispatch claim %s after Run reply loss and reopen", rows[0].ID, rows[0].State, rows[0].Claim)
 	if out, err = reserve("native-contender", "native-contender"); err == nil {
 		t.Fatalf("native contender was admitted: %s", out)
-	} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 || strings.TrimSpace(string(out)) != "sum-route: checkout-writer-active" {
+	} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 || !strings.Contains(string(out), "sum-route: checkout-writer-active") || !strings.Contains(string(out), `"diagnostic":"checkout-writer-active"`) {
 		t.Fatalf("native contender did not hit the shared writer claim: %s %v", out, err)
 	}
 	t.Log("native contender: exit 2, checkout-writer-active")
@@ -260,7 +260,7 @@ func TestApprovedLostRunKeepsSharedClaimAcrossReopen(t *testing.T) {
 	}
 	beforeRefusal := string(ledger)
 	refusal, refusalErr := exec.Command(binary, "release", "--coordination-dir", namespace, "--reservation-id", receipt.ID, "--expect-state", "uncertain", "--expect-assignment-id", "task-1-selection", "--expect-role", "worker", "--expect-template", "pin", "--expect-task-id", "task-1").CombinedOutput()
-	if exit, ok := refusalErr.(*exec.ExitError); !ok || exit.ExitCode() != 2 || strings.TrimSpace(string(refusal)) != "sum-route: reservation-not-releasable" {
+	if exit, ok := refusalErr.(*exec.ExitError); !ok || exit.ExitCode() != 2 || !strings.Contains(string(refusal), "sum-route: reservation-not-releasable") || !strings.Contains(string(refusal), `"diagnostic":"reservation-not-releasable"`) {
 		t.Fatalf("the real resolver did not give the qualified release refusal: %s %v", refusal, refusalErr)
 	}
 	ledger, err = exec.Command(binary, "reservations", "--coordination-dir", namespace, "--reservation-id", receipt.ID).Output()

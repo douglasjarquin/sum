@@ -32,6 +32,9 @@ type Receipt struct {
 	PoolKeys         []string
 	DispatchClaim    string
 	PolicyGoverned   bool
+	PolicySource     string
+	TemplateLimit    *uint32
+	FixedCommand     bool
 }
 
 func Namespace(dir string) (string, error) {

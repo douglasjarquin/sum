@@ -58,6 +58,9 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 	if !route.KnownPreference(req.Preference) {
 		return store.WorkTask{}, errors.New("unknown allowance preference")
 	}
+	if !accountEvidenceAllowed(h.accountEvidence, req.AccountEvidence) {
+		return store.WorkTask{}, errors.New("account evidence is not usable")
+	}
 	cwd, err := canonicalPath(req.Cwd)
 	if err != nil {
 		return store.WorkTask{}, err
@@ -297,7 +300,7 @@ func (h *Host) admitWorker(ctx context.Context, req protocol.Request, now int64)
 			if err = h.confirmedEvidence(ctx, task, req.Evidence); err != nil {
 				return task, err
 			}
-			if req.Evidence == "live" && matched != nil && matched.State == admission.Active && !matched.PolicyGoverned && dispatchReceiptAgrees(*matched, task, scopeCheckout, namespace) && claimOwned(*matched, observedIntentID(task)) {
+			if req.Evidence == "live" && matched != nil && matched.State == admission.Active && dispatchReceiptAgrees(*matched, task, scopeCheckout, namespace) && claimOwned(*matched, observedIntentID(task)) {
 				original := intentForReservation(task)
 				if original == nil {
 					return task, errors.New("reconcile needs HC evidence")
@@ -313,6 +316,9 @@ func (h *Host) admitWorker(ctx context.Context, req protocol.Request, now int64)
 				}
 				if account != "" && (original.OriginalAccount == "" || account != original.OriginalAccount) {
 					return task, errors.New("launch refused: the current grant does not match the original account")
+				}
+				if err = h.qualifyActiveGovernedReceipt(ctx, req.Space, task.ID, task.Selection.ID, *matched); err != nil {
+					return task, err
 				}
 				if err = h.store.NoteReservation(ctx, req.Space, task.ID, task.Selection.ID, matched.ID, matched.State); err != nil {
 					return task, err
@@ -519,7 +525,11 @@ func (h *Host) admitWorker(ctx context.Context, req protocol.Request, now int64)
 	}
 	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, scopeCheckout, 5*time.Second, args)
 	if refusal := refusalDiagnostic(envelope); err == nil && refusal != "" && !containsDiagnostic(envelope, "reservation-effect-uncertain-reconcile-required") {
-		if clearErr := h.store.EndAdmissionEffect(ctx, req.Space, task.ID, task.Selection.ID, journalReservation, effectID); clearErr != nil {
+		if journalReservation == "" {
+			if clearErr := h.clearRefusedReserveEffect(ctx, req.Space, task.ID, task.Selection.ID, effectID); clearErr != nil {
+				return task, clearErr
+			}
+		} else if clearErr := h.store.EndAdmissionEffect(ctx, req.Space, task.ID, task.Selection.ID, journalReservation, effectID); clearErr != nil {
 			return task, clearErr
 		}
 		return task, errors.New(refusal)
@@ -556,12 +566,51 @@ func hasAdmissionEffects(attempt string) bool {
 	return false
 }
 
+func (h *Host) qualifyActiveGovernedReceipt(ctx context.Context, space string, taskID, selectionID int64, receipt admission.Receipt) error {
+	if receipt.State != admission.Active || !receipt.PolicyGoverned {
+		return nil
+	}
+	if receipt.PolicySource == "" {
+		return errors.New("admission needs current governed policy qualification")
+	}
+	task, err := h.store.InspectTask(ctx, space, taskID, 0)
+	if err != nil || task.Selection == nil || task.Selection.ID != selectionID {
+		return errors.New("admission needs current governed policy qualification")
+	}
+	selection := *task.Selection
+	selection.PolicyPath = receipt.PolicySource
+	req := protocol.Request{Cwd: receipt.Checkout}
+	if savedAccount := attemptField(selection.AdmissionAttempt, "account"); savedAccount != "" {
+		req.AccountEvidence = strings.Split(savedAccount, ",")
+	}
+	if err = h.bindPrivateCommand(ctx, &req, &selection); err != nil {
+		return errors.New("admission needs current governed policy qualification")
+	}
+	revision := req.CurrentRevision
+	if revision == "" {
+		revision = receipt.TemplateRevision
+	}
+	args := []string{"qualify-reservation", "--coordination-dir", receipt.Namespace, "--reservation-id", receipt.ID, "--policy", receipt.PolicySource, "--template-revision", revision}
+	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, receipt.Checkout, 5*time.Second, args)
+	if refusal := route.QualifiedRefusal(envelope); err == nil && refusal != "" {
+		return errors.New("admission needs current governed policy qualification: " + refusal)
+	}
+	if err != nil || envelope.State != "completed" {
+		return errors.New("admission needs current governed policy qualification")
+	}
+	id, state, _ := readReservation(envelope.Output)
+	if id != receipt.ID || state != admission.Active {
+		return errors.New("admission needs current governed policy qualification")
+	}
+	return nil
+}
+
 func (h *Host) confirmOwnedReceipt(ctx context.Context, space string, taskID, selectionID int64, id, state string, receipt admission.Receipt) error {
 	if receipt.ID != id || receipt.State != state {
 		return errors.New("admission evidence does not match the receipt")
 	}
-	if receipt.State == admission.Active && receipt.PolicyGoverned {
-		return errors.New("admission needs current governed policy qualification")
+	if err := h.qualifyActiveGovernedReceipt(ctx, space, taskID, selectionID, receipt); err != nil {
+		return err
 	}
 	if err := h.store.NoteReservation(ctx, space, taskID, selectionID, id, state); err != nil {
 		return err
@@ -607,15 +656,47 @@ func (h *Host) reservationView(ctx context.Context, policy, namespace, checkout,
 		PoolKeys         []string `json:"pool_keys"`
 		DispatchClaim    string   `json:"dispatch_claim"`
 		PolicyGoverned   bool     `json:"policy_governed"`
+		PolicySource     string   `json:"policy_source"`
+		TemplateLimit    *uint32  `json:"template_limit"`
+		FixedCommand     bool     `json:"fixed_command"`
 	}
 	if err = json.Unmarshal(envelope.Output, &rows); err != nil {
 		return nil, envelope.State, errors.New("admission list is not usable")
 	}
 	var receipts []admission.Receipt
 	for _, row := range rows {
-		receipts = append(receipts, admission.Receipt{Namespace: namespace, TaskKey: row.TaskID, Assignment: row.Assignment, Role: row.Role, Template: row.Template, Checkout: row.Checkout, ID: row.ID, State: row.State, PolicyRevision: row.PolicyRevision, TemplateRevision: row.TemplateRevision, PoolKeys: row.PoolKeys, DispatchClaim: row.DispatchClaim, PolicyGoverned: row.PolicyGoverned})
+		receipts = append(receipts, admission.Receipt{Namespace: namespace, TaskKey: row.TaskID, Assignment: row.Assignment, Role: row.Role, Template: row.Template, Checkout: row.Checkout, ID: row.ID, State: row.State, PolicyRevision: row.PolicyRevision, TemplateRevision: row.TemplateRevision, PoolKeys: row.PoolKeys, DispatchClaim: row.DispatchClaim, PolicyGoverned: row.PolicyGoverned, PolicySource: row.PolicySource, TemplateLimit: row.TemplateLimit, FixedCommand: row.FixedCommand})
 	}
 	return receipts, envelope.State, nil
+}
+
+func pendingReserveEffectKey(attempt, assignment, namespace, checkout string, task store.WorkTask) string {
+	fields := map[string]string{}
+	if json.Unmarshal([]byte(attempt), &fields) != nil {
+		return ""
+	}
+	key := ""
+	matches := 0
+	for name, raw := range fields {
+		if !strings.HasPrefix(name, "effect:") {
+			continue
+		}
+		var effect store.AdmissionEffect
+		if json.Unmarshal([]byte(raw), &effect) != nil {
+			return ""
+		}
+		if effect.Operation != "reserve" {
+			continue
+		}
+		matches++
+		if effect.Reservation == "" && effect.Assignment == assignment && effect.Namespace == namespace && effect.Checkout == checkout && effect.Task == taskKey(task) && effect.Role == task.Selection.Role && effect.Template == reservationTemplate(task.Selection) && effect.Expected == admission.Reserved {
+			key = name
+		}
+	}
+	if matches != 1 {
+		return ""
+	}
+	return key
 }
 
 func (h *Host) recoverReservation(ctx context.Context, space string, task *store.WorkTask, namespace, checkout string) error {
@@ -669,6 +750,22 @@ func (h *Host) recoverReservation(ctx context.Context, space string, task *store
 		if assignment != "" && receipt.Assignment == assignment {
 			_ = h.store.NoteReservation(ctx, space, task.ID, task.Selection.ID, task.Selection.ReservationID, admission.Uncertain)
 			return errors.New("admission effect is uncertain and must be reconciled")
+		}
+	}
+	if assignment != "" {
+		if key := pendingReserveEffectKey(task.Selection.AdmissionAttempt, assignment, namespace, checkout, *task); key != "" {
+			if err = h.store.EndAdmissionEffect(ctx, space, task.ID, task.Selection.ID, "", key); err != nil {
+				return err
+			}
+			if err = h.store.NoteReservation(ctx, space, task.ID, task.Selection.ID, "", ""); err != nil {
+				return err
+			}
+			fresh, readErr := h.store.InspectTask(ctx, space, task.ID, 0)
+			if readErr != nil || fresh.Selection == nil || fresh.Selection.ID != task.Selection.ID {
+				return errors.New("admission effect is uncertain and must be reconciled")
+			}
+			task.Selection = fresh.Selection
+			return nil
 		}
 	}
 	_ = h.store.NoteReservation(ctx, space, task.ID, task.Selection.ID, task.Selection.ReservationID, admission.Uncertain)
@@ -2421,7 +2518,7 @@ func (h *Host) reserveCheckout(ctx context.Context, req protocol.Request, task *
 	}
 	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, root, 5*time.Second, args)
 	if refusal := refusalDiagnostic(envelope); err == nil && refusal != "" && !containsDiagnostic(envelope, "reservation-effect-uncertain-reconcile-required") {
-		if clearErr := h.store.EndAdmissionEffect(ctx, req.Space, task.ID, selection.ID, "", effectID); clearErr != nil {
+		if clearErr := h.clearRefusedReserveEffect(ctx, req.Space, task.ID, selection.ID, effectID); clearErr != nil {
 			return clearErr
 		}
 		return errors.New(refusal)
@@ -3133,6 +3230,25 @@ func sameOptionalUint(left, right *uint32) bool {
 	return *left == *right
 }
 
+func accountEvidenceAllowed(configured, supplied []string) bool {
+	for _, item := range supplied {
+		if item == "" {
+			return false
+		}
+		matched := false
+		for _, trusted := range configured {
+			if item == trusted {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 func hostAccountAllows(evidence []string, account *string) bool {
 	if account == nil || *account == "" {
 		return true
@@ -3367,6 +3483,13 @@ func fixedCommand(selection *store.Selection) bool {
 	return json.Unmarshal(selection.Launch, &facts) == nil && facts.Digest != "" && ((facts.Executable != nil && *facts.Executable != "") || len(facts.Command) > 0)
 }
 
+func (h *Host) clearRefusedReserveEffect(ctx context.Context, space string, taskID, selectionID int64, key string) error {
+	if err := h.store.EndAdmissionEffect(ctx, space, taskID, selectionID, "", key); err != nil {
+		return err
+	}
+	return h.store.NoteReservation(ctx, space, taskID, selectionID, "", "")
+}
+
 func (h *Host) reserveFixedCommand(ctx context.Context, req protocol.Request, task *store.WorkTask, namespace, checkout, assignment string) error {
 	if task == nil || task.Selection == nil || namespace == "" {
 		return errors.New("reserve needs the selected template and helper revisions")
@@ -3377,25 +3500,37 @@ func (h *Host) reserveFixedCommand(ctx context.Context, req protocol.Request, ta
 	if json.Unmarshal(task.Selection.Launch, &facts) != nil || facts.Digest == "" {
 		return errors.New("reserve needs the selected template and helper revisions")
 	}
-	args := []string{"reserve", "--coordination-dir", namespace, "--task-id", taskKey(*task), "--assignment-id", assignment, "--role", task.Selection.Role, "--policy-revision", facts.Digest, "--template-revision", facts.Digest, "--checkout", checkout}
+	policyRevision := task.Selection.PolicyRevision
+	if task.Selection.PolicyPath != "" {
+		body, readErr := readBoundedPolicy(task.Selection.PolicyPath)
+		if readErr != nil {
+			return errors.New("reserve needs the selected template and helper revisions")
+		}
+		sum := sha256.Sum256(body)
+		policyRevision = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	if policyRevision == "" {
+		policyRevision = facts.Digest
+	}
+	args := []string{"reserve", "--coordination-dir", namespace, "--task-id", taskKey(*task), "--assignment-id", assignment, "--role", task.Selection.Role, "--policy-revision", policyRevision, "--template-revision", facts.Digest, "--checkout", checkout, "--fixed-command"}
 	if task.Selection.PolicyPath != "" {
 		args = append(args, "--policy", task.Selection.PolicyPath)
 	}
-	attempt, err := json.Marshal(withFrozenScope(map[string]string{"operation": "reserve", "namespace": namespace, "checkout": checkout, "assignment": assignment, "role": task.Selection.Role, "template": reservationTemplate(task.Selection), "task": taskKey(*task), "policy_path": task.Selection.PolicyPath, "project": req.Repo}, task.Selection.AdmissionAttempt))
+	attempt, err := json.Marshal(withFrozenScope(map[string]string{"operation": "reserve", "namespace": namespace, "checkout": checkout, "assignment": assignment, "role": task.Selection.Role, "template": reservationTemplate(task.Selection), "task": taskKey(*task), "policy_path": task.Selection.PolicyPath, "policy_revision": policyRevision, "template_revision": facts.Digest, "project": req.Repo}, task.Selection.AdmissionAttempt))
 	if err != nil {
 		return err
 	}
 	if err = h.store.NoteAdmissionAttempt(ctx, req.Space, task.ID, task.Selection.ID, "", admission.Uncertain, string(attempt), namespace); err != nil {
 		return err
 	}
-	effect := store.AdmissionEffect{Operation: "reserve", Assignment: assignment, Namespace: namespace, Checkout: checkout, Task: taskKey(*task), Role: task.Selection.Role, Template: reservationTemplate(task.Selection), Expected: admission.Reserved}
+	effect := store.AdmissionEffect{Operation: "reserve", Assignment: assignment, Namespace: namespace, Checkout: checkout, Task: taskKey(*task), Role: task.Selection.Role, Template: reservationTemplate(task.Selection), PolicyRevision: policyRevision, TemplateRevision: facts.Digest, Expected: admission.Reserved}
 	effectID, err := h.store.BeginAdmissionEffect(ctx, req.Space, task.ID, task.Selection.ID, "", effect)
 	if err != nil {
 		return err
 	}
 	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, checkout, 5*time.Second, args)
 	if refusal := refusalDiagnostic(envelope); err == nil && refusal != "" && !containsDiagnostic(envelope, "reservation-effect-uncertain-reconcile-required") {
-		if clearErr := h.store.EndAdmissionEffect(ctx, req.Space, task.ID, task.Selection.ID, "", effectID); clearErr != nil {
+		if clearErr := h.clearRefusedReserveEffect(ctx, req.Space, task.ID, task.Selection.ID, effectID); clearErr != nil {
 			return clearErr
 		}
 		return errors.New(refusal)

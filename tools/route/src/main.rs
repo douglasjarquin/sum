@@ -26,10 +26,11 @@ usage:
   sum-route inspect <template> [--templates-dir DIR] [--private-command]
   sum-route explain --role ROLE [options] [--json]
   sum-route select  --role ROLE [options] [--previous DECISION.json]
-  sum-route reserve --coordination-dir DIR --policy PATH --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --policy-revision REV --template-revision REV [--pool-key KEY ...] [--template-limit N] [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
-  sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [--expect-dispatch-id ATTEMPT] [limits]
+  sum-route reserve --coordination-dir DIR [--policy PATH] --task-id ID --assignment-id ID --role ROLE [--template TEMPLATE] [--fixed-command] --policy-revision REV --template-revision REV [--pool-key KEY ...] [--template-limit N] [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
+  sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [--policy PATH] [--expect-dispatch-id ATTEMPT] [limits]
   sum-route release --coordination-dir DIR --reservation-id ID --expect-state reserved|active|uncertain|settled|failed|released [--expect-assignment-id ID --expect-role ROLE --expect-template TEMPLATE [--expect-task-id ID]]
-  sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain [--expect-dispatch-id ATTEMPT] [--template-revision REV]
+  sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain [--policy PATH] [--expect-dispatch-id ATTEMPT] [--template-revision REV]
+  sum-route qualify-reservation --coordination-dir DIR --reservation-id ID --policy PATH [--template-revision REV]
   sum-route reservations --coordination-dir DIR [--reservation-id ID] [--task-id ID] [--assignment-id ID] [--state STATE] [--limit N] [--after ID]
   sum-route check-reservations --coordination-dir DIR
   sum-route recover --input FILE|-
@@ -80,6 +81,13 @@ struct Args {
     templates_dir: Option<PathBuf>,
     json: bool,
     private_command: bool,
+}
+
+fn valid_allowance_preference(value: String) -> Result<String, String> {
+    match value.as_str() {
+        "balance-included-capacity" | "use-before-reset" => Ok(value),
+        _ => Err("invalid --allowance-preference".into()),
+    }
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
@@ -139,7 +147,9 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
             "--pin" => args.request.pin = Some(value("--pin")?),
             "--prefer-template" => args.request.prefer_template = Some(value("--prefer-template")?),
             "--allowance-preference" => {
-                args.request.allowance_preference = Some(value("--allowance-preference")?)
+                args.request.allowance_preference = Some(valid_allowance_preference(value(
+                    "--allowance-preference",
+                )?)?)
             }
             "--prefer-machine" => args.request.prefer_machine = Some(value("--prefer-machine")?),
             "--machine" => args.request.machine = Some(value("--machine")?),
@@ -914,7 +924,9 @@ fn parse_recovery_args(raw: Vec<String>) -> Result<RecoveryArgs, String> {
                 selection.request.prefer_template = Some(value("--prefer-template")?)
             }
             "--allowance-preference" => {
-                selection.request.allowance_preference = Some(value("--allowance-preference")?)
+                selection.request.allowance_preference = Some(valid_allowance_preference(value(
+                    "--allowance-preference",
+                )?)?)
             }
             "--prefer-machine" => {
                 selection.request.prefer_machine = Some(value("--prefer-machine")?)
@@ -1596,6 +1608,13 @@ fn admission_options(raw: &[String]) -> Result<BTreeMap<String, String>, String>
         if !key.starts_with("--") {
             return Err(format!("unexpected argument {key}"));
         }
+        if key == "--fixed-command" {
+            if options.insert(key.clone(), "true".to_string()).is_some() {
+                return Err(format!("duplicate {key}"));
+            }
+            index += 1;
+            continue;
+        }
         let Some(value) = raw.get(index + 1) else {
             return Err(format!("{key} needs a value"));
         };
@@ -1693,6 +1712,7 @@ fn validate_admission_keys(
                 "--checkout",
                 "--template-limit",
                 "--policy",
+                "--fixed-command",
             ])
             .collect(),
         "commit" => common
@@ -1733,6 +1753,11 @@ fn validate_admission_keys(
                 "--expect-dispatch-id",
                 "--template-revision",
             ])
+            .collect(),
+        "qualify-reservation" => common
+            .iter()
+            .copied()
+            .chain(["--reservation-id", "--policy", "--template-revision"])
             .collect(),
         "reservations" => common
             .iter()
@@ -1800,12 +1825,15 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
     } else {
         admission_store(&options)?
     };
-    let policy_snapshot = if matches!(command.as_str(), "reserve" | "commit" | "reconcile") {
+    let policy_snapshot = if matches!(
+        command.as_str(),
+        "reserve" | "commit" | "reconcile" | "qualify-reservation"
+    ) {
         if let Some(path) = options.get("--policy") {
             let canonical =
                 std::fs::canonicalize(path).map_err(|_| "policy-source-required".to_string())?;
             let bytes = read(&canonical)?;
-            if command != "reconcile"
+            if matches!(command.as_str(), "reserve" | "commit")
                 && digest::bytes(&bytes) != required(&options, "--policy-revision")?
             {
                 return Err("policy-revision-mismatch".into());
@@ -1862,6 +1890,7 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 )?,
                 policy_governed: policy_bytes.is_some(),
                 policy_source: policy_source.clone().unwrap_or_default(),
+                fixed_command: options.contains_key("--fixed-command"),
             })?;
             reservation_output(&reservation)
         }
@@ -1935,6 +1964,12 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 Some(&identity),
             )?)
         }
+        "qualify-reservation" => reservation_output(&store.qualify_active(
+            required(&options, "--reservation-id")?,
+            policy_bytes.as_deref(),
+            policy_source.as_deref(),
+            options.get("--template-revision").map(String::as_str),
+        )?),
         "reservations" => {
             let mut records = store.reservations_read_only()?;
             if let Some(id) = options.get("--reservation-id") {
@@ -1970,6 +2005,26 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn emit_admission_error(command: &str, message: &str) {
+    eprintln!("sum-route: {message}");
+    if matches!(
+        command,
+        "reserve" | "commit" | "release" | "reconcile" | "qualify-reservation"
+    ) && !message.contains("reservation-durability-uncertain-reconcile-required")
+        && !message.contains("reservation-effect-uncertain-reconcile-required")
+    {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": sum_route::contract::REFUSAL_SCHEMA,
+                "phase": "pre-mutation",
+                "command": command,
+                "diagnostic": message,
+            })
+        );
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() {
@@ -2000,13 +2055,20 @@ fn main() -> ExitCode {
     if matches!(
         raw.first().map(String::as_str),
         Some(
-            "reserve" | "commit" | "release" | "reconcile" | "reservations" | "check-reservations"
+            "reserve"
+                | "commit"
+                | "release"
+                | "reconcile"
+                | "qualify-reservation"
+                | "reservations"
+                | "check-reservations"
         )
     ) {
+        let command = raw.first().cloned().unwrap_or_default();
         return match run_admission(raw) {
             Ok(code) => code,
             Err(message) => {
-                eprintln!("sum-route: {message}");
+                emit_admission_error(&command, &message);
                 ExitCode::from(2)
             }
         };

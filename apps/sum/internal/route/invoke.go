@@ -222,8 +222,19 @@ func QualifiedRefusal(envelope Envelope) string {
 	if envelope.Schema != InvocationSchema || envelope.State != "failed" || envelope.ExitCode == nil || *envelope.ExitCode != 2 || len(envelope.Diagnostics) != 1 {
 		return ""
 	}
+	if len(envelope.Output) != 0 && string(envelope.Output) != "null" {
+		var refusal struct {
+			Schema     string `json:"schema"`
+			Phase      string `json:"phase"`
+			Command    string `json:"command"`
+			Diagnostic string `json:"diagnostic"`
+		}
+		if json.Unmarshal(envelope.Output, &refusal) == nil && refusal.Schema == "sum-route-refusal-v1" && refusal.Phase == "pre-mutation" && refusal.Command != "" && refusal.Diagnostic != "" && refusal.Diagnostic == envelope.Diagnostics[0] {
+			return refusal.Diagnostic
+		}
+	}
 	switch envelope.Diagnostics[0] {
-	case "reservation-not-releasable", "reservation-identity-mismatch", "reservation-state-changed", "reservation-not-committable", "policy-revision-mismatch", "policy-source-mismatch", "policy-source-required", "template-revision-changed":
+	case "checkout-identity-required", "checkout-limit-full", "checkout-writer-active", "configured-limit-mismatch", "invalid reservation identity", "policy-revision-mismatch", "policy-source-mismatch", "policy-source-required", "pool-key-required", "pool-limit-full", "repository-identity-required", "repository-limit-full", "reservation-identity-mismatch", "reservation-not-committable", "reservation-not-releasable", "reservation-state-changed", "template-limit-mismatch", "template-limit-not-in-policy", "template occupancy is full", "template-revision-changed", "total-limit-full":
 		return envelope.Diagnostics[0]
 	default:
 		return ""

@@ -3254,3 +3254,27 @@ func TestUnqualifiedRefusalTokenDoesNotClearPending(t *testing.T) {
 		t.Fatalf("an unqualified refusal token cleared the pending effect: %+v %v", seen.Selection, err)
 	}
 }
+
+func TestSelectionAccountEvidenceMustComeFromConfiguredHostEvidence(t *testing.T) {
+	h, _, call, _ := serveSelection(t)
+	defer h.Close()
+	task := startSelectionTask(t, call, "account-evidence")
+	h.SetAccountEvidence("trusted-account,other-account")
+	routes := &scriptedRoutes{envelopes: []route.Envelope{decisionEnvelope("user-pin", "grok-4-7-high-worker", "grok-4-7-high-worker")}}
+	h.SetRoutes(routes)
+	cwd := t.TempDir()
+	refused := call(protocol.Request{Version: protocol.Version, Command: "select-worker", Space: "work", TaskID: task, Role: "worker", Cwd: cwd, Pin: "grok-4-7-high-worker", AccountEvidence: []string{"client-supplied"}})
+	if refused.Error == "" || !strings.Contains(refused.Error, "account evidence is not usable") {
+		t.Fatalf("untrusted client account evidence was accepted: %+v", refused)
+	}
+	if len(routes.args) != 0 {
+		t.Fatalf("untrusted account evidence reached the selector: %v", routes.args)
+	}
+	selected := call(protocol.Request{Version: protocol.Version, Command: "select-worker", Space: "work", TaskID: task, Role: "worker", Cwd: cwd, Pin: "grok-4-7-high-worker", AccountEvidence: []string{"trusted-account"}})
+	if selected.Error != "" {
+		t.Fatalf("trusted host account evidence was refused: %+v", selected)
+	}
+	if len(routes.args) != 1 || !containsArg(routes.args[0], "trusted-account") {
+		t.Fatalf("trusted account evidence was not narrowed into selection: %v", routes.args)
+	}
+}

@@ -7,6 +7,14 @@ if cargo_bin="$(mise which cargo 2>/dev/null)"; then
   export PATH="$(dirname "$cargo_bin"):${PATH}"
 fi
 unset GOROOT
+if [ -n "${MISE_RUST_VERSION:-}" ]; then
+  export RUSTUP_TOOLCHAIN="$MISE_RUST_VERSION"
+fi
+cargo_available=0
+if cargo --version >/dev/null 2>&1; then
+  cargo_available=1
+  mise run route:build >/dev/null
+fi
 mise run app:check
 (cd tools/verify && go test ./...)
 # -count=1: these tests drive the binary built from tools/verify, which the Go test cache does not track.
@@ -17,7 +25,7 @@ record_cargo_lane() {
     printf 'cargo=%s\n' "$1" > "$SUM_VERIFY_CONDITIONAL_LANES_FILE"
   fi
 }
-if cargo --version >/dev/null 2>&1; then
+if [ "$cargo_available" -eq 1 ]; then
   cargo_status=0
   cargo test --manifest-path tools/judge/Cargo.toml || cargo_status=$?
   cargo test --locked --manifest-path tools/route/Cargo.toml || cargo_status=$?

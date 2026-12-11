@@ -17,7 +17,7 @@ $ sum-route reserve --coordination-dir private/reservations ...
 sum-route: unknown command reserve
 ```
 
-Current reserve syntax, outside that recorded transcript, is `sum-route reserve --coordination-dir DIR --policy PATH --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --policy-revision REV --template-revision REV`.
+Current reserve syntax, outside that recorded transcript, is `sum-route reserve --coordination-dir DIR [--policy PATH] --task-id ID --assignment-id ID --role ROLE [--template TEMPLATE] [--fixed-command] --policy-revision REV --template-revision REV`.
 The policy file digest must match `--policy-revision`.
 A template cap is read from that policy, not from a flag alone.
 

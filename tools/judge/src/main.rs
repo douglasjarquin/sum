@@ -38,7 +38,9 @@ fn main() {
         let invocation: ConsumerInvocation = match serde_json::from_value(value) {
             Ok(invocation) => invocation,
             Err(error) => {
-                write_invalid(format!("request does not match the consumer invocation schema: {error}"));
+                write_invalid(format!(
+                    "request does not match the consumer invocation schema: {error}"
+                ));
                 std::process::exit(2);
             }
         };
@@ -57,6 +59,7 @@ fn main() {
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("sum-judge contract: print the read-only registry, including cli_contract_version, without reading a key");
+        println!("sum-judge digest: read one consumer invocation as JSON on stdin and print its canonical fnv1a64 digest without reading a key");
         println!("sum-judge: read one bounded judgment request as JSON on stdin and write one judgment result as JSON on stdout");
         println!("sum-judge consumer: read one bounded consumer invocation as JSON on stdin and write one typed consumer report as JSON on stdout");
         return;

@@ -18,9 +18,9 @@ pub mod jev;
 pub mod shape;
 
 pub use consumers::{
-    apply_consumer_report, consumer_invocation_digest, run_consumer, run_consumer_with_deadline, ActivationState,
-    ConsumerAction, ConsumerActivation, ConsumerAuthoritySnapshot, ConsumerContinuation,
-    ConsumerInvocation, ConsumerReport,
+    apply_consumer_report, consumer_invocation_digest, run_consumer, run_consumer_with_deadline,
+    ActivationState, ConsumerAction, ConsumerActivation, ConsumerAuthoritySnapshot,
+    ConsumerContinuation, ConsumerInvocation, ConsumerReport,
 };
 pub use engine::{
     judgment_batch, BatchJudgment, CancellationToken, Deadline, JudgmentEngine, SharedBudget,
