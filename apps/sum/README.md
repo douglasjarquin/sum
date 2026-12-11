@@ -64,8 +64,8 @@ Before upgrading an existing installation, finish its known workers and reconcil
 After upgrade, an unresolved worker without a trusted original core binding cannot qualify terminal evidence, including workers with older store-local names; the app keeps its writer and reservation unresolved.
 Do not clear a writer or reservation merely to bypass that hold; later observations cannot supply missing original identity.
 `/task-attach` first revalidates the claimed writer on its original HC core and requires the canonical absolute socket used by that verified connection.
-It runs `hc attach` only with that socket exported and inherited terminal scope cleared; a missing, empty, or relative socket refuses the attach.
-The interactive HC handoff is still best-effort because `hc attach` cannot enforce the expected core id, generation, terminal name, or labels in the same operation.
+It returns the verified generated terminal name as the attach selector and runs `hc attach` only with the verified socket exported and inherited terminal scope cleared; a missing, empty, or relative socket refuses the attach.
+The generated name and pinned socket narrow accidental short-address collisions, but the interactive HC handoff is still best-effort because `hc attach` cannot enforce the expected core id, generation, or labels or close the replacement gap inside the external process.
 
 Without an engine sign-in the host can retain and display Thread state, but it does not generate assistant responses.
 The engine currently restores completed text turns from the same space, not incomplete turns or hidden provider history.

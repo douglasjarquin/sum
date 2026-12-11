@@ -29,7 +29,7 @@ func (l verifiedControlLauncher) identity() hcclient.CoreIdentity {
 }
 
 func qualifiedBoundWorker(intent store.WorkIntent, taskID int64, address string, observed terminalReadback) bool {
-	row := store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
+	row := observed.listedTerminal()
 	return row.Address == address && (row.Live || row.Terminal) && store.TerminalIdentityMatches(intent, taskID, row)
 }
 
@@ -72,6 +72,27 @@ func (l verifiedControlLauncher) target(ctx context.Context, address string) (*h
 	return conn, observed, nil
 }
 
+func (l verifiedControlLauncher) killIfBound(ctx context.Context, address string) (bool, error) {
+	if address == "" || l.intent.Name == "" {
+		return false, nil
+	}
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, observed, err := l.controlTarget(opCtx, address)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	if !observed.Live || observed.Finished || !qualifiedBoundWorker(l.intent, l.task.ID, address, observed) {
+		return false, nil
+	}
+	var result json.RawMessage
+	if err = conn.Call(l.identity(), "terminal.kill", map[string]any{"terminal": address}, &result); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
 func (l verifiedControlLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
 	return l.real.Launch(ctx, args)
 }
@@ -81,7 +102,9 @@ func (l verifiedControlLauncher) List(ctx context.Context, name string) (bool, [
 }
 
 func (l verifiedControlLauncher) Get(ctx context.Context, address string) (bool, string, bool, error) {
-	conn, observed, err := l.target(ctx, address)
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, observed, err := l.target(opCtx, address)
 	if err != nil {
 		return false, "", false, err
 	}
@@ -90,7 +113,9 @@ func (l verifiedControlLauncher) Get(ctx context.Context, address string) (bool,
 }
 
 func (l verifiedControlLauncher) ObservedArgv(ctx context.Context, address string) ([]string, error) {
-	conn, observed, err := l.target(ctx, address)
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, observed, err := l.target(opCtx, address)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +124,9 @@ func (l verifiedControlLauncher) ObservedArgv(ctx context.Context, address strin
 }
 
 func (l verifiedControlLauncher) ObservedSession(ctx context.Context, address string) (string, string, string, error) {
-	conn, observed, err := l.target(ctx, address)
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, observed, err := l.target(opCtx, address)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -111,7 +138,9 @@ func (l verifiedControlLauncher) ObservedSession(ctx context.Context, address st
 }
 
 func (l verifiedControlLauncher) Readback(ctx context.Context, address string) (terminalReadback, error) {
-	conn, observed, err := l.target(ctx, address)
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, observed, err := l.target(opCtx, address)
 	if err != nil {
 		return terminalReadback{}, err
 	}
@@ -128,7 +157,9 @@ func (l verifiedControlLauncher) Send(ctx context.Context, address, text, guard 
 	default:
 		return errors.New("send refused: unknown guard")
 	}
-	conn, _, err := l.target(ctx, address)
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, _, err := l.target(opCtx, address)
 	if err != nil {
 		return err
 	}
@@ -138,7 +169,9 @@ func (l verifiedControlLauncher) Send(ctx context.Context, address, text, guard 
 }
 
 func (l verifiedControlLauncher) Read(ctx context.Context, address string) (string, error) {
-	conn, observed, err := l.controlTarget(ctx, address)
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, observed, err := l.controlTarget(opCtx, address)
 	if err == nil && !qualifiedBoundWorker(l.intent, l.task.ID, address, observed) {
 		err = errors.New("HC control target does not match the verified launch")
 	}
@@ -157,7 +190,9 @@ func (l verifiedControlLauncher) Read(ctx context.Context, address string) (stri
 }
 
 func (l verifiedControlLauncher) Keys(ctx context.Context, address string, keys []string) error {
-	conn, _, err := l.target(ctx, address)
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, _, err := l.target(opCtx, address)
 	if err != nil {
 		return err
 	}
@@ -167,7 +202,9 @@ func (l verifiedControlLauncher) Keys(ctx context.Context, address string, keys 
 }
 
 func (l verifiedControlLauncher) Interrupt(ctx context.Context, address string) (bool, error) {
-	conn, _, err := l.target(ctx, address)
+	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
+	defer cancel()
+	conn, _, err := l.target(opCtx, address)
 	if err != nil {
 		return false, err
 	}

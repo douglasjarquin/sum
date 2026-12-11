@@ -15,6 +15,7 @@ import (
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
 type isolatedHC struct {
@@ -216,6 +217,84 @@ func TestRealHCProductionLaunchReadbackAndObservationSmoke(t *testing.T) {
 	}
 	if _, err = h.interruptWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now); err != nil {
 		t.Fatalf("real HC interrupt: %v", err)
+	}
+}
+
+type revokeAfterDispatchAuthority struct {
+	calls   int
+	machine string
+}
+
+func (a *revokeAfterDispatchAuthority) VerifyLaunch(_ context.Context, _ store.WorkTask, core hcclient.CoreIdentity) (launchAuthority, error) {
+	a.calls++
+	account := "work-account"
+	if a.calls >= 3 {
+		account = "revoked-account"
+	}
+	return launchAuthority{Core: core, Host: a.machine, Account: account}, nil
+}
+
+func TestRealHCRejectedStartedLaunchIsContained(t *testing.T) {
+	fixture := startIsolatedHC(t)
+	t.Setenv("SUM_ACCOUNT_EVIDENCE", "work-account")
+	runtimeDir := filepath.Join(fixture.root, "sum-runtime-containment")
+	h, err := Open(runtimeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	machine, err := localMachineIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.launchAuthority = &revokeAfterDispatchAuthority{machine: machine}
+	ctx := context.Background()
+	const now int64 = 1700000000000
+	task, err := h.store.CreateTask(ctx, "work", "create", "Real HC containment", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(fixture.root, "containment-checkout")
+	if err = os.Mkdir(checkout, 0700); err != nil {
+		t.Fatal(err)
+	}
+	worker := filepath.Join(fixture.root, "grok")
+	if err = os.WriteFile(worker, []byte("#!/bin/sh\nprintf 'sum-containment-marker\n'\nwhile :; do sleep 1; done\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: []string{worker}, Parentage: "no_parent", Cwd: checkout}, now)
+	if err == nil || !strings.Contains(err.Error(), "current machine or account authority is unavailable") {
+		t.Fatalf("authority-mismatched real launch error: %v", err)
+	}
+	if strings.Contains(err.Error(), "verified containment") {
+		t.Fatalf("real containment reported a cleanup failure: %v", err)
+	}
+	seen, err := h.store.InspectTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen.Intents) != 1 || seen.Intents[0].Address == "" {
+		t.Fatalf("contained real launch intents: %+v", seen.Intents)
+	}
+	intent := seen.Intents[0]
+	*fixture.terminal = intent.Address
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		observed, readErr := h.readbackForIntent(ctx, intent, intent.Address)
+		if readErr == nil && observed.Finished && !observed.Live {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			if readErr != nil {
+				t.Fatalf("contained real terminal was not readable: %v", readErr)
+			}
+			t.Fatalf("rejected real terminal was not killed: %+v", observed)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

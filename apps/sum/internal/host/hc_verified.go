@@ -31,12 +31,20 @@ type productionLaunchAuthority struct {
 }
 
 func (v productionLaunchAuthority) VerifyLaunch(ctx context.Context, task store.WorkTask, core hcclient.CoreIdentity) (launchAuthority, error) {
+	return v.verifyLaunchOn(ctx, task, core, "")
+}
+
+func (v productionLaunchAuthority) verifyLaunchOn(ctx context.Context, task store.WorkTask, core hcclient.CoreIdentity, boundSocket string) (launchAuthority, error) {
 	if core.ID == "" || core.Generation != 1 {
 		return launchAuthority{}, errors.New("launch authority has no verified HC core identity")
 	}
-	socket, err := canonicalHCSocket()
-	if err != nil {
-		return launchAuthority{}, err
+	socket := boundSocket
+	if socket == "" {
+		var err error
+		socket, err = canonicalHCSocket()
+		if err != nil {
+			return launchAuthority{}, err
+		}
 	}
 	verifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	conn, err := hcclient.DialVerified(verifyCtx, socket, core)
@@ -356,7 +364,13 @@ func (h *Host) qualifyLiveAuthority(ctx context.Context, task store.WorkTask, in
 		return terminalReadback{}, errors.New("launch refused: current machine or account authority is unavailable")
 	}
 	identity := hcclient.CoreIdentity{ID: observed.CoreID, Generation: observed.CoreGeneration}
-	authority, err := h.launchAuthority.VerifyLaunch(ctx, task, identity)
+	var authority launchAuthority
+	var err error
+	if verifier, ok := h.launchAuthority.(productionLaunchAuthority); ok && observed.Socket != "" {
+		authority, err = verifier.verifyLaunchOn(ctx, task, identity, observed.Socket)
+	} else {
+		authority, err = h.launchAuthority.VerifyLaunch(ctx, task, identity)
+	}
 	if err != nil || authority.Core != identity || identity.ID != intent.OriginalCoreID || identity.Generation != intent.OriginalCoreGeneration || authority.Host != intent.OriginalHost || authority.Account != intent.OriginalAccount {
 		return terminalReadback{}, errors.New("launch refused: current machine or account authority is unavailable")
 	}

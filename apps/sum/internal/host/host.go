@@ -58,6 +58,7 @@ type Host struct {
 	screenPause           time.Duration
 	screenBudget          time.Duration
 	attachReadbackTimeout time.Duration
+	controlTimeout        time.Duration
 }
 
 func Open(dir string) (*Host, error) {

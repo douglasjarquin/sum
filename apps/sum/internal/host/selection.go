@@ -2759,7 +2759,7 @@ func (h *Host) confirmedEvidence(ctx context.Context, task store.WorkTask, evide
 		if observed.Finished && store.LegacyLaunchIdentity(*intent, task.ID) {
 			return errors.New("legacy launch identity cannot qualify terminal evidence; writer and reservation remain unresolved")
 		}
-		row := store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
+		row := observed.listedTerminal()
 		if row.Address != intent.Address || row.Live || !row.Terminal || !store.TerminalIdentityMatches(*intent, task.ID, row) {
 			return errors.New("reconcile evidence does not match HC")
 		}

@@ -21,6 +21,33 @@ func configureSocketCore(core *socketHCCore, id, address string) {
 	core.address = address
 }
 
+func independentCanonicalSocket(t *testing.T, socket string) string {
+	t.Helper()
+	absolute, err := filepath.Abs(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func TestVerifiedAttachSelectorUsesGeneratedNameAndRefusesReplacementName(t *testing.T) {
+	intent := store.WorkIntent{Name: "sum-aaaaaaaaaaaaaaaaaaaaaaaaaa", Address: "t3"}
+	selector, err := verifiedAttachSelector(intent, terminalReadback{Name: intent.Name, Address: "t3"})
+	if err != nil || selector != intent.Name || selector == intent.Address {
+		t.Fatalf("generated attach selector %q error %v", selector, err)
+	}
+	if _, err = verifiedAttachSelector(intent, terminalReadback{Name: "sum-bbbbbbbbbbbbbbbbbbbbbbbbbb", Address: "t3"}); err == nil {
+		t.Fatal("replacement terminal reusing the short address with a different generated name was accepted")
+	}
+	if _, err = verifiedAttachSelector(store.WorkIntent{Address: "t3"}, terminalReadback{Address: "t3"}); err == nil {
+		t.Fatal("empty generated terminal name was accepted as an attach selector")
+	}
+}
+
 func controlTerminalParams(task store.WorkTask, intent store.WorkIntent) map[string]any {
 	return map[string]any{
 		"name": intent.Name,
@@ -287,6 +314,189 @@ func TestVerifiedControlSendRetriesUnsettledOutputThroughSendWorker(t *testing.T
 	}
 }
 
+func TestPostDispatchReadbackTimeoutRecordsAmbiguousAndClearsInFlight(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-control-launch-timeout-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	coreDir := filepath.Join(dir, "core")
+	if err = os.Mkdir(coreDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	core := startSocketHCCore(t, coreDir)
+	configureSocketCore(core, "core-one", "t3")
+	h := authorityTestHost(t, dir, core.socket, "work-account")
+	h.controlTimeout = 50 * time.Millisecond
+	req, task := prepareAuthorityLaunch(t, h, dir, nil)
+	core.mu.Lock()
+	core.hangGet = true
+	core.mu.Unlock()
+	started := time.Now()
+	_, err = h.launchWorker(context.Background(), req, 1700000000000)
+	if err == nil || !strings.Contains(err.Error(), "hc readback is not readable") {
+		t.Fatalf("hung post-dispatch readback error: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("hung post-dispatch readback did not time out promptly: %s", elapsed)
+	}
+	seen, err := h.store.InspectTask(context.Background(), "work", task.ID, 1700000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen.Intents) != 1 {
+		t.Fatalf("post-dispatch intents: %+v", seen.Intents)
+	}
+	intent := seen.Intents[0]
+	if intent.State != "ambiguous" || intent.Outcome != "ambiguous" || intent.Address != "t3" {
+		t.Fatalf("hung post-dispatch readback did not record an ambiguous started launch: %+v", intent)
+	}
+	if h.launchInFlight(intent.ID) {
+		t.Fatal("post-dispatch readback timeout left the launch in flight")
+	}
+	if core.methodCount("terminal.run") != 1 || core.methodCount("terminal.get") == 0 {
+		t.Fatalf("post-dispatch timeout fixture counts run=%d get=%d", core.methodCount("terminal.run"), core.methodCount("terminal.get"))
+	}
+}
+
+func TestVerifiedControlOperationsHaveServerSideDeadlines(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-control-deadline-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	coreDir := filepath.Join(dir, "core")
+	if err = os.Mkdir(coreDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	core := startSocketHCCore(t, coreDir)
+	configureSocketCore(core, "core-one", "t3")
+	h := authorityTestHost(t, dir, core.socket, "work-account")
+	req, task := prepareAuthorityLaunch(t, h, dir, nil)
+	ctx := context.Background()
+	const now int64 = 1700000000000
+	task, err = h.launchWorker(ctx, req, now)
+	if err != nil {
+		t.Fatalf("launch for control deadline: %v", err)
+	}
+	h.controlTimeout = 50 * time.Millisecond
+	core.mu.Lock()
+	core.hangGet = true
+	core.mu.Unlock()
+	operations := []struct {
+		name   string
+		invoke func() error
+	}{
+		{"observe", func() error {
+			_, err := h.observeWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+			return err
+		}},
+		{"read", func() error {
+			_, _, err := h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+			return err
+		}},
+		{"send", func() error {
+			_, err := h.sendWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Text: "payload"}, now)
+			return err
+		}},
+		{"interrupt", func() error {
+			_, err := h.interruptWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+			return err
+		}},
+		{"attach", func() error {
+			_, _, _, err := h.attachWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+			return err
+		}},
+	}
+	for _, operation := range operations {
+		t.Run(operation.name, func(t *testing.T) {
+			started := time.Now()
+			if err := operation.invoke(); err == nil {
+				t.Fatal("hung verified control operation succeeded")
+			}
+			if elapsed := time.Since(started); elapsed > 2*time.Second {
+				t.Fatalf("hung verified control operation did not time out promptly: %s", elapsed)
+			}
+		})
+	}
+}
+
+func TestRejectedStartedLaunchContainment(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		mutate           func(*socketHCCore)
+		wantKill         int
+		wantFailure      bool
+		wantStateLive    bool
+		wantNoContainErr bool
+		mismatchCommand  bool
+	}{
+		{name: "command mismatch is contained", wantKill: 1, mismatchCommand: true},
+		{name: "kill failure is surfaced", mutate: func(core *socketHCCore) { core.failKills(1) }, wantKill: 1, wantFailure: true, wantStateLive: true, mismatchCommand: true},
+		{name: "wrong task label is not killed", mutate: func(core *socketHCCore) {
+			core.labelsOverride = map[string]any{"sum_task": "999", "sum_attempt": "1"}
+		}, wantNoContainErr: true, wantStateLive: true},
+		{name: "wrong generated name is not killed", mutate: func(core *socketHCCore) {
+			wrong := "sum-bbbbbbbbbbbbbbbbbbbbbbbbbb"
+			core.nameOverride = &wrong
+		}, wantNoContainErr: true, wantStateLive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := os.MkdirTemp("/tmp", "sum-containment-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			coreDir := filepath.Join(dir, "core")
+			if err = os.Mkdir(coreDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			core := startSocketHCCore(t, coreDir)
+			configureSocketCore(core, "core-one", "t3")
+			h := authorityTestHost(t, dir, core.socket, "work-account")
+			req, task := prepareAuthorityLaunch(t, h, dir, nil)
+			if tc.mismatchCommand {
+				core.observedArgv = []string{"unapproved-worker"}
+			}
+			if tc.mutate != nil {
+				tc.mutate(core)
+			}
+			_, err = h.launchWorker(context.Background(), req, 1700000000000)
+			if err == nil || !strings.Contains(err.Error(), "launch refused: HC readback does not match the verified launch") {
+				t.Fatalf("containment launch error: %v", err)
+			}
+			if tc.wantFailure && !strings.Contains(err.Error(), "verified containment failed") {
+				t.Fatalf("containment failure was not surfaced separately: %v", err)
+			}
+			if !tc.wantFailure && strings.Contains(err.Error(), "verified containment failed") {
+				t.Fatalf("successful or skipped containment reported a failure: %v", err)
+			}
+			if tc.wantNoContainErr && strings.Contains(err.Error(), "verified containment") {
+				t.Fatalf("identity mismatch reported containment as a failure: %v", err)
+			}
+			if got := core.methodCount("terminal.kill"); got != tc.wantKill {
+				t.Fatalf("terminal.kill count = %d, want %d", got, tc.wantKill)
+			}
+			core.mu.Lock()
+			state := core.state
+			core.mu.Unlock()
+			if tc.wantStateLive && state != "live" {
+				t.Fatalf("terminal was killed despite the fixture expectation: state %q", state)
+			}
+			if !tc.wantStateLive && state != "finished" {
+				t.Fatalf("rejected terminal was not contained: state %q", state)
+			}
+			seen, inspectErr := h.store.InspectTask(context.Background(), "work", task.ID, 1700000000000)
+			if inspectErr != nil {
+				t.Fatal(inspectErr)
+			}
+			if len(seen.Intents) != 1 || seen.Intents[0].State != "ambiguous" || seen.Intents[0].Outcome != "rejected" || seen.Intents[0].Address != "t3" {
+				t.Fatalf("rejected started launch state: %+v", seen.Intents)
+			}
+		})
+	}
+}
+
 func TestAttachWorkerReturnsVerifiedSocketAndRefusesUnverifiedTargets(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -342,15 +552,15 @@ func TestAttachWorkerReturnsVerifiedSocketAndRefusesUnverifiedTargets(t *testing
 				tc.mutate(core1, task, intent)
 			}
 			if tc.foreign {
+				params := controlTerminalParams(task, intent)
+				params["name"] = "sum-bbbbbbbbbbbbbbbbbbbbbbbbbb"
+				core2.seedTerminal(params)
 				t.Setenv("HC_SOCKET", core2.socket)
 			}
 			response := h.handleTask(protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})
 			if tc.wantSocket {
-				wantSocket, socketErr := canonicalSocketPath(core1.socket)
-				if socketErr != nil {
-					t.Fatal(socketErr)
-				}
-				if response.Error != "" || response.Attach != "t3" || response.AttachSocket != wantSocket {
+				wantSocket := independentCanonicalSocket(t, core1.socket)
+				if response.Error != "" || response.Attach != intent.Name || response.AttachSocket != wantSocket {
 					t.Fatalf("attach response: %+v socket %q", response, wantSocket)
 				}
 				return
@@ -394,11 +604,8 @@ func TestAttachWorkerReturnsCanonicalSocketForRelativeHCOverride(t *testing.T) {
 		t.Fatalf("launch for relative attach socket: %v", err)
 	}
 	response := h.handleTask(protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})
-	wantSocket, err := canonicalSocketPath(core.socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if response.Error != "" || response.Attach != "t3" || response.AttachSocket != wantSocket || !filepath.IsAbs(response.AttachSocket) {
+	wantSocket := independentCanonicalSocket(t, core.socket)
+	if response.Error != "" || response.Attach != task.Intents[0].Name || response.AttachSocket != wantSocket || !filepath.IsAbs(response.AttachSocket) {
 		t.Fatalf("relative socket attach response: %+v want %q", response, wantSocket)
 	}
 }
@@ -451,11 +658,8 @@ func TestAttachWorkerKeepsTheVerifiedSocketWhenResolutionChanges(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("attach did not return after delayed readback")
 	}
-	wantSocket, err := canonicalSocketPath(core1.socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.response.Error != "" || result.response.Attach != "t3" || result.response.AttachSocket != wantSocket {
+	wantSocket := independentCanonicalSocket(t, core1.socket)
+	if result.response.Error != "" || result.response.Attach != task.Intents[0].Name || result.response.AttachSocket != wantSocket {
 		t.Fatalf("resolution-change attach response: %+v want socket %q", result.response, wantSocket)
 	}
 	if core2.methodCount("terminal.get") != 0 || core2.methodCount("terminal.read") != 0 {
@@ -501,6 +705,7 @@ func TestAttachWorkerReadbackTimeoutAndCloseCancellation(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	h.attachReadbackTimeout = time.Minute
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- h.Serve() }()
 	type callResult struct {

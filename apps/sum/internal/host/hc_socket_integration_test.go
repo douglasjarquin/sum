@@ -37,10 +37,13 @@ type socketHCCore struct {
 	templateOverride  *string
 	templateOmit      bool
 	templateNull      bool
+	nameOverride      *string
+	labelsOverride    map[string]any
 	hangGet           bool
 	delayGet          chan struct{}
 	clearOnKeys       bool
 	sendFailures      int
+	killFailures      int
 	methodCounts      map[string]int
 	methodParams      map[string]map[string]any
 }
@@ -106,7 +109,7 @@ func (f *socketHCCore) serve(conn net.Conn) {
 				coreID = f.foreignID
 			}
 			f.mu.Unlock()
-			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23", "core": map[string]any{"id": coreID}, "methods": []string{"terminal.run", "terminal.get", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt"}, "framed": false, "features": []string{}}})
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23", "core": map[string]any{"id": coreID}, "methods": []string{"terminal.run", "terminal.get", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.kill"}, "framed": false, "features": []string{}}})
 		case "terminal.run":
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
@@ -121,18 +124,6 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.mu.Unlock()
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		case "terminal.get":
-			f.mu.Lock()
-			hang := f.hangGet
-			f.mu.Unlock()
-			if hang {
-				var discard map[string]any
-				if json.Unmarshal(req.Params, &discard) == nil {
-					f.mu.Lock()
-					f.recordSocketMethod(req.Method, discard)
-					f.mu.Unlock()
-				}
-				select {}
-			}
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
@@ -141,6 +132,16 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.mu.Lock()
 			f.getCount++
 			f.recordSocketMethod(req.Method, params)
+			hang := f.hangGet
+			delay := f.delayGet
+			f.mu.Unlock()
+			if delay != nil {
+				<-delay
+			}
+			if hang {
+				select {}
+			}
+			f.mu.Lock()
 			run := copySocketParams(f.runParams)
 			var result map[string]any
 			if run != nil && params["terminal"] == f.address {
@@ -152,7 +153,7 @@ func (f *socketHCCore) serve(conn net.Conn) {
 				continue
 			}
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
-		case "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt":
+		case "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.kill":
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
@@ -182,6 +183,15 @@ func (f *socketHCCore) serve(conn net.Conn) {
 					result = map[string]any{"turn": 1, "status": f.status}
 				case "terminal.interrupt":
 					result = map[string]any{"outcome": "stopped", "key": "esc"}
+				case "terminal.kill":
+					if f.killFailures > 0 {
+						f.killFailures--
+						sendErr = "kill refused"
+					} else {
+						f.state = "finished"
+						f.status = ""
+						result = f.terminalLocked(f.runParams)
+					}
 				}
 			}
 			f.mu.Unlock()
@@ -202,11 +212,17 @@ func (f *socketHCCore) serve(conn net.Conn) {
 
 func (f *socketHCCore) terminalLocked(params map[string]any) map[string]any {
 	name, _ := params["name"].(string)
+	if f.nameOverride != nil {
+		name = *f.nameOverride
+	}
 	cwd, _ := params["cwd"].(string)
 	if f.workspaceOverride != nil {
 		cwd = *f.workspaceOverride
 	}
 	labels, _ := params["labels"].(map[string]any)
+	if f.labelsOverride != nil {
+		labels = copySocketParams(f.labelsOverride)
+	}
 	template := any("pin")
 	if f.templateOverride != nil {
 		template = *f.templateOverride
@@ -257,6 +273,12 @@ func (f *socketHCCore) failSends(count int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sendFailures = count
+}
+
+func (f *socketHCCore) failKills(count int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.killFailures = count
 }
 
 func (f *socketHCCore) methodParam(method string) map[string]any {

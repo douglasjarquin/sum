@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,10 @@ type terminalReadback struct {
 	TaskID         int64
 	Attempt        int64
 	Argv           []string
+}
+
+func (observed terminalReadback) listedTerminal() store.ListedTerminal {
+	return store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
 }
 
 // WorkerLauncher is the qualified HC boundary. A nil launcher uses the installed hc binary.
@@ -751,8 +756,10 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 			}
 			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", scopeErr)
 		}
-		observed, obsErr := h.readbackForIntent(ctx, intent, record.Address)
+		verifyCtx, cancelVerify := h.boundedVerifiedControl(ctx)
+		observed, obsErr := h.readbackForIntent(verifyCtx, intent, record.Address)
 		if obsErr != nil {
+			cancelVerify()
 			record.Kind = "ambiguous"
 			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("hc readback is not readable"))
 		}
@@ -761,14 +768,17 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		if len(expectedArgv) == 0 {
 			expectedArgv = req.Argv
 		}
-		observed, obsErr = h.qualifyLiveAuthority(ctx, task, intent, observed)
+		observed, obsErr = h.qualifyLiveAuthority(verifyCtx, task, intent, observed)
+		cancelVerify()
 		if obsErr != nil {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", obsErr)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, obsErr)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 		if !qualifiedLiveWorker(intent, task.ID, record.Address, observed) || record.Address == "" || observed.Workspace != cwd || observed.Host == "" || !approvedHostMatches(task, observed.Host) || (len(expectedArgv) > 0 && !argvReadbackMatches(expectedArgv, observed.Argv, named, namedScalar)) || (named && !templateReadbackMatches(task.Selection.Template, observed.Template)) || (approvedAccount != "" && observed.Account != approvedAccount) {
 			record.Kind = "rejected"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("launch refused: HC readback does not match the verified launch"))
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, errors.New("launch refused: HC readback does not match the verified launch"))
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 		record.Workspace = observed.Workspace
 		record.Host = observed.Host
@@ -784,7 +794,8 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	}
 	if record.Kind == "started" && approvedAccount != "" && record.Account != approvedAccount {
 		record.Kind = "rejected"
-		return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("launch refused: HC readback does not match the approved account"))
+		cause := h.withStartedContainment(ctx, task, intent, record.Address, errors.New("launch refused: HC readback does not match the approved account"))
+		return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 	}
 	if record.Kind == "started" && task.Selection != nil && (task.Selection.ReservationState == admission.Reserved || task.Selection.ReservationState == admission.Uncertain) && task.Selection.ReservationID != "" {
 		if err = h.bindPrivateCommand(ctx, &req, task.Selection); err != nil && (task.Selection.Template != "") {
@@ -1211,6 +1222,21 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func (h *Host) withStartedContainment(ctx context.Context, task store.WorkTask, intent store.WorkIntent, address string, cause error) error {
+	launcher, verified := h.controlLauncher(task, intent).(verifiedControlLauncher)
+	if !verified {
+		return cause
+	}
+	attempted, err := launcher.killIfBound(ctx, address)
+	if err == nil {
+		return cause
+	}
+	if attempted {
+		return errors.Join(cause, fmt.Errorf("verified containment failed: %w", err))
+	}
+	return errors.Join(cause, fmt.Errorf("verified containment was unavailable: %w", err))
+}
+
 func (h *Host) recordLaunchFailure(ctx context.Context, req protocol.Request, task store.WorkTask, intent *store.WorkIntent, kind string, cause error) error {
 	return h.recordLaunchResultFailure(ctx, req, task, intent, store.LaunchRecord{Kind: kind}, kind, cause)
 }
@@ -1463,7 +1489,7 @@ func listedLive(address string, listOK bool, listed []store.ListedTerminal) bool
 }
 
 func qualifiedLiveWorker(intent store.WorkIntent, taskID int64, address string, observed terminalReadback) bool {
-	row := store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
+	row := observed.listedTerminal()
 	return row.Address == address && row.Live && !row.Terminal && store.TerminalIdentityMatches(intent, taskID, row)
 }
 
@@ -1472,7 +1498,7 @@ func (h *Host) qualifiedTerminalExit(ctx context.Context, intent store.WorkInten
 	if err != nil {
 		return store.ListedTerminal{}, false
 	}
-	row := store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
+	row := observed.listedTerminal()
 	return row, row.Address == address && row.Terminal && !row.Live && store.TerminalIdentityMatches(intent, taskID, row)
 }
 
@@ -2109,6 +2135,10 @@ func splitShellCommand(command string) ([]string, error) {
 		if quote == '"' {
 			if c == '\\' && i+1 < len(command) {
 				next := command[i+1]
+				if next == '\n' {
+					i++
+					continue
+				}
 				if next == '"' || next == '\\' || next == '$' || next == '`' {
 					word.WriteByte(next)
 					i++
@@ -2153,7 +2183,7 @@ func splitShellCommand(command string) ([]string, error) {
 			if !inWord && c == '#' {
 				return nil, errors.New("unsupported shell comment")
 			}
-			if strings.ContainsRune("$;|&<>()*?[~{}", rune(c)) {
+			if strings.ContainsRune("$`;|&<>()*?[~{}", rune(c)) {
 				return nil, errors.New("unsupported shell syntax")
 			}
 			word.WriteByte(c)
@@ -2233,7 +2263,9 @@ func (h *Host) observeWorker(ctx context.Context, req protocol.Request, now int6
 			break
 		}
 	}
-	readback, err := h.readbackForIntent(ctx, original, task.Writer.Address)
+	readCtx, cancelRead := h.boundedVerifiedControl(ctx)
+	readback, err := h.readbackForIntent(readCtx, original, task.Writer.Address)
+	cancelRead()
 	if err != nil {
 		return task, err
 	}
@@ -2266,7 +2298,7 @@ func (h *Host) observeWorker(ctx context.Context, req protocol.Request, now int6
 		if store.LegacyLaunchIdentity(*observed, task.ID) {
 			return task, errors.New("legacy launch identity cannot qualify terminal evidence; writer and reservation remain unresolved")
 		}
-		row := store.ListedTerminal{Address: readback.Address, Name: readback.Name, Host: readback.Host, CoreID: readback.CoreID, CoreGeneration: readback.CoreGeneration, TaskID: readback.TaskID, Attempt: readback.Attempt, Live: readback.Live, Terminal: readback.Finished}
+		row := readback.listedTerminal()
 		if row.Address != task.Writer.Address || row.Live || !row.Terminal || !store.TerminalIdentityMatches(*observed, task.ID, row) {
 			return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 		}
@@ -2778,6 +2810,17 @@ func (h *Host) attachTimeout() time.Duration {
 	return 5 * time.Second
 }
 
+func (h *Host) verifiedControlTimeout() time.Duration {
+	if h != nil && h.controlTimeout > 0 {
+		return h.controlTimeout
+	}
+	return 10 * time.Second
+}
+
+func (h *Host) boundedVerifiedControl(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, h.verifiedControlTimeout())
+}
+
 func (h *Host) attachWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, string, string, error) {
 	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	if err != nil {
@@ -2807,7 +2850,18 @@ func (h *Host) attachWorker(ctx context.Context, req protocol.Request, now int64
 			return task, "", "", errors.New("HC control target has no verified absolute socket")
 		}
 	}
-	return task, task.Writer.Address, socket, nil
+	selector, err := verifiedAttachSelector(intent, observed)
+	if err != nil {
+		return task, "", "", err
+	}
+	return task, selector, socket, nil
+}
+
+func verifiedAttachSelector(intent store.WorkIntent, observed terminalReadback) (string, error) {
+	if intent.Name == "" || observed.Name != intent.Name {
+		return "", errors.New("HC control target does not match the verified launch")
+	}
+	return intent.Name, nil
 }
 
 func (h *Host) writerStillHeld(ctx context.Context, req protocol.Request, task store.WorkTask, intent store.WorkIntent) error {

@@ -848,6 +848,52 @@ func TestNamedReadbackAcceptsTheDocumentedShellForm(t *testing.T) {
 	if argvReadbackMatches(bracket, []string{"sh", "-c", "/bin/grok a]b"}, true, "/bin/grok a]b ") {
 		t.Fatal("a changed scalar was accepted")
 	}
+	substitution := "/bin/grok `sh payload`"
+	if _, err := splitShellCommand(substitution); err == nil {
+		t.Fatal("unquoted backtick command substitution was parsed")
+	}
+	if argvReadbackMatches([]string{"/bin/grok", "`sh", "payload`"}, []string{"sh", "-c", substitution}, true, substitution) {
+		t.Fatal("unquoted backtick command substitution matched the verified launch")
+	}
+	singleQuoted := "/bin/grok '`sh payload`'"
+	escaped := "/bin/grok \\" + "`sh payload" + "\\`"
+	for _, literal := range []struct {
+		scalar string
+		argv   []string
+	}{
+		{singleQuoted, []string{"/bin/grok", "`sh payload`"}},
+		{escaped, []string{"/bin/grok", "`sh", "payload`"}},
+	} {
+		split, err := splitShellCommand(literal.scalar)
+		if err != nil || !argvEqual(split, literal.argv) {
+			t.Fatalf("literal backtick scalar %q split as %#v: %v", literal.scalar, split, err)
+		}
+		if !argvReadbackMatches(literal.argv, []string{"sh", "-c", literal.scalar}, true, literal.scalar) {
+			t.Fatalf("literal backtick scalar %q did not match the verified launch", literal.scalar)
+		}
+	}
+	continued, err := splitShellCommand("/bin/grok \"a\\\nb\"")
+	if err != nil || !argvEqual(continued, []string{"/bin/grok", "ab"}) {
+		t.Fatalf("double-quoted backslash-newline continuation split as %#v: %v", continued, err)
+	}
+	for _, metachar := range []string{"$", "`", ";", "|", "&", "<", ">", "(", ")", "*", "?", "[", "~", "{", "}"} {
+		if _, err := splitShellCommand("/bin/grok worker" + metachar + "payload"); err == nil {
+			t.Fatalf("unquoted shell metacharacter %q was parsed", metachar)
+		}
+	}
+}
+
+func TestLegacyNamedReadbackRejectsUnquotedBacktick(t *testing.T) {
+	expected := []string{"worker", "`sh", "payload`"}
+	scalar := "worker `sh payload`"
+	wrapped := []string{"sh", "-c", scalar}
+	if argvReadbackMatches(expected, wrapped, true, scalar) {
+		t.Fatal("legacy named-template readback accepted unquoted backtick command substitution")
+	}
+	digest := store.CommandDigest(expected)
+	if store.CommandDigestMatches(digest, commandForDigest(wrapped, true, scalar, expected)) {
+		t.Fatal("legacy named-template digest accepted unquoted backtick command substitution")
+	}
 }
 
 func TestWrappedReadbackMatchesThePrivateDigest(t *testing.T) {

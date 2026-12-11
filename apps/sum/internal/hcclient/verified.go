@@ -92,7 +92,7 @@ func (v *VerifiedConn) Call(expected CoreIdentity, method string, params any, re
 		return fmt.Errorf("%w: no matching core binding", ErrNotSubmitted)
 	}
 	switch method {
-	case "terminal.get", "terminal.run", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt":
+	case "terminal.get", "terminal.run", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.kill":
 	default:
 		return fmt.Errorf("%w: unsupported HC operation", ErrNotSubmitted)
 	}

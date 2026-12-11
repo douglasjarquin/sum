@@ -168,10 +168,7 @@ func (g Gate) Start(ctx context.Context, useID string, qualified []string, key s
 			return nil, err
 		}
 	}
-	hooks := append([]string(nil), qualified...)
-	if hooks == nil {
-		hooks = []string{}
-	}
+	hooks := append([]string{}, qualified...)
 	if err = admitUse(contract, useID, hooks, key, disabled); err != nil {
 		return nil, err
 	}
@@ -265,7 +262,7 @@ func (g Gate) consumerInvocation(useID string, qualified []string, taskRevision 
 	if categories == nil {
 		categories = []string{}
 	}
-	categories = append([]string(nil), categories...)
+	categories = append([]string{}, categories...)
 	for i := 1; i < len(categories); i++ {
 		for j := i; j > 0 && categories[j] < categories[j-1]; j-- {
 			categories[j], categories[j-1] = categories[j-1], categories[j]
@@ -327,14 +324,14 @@ func preserveOrder(values []string) []string {
 	if len(values) == 0 {
 		return []string{"native"}
 	}
-	return append([]string(nil), values...)
+	return append([]string{}, values...)
 }
 
 func sortedCopy(values []string) []string {
 	if len(values) == 0 {
 		return []string{"native"}
 	}
-	copied := append([]string(nil), values...)
+	copied := append([]string{}, values...)
 	for i := 1; i < len(copied); i++ {
 		for j := i; j > 0 && copied[j] < copied[j-1]; j-- {
 			copied[j], copied[j-1] = copied[j-1], copied[j]
