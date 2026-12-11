@@ -10,7 +10,7 @@ import (
 )
 
 func taskUsage() string {
-	return "Usage: /board · /task-add TITLE on-request|when-ready · /task-queue ID · /task-start ID · /task-park ID · /task-resume ID · /task-cancel ID · /task-interrupt ID · /task-inspect ID · /task-attach ID · /task-close ID AUTHORITY EVIDENCE · /task-launch ID PROFILE HARNESS PARENTAGE CWD -- ARGV · /task-observe ID · /task-send ID TEXT · /task-read ID · /task-reconcile ID"
+	return "Usage: /board · /task-add TITLE on-request|when-ready · /task-queue ID · /task-start ID · /task-park ID · /task-resume ID · /task-cancel ID · /task-interrupt ID · /task-inspect ID · /task-attach ID · /task-close ID AUTHORITY EVIDENCE · /task-select ID ROLE WORKTREE POLICY [coordination DIR] [pin PIN] [preference NAME] [remainder FILE] [project NAME] [operation NAME] [require CAP] [account REF] · /task-admit ID reserve|release|reconcile WORKTREE [COORDINATION] [EVIDENCE] · /task-launch ID auto HARNESS PARENTAGE [PARENT] CWD · /task-launch ID PROFILE HARNESS PARENTAGE CWD -- ARGV · /task-observe ID · /task-send ID TEXT · /task-read ID · /task-reconcile ID"
 }
 
 func taskRequest(space, text, requestID string) (protocol.Request, bool) {
@@ -59,8 +59,32 @@ func taskRequest(space, text, requestID string) (protocol.Request, bool) {
 		req.TaskID = id
 		rest := strings.TrimSpace(strings.TrimPrefix(text, "/task-send"))
 		req.Text = strings.TrimSpace(strings.TrimPrefix(rest, parts[1]))
+	case "/task-select":
+		quoted, ok := splitQuoted(text)
+		if !ok {
+			return protocol.Request{}, false
+		}
+		parsed, ok := parseSelect(req, quoted)
+		if !ok {
+			return protocol.Request{}, false
+		}
+		req = parsed
+	case "/task-admit":
+		quoted, ok := splitQuoted(text)
+		if !ok {
+			return protocol.Request{}, false
+		}
+		parsed, ok := parseAdmit(req, quoted)
+		if !ok {
+			return protocol.Request{}, false
+		}
+		req = parsed
 	case "/task-launch":
-		id, profile, harness, parentage, parent, cwd, argv, ok := parseLaunch(parts)
+		quoted, ok := splitQuoted(text)
+		if !ok {
+			return protocol.Request{}, false
+		}
+		id, profile, harness, parentage, parent, cwd, argv, ok := parseLaunch(quoted)
 		if !ok {
 			return protocol.Request{}, false
 		}
@@ -98,6 +122,26 @@ func parseLaunch(parts []string) (id int64, profile, harness, parentage, parent,
 			break
 		}
 	}
+	if dash < 0 && len(parts) >= 6 && parts[2] == "auto" {
+		id, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			return 0, "", "", "", "", "", nil, false
+		}
+		switch parts[4] {
+		case "no_parent":
+			if len(parts) != 6 {
+				return 0, "", "", "", "", "", nil, false
+			}
+			return id, parts[2], parts[3], parts[4], "", parts[5], nil, true
+		case "qualified_parent", "outlive_parent":
+			if len(parts) != 7 {
+				return 0, "", "", "", "", "", nil, false
+			}
+			return id, parts[2], parts[3], parts[4], parts[5], parts[6], nil, true
+		default:
+			return 0, "", "", "", "", "", nil, false
+		}
+	}
 	if dash < 6 || dash == len(parts)-1 {
 		return 0, "", "", "", "", "", nil, false
 	}
@@ -124,9 +168,129 @@ func parseLaunch(parts []string) (id int64, profile, harness, parentage, parent,
 	return id, profile, harness, parentage, parent, cwd, parts[dash+1:], true
 }
 
+func parseSelect(req protocol.Request, parts []string) (protocol.Request, bool) {
+	if len(parts) < 5 {
+		return req, false
+	}
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return req, false
+	}
+	req.Command = "select-worker"
+	req.TaskID = id
+	req.Role = parts[2]
+	req.Cwd = parts[3]
+	req.PolicyPath = parts[4]
+	index := 5
+	if index < len(parts) && !selectKeyword(parts[index]) {
+		req.Coordination = parts[index]
+		index++
+	}
+	for index < len(parts) {
+		if index+1 >= len(parts) || !selectKeyword(parts[index]) {
+			return req, false
+		}
+		value := parts[index+1]
+		switch parts[index] {
+		case "pin":
+			req.Pin = value
+		case "preference":
+			req.Preference = value
+		case "coordination":
+			req.Coordination = value
+		case "remainder":
+			req.Remainder = append(req.Remainder, value)
+		case "project":
+			req.Repo = value
+		case "operation":
+			req.Operation = value
+		case "require":
+			req.Require = append(req.Require, value)
+		case "account":
+			req.AccountEvidence = append(req.AccountEvidence, value)
+		}
+		index += 2
+	}
+	return req, true
+}
+
+func selectKeyword(value string) bool {
+	switch value {
+	case "pin", "preference", "coordination", "remainder", "project", "operation", "require", "account":
+		return true
+	default:
+		return false
+	}
+}
+
+func splitQuoted(text string) ([]string, bool) {
+	var parts []string
+	var buf strings.Builder
+	quote := false
+	for _, r := range text {
+		switch {
+		case r == '"':
+			quote = !quote
+		case (r == ' ' || r == '\t') && !quote:
+			if buf.Len() > 0 {
+				parts = append(parts, buf.String())
+				buf.Reset()
+			}
+		default:
+			buf.WriteRune(r)
+		}
+	}
+	if quote {
+		return nil, false
+	}
+	if buf.Len() > 0 {
+		parts = append(parts, buf.String())
+	}
+	return parts, true
+}
+
+func parseAdmit(req protocol.Request, parts []string) (protocol.Request, bool) {
+	if len(parts) < 4 || len(parts) > 6 {
+		return req, false
+	}
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || (parts[2] != "reserve" && parts[2] != "release" && parts[2] != "reconcile") {
+		return req, false
+	}
+	req.Command = "admit-worker"
+	req.TaskID = id
+	req.Admission = parts[2]
+	req.Checkout = parts[3]
+	req.Cwd = parts[3]
+	switch len(parts) {
+	case 4:
+		return req, parts[2] != "reconcile"
+	case 5:
+		if parts[2] == "reconcile" && admitEvidence(parts[4]) {
+			req.Evidence = parts[4]
+			return req, true
+		}
+		req.Coordination = parts[4]
+		return req, parts[2] != "reconcile"
+	default:
+		req.Coordination = parts[4]
+		req.Evidence = parts[5]
+		return req, parts[2] == "reconcile" && admitEvidence(parts[5])
+	}
+}
+
+func admitEvidence(value string) bool {
+	switch value {
+	case "live", "settled", "failed", "uncertain":
+		return true
+	default:
+		return false
+	}
+}
+
 func clearsBusy(command string) bool {
 	switch command {
-	case "board", "create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "inspect-task", "cancel-task", "interrupt-worker", "attach-worker", "launch-worker", "observe-worker", "send-worker", "read-worker", "reconcile-worker":
+	case "board", "create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "inspect-task", "cancel-task", "interrupt-worker", "attach-worker", "launch-worker", "observe-worker", "send-worker", "read-worker", "reconcile-worker", "select-worker", "admit-worker", "judge-advice":
 		return true
 	default:
 		return false

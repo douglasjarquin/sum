@@ -20,9 +20,7 @@ func definition(executable string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`, `$`, `$$`)
-	escaped := replacer.Replace(executable)
-	return []byte("[Unit]\nDescription=Sum Thread host\n\n[Service]\nEnvironment=\"SUM_STATE_DIR=" + replacer.Replace(state) + "\"\nExecStart=\"" + escaped + "\" host run\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"), nil
+	return []byte(linuxUnit(executable, state, os.Getenv("SUM_HELPER_CHECKOUT"), os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"), os.Getenv("SUM_JUDGMENT_GRANTS"), os.Getenv("SUM_ACCOUNT_EVIDENCE"))), nil
 }
 func unitPath() (string, error) {
 	dir, err := os.UserConfigDir()

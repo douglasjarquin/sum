@@ -11,6 +11,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
 func TestApprovedWorkerCommandsOutlastStartup(t *testing.T) {
@@ -102,5 +103,33 @@ func TestApprovedThreadCommandsShowTheBoardAndRefuseAttachWithoutAWriter(t *test
 	req, ok := taskRequest("work", "/task-launch 3 pin grok no_parent /work -- grok brief", "id")
 	if !ok || req.Command != "launch-worker" || len(req.Argv) != 2 || req.Cwd != "/work" {
 		t.Fatalf("launch command: %+v %v", req, ok)
+	}
+	req, ok = taskRequest("work", "/task-launch 3 pin grok no_parent \"/work tree\" -- grok brief", "id")
+	if !ok || req.Cwd != "/work tree" {
+		t.Fatalf("quoted launch: %+v %v", req, ok)
+	}
+	req, ok = taskRequest("work", "/task-admit 4 reserve /checkout", "id")
+	if !ok || req.Command != "admit-worker" || req.Cwd != "/checkout" || req.Coordination != "" {
+		t.Fatalf("admit without namespace: %+v %v", req, ok)
+	}
+	req, ok = taskRequest("work", "/task-select 4 worker /checkout /policy", "id")
+	if !ok || req.Command != "select-worker" || req.Cwd != "/checkout" || req.PolicyPath != "/policy" || req.Coordination != "" {
+		t.Fatalf("select without options: %+v %v", req, ok)
+	}
+	req, ok = taskRequest("work", "/task-select 4 worker /checkout /policy /coordination preference use-before-reset", "id")
+	if !ok || req.Command != "select-worker" || req.Preference != "use-before-reset" || req.Pin != "" || req.Cwd != "/checkout" || req.Checkout != "" {
+		t.Fatalf("select command: %+v %v", req, ok)
+	}
+	req, ok = taskRequest("work", "/task-select 4 worker \"/work tree\" /policy remainder \"/quota file.json\" project sum", "id")
+	if !ok || req.Cwd != "/work tree" || len(req.Remainder) != 1 || req.Remainder[0] != "/quota file.json" || req.Repo != "sum" {
+		t.Fatalf("quoted select command: %+v %v", req, ok)
+	}
+}
+
+func TestInspectShowsSelectionReason(t *testing.T) {
+	m := model{width: 80, height: 24, space: "work", task: &store.WorkTask{ID: 4, Lifecycle: "active", Activity: "idle", Group: "queued", Selection: &store.Selection{Text: "pin grok-4-7-high-worker; preference balance-included-capacity; excluded codex-astra-62-med-fast", ReservationState: "uncertain", Coordination: "/coordination"}}}
+	view := m.View().Content
+	if !strings.Contains(view, "pin grok-4-7-high-worker") || !strings.Contains(view, "excluded codex-astra-62-med-fast") || !strings.Contains(view, "uncertain") {
+		t.Fatalf("inspect view: %s", view)
 	}
 }

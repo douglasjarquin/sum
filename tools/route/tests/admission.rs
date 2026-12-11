@@ -1,6 +1,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -201,37 +202,53 @@ fn lifecycle_json_errors_limits_and_restart_recovery_work() {
         duplicate.2.contains("assignment-active") || duplicate.2.contains("checkout-writer-active")
     );
 
-    for (subcommand, extra, want) in [
-        (
-            "commit",
-            vec![
-                "--policy-revision",
-                "policy",
-                "--template-revision",
-                "template",
-                "--pool-limit",
-                "2",
-            ],
-            "active",
-        ),
-        ("reconcile", vec!["--evidence", "uncertain"], "uncertain"),
-        ("reconcile", vec!["--evidence", "settled"], "settled"),
-    ] {
-        let mut args = vec![
-            subcommand.into(),
-            "--coordination-dir".into(),
-            dir.to_string_lossy().into_owned(),
-            "--reservation-id".into(),
-            id.clone(),
-        ];
-        args.extend(extra.into_iter().map(str::to_string));
-        let (code, stdout, stderr) = run(&args);
-        assert_eq!(code, 0, "{subcommand}: {stderr}");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["state"],
-            want
-        );
-    }
+    let committed = run(&[
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-limit".into(),
+        "2".into(),
+    ]);
+    assert_eq!(committed.0, 0, "{}", committed.2);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&committed.1).unwrap()["state"],
+        "active"
+    );
+    let demoted = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--evidence".into(),
+        "uncertain".into(),
+    ]);
+    assert_eq!(demoted.0, 2, "{}", demoted.2);
+    assert!(
+        demoted.2.contains("reservation-not-releasable"),
+        "an active receipt accepted an uncertain claim: {}",
+        demoted.2
+    );
+    let settled = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--evidence".into(),
+        "settled".into(),
+    ]);
+    assert_eq!(settled.0, 0, "{}", settled.2);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&settled.1).unwrap()["state"],
+        "settled"
+    );
     let args = vec![
         "reservations".into(),
         "--coordination-dir".into(),
@@ -1158,4 +1175,667 @@ fn persisted_empty_and_oversized_identity_records_fail_closed() {
         assert_eq!(exact.0, 2, "exact read accepted {assignment:?}");
         let _ = fs::remove_dir_all(root);
     }
+}
+
+#[test]
+fn reserve_refuses_a_policy_file_that_does_not_match_the_revision() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let policy = root.join("policy.json");
+    fs::write(&policy, br#"{"version":1}"#).unwrap();
+    let mut args = reserve_args(&dir, &checkout, "bound");
+    args.push("--policy".into());
+    args.push(policy.to_string_lossy().into_owned());
+    let (code, _stdout, stderr) = run(&args);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("policy-revision-mismatch"),
+        "policy binding: {stderr}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn governed_commit_requires_the_current_policy_file() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout").to_string_lossy().into_owned();
+    let policy = root.join("policy.json");
+    let bytes = br#"{"version":1,"templates":{"template":{"quality":1,"approved":{"executable":"/bin/true","permission":"ask","launch_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}},"roles":{"build":{"preference":["template"]}}}"#;
+    fs::write(&policy, bytes).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+    let mut args = reserve_args(&dir, &checkout, "governed");
+    if let Some(revision) = args
+        .iter_mut()
+        .skip_while(|item| item.as_str() != "--policy-revision")
+        .nth(1)
+    {
+        *revision = digest.clone();
+    }
+    args.push("--policy".into());
+    args.push(policy.to_string_lossy().into_owned());
+    let (code, stdout, stderr) = run(&args);
+    assert_eq!(code, 0, "governed reserve: {stderr}");
+    let reserved: serde_json::Value = serde_json::from_str(&stdout).expect("reserve json");
+    let id = reserved["reservation_id"].as_str().expect("reservation id");
+    let commit = vec![
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.into(),
+        "--policy-revision".into(),
+        digest.clone(),
+        "--template-revision".into(),
+        "template".into(),
+    ];
+    let (code, _stdout, stderr) = run(&commit);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("policy-source-required"),
+        "governed commit without the current policy: {stderr}"
+    );
+    let reconcile = vec![
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        reserved["reservation_id"]
+            .as_str()
+            .expect("reservation id")
+            .into(),
+        "--evidence".into(),
+        "live".into(),
+    ];
+    let (code, _stdout, stderr) = run(&reconcile);
+    assert_ne!(
+        code, 0,
+        "governed live reconcile without the current policy: {stderr}"
+    );
+    assert!(
+        stderr.contains("policy-source-required"),
+        "governed live reconcile without the current policy: {stderr}"
+    );
+    let copy = root.join("policy-copy.json");
+    fs::write(&copy, bytes).unwrap();
+    let mut copied = commit.clone();
+    copied.push("--policy".into());
+    copied.push(copy.to_string_lossy().into_owned());
+    let (code, _stdout, stderr) = run(&copied);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("policy-source-mismatch"),
+        "same bytes at another path were accepted: {stderr}"
+    );
+    let mut copied_live = reconcile.clone();
+    copied_live.push("--policy".into());
+    copied_live.push(copy.to_string_lossy().into_owned());
+    let (code, _stdout, stderr) = run(&copied_live);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("policy-source-mismatch"),
+        "same bytes activated a different policy source: {stderr}"
+    );
+    let mut with_policy = commit.clone();
+    with_policy.push("--policy".into());
+    with_policy.push(policy.to_string_lossy().into_owned());
+    let (code, _stdout, stderr) = run(&with_policy);
+    assert_eq!(code, 0, "governed commit with the same policy: {stderr}");
+    let other = root.join("other.json");
+    let other_bytes = br#"{"version":1,"templates":{"template":{"quality":2,"approved":{"executable":"/bin/true","permission":"ask","launch_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}},"roles":{"build":{"preference":["template"]}}}"#;
+    fs::write(&other, other_bytes).unwrap();
+    let other_digest = format!("sha256:{:x}", Sha256::digest(other_bytes));
+    assert_ne!(other_digest, digest);
+    let other_checkout_path = root.join("other-checkout");
+    git_repo(&other_checkout_path, false);
+    let other_checkout = other_checkout_path.to_string_lossy().into_owned();
+    let mut changed_args = reserve_args(&dir, &other_checkout, "changed");
+    if let Some(revision) = changed_args
+        .iter_mut()
+        .skip_while(|item| item.as_str() != "--policy-revision")
+        .nth(1)
+    {
+        *revision = digest.clone();
+    }
+    changed_args.push("--policy".into());
+    changed_args.push(policy.to_string_lossy().into_owned());
+    let (code, stdout, stderr) = run(&changed_args);
+    assert_eq!(code, 0, "second governed reserve: {stderr}");
+    let changed_reserved: serde_json::Value = serde_json::from_str(&stdout).expect("changed json");
+    let changed = vec![
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        changed_reserved["reservation_id"]
+            .as_str()
+            .expect("changed id")
+            .into(),
+        "--policy-revision".into(),
+        digest.clone(),
+        "--template-revision".into(),
+        "template".into(),
+        "--policy".into(),
+        other.to_string_lossy().into_owned(),
+    ];
+    let (code, _stdout, stderr) = run(&changed);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("policy-revision-mismatch"),
+        "changed policy was accepted: {stderr}"
+    );
+    let standalone_dir = root.join("standalone-coordination");
+    fs::create_dir_all(&standalone_dir).unwrap();
+    fs::set_permissions(&standalone_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let standalone_checkout_path = root.join("standalone-checkout");
+    git_repo(&standalone_checkout_path, false);
+    let mut standalone = reserve_args(
+        &standalone_dir,
+        &standalone_checkout_path.to_string_lossy(),
+        "standalone",
+    );
+    let standalone_revision =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    if let Some(revision) = standalone
+        .iter_mut()
+        .skip_while(|item| item.as_str() != "--policy-revision")
+        .nth(1)
+    {
+        *revision = standalone_revision.clone();
+    }
+    let (code, stdout, stderr) = run(&standalone);
+    assert_eq!(code, 0, "standalone reserve: {stderr}");
+    let reserved: serde_json::Value = serde_json::from_str(&stdout).expect("standalone json");
+    let standalone_commit = vec![
+        "commit".into(),
+        "--coordination-dir".into(),
+        standalone_dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        reserved["reservation_id"]
+            .as_str()
+            .expect("standalone id")
+            .into(),
+        "--policy-revision".into(),
+        standalone_revision,
+        "--template-revision".into(),
+        "template".into(),
+    ];
+    let (code, _stdout, stderr) = run(&standalone_commit);
+    assert_eq!(code, 0, "standalone commit without a policy file: {stderr}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn commit_accepts_the_policy_file_reserve_already_binds() {
+    let (root, dir) = lab();
+    let policy = root.join("policy.json");
+    fs::write(&policy, br#"{"version":1}"#).unwrap();
+    let args = vec![
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        "missing".into(),
+        "--policy-revision".into(),
+        "sha256:unrelated".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--policy".into(),
+        policy.to_string_lossy().into_owned(),
+    ];
+    let (code, _stdout, stderr) = run(&args);
+    assert_ne!(code, 0);
+    assert!(
+        !stderr.contains("unexpected argument"),
+        "commit dropped the shared policy file: {stderr}"
+    );
+    assert!(
+        stderr.contains("policy-revision-mismatch"),
+        "commit did not bind the policy file: {stderr}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn omitted_cap_uses_the_configured_scope_limit() {
+    let cases = [
+        ("shared-repo", None, false, "repository-limit-full"),
+        ("shared-repo", Some("1"), false, "repository-limit-full"),
+        ("shared-repo", Some("2"), false, "configured-limit-mismatch"),
+        ("other-repo", None, true, ""),
+        ("other-repo", Some("1"), true, ""),
+        ("other-repo", Some("2"), true, ""),
+    ];
+    for (repository, limit, allow, reason) in cases {
+        let (root, dir) = lab();
+        let first = run(&[
+            "reserve".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+            "--task-id".into(),
+            "first".into(),
+            "--assignment-id".into(),
+            "first".into(),
+            "--role".into(),
+            "build".into(),
+            "--template".into(),
+            "template".into(),
+            "--policy-revision".into(),
+            "policy".into(),
+            "--template-revision".into(),
+            "template".into(),
+            "--repository".into(),
+            "shared-repo".into(),
+            "--repository-limit".into(),
+            "1".into(),
+        ]);
+        assert_eq!(first.0, 0, "{repository:?} {limit:?}: {}", first.2);
+        let mut second = vec![
+            "reserve".into(),
+            "--coordination-dir".into(),
+            dir.to_string_lossy().into_owned(),
+            "--task-id".into(),
+            "second".into(),
+            "--assignment-id".into(),
+            "second".into(),
+            "--role".into(),
+            "build".into(),
+            "--template".into(),
+            "template".into(),
+            "--policy-revision".into(),
+            "policy".into(),
+            "--template-revision".into(),
+            "template".into(),
+            "--repository".into(),
+            repository.into(),
+        ];
+        if let Some(limit) = limit {
+            second.push("--repository-limit".into());
+            second.push(limit.into());
+        }
+        let result = run(&second);
+        if allow {
+            assert_eq!(
+                result.0, 0,
+                "{repository:?} {limit:?} inherited a cap: {}",
+                result.2
+            );
+        } else {
+            assert_eq!(result.0, 2, "{repository:?} {limit:?}: {}", result.1);
+            assert!(
+                result.2.contains(reason),
+                "{repository:?} {limit:?} expected {reason}: {}",
+                result.2
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn a_pool_cap_does_not_cross_to_a_different_key_set() {
+    let (root, dir) = lab();
+    let first = run(&[
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "first".into(),
+        "--assignment-id".into(),
+        "first".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-key".into(),
+        "alpha".into(),
+        "--pool-key".into(),
+        "beta".into(),
+        "--pool-limit".into(),
+        "1".into(),
+    ]);
+    assert_eq!(first.0, 0, "{}", first.2);
+    let other = run(&[
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "other".into(),
+        "--assignment-id".into(),
+        "other".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-key".into(),
+        "alpha".into(),
+    ]);
+    assert_eq!(
+        other.0, 2,
+        "a shared key omitted the configured cap: {}",
+        other.2
+    );
+    assert!(
+        other.2.contains("pool-limit-full"),
+        "a shared key omitted the configured cap: {}",
+        other.2
+    );
+    let unrelated = run(&[
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "unrelated".into(),
+        "--assignment-id".into(),
+        "unrelated".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-key".into(),
+        "gamma".into(),
+    ]);
+    assert_eq!(
+        unrelated.0, 0,
+        "an unrelated key inherited another set's cap: {}",
+        unrelated.2
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_released_standalone_cap_does_not_stay_permanent() {
+    let (root, dir) = lab();
+    let first = run(&[
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "first".into(),
+        "--assignment-id".into(),
+        "first".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-key".into(),
+        "alpha".into(),
+        "--pool-key".into(),
+        "beta".into(),
+        "--pool-limit".into(),
+        "1".into(),
+    ]);
+    assert_eq!(first.0, 0, "{}", first.2);
+    let id = serde_json::from_str::<serde_json::Value>(&first.1).unwrap()["reservation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let released = run(&[
+        "release".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+        "--expect-state".into(),
+        "reserved".into(),
+        "--expect-assignment-id".into(),
+        "first".into(),
+        "--expect-role".into(),
+        "build".into(),
+        "--expect-template".into(),
+        "template".into(),
+        "--expect-task-id".into(),
+        "first".into(),
+    ]);
+    assert_eq!(released.0, 0, "{}", released.2);
+    let later = run(&[
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "later".into(),
+        "--assignment-id".into(),
+        "later".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-key".into(),
+        "alpha".into(),
+    ]);
+    assert_eq!(later.0, 0, "{}", later.2);
+    let fourth = run(&[
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "fourth".into(),
+        "--assignment-id".into(),
+        "fourth".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-key".into(),
+        "alpha".into(),
+    ]);
+    assert_eq!(
+        fourth.0, 0,
+        "a released standalone cap stayed permanent: {}",
+        fourth.2
+    );
+    let unrelated = run(&[
+        "reserve".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--task-id".into(),
+        "unrelated".into(),
+        "--assignment-id".into(),
+        "unrelated".into(),
+        "--role".into(),
+        "build".into(),
+        "--template".into(),
+        "template".into(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--pool-key".into(),
+        "gamma".into(),
+    ]);
+    assert_eq!(
+        unrelated.0, 0,
+        "a settled key capped an unrelated key: {}",
+        unrelated.2
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_uncertain_claim_belongs_to_one_dispatch() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let checkout_arg = checkout.to_string_lossy().into_owned();
+    let reserved = run(&reserve_args(&dir, &checkout_arg, "one-dispatch"));
+    assert_eq!(reserved.0, 0, "{}", reserved.2);
+    let receipt: serde_json::Value = serde_json::from_str(&reserved.1).unwrap();
+    let id = receipt["reservation_id"].as_str().unwrap().to_string();
+    let bare = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--evidence".into(),
+        "uncertain".into(),
+    ]);
+    assert_eq!(
+        bare.0, 2,
+        "a reserved receipt accepted an unclaimed uncertain mark: {}",
+        bare.2
+    );
+    assert!(bare.2.contains("reservation-not-releasable"), "{}", bare.2);
+    let claimed = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--evidence".into(),
+        "uncertain".into(),
+        "--expect-dispatch-id".into(),
+        "attempt-1".into(),
+    ]);
+    assert_eq!(claimed.0, 0, "{}", claimed.2);
+    let other = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--evidence".into(),
+        "uncertain".into(),
+        "--expect-dispatch-id".into(),
+        "attempt-2".into(),
+    ]);
+    assert_eq!(
+        other.0, 2,
+        "a second dispatch reused the reserved reply: {}",
+        other.2
+    );
+    let again = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--evidence".into(),
+        "uncertain".into(),
+        "--expect-dispatch-id".into(),
+        "attempt-1".into(),
+    ]);
+    assert_eq!(
+        again.0, 0,
+        "the same dispatch could not recover its claim: {}",
+        again.2
+    );
+    let wrong = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--evidence".into(),
+        "failed".into(),
+        "--expect-dispatch-id".into(),
+        "attempt-2".into(),
+    ]);
+    assert_eq!(
+        wrong.0, 2,
+        "a different dispatch settled the claimed receipt: {}",
+        wrong.2
+    );
+    assert!(
+        wrong.2.contains("reservation-identity-mismatch"),
+        "{}",
+        wrong.2
+    );
+    let owned = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+        "--evidence".into(),
+        "failed".into(),
+        "--expect-dispatch-id".into(),
+        "attempt-1".into(),
+    ]);
+    assert_eq!(
+        owned.0, 0,
+        "the owning dispatch could not settle its claim: {}",
+        owned.2
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_unclaimed_receipt_rejects_a_supplied_owner() {
+    let (root, dir) = lab();
+    let checkout = root.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let checkout_arg = checkout.to_string_lossy().into_owned();
+    let reserved = run(&reserve_args(&dir, &checkout_arg, "unclaimed-owner"));
+    assert_eq!(reserved.0, 0, "{}", reserved.2);
+    let receipt: serde_json::Value = serde_json::from_str(&reserved.1).unwrap();
+    let id = receipt["reservation_id"].as_str().unwrap().to_string();
+    let supplied = run(&[
+        "commit".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id.clone(),
+        "--policy-revision".into(),
+        "policy".into(),
+        "--template-revision".into(),
+        "template".into(),
+        "--expect-dispatch-id".into(),
+        "attempt-1".into(),
+    ]);
+    assert_eq!(
+        supplied.0, 2,
+        "an unclaimed commit accepted a supplied owner: {}",
+        supplied.2
+    );
+    assert!(
+        supplied.2.contains("reservation-identity-mismatch"),
+        "{}",
+        supplied.2
+    );
+    let settled = run(&[
+        "reconcile".into(),
+        "--coordination-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--reservation-id".into(),
+        id,
+        "--evidence".into(),
+        "failed".into(),
+        "--expect-dispatch-id".into(),
+        "attempt-1".into(),
+    ]);
+    assert_eq!(
+        settled.0, 2,
+        "an unclaimed reconcile accepted a supplied owner: {}",
+        settled.2
+    );
+    assert!(
+        settled.2.contains("reservation-identity-mismatch"),
+        "{}",
+        settled.2
+    );
+    let _ = fs::remove_dir_all(root);
 }

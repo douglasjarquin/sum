@@ -1012,7 +1012,16 @@ def probe(args, deadline=None):
     result["sum_checkout"] = str(checkout)
     result["routing_policy"] = args.routing_policy
     identity = None
-    if not args.routing_policy:
+    invoke_args = getattr(args, "invoke_args", None) or []
+    admission_command = bool(invoke_args) and invoke_args[0] in {
+        "reserve",
+        "commit",
+        "release",
+        "reconcile",
+        "reservations",
+        "check-reservations",
+    }
+    if not args.routing_policy and not admission_command:
         result["state"] = "explicitly-disabled"
         result["diagnostics"] = ["routing-policy-not-configured"]
         return result, artifact, checkout, identity
@@ -1871,7 +1880,7 @@ def valid_decision_output(command, argv, output, exit_code, deadline=None):
         return False
     if "argv" in launch:
         argv = launch.get("argv")
-        if not strings_only(argv) or not argv or not all(nonempty_string(item) for item in argv):
+        if not strings_only(argv) or not argv:
             return False
     return True
 
@@ -1879,6 +1888,18 @@ def valid_decision_output(command, argv, output, exit_code, deadline=None):
 def valid_inspect_output(argv, output):
     if type(output) is not dict:
         return False
+    if "--private-command" in argv:
+        command = output.get("command_argv")
+        if (
+            type(command) is not list
+            or len(command) == 0
+            or not all(type(item) is str for item in command)
+        ):
+            return False
+        facts = {key: value for key, value in output.items() if key != "command_argv"}
+        _options, positional = scan_helper_argv(argv)
+        template = positional[-1] if positional else None
+        return valid_launch_facts(facts, template, allow_missing=True)
     _options, positional = scan_helper_argv(argv)
     template = positional[-1] if positional else None
     if not template or output.get("template") != template:
@@ -2117,6 +2138,37 @@ def mutating(command):
     return command in {"reserve", "commit", "release", "reconcile"}
 
 
+PRE_MUTATION_REFUSALS = {
+    "reservation-not-releasable",
+    "reservation-identity-mismatch",
+    "reservation-state-changed",
+    "reservation-not-committable",
+    "policy-revision-mismatch",
+    "policy-source-mismatch",
+    "policy-source-required",
+    "template-revision-changed",
+}
+
+
+def verified_pre_mutation_refusal(stderr):
+    text = stderr.strip()
+    prefix = "sum-route: "
+    if text.startswith(prefix):
+        text = text[len(prefix):].strip()
+    if text in PRE_MUTATION_REFUSALS:
+        return text
+    return None
+
+
+def unstructured_failure(stderr, exit_code, timed_out):
+    if timed_out or exit_code != 2:
+        return None
+    refusal = verified_pre_mutation_refusal(stderr)
+    if refusal is None:
+        return None
+    return {"state": "failed", "diagnostics": [refusal], "uncertain": False}
+
+
 def add_uncertainty(result, command, spawned):
     if spawned and mutating(command) and "reservation-effect-uncertain-reconcile-required" not in result["diagnostics"]:
         result["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
@@ -2216,6 +2268,11 @@ def invoke(args, artifact, discovery, identity, deadline=None):
     ) or (command == "recover" and completed["exit_code"] in {3, 4, 5})
     if not structured_status:
         stderr = completed["stderr"].decode("utf-8", "replace").strip()
+        classified = unstructured_failure(stderr, completed["exit_code"], completed["timed_out"])
+        if classified is not None:
+            result["state"] = classified["state"]
+            result["diagnostics"] = classified["diagnostics"]
+            return result, 2, spawned
         result["diagnostics"] = ["helper-invocation-failed" + (f":{stderr[:160]}" if stderr else "")]
         add_uncertainty(result, command, spawned)
         return result, 2, spawned

@@ -1,0 +1,172 @@
+package route
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMissingHelperIsAbsentAndCargoIsRefused(t *testing.T) {
+	checkout := t.TempDir()
+	script := filepath.Join(checkout, "tools", "route", "discover.py")
+	if err := os.MkdirAll(filepath.Dir(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (DiscoverInvoker{Root: checkout}).Invoke(context.Background(), checkout, checkout, time.Second, []string{"select", "--policy", filepath.Join(checkout, "policy.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "absent" || got.Available {
+		t.Fatalf("missing helper looked qualified: %+v", got)
+	}
+	if _, err = (DiscoverInvoker{}).Invoke(context.Background(), checkout, checkout, time.Second, []string{"cargo", "build"}); err == nil {
+		t.Fatal("cargo was accepted as a route invocation")
+	}
+}
+
+func TestQualifiedAdapterKeepsAPreMutationRefusal(t *testing.T) {
+	source := filepath.Clean(filepath.Join("..", "..", "..", "..", "tools", "route", "discover.py"))
+	for _, item := range []struct {
+		stderr string
+		exit   string
+		keep   bool
+	}{
+		{stderr: "sum-route: reservation-not-releasable\n", exit: "2", keep: true},
+		{stderr: "sum-route: reservation-not-releasable\n", exit: "1", keep: false},
+		{stderr: "sum-route: reservation-not-releasable: connection reset\n", exit: "2", keep: false},
+	} {
+		checkout := qualifiedRouteCheckout(t, source, item.stderr, item.exit)
+		cmd := exec.Command("python3", filepath.Join(checkout, "tools", "route", "discover.py"), "--target", checkout, "--sum-checkout", checkout, "--sum-skill", filepath.Join(checkout, "skills", "sum-work", "SKILL.md"), "--timeout-ms", "5000", "--invoke", "release")
+		out, _ := cmd.Output()
+		var native Envelope
+		if err := json.Unmarshal(out, &native); err != nil {
+			t.Fatalf("native resolver output: %s: %v", out, err)
+		}
+		nativeUncertain := strings.Contains(strings.Join(native.Diagnostics, " "), "reservation-effect-uncertain-reconcile-required")
+		if nativeUncertain == item.keep {
+			t.Fatalf("native refusal uncertainty disagreed: %+v", native)
+		}
+		got, err := (DiscoverInvoker{Root: checkout}).Invoke(context.Background(), checkout, checkout, 5*time.Second, []string{"release"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept := got.State == "failed" && len(got.Diagnostics) == 1 && got.Diagnostics[0] == "reservation-not-releasable"
+		if kept != item.keep {
+			t.Fatalf("prefixed refusal was not kept: %+v", got)
+		}
+		if !item.keep && !strings.Contains(strings.Join(got.Diagnostics, " "), "reservation-effect-uncertain-reconcile-required") {
+			t.Fatalf("transport failure was treated as a refusal: %+v", got)
+		}
+	}
+}
+
+func TestAdapterDoesNotInventHelperExitStatus(t *testing.T) {
+	for _, item := range []struct {
+		name   string
+		status string
+		outer  string
+	}{
+		{"missing", "null", "0"},
+		{"missing with outer failure", "null", "2"},
+		{"successful", "0", "0"},
+		{"wrong failure", "1", "0"},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			checkout := t.TempDir()
+			script := filepath.Join(checkout, "tools", "route", "discover.py")
+			if err := os.MkdirAll(filepath.Dir(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			body := `import sys` + "\n" + `print('{"schema":"sum-route-invocation-v1","state":"failed","exit_code":` + item.status + `,"diagnostics":["reservation-not-releasable"]}')` + "\n" + `sys.exit(` + item.outer + `)` + "\n"
+			if err := os.WriteFile(script, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := (DiscoverInvoker{Root: checkout}).Invoke(context.Background(), checkout, checkout, time.Second, []string{"release"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if QualifiedRefusal(got) != "" || !strings.Contains(strings.Join(got.Diagnostics, " "), "reservation-effect-uncertain-reconcile-required") {
+				t.Fatalf("unqualified helper status cleared uncertainty: %+v", got)
+			}
+		})
+	}
+}
+
+func qualifiedRouteCheckout(t *testing.T, source, stderr, exit string) string {
+	t.Helper()
+	checkout := t.TempDir()
+	route := filepath.Join(checkout, "tools", "route")
+	if err := os.MkdirAll(filepath.Join(route, "src"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(route, "target", "release"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(checkout, "skills", "sum-work"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(route, "discover.py"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Cargo.lock", "build.rs"} {
+		if err = os.WriteFile(filepath.Join(route, name), []byte("\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = os.WriteFile(filepath.Join(route, "src", "lib.rs"), []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(route, "Cargo.toml"), []byte("[package]\nname = \"sum-route\"\nversion = \"0.0.0\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(checkout, "skills", "sum-work", "SKILL.md"), []byte("# skill\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(route, "refusal.txt"), []byte(stderr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(route, "exit.txt"), []byte(exit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stub := `#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+checkout = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(checkout / "tools" / "route"))
+import discover
+if len(sys.argv) > 1 and sys.argv[1] == "contract":
+    print(json.dumps({
+        "schema": "sum-route-contract-v1",
+        "package": "sum-route",
+        "package_version": "0.0.0",
+        "decision_schema": "sum-route-decision-v1",
+        "reservation_schema": "sum-route-reservation-v1",
+        "source_digest_algorithm": "sha256-length-prefixed-source-v1",
+        "source_digest": discover.source_digest(checkout),
+        "cli_contract_version": 1,
+        "output_schema_version": 1,
+    }))
+    raise SystemExit(0)
+sys.stderr.write((checkout / "tools" / "route" / "refusal.txt").read_text())
+raise SystemExit(int((checkout / "tools" / "route" / "exit.txt").read_text()))
+`
+	artifact := filepath.Join(route, "target", "release", "sum-route")
+	if err = os.WriteFile(artifact, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	git := exec.Command("git", "init", "-q", checkout)
+	git.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "HOME=" + t.TempDir(), "PATH=" + os.Getenv("PATH")}
+	if out, err := git.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	return checkout
+}

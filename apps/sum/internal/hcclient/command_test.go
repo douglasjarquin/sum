@@ -33,6 +33,13 @@ func TestApprovedCodexLaunchUsesNoDaemonAndOutlivingParentage(t *testing.T) {
 	}
 }
 
+func TestTerminalObservationKeepsIdentityWithStatus(t *testing.T) {
+	observed, err := ParseTerminalObservation(`{"address":"t7","name":"w1-1","host":"local","state":"exited","labels":{"sum_task":"1","sum_attempt":"2"}}`)
+	if err != nil || observed.Address != "t7" || observed.Name != "w1-1" || observed.Host != "local" || observed.TaskID != 1 || observed.Attempt != 2 || !observed.Terminal || observed.Live {
+		t.Fatalf("terminal observation: %+v %v", observed, err)
+	}
+}
+
 func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
 	if got := ClassifyRun(1, "", "connection reset"); got.Kind != "ambiguous" {
 		t.Fatalf("lost response: %+v", got)

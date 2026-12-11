@@ -6,6 +6,7 @@ require (
 	charm.land/bubbles/v2 v2.0.0
 	charm.land/bubbletea/v2 v2.0.0
 	charm.land/lipgloss/v2 v2.0.0
+	github.com/pelletier/go-toml/v2 v2.2.4
 	golang.org/x/sys v0.41.0
 	modernc.org/sqlite v1.41.0
 )

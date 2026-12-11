@@ -240,8 +240,15 @@ func TestApprovedVersion1DatabaseGainsWorkTables(t *testing.T) {
 	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
+	if version != 4 {
 		t.Fatalf("version %d", version)
+	}
+	var selections int
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='work_selections'`).Scan(&selections); err != nil {
+		t.Fatal(err)
+	}
+	if selections != 1 {
+		t.Fatal("version 1 database did not gain selections")
 	}
 	if _, err = s.CreateTask(context.Background(), "work", "create", "Migrated", "on-request", 1); err != nil {
 		t.Fatal(err)

@@ -20,7 +20,43 @@ struct ConsumerApplyInput {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "digest") {
+        let input = match read_stdin(MAX_REQUEST_BYTES) {
+            Ok(input) => input,
+            Err(error) => {
+                write_invalid(error);
+                std::process::exit(2);
+            }
+        };
+        let value = match parse_strict_json(&input) {
+            Ok(value) => value,
+            Err(error) => {
+                write_invalid(error.to_string());
+                std::process::exit(2);
+            }
+        };
+        let invocation: ConsumerInvocation = match serde_json::from_value(value) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                write_invalid(format!("request does not match the consumer invocation schema: {error}"));
+                std::process::exit(2);
+            }
+        };
+        println!("{}", sum_judge::consumer_invocation_digest(&invocation));
+        return;
+    }
+    if args.get(1).is_some_and(|arg| arg == "contract") {
+        match serde_json::to_string(&sum_judge::contract_document()) {
+            Ok(encoded) => println!("{encoded}"),
+            Err(error) => {
+                write_invalid(format!("could not encode contract: {error}"));
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("sum-judge contract: print the read-only registry, including cli_contract_version, without reading a key");
         println!("sum-judge: read one bounded judgment request as JSON on stdin and write one judgment result as JSON on stdout");
         println!("sum-judge consumer: read one bounded consumer invocation as JSON on stdin and write one typed consumer report as JSON on stdout");
         return;

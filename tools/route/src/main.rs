@@ -23,13 +23,13 @@ const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 const USAGE: &str = "\
 usage:
-  sum-route inspect <template> [--templates-dir DIR]
+  sum-route inspect <template> [--templates-dir DIR] [--private-command]
   sum-route explain --role ROLE [options] [--json]
   sum-route select  --role ROLE [options] [--previous DECISION.json]
-  sum-route reserve --coordination-dir DIR --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --policy-revision REV --template-revision REV [--pool-key KEY ...] [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
-  sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [limits]
+  sum-route reserve --coordination-dir DIR --policy PATH --task-id ID --assignment-id ID --role ROLE --template TEMPLATE --policy-revision REV --template-revision REV [--pool-key KEY ...] [--template-limit N] [--total-limit N] [--repository NAME --repository-limit N] [--pool-limit N] [--checkout PATH [--checkout-limit N]]
+  sum-route commit --coordination-dir DIR --reservation-id ID --policy-revision REV --template-revision REV [--expect-dispatch-id ATTEMPT] [limits]
   sum-route release --coordination-dir DIR --reservation-id ID --expect-state reserved|active|uncertain|settled|failed|released [--expect-assignment-id ID --expect-role ROLE --expect-template TEMPLATE [--expect-task-id ID]]
-  sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain
+  sum-route reconcile --coordination-dir DIR --reservation-id ID --evidence live|settled|failed|uncertain [--expect-dispatch-id ATTEMPT] [--template-revision REV]
   sum-route reservations --coordination-dir DIR [--reservation-id ID] [--task-id ID] [--assignment-id ID] [--state STATE] [--limit N] [--after ID]
   sum-route check-reservations --coordination-dir DIR
   sum-route recover --input FILE|-
@@ -79,6 +79,7 @@ struct Args {
     previous: Option<PathBuf>,
     templates_dir: Option<PathBuf>,
     json: bool,
+    private_command: bool,
 }
 
 fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
@@ -103,6 +104,7 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
         previous: None,
         templates_dir: None,
         json: false,
+        private_command: false,
     };
     let mut require = BTreeSet::new();
     let mut technical_boundaries = BTreeSet::new();
@@ -136,6 +138,9 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
             }
             "--pin" => args.request.pin = Some(value("--pin")?),
             "--prefer-template" => args.request.prefer_template = Some(value("--prefer-template")?),
+            "--allowance-preference" => {
+                args.request.allowance_preference = Some(value("--allowance-preference")?)
+            }
             "--prefer-machine" => args.request.prefer_machine = Some(value("--prefer-machine")?),
             "--machine" => args.request.machine = Some(value("--machine")?),
             "--project" => args.request.project = Some(value("--project")?),
@@ -163,6 +168,7 @@ fn parse_args(raw: Vec<String>) -> Result<Option<Args>, String> {
             }
             "--templates-dir" => args.templates_dir = Some(value("--templates-dir")?.into()),
             "--json" if args.command == "explain" => args.json = true,
+            "--private-command" if args.command == "inspect" => args.private_command = true,
             other
                 if args.command == "inspect"
                     && args.template.is_none()
@@ -751,15 +757,33 @@ fn run(args: Args) -> Result<ExitCode, String> {
             .or_else(template::default_dir)
             .ok_or("cannot locate the HC template directory; pass --templates-dir")?;
         let name = args.template.as_deref().unwrap_or_default();
-        let facts = template::load(&templates_dir, name)
-            .and_then(|t| {
-                template::inspect_with_cwd_and_enforcement(
-                    &t,
-                    args.request.launch_cwd.as_deref(),
-                    !args.request.technical_boundaries.is_empty(),
-                )
-            })
-            .map_err(|e| e.to_string())?;
+        let loaded = template::load(&templates_dir, name).map_err(|e| e.to_string())?;
+        let command = loaded
+            .frontmatter
+            .get("command")
+            .cloned()
+            .unwrap_or_default();
+        let facts = template::inspect_with_cwd_and_enforcement(
+            &loaded,
+            args.request.launch_cwd.as_deref(),
+            !args.request.technical_boundaries.is_empty(),
+        )
+        .map_err(|e| e.to_string())?;
+        if args.private_command {
+            let mut value = serde_json::to_value(&facts).expect("facts serialize");
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "command_argv".to_string(),
+                    serde_json::json!(facts.command_argv),
+                );
+                object.insert("command".to_string(), serde_json::json!(command));
+            }
+            println!(
+                "{}",
+                serde_json::to_string(&value).expect("private command serializes")
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&facts).expect("facts serialize")
@@ -846,6 +870,7 @@ fn empty_args(command: &str) -> Args {
         previous: None,
         templates_dir: None,
         json: false,
+        private_command: false,
     }
 }
 
@@ -887,6 +912,9 @@ fn parse_recovery_args(raw: Vec<String>) -> Result<RecoveryArgs, String> {
             "--pin" => selection.request.pin = Some(value("--pin")?),
             "--prefer-template" => {
                 selection.request.prefer_template = Some(value("--prefer-template")?)
+            }
+            "--allowance-preference" => {
+                selection.request.allowance_preference = Some(value("--allowance-preference")?)
             }
             "--prefer-machine" => {
                 selection.request.prefer_machine = Some(value("--prefer-machine")?)
@@ -943,6 +971,7 @@ fn clone_args(args: &Args) -> Args {
         previous: args.previous.clone(),
         templates_dir: args.templates_dir.clone(),
         json: args.json,
+        private_command: args.private_command,
     }
 }
 
@@ -1588,6 +1617,32 @@ fn opt_u32(options: &BTreeMap<String, String>, key: &str) -> Result<Option<u32>,
         .transpose()
 }
 
+fn configured_template_limit(
+    bytes: Option<&[u8]>,
+    template: &str,
+    supplied: Option<u32>,
+) -> Result<Option<u32>, String> {
+    let Some(bytes) = bytes else {
+        if supplied.is_some() {
+            return Err("template-limit-not-in-policy".into());
+        }
+        return Ok(None);
+    };
+    let document = policy::Policy::parse(bytes)?;
+    let from_policy = document
+        .templates
+        .get(template)
+        .and_then(|candidate| candidate.max_concurrent);
+    match (from_policy, supplied) {
+        (Some(policy_limit), Some(flag)) if policy_limit != flag => {
+            Err("template-limit-mismatch".into())
+        }
+        (Some(policy_limit), _) => Ok(Some(policy_limit)),
+        (None, Some(_)) => Err("template-limit-not-in-policy".into()),
+        (None, None) => Ok(None),
+    }
+}
+
 fn admission_limits(options: &BTreeMap<String, String>) -> Result<Limits, String> {
     Ok(Limits {
         total: opt_u32(options, "--total-limit")?,
@@ -1636,6 +1691,8 @@ fn validate_admission_keys(
                 "--estimate-unit",
                 "--repository",
                 "--checkout",
+                "--template-limit",
+                "--policy",
             ])
             .collect(),
         "commit" => common
@@ -1646,6 +1703,8 @@ fn validate_admission_keys(
                 "--reservation-id",
                 "--policy-revision",
                 "--template-revision",
+                "--policy",
+                "--expect-dispatch-id",
             ])
             .collect(),
         "release" => common
@@ -1663,7 +1722,17 @@ fn validate_admission_keys(
         "reconcile" => common
             .iter()
             .copied()
-            .chain(["--reservation-id", "--evidence"])
+            .chain([
+                "--reservation-id",
+                "--evidence",
+                "--policy",
+                "--expect-assignment-id",
+                "--expect-role",
+                "--expect-template",
+                "--expect-task-id",
+                "--expect-dispatch-id",
+                "--template-revision",
+            ])
             .collect(),
         "reservations" => common
             .iter()
@@ -1731,6 +1800,25 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
     } else {
         admission_store(&options)?
     };
+    let policy_snapshot = if matches!(command.as_str(), "reserve" | "commit" | "reconcile") {
+        if let Some(path) = options.get("--policy") {
+            let canonical =
+                std::fs::canonicalize(path).map_err(|_| "policy-source-required".to_string())?;
+            let bytes = read(&canonical)?;
+            if command != "reconcile"
+                && digest::bytes(&bytes) != required(&options, "--policy-revision")?
+            {
+                return Err("policy-revision-mismatch".into());
+            }
+            Some((bytes, canonical.to_string_lossy().into_owned()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let policy_bytes = policy_snapshot.as_ref().map(|(bytes, _)| bytes.clone());
+    let policy_source = policy_snapshot.as_ref().map(|(_, path)| path.clone());
     let result = match command.as_str() {
         "reserve" => {
             let estimate = match (
@@ -1758,7 +1846,7 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 task_id: required(&options, "--task-id")?.into(),
                 assignment_id: required(&options, "--assignment-id")?.into(),
                 role: required(&options, "--role")?.into(),
-                template: required(&options, "--template")?.into(),
+                template: options.get("--template").cloned().unwrap_or_default(),
                 pool_key: pool_keys.first().cloned().unwrap_or_default(),
                 pool_keys,
                 policy_revision: required(&options, "--policy-revision")?.into(),
@@ -1767,15 +1855,30 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 repository: options.get("--repository").cloned(),
                 checkout: options.get("--checkout").cloned(),
                 limits: admission_limits(&options)?,
+                template_limit: configured_template_limit(
+                    policy_bytes.as_deref(),
+                    options.get("--template").map(String::as_str).unwrap_or(""),
+                    opt_u32(&options, "--template-limit")?,
+                )?,
+                policy_governed: policy_bytes.is_some(),
+                policy_source: policy_source.clone().unwrap_or_default(),
             })?;
             reservation_output(&reservation)
         }
-        "commit" => reservation_output(&store.commit(
-            required(&options, "--reservation-id")?,
-            required(&options, "--policy-revision")?,
-            required(&options, "--template-revision")?,
-            &admission_limits(&options)?,
-        )?),
+        "commit" => {
+            let limits = admission_limits(&options)?;
+            reservation_output(&store.commit(
+                required(&options, "--reservation-id")?,
+                required(&options, "--policy-revision")?,
+                required(&options, "--template-revision")?,
+                &limits,
+                sum_route::admission::CommitSource {
+                    policy_bytes: policy_bytes.as_deref(),
+                    policy_source: policy_source.as_deref(),
+                    expect_dispatch: options.get("--expect-dispatch-id").map(String::as_str),
+                },
+            )?)
+        }
         "release" => {
             let state = match required(&options, "--expect-state")? {
                 "reserved" => sum_route::admission::ReservationState::Reserved,
@@ -1796,6 +1899,8 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 role: options.get("--expect-role").cloned(),
                 template: options.get("--expect-template").cloned(),
                 task_id: options.get("--expect-task-id").cloned(),
+                dispatch_claim: None,
+                launch_revision: None,
             };
             if state == sum_route::admission::ReservationState::Reserved
                 && (identity.assignment_id.is_none()
@@ -1813,10 +1918,23 @@ fn run_admission(raw: Vec<String>) -> Result<ExitCode, String> {
                 &identity,
             )?)
         }
-        "reconcile" => reservation_output(&store.reconcile(
-            required(&options, "--reservation-id")?,
-            required(&options, "--evidence")?,
-        )?),
+        "reconcile" => {
+            let identity = sum_route::admission::ReleaseIdentity {
+                assignment_id: options.get("--expect-assignment-id").cloned(),
+                role: options.get("--expect-role").cloned(),
+                template: options.get("--expect-template").cloned(),
+                task_id: options.get("--expect-task-id").cloned(),
+                dispatch_claim: options.get("--expect-dispatch-id").cloned(),
+                launch_revision: options.get("--template-revision").cloned(),
+            };
+            reservation_output(&store.reconcile(
+                required(&options, "--reservation-id")?,
+                required(&options, "--evidence")?,
+                policy_bytes.as_deref(),
+                policy_source.as_deref(),
+                Some(&identity),
+            )?)
+        }
         "reservations" => {
             let mut records = store.reservations_read_only()?;
             if let Some(id) = options.get("--reservation-id") {
