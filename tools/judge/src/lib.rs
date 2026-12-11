@@ -18,9 +18,9 @@ pub mod jev;
 pub mod shape;
 
 pub use consumers::{
-    apply_consumer_report, run_consumer, run_consumer_with_deadline, ActivationState,
-    ConsumerAction, ConsumerActivation, ConsumerAuthoritySnapshot, ConsumerContinuation,
-    ConsumerInvocation, ConsumerReport,
+    apply_consumer_report, consumer_invocation_digest, run_consumer, run_consumer_with_deadline,
+    ActivationState, ConsumerAction, ConsumerActivation, ConsumerAuthoritySnapshot,
+    ConsumerContinuation, ConsumerInvocation, ConsumerReport,
 };
 pub use engine::{
     judgment_batch, BatchJudgment, CancellationToken, Deadline, JudgmentEngine, SharedBudget,
@@ -150,6 +150,36 @@ impl UseId {
 
 pub fn use_registry() -> [UseDescriptor; 9] {
     UseId::ALL.map(UseId::descriptor)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ContractUse {
+    pub use_id: UseId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_capability: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ContractDocument {
+    pub schema: &'static str,
+    pub package: &'static str,
+    pub cli_contract_version: u32,
+    pub uses: Vec<ContractUse>,
+}
+
+pub fn contract_document() -> ContractDocument {
+    ContractDocument {
+        schema: "sum-judge-contract-v1",
+        package: "sum-judge",
+        cli_contract_version: 1,
+        uses: UseId::ALL
+            .into_iter()
+            .map(|use_id| ContractUse {
+                use_id,
+                required_capability: use_id.required_capability(),
+            })
+            .collect(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]

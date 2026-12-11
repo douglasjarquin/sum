@@ -90,7 +90,7 @@ func migrate(db *sql.DB, schema string) error {
 		tx.Rollback()
 		return err
 	}
-	if version > 2 {
+	if version > 4 {
 		tx.Rollback()
 		return fmt.Errorf("unsupported database version %d", version)
 	}
@@ -120,6 +120,24 @@ func migrate(db *sql.DB, schema string) error {
 			tx.Rollback()
 			return err
 		}
+		version = 2
+	}
+	if version == 2 {
+		if _, err = tx.Exec(selectionSchema); err != nil {
+			tx.Rollback()
+			return err
+		}
+		version = 4
+	}
+	if version == 3 {
+		if _, err = tx.Exec(selectionUpgrade); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if err = ensureIntentBinding(tx); err != nil {
+		tx.Rollback()
+		return err
 	}
 	if err = tx.Commit(); err != nil {
 		return err

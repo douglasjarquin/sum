@@ -21,6 +21,19 @@ Stop the host before running `sum engine logout`; logout removes the local crede
 Restart a running host after login.
 
 Run `.artifacts/sum/sum host run` in the foreground, or opt into the user service with `sum host setup` and `sum host start`.
+Set `SUM_HELPER_CHECKOUT` to the helper checkout, `SUM_JUDGE_PIN` to the judge artifact digest, `SUM_JUDGE_HOOKS` to the comma-separated qualified hooks, and `SUM_JUDGMENT_GRANTS` to the absolute path of the use-bound judgment-grant file before either start.
+The grant file is not a key store and is not a launch `task_grants` entry.
+It is a regular file of at most 2 MiB, readable only by the host user, outside the helper checkout.
+Each use names the current task, an unexpired approved revision, permitted data categories, a typed hook list, allowed answerers, fallback order, account context, and usage cap.
+An empty hook list authorizes no hooks.
+A foreground start reads the file from the process environment.
+`sum host setup` copies that path into the service definition; the service does not inherit a later shell change, and a dollar sign in the path stays a dollar sign.
+A supervised service does not inherit a shell.
+`sum host setup` copies `SUM_HELPER_CHECKOUT`, `SUM_JUDGE_PIN`, `SUM_JUDGE_HOOKS`, `SUM_JUDGMENT_GRANTS`, and `SUM_ACCOUNT_EVIDENCE` from the environment that runs setup into a new service definition.
+`SUM_ACCOUNT_EVIDENCE` is a comma-separated list of account names, not a key.
+If that definition already exists, setup refuses to replace it.
+Stop the service, remove the definition, and run setup again so the current helper settings are copied.
+Selection passes the installed template directory from `XDG_CONFIG_HOME` or the home directory as `--templates-dir` and does not forward credentials to the helper.
 Set `SUM_STATE_DIR` to an absolute, short path to isolate application state or avoid Unix socket path limits.
 Set `SUM_SERVICE_LABEL` to a distinct alphanumeric, dot, underscore, or hyphen label to use a separate user service; use the same values for setup, start, stop, and terminal attachment.
 The service definition carries its configured state directory into the host process.
@@ -29,10 +42,23 @@ The host retains messages before acknowledging them and shows uncertain attempts
 Later work in the same space waits until matching completion evidence or an explicit continuation resolves uncertainty.
 A completed continuation can allow later work; canceling it does not resolve the original uncertainty.
 
-`sum tui` also accepts task commands such as `/board`, `/task-add`, `/task-start`, `/task-launch`, `/task-observe`, `/task-send`, `/task-read`, `/task-reconcile`, `/task-attach`, and `/task-cancel`.
+`sum tui` also accepts task commands such as `/board`, `/task-add`, `/task-start`, `/task-select`, `/task-admit`, `/task-launch`, `/task-observe`, `/task-send`, `/task-read`, `/task-reconcile`, `/task-attach`, and `/task-cancel`.
+Selection and admission call the checkout-scoped route helper when it is qualified.
+A reserve keeps that helper's policy and template revisions and refuses a selection that has neither.
+A missing helper stays absent.
+Manual or pinned fallback requires settled custody, confirmed isolation, and current launch authority.
+Production HC launch authority is local and fail-closed: the app verifies a fresh generation-1 identity handshake with the configured local HC socket, requires any selected host or machine evidence to match the local `os.Hostname` value, and binds a non-secret account name from `SUM_ACCOUNT_EVIDENCE`.
+A named launch grant supplies its account context, and conflicting selected account evidence refuses launch.
+Otherwise exactly one configured account may stand in when the task carries no selected account, while multiple configured accounts require explicit task account evidence.
+The account must appear exactly in `SUM_ACCOUNT_EVIDENCE`; empty, ambiguous, mismatched, unreadable, remote, stale, or foreign authority refuses launch before `terminal.run`, and authority is rechecked before dispatch and before writer publication.
+`SUM_ACCOUNT_EVIDENCE` never contains credentials, and the verifier does not infer an account from a provider or fabricate a default.
+The app does not run Cargo or load a Rust library to build or start.
 Those commands keep lifecycle, activity, start policy, dependencies, holds, decisions and closure separate, and the board groups are derived from those facts.
 A worker turn report does not close a task.
 A launch intent is stored before HC is asked to start a worker, and an unresolved launch is reconciled before a replacement.
+Before upgrading an existing installation, finish its known workers and reconcile their shared reservations while the previous version can still identify them.
+After upgrade, an unresolved worker without a trusted original core binding cannot qualify terminal evidence, including workers with older store-local names; the app keeps its writer and reservation unresolved.
+Do not clear a writer or reservation merely to bypass that hold; later observations cannot supply missing original identity.
 `/task-attach` runs `hc attach` only when that task has a claimed writer.
 
 Without an engine sign-in the host can retain and display Thread state, but it does not generate assistant responses.

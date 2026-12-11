@@ -10,7 +10,6 @@ from decimal import Decimal, DecimalException
 from pathlib import Path
 import re
 import selectors
-import signal
 import stat
 import subprocess
 import sys
@@ -29,7 +28,7 @@ RESERVATION_SCHEMA = "sum-route-reservation-v1"
 RECOVERY_INPUT_SCHEMA = "sum-route-recovery-input-v1"
 RECOVERY_SCHEMA = "sum-route-recovery-decision-v1"
 EXPECTED_PACKAGE = "sum-route"
-EXPECTED_CLI_CONTRACT_VERSION = 1
+EXPECTED_CLI_CONTRACT_VERSION = 2
 EXPECTED_OUTPUT_SCHEMA_VERSION = 1
 EXPECTED_DIGEST_ALGORITHM = "sha256-length-prefixed-source-v1"
 DEFAULT_TIMEOUT_MS = 5000
@@ -565,16 +564,11 @@ def emit_result(result, mutation_uncertain=False, deadline=None, timeout_fallbac
     write_stdout_frame(output)
     return True
 
-def kill_process_group(process):
+def kill_process(process):
     try:
-        os.killpg(process.pid, signal.SIGKILL)
+        process.kill()
     except ProcessLookupError:
-        return
-    except PermissionError:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
+        pass
 
 
 def run_bounded(command, timeout_ms, deadline=None):
@@ -597,7 +591,6 @@ def run_bounded(command, timeout_ms, deadline=None):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
         )
     except (OSError, ValueError) as error:
         return {
@@ -624,12 +617,12 @@ def run_bounded(command, timeout_ms, deadline=None):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
-                kill_process_group(process)
+                kill_process(process)
                 break
             events = selector.select(remaining)
             if not events:
                 timed_out = True
-                kill_process_group(process)
+                kill_process(process)
                 break
             for key, _mask in events:
                 stream = key.data
@@ -654,7 +647,7 @@ def run_bounded(command, timeout_ms, deadline=None):
                     except KeyError:
                         pass
             if output_limited:
-                kill_process_group(process)
+                kill_process(process)
                 break
 
         if not timed_out and not output_limited:
@@ -663,7 +656,7 @@ def run_bounded(command, timeout_ms, deadline=None):
                 process.wait(timeout=max(remaining, 0))
             except subprocess.TimeoutExpired:
                 timed_out = True
-                kill_process_group(process)
+                kill_process(process)
         if timed_out or output_limited:
             process.wait()
     finally:
@@ -900,6 +893,7 @@ def contract_valid(contract):
         "package": EXPECTED_PACKAGE,
         "decision_schema": DECISION_SCHEMA,
         "reservation_schema": RESERVATION_SCHEMA,
+        "refusal_schema": "sum-route-refusal-v1",
         "source_digest_algorithm": EXPECTED_DIGEST_ALGORITHM,
     }
     for key, expected in required_strings.items():
@@ -926,6 +920,9 @@ def contract_valid(contract):
                 return f"contract-{key.replace('_', '-')}-malformed"
             if contract[key] != expected:
                 return f"contract-{key.replace('_', '-')}-mismatch"
+    features = contract.get("admission_features")
+    if not strings_only(features) or not {"expect-dispatch-id", "structured-pre-mutation-refusals", "fixed-command-identity", "governed-receipt-qualification"}.issubset(set(features)):
+        return "contract-admission-features-mismatch"
     digest = contract.get("source_digest")
     if type(digest) is not str or not DIGEST_RE.fullmatch(digest):
         return "contract-source-digest-malformed"
@@ -1012,7 +1009,17 @@ def probe(args, deadline=None):
     result["sum_checkout"] = str(checkout)
     result["routing_policy"] = args.routing_policy
     identity = None
-    if not args.routing_policy:
+    invoke_args = getattr(args, "invoke_args", None) or []
+    admission_command = bool(invoke_args) and invoke_args[0] in {
+        "reserve",
+        "commit",
+        "release",
+        "reconcile",
+        "qualify-reservation",
+        "reservations",
+        "check-reservations",
+    }
+    if not args.routing_policy and not admission_command:
         result["state"] = "explicitly-disabled"
         result["diagnostics"] = ["routing-policy-not-configured"]
         return result, artifact, checkout, identity
@@ -1180,6 +1187,7 @@ VALUED_HELPER_OPTIONS = {
     "--limit",
     "--account-evidence",
     "--expect-assignment-id",
+    "--expect-dispatch-id",
     "--expect-role",
     "--expect-task-id",
     "--expect-template",
@@ -1209,11 +1217,13 @@ VALUED_HELPER_OPTIONS = {
     "--state",
     "--task-id",
     "--template",
+    "--template-limit",
     "--template-revision",
     "--templates-dir",
     "--total-limit",
+    "--allowance-preference",
 }
-BOOLEAN_HELPER_OPTIONS = {"--json"}
+BOOLEAN_HELPER_OPTIONS = {"--json", "--fixed-command"}
 
 
 def scan_helper_argv(argv):
@@ -1871,7 +1881,7 @@ def valid_decision_output(command, argv, output, exit_code, deadline=None):
         return False
     if "argv" in launch:
         argv = launch.get("argv")
-        if not strings_only(argv) or not argv or not all(nonempty_string(item) for item in argv):
+        if not strings_only(argv) or not argv:
             return False
     return True
 
@@ -1879,6 +1889,18 @@ def valid_decision_output(command, argv, output, exit_code, deadline=None):
 def valid_inspect_output(argv, output):
     if type(output) is not dict:
         return False
+    if "--private-command" in argv:
+        command = output.get("command_argv")
+        if (
+            type(command) is not list
+            or len(command) == 0
+            or not all(nonempty_string(item) for item in command)
+        ):
+            return False
+        facts = {key: value for key, value in output.items() if key != "command_argv"}
+        _options, positional = scan_helper_argv(argv)
+        template = positional[-1] if positional else None
+        return valid_launch_facts(facts, template, allow_missing=True)
     _options, positional = scan_helper_argv(argv)
     template = positional[-1] if positional else None
     if not template or output.get("template") != template:
@@ -1944,7 +1966,8 @@ def valid_reservation_output(value):
         and persisted_identity_string(value.get("task_id"))
         and persisted_identity_string(value.get("assignment_id"))
         and persisted_identity_string(value.get("role"))
-        and persisted_identity_string(value.get("template"))
+        and (persisted_identity_string(value.get("template")) or (value.get("fixed_command") is True and value.get("template") == ""))
+        and (value.get("fixed_command") in {None, True, False})
         and type(value.get("pool_key")) is str
         and valid_pool_keys_receipt(value)
         and nonempty_string(value.get("policy_revision"))
@@ -2019,6 +2042,11 @@ def valid_recovery_output(command, argv, output, exit_code, deadline=None):
 
 
 def validate_invocation_output(command, argv, output, exit_code, deadline=None):
+    if command == "qualify-reservation":
+        if not valid_reservation_output(output) or output.get("state") != "active":
+            return False
+        requested = option_value(argv, "--reservation-id")
+        return requested is None or output.get("reservation_id") == requested
     if command in {"reserve", "commit", "release", "reconcile"}:
         if not valid_reservation_output(output):
             return False
@@ -2117,6 +2145,75 @@ def mutating(command):
     return command in {"reserve", "commit", "release", "reconcile"}
 
 
+PRE_MUTATION_REFUSALS = {
+    "checkout-identity-required",
+    "checkout-limit-full",
+    "checkout-writer-active",
+    "configured-limit-mismatch",
+    "invalid reservation identity",
+    "policy-revision-mismatch",
+    "policy-source-mismatch",
+    "policy-source-required",
+    "pool-key-required",
+    "pool-limit-full",
+    "repository-identity-required",
+    "repository-limit-full",
+    "reservation-identity-mismatch",
+    "reservation-not-committable",
+    "reservation-not-releasable",
+    "reservation-state-changed",
+    "template-limit-mismatch",
+    "template-limit-not-in-policy",
+    "template occupancy is full",
+    "template-revision-changed",
+    "total-limit-full",
+}
+
+
+def structured_pre_mutation_refusal(stdout, command, exit_code, timed_out):
+    if timed_out or exit_code != 2 or not stdout.strip():
+        return None
+    try:
+        payload = parse_json(stdout)
+    except (ValueError, DuplicateKeyError, RecursionError, MemoryError, OverflowError, UnicodeDecodeError):
+        return None
+    if type(payload) is not dict:
+        return None
+    if set(payload) != {"schema", "phase", "command", "diagnostic"}:
+        return None
+    diagnostic = payload.get("diagnostic")
+    if (
+        payload.get("schema") != "sum-route-refusal-v1"
+        or payload.get("phase") != "pre-mutation"
+        or payload.get("command") != command
+        or type(diagnostic) is not str
+        or not diagnostic
+        or len(diagnostic) > 512
+        or any(ord(character) < 32 or ord(character) == 127 for character in diagnostic)
+    ):
+        return None
+    return payload
+
+
+def verified_pre_mutation_refusal(stderr):
+    text = stderr.strip()
+    prefix = "sum-route: "
+    if text.startswith(prefix):
+        text = text[len(prefix):].strip()
+    if text in PRE_MUTATION_REFUSALS:
+        return text
+    return None
+
+
+def unstructured_failure(stderr, exit_code, timed_out):
+    if timed_out or exit_code != 2:
+        return None
+    refusal = verified_pre_mutation_refusal(stderr)
+    if refusal is None:
+        return None
+    return {"state": "failed", "diagnostics": [refusal], "uncertain": False}
+
+
 def add_uncertainty(result, command, spawned):
     if spawned and mutating(command) and "reservation-effect-uncertain-reconcile-required" not in result["diagnostics"]:
         result["diagnostics"].append("reservation-effect-uncertain-reconcile-required")
@@ -2133,6 +2230,7 @@ def invoke(args, artifact, discovery, identity, deadline=None):
         "commit",
         "release",
         "reconcile",
+        "qualify-reservation",
         "reservations",
         "check-reservations",
         "recover",
@@ -2215,7 +2313,20 @@ def invoke(args, artifact, discovery, identity, deadline=None):
         command in {"explain", "select"} and completed["exit_code"] == 3
     ) or (command == "recover" and completed["exit_code"] in {3, 4, 5})
     if not structured_status:
+        structured_refusal = structured_pre_mutation_refusal(
+            completed["stdout"], command, completed["exit_code"], completed["timed_out"]
+        )
+        if structured_refusal is not None:
+            result["state"] = "failed"
+            result["output"] = structured_refusal
+            result["diagnostics"] = [structured_refusal["diagnostic"]]
+            return result, 2, spawned
         stderr = completed["stderr"].decode("utf-8", "replace").strip()
+        classified = unstructured_failure(stderr, completed["exit_code"], completed["timed_out"])
+        if classified is not None:
+            result["state"] = classified["state"]
+            result["diagnostics"] = classified["diagnostics"]
+            return result, 2, spawned
         result["diagnostics"] = ["helper-invocation-failed" + (f":{stderr[:160]}" if stderr else "")]
         add_uncertainty(result, command, spawned)
         return result, 2, spawned

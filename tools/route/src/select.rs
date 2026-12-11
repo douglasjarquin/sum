@@ -45,6 +45,8 @@ pub struct Request {
     pub prefer_template: Option<String>,
     /// Optional machine affinity used only to order already eligible candidates.
     pub prefer_machine: Option<String>,
+    /// Allowance preference used only to order already eligible candidates.
+    pub allowance_preference: Option<String>,
 }
 
 /// Recovery exclusions applied after inspected eligibility evidence is known but
@@ -2158,6 +2160,23 @@ fn by_policy(
             return decision.refuse(&["no-eligible-candidate", "fallback-not-permitted"]);
         }
     }
+    let allowance_preferred = |i: usize| match request.allowance_preference.as_deref() {
+        Some("balance-included-capacity") => decision.candidates[i]
+            .spend
+            .as_ref()
+            .is_some_and(|spend| matches!(spend.route, SpendRoute::IncludedAllowance)),
+        Some("use-before-reset") => {
+            decision.candidates[i]
+                .spend
+                .as_ref()
+                .is_some_and(|spend| matches!(spend.route, SpendRoute::IncludedAllowance))
+                && decision.candidates[i]
+                    .allowance
+                    .as_ref()
+                    .is_some_and(|assessment| assessment.reset_at.is_some())
+        }
+        _ => false,
+    };
     let preferred = |i: usize| {
         let name = &decision.candidates[i].template;
         request.prefer_template.as_deref() == Some(name.as_str())
@@ -2207,10 +2226,10 @@ fn by_policy(
             (tier(decision.candidates[i].quota), 0)
         }
     };
-    if remainder_ranking {
-        // Numeric constraint details are meaningful only inside one unit. When
-        // eligible evidence mixes units or incomparable pools, explicit caller
-        // preference and configured preference are the only safe tie-breaks.
+    // Numeric constraint details are meaningful only inside one unit. When
+    // eligible evidence mixes units or incomparable pools, explicit caller
+    // preference and configured preference are the only safe tie-breaks.
+    let comparable_units = {
         let units: BTreeSet<_> = eligible
             .iter()
             .filter_map(|&i| {
@@ -2219,41 +2238,60 @@ fn by_policy(
                     .as_ref()
                     .and_then(|assessment| assessment.unit.clone())
             })
-            .collect();
-        let comparable_units = units.len() <= 1;
-        eligible.sort_by_key(|&i| {
-            let candidate = &decision.candidates[i];
-            let allowance = allowance_rank(candidate);
-            let pre_hint = pre_hint_rank(i);
-            if !comparable_units {
-                (
-                    pre_hint.0,
-                    pre_hint.1,
-                    !preferred(i),
-                    String::new(),
-                    String::new(),
-                    0,
-                    1_000_000_000,
-                    tier(candidate.quota),
-                    i,
-                )
-            } else {
-                (
-                    pre_hint.0,
-                    pre_hint.1,
-                    !preferred(i),
-                    allowance.2,
-                    allowance.3,
-                    allowance.4,
-                    allowance.5,
-                    tier(candidate.quota),
-                    i,
-                )
-            }
-        });
-    } else {
-        eligible.sort_by_key(|&i| (pre_hint_rank(i).0, !preferred(i), i));
-    }
+            .collect::<BTreeSet<_>>();
+        units.len() <= 1
+    };
+    let ranking_key = |i: usize, use_allowance: bool| {
+        let candidate = &decision.candidates[i];
+        let allowance = allowance_rank(candidate);
+        let pre_hint = pre_hint_rank(i);
+        let allowance_term = if use_allowance {
+            !allowance_preferred(i)
+        } else {
+            false
+        };
+        if remainder_ranking && comparable_units {
+            (
+                pre_hint.0,
+                pre_hint.1,
+                !preferred(i),
+                allowance_term,
+                allowance.2.clone(),
+                allowance.3.clone(),
+                allowance.4,
+                allowance.5,
+                tier(candidate.quota),
+                i,
+            )
+        } else if remainder_ranking {
+            (
+                pre_hint.0,
+                pre_hint.1,
+                !preferred(i),
+                allowance_term,
+                String::new(),
+                String::new(),
+                0,
+                1_000_000_000,
+                tier(candidate.quota),
+                i,
+            )
+        } else {
+            (
+                tier(candidate.quota),
+                0,
+                !preferred(i),
+                allowance_term,
+                String::new(),
+                String::new(),
+                0,
+                0,
+                tier(candidate.quota),
+                i,
+            )
+        }
+    };
+    eligible.sort_by_key(|&i| ranking_key(i, true));
     let Some(&winner) = eligible.first() else {
         return decision.refuse(&["no-eligible-candidate"]);
     };
@@ -2276,6 +2314,11 @@ fn by_policy(
         } else {
             "fallback".to_string()
         });
+    }
+    let mut without_preference = eligible.clone();
+    without_preference.sort_by_key(|&i| ranking_key(i, false));
+    if without_preference.first().copied() != Some(winner) {
+        reasons.push("allowance-preference".to_string());
     }
     reasons.push(format!("quota-{}", quota_label(chosen.quota)));
     if let Some(assessment) = &chosen.allowance {

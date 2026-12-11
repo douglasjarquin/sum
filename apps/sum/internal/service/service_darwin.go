@@ -33,8 +33,19 @@ func definition(executable string) ([]byte, error) {
 	if err := xml.EscapeText(&escaped, []byte(executable)); err != nil {
 		return nil, err
 	}
-	return []byte(xml.Header + `<plist version="1.0"><dict><key>Label</key><string>` + name + `</string><key>ProgramArguments</key><array><string>` + escaped.String() + `</string><string>host</string><string>run</string></array><key>EnvironmentVariables</key><dict><key>SUM_STATE_DIR</key><string>` + escapedState.String() + `</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>`), nil
+	helper := xmlEscape(os.Getenv("SUM_HELPER_CHECKOUT"))
+	pin := xmlEscape(os.Getenv("SUM_JUDGE_PIN"))
+	hooks := xmlEscape(os.Getenv("SUM_JUDGE_HOOKS"))
+	grants := xmlEscape(os.Getenv("SUM_JUDGMENT_GRANTS"))
+	accounts := xmlEscape(os.Getenv("SUM_ACCOUNT_EVIDENCE"))
+	return []byte(xml.Header + `<plist version="1.0"><dict><key>Label</key><string>` + name + `</string><key>ProgramArguments</key><array><string>` + escaped.String() + `</string><string>host</string><string>run</string></array><key>EnvironmentVariables</key><dict><key>SUM_STATE_DIR</key><string>` + escapedState.String() + `</string><key>SUM_HELPER_CHECKOUT</key><string>` + helper + `</string><key>SUM_JUDGE_PIN</key><string>` + pin + `</string><key>SUM_JUDGE_HOOKS</key><string>` + hooks + `</string><key>SUM_JUDGMENT_GRANTS</key><string>` + grants + `</string><key>SUM_ACCOUNT_EVIDENCE</key><string>` + accounts + `</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>`), nil
 }
+func xmlEscape(value string) string {
+	var escaped bytes.Buffer
+	_ = xml.EscapeText(&escaped, []byte(value))
+	return escaped.String()
+}
+
 func agentPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

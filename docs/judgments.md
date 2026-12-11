@@ -52,6 +52,21 @@ Switching answerers never changes native worker ownership, task authority, revie
 | `inside_approved_job` | Preserve normal permission and credential handling. |
 
 
+## App judgment grants
+
+The optional app reads use-bound grants from the absolute file named by `SUM_JUDGMENT_GRANTS`.
+That file is host configuration, not a file beside the helper and not a launch `task_grants` entry.
+Place it outside the helper checkout, keep it a regular file of at most 2 MiB, and do not store `TYPESAFE_API_KEY` or any other key in it.
+Each use object requires `task_id`, `approved`, `policy_revision`, `permitted_data_categories`, `qualified_capabilities`, `allowed_answerers`, `fallback_order`, `account_context`, and `usage_cap`.
+`qualified_capabilities` is a typed list: an empty list authorizes no hooks, including when the host has hooks configured.
+`account_context` is null or a non-secret account name.
+A named account is accepted only when `SUM_ACCOUNT_EVIDENCE` lists that name. The request's account evidence does not authorize the grant. Both generated service definitions copy that name list the same way a foreground start reads it, and neither definition stores a key.
+`usage_cap` is null or a non-negative integer carried into the invocation.
+A missing, unreadable, expired, revoked, or mismatched grant refuses the advice before the key-bearing helper starts.
+A foreground process reads the current file at the call.
+A supervised service copies the path at setup and does not inherit a later shell.
+The copied path is not rewritten when it contains a dollar sign or a percent sign.
+
 ## Native workflow consumers
 
 `tools/judge/src/consumers.rs` implements the nine caller-owned consumers over the same judgment seam.
@@ -130,7 +145,12 @@ Preference option attributes are carried only in the explicit `attributes` objec
 `run_consumer` refuses already revoked or cancelled authority before invocation and evaluates answered results through `evaluate_application` before producing an initial continuation.
 That initial evaluation is not authority to apply a saved positive consequence later.
 Immediately before application, the caller must use `apply_consumer_report` with the exact original invocation, retained caller-owned monotonic `Deadline`, and a post-call `ConsumerAuthoritySnapshot`, or use the `sum-judge consumer-apply` CLI transport with the bound effective deadline budget and elapsed milliseconds.
+The host computes that canonical digest before it starts the key-bearing consumer.
+`sum-judge digest` reads one bounded consumer invocation JSON object from standard input and prints that canonical `fnv1a64:` digest without reading a key or starting a judgment.
+A pinned helper whose digest output lacks the `fnv1a64:` prefix does not receive the request.
 The report's `invocation_digest` must match the canonical digest recomputed over the complete supplied invocation, including route mappings, options, targets, revisions, and deadline fields.
+FNV-1a 64 detects accidental invocation mismatch or corruption; it is not cryptographic collision resistance or an authentication boundary.
+The exact helper identity, strict invocation schema, and current-authority application checks remain required.
 The report's `deadline_ms` is the effective original budget: the smaller of the invocation's `deadline_ms` and the caller-owned deadline budget supplied when the report was produced.
 In-process application clamps the retained caller-owned monotonic deadline to that same effective budget without moving its start, and the clamped effective budget must exactly match the report's bound budget.
 The `consumer-apply` transport accepts only the bound effective budget plus elapsed milliseconds because it cannot carry the original monotonic clock across processes.
@@ -150,6 +170,8 @@ Absence, disablement, uncertainty, failure, invalid input, staleness, revocation
 
 A request is one bounded JSON object.
 The CLI reads it from standard input and writes one JSON object to standard output.
+`sum-judge contract` prints the read-only registry, including `cli_contract_version`, and does not read a key or start a judgment.
+`sum-judge digest` prints only the canonical invocation digest described above and likewise does not read a key or start a judgment.
 An individual generic judgment or `consumer` invocation is bounded to 64 KiB.
 A `consumer-apply` envelope is bounded to 256 KiB because it carries the exact accepted invocation, its generated report, and the current authority snapshot; it is not a general state-transfer channel.
 When input decodes to a request but validation or preflight rejects it, the output is the standard `JudgmentResult` failure shape.

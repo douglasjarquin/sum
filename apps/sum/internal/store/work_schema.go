@@ -56,6 +56,9 @@ CREATE TABLE work_intents (
   account TEXT NOT NULL DEFAULT '',
   outcome TEXT NOT NULL DEFAULT '',
   first_sent INTEGER NOT NULL DEFAULT 0,
+  reservation_id TEXT NOT NULL DEFAULT '',
+  limits_json TEXT NOT NULL DEFAULT '{}',
+  command_digest TEXT NOT NULL DEFAULT '',
   name TEXT NOT NULL,
   UNIQUE(task_id, ordinal)
 );

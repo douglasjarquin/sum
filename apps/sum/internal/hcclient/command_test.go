@@ -33,6 +33,13 @@ func TestApprovedCodexLaunchUsesNoDaemonAndOutlivingParentage(t *testing.T) {
 	}
 }
 
+func TestTerminalObservationKeepsIdentityWithStatus(t *testing.T) {
+	observed, err := ParseTerminalObservation(`{"address":"t7","name":"w1-1","host":"local","state":"exited","labels":{"sum_task":"1","sum_attempt":"2"}}`)
+	if err != nil || observed.Address != "t7" || observed.Name != "w1-1" || observed.Host != "local" || observed.TaskID != 1 || observed.Attempt != 2 || !observed.Terminal || observed.Live {
+		t.Fatalf("terminal observation: %+v %v", observed, err)
+	}
+}
+
 func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
 	if got := ClassifyRun(1, "", "connection reset"); got.Kind != "ambiguous" {
 		t.Fatalf("lost response: %+v", got)
@@ -81,4 +88,23 @@ func contains(args []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestInterruptRequiresObservedStopEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		body      string
+		confirmed bool
+		wantErr   bool
+	}{
+		{`{"key":"ctrl+c","outcome":"stopped"}`, true, false},
+		{`{"key":"ctrl+c","outcome":"exited"}`, true, false},
+		{`{"key":"ctrl+c","outcome":"still_working"}`, false, false},
+		{`{"key":"ctrl+c","outcome":"unknown"}`, false, false},
+		{`{"key":"ctrl+c"}`, false, true},
+	} {
+		confirmed, err := ParseInterrupt(tc.body)
+		if confirmed != tc.confirmed || (err != nil) != tc.wantErr {
+			t.Fatalf("ParseInterrupt(%s)=%v,%v", tc.body, confirmed, err)
+		}
+	}
 }

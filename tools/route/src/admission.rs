@@ -79,6 +79,26 @@ pub struct Reservation {
     /// values; omitted command-line flags can never weaken them.
     #[serde(default)]
     pub limits: Limits,
+    /// Template occupancy frozen from the policy or the reserve flag.
+    /// Commit rechecks this value; a later caller cannot omit it.
+    #[serde(default)]
+    pub template_limit: Option<u32>,
+    /// True only when reserve read a policy file. Commit of such a receipt
+    /// must reread that current file; a revision string alone is not authority.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub policy_governed: bool,
+    /// Canonical path of the policy file reserve read. A later file with the
+    /// same bytes is not that source.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_source: String,
+    /// Explicit fixed-argv admission. Fixed launches have no installed template;
+    /// their template revision is the verified argv digest instead.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fixed_command: bool,
+    /// Dispatch attempt that moved this receipt to uncertain. A later attempt
+    /// cannot reuse that reply as permission to launch.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dispatch_claim: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -114,6 +134,10 @@ pub struct ReserveRequest {
     pub repository: Option<String>,
     pub checkout: Option<String>,
     pub limits: Limits,
+    pub template_limit: Option<u32>,
+    pub policy_governed: bool,
+    pub policy_source: String,
+    pub fixed_command: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -122,6 +146,14 @@ pub struct ReleaseIdentity {
     pub role: Option<String>,
     pub template: Option<String>,
     pub task_id: Option<String>,
+    pub dispatch_claim: Option<String>,
+    pub launch_revision: Option<String>,
+}
+
+pub struct CommitSource<'a> {
+    pub policy_bytes: Option<&'a [u8]>,
+    pub policy_source: Option<&'a str>,
+    pub expect_dispatch: Option<&'a str>,
 }
 
 pub struct Store {
@@ -258,22 +290,15 @@ impl Store {
         request.pool_keys.dedup();
         request.pool_key = primary_pool_key;
         validate_identity(&request)?;
-        if request.limits.per_pool.is_some() && request.pool_keys.is_empty() {
-            return Err("pool-key-required".into());
-        }
         if request.estimate.as_ref().is_some_and(|e| !e.valid()) {
             return Err("invalid reservation estimate".into());
         }
-        if request.limits.per_repository.is_some()
-            && request.repository.as_deref().is_none_or(str::is_empty)
-        {
-            return Err("repository-identity-required".into());
-        }
-        if request.limits.per_checkout.is_some()
-            && request.checkout.as_deref().is_none_or(str::is_empty)
-        {
-            return Err("checkout-identity-required".into());
-        }
+        require_limit_identity(
+            &request.limits,
+            &request.pool_keys,
+            request.repository.as_deref(),
+            request.checkout.as_deref(),
+        )?;
         if let Some(checkout) = &request.checkout {
             let canonical = resolve_worktree_root(checkout)?;
             request.checkout = Some(canonical.to_string_lossy().into_owned());
@@ -294,6 +319,23 @@ impl Store {
         {
             return Err("checkout-writer-active".into());
         }
+        if let Some(limit) = request.template_limit {
+            let held = existing
+                .iter()
+                .filter(|reservation| live(reservation) && reservation.template == request.template)
+                .count() as u32;
+            if held >= limit {
+                return Err("template occupancy is full".into());
+            }
+        }
+        request.limits = shared_configured_limits(
+            &existing,
+            None,
+            &request.pool_keys,
+            request.repository.as_deref(),
+            request.checkout.as_deref(),
+            request.limits,
+        )?;
         check_limits(
             &existing,
             None,
@@ -328,6 +370,11 @@ impl Store {
             repository: request.repository,
             checkout: request.checkout,
             limits: request.limits,
+            template_limit: request.template_limit,
+            policy_governed: request.policy_governed,
+            policy_source: request.policy_source,
+            fixed_command: request.fixed_command,
+            dispatch_claim: String::new(),
             created_at: now.clone(),
             updated_at: now,
         };
@@ -345,9 +392,35 @@ impl Store {
         policy_revision: &str,
         template_revision: &str,
         supplied_limits: &Limits,
+        source: CommitSource<'_>,
     ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
+        if let Some(expected) = source.expect_dispatch.filter(|value| !value.is_empty()) {
+            if reservation.dispatch_claim.is_empty()
+                || expected != reservation.dispatch_claim.as_str()
+            {
+                return Err("reservation-identity-mismatch".into());
+            }
+        } else if !reservation.dispatch_claim.is_empty() {
+            return Err("reservation-identity-mismatch".into());
+        }
+        if reservation.policy_governed {
+            let Some(bytes) = source.policy_bytes else {
+                return Err("policy-source-required".into());
+            };
+            if crate::digest::bytes(bytes) != reservation.policy_revision {
+                return Err("policy-revision-mismatch".into());
+            }
+            let Some(path) = source.policy_source else {
+                return Err("policy-source-required".into());
+            };
+            if reservation.policy_source.is_empty() {
+                return Err("policy-source-required".into());
+            }
+            same_policy_source(&reservation.policy_source, path)?;
+            current_template_still_matches(bytes, &reservation)?;
+        }
         if reservation.state.is_terminal() || reservation.state == ReservationState::Active {
             return Err("reservation-not-committable".into());
         }
@@ -357,6 +430,12 @@ impl Store {
         if reservation.template_revision != template_revision {
             return Err("template-revision-changed".into());
         }
+        require_limit_identity(
+            &reservation.limits,
+            &reservation_pool_keys(&reservation),
+            reservation.repository.as_deref(),
+            reservation.checkout.as_deref(),
+        )?;
         for (supplied, persisted, name) in [
             (supplied_limits.total, reservation.limits.total, "total"),
             (
@@ -380,13 +459,34 @@ impl Store {
             }
         }
         let existing = self.read_all_locked()?;
+        if let Some(limit) = reservation.template_limit {
+            let held = existing
+                .iter()
+                .filter(|other| {
+                    other.reservation_id != reservation.reservation_id
+                        && live(other)
+                        && other.template == reservation.template
+                })
+                .count() as u32;
+            if held >= limit {
+                return Err("template occupancy is full".into());
+            }
+        }
+        let effective = shared_configured_limits(
+            &existing,
+            Some(reservation_id),
+            &reservation_pool_keys(&reservation),
+            reservation.repository.as_deref(),
+            reservation.checkout.as_deref(),
+            reservation.limits.clone(),
+        )?;
         check_limits(
             &existing,
             Some(reservation_id),
             &reservation_pool_keys(&reservation),
             reservation.repository.as_ref(),
             reservation.checkout.as_deref(),
-            &reservation.limits,
+            &effective,
         )?;
         reservation.state = ReservationState::Active;
         reservation.updated_at = now();
@@ -456,7 +556,14 @@ impl Store {
 
     /// Reconcile only on explicit evidence. No reservation ever expires merely
     /// because time elapsed; uncertain possibly-live work stays counted.
-    pub fn reconcile(&self, reservation_id: &str, evidence: &str) -> Result<Reservation, String> {
+    pub fn reconcile(
+        &self,
+        reservation_id: &str,
+        evidence: &str,
+        policy_bytes: Option<&[u8]>,
+        policy_source: Option<&str>,
+        identity: Option<&ReleaseIdentity>,
+    ) -> Result<Reservation, String> {
         let _lock = self.lock()?;
         let mut reservation = self.read_locked(reservation_id)?;
         if !matches!(evidence, "live" | "settled" | "failed" | "uncertain") {
@@ -464,6 +571,120 @@ impl Store {
         }
         if reservation.state.is_terminal() {
             return Ok(reservation);
+        }
+        if evidence == "live" {
+            if reservation.policy_governed {
+                let Some(bytes) = policy_bytes else {
+                    return Err("policy-source-required".into());
+                };
+                if crate::digest::bytes(bytes) != reservation.policy_revision {
+                    return Err("policy-revision-mismatch".into());
+                }
+                let Some(path) = policy_source else {
+                    return Err("policy-source-required".into());
+                };
+                if reservation.policy_source.is_empty() {
+                    return Err("policy-source-required".into());
+                }
+                same_policy_source(&reservation.policy_source, path)?;
+                current_template_still_matches(bytes, &reservation)?;
+            }
+            let existing = self.read_all_locked()?;
+            if let Some(limit) = reservation.template_limit {
+                let held = existing
+                    .iter()
+                    .filter(|other| {
+                        other.reservation_id != reservation.reservation_id
+                            && live(other)
+                            && other.template == reservation.template
+                    })
+                    .count() as u32;
+                if held >= limit {
+                    return Err("template occupancy is full".into());
+                }
+            }
+            require_limit_identity(
+                &reservation.limits,
+                &reservation_pool_keys(&reservation),
+                reservation.repository.as_deref(),
+                reservation.checkout.as_deref(),
+            )?;
+            let effective = shared_configured_limits(
+                &existing,
+                Some(reservation_id),
+                &reservation_pool_keys(&reservation),
+                reservation.repository.as_deref(),
+                reservation.checkout.as_deref(),
+                reservation.limits.clone(),
+            )?;
+            check_limits(
+                &existing,
+                Some(reservation_id),
+                &reservation_pool_keys(&reservation),
+                reservation.repository.as_ref(),
+                reservation.checkout.as_deref(),
+                &effective,
+            )?;
+        }
+        if let Some(identity) = identity
+            && (identity
+                .assignment_id
+                .as_ref()
+                .is_some_and(|expected| expected != &reservation.assignment_id)
+                || identity
+                    .role
+                    .as_ref()
+                    .is_some_and(|expected| expected != &reservation.role)
+                || identity
+                    .template
+                    .as_ref()
+                    .is_some_and(|expected| expected != &reservation.template)
+                || identity
+                    .task_id
+                    .as_ref()
+                    .is_some_and(|expected| expected != &reservation.task_id))
+        {
+            return Err("reservation-identity-mismatch".into());
+        }
+        if evidence != "uncertain" {
+            let claim = identity
+                .and_then(|item| item.dispatch_claim.clone())
+                .filter(|value| !value.is_empty());
+            if !reservation.dispatch_claim.is_empty() {
+                if claim.as_deref() != Some(reservation.dispatch_claim.as_str()) {
+                    return Err("reservation-identity-mismatch".into());
+                }
+            } else if claim.is_some() {
+                return Err("reservation-identity-mismatch".into());
+            }
+        }
+        if evidence == "live" && reservation.policy_governed && !reservation.template.is_empty() {
+            let revision = identity.and_then(|item| item.launch_revision.clone());
+            if revision.as_deref() != Some(reservation.template_revision.as_str())
+                || reservation.template_revision.is_empty()
+            {
+                return Err("template-revision-changed".into());
+            }
+        }
+        if evidence == "uncertain" {
+            let claim = identity
+                .and_then(|item| item.dispatch_claim.clone())
+                .filter(|value| !value.is_empty());
+            if reservation.state == ReservationState::Uncertain {
+                if claim.as_deref() == Some(reservation.dispatch_claim.as_str())
+                    && !reservation.dispatch_claim.is_empty()
+                {
+                    return Ok(reservation);
+                }
+                return Err("reservation-not-releasable".into());
+            }
+            if reservation.state != ReservationState::Reserved {
+                return Err("reservation-not-releasable".into());
+            }
+            let Some(claim) = claim else {
+                return Err("reservation-not-releasable".into());
+            };
+            reservation.dispatch_claim = claim;
         }
         match evidence {
             "live" => reservation.state = ReservationState::Active,
@@ -474,6 +695,84 @@ impl Store {
         }
         reservation.updated_at = now();
         self.write_atomic_locked(&reservation)?;
+        Ok(reservation)
+    }
+
+    /// Validate that an active policy-governed receipt still qualifies under
+    /// the current contents of its recorded policy source. This performs the
+    /// same policy, template-revision, template-cap, and shared-cap checks as
+    /// a live reconciliation, but never changes the receipt.
+    pub fn qualify_active(
+        &self,
+        reservation_id: &str,
+        policy_bytes: Option<&[u8]>,
+        policy_source: Option<&str>,
+        launch_revision: Option<&str>,
+    ) -> Result<Reservation, String> {
+        let _lock = self.lock()?;
+        let reservation = self.read_locked(reservation_id)?;
+        if reservation.state != ReservationState::Active {
+            return Err("reservation-state-changed".into());
+        }
+        if !reservation.policy_governed {
+            return Err("policy-source-required".into());
+        }
+        let Some(bytes) = policy_bytes else {
+            return Err("policy-source-required".into());
+        };
+        if crate::digest::bytes(bytes) != reservation.policy_revision {
+            return Err("policy-revision-mismatch".into());
+        }
+        let Some(path) = policy_source else {
+            return Err("policy-source-required".into());
+        };
+        if reservation.policy_source.is_empty() {
+            return Err("policy-source-required".into());
+        }
+        same_policy_source(&reservation.policy_source, path)?;
+        current_template_still_matches(bytes, &reservation)?;
+        if !reservation.template.is_empty()
+            && (launch_revision != Some(reservation.template_revision.as_str())
+                || reservation.template_revision.is_empty())
+        {
+            return Err("template-revision-changed".into());
+        }
+        let existing = self.read_all_locked()?;
+        if let Some(limit) = reservation.template_limit {
+            let held = existing
+                .iter()
+                .filter(|other| {
+                    other.reservation_id != reservation.reservation_id
+                        && live(other)
+                        && other.template == reservation.template
+                })
+                .count() as u32;
+            if held >= limit {
+                return Err("template occupancy is full".into());
+            }
+        }
+        require_limit_identity(
+            &reservation.limits,
+            &reservation_pool_keys(&reservation),
+            reservation.repository.as_deref(),
+            reservation.checkout.as_deref(),
+        )?;
+        let effective = shared_configured_limits(
+            &existing,
+            Some(reservation_id),
+            &reservation_pool_keys(&reservation),
+            reservation.repository.as_deref(),
+            reservation.checkout.as_deref(),
+            reservation.limits.clone(),
+        )?;
+        check_limits(
+            &existing,
+            Some(reservation_id),
+            &reservation_pool_keys(&reservation),
+            reservation.repository.as_ref(),
+            reservation.checkout.as_deref(),
+            &effective,
+        )?;
         Ok(reservation)
     }
 
@@ -626,8 +925,9 @@ impl Store {
                 .and_then(|_| file.sync_all())
                 .map_err(|e| format!("cannot write reservation: {e}"))?;
         }
-        fs::rename(&temporary, self.path(&reservation.reservation_id))
-            .map_err(|e| format!("cannot commit reservation write: {e}"))?;
+        fs::rename(&temporary, self.path(&reservation.reservation_id)).map_err(|e| {
+            format!("reservation-durability-uncertain-reconcile-required: cannot commit reservation write: {e}")
+        })?;
         temporary_guard.disarm();
         let directory = OpenOptions::new()
             .read(true)
@@ -635,15 +935,47 @@ impl Store {
             .open(self.root.join("reservations"))
             .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
         validate_dir_metadata(
-            &directory.metadata().map_err(|e| e.to_string())?,
+            &directory
+                .metadata()
+                .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?,
             "reservations directory",
-        )?;
+        )
+        .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
         directory
             .sync_all()
             .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
-        read_validated_file(&self.path(&reservation.reservation_id), "reservation")?;
+        read_validated_file(&self.path(&reservation.reservation_id), "reservation")
+            .map_err(|e| format!("reservation-durability-uncertain-reconcile-required: {e}"))?;
         Ok(())
     }
+}
+
+fn same_policy_source(saved: &str, supplied: &str) -> Result<(), String> {
+    if saved.is_empty() {
+        return Err("policy-source-required".into());
+    }
+    let supplied_path =
+        std::fs::canonicalize(supplied).map_err(|_| "policy-source-required".to_string())?;
+    if saved != supplied_path.to_string_lossy() {
+        return Err("policy-source-mismatch".into());
+    }
+    Ok(())
+}
+
+fn current_template_still_matches(bytes: &[u8], reservation: &Reservation) -> Result<(), String> {
+    if reservation.template.is_empty() {
+        return Ok(());
+    }
+    let document = crate::policy::Policy::parse(bytes)?;
+    let Some(candidate) = document.templates.get(&reservation.template) else {
+        return Err("template-revision-changed".into());
+    };
+    if reservation.template_limit.is_some()
+        && candidate.max_concurrent != reservation.template_limit
+    {
+        return Err("template-limit-mismatch".into());
+    }
+    Ok(())
 }
 
 fn reservation_pool_keys(reservation: &Reservation) -> Vec<String> {
@@ -654,6 +986,62 @@ fn reservation_pool_keys(reservation: &Reservation) -> Vec<String> {
     keys.sort();
     keys.dedup();
     keys
+}
+
+fn merge_limit(current: Option<u32>, peer: Option<u32>) -> Result<Option<u32>, String> {
+    match (current, peer) {
+        (Some(left), Some(right)) if left != right => Err("configured-limit-mismatch".into()),
+        (None, Some(peer)) => Ok(Some(peer)),
+        (current, _) => Ok(current),
+    }
+}
+
+fn shared_configured_limits(
+    existing: &[Reservation],
+    exclude_id: Option<&str>,
+    pool_keys: &[String],
+    repository: Option<&str>,
+    checkout: Option<&str>,
+    mut limits: Limits,
+) -> Result<Limits, String> {
+    for peer in existing.iter().filter(|reservation| {
+        !reservation.state.is_terminal() && Some(reservation.reservation_id.as_str()) != exclude_id
+    }) {
+        limits.total = merge_limit(limits.total, peer.limits.total)?;
+        if repository.is_some() && peer.repository.as_deref() == repository {
+            limits.per_repository = merge_limit(limits.per_repository, peer.limits.per_repository)?;
+        }
+        if checkout.is_some() && peer.checkout.as_deref() == checkout {
+            limits.per_checkout = merge_limit(limits.per_checkout, peer.limits.per_checkout)?;
+        }
+        let peer_keys = reservation_pool_keys(peer);
+        let same_keys = !pool_keys.is_empty()
+            && pool_keys
+                .iter()
+                .all(|key| !key.is_empty() && peer_keys.iter().any(|peer_key| peer_key == key));
+        if same_keys {
+            limits.per_pool = merge_limit(limits.per_pool, peer.limits.per_pool)?;
+        }
+    }
+    Ok(limits)
+}
+
+fn require_limit_identity(
+    limits: &Limits,
+    pool_keys: &[String],
+    repository: Option<&str>,
+    checkout: Option<&str>,
+) -> Result<(), String> {
+    if limits.per_pool.is_some() && pool_keys.iter().all(|key| key.is_empty()) {
+        return Err("pool-key-required".into());
+    }
+    if limits.per_repository.is_some() && repository.is_none_or(|value| value.is_empty()) {
+        return Err("repository-identity-required".into());
+    }
+    if limits.per_checkout.is_some() && checkout.is_none_or(|value| value.is_empty()) {
+        return Err("checkout-identity-required".into());
+    }
+    Ok(())
 }
 
 fn check_limits(
@@ -682,15 +1070,26 @@ fn check_limits(
     {
         return Err("repository-limit-full".into());
     }
-    if let Some(limit) = limits.per_pool
-        && pool_keys.iter().any(|key| {
-            live.iter()
+    for key in pool_keys.iter().filter(|key| !key.is_empty()) {
+        let mut cap = limits.per_pool;
+        for peer in existing.iter().filter(|reservation| {
+            !reservation.state.is_terminal()
+                && Some(reservation.reservation_id.as_str()) != exclude_id
+                && reservation_pool_keys(reservation)
+                    .iter()
+                    .any(|peer_key| peer_key == key)
+        }) {
+            cap = merge_limit(cap, peer.limits.per_pool)?;
+        }
+        if let Some(limit) = cap {
+            let held = live
+                .iter()
                 .filter(|reservation| reservation_pool_keys(reservation).contains(key))
-                .count() as u32
-                >= limit
-        })
-    {
-        return Err("pool-limit-full".into());
+                .count() as u32;
+            if held >= limit {
+                return Err("pool-limit-full".into());
+            }
+        }
     }
     if let (Some(limit), Some(checkout)) = (limits.per_checkout, checkout)
         && live
@@ -713,6 +1112,10 @@ fn live(reservation: &Reservation) -> bool {
     !reservation.state.is_terminal()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -730,15 +1133,17 @@ fn valid_persisted_identity(value: &str) -> bool {
 }
 
 fn validate_identity(request: &ReserveRequest) -> Result<(), String> {
-    for value in [
-        &request.task_id,
-        &request.assignment_id,
-        &request.role,
-        &request.template,
-    ] {
+    for value in [&request.task_id, &request.assignment_id, &request.role] {
         if !valid_identity(value) {
             return Err("invalid reservation identity".into());
         }
+    }
+    if request.fixed_command {
+        if !request.template.is_empty() {
+            return Err("invalid reservation identity".into());
+        }
+    } else if !valid_identity(&request.template) {
+        return Err("invalid reservation identity".into());
     }
     for value in [&request.policy_revision, &request.template_revision] {
         if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
@@ -769,7 +1174,8 @@ fn validate_reservation_record(reservation: &Reservation) -> Result<(), String> 
         || !valid_persisted_identity(&reservation.task_id)
         || !valid_persisted_identity(&reservation.assignment_id)
         || !valid_persisted_identity(&reservation.role)
-        || !valid_persisted_identity(&reservation.template)
+        || (!reservation.fixed_command && !valid_persisted_identity(&reservation.template))
+        || (reservation.fixed_command && !reservation.template.is_empty())
         || reservation.pool_key.len() > 512
         || reservation
             .pool_keys

@@ -303,7 +303,7 @@ fn available_from_target_worktree_and_fake_path_binary_is_ignored() {
     assert_eq!(state(&result), "available");
     assert_eq!(result["available"], true);
     assert_eq!(result["artifact"], lab.artifact.to_string_lossy().as_ref());
-    assert_eq!(result["contract"]["cli_contract_version"], 1);
+    assert_eq!(result["contract"]["cli_contract_version"], 2);
     assert_eq!(result["contract"]["output_schema_version"], 1);
     assert_eq!(
         result["contract"]["recovery_input_schema"],
@@ -374,10 +374,9 @@ fn source_change_without_rebuild_is_stale_and_incompatible() {
 #[test]
 fn well_formed_wrong_contract_version_is_incompatible() {
     let lab = Lab::new();
-    lab.install_script(&format!(
-        "#!/bin/sh\nprintf '%s\\n' '{{\"schema\":\"sum-route-contract-v1\",\"package\":\"sum-route\",\"package_version\":\"{}\",\"cli_contract_version\":999,\"output_schema_version\":1,\"decision_schema\":\"sum-route-decision-v1\",\"reservation_schema\":\"sum-route-reservation-v1\",\"source_digest_algorithm\":\"sha256-length-prefixed-source-v1\",\"source_digest\":\"sha256:bad\"}}'\n",
-        env!("CARGO_PKG_VERSION")
-    ));
+    let contract =
+        valid_contract_json().replace("\"cli_contract_version\":2", "\"cli_contract_version\":999");
+    lab.install_script(&format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", contract));
     let result = lab.discover(&[]);
     assert_eq!(state(&result), "incompatible");
     assert!(
@@ -555,11 +554,13 @@ fn unknown_additive_contract_fields_are_opaque() {
         "schema": "sum-route-contract-v1",
         "package": "sum-route",
         "package_version": env!("CARGO_PKG_VERSION"),
-        "cli_contract_version": 1,
+        "cli_contract_version": 2,
         "output_schema_version": 1,
         "decision_schema": "sum-route-decision-v1",
         "reservation_schema": "sum-route-reservation-v1",
+        "refusal_schema": "sum-route-refusal-v1",
         "source_digest_algorithm": "sha256-length-prefixed-source-v1",
+        "admission_features": ["expect-dispatch-id", "structured-pre-mutation-refusals", "fixed-command-identity", "governed-receipt-qualification"],
         "source_digest": env!("SUM_ROUTE_SOURCE_DIGEST"),
         "future_field": {"nested": true}
     });
@@ -1092,11 +1093,13 @@ fn valid_contract_json() -> String {
         "schema": "sum-route-contract-v1",
         "package": "sum-route",
         "package_version": env!("CARGO_PKG_VERSION"),
-        "cli_contract_version": 1,
+        "cli_contract_version": 2,
         "output_schema_version": 1,
         "decision_schema": "sum-route-decision-v1",
         "reservation_schema": "sum-route-reservation-v1",
+        "refusal_schema": "sum-route-refusal-v1",
         "source_digest_algorithm": "sha256-length-prefixed-source-v1",
+        "admission_features": ["expect-dispatch-id", "structured-pre-mutation-refusals", "fixed-command-identity", "governed-receipt-qualification"],
         "source_digest": env!("SUM_ROUTE_SOURCE_DIGEST")
     })
     .to_string()
@@ -5461,4 +5464,66 @@ fn recover_timeout_is_read_only_and_carries_no_reservation_uncertainty() {
             .any(|item| item == "reservation-effect-uncertain-reconcile-required"),
         "{result}"
     );
+}
+
+#[test]
+fn admission_bypasses_routing_disablement_and_preserves_structured_refusals() {
+    let lab = Lab::new();
+    lab.install_real_binary();
+    let coordination = lab.root.join("coordination");
+    fs::create_dir_all(&coordination).unwrap();
+    fs::set_permissions(&coordination, fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |task: &str| {
+        let mut command = Command::new(python_probe());
+        command
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("discover.py"))
+            .arg("--target")
+            .arg(&lab.target)
+            .arg("--sum-checkout")
+            .arg(&lab.checkout)
+            .arg("--invoke")
+            .args([
+                "reserve",
+                "--coordination-dir",
+                coordination.to_str().unwrap(),
+                "--task-id",
+                task,
+                "--assignment-id",
+                task,
+                "--role",
+                "worker",
+                "--policy-revision",
+                "sha256:fixed-policy",
+                "--template-revision",
+                "sha256:fixed-argv",
+                "--checkout",
+                lab.target.to_str().unwrap(),
+                "--fixed-command",
+            ]);
+        command.output().unwrap()
+    };
+    let first = invoke("first-fixed");
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "first stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(state(&first), "completed");
+    assert_eq!(first["output"]["fixed_command"], true);
+    assert_eq!(first["output"]["template"], "");
+
+    let second = invoke("second-fixed");
+    assert_eq!(second.status.code(), Some(2));
+    let second: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(state(&second), "failed");
+    assert_eq!(second["exit_code"], 2);
+    assert_eq!(
+        second["diagnostics"],
+        serde_json::json!(["checkout-writer-active"])
+    );
+    assert_eq!(second["output"]["schema"], "sum-route-refusal-v1");
+    assert_eq!(second["output"]["phase"], "pre-mutation");
+    assert_eq!(second["output"]["diagnostic"], "checkout-writer-active");
 }

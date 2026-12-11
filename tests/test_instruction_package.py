@@ -71,8 +71,20 @@ class InstructionPackageTest(unittest.TestCase):
                 self.assertNotIn(phrase, text, (name, phrase))
         for script in ("verify", "test"):
             body = (ROOT / "mise-tasks" / script).read_text()
-            for phrase in ("judge:install", "route:install", "judge:build", "route:build"):
+            for phrase in ("judge:install", "route:install", "judge:build"):
                 self.assertNotIn(phrase, body, (script, phrase))
+            conditional = 'if cargo --version >/dev/null 2>&1; then\n  cargo_available=1\n  mise run route:build >/dev/null\nfi'
+            self.assertIn(conditional, body, script)
+            self.assertLess(body.index("mise run route:build"), body.index("mise run app:check"), script)
+            self.assertIn("record_lane hc executed", body, script)
+            self.assertIn("record_lane hc skipped", body, script)
+        feature_rows = (ROOT / "docs/features/optional-app.md").read_text().splitlines()
+        rows = {line.split("`", 2)[1]: line for line in feature_rows if line.startswith("| `app.")}
+        self.assertIn("automated when hc is available:", rows["app.hc-production-smoke"])
+        self.assertNotIn("hc_socket_integration_test.go", rows["app.hc-verified-fixtures"])
+        self.assertNotIn("hc_real_smoke_test.go", rows["app.hc-verified-fixtures"])
+        self.assertIn("automated when Cargo is available:", rows["app.selection-admission-real-resolver"])
+        self.assertIn("hc_socket_integration_test.go", rows["app.selection-admission-real-resolver"])
 
     def test_native_procedures_keep_bounded_judgment_helper_optional(self):
         self.assertTrue((ROOT / "tools/judge/Cargo.toml").is_file())

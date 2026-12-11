@@ -85,7 +85,7 @@ func Run(socket, space string) error {
 
 func requestTimeout(command string) time.Duration {
 	switch command {
-	case "launch-worker", "send-worker", "observe-worker", "read-worker", "reconcile-worker", "attach-worker", "interrupt-worker":
+	case "launch-worker", "send-worker", "observe-worker", "read-worker", "reconcile-worker", "attach-worker", "interrupt-worker", "select-worker", "admit-worker":
 		return 45 * time.Second
 	default:
 		return 5 * time.Second
@@ -593,6 +593,12 @@ func (m model) View() tea.View {
 		}
 		for _, report := range m.task.Reports {
 			fmt.Fprintf(&b, "Report %s · %s\n", safeText(report.Kind), safeText(report.Content))
+		}
+		if m.task.Selection != nil {
+			fmt.Fprintf(&b, "Selection %s\n", safeText(m.task.Selection.Text))
+			if m.task.Selection.ReservationState != "" {
+				fmt.Fprintf(&b, "Admission %s · %s\n", safeText(m.task.Selection.ReservationState), safeText(m.task.Selection.Coordination))
+			}
 		}
 	}
 	if m.screen != "" {

@@ -4132,3 +4132,28 @@ fn helper_file_inputs_reject_fifos_and_symlinks_without_blocking() {
     assert_eq!(code, Some(2), "stderr: {stderr}");
     assert!(elapsed < timeout, "symlinked input blocked selection");
 }
+
+#[test]
+fn cli_rejects_unknown_allowance_preference() {
+    let lab = Lab::new();
+    lab.inventory();
+    let policy = lab.root.join("routing.json");
+    fs::write(&policy, lab.policy_json()).unwrap();
+    let (code, _stdout, stderr) = cli_full(
+        &lab,
+        &[
+            "select",
+            "--role",
+            "build",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--allowance-preference",
+            "invented",
+        ],
+    );
+    assert_eq!(code, 2);
+    assert!(
+        stderr.contains("invalid --allowance-preference"),
+        "{stderr}"
+    );
+}

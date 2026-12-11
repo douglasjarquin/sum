@@ -38,6 +38,40 @@ fn registry_covers_exactly_the_nine_approved_uses() {
     }
     let registry = use_registry();
     assert_eq!(registry.len(), 9);
+    let contract = sum_judge::contract_document();
+    assert_eq!(contract.schema, "sum-judge-contract-v1");
+    assert_eq!(contract.uses.len(), 9);
+    assert_eq!(contract.cli_contract_version, 1);
+    for use_contract in &contract.uses {
+        let expected = match use_contract.use_id {
+            UseId::SavedReset => Some(SAVED_RESET_PROVIDER_HOOK),
+            UseId::InsideApprovedJob => Some(INSIDE_APPROVED_JOB_ENFORCING_HOOK),
+            _ => None,
+        };
+        assert_eq!(use_contract.required_capability, expected);
+    }
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_sum-judge"))
+        .arg("contract")
+        .env_remove("TYPESAFE_API_KEY")
+        .output()
+        .expect("sum-judge contract");
+    assert!(cli.status.success());
+    let emitted: serde_json::Value = serde_json::from_slice(&cli.stdout).expect("contract json");
+    assert_eq!(emitted["cli_contract_version"], 1);
+    let uses = emitted["uses"].as_array().expect("uses");
+    assert_eq!(uses.len(), 9);
+    for use_contract in uses {
+        let id = use_contract["use_id"].as_str().expect("use id");
+        let capability = use_contract
+            .get("required_capability")
+            .and_then(|value| value.as_str());
+        let expected = match id {
+            "saved_reset" => Some(SAVED_RESET_PROVIDER_HOOK),
+            "inside_approved_job" => Some(INSIDE_APPROVED_JOB_ENFORCING_HOOK),
+            _ => None,
+        };
+        assert_eq!(capability, expected, "{id}");
+    }
     assert!(registry
         .iter()
         .any(|descriptor| descriptor.abstention_behavior.contains("no positive tag")));

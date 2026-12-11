@@ -2,11 +2,19 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base32"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+
+	"golang.org/x/sys/unix"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -48,6 +56,7 @@ type WorkTask struct {
 	Intents          []WorkIntent   `json:"intents,omitempty"`
 	Reports          []WorkReport   `json:"reports,omitempty"`
 	Decisions        []WorkDecision `json:"decisions,omitempty"`
+	Selection        *Selection     `json:"selection,omitempty"`
 	Revision         int64          `json:"revision"`
 }
 
@@ -58,24 +67,31 @@ type WorkWriter struct {
 }
 
 type WorkIntent struct {
-	ID           int64    `json:"id"`
-	Ordinal      int64    `json:"ordinal"`
-	Profile      string   `json:"profile"`
-	Harness      string   `json:"harness"`
-	Argv         []string `json:"argv"`
-	Parentage    string   `json:"parentage"`
-	Parent       string   `json:"parent_address,omitempty"`
-	Cwd          string   `json:"cwd"`
-	State        string   `json:"state"`
-	Address      string   `json:"hc_address,omitempty"`
-	Host         string   `json:"hc_host,omitempty"`
-	Workspace    string   `json:"workspace,omitempty"`
-	Conversation string   `json:"conversation,omitempty"`
-	Model        string   `json:"model,omitempty"`
-	Account      string   `json:"account,omitempty"`
-	Outcome      string   `json:"outcome,omitempty"`
-	FirstSent    bool     `json:"first_sent,omitempty"`
-	Name         string   `json:"name"`
+	ID                     int64           `json:"id"`
+	Ordinal                int64           `json:"ordinal"`
+	Profile                string          `json:"profile"`
+	Harness                string          `json:"harness"`
+	Argv                   []string        `json:"argv"`
+	Parentage              string          `json:"parentage"`
+	Parent                 string          `json:"parent_address,omitempty"`
+	Cwd                    string          `json:"cwd"`
+	State                  string          `json:"state"`
+	Address                string          `json:"hc_address,omitempty"`
+	Host                   string          `json:"hc_host,omitempty"`
+	OriginalHost           string          `json:"original_host,omitempty"`
+	OriginalAccount        string          `json:"original_account,omitempty"`
+	OriginalCoreID         string          `json:"original_core_id,omitempty"`
+	OriginalCoreGeneration int             `json:"original_core_generation,omitempty"`
+	Workspace              string          `json:"workspace,omitempty"`
+	Conversation           string          `json:"conversation,omitempty"`
+	Model                  string          `json:"model,omitempty"`
+	Account                string          `json:"account,omitempty"`
+	Outcome                string          `json:"outcome,omitempty"`
+	FirstSent              bool            `json:"first_sent,omitempty"`
+	Name                   string          `json:"name"`
+	ReservationID          string          `json:"reservation_id,omitempty"`
+	Limits                 json.RawMessage `json:"limits,omitempty"`
+	CommandDigest          string          `json:"-"`
 }
 
 type WorkReport struct {
@@ -105,12 +121,22 @@ type Board struct {
 }
 
 type LaunchSpec struct {
-	Profile       string
-	Harness       string
-	Argv          []string
-	Parentage     string
-	ParentAddress string
-	Cwd           string
+	Profile                string
+	Harness                string
+	Argv                   []string
+	Parentage              string
+	ParentAddress          string
+	Cwd                    string
+	OriginalHost           string
+	OriginalAccount        string
+	OriginalCoreID         string
+	OriginalCoreGeneration int
+	ReservationID          string
+	Limits                 json.RawMessage
+	CommandIdentity        string
+	TemplateVerified       bool
+	VerifiedHarness        string
+	VerifiedCommand        string
 }
 
 func (s *Store) CreateTask(ctx context.Context, space, requestID, title, policy string, now int64) (WorkTask, error) {
@@ -255,22 +281,17 @@ func (s *Store) CloseTask(ctx context.Context, space string, id, now int64, evid
 		if task.Lifecycle != "active" && task.Lifecycle != "open" {
 			return ErrNotStartable
 		}
-		var unresolved int
-		err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_intents WHERE task_id=? AND state IN ('dispatching','ambiguous')`, id).Scan(&unresolved)
-		if err != nil {
+		if err := refuseOpenReservation(ctx, tx, id); err != nil {
 			return err
 		}
-		if unresolved != 0 {
-			return ErrUnresolvedLaunch
-		}
 		var claimed int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed); err != nil {
 			return err
 		}
 		if claimed != 0 {
 			return ErrWriterClaimed
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE work_tasks SET lifecycle='done', activity='', closed_at=?, closure_evidence=?, closure_authority=?, backlog_since=NULL, revision=revision+1 WHERE id=?`, now, evidence, authority, id)
+		_, err := tx.ExecContext(ctx, `UPDATE work_tasks SET lifecycle='done', activity='', closed_at=?, closure_evidence=?, closure_authority=?, backlog_since=NULL, revision=revision+1 WHERE id=?`, now, evidence, authority, id)
 		return err
 	})
 }
@@ -280,12 +301,8 @@ func (s *Store) DropTask(ctx context.Context, space string, id, now int64) (Work
 		if task.Lifecycle != "open" && task.Lifecycle != "active" {
 			return ErrNotStartable
 		}
-		var unresolved int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_intents WHERE task_id=? AND state IN ('dispatching','ambiguous')`, id).Scan(&unresolved); err != nil {
+		if err := refuseOpenReservation(ctx, tx, id); err != nil {
 			return err
-		}
-		if unresolved != 0 {
-			return ErrUnresolvedLaunch
 		}
 		var claimed int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed); err != nil {
@@ -444,7 +461,7 @@ func (s *Store) BeginLaunch(ctx context.Context, space string, id int64, spec La
 	if err := validateLaunch(spec); err != nil {
 		return intent, err
 	}
-	encoded, err := json.Marshal(spec.Argv)
+	encoded, err := json.Marshal([]string{})
 	if err != nil {
 		return intent, err
 	}
@@ -484,11 +501,16 @@ func (s *Store) BeginLaunch(ctx context.Context, space string, id int64, spec La
 	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(ordinal),0)+1 FROM work_intents WHERE task_id=?`, id).Scan(&ordinal); err != nil {
 		return intent, err
 	}
-	name := "w" + strconv.FormatInt(id, 10) + "-" + strconv.FormatInt(ordinal, 10)
-	if len(name) > 32 {
-		return intent, errors.New("launch name exceeds the HC name limit")
+	var nonce [16]byte
+	if _, err = rand.Read(nonce[:]); err != nil {
+		return intent, err
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO work_intents(task_id,ordinal,profile,harness,argv_json,parentage,parent_address,cwd,state,name) VALUES(?,?,?,?,?,?,?,?,'dispatching',?)`, id, ordinal, spec.Profile, spec.Harness, string(encoded), spec.Parentage, spec.ParentAddress, spec.Cwd, name)
+	name := "sum-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(nonce[:]))
+	limits := spec.Limits
+	if len(limits) == 0 {
+		limits = []byte("{}")
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO work_intents(task_id,ordinal,profile,harness,argv_json,parentage,parent_address,cwd,state,outcome,name,reservation_id,limits_json,command_digest,original_host,original_account,original_core_id,original_core_generation) VALUES(?,?,?,?,?,?,?,?,'dispatching','opened',?,?,?,?,?,?,?,?)`, id, ordinal, spec.Profile, spec.Harness, string(encoded), spec.Parentage, spec.ParentAddress, spec.Cwd, name, spec.ReservationID, string(limits), spec.CommandIdentity, spec.OriginalHost, spec.OriginalAccount, spec.OriginalCoreID, spec.OriginalCoreGeneration)
 	if err != nil {
 		return intent, err
 	}
@@ -502,7 +524,7 @@ func (s *Store) BeginLaunch(ctx context.Context, space string, id int64, spec La
 	if err = tx.Commit(); err != nil {
 		return intent, err
 	}
-	intent = WorkIntent{ID: intentID, Ordinal: ordinal, Profile: spec.Profile, Harness: spec.Harness, Argv: spec.Argv, Parentage: spec.Parentage, Parent: spec.ParentAddress, Cwd: spec.Cwd, State: "dispatching", Name: name}
+	intent = WorkIntent{ID: intentID, Ordinal: ordinal, Profile: spec.Profile, Harness: spec.Harness, Argv: spec.Argv, Parentage: spec.Parentage, Parent: spec.ParentAddress, Cwd: spec.Cwd, OriginalHost: spec.OriginalHost, OriginalAccount: spec.OriginalAccount, OriginalCoreID: spec.OriginalCoreID, OriginalCoreGeneration: spec.OriginalCoreGeneration, State: "dispatching", Outcome: "opened", Name: name, ReservationID: spec.ReservationID, Limits: limits, CommandDigest: spec.CommandIdentity}
 	return intent, nil
 }
 
@@ -515,6 +537,174 @@ type LaunchRecord struct {
 	Model        string
 	Account      string
 	FirstSent    bool
+	// Pending records a started attempt without exposing a writer.
+	// PublishWriter makes it visible only after the shared claim agrees.
+	Pending bool
+}
+
+func CommandDigest(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(frameArgv(argv))
+	return hex.EncodeToString(sum[:])
+}
+
+func CommandDigestMatches(stored string, argv []string) bool {
+	digest := CommandDigest(argv)
+	return stored != "" && digest != "" && stored == digest
+}
+
+func frameArgv(argv []string) []byte {
+	framed := binary.BigEndian.AppendUint32(nil, uint32(len(argv)))
+	for _, arg := range argv {
+		framed = binary.BigEndian.AppendUint32(framed, uint32(len(arg)))
+		framed = append(framed, arg...)
+	}
+	return framed
+}
+
+func (s *Store) SettleUnstarted(ctx context.Context, intentID int64) error {
+	return s.settlePhase(ctx, intentID, "claimed")
+}
+
+func (s *Store) SettleHoldingMiss(ctx context.Context, intentID int64) error {
+	return s.settlePhase(ctx, intentID, "holding")
+}
+
+func (s *Store) SettleOpened(ctx context.Context, intentID int64) error {
+	return s.settlePhase(ctx, intentID, "opened")
+}
+
+func (s *Store) NoteHCTerminal(ctx context.Context, intentID int64, address string, rejected bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var state, outcome, current, reservationID string
+	err = tx.QueryRowContext(ctx, `SELECT state,outcome,hc_address,reservation_id FROM work_intents WHERE id=?`, intentID).Scan(&state, &outcome, &current, &reservationID)
+	if err != nil {
+		return err
+	}
+	if reservationID == "" {
+		return ErrUnresolvedLaunch
+	}
+	if (state == "reconciled_lost" && outcome == "finished") || (state == "rejected" && outcome == "rejected") {
+		return tx.Commit()
+	}
+	if state != "started" && state != "ambiguous" && state != "dispatching" {
+		return ErrUnresolvedLaunch
+	}
+	next := "hc-terminal"
+	if rejected || outcome == "rejected" || outcome == "hc-terminal-rejected" {
+		next = "hc-terminal-rejected"
+	}
+	if address == "" {
+		address = current
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET outcome=?, hc_address=? WHERE id=? AND state IN ('started','ambiguous','dispatching')`, next, address, intentID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) NoteTerminalConflict(ctx context.Context, space string, taskID, selectionID int64, reservationID string, intentID int64) error {
+	return s.noteAttemptFlag(ctx, space, taskID, selectionID, reservationID, "terminal_conflict", strconv.FormatInt(intentID, 10))
+}
+
+func (s *Store) ClearTerminalConflict(ctx context.Context, space string, taskID, selectionID int64, reservationID string) error {
+	return s.clearAttemptFlag(ctx, space, taskID, selectionID, reservationID, "terminal_conflict")
+}
+
+func (s *Store) FinishReconciledLost(ctx context.Context, intentID int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var taskID int64
+	var state, outcome, reservationID string
+	err = tx.QueryRowContext(ctx, `SELECT task_id,state,outcome,reservation_id FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &state, &outcome, &reservationID)
+	if err != nil {
+		return err
+	}
+	if reservationID == "" {
+		return ErrUnresolvedLaunch
+	}
+	if state == "reconciled_lost" && outcome == "finished" {
+		return tx.Commit()
+	}
+	if outcome == "rejected" || outcome == "hc-terminal-rejected" {
+		return ErrUnresolvedLaunch
+	}
+	if state != "started" && state != "ambiguous" && state != "dispatching" {
+		return ErrUnresolvedLaunch
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='reconciled_lost', outcome='finished' WHERE id=? AND reservation_id=?`, intentID, reservationID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE work_writers SET claimed=0 WHERE task_id=? AND intent_id=?`, taskID, intentID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) settlePhase(ctx context.Context, intentID int64, phase string) error {
+	if phase != "claimed" && phase != "holding" && phase != "opened" {
+		return ErrUnresolvedLaunch
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE work_intents SET state='nonstart', outcome='nonstart' WHERE id=? AND state='dispatching' AND outcome=? AND hc_address=''`, intentID, phase)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrUnresolvedLaunch
+	}
+	return tx.Commit()
+}
+
+func (s *Store) MarkLaunchBoundary(ctx context.Context, intentID int64, boundary string) error {
+	if boundary != "holding" && boundary != "claimed" && boundary != "dispatched" {
+		return ErrUnresolvedLaunch
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var state, outcome string
+	if err = tx.QueryRowContext(ctx, `SELECT state,outcome FROM work_intents WHERE id=?`, intentID).Scan(&state, &outcome); err != nil {
+		return err
+	}
+	if state != "dispatching" {
+		return ErrUnresolvedLaunch
+	}
+	allowed := (outcome == "" || outcome == "opened") && (boundary == "holding" || boundary == "claimed" || boundary == "dispatched") || outcome == "holding" && boundary == "claimed" || outcome == "claimed" && boundary == "dispatched"
+	if !allowed {
+		return ErrUnresolvedLaunch
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE work_intents SET outcome=? WHERE id=? AND state='dispatching' AND outcome=?`, boundary, intentID, outcome)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrUnresolvedLaunch
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RecordLaunch(ctx context.Context, intentID int64, record LaunchRecord) error {
@@ -524,8 +714,8 @@ func (s *Store) RecordLaunch(ctx context.Context, intentID int64, record LaunchR
 	}
 	defer tx.Rollback()
 	var taskID int64
-	var state string
-	err = tx.QueryRowContext(ctx, `SELECT task_id,state FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &state)
+	var state, reservationID string
+	err = tx.QueryRowContext(ctx, `SELECT task_id,state,reservation_id FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &state, &reservationID)
 	if err != nil {
 		return err
 	}
@@ -537,14 +727,36 @@ func (s *Store) RecordLaunch(ctx context.Context, intentID int64, record LaunchR
 		if record.Address == "" {
 			return errors.New("started launch requires an address")
 		}
+		var otherClaimed int
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1 AND intent_id!=?`, taskID, intentID).Scan(&otherClaimed); err != nil {
+			return err
+		}
+		if otherClaimed > 0 {
+			return errors.New("launch refused: settle the claimed writer first")
+		}
+		if reservationID != "" {
+			var held string
+			err = tx.QueryRowContext(ctx, `SELECT reservation_state FROM work_selections WHERE task_id=? AND reservation_id=?`, taskID, reservationID).Scan(&held)
+			if err != nil || held != "active" {
+				return errors.New("launch refused: the shared receipt is not holding")
+			}
+		}
 		firstSent := 0
 		if record.FirstSent {
 			firstSent = 1
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='started', hc_address=?, hc_host=?, workspace=?, conversation=?, model=?, account=?, first_sent=?, outcome='started' WHERE id=?`, record.Address, record.Host, record.Workspace, record.Conversation, record.Model, record.Account, firstSent, intentID); err != nil {
+		outcome := "started"
+		if record.Pending {
+			outcome = "pending"
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='started', hc_address=?, hc_host=?, workspace=?, conversation=?, model=?, account=?, first_sent=?, outcome=? WHERE id=?`, record.Address, record.Host, record.Workspace, record.Conversation, record.Model, record.Account, firstSent, outcome, intentID); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO work_writers(task_id,intent_id,address,claimed) VALUES(?,?,?,1) ON CONFLICT(task_id) DO UPDATE SET intent_id=excluded.intent_id, address=excluded.address, claimed=1`, taskID, intentID, record.Address); err != nil {
+		claimed := 1
+		if record.Pending {
+			claimed = 0
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO work_writers(task_id,intent_id,address,claimed) VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET intent_id=excluded.intent_id, address=excluded.address, claimed=excluded.claimed`, taskID, intentID, record.Address, claimed); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE work_tasks SET activity='running', revision=revision+1 WHERE id=? AND lifecycle='active'`, taskID); err != nil {
@@ -557,38 +769,312 @@ func (s *Store) RecordLaunch(ctx context.Context, intentID int64, record LaunchR
 		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='nonstart', outcome='nonstart' WHERE id=?`, intentID); err != nil {
 			return err
 		}
+	case "rejected":
+		if record.Address == "" {
+			return errors.New("rejected launch requires an address")
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='rejected', hc_address=? WHERE id=?`, record.Address, intentID); err != nil {
+			return err
+		}
 	default:
-		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='ambiguous' WHERE id=?`, intentID); err != nil {
+		if record.Address != "" {
+			if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='ambiguous', hc_address=? WHERE id=?`, record.Address, intentID); err != nil {
+				return err
+			}
+		} else if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='ambiguous' WHERE id=?`, intentID); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-type ListedTerminal struct {
-	Address string
-	Name    string
-	Live    bool
-	TaskID  int64
-	Attempt int64
-}
-
-func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool, found []ListedTerminal) error {
+func (s *Store) PublishWriter(ctx context.Context, intentID int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var taskID, ordinal int64
-	var state, name, address string
-	err = tx.QueryRowContext(ctx, `SELECT task_id,ordinal,state,name,hc_address FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &ordinal, &state, &name, &address)
+	var taskID int64
+	var state, reservationID, outcome string
+	err = tx.QueryRowContext(ctx, `SELECT task_id,state,reservation_id,outcome FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &state, &reservationID, &outcome)
+	if err != nil {
+		return err
+	}
+	if state != "started" || (outcome != "pending" && outcome != "pending-live") {
+		return ErrUnresolvedLaunch
+	}
+	if reservationID != "" {
+		var held string
+		err = tx.QueryRowContext(ctx, `SELECT reservation_state FROM work_selections WHERE task_id=? AND reservation_id=?`, taskID, reservationID).Scan(&held)
+		if err != nil || held != "active" {
+			return errors.New("launch refused: the shared receipt is not holding")
+		}
+	}
+	var otherClaimed int
+	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1 AND intent_id!=?`, taskID, intentID).Scan(&otherClaimed); err != nil {
+		return err
+	}
+	if otherClaimed > 0 {
+		return errors.New("launch refused: settle the claimed writer first")
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE work_writers SET claimed=1 WHERE task_id=? AND intent_id=? AND claimed=0`, taskID, intentID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrUnresolvedLaunch
+	}
+	result, err = tx.ExecContext(ctx, `UPDATE work_intents SET outcome='started' WHERE id=? AND outcome IN ('pending','pending-live')`, intentID)
+	if err != nil {
+		return err
+	}
+	n, err = result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrUnresolvedLaunch
+	}
+	if err = noteBoard(ctx, tx, taskID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type ListedTerminal struct {
+	Address        string
+	Name           string
+	Host           string
+	CoreID         string
+	CoreGeneration int
+	Live           bool
+	Terminal       bool
+	TaskID         int64
+	Attempt        int64
+}
+
+func TerminalLeadConsistent(lead, observed ListedTerminal) bool {
+	return lead.Address == observed.Address && (lead.Name == "" || lead.Name == observed.Name) &&
+		(lead.Host == "" || lead.Host == observed.Host) && (lead.TaskID == 0 || lead.TaskID == observed.TaskID) &&
+		(lead.Attempt == 0 || lead.Attempt == observed.Attempt)
+}
+
+// TerminalIdentityMatches requires identity and status from the same terminal observation.
+func TerminalIdentityMatches(intent WorkIntent, taskID int64, observed ListedTerminal) bool {
+	return qualifiedLaunchName(intent.Name) && intent.OriginalHost != "" && intent.OriginalCoreID != "" && intent.OriginalCoreGeneration == 1 &&
+		observed.CoreID == intent.OriginalCoreID && observed.CoreGeneration == intent.OriginalCoreGeneration && taskID > 0 && intent.Ordinal > 0 &&
+		observed.Address != "" && (intent.Address == "" || observed.Address == intent.Address) &&
+		observed.Name == intent.Name && (observed.Host == "" || observed.Host == intent.OriginalHost) &&
+		observed.TaskID == taskID && observed.Attempt == intent.Ordinal
+}
+
+func LegacyLaunchIdentity(intent WorkIntent, taskID int64) bool {
+	return taskID > 0 && intent.Ordinal > 0 && intent.Name == "w"+strconv.FormatInt(taskID, 10)+"-"+strconv.FormatInt(intent.Ordinal, 10)
+}
+
+func qualifiedLaunchName(name string) bool {
+	if !strings.HasPrefix(name, "sum-") || len(name) != 30 {
+		return false
+	}
+	decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(name[4:]))
+	return err == nil && len(decoded) == 16
+}
+
+func UncontradictedTerminalAddress(name string, taskID, ordinal int64, found []ListedTerminal) (string, bool) {
+	var address string
+	matched := 0
+	for _, item := range found {
+		if item.Name != name || item.TaskID != taskID || item.Attempt != ordinal {
+			continue
+		}
+		if item.Live || !item.Terminal || item.Address == "" {
+			return "", false
+		}
+		if address == "" {
+			address = item.Address
+		} else if address != item.Address {
+			return "", false
+		}
+		matched++
+	}
+	if matched != 1 {
+		return "", false
+	}
+	for _, item := range found {
+		if item.Address == address && (item.Live || !item.Terminal) {
+			return "", false
+		}
+	}
+	return address, true
+}
+
+func refuseOpenReservation(ctx context.Context, tx *sql.Tx, taskID int64) error {
+	var unresolved int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_intents WHERE task_id=? AND (state IN ('dispatching','ambiguous') OR outcome IN ('hc-terminal','hc-terminal-rejected','holding','claimed','opened'))`, taskID).Scan(&unresolved)
+	if err != nil {
+		return err
+	}
+	if unresolved != 0 {
+		return ErrUnresolvedLaunch
+	}
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_selections WHERE task_id=? AND reservation_state IN ('reserved','active','uncertain') AND reservation_id NOT IN (SELECT reservation_id FROM work_intents WHERE task_id=? AND reservation_id<>'' AND ((state='reconciled_lost' AND outcome='finished') OR (state='rejected' AND outcome='rejected') OR (state='started' AND outcome='finished')))`, taskID, taskID).Scan(&unresolved)
+	if err != nil {
+		return err
+	}
+	if unresolved != 0 {
+		return ErrUnresolvedLaunch
+	}
+	var attempt string
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(admission_attempt,'') FROM work_selections WHERE task_id=? AND (admission_attempt LIKE '%"pending_effect":"uncertain"%' OR admission_attempt LIKE '%"effect:%') LIMIT 1`, taskID).Scan(&attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return ErrUnresolvedLaunch
+}
+
+func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool, found []ListedTerminal, qualified ...ListedTerminal) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var taskID int64
+	var ordinal int64
+	var state, address, name, host, reservationID string
+	var outcome, coreID string
+	var generation int
+	err = tx.QueryRowContext(ctx, `SELECT task_id,ordinal,state,hc_address,name,original_host,outcome,reservation_id,original_core_id,original_core_generation FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &ordinal, &state, &address, &name, &host, &outcome, &reservationID, &coreID, &generation)
 	if err != nil {
 		return err
 	}
 	if state != "dispatching" && state != "ambiguous" && state != "started" {
 		return nil
 	}
+	original := WorkIntent{Name: name, OriginalHost: host, OriginalCoreID: coreID, OriginalCoreGeneration: generation, Address: address, Ordinal: ordinal}
+	found = append([]ListedTerminal(nil), found...)
+	for i := range found {
+		if !found[i].Terminal {
+			continue
+		}
+		lead := found[i]
+		found[i].Terminal = false
+		for _, observed := range qualified {
+			if observed.Terminal && !observed.Live && TerminalIdentityMatches(original, taskID, observed) && TerminalLeadConsistent(lead, observed) {
+				found[i] = observed
+				break
+			}
+		}
+	}
+	if outcome == "hc-terminal" || outcome == "hc-terminal-rejected" {
+		if address == "" && listOK {
+			if foundAddress, ok := UncontradictedTerminalAddress(name, taskID, ordinal, found); ok {
+				if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET hc_address=? WHERE id=? AND hc_address=''`, foundAddress, intentID); err != nil {
+					return err
+				}
+			}
+		}
+		return tx.Commit()
+	}
+	if !listOK && outcome == "matched-live" {
+		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='list-failed' WHERE id=?`, intentID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if state == "ambiguous" && address != "" {
+		if !listOK {
+			return tx.Commit()
+		}
+		var terminated *ListedTerminal
+		var liveMatch *ListedTerminal
+		var unknown *ListedTerminal
+		for _, item := range found {
+			if item.Address != address {
+				continue
+			}
+			if item.Live {
+				if liveMatch != nil {
+					return tx.Commit()
+				}
+				matched := item
+				liveMatch = &matched
+				continue
+			}
+			if !item.Terminal {
+				if unknown != nil {
+					return tx.Commit()
+				}
+				matched := item
+				unknown = &matched
+				continue
+			}
+			if terminated != nil {
+				return tx.Commit()
+			}
+			matched := item
+			terminated = &matched
+		}
+		classes := 0
+		if liveMatch != nil {
+			classes++
+		}
+		if terminated != nil {
+			classes++
+		}
+		if unknown != nil {
+			classes++
+		}
+		if outcome == "rejected" && !(classes == 1 && terminated != nil) {
+			return tx.Commit()
+		}
+		if classes != 1 {
+			if outcome == "matched-live" {
+				if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='list-empty' WHERE id=?`, intentID); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		}
+		if liveMatch != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='dispatching', outcome='matched-live', hc_address=?, hc_host=? WHERE id=?`, liveMatch.Address, liveMatch.Host, intentID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		if unknown != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='unknown-list', hc_address=? WHERE id=?`, unknown.Address, intentID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		if terminated == nil {
+			return tx.Commit()
+		}
+		if outcome == "rejected" {
+			return clearRejectedAttempt(ctx, tx, taskID, intentID)
+		}
+		if reservationID != "" {
+			return tx.Commit()
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='reconciled_lost', outcome='finished' WHERE id=?`, intentID); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE work_writers SET claimed=0 WHERE task_id=? AND intent_id=?`, taskID, intentID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	if !listOK {
+		if outcome == "pending" || outcome == "pending-live" {
+			return tx.Commit()
+		}
 		if state != "ambiguous" {
 			if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='list-failed' WHERE id=?`, intentID); err != nil {
 				return err
@@ -599,10 +1085,13 @@ func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool
 	var matches []ListedTerminal
 	for _, item := range found {
 		byAddress := address != "" && item.Address == address
-		byLabel := address == "" && item.Name == name && item.TaskID == taskID && item.Attempt == ordinal
+		byLabel := address == "" && name != "" && item.Name == name && item.TaskID == taskID && item.Attempt == ordinal
 		if byAddress || byLabel {
 			matches = append(matches, item)
 		}
+	}
+	if (outcome == "pending" || outcome == "pending-live") && len(matches) != 1 {
+		return tx.Commit()
 	}
 	if len(matches) > 1 {
 		_, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='multiple-matches' WHERE id=?`, intentID)
@@ -613,22 +1102,54 @@ func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool
 	}
 	if len(matches) == 1 && matches[0].Live {
 		match := matches[0]
-		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='started', hc_address=?, outcome='reconciled' WHERE id=?`, match.Address, intentID); err != nil {
-			return err
+		if outcome == "rejected" {
+			return tx.Commit()
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO work_writers(task_id,intent_id,address,claimed) VALUES(?,?,?,1) ON CONFLICT(task_id) DO UPDATE SET intent_id=excluded.intent_id, address=excluded.address, claimed=1`, taskID, intentID, match.Address); err != nil {
-			return err
+		if state == "started" && address == match.Address {
+			if outcome == "pending" {
+				if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET outcome='pending-live' WHERE id=? AND outcome='pending'`, intentID); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE work_tasks SET activity='running', revision=revision+1 WHERE id=? AND lifecycle='active'`, taskID); err != nil {
-			return err
+		next := "ambiguous"
+		if state == "dispatching" || state == "ambiguous" {
+			next = "dispatching"
 		}
-		if err = noteBoard(ctx, tx, taskID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state=?, outcome='matched-live', hc_address=?, hc_host=? WHERE id=?`, next, match.Address, match.Host, intentID); err != nil {
 			return err
 		}
 		return tx.Commit()
 	}
-	if len(matches) == 1 && !matches[0].Live {
+	if len(matches) == 1 && !matches[0].Live && !matches[0].Terminal {
+		if outcome == "rejected" {
+			return tx.Commit()
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='unknown-list', hc_address=? WHERE id=?`, matches[0].Address, intentID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if len(matches) == 1 && matches[0].Terminal {
 		match := matches[0]
+		if address == "" {
+			foundAddress, ok := UncontradictedTerminalAddress(name, taskID, ordinal, found)
+			if !ok || foundAddress == "" || foundAddress != match.Address {
+				return tx.Commit()
+			}
+		}
+		if outcome == "rejected" {
+			return clearRejectedAttempt(ctx, tx, taskID, intentID)
+		}
+		if reservationID != "" {
+			if address == "" && match.Address != "" {
+				if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET hc_address=? WHERE id=? AND hc_address=''`, match.Address, intentID); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='reconciled_lost', hc_address=?, outcome='finished' WHERE id=?`, match.Address, intentID); err != nil {
 			return err
 		}
@@ -641,18 +1162,79 @@ func (s *Store) ReconcileLaunch(ctx context.Context, intentID int64, listOK bool
 		return tx.Commit()
 	}
 	if address != "" {
-		if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='reconciled_lost', outcome='lost' WHERE id=?`, intentID); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE work_writers SET claimed=0 WHERE task_id=? AND intent_id=?`, taskID, intentID); err != nil {
-			return err
-		}
-		if err = noteBoard(ctx, tx, taskID); err != nil {
-			return err
+		if outcome == "matched-live" {
+			if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='list-empty' WHERE id=?`, intentID); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='reconciled_nonstart', outcome='nonstart' WHERE id=?`, intentID); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='list-empty' WHERE id=?`, intentID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func clearRejectedAttempt(ctx context.Context, tx *sql.Tx, _, intentID int64) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='rejected' WHERE id=?`, intentID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) FinishRejectedAttempt(ctx context.Context, intentID int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var taskID int64
+	var outcome, reservationID string
+	if err = tx.QueryRowContext(ctx, `SELECT task_id, outcome, reservation_id FROM work_intents WHERE id=?`, intentID).Scan(&taskID, &outcome, &reservationID); err != nil {
+		return err
+	}
+	if outcome != "rejected" && outcome != "hc-terminal-rejected" {
+		return errors.New("rejected attempt is not confirmed")
+	}
+	if reservationID != "" {
+		var held string
+		err = tx.QueryRowContext(ctx, `SELECT reservation_state FROM work_selections WHERE task_id=? AND reservation_id=?`, taskID, reservationID).Scan(&held)
+		if err != nil || (held != "failed" && held != "released" && held != "settled") {
+			return errors.New("rejected attempt is not confirmed")
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE work_intents SET state='rejected', outcome='rejected' WHERE id=? AND outcome IN ('rejected','hc-terminal-rejected')`, intentID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE work_writers SET claimed=0 WHERE task_id=? AND intent_id=?`, taskID, intentID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UnclaimWriter(ctx context.Context, intentID int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE work_writers SET claimed=0 WHERE intent_id=?`, intentID)
+	return err
+}
+
+func (s *Store) UnresolvePublication(ctx context.Context, intentID int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE work_intents SET state='ambiguous', outcome='unresolved' WHERE id=? AND state='started' AND outcome IN ('pending','pending-live')`, intentID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return tx.Commit()
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE work_writers SET claimed=0 WHERE intent_id=? AND claimed=0`, intentID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -733,6 +1315,12 @@ func validateLaunch(spec LaunchSpec) error {
 	if token != "" && filepath.Base(token) == spec.Harness {
 		if spec.Harness == "codex" && !flagAfterToken(spec.Argv, token, "--no-daemon") {
 			return fmt.Errorf("%w: codex requires --no-daemon", ErrLaunchRefused)
+		}
+		return nil
+	}
+	if spec.TemplateVerified {
+		if spec.VerifiedHarness == "" || spec.VerifiedHarness != spec.Harness || spec.VerifiedCommand == "" {
+			return fmt.Errorf("%w: argv must name the harness or its verified template", ErrLaunchRefused)
 		}
 		return nil
 	}
@@ -844,12 +1432,36 @@ func templateMatches(spec LaunchSpec) bool {
 	return spec.Harness != "codex" || flagAfterToken(fields, token, "--no-daemon")
 }
 
+func TemplateCommand(profile string) (string, bool) {
+	return readTemplate(profile)
+}
+
+func readBoundedFile(path string) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > 2<<20 {
+		return nil, errors.New("template must be a regular file within 2 MiB")
+	}
+	body, err := io.ReadAll(io.LimitReader(file, info.Size()+1))
+	if err != nil || int64(len(body)) != info.Size() {
+		return nil, errors.New("template must be a regular file within 2 MiB")
+	}
+	return body, nil
+}
+
 func readTemplate(profile string) (command string, ok bool) {
 	if profile == "" || strings.Contains(profile, "/") || strings.Contains(profile, "..") {
 		return "", false
 	}
 	for _, dir := range templateDirs() {
-		body, err := os.ReadFile(filepath.Join(dir, profile+".md"))
+		body, err := readBoundedFile(filepath.Join(dir, profile+".md"))
 		if err != nil {
 			continue
 		}
@@ -897,6 +1509,10 @@ func frontMatter(body string) (command string, ok bool) {
 		}
 	}
 	return command, command != ""
+}
+
+func CommandFields(command string) ([]string, error) {
+	return splitCommand(command)
 }
 
 func splitCommand(command string) ([]string, error) {

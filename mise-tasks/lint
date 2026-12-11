@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$(dirname "$(mise which go)"):${PATH:-}"
 unset GOROOT
+if [ -n "${MISE_RUST_VERSION:-}" ]; then
+  export RUSTUP_TOOLCHAIN="$MISE_RUST_VERSION"
+fi
 for module in apps/sum tools/verify tests/portable; do
   unformatted="$(cd "$module" && gofmt -l .)"
   if [ -n "$unformatted" ]; then

@@ -1,0 +1,156 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+)
+
+type verifiedControlLauncher struct {
+	host   *Host
+	real   realLauncher
+	task   store.WorkTask
+	intent store.WorkIntent
+}
+
+func (h *Host) controlLauncher(task store.WorkTask, intent store.WorkIntent) WorkerLauncher {
+	launcher := h.useLauncher()
+	if real, ok := launcher.(realLauncher); ok {
+		return verifiedControlLauncher{host: h, real: real, task: task, intent: intent}
+	}
+	return launcher
+}
+
+func (l verifiedControlLauncher) identity() hcclient.CoreIdentity {
+	return hcclient.CoreIdentity{ID: l.intent.OriginalCoreID, Generation: l.intent.OriginalCoreGeneration}
+}
+
+func (l verifiedControlLauncher) target(ctx context.Context, address string) (*hcclient.VerifiedConn, terminalReadback, error) {
+	if address == "" || (l.intent.Address != "" && address != l.intent.Address) {
+		return nil, terminalReadback{}, errors.New("HC control target does not match the verified launch")
+	}
+	identity := l.identity()
+	if identity.ID == "" || identity.Generation != 1 {
+		return nil, terminalReadback{}, errors.New("HC control target has no original core binding")
+	}
+	conn, err := l.real.core(ctx, identity)
+	if err != nil {
+		return nil, terminalReadback{}, err
+	}
+	observed, err := l.real.boundReadbackOn(conn, l.intent, address)
+	if err == nil {
+		observed, err = l.host.qualifyLiveAuthority(ctx, l.task, l.intent, observed)
+	}
+	if err == nil && !qualifiedLiveWorker(l.intent, l.task.ID, address, observed) {
+		err = errors.New("HC control target does not match the verified launch")
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, terminalReadback{}, err
+	}
+	return conn, observed, nil
+}
+
+func (l verifiedControlLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
+	return l.real.Launch(ctx, args)
+}
+
+func (l verifiedControlLauncher) List(ctx context.Context, name string) (bool, []store.ListedTerminal, error) {
+	return l.real.List(ctx, name)
+}
+
+func (l verifiedControlLauncher) Get(ctx context.Context, address string) (bool, string, bool, error) {
+	conn, observed, err := l.target(ctx, address)
+	if err != nil {
+		return false, "", false, err
+	}
+	_ = conn.Close()
+	return observed.Live, observed.Status, observed.Finished, nil
+}
+
+func (l verifiedControlLauncher) ObservedArgv(ctx context.Context, address string) ([]string, error) {
+	conn, observed, err := l.target(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.Close()
+	return append([]string(nil), observed.Argv...), nil
+}
+
+func (l verifiedControlLauncher) ObservedSession(ctx context.Context, address string) (string, string, string, error) {
+	conn, observed, err := l.target(ctx, address)
+	if err != nil {
+		return "", "", "", err
+	}
+	_ = conn.Close()
+	if observed.Workspace == "" || observed.Host == "" {
+		return "", "", "", errors.New("hc readback does not match the verified launch")
+	}
+	return observed.Workspace, observed.Host, observed.Account, nil
+}
+
+func (l verifiedControlLauncher) Readback(ctx context.Context, address string) (terminalReadback, error) {
+	conn, observed, err := l.target(ctx, address)
+	if err != nil {
+		return terminalReadback{}, err
+	}
+	_ = conn.Close()
+	return observed, nil
+}
+
+func (l verifiedControlLauncher) Send(ctx context.Context, address, text, guard string) error {
+	params := map[string]any{"terminal": address, "text": text}
+	switch guard {
+	case "":
+	case "idle":
+		params["if"] = "idle"
+	default:
+		return errors.New("send refused: unknown guard")
+	}
+	conn, _, err := l.target(ctx, address)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	var result json.RawMessage
+	return conn.Call(l.identity(), "terminal.send", params, &result)
+}
+
+func (l verifiedControlLauncher) Read(ctx context.Context, address string) (string, error) {
+	conn, _, err := l.target(ctx, address)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	var result json.RawMessage
+	if err = conn.Call(l.identity(), "terminal.read", map[string]any{"terminal": address}, &result); err != nil {
+		return "", err
+	}
+	return string(result), nil
+}
+
+func (l verifiedControlLauncher) Keys(ctx context.Context, address string, keys []string) error {
+	conn, _, err := l.target(ctx, address)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	var result json.RawMessage
+	return conn.Call(l.identity(), "terminal.keys", map[string]any{"terminal": address, "keys": keys}, &result)
+}
+
+func (l verifiedControlLauncher) Interrupt(ctx context.Context, address string) (bool, error) {
+	conn, _, err := l.target(ctx, address)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	var result json.RawMessage
+	if err = conn.Call(l.identity(), "terminal.interrupt", map[string]any{"terminal": address}, &result); err != nil {
+		return false, err
+	}
+	return hcclient.ParseInterrupt(string(result))
+}

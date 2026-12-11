@@ -207,11 +207,13 @@ func findAddress(node any) string {
 }
 
 type Listed struct {
-	Address string
-	Name    string
-	Live    bool
-	TaskID  int64
-	Attempt int64
+	Address  string
+	Name     string
+	Host     string
+	Live     bool
+	Terminal bool
+	TaskID   int64
+	Attempt  int64
 }
 
 func ParseList(body string) ([]Listed, error) {
@@ -238,14 +240,44 @@ func ParseList(body string) ([]Listed, error) {
 		if !ok {
 			continue
 		}
-		entry := Listed{Address: stringField(object, "address"), Name: stringField(object, "name"), TaskID: labelInt(object, "sum_task"), Attempt: labelInt(object, "sum_attempt")}
+		entry := Listed{Address: stringField(object, "address"), Name: stringField(object, "name"), Host: stringField(object, "host"), TaskID: labelInt(object, "sum_task"), Attempt: labelInt(object, "sum_attempt")}
 		state := stringField(object, "state")
-		entry.Live = state == "live"
+		entry.Live, entry.Terminal = listPhase(state)
 		if entry.Address != "" || entry.Name != "" {
 			listed = append(listed, entry)
 		}
 	}
 	return listed, nil
+}
+
+// ParseTerminalObservation reads status and identity from one HC get response.
+func ParseTerminalObservation(body string) (Listed, error) {
+	var object map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(body)), &object); err != nil || object == nil {
+		return Listed{}, errors.New("hc terminal observation is not usable")
+	}
+	observation := Listed{Address: stringField(object, "address"), Name: stringField(object, "name"), Host: stringField(object, "host"), TaskID: labelInt(object, "sum_task"), Attempt: labelInt(object, "sum_attempt")}
+	observation.Live, observation.Terminal = listPhase(stringField(object, "state"))
+	return observation, nil
+}
+
+func listPhase(state string) (live bool, terminal bool) {
+	switch state {
+	case "live":
+		return true, false
+	case "finished", "exited", "dead":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func SessionFields(body string) (workspace, host, account string) {
+	var payload map[string]any
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil {
+		return "", "", ""
+	}
+	return stringField(payload, "workspace"), stringField(payload, "host"), stringField(payload, "account")
 }
 
 func ParseStatus(body string) (known bool, status string, finished bool) {
@@ -291,6 +323,23 @@ func recognizedStatus(value string) string {
 		return ""
 	default:
 		return "unknown"
+	}
+}
+
+func ParseInterrupt(body string) (bool, error) {
+	var payload struct {
+		Outcome string `json:"outcome"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil {
+		return false, errors.New("hc interrupt observation is not usable")
+	}
+	switch payload.Outcome {
+	case "stopped", "exited":
+		return true, nil
+	case "still_working", "unknown":
+		return false, nil
+	default:
+		return false, errors.New("hc interrupt observation is not usable")
 	}
 }
 
