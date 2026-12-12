@@ -317,6 +317,9 @@ func invocationDigest(raw []byte) string {
 }
 
 func answerersOrNative(values []string) []string {
+	if len(values) == 0 {
+		return []string{"native"}
+	}
 	return sortedCopy(values)
 }
 
@@ -328,10 +331,10 @@ func preserveOrder(values []string) []string {
 }
 
 func sortedCopy(values []string) []string {
-	if len(values) == 0 {
-		return []string{"native"}
-	}
 	copied := append([]string{}, values...)
+	if copied == nil {
+		copied = []string{}
+	}
 	for i := 1; i < len(copied); i++ {
 		for j := i; j > 0 && copied[j] < copied[j-1]; j-- {
 			copied[j], copied[j-1] = copied[j-1], copied[j]

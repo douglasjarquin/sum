@@ -258,9 +258,9 @@ func (r realLauncher) Read(ctx context.Context, address string) (string, error) 
 		return "", hcclient.Failure(stdout, stderr, "read was not accepted")
 	}
 	if stdout != "" {
-		return stdout, nil
+		return hcclient.ReadScreenText(stdout)
 	}
-	return stderr, nil
+	return "", errors.New("hc read response has no terminal text")
 }
 
 func (r realLauncher) Keys(ctx context.Context, address string, keys []string) error {
@@ -585,7 +585,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 			h.scopeMu.Unlock()
 			return task, errors.New("launch refused: machine and account authority cannot be verified")
 		}
-		authority, authErr := h.launchAuthority.VerifyLaunch(ctx, task, identity)
+		authority, authErr := h.verifyLaunchAuthority(ctx, task, identity)
 		if authErr != nil || authority.Core != identity || authority.Host == "" || authority.Account == "" || (approvedAccount != "" && authority.Account != approvedAccount) {
 			h.scopeMu.Unlock()
 			return task, errors.New("launch refused: machine and account authority cannot be verified")
@@ -718,7 +718,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		if readErr != nil {
 			return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", errors.New("launch refused: current machine or account authority is unavailable"))
 		}
-		authority, authErr := h.launchAuthority.VerifyLaunch(ctx, current, expected)
+		authority, authErr := h.verifyLaunchAuthority(ctx, current, expected)
 		accountNow, scopeErr := h.currentScopeAllows(ctx, scopeReq)
 		if authErr != nil || authority.Core != expected || authority.Host != intent.OriginalHost || authority.Account != intent.OriginalAccount || scopeErr != nil || accountNow != approvedAccount {
 			return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", errors.New("launch refused: current machine or account authority is unavailable"))
@@ -747,21 +747,24 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		scopeReq, scopeErr = frozenLaunchRequest(req, task.Selection)
 		if scopeErr != nil {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", scopeErr)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, scopeErr)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 		if accountNow, scopeErr := h.currentScopeAllows(ctx, scopeReq); scopeErr != nil || accountNow != approvedAccount {
 			record.Kind = "ambiguous"
 			if scopeErr == nil {
 				scopeErr = errors.New("launch refused: the current grant is not usable")
 			}
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", scopeErr)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, scopeErr)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 		verifyCtx, cancelVerify := h.boundedVerifiedControl(ctx)
 		observed, obsErr := h.readbackForIntent(verifyCtx, intent, record.Address)
 		if obsErr != nil {
 			cancelVerify()
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("hc readback is not readable"))
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, errors.New("hc readback is not readable"))
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 		named := task.Selection != nil && task.Selection.Template != ""
 		expectedArgv := namedExpected
@@ -789,7 +792,8 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		freshAccount, grantErr := currentGrantAllows(task, scopeReq, time.Now().UnixMilli())
 		if grantErr != nil || freshAccount != approvedAccount || (freshAccount != "" && !hostAccountAllows(h.accountEvidence, &freshAccount)) {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("launch refused: the current grant is not usable"))
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, errors.New("launch refused: the current grant is not usable"))
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 	}
 	if record.Kind == "started" && approvedAccount != "" && record.Account != approvedAccount {
@@ -800,18 +804,21 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	if record.Kind == "started" && task.Selection != nil && (task.Selection.ReservationState == admission.Reserved || task.Selection.ReservationState == admission.Uncertain) && task.Selection.ReservationID != "" {
 		if err = h.bindPrivateCommand(ctx, &req, task.Selection); err != nil && (task.Selection.Template != "") {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", err)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, err)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", cause)
 		}
 		if err = h.claimReserved(ctx, req.Space, task, cwd, req.CurrentRevision, strconv.FormatInt(intent.ID, 10)); err != nil {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", err)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, err)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", cause)
 		}
 		task.Selection.ReservationState = admission.Active
 	}
 	if record.Kind == "started" && intent.ReservationID != "" {
 		if err = h.requireHeldActive(ctx, req, task, &intent, now); err != nil {
 			record.Kind = "rejected"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", err)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, err)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", cause)
 		}
 	}
 	if record.Kind == "started" {
@@ -829,19 +836,19 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	if record.Kind == "started" && intent.ReservationID != "" {
 		if err = h.requireHeldActive(ctx, req, task, &intent, now); err != nil {
 			_ = h.store.UnresolvePublication(ctx, intent.ID)
-			return store.WorkTask{}, err
+			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
 		}
 	}
 	if record.Kind == "started" {
 		if intent.ReservationID != "" {
 			if err = h.writerStillHeld(ctx, req, task, intent); err != nil {
 				_ = h.store.UnresolvePublication(ctx, intent.ID)
-				return store.WorkTask{}, err
+				return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
 			}
 		}
 		if err = h.store.PublishWriter(ctx, intent.ID); err != nil {
 			_ = h.store.UnresolvePublication(ctx, intent.ID)
-			return store.WorkTask{}, err
+			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
 		}
 	}
 	if record.Kind != "started" {
@@ -1046,7 +1053,7 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		scopeReq, scopeErr := frozenLaunchRequest(checked, owner)
 		if scopeErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, scopeErr
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 		}
 		if settled.Address == "" || settled.Cwd == "" {
 			h.noteUncertainReservation(ctx, req, task, settled)
@@ -1056,17 +1063,17 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		named := template != ""
 		if obsErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, errors.New("hc readback is not readable")
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("hc readback is not readable"))
 		}
 		bound := attemptTask(task, owner, settled.ReservationID)
 		observed, obsErr = h.qualifyLiveAuthority(ctx, bound, settled, observed)
 		if obsErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, obsErr
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, obsErr)
 		}
 		if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && !templateReadbackMatches(template, observed.Template)) {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, errors.New("launch refused: HC readback does not match the verified launch")
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("launch refused: HC readback does not match the verified launch"))
 		}
 		grantAccount, err := h.currentScopeAllows(ctx, scopeReq)
 		if err != nil || (grantAccount != "" && observed.Account != grantAccount) {
@@ -1074,20 +1081,20 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 			if err == nil {
 				err = errors.New("launch refused: HC readback does not match the verified launch")
 			}
-			return task, err
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		observedHost := observed.Host
 		observedWorkspace := observed.Workspace
 		observedAccount := observed.Account
 		if settled.State != "dispatching" && settled.State != "ambiguous" {
-			return task, errors.New("launch refused: HC readback does not match the verified launch")
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("launch refused: HC readback does not match the verified launch"))
 		}
 		if intent.ReservationID != "" {
 			if err = h.requireHeldActive(ctx, req, bound, &settled, now); err != nil {
-				return task, err
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 			}
 		} else if err = h.isolatedCustody(ctx, req, bound, settled.Cwd, settled.ID, settled.ReservationID); err != nil {
-			return task, err
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		if err = h.store.RecordLaunch(ctx, settled.ID, store.LaunchRecord{Kind: "started", Address: settled.Address, Host: observedHost, Workspace: observedWorkspace, Account: observedAccount, Pending: true}); err != nil {
 			return task, err
@@ -1095,18 +1102,18 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		if intent.ReservationID != "" {
 			if err = h.requireHeldActive(ctx, req, bound, &settled, now); err != nil {
 				_ = h.store.UnresolvePublication(ctx, settled.ID)
-				return task, err
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 			}
 		}
 		if settled.ReservationID != "" {
 			if err = h.writerStillHeld(ctx, req, bound, settled); err != nil {
 				_ = h.store.UnresolvePublication(ctx, settled.ID)
-				return task, err
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 			}
 		}
 		if err = h.store.PublishWriter(ctx, settled.ID); err != nil {
 			_ = h.store.UnresolvePublication(ctx, settled.ID)
-			return task, err
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	}
@@ -1130,22 +1137,22 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 			named := template != ""
 			if obsErr != nil {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, errors.New("hc readback is not readable")
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("hc readback is not readable"))
 			}
 			bound := attemptTask(task, owner, settled.ReservationID)
 			observed, obsErr = h.qualifyLiveAuthority(ctx, bound, settled, observed)
 			if obsErr != nil {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, obsErr
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, obsErr)
 			}
 			if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace == "" || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && !templateReadbackMatches(template, observed.Template)) {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, errors.New("launch refused: HC readback does not match the verified launch")
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("launch refused: HC readback does not match the verified launch"))
 			}
 			scopeReq, scopeErr := frozenLaunchRequest(checked, owner)
 			if scopeErr != nil {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, scopeErr
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 			}
 			accountNow, scopeErr := h.currentScopeAllows(ctx, scopeReq)
 			if scopeErr != nil || (accountNow != "" && observed.Account != accountNow) {
@@ -1153,7 +1160,7 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 				if scopeErr == nil {
 					scopeErr = errors.New("launch refused: HC readback does not match the verified launch")
 				}
-				return task, scopeErr
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 			}
 		}
 		h.settleLaunchReservation(ctx, req, task, &settled, kind)
@@ -1977,27 +1984,27 @@ func (h *Host) publishPending(ctx context.Context, req protocol.Request, task st
 	observed, obsErr := h.readbackForIntent(ctx, settled, settled.Address)
 	if obsErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return errors.New("hc readback is not readable")
+		return h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("hc readback is not readable"))
 	}
 	named := template != ""
 	bound := attemptTask(task, owner, settled.ReservationID)
 	observed, obsErr = h.qualifyLiveAuthority(ctx, bound, settled, observed)
 	if obsErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return obsErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, obsErr)
 	}
 	if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && !templateReadbackMatches(template, observed.Template)) {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return errors.New("launch refused: HC readback does not match the verified launch")
+		return h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("launch refused: HC readback does not match the verified launch"))
 	}
 	scopeReq, scopeErr := frozenLaunchRequest(checked, owner)
 	if scopeErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return scopeErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 	}
 	if scopeErr = attemptScopeAgrees(owner, scopeReq); scopeErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return scopeErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 	}
 	accountNow, scopeErr := h.currentScopeAllows(ctx, scopeReq)
 	if scopeErr != nil || (accountNow != "" && observed.Account != accountNow) {
@@ -2005,24 +2012,24 @@ func (h *Host) publishPending(ctx context.Context, req protocol.Request, task st
 		if scopeErr == nil {
 			scopeErr = errors.New("launch refused: HC readback does not match the verified launch")
 		}
-		return scopeErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 	}
 	if settled.ReservationID != "" {
 		if err := h.requireHeldActive(ctx, req, task, &settled, now); err != nil {
-			return err
+			return h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 	} else if err := h.isolatedCustody(ctx, req, task, settled.Cwd, settled.ID, settled.ReservationID); err != nil {
-		return err
+		return h.withStartedContainment(ctx, task, settled, settled.Address, err)
 	}
 	if settled.ReservationID != "" {
 		if err := h.writerStillHeld(ctx, req, task, settled); err != nil {
 			_ = h.store.UnresolvePublication(ctx, settled.ID)
-			return err
+			return h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 	}
 	if err := h.store.PublishWriter(ctx, settled.ID); err != nil {
 		_ = h.store.UnresolvePublication(ctx, settled.ID)
-		return err
+		return h.withStartedContainment(ctx, task, settled, settled.Address, err)
 	}
 	return nil
 }

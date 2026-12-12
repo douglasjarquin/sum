@@ -1,6 +1,7 @@
 ---
 title: Bind validation and control to the same external identity
 date: 2026-12-11
+last_updated: 2026-12-11
 category: architecture-patterns
 module: sum-host
 problem_type: security_issue
@@ -8,10 +9,12 @@ component: service_layer
 symptoms:
   - "A terminal control command could target a short address reused on another HC core"
   - "Launch readback was core-bound while send, keys, interrupt, and read used a bare CLI address"
+  - "A hung HC terminal.get evidence read could hold the admission scope lock or wedge recovery"
+  - "A post-start revocation, account mismatch, reservation loss, or reconciliation refusal could leave the started terminal running"
 root_cause: missing_validation
 resolution_type: code_fix
 severity: high
-tags: [hc, terminal-control, identity-binding, check-then-act, security]
+tags: [hc, terminal-control, identity-binding, check-then-act, security, containment, timeouts]
 ---
 
 # Bind validation and control to the same external identity
@@ -32,6 +35,8 @@ A short address is meaningful only inside one core, so a service environment tha
 - Checking the resolver receipt did not identify the HC core, generated terminal name, or `sum_task` and `sum_attempt` labels.
 - Verifying the core only during launch left a check-then-act gap for every later mutation.
 - Running the CLI by bare address made the action depend on whichever core that CLI invocation resolved.
+- Bounding only the explicit control operations left admission, publication, launch recovery, and authority-qualification evidence reads able to wait indefinitely.
+- Containing only the first post-readback mismatch left later revocation, reservation-loss, reconciliation, and publication branches able to record failure while the untrusted process continued.
 
 ## Solution
 
@@ -49,6 +54,18 @@ It proves that a foreign core, wrong task or attempt label, wrong generated name
 A finished terminal on the correct core remains readable only when its durable identity matches.
 Removing the verified control wrapper in a throwaway copy makes those tests fail, and the current tree passes them.
 
+Issue #432 round 3 extended the same boundary from mutation routing to the whole check-act-cleanup transaction.
+Every HC evidence readback and authority qualification now receives a server-side bounded context, including admission evidence taken under the scope mutex, reconciliation, publication, and launch recovery.
+The verified connection stays alive until its terminal operation finishes because cancelling the bounded context closes that connection.
+Regression coverage proves that a hanging `terminal.get` times out promptly without keeping `scopeMu` locked and does not wedge publication recovery.
+Host-level reads decode the HC read envelope before exposing screen text, while malformed or textless responses fail closed.
+
+Post-start rejection now attempts verified containment across initial validation, reservation or custody loss, active-hold loss, reconciliation, and publication failure paths.
+Containment re-reads the terminal through the original core binding and kills it only after the address, generated name, task label, attempt label, live state, and unfinished state all match the launch intent.
+A wrong label, wrong generated name, finished terminal, foreign core, missing address, or unreadable identity is a deliberate no-kill boundary because killing there could hit an unrelated terminal.
+A failed kill is surfaced separately from the original refusal instead of being hidden by it.
+Regression coverage proves containment for command mismatch, grant or account loss, reservation loss, custody loss, reconciliation mismatch, and publication rejection, including one isolated real-HC containment smoke test.
+
 ## Why This Works
 
 The terminal address is only a local lookup key, not a durable identity.
@@ -61,9 +78,14 @@ Performing the readback and control operation through the same verified connecti
 - Validate the object's durable identity immediately before the operation, and execute the operation through that same verified binding.
 - When two backends can reuse the same identifier, regression coverage needs both backends live with that identifier and must prove that the wrong one receives no mutation.
 - Extend the verified control wrapper when adding another HC control operation; do not add a bare-address CLI path beside it.
+- Apply the security invariant to exceptional and recovery branches as well as the happy path; a branch audit is part of the fix, not follow-up polish.
+- Bound server-side waits on external evidence even when the caller usually supplies cancellation, especially while a mutex or recovery lifecycle depends on them.
+- Keep the verified connection alive through the operation when context cancellation is also the connection-close mechanism.
+- Cleanup after a rejected start must revalidate durable identity immediately before killing; when identity cannot be proven, fail closed and do not kill.
 - Treat an external interactive handoff as best-effort unless the handoff API can carry and enforce the same durable identity contract, and document that boundary instead of calling it verified.
 
 ## Related Issues
 
 - PR #441 round 2 finding R2-F1.
-- `apps/sum/internal/host/hc_control.go` and `apps/sum/internal/host/hc_control_test.go`.
+- Issue #432 round 3 findings P1-1, P1-2, and P2-1.
+- `apps/sum/internal/host/hc_control.go`, `apps/sum/internal/host/hc_verified.go`, `apps/sum/internal/host/work.go`, and `apps/sum/internal/host/hc_control_test.go`.

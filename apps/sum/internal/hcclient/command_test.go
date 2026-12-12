@@ -81,6 +81,23 @@ func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
 	}
 }
 
+func TestReadScreenTextRequiresTerminalText(t *testing.T) {
+	for _, body := range []string{`{"complete":true,"how":"screen","text":"worker screen"}`, `{"text":""}`} {
+		if _, err := ReadScreenText(body); err != nil {
+			t.Fatalf("valid read response %s: %v", body, err)
+		}
+	}
+	text, err := ReadScreenText(`{"complete":true,"how":"screen","text":"worker screen"}`)
+	if err != nil || text != "worker screen" {
+		t.Fatalf("read text=%q error=%v", text, err)
+	}
+	for _, body := range []string{`{"complete":true,"how":"screen"}`, `{"text":null}`, `not-json`} {
+		if text, err = ReadScreenText(body); err == nil || text != "" {
+			t.Fatalf("invalid read response %s produced text=%q error=%v", body, text, err)
+		}
+	}
+}
+
 func contains(args []string, want string) bool {
 	for _, arg := range args {
 		if arg == want {

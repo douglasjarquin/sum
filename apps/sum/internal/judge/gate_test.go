@@ -99,6 +99,24 @@ func TestExplicitEmptyCategoriesSerializeAsEmptyArray(t *testing.T) {
 	}
 }
 
+func TestExplicitEmptyQualifiedCapabilitiesSerializeAsEmptyArray(t *testing.T) {
+	body, err := consumerInvocation("reviewer", []string{}, 1, 1, true, nil, []byte(`{"use":"reviewer"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document struct {
+		Policy struct {
+			Qualified []string `json:"qualified_capabilities"`
+		} `json:"policy"`
+	}
+	if err = json.Unmarshal(body, &document); err != nil {
+		t.Fatal(err)
+	}
+	if document.Policy.Qualified == nil || len(document.Policy.Qualified) != 0 || !strings.Contains(string(body), `"qualified_capabilities":[]`) || strings.Contains(string(body), `"qualified_capabilities":["native"]`) {
+		t.Fatalf("explicit empty qualified capabilities did not serialize as an empty array: %s", body)
+	}
+}
+
 func TestRealHelperAcceptsExplicitEmptyCategories(t *testing.T) {
 	_, source, _, _ := runtime.Caller(0)
 	repo := filepath.Clean(filepath.Join(filepath.Dir(source), "../../../.."))

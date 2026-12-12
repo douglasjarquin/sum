@@ -17,10 +17,20 @@ import (
 
 type staticLaunchAuthority struct {
 	account string
+	host    string
+	core    hcclient.CoreIdentity
 }
 
 func (s staticLaunchAuthority) VerifyLaunch(context.Context, store.WorkTask, hcclient.CoreIdentity) (launchAuthority, error) {
-	return launchAuthority{Core: hcclient.CoreIdentity{ID: "mock-core", Generation: 1}, Host: "mock-host", Account: s.account}, nil
+	core := s.core
+	if core.ID == "" {
+		core = hcclient.CoreIdentity{ID: "mock-core", Generation: 1}
+	}
+	host := s.host
+	if host == "" {
+		host = "mock-host"
+	}
+	return launchAuthority{Core: core, Host: host, Account: s.account}, nil
 }
 
 type readbackAuthorityFixture struct {
@@ -34,6 +44,16 @@ type readbackAuthorityFixture struct {
 }
 
 func newReadbackAuthorityFixture(t *testing.T) readbackAuthorityFixture {
+	t.Helper()
+	return newReadbackAuthorityFixtureWithStart(t, true)
+}
+
+func newReadbackAuthorityFixtureWithoutStart(t *testing.T) readbackAuthorityFixture {
+	t.Helper()
+	return newReadbackAuthorityFixtureWithStart(t, false)
+}
+
+func newReadbackAuthorityFixtureWithStart(t *testing.T, recordStart bool) readbackAuthorityFixture {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "sum-rba-")
 	if err != nil {
@@ -90,8 +110,10 @@ func newReadbackAuthorityFixture(t *testing.T) readbackAuthorityFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "started", Address: "t1", Host: "mock-host", Workspace: cwd, Account: "mock-account", Pending: true}); err != nil {
-		t.Fatal(err)
+	if recordStart {
+		if err = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "started", Address: "t1", Host: "mock-host", Workspace: cwd, Account: "mock-account", Pending: true}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	task, err = h.store.InspectTask(ctx, "work", task.ID, now)
 	if err != nil {

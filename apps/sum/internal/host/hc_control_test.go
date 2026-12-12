@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -113,10 +115,7 @@ func controlOperations() []controlOperation {
 			return err
 		}},
 		{method: "terminal.read", invoke: func(launcher WorkerLauncher) error {
-			screen, err := launcher.Read(context.Background(), "t3")
-			if err == nil && screen == "" {
-				return errors.New("read returned no observation")
-			}
+			_, err := launcher.Read(context.Background(), "t3")
 			return err
 		}},
 	}
@@ -248,8 +247,8 @@ func TestVerifiedControlPathsUseOriginalCoreForSendKeysReadAndInterrupt(t *testi
 			t.Fatalf("foreign core received %s", method)
 		}
 	}
-	if _, screen, err := h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now); err != nil || screen == "" {
-		t.Fatalf("verified read screen=%q error=%v", screen, err)
+	if _, _, err = h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now); err != nil {
+		t.Fatalf("verified read: %v", err)
 	}
 	t.Setenv("HC_SOCKET", core2.socket)
 	if _, _, err = h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now); err == nil {
@@ -312,6 +311,105 @@ func TestVerifiedControlSendRetriesUnsettledOutputThroughSendWorker(t *testing.T
 			t.Fatalf("foreign core received %s", method)
 		}
 	}
+}
+
+func requireScopeMuReleased(t *testing.T, h *Host) {
+	t.Helper()
+	acquired := make(chan struct{})
+	go func() {
+		h.scopeMu.Lock()
+		h.scopeMu.Unlock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scopeMu remained locked after the bounded HC evidence failure")
+	}
+}
+
+func installHCListOutput(t *testing.T, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"ls\" ]; then\n" +
+		"cat <<'EOF'\n" + body + "\n" +
+		"EOF\n" +
+		"exit 0\n" +
+		"fi\n" +
+		"echo unexpected hc invocation >&2\n" +
+		"exit 1\n"
+	path := filepath.Join(dir, "hc")
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestAdmissionEvidenceReadbackTimeoutReleasesScopeMu(t *testing.T) {
+	h, req, _ := explicitActiveFixture(t, "commit", false)
+	coreDir, err := os.MkdirTemp("/tmp", "sum-admit-core-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(coreDir)
+	core := startSocketHCCore(t, coreDir)
+	configureSocketCore(core, "scripted-core", "t7")
+	t.Setenv("HC_SOCKET", core.socket)
+	h.SetLauncher(realLauncher{})
+	h.controlTimeout = 50 * time.Millisecond
+	core.mu.Lock()
+	core.hangGet = true
+	core.mu.Unlock()
+	done := make(chan error, 1)
+	started := time.Now()
+	go func() {
+		_, err := h.admitWorker(context.Background(), req, 1)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("hung admission evidence readback succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("hung admission evidence readback did not time out promptly")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("hung admission evidence readback took too long: %s", elapsed)
+	}
+	if core.methodCount("terminal.get") == 0 {
+		t.Fatal("admission evidence did not reach terminal.get")
+	}
+	requireScopeMuReleased(t, h)
+}
+
+func TestReconcilePublishPendingReadbackTimeoutReleasesScopeMu(t *testing.T) {
+	fixture := newReadbackAuthorityFixture(t)
+	row, err := json.Marshal([]map[string]any{{
+		"address": "t1", "name": fixture.intent.Name, "host": "mock-host", "state": "live",
+		"labels": map[string]string{"sum_task": strconv.FormatInt(fixture.task.ID, 10), "sum_attempt": strconv.FormatInt(fixture.intent.Ordinal, 10)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installHCListOutput(t, string(row))
+	fixture.host.controlTimeout = 50 * time.Millisecond
+	fixture.core.mu.Lock()
+	fixture.core.hangGet = true
+	fixture.core.mu.Unlock()
+	started := time.Now()
+	_, err = fixture.host.reconcileWorker(context.Background(), fixture.request, 1700000000000)
+	if err == nil || !strings.Contains(err.Error(), "hc readback is not readable") {
+		t.Fatalf("hung reconcile readback error: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("hung reconcile readback did not time out promptly: %s", elapsed)
+	}
+	if fixture.core.methodCount("terminal.get") == 0 {
+		t.Fatal("reconcile publication did not reach terminal.get")
+	}
+	requireScopeMuReleased(t, fixture.host)
 }
 
 func TestPostDispatchReadbackTimeoutRecordsAmbiguousAndClearsInFlight(t *testing.T) {
@@ -421,6 +519,178 @@ func TestVerifiedControlOperationsHaveServerSideDeadlines(t *testing.T) {
 	}
 }
 
+func TestPublishPendingMismatchContainsStartedTerminal(t *testing.T) {
+	fixture := newReadbackAuthorityFixture(t)
+	fixture.core.observedArgv = []string{"unapproved-worker"}
+	err := fixture.host.publishPending(context.Background(), fixture.request, fixture.task, fixture.intent, 1700000000000)
+	if err == nil || !strings.Contains(err.Error(), "launch refused: HC readback does not match the verified launch") {
+		t.Fatalf("publish mismatch error: %v", err)
+	}
+	if strings.Contains(err.Error(), "verified containment failed") || strings.Contains(err.Error(), "verified containment was unavailable") {
+		t.Fatalf("publish containment was not clean: %v", err)
+	}
+	if got := fixture.core.methodCount("terminal.kill"); got != 1 {
+		t.Fatalf("publish mismatch terminal.kill count = %d", got)
+	}
+	fixture.core.mu.Lock()
+	state := fixture.core.state
+	fixture.core.mu.Unlock()
+	if state != "finished" {
+		t.Fatalf("publish mismatch left the terminal %q", state)
+	}
+}
+
+func TestReconcileMatchedLiveMismatchContainsStartedTerminal(t *testing.T) {
+	fixture := newReadbackAuthorityFixtureWithoutStart(t)
+	row, err := json.Marshal([]map[string]any{{
+		"address": "t1", "name": fixture.intent.Name, "host": "mock-host", "state": "live",
+		"labels": map[string]string{"sum_task": strconv.FormatInt(fixture.task.ID, 10), "sum_attempt": strconv.FormatInt(fixture.intent.Ordinal, 10)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installHCListOutput(t, string(row))
+	if err = fixture.host.store.RecordLaunch(context.Background(), fixture.intent.ID, store.LaunchRecord{Kind: "ambiguous", Address: "t1", Host: "mock-host", Workspace: fixture.cwd, Account: "mock-account"}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.core.observedArgv = []string{"unapproved-worker"}
+	seen, err := fixture.host.reconcileWorker(context.Background(), fixture.request, 1700000000000)
+	if err == nil || !strings.Contains(err.Error(), "launch refused: HC readback does not match the verified launch") {
+		t.Fatalf("reconcile mismatch error: %v task: %+v", err, seen)
+	}
+	if strings.Contains(err.Error(), "verified containment failed") || strings.Contains(err.Error(), "verified containment was unavailable") {
+		t.Fatalf("reconcile containment was not clean: %v", err)
+	}
+	if got := fixture.core.methodCount("terminal.kill"); got != 1 {
+		t.Fatalf("reconcile mismatch terminal.kill count = %d", got)
+	}
+}
+
+func TestPublishPendingGrantAndAccountRejectionContainsStartedTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, *readbackAuthorityFixture)
+		want   string
+	}{
+		{name: "grant account revoked", mutate: func(t *testing.T, f *readbackAuthorityFixture) {
+			writeAuthorityGrantPolicy(t, f.policy, "grant-1", "other-account")
+		}, want: "launch refused: the current grant is not usable"},
+		{name: "machine account differs", mutate: func(_ *testing.T, f *readbackAuthorityFixture) {
+			f.host.launchAuthority = staticLaunchAuthority{account: "other-account"}
+		}, want: "launch refused: current machine or account authority is unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newReadbackAuthorityFixture(t)
+			tc.mutate(t, &fixture)
+			err := fixture.host.publishPending(context.Background(), fixture.request, fixture.task, fixture.intent, 1700000000000)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("grant/account rejection error: %v", err)
+			}
+			if strings.Contains(err.Error(), "verified containment failed") || strings.Contains(err.Error(), "verified containment was unavailable") {
+				t.Fatalf("grant/account containment was not clean: %v", err)
+			}
+			if got := fixture.core.methodCount("terminal.kill"); got != 1 {
+				t.Fatalf("grant/account rejection terminal.kill count = %d", got)
+			}
+		})
+	}
+}
+
+func TestPublishPendingCustodyRejectionContainsStartedTerminal(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-custody-containment-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	core := startSocketHCCore(t, dir)
+	core.coreID = "mock-core"
+	t.Setenv("HC_SOCKET", core.socket)
+	t.Setenv("SUM_ACCOUNT_EVIDENCE", "mock-account")
+	h, err := Open(filepath.Join(dir, "runtime"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	h.launchAuthority = staticLaunchAuthority{account: "mock-account"}
+	ctx := context.Background()
+	const now int64 = 1700000000000
+	task, err := h.store.CreateTask(ctx, "work", "create", "Custody containment", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(dir, "checkout")
+	if err = os.Mkdir(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err = canonicalPath(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := h.store.BeginLaunch(ctx, "work", task.ID, store.LaunchSpec{Profile: "manual", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd, OriginalHost: "mock-host", OriginalAccount: "mock-account", OriginalCoreID: "mock-core", OriginalCoreGeneration: 1, CommandIdentity: store.CommandDigest([]string{"grok"})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "started", Address: "t1", Host: "mock-host", Workspace: cwd, Account: "mock-account", Pending: true}); err != nil {
+		t.Fatal(err)
+	}
+	task, err = h.store.InspectTask(ctx, "work", task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent = task.Intents[0]
+	core.seedTerminal(map[string]any{"name": intent.Name, "cwd": cwd, "argv": []string{"grok"}, "labels": map[string]any{"sum_task": strconv.FormatInt(task.ID, 10), "sum_attempt": strconv.FormatInt(intent.Ordinal, 10)}})
+	req := protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: []string{"grok"}, AccountEvidence: []string{"mock-account"}, Parentage: "no_parent", Cwd: cwd}
+	err = h.publishPending(ctx, req, task, intent, now)
+	if err == nil || !strings.Contains(err.Error(), "launch refused: HC readback does not match the verified launch") {
+		t.Fatalf("custody rejection error: %v", err)
+	}
+	if strings.Contains(err.Error(), "verified containment failed") || strings.Contains(err.Error(), "verified containment was unavailable") {
+		t.Fatalf("custody containment was not clean: %v", err)
+	}
+	if got := core.methodCount("terminal.kill"); got != 1 {
+		t.Fatalf("custody rejection terminal.kill count = %d", got)
+	}
+}
+
+func TestPublishPendingReservationRejectionContainsStartedTerminal(t *testing.T) {
+	h, req, _ := explicitActiveFixture(t, "commit", true)
+	task, err := h.store.InspectTask(context.Background(), "work", req.TaskID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(task.Intents) != 1 || task.Selection == nil {
+		t.Fatalf("reservation containment fixture: %+v", task)
+	}
+	intent := task.Intents[0]
+	coreDir, err := os.MkdirTemp("/tmp", "sum-reservation-core-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(coreDir)
+	core := startSocketHCCore(t, coreDir)
+	configureSocketCore(core, "scripted-core", "t7")
+	templateName := task.Selection.Template
+	core.templateOverride = &templateName
+	core.seedTerminal(map[string]any{"name": intent.Name, "cwd": intent.Cwd, "argv": []string{"grok"}, "labels": map[string]any{"sum_task": strconv.FormatInt(task.ID, 10), "sum_attempt": strconv.FormatInt(intent.Ordinal, 10)}})
+	t.Setenv("HC_SOCKET", core.socket)
+	h.SetLauncher(realLauncher{})
+	h.launchAuthority = staticLaunchAuthority{core: hcclient.CoreIdentity{ID: "scripted-core", Generation: 1}, host: "local", account: "scripted-account"}
+	err = h.publishPending(context.Background(), req, task, intent, 1)
+	if err == nil || !strings.Contains(err.Error(), "launch refused") {
+		t.Fatalf("reservation rejection error: %v", err)
+	}
+	if strings.Contains(err.Error(), "verified containment failed") || strings.Contains(err.Error(), "verified containment was unavailable") {
+		t.Fatalf("reservation containment was not clean: %v", err)
+	}
+	if got := core.methodCount("terminal.kill"); got != 1 {
+		t.Fatalf("reservation rejection terminal.kill count = %d", got)
+	}
+}
+
 func TestRejectedStartedLaunchContainment(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
@@ -494,6 +764,42 @@ func TestRejectedStartedLaunchContainment(t *testing.T) {
 				t.Fatalf("rejected started launch state: %+v", seen.Intents)
 			}
 		})
+	}
+}
+
+func TestReadWorkerReturnsPlainScreenTextForLiveAndFinishedTerminals(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sum-control-read-text-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	coreDir := filepath.Join(dir, "core")
+	if err = os.Mkdir(coreDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	core := startSocketHCCore(t, coreDir)
+	configureSocketCore(core, "core-one", "t3")
+	h := authorityTestHost(t, dir, core.socket, "work-account")
+	req, task := prepareAuthorityLaunch(t, h, dir, nil)
+	ctx := context.Background()
+	const now int64 = 1700000000000
+	if _, err = h.launchWorker(ctx, req, now); err != nil {
+		t.Fatalf("launch for plain read evidence: %v", err)
+	}
+	core.mu.Lock()
+	core.screen = "live worker screen"
+	core.mu.Unlock()
+	_, screen, err := h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+	if err != nil || screen != "live worker screen" {
+		t.Fatalf("live readWorker screen=%q error=%v", screen, err)
+	}
+	core.mu.Lock()
+	core.state = "finished"
+	core.screen = "finished worker screen"
+	core.mu.Unlock()
+	_, screen, err = h.readWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID}, now)
+	if err != nil || screen != "finished worker screen" {
+		t.Fatalf("finished readWorker screen=%q error=%v", screen, err)
 	}
 }
 

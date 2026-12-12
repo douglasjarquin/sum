@@ -350,6 +350,9 @@ func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
 			t.Fatalf("real HC live read before restart: %v", readErr)
 		}
 		if strings.Contains(liveScreen, "sum-restart-read-marker") {
+			if json.Valid([]byte(liveScreen)) {
+				t.Fatalf("real HC live screen is still a JSON envelope: %q", liveScreen)
+			}
 			break
 		}
 		if !time.Now().Before(deadline) {
@@ -419,8 +422,8 @@ func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("real HC finished-terminal read after restart: %v", err)
 	}
-	if !strings.Contains(finishedScreen, "sum-restart-read-marker") {
-		t.Fatalf("real HC finished-terminal read lost the worker output: %q", finishedScreen)
+	if !strings.Contains(finishedScreen, "sum-restart-read-marker") || json.Valid([]byte(finishedScreen)) {
+		t.Fatalf("real HC finished-terminal read was not plain screen text: %q", finishedScreen)
 	}
 	foreignDir := filepath.Join(fixture.root, "foreign-core")
 	if err = os.Mkdir(foreignDir, 0700); err != nil {

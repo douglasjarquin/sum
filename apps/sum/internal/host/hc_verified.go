@@ -356,6 +356,12 @@ func localHCSocket() (string, error) {
 	return filepath.Join(state, session+".sock"), nil
 }
 
+func (h *Host) verifyLaunchAuthority(ctx context.Context, task store.WorkTask, identity hcclient.CoreIdentity) (launchAuthority, error) {
+	opCtx, cancel := h.boundedVerifiedControl(ctx)
+	defer cancel()
+	return h.launchAuthority.VerifyLaunch(opCtx, task, identity)
+}
+
 func (h *Host) qualifyLiveAuthority(ctx context.Context, task store.WorkTask, intent store.WorkIntent, observed terminalReadback) (terminalReadback, error) {
 	if _, real := h.useLauncher().(realLauncher); !real {
 		return observed, nil
@@ -363,13 +369,15 @@ func (h *Host) qualifyLiveAuthority(ctx context.Context, task store.WorkTask, in
 	if h.launchAuthority == nil || intent.OriginalHost == "" || intent.OriginalAccount == "" {
 		return terminalReadback{}, errors.New("launch refused: current machine or account authority is unavailable")
 	}
+	opCtx, cancel := h.boundedVerifiedControl(ctx)
+	defer cancel()
 	identity := hcclient.CoreIdentity{ID: observed.CoreID, Generation: observed.CoreGeneration}
 	var authority launchAuthority
 	var err error
 	if verifier, ok := h.launchAuthority.(productionLaunchAuthority); ok && observed.Socket != "" {
-		authority, err = verifier.verifyLaunchOn(ctx, task, identity, observed.Socket)
+		authority, err = verifier.verifyLaunchOn(opCtx, task, identity, observed.Socket)
 	} else {
-		authority, err = h.launchAuthority.VerifyLaunch(ctx, task, identity)
+		authority, err = h.launchAuthority.VerifyLaunch(opCtx, task, identity)
 	}
 	if err != nil || authority.Core != identity || identity.ID != intent.OriginalCoreID || identity.Generation != intent.OriginalCoreGeneration || authority.Host != intent.OriginalHost || authority.Account != intent.OriginalAccount {
 		return terminalReadback{}, errors.New("launch refused: current machine or account authority is unavailable")
@@ -380,11 +388,13 @@ func (h *Host) qualifyLiveAuthority(ctx context.Context, task store.WorkTask, in
 }
 
 func (h *Host) readbackForIntent(ctx context.Context, intent store.WorkIntent, address string) (terminalReadback, error) {
+	opCtx, cancel := h.boundedVerifiedControl(ctx)
+	defer cancel()
 	launcher := h.useLauncher()
 	if real, ok := launcher.(realLauncher); ok {
-		return real.boundReadback(ctx, intent, address)
+		return real.boundReadback(opCtx, intent, address)
 	}
-	return launcher.Readback(ctx, address)
+	return launcher.Readback(opCtx, address)
 }
 
 func (r realLauncher) boundReadback(ctx context.Context, intent store.WorkIntent, address string) (terminalReadback, error) {

@@ -399,6 +399,17 @@ func ScreenText(body string) string {
 	return body
 }
 
+// ReadScreenText decodes the terminal text from an hc read JSON response.
+func ReadScreenText(body string) (string, error) {
+	var payload struct {
+		Text *string `json:"text"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil || payload.Text == nil {
+		return "", errors.New("hc read response has no terminal text")
+	}
+	return *payload.Text, nil
+}
+
 func stringField(object map[string]any, key string) string {
 	value, _ := object[key].(string)
 	return value
