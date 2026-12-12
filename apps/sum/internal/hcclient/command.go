@@ -386,19 +386,6 @@ func errorMessage(body string) string {
 	return ""
 }
 
-// ScreenText reads a raw terminal or hc read JSON without treating the envelope as the prompt.
-func ScreenText(body string) string {
-	body = strings.TrimSpace(body)
-	var payload map[string]any
-	if json.Unmarshal([]byte(body), &payload) != nil {
-		return body
-	}
-	if text, ok := payload["text"].(string); ok {
-		return text
-	}
-	return body
-}
-
 // ReadScreenText decodes the terminal text from an hc read JSON response.
 func ReadScreenText(body string) (string, error) {
 	var payload struct {

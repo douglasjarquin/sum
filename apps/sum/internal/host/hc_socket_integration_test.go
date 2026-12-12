@@ -41,6 +41,10 @@ type socketHCCore struct {
 	labelsOverride    map[string]any
 	hangGet           bool
 	delayGet          chan struct{}
+	beforeRunResponse func()
+	afterRunClose     func()
+	afterGetClose     func()
+	killLeavesLive    bool
 	clearOnKeys       bool
 	sendFailures      int
 	killFailures      int
@@ -91,6 +95,8 @@ func (f *socketHCCore) serve(conn net.Conn) {
 	defer conn.Close()
 	dec := json.NewDecoder(conn)
 	enc := json.NewEncoder(conn)
+	sawRun := false
+	sawGet := false
 	for {
 		var req struct {
 			ID     int             `json:"id"`
@@ -98,6 +104,16 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			Params json.RawMessage `json:"params"`
 		}
 		if dec.Decode(&req) != nil {
+			f.mu.Lock()
+			runClose := f.afterRunClose
+			getClose := f.afterGetClose
+			f.mu.Unlock()
+			if sawRun && runClose != nil {
+				runClose()
+			}
+			if sawGet && getClose != nil {
+				getClose()
+			}
 			return
 		}
 		switch req.Method {
@@ -111,6 +127,7 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.mu.Unlock()
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23", "core": map[string]any{"id": coreID}, "methods": []string{"terminal.run", "terminal.get", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.kill"}, "framed": false, "features": []string{}}})
 		case "terminal.run":
+			sawRun = true
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
@@ -121,9 +138,14 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.runParams = copySocketParams(params)
 			f.recordSocketMethod(req.Method, params)
 			result := f.terminalLocked(params)
+			beforeResponse := f.beforeRunResponse
 			f.mu.Unlock()
+			if beforeResponse != nil {
+				beforeResponse()
+			}
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		case "terminal.get":
+			sawGet = true
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
@@ -188,8 +210,10 @@ func (f *socketHCCore) serve(conn net.Conn) {
 						f.killFailures--
 						sendErr = "kill refused"
 					} else {
-						f.state = "finished"
-						f.status = ""
+						if !f.killLeavesLive {
+							f.state = "finished"
+							f.status = ""
+						}
 						result = f.terminalLocked(f.runParams)
 					}
 				}

@@ -703,6 +703,7 @@ func TestRejectedStartedLaunchContainment(t *testing.T) {
 	}{
 		{name: "command mismatch is contained", wantKill: 1, mismatchCommand: true},
 		{name: "kill failure is surfaced", mutate: func(core *socketHCCore) { core.failKills(1) }, wantKill: 1, wantFailure: true, wantStateLive: true, mismatchCommand: true},
+		{name: "still live kill result is surfaced", mutate: func(core *socketHCCore) { core.killLeavesLive = true }, wantKill: 1, wantFailure: true, wantStateLive: true, mismatchCommand: true},
 		{name: "wrong task label is not killed", mutate: func(core *socketHCCore) {
 			core.labelsOverride = map[string]any{"sum_task": "999", "sum_attempt": "1"}
 		}, wantNoContainErr: true, wantStateLive: true},

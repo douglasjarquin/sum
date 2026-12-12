@@ -38,5 +38,8 @@ func Call(ctx context.Context, socket string, req Request) (Response, error) {
 	if req.Command == "attach-worker" && (result.Attach == "" || !filepath.IsAbs(result.AttachSocket)) {
 		return result, errors.New("host did not return a verified absolute HC attach socket")
 	}
+	if req.Command == "read-worker" && result.Screen == nil {
+		return result, errors.New("host did not return the worker screen")
+	}
 	return result, nil
 }

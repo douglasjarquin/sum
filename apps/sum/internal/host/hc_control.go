@@ -95,6 +95,15 @@ func (l verifiedControlLauncher) killIfBound(ctx context.Context, address string
 	if err = conn.Call(l.identity(), "terminal.kill", map[string]any{"terminal": address}, &result); err != nil {
 		return true, err
 	}
+	killed, err := parseTerminalReadback(string(result), address)
+	if err != nil {
+		return true, errors.New("terminal.kill did not return the verified terminal")
+	}
+	killed.CoreID = l.identity().ID
+	killed.CoreGeneration = l.identity().Generation
+	if killed.State != "finished" || killed.Live || !killed.Finished || !qualifiedBoundWorker(l.intent, l.task.ID, address, killed) {
+		return true, errors.New("terminal.kill did not finish the verified terminal")
+	}
 	return true, nil
 }
 

@@ -11,6 +11,8 @@ symptoms:
   - "Launch readback was core-bound while send, keys, interrupt, and read used a bare CLI address"
   - "A hung HC terminal.get evidence read could hold the admission scope lock or wedge recovery"
   - "A post-start revocation, account mismatch, reservation loss, or reconciliation refusal could leave the started terminal running"
+  - "A successful terminal.kill result could still describe a live or mismatched terminal"
+  - "Shutdown cancellation or recovery persistence failure could abandon a started terminal after rejection"
 root_cause: missing_validation
 resolution_type: code_fix
 severity: high
@@ -37,6 +39,9 @@ A short address is meaningful only inside one core, so a service environment tha
 - Running the CLI by bare address made the action depend on whichever core that CLI invocation resolved.
 - Bounding only the explicit control operations left admission, publication, launch recovery, and authority-qualification evidence reads able to wait indefinitely.
 - Containing only the first post-readback mismatch left later revocation, reservation-loss, reconciliation, and publication branches able to record failure while the untrusted process continued.
+- Treating any successful `terminal.kill` RPC as proof of containment ignored the terminal record HC returned when bounded escalation could time out.
+- Reusing the caller or shutdown context for containment allowed cancellation to abandon an already started process.
+- Decoding already plain screen text as JSON in downstream consumers could turn harmless literal output into an unintended dialog decision.
 
 ## Solution
 
@@ -66,6 +71,19 @@ A wrong label, wrong generated name, finished terminal, foreign core, missing ad
 A failed kill is surfaced separately from the original refusal instead of being hidden by it.
 Regression coverage proves containment for command mismatch, grant or account loss, reservation loss, custody loss, reconciliation mismatch, and publication rejection, including one isolated real-HC containment smoke test.
 
+Issue #432 round 4 completed that containment contract.
+`terminal.kill` is no longer accepted merely because the RPC succeeds.
+Its returned terminal record is decoded, bound to the same original core, address, generated name, task label, and attempt identity, and must report `state == "finished"`.
+A malformed result, a mismatched terminal, or a successful result that remains live is surfaced as verified containment failure.
+Inspection failures in pending publication and both started-live recovery paths, `RecordLaunch` abandonment, immediate post-record cancellation, and matched-live commit failure now use the same containment path.
+Containment receives a cancellation-independent bounded context, so host shutdown can cancel admission evidence without making the already started worker impossible to clean up.
+Round-4 regression coverage includes record commit failure, post-record cancellation, host-close cancellation, inspection errors across publication and recovery, a live `terminal.kill` result, kill failure, and wrong-name or wrong-label no-kill boundaries.
+
+Screen text now crosses one decoding boundary only.
+`realLauncher.Read` decodes the HC terminal.read envelope into plain terminal text.
+Directory-trust and settled-output polling consume that plain text literally and never decode it again, so a literal JSON-shaped terminal line cannot synthesize a hidden trust prompt.
+Protocol v2 read-worker responses carry an explicit screen field even when the screen is empty, and `protocol.Call` refuses a successful read-worker response whose screen field is absent.
+
 ## Why This Works
 
 The terminal address is only a local lookup key, not a durable identity.
@@ -82,10 +100,15 @@ Performing the readback and control operation through the same verified connecti
 - Bound server-side waits on external evidence even when the caller usually supplies cancellation, especially while a mutex or recovery lifecycle depends on them.
 - Keep the verified connection alive through the operation when context cancellation is also the connection-close mechanism.
 - Cleanup after a rejected start must revalidate durable identity immediately before killing; when identity cannot be proven, fail closed and do not kill.
+- Treat a destructive or mutating control operation as unproven until its returned object or independent readback proves the required final state, not merely until the RPC transport succeeds.
+- Run cleanup for an externally started process with a bounded context independent of caller or shutdown cancellation; cancellation may explain the original failure, but it must not erase the cleanup obligation.
+- Decode a transport envelope exactly once at its boundary and pass the decoded value as plain data; downstream policy consumers must not reinterpret it as the same envelope.
+- When an empty string is meaningful protocol state, represent presence explicitly on the wire and fail closed when a successful response omits it.
 - Treat an external interactive handoff as best-effort unless the handoff API can carry and enforce the same durable identity contract, and document that boundary instead of calling it verified.
 
 ## Related Issues
 
 - PR #441 round 2 finding R2-F1.
 - Issue #432 round 3 findings P1-1, P1-2, and P2-1.
+- Issue #432 round 4 findings R4-P1-1 through R4-P1-4, R4-P2-1, and R4-P2-2.
 - `apps/sum/internal/host/hc_control.go`, `apps/sum/internal/host/hc_verified.go`, `apps/sum/internal/host/work.go`, and `apps/sum/internal/host/hc_control_test.go`.

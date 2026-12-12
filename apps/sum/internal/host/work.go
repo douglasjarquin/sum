@@ -23,6 +23,7 @@ type terminalReadback struct {
 	Socket         string
 	Live           bool
 	Finished       bool
+	State          string
 	Status         string
 	Workspace      string
 	Host           string
@@ -199,6 +200,7 @@ func parseTerminalReadback(stdout, address string) (terminalReadback, error) {
 	var payload struct {
 		Cwd      string   `json:"cwd"`
 		Address  string   `json:"address"`
+		State    string   `json:"state"`
 		Argv     []string `json:"argv"`
 		Template string   `json:"template"`
 		Model    string   `json:"model"`
@@ -209,7 +211,7 @@ func parseTerminalReadback(stdout, address string) (terminalReadback, error) {
 	if payload.Address != "" && payload.Address != address {
 		return terminalReadback{}, errors.New("hc readback does not match the verified launch")
 	}
-	return terminalReadback{Live: identity.Live, Finished: identity.Terminal, Status: status, Workspace: payload.Cwd, Model: payload.Model, Template: payload.Template, Address: payload.Address, Name: identity.Name, TaskID: identity.TaskID, Attempt: identity.Attempt, Argv: payload.Argv}, nil
+	return terminalReadback{Live: identity.Live, Finished: identity.Terminal, State: payload.State, Status: status, Workspace: payload.Cwd, Model: payload.Model, Template: payload.Template, Address: payload.Address, Name: identity.Name, TaskID: identity.TaskID, Attempt: identity.Attempt, Argv: payload.Argv}, nil
 }
 
 func (r realLauncher) ObservedArgv(ctx context.Context, address string) ([]string, error) {
@@ -379,7 +381,7 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 			return response
 		}
 		response.Task = &task
-		response.Screen = screen
+		response.Screen = &screen
 		return response
 	case "cancel-task":
 		task, err = h.cancelWorker(ctx, req, now)
@@ -828,9 +830,15 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	recordErr := h.store.RecordLaunch(recordCtx, intent.ID, record)
 	recordCancel()
 	if recordErr != nil {
+		if record.Kind == "started" {
+			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, recordErr)
+		}
 		return store.WorkTask{}, recordErr
 	}
 	if err := ctx.Err(); err != nil {
+		if record.Kind == "started" {
+			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
+		}
 		return store.WorkTask{}, err
 	}
 	if record.Kind == "started" && intent.ReservationID != "" {
@@ -1047,7 +1055,7 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 		if inspErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, inspErr
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, inspErr)
 		}
 		task = withOwner(task, owner)
 		scopeReq, scopeErr := frozenLaunchRequest(checked, owner)
@@ -1097,7 +1105,7 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		if err = h.store.RecordLaunch(ctx, settled.ID, store.LaunchRecord{Kind: "started", Address: settled.Address, Host: observedHost, Workspace: observedWorkspace, Account: observedAccount, Pending: true}); err != nil {
-			return task, err
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		if intent.ReservationID != "" {
 			if err = h.requireHeldActive(ctx, req, bound, &settled, now); err != nil {
@@ -1126,7 +1134,7 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 			checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 			if inspErr != nil {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, inspErr
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, inspErr)
 			}
 			task = withOwner(task, owner)
 			if settled.Address == "" || settled.Cwd == "" {
@@ -1234,7 +1242,9 @@ func (h *Host) withStartedContainment(ctx context.Context, task store.WorkTask, 
 	if !verified {
 		return cause
 	}
-	attempted, err := launcher.killIfBound(ctx, address)
+	containCtx, cancel := h.boundedVerifiedControl(context.WithoutCancel(ctx))
+	attempted, err := launcher.killIfBound(containCtx, address)
+	cancel()
 	if err == nil {
 		return cause
 	}
@@ -1978,7 +1988,7 @@ func (h *Host) publishPending(ctx context.Context, req protocol.Request, task st
 	checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 	if inspErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return inspErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, inspErr)
 	}
 	task = withOwner(task, owner)
 	observed, obsErr := h.readbackForIntent(ctx, settled, settled.Address)
@@ -2497,7 +2507,7 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 		if err != nil {
 			return false, err
 		}
-		text = hcclient.ScreenText(screen)
+		text = screen
 	}
 	if !directoryTrustPrompt(text) {
 		if unrecognizedDialog(text) {
@@ -2642,7 +2652,7 @@ func (h *Host) pollScreen(ctx context.Context, launcher WorkerLauncher, address 
 		if err != nil {
 			return "", "", err
 		}
-		status, text = next, hcclient.ScreenText(screen)
+		status, text = next, screen
 		if done(status, text) {
 			return status, text, nil
 		}

@@ -214,7 +214,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.task = msg.value.Task
 		}
 		if msg.command == "inspect-task" || msg.command == "read-worker" {
-			m.screen = msg.value.Screen
+			m.screen = ""
+			if msg.value.Screen != nil {
+				m.screen = *msg.value.Screen
+			}
 		}
 		if msg.command == "attach-worker" && msg.value.Attach != "" {
 			if cmd := attachCommand(msg.value.Attach, msg.value.AttachSocket); cmd != nil {
