@@ -79,7 +79,7 @@ func TestApprovedLostRunIsAmbiguousUnlessSpawnFailed(t *testing.T) {
 }
 
 func TestReadScreenTextRequiresTerminalText(t *testing.T) {
-	for _, body := range []string{`{"complete":true,"how":"screen","text":"worker screen"}`, `{"text":""}`} {
+	for _, body := range []string{`{"complete":true,"how":"screen","text":"worker screen"}`, `{"complete":true,"how":"screen","text":""}`} {
 		if _, err := ReadScreenText(body); err != nil {
 			t.Fatalf("valid read response %s: %v", body, err)
 		}
@@ -88,9 +88,19 @@ func TestReadScreenTextRequiresTerminalText(t *testing.T) {
 	if err != nil || text != "worker screen" {
 		t.Fatalf("read text=%q error=%v", text, err)
 	}
-	for _, body := range []string{`{"complete":true,"how":"screen"}`, `{"text":null}`, `not-json`} {
-		if text, err = ReadScreenText(body); err == nil || text != "" {
-			t.Fatalf("invalid read response %s produced text=%q error=%v", body, text, err)
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`{"complete":false,"how":"screen","text":"partial","why":"restored screen may be missing"}`, "restored screen may be missing"},
+		{`{"complete":false,"how":"screen","text":"partial"}`, "incomplete"},
+		{`{"how":"screen","text":"worker screen"}`, "no completeness evidence"},
+		{`{"complete":true,"how":"screen"}`, "no terminal text"},
+		{`{"complete":true,"how":"screen","text":null}`, "no terminal text"},
+		{`not-json`, "no terminal text"},
+	} {
+		if text, err = ReadScreenText(tc.body); err == nil || text != "" || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("invalid read response %s produced text=%q error=%v, want %q", tc.body, text, err, tc.want)
 		}
 	}
 }

@@ -845,6 +845,33 @@ func (s *Store) PublishWriter(ctx context.Context, intentID int64) error {
 	return tx.Commit()
 }
 
+type WriterOwnership struct {
+	TaskID         int64
+	State          string
+	Outcome        string
+	Address        string
+	WriterPresent  bool
+	WriterIntentID int64
+	WriterAddress  string
+	WriterClaimed  bool
+}
+
+func (s *Store) WriterOwnership(ctx context.Context, intentID int64) (WriterOwnership, error) {
+	var ownership WriterOwnership
+	var writerIntent sql.NullInt64
+	var writerAddress sql.NullString
+	var writerClaimed sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT i.task_id,i.state,i.outcome,i.hc_address,w.intent_id,w.address,w.claimed FROM work_intents i LEFT JOIN work_writers w ON w.task_id=i.task_id WHERE i.id=?`, intentID).Scan(&ownership.TaskID, &ownership.State, &ownership.Outcome, &ownership.Address, &writerIntent, &writerAddress, &writerClaimed)
+	if err != nil {
+		return ownership, err
+	}
+	ownership.WriterPresent = writerIntent.Valid
+	ownership.WriterIntentID = writerIntent.Int64
+	ownership.WriterAddress = writerAddress.String
+	ownership.WriterClaimed = writerClaimed.Valid && writerClaimed.Int64 != 0
+	return ownership, nil
+}
+
 type ListedTerminal struct {
 	Address        string
 	Name           string

@@ -1,22 +1,21 @@
 ---
 title: Bind validation and control to the same external identity
 date: 2026-12-11
-last_updated: 2026-12-11
+last_updated: 2026-12-12
 category: architecture-patterns
 module: sum-host
 problem_type: security_issue
 component: service_layer
 symptoms:
-  - "A terminal control command could target a short address reused on another HC core"
-  - "Launch readback was core-bound while send, keys, interrupt, and read used a bare CLI address"
+  - "A terminal control command could target a short address reused on another HC core even after core-bound launch readback"
   - "A hung HC terminal.get evidence read could hold the admission scope lock or wedge recovery"
-  - "A post-start revocation, account mismatch, reservation loss, or reconciliation refusal could leave the started terminal running"
-  - "A successful terminal.kill result could still describe a live or mismatched terminal"
-  - "Shutdown cancellation or recovery persistence failure could abandon a started terminal after rejection"
+  - "A post-start rejection, cancellation, or recovery persistence failure could leave the started terminal running"
+  - "A destructive terminal.kill could be accepted without proof of finished identity or current ownership"
+  - "A terminal read without positive completeness evidence could be mistaken for an idle screen"
 root_cause: missing_validation
 resolution_type: code_fix
 severity: high
-tags: [hc, terminal-control, identity-binding, check-then-act, security, containment, timeouts]
+tags: [hc, terminal-control, identity-binding, check-then-act, security, containment, timeouts, concurrency, ownership, read-completeness]
 ---
 
 # Bind validation and control to the same external identity
@@ -40,8 +39,10 @@ A short address is meaningful only inside one core, so a service environment tha
 - Bounding only the explicit control operations left admission, publication, launch recovery, and authority-qualification evidence reads able to wait indefinitely.
 - Containing only the first post-readback mismatch left later revocation, reservation-loss, reconciliation, and publication branches able to record failure while the untrusted process continued.
 - Treating any successful `terminal.kill` RPC as proof of containment ignored the terminal record HC returned when bounded escalation could time out.
+- Revalidating only the terminal's durable identity before containment could not distinguish an abandoned losing worker from the same terminal after another publisher claimed it as the writer.
 - Reusing the caller or shutdown context for containment allowed cancellation to abandon an already started process.
 - Decoding already plain screen text as JSON in downstream consumers could turn harmless literal output into an unintended dialog decision.
+- Treating the mere presence of decoded terminal text as sufficient discarded HC's completeness signal, so an inexact restored screen could be mistaken for a complete idle or trust prompt screen.
 
 ## Solution
 
@@ -79,10 +80,19 @@ Inspection failures in pending publication and both started-live recovery paths,
 Containment receives a cancellation-independent bounded context, so host shutdown can cancel admission evidence without making the already started worker impossible to clean up.
 Round-4 regression coverage includes record commit failure, post-record cancellation, host-close cancellation, inspection errors across publication and recovery, a live `terminal.kill` result, kill failure, and wrong-name or wrong-label no-kill boundaries.
 
+Issue #432 round 5 made publication ownership part of the containment decision.
+Post-record validation, publication, and started-worker containment are serialized per launch intent across initial launch, matched-live recovery, and pending publication, so overlapping host clients cannot interleave competing publish and cleanup steps.
+Before any started-worker kill, the host also re-reads the current intent and writer rows.
+When that current state shows the same intent and terminal address already claimed as the published writer, containment returns the original non-destructive conflict or validation cause without invoking `terminal.kill`.
+Regression coverage now overlaps launch with reconcile and runs eight concurrent reconcile publishers against the same intent, asserting one claimed writer and zero kill calls.
+
 Screen text now crosses one decoding boundary only.
 `realLauncher.Read` decodes the HC terminal.read envelope into plain terminal text.
 Directory-trust and settled-output polling consume that plain text literally and never decode it again, so a literal JSON-shaped terminal line cannot synthesize a hidden trust prompt.
 Protocol v2 read-worker responses carry an explicit screen field even when the screen is empty, and `protocol.Call` refuses a successful read-worker response whose screen field is absent.
+Issue #432 round 5 added a second read boundary rule: terminal text is usable only when the HC response carries positive completeness evidence.
+A missing `complete` field or `complete: false` fails closed, with HC's `why` detail preserved in the error when present, before read-worker output, first-send readiness, or directory-trust key injection can consume partial text.
+Regression coverage exercises missing and false completeness in the envelope decoder, CLI and verified-socket read paths, screen polling, directory-trust confirmation, and first send.
 
 ## Why This Works
 
@@ -100,9 +110,11 @@ Performing the readback and control operation through the same verified connecti
 - Bound server-side waits on external evidence even when the caller usually supplies cancellation, especially while a mutex or recovery lifecycle depends on them.
 - Keep the verified connection alive through the operation when context cancellation is also the connection-close mechanism.
 - Cleanup after a rejected start must revalidate durable identity immediately before killing; when identity cannot be proven, fail closed and do not kill.
+- Durable identity proves which external object is present, not whether that object has since been adopted; before destructive cleanup after a failed publication or mutation, re-read current ownership and never kill the object already claimed by the winner.
 - Treat a destructive or mutating control operation as unproven until its returned object or independent readback proves the required final state, not merely until the RPC transport succeeds.
 - Run cleanup for an externally started process with a bounded context independent of caller or shutdown cancellation; cancellation may explain the original failure, but it must not erase the cleanup obligation.
 - Decode a transport envelope exactly once at its boundary and pass the decoded value as plain data; downstream policy consumers must not reinterpret it as the same envelope.
+- When an external read API distinguishes complete from incomplete results, require positive completeness evidence before using the value for automation decisions; absent metadata is incomplete evidence and must fail closed.
 - When an empty string is meaningful protocol state, represent presence explicitly on the wire and fail closed when a successful response omits it.
 - Treat an external interactive handoff as best-effort unless the handoff API can carry and enforce the same durable identity contract, and document that boundary instead of calling it verified.
 
@@ -111,4 +123,5 @@ Performing the readback and control operation through the same verified connecti
 - PR #441 round 2 finding R2-F1.
 - Issue #432 round 3 findings P1-1, P1-2, and P2-1.
 - Issue #432 round 4 findings R4-P1-1 through R4-P1-4, R4-P2-1, and R4-P2-2.
+- Issue #432 round 5 findings R5-P1-1 and R5-P2-1.
 - `apps/sum/internal/host/hc_control.go`, `apps/sum/internal/host/hc_verified.go`, `apps/sum/internal/host/work.go`, and `apps/sum/internal/host/hc_control_test.go`.

@@ -389,10 +389,21 @@ func errorMessage(body string) string {
 // ReadScreenText decodes the terminal text from an hc read JSON response.
 func ReadScreenText(body string) (string, error) {
 	var payload struct {
-		Text *string `json:"text"`
+		Text     *string `json:"text"`
+		Complete *bool   `json:"complete"`
+		Why      string  `json:"why"`
 	}
 	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil || payload.Text == nil {
 		return "", errors.New("hc read response has no terminal text")
+	}
+	if payload.Complete == nil {
+		return "", errors.New("hc read response has no completeness evidence")
+	}
+	if !*payload.Complete {
+		if payload.Why != "" {
+			return "", errors.New("hc read response is incomplete: " + payload.Why)
+		}
+		return "", errors.New("hc read response is incomplete")
 	}
 	return *payload.Text, nil
 }

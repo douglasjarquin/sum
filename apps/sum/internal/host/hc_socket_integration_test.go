@@ -22,34 +22,38 @@ type socketHCCore struct {
 	coreID  string
 	address string
 
-	mu                sync.Mutex
-	runParams         map[string]any
-	runCount          int
-	getCount          int
-	helloCount        int
-	foreignAfterHello int
-	foreignID         string
-	state             string
-	status            string
-	screen            string
-	observedArgv      []string
-	workspaceOverride *string
-	templateOverride  *string
-	templateOmit      bool
-	templateNull      bool
-	nameOverride      *string
-	labelsOverride    map[string]any
-	hangGet           bool
-	delayGet          chan struct{}
-	beforeRunResponse func()
-	afterRunClose     func()
-	afterGetClose     func()
-	killLeavesLive    bool
-	clearOnKeys       bool
-	sendFailures      int
-	killFailures      int
-	methodCounts      map[string]int
-	methodParams      map[string]map[string]any
+	mu                 sync.Mutex
+	runParams          map[string]any
+	runCount           int
+	getCount           int
+	helloCount         int
+	foreignAfterHello  int
+	foreignID          string
+	state              string
+	status             string
+	screen             string
+	observedArgv       []string
+	workspaceOverride  *string
+	templateOverride   *string
+	templateOmit       bool
+	templateNull       bool
+	nameOverride       *string
+	labelsOverride     map[string]any
+	hangGet            bool
+	delayGet           chan struct{}
+	beforeRunResponse  func()
+	afterRunClose      func()
+	afterGetClose      func()
+	killLeavesLive     bool
+	clearOnKeys        bool
+	sendFailures       int
+	killFailures       int
+	readResultOverride map[string]any
+	killMalformed      bool
+	killNullResult     bool
+	killResultMutate   func(map[string]any) map[string]any
+	methodCounts       map[string]int
+	methodParams       map[string]map[string]any
 }
 
 func startSocketHCCore(t *testing.T, dir string) *socketHCCore {
@@ -189,7 +193,11 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			if !missing {
 				switch req.Method {
 				case "terminal.read":
-					result = map[string]any{"text": f.screen, "complete": true, "how": "screen"}
+					if f.readResultOverride != nil {
+						result = copySocketParams(f.readResultOverride)
+					} else {
+						result = map[string]any{"text": f.screen, "complete": true, "how": "screen"}
+					}
 				case "terminal.send":
 					if f.sendFailures > 0 {
 						f.sendFailures--
@@ -214,11 +222,21 @@ func (f *socketHCCore) serve(conn net.Conn) {
 							f.state = "finished"
 							f.status = ""
 						}
-						result = f.terminalLocked(f.runParams)
+						if !f.killNullResult {
+							result = f.terminalLocked(f.runParams)
+							if f.killResultMutate != nil {
+								result = f.killResultMutate(result)
+							}
+						}
 					}
 				}
 			}
+			killMalformed := f.killMalformed && req.Method == "terminal.kill" && !missing && sendErr == ""
 			f.mu.Unlock()
+			if killMalformed {
+				_, _ = fmt.Fprintf(conn, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":\n", req.ID)
+				continue
+			}
 			if missing {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "not_found"}})
 				continue

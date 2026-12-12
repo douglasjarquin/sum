@@ -21,6 +21,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type publicationLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type Host struct {
 	store                 *store.Store
 	lock                  *os.File
@@ -28,6 +33,8 @@ type Host struct {
 	mu                    sync.Mutex
 	scopeMu               sync.RWMutex
 	worktreeMu            sync.Mutex
+	publicationMu         sync.Mutex
+	publications          map[int64]*publicationLock
 	closing               bool
 	stopAck               chan struct{}
 	active                map[net.Conn]struct{}
@@ -153,7 +160,7 @@ func Open(dir string) (*Host, error) {
 		return fail(err)
 	}
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
-	host := &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel}
+	host := &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel}
 	host.SetHelper(os.Getenv("SUM_HELPER_CHECKOUT"), os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"))
 	host.SetJudgmentGrants(os.Getenv("SUM_JUDGMENT_GRANTS"))
 	host.SetAccountEvidence(os.Getenv("SUM_ACCOUNT_EVIDENCE"))

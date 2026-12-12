@@ -51,6 +51,30 @@ func (h *Host) launchInFlight(id int64) bool {
 	return ok
 }
 
+func (h *Host) lockPublication(id int64) func() {
+	h.publicationMu.Lock()
+	if h.publications == nil {
+		h.publications = map[int64]*publicationLock{}
+	}
+	lock := h.publications[id]
+	if lock == nil {
+		lock = &publicationLock{}
+		h.publications[id] = lock
+	}
+	lock.refs++
+	h.publicationMu.Unlock()
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		h.publicationMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(h.publications, id)
+		}
+		h.publicationMu.Unlock()
+	}
+}
+
 func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
 	if req.Role == "" || req.Cwd == "" {
 		return store.WorkTask{}, errors.New("role and launch directory are required")

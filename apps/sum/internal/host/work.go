@@ -746,6 +746,8 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, kind, err)
 	}
 	if record.Kind == "started" {
+		unlockPublication := h.lockPublication(intent.ID)
+		defer unlockPublication()
 		scopeReq, scopeErr = frozenLaunchRequest(req, task.Selection)
 		if scopeErr != nil {
 			record.Kind = "ambiguous"
@@ -1052,6 +1054,8 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	}
 	if settled.Outcome == "matched-live" {
+		unlockPublication := h.lockPublication(settled.ID)
+		defer unlockPublication()
 		checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 		if inspErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
@@ -1237,7 +1241,24 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func alreadyPublishedWriter(ownership store.WriterOwnership, intent store.WorkIntent, address string) bool {
+	return ownership.State == "started" && ownership.Outcome == "started" && ownership.WriterPresent && ownership.WriterClaimed && ownership.WriterIntentID == intent.ID && ownership.WriterAddress == address
+}
+
+func (h *Host) containmentAlreadyPublished(ctx context.Context, intent store.WorkIntent, address string) bool {
+	if h.store == nil {
+		return false
+	}
+	ownershipCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	ownership, err := h.store.WriterOwnership(ownershipCtx, intent.ID)
+	cancel()
+	return err == nil && alreadyPublishedWriter(ownership, intent, address)
+}
+
 func (h *Host) withStartedContainment(ctx context.Context, task store.WorkTask, intent store.WorkIntent, address string, cause error) error {
+	if h.containmentAlreadyPublished(ctx, intent, address) {
+		return cause
+	}
 	launcher, verified := h.controlLauncher(task, intent).(verifiedControlLauncher)
 	if !verified {
 		return cause
@@ -1985,6 +2006,8 @@ func originalCommandAgrees(expected, observed []string, named bool, scalar, dige
 }
 
 func (h *Host) publishPending(ctx context.Context, req protocol.Request, task store.WorkTask, settled store.WorkIntent, now int64) error {
+	unlockPublication := h.lockPublication(settled.ID)
+	defer unlockPublication()
 	checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 	if inspErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)

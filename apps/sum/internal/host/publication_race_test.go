@@ -1,0 +1,285 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
+	"github.com/douglasjarquin/sum/apps/sum/internal/route"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+)
+
+func waitForPublicationCondition(t *testing.T, timeout time.Duration, condition func() bool, message string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal(message)
+}
+
+func receivePublicationResult(t *testing.T, results <-chan error, label string) error {
+	t.Helper()
+	select {
+	case err := <-results:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not finish", label)
+		return nil
+	}
+}
+
+type reservationRaceRoutes struct {
+	mu          sync.Mutex
+	state       string
+	claim       string
+	activeViews int
+	task        store.WorkTask
+	assignment  string
+	checkout    string
+	gate        <-chan struct{}
+	blocked     chan struct{}
+	blockOnce   sync.Once
+}
+
+func reservationRaceArg(args []string, name string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == name {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func (r *reservationRaceRoutes) receiptObject(state, claim string) json.RawMessage {
+	encoded, err := json.Marshal(map[string]string{
+		"reservation_id": "rsv-owned",
+		"task_id":        taskKey(r.task),
+		"assignment_id":  r.assignment,
+		"role":           "worker",
+		"template":       "",
+		"checkout":       r.checkout,
+		"state":          state,
+		"dispatch_claim": claim,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return encoded
+}
+
+func (r *reservationRaceRoutes) receiptList(state, claim string) route.Envelope {
+	var row map[string]string
+	if err := json.Unmarshal(r.receiptObject(state, claim), &row); err != nil {
+		panic(err)
+	}
+	encoded, err := json.Marshal([]map[string]string{row})
+	if err != nil {
+		panic(err)
+	}
+	return route.Envelope{Schema: route.InvocationSchema, State: "completed", Output: encoded}
+}
+
+func (r *reservationRaceRoutes) Invoke(ctx context.Context, _, _ string, _ time.Duration, args []string) (route.Envelope, error) {
+	if len(args) == 0 {
+		return route.Envelope{}, errors.New("missing route command")
+	}
+	switch args[0] {
+	case "reservations":
+		r.mu.Lock()
+		state := r.state
+		claim := r.claim
+		if state == admission.Active {
+			r.activeViews++
+		}
+		view := r.activeViews
+		r.mu.Unlock()
+		if state == admission.Active && view == 2 {
+			r.blockOnce.Do(func() { close(r.blocked) })
+			select {
+			case <-r.gate:
+			case <-ctx.Done():
+				return route.Envelope{}, ctx.Err()
+			}
+		}
+		return r.receiptList(state, claim), nil
+	case "reconcile":
+		claim := reservationRaceArg(args, "--expect-dispatch-id")
+		r.mu.Lock()
+		if r.state != admission.Reserved || claim == "" {
+			state := r.state
+			r.mu.Unlock()
+			return route.Envelope{Schema: route.InvocationSchema, State: "failed", Diagnostics: []string{fmt.Sprintf("unexpected reconcile in %s", state)}}, nil
+		}
+		r.claim = claim
+		r.state = admission.Uncertain
+		r.mu.Unlock()
+		return route.Envelope{Schema: route.InvocationSchema, State: "completed", Output: r.receiptObject(admission.Uncertain, claim)}, nil
+	case "commit":
+		r.mu.Lock()
+		if r.state != admission.Uncertain || r.claim == "" {
+			state := r.state
+			r.mu.Unlock()
+			return route.Envelope{Schema: route.InvocationSchema, State: "failed", Diagnostics: []string{fmt.Sprintf("unexpected commit in %s", state)}}, nil
+		}
+		r.state = admission.Active
+		claim := r.claim
+		r.mu.Unlock()
+		return route.Envelope{Schema: route.InvocationSchema, State: "completed", Output: r.receiptObject(admission.Active, claim)}, nil
+	default:
+		return route.Envelope{Schema: route.InvocationSchema, State: "failed", Diagnostics: []string{"unexpected route command " + args[0]}}, nil
+	}
+}
+
+func TestConcurrentReconcilePublicationDoesNotKillWinner(t *testing.T) {
+	fixture := newReadbackAuthorityFixture(t)
+	installLiveTerminalList(t, fixture.task, fixture.intent, "t1", "mock-host")
+
+	const publishers = 8
+	start := make(chan struct{})
+	results := make(chan error, publishers)
+	var wg sync.WaitGroup
+	for i := 0; i < publishers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := fixture.host.reconcileWorker(context.Background(), fixture.request, 1700000000000)
+			results <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		} else if strings.Contains(err.Error(), "verified containment") {
+			t.Fatalf("non-destructive publication conflict was reported as containment uncertainty: %v", err)
+		}
+	}
+	seen, err := fixture.host.store.InspectTask(context.Background(), "work", fixture.task.ID, 1700000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen.Writer == nil || !seen.Writer.Claimed || seen.Writer.Address != "t1" || seen.Writer.IntentID != fixture.intent.ID {
+		t.Fatalf("winning writer was not published exactly once: %+v", seen.Writer)
+	}
+	if len(seen.Intents) != 1 || seen.Intents[0].Outcome != "started" {
+		t.Fatalf("winning intent did not reach started outcome: %+v", seen.Intents)
+	}
+	if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+		t.Fatalf("losing publisher killed the winning terminal: terminal.kill count=%d successes=%d", got, successes)
+	}
+	if successes == 0 {
+		t.Fatal("no concurrent publisher succeeded")
+	}
+}
+
+func TestLaunchAndReconcilePublicationOverlapDoesNotKillWinner(t *testing.T) {
+	core, h, req, task := containedSocketLaunchFixture(t)
+	machine, err := localMachineIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := comparableCheckout(req.Cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	namespace := filepath.Join(filepath.Dir(req.Cwd), "coordination")
+	if err = os.Mkdir(namespace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	assignment := assignmentKey(task)
+	attempt := fmt.Sprintf(`{"assignment":%q,"role":"worker","checkout":%q,"namespace":%q,"host":%q}`, assignment, root, namespace, machine)
+	if _, err = h.store.SaveSelection(context.Background(), "work", task.ID, store.Selection{
+		Role: "worker", State: "completed", Harness: "grok", HelperState: "completed",
+		ReservationID: "rsv-owned", ReservationState: admission.Reserved, Coordination: namespace,
+		AdmissionAttempt: attempt, Text: "publication overlap selection",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := json.Marshal([]map[string]any{{
+		"address": "t3", "name": "sum-launch-overlap", "host": machine, "state": "live",
+		"labels": map[string]string{"sum_task": strconv.FormatInt(task.ID, 10), "sum_attempt": "1"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installHCListOutput(t, string(row))
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releasePublication := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releasePublication()
+	routes := &reservationRaceRoutes{
+		state: admission.Reserved, task: task, assignment: assignment, checkout: root,
+		gate: release, blocked: make(chan struct{}),
+	}
+	h.SetRoutes(routes)
+
+	launchResults := make(chan error, 1)
+	go func() {
+		_, err := h.launchWorker(context.Background(), req, 1700000000000)
+		launchResults <- err
+	}()
+	select {
+	case <-routes.blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("launch did not reach post-record publication")
+	}
+
+	reconcileResults := make(chan error, 1)
+	go func() {
+		_, err := h.reconcileWorker(context.Background(), req, 1700000000000)
+		reconcileResults <- err
+	}()
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		seen, inspectErr := h.store.InspectTask(context.Background(), "work", task.ID, 1700000000000)
+		if inspectErr == nil && seen.Writer != nil && seen.Writer.Claimed {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releasePublication()
+
+	launchErr := receivePublicationResult(t, launchResults, "overlapping launch")
+	reconcileErr := receivePublicationResult(t, reconcileResults, "overlapping reconcile")
+	if launchErr != nil && reconcileErr != nil {
+		t.Fatalf("both publication paths failed: launch=%v reconcile=%v", launchErr, reconcileErr)
+	}
+	for label, pathErr := range map[string]error{"launch": launchErr, "reconcile": reconcileErr} {
+		if pathErr != nil && strings.Contains(pathErr.Error(), "verified containment") {
+			t.Fatalf("%s publication conflict was reported as containment uncertainty: %v", label, pathErr)
+		}
+	}
+	seen, err := h.store.InspectTask(context.Background(), "work", task.ID, 1700000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen.Writer == nil || !seen.Writer.Claimed || seen.Writer.Address != "t3" {
+		t.Fatalf("overlapping publication did not publish the winning writer: %+v launch=%v reconcile=%v", seen.Writer, launchErr, reconcileErr)
+	}
+	if len(seen.Intents) != 1 || seen.Intents[0].Outcome != "started" {
+		t.Fatalf("overlapping publication left intent state %+v launch=%v reconcile=%v", seen.Intents, launchErr, reconcileErr)
+	}
+	if got := core.methodCount("terminal.kill"); got != 0 {
+		t.Fatalf("overlapping publication killed the winning terminal: terminal.kill count=%d launch=%v reconcile=%v", got, launchErr, reconcileErr)
+	}
+}
