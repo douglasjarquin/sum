@@ -3,11 +3,12 @@ package protocol
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
-const Version = 2
+const Version = 3
 
 type Skill struct {
 	Source  store.SkillSource `json:"source"`
@@ -68,6 +69,35 @@ type Request struct {
 	InspectedHarness    string   `json:"-"`
 	InspectedExecutable string   `json:"-"`
 	InspectedNoDaemon   bool     `json:"-"`
+
+	ConnectionSpec         *store.ConnectionSpec `json:"connection_spec,omitempty"`
+	GrantSpec              *store.GrantSpec      `json:"grant_spec,omitempty"`
+	ConnectionID           string                `json:"connection_id,omitempty"`
+	AccountEpoch           string                `json:"account_epoch,omitempty"`
+	GrantID                string                `json:"grant_id,omitempty"`
+	ActionID               string                `json:"action_id,omitempty"`
+	TargetScope            store.TargetScope     `json:"target_scope,omitempty"`
+	Input                  jsontext.Value        `json:"input,omitempty"`
+	IdempotencyKey         string                `json:"idempotency_key,omitempty"`
+	RunID                  int64                 `json:"run_id,omitempty"`
+	StepID                 int64                 `json:"step_id,omitempty"`
+	CapabilityToken        string                `json:"capability_token,omitempty"`
+	ActionCallID           string                `json:"action_call_id,omitempty"`
+	QuestionID             string                `json:"question_id,omitempty"`
+	ProviderRequestID      string                `json:"provider_request_id,omitempty"`
+	ProviderRequestVersion int64                 `json:"provider_request_version,omitempty"`
+	QuestionOperation      string                `json:"question_operation,omitempty"`
+	Choice                 string                `json:"choice,omitempty"`
+	SettledBy              string                `json:"settled_by,omitempty"`
+	ExpiresAt              int64                 `json:"expires_at,omitempty"`
+	OAuthConfig            *store.OAuthConfig    `json:"oauth_config,omitempty"`
+	ClientSecret           string                `json:"client_secret,omitempty"`
+	RelaySecret            string                `json:"relay_secret,omitempty"`
+	OAuthAttemptID         string                `json:"oauth_attempt_id,omitempty"`
+	OAuthState             string                `json:"oauth_state,omitempty"`
+	OAuthCode              string                `json:"oauth_code,omitempty"`
+	RelayTime              int64                 `json:"relay_time,omitempty"`
+	RelaySignature         string                `json:"relay_signature,omitempty"`
 }
 
 type Response struct {
@@ -93,4 +123,18 @@ type Response struct {
 	Attach           string              `json:"attach,omitempty"`
 	AttachSocket     string              `json:"attach_socket,omitempty"`
 	Advice           json.RawMessage     `json:"advice,omitempty"`
+
+	Connections       []store.Connection       `json:"connections,omitempty"`
+	Connection        *store.Connection        `json:"connection,omitempty"`
+	ConnectionGrants  []store.ConnectionGrant  `json:"connection_grants,omitempty"`
+	ConnectionGrant   *store.ConnectionGrant   `json:"connection_grant,omitempty"`
+	ActionIntent      *store.ActionIntent      `json:"action_intent,omitempty"`
+	ActionReceipt     jsontext.Value           `json:"action_receipt,omitempty"`
+	ProviderQuestions []store.ProviderQuestion `json:"provider_questions,omitempty"`
+	ProviderQuestion  *store.ProviderQuestion  `json:"provider_question,omitempty"`
+	AuthAttemptID     string                   `json:"auth_attempt_id,omitempty"`
+	AuthorizationURL  string                   `json:"authorization_url,omitempty"`
+	AuthExpiresAt     int64                    `json:"auth_expires_at,omitempty"`
+	CredentialState   string                   `json:"credential_state,omitempty"`
+	CapabilityToken   string                   `json:"capability_token,omitempty"`
 }

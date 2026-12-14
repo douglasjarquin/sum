@@ -48,6 +48,8 @@ type model struct {
 	results          []store.Result
 	skills           []store.SkillSource
 	projects         []store.Project
+	connections      []store.Connection
+	questions        []store.ProviderQuestion
 	board            *store.Board
 	task             *store.WorkTask
 	screen           string
@@ -200,6 +202,25 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.command == "list-skills" {
 			m.skills = msg.value.SkillSources
 		}
+		if msg.command == "list-connections" {
+			m.connections = append([]store.Connection{}, msg.value.Connections...)
+		}
+		if msg.command == "list-provider-questions" {
+			m.questions = append([]store.ProviderQuestion{}, msg.value.ProviderQuestions...)
+		}
+		if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
+			replaced := false
+			for index := range m.questions {
+				if m.questions[index].QuestionID == msg.value.ProviderQuestion.QuestionID {
+					m.questions[index] = *msg.value.ProviderQuestion
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				m.questions = append(m.questions, *msg.value.ProviderQuestion)
+			}
+		}
 		if msg.value.Skill != nil {
 			m.skill = msg.value.Skill
 		}
@@ -237,6 +258,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.attempts = msg.value.Snapshot.Attempts
 			m.decisions = msg.value.Snapshot.Decisions
 			m.memory = msg.value.Snapshot.Memory
+			m.connections = append([]store.Connection{}, msg.value.Snapshot.Connections...)
+			m.questions = append([]store.ProviderQuestion{}, msg.value.Snapshot.ProviderQuestions...)
 		}
 	case tea.KeyPressMsg:
 		if len(m.decisions) == 0 {
@@ -354,6 +377,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				req, ok := taskRequest(m.space, text, hex.EncodeToString(id[:]))
 				if !ok {
 					m.notice = taskUsage()
+					return m, nil
+				}
+				m.input.SetValue("")
+				m.busy = true
+				return m, m.request(req, false)
+			}
+			if len(parts) > 0 && (parts[0] == "/connections" || parts[0] == "/questions" || strings.HasPrefix(parts[0], "/connection-") || strings.HasPrefix(parts[0], "/question-")) {
+				req, ok := connectionRequest(text, hex.EncodeToString(id[:]))
+				req.Space = m.space
+				if !ok {
+					m.notice = connectionUsage()
 					return m, nil
 				}
 				m.input.SetValue("")
@@ -568,7 +602,7 @@ func (m model) View() tea.View {
 		return tea.NewView(b.String())
 	}
 	if m.help {
-		fmt.Fprintln(&b, taskUsage()+" · /projects · /skills · /view-open NAME")
+		fmt.Fprintln(&b, taskUsage()+" · "+connectionUsage()+" · /projects · /skills · /view-open NAME")
 	}
 	if m.board != nil {
 		fmt.Fprintln(&b, "Board")
@@ -644,6 +678,19 @@ func (m model) View() tea.View {
 					fmt.Fprintf(&b, "Assistant: %s\n", safeText(attempt.Text))
 				}
 			}
+		}
+	}
+	for _, connection := range m.connections {
+		fmt.Fprintf(&b, "Connection %s · %s · %s · %s\n", safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.AccountLabel))
+	}
+	for _, question := range m.questions {
+		fmt.Fprintf(&b, "Provider question %s · %s · %s · choices %s\n", safeText(question.QuestionID), safeText(question.State), safeText(question.ProviderAction), safeText(strings.Join(question.Choices, ",")))
+		fmt.Fprintf(&b, "Target %s\n", safeText(question.Target.String()))
+		if len(question.PriorCompletedStepReceipts) != 0 {
+			fmt.Fprintf(&b, "Prior completed steps %s\n", safeText(question.PriorCompletedStepReceipts.String()))
+		}
+		if question.ContinuationRef != "" {
+			fmt.Fprintf(&b, "Continuation %s\n", safeText(question.ContinuationRef))
 		}
 	}
 	for _, item := range m.memory {

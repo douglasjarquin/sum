@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
@@ -62,6 +64,9 @@ type Host struct {
 	launchAuthority       launchAuthorityVerifier
 	inflight              map[int64]struct{}
 	now                   func() time.Time
+	gateway               *connections.Gateway
+	oauth                 *auth.Manager
+	custody               *auth.FileCustody
 	screenPause           time.Duration
 	screenBudget          time.Duration
 	attachReadbackTimeout time.Duration
@@ -149,6 +154,19 @@ func Open(dir string) (*Host, error) {
 		database.Close()
 		return fail(err)
 	}
+	if err = database.RevalidateProviderQuestions(context.Background(), time.Now().UnixMilli()); err != nil {
+		database.Close()
+		return fail(err)
+	}
+	if err = database.RevalidateActionIntents(context.Background(), time.Now().UnixMilli()); err != nil {
+		database.Close()
+		return fail(err)
+	}
+	custody, err := auth.OpenFileCustody(filepath.Join(dir, "custody"))
+	if err != nil {
+		database.Close()
+		return fail(err)
+	}
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		database.Close()
@@ -160,7 +178,11 @@ func Open(dir string) (*Host, error) {
 		return fail(err)
 	}
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
-	host := &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel}
+	oauth := auth.NewManager(database, custody, nil, nil)
+	gateway := connections.NewGateway(database, custody, connections.DefaultAdapters(nil), nil)
+	host := &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel, custody: custody, oauth: oauth, gateway: gateway}
+	host.worker.Add(1)
+	go host.credentialRenewalLoop()
 	host.SetHelper(os.Getenv("SUM_HELPER_CHECKOUT"), os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"))
 	host.SetJudgmentGrants(os.Getenv("SUM_JUDGMENT_GRANTS"))
 	host.SetAccountEvidence(os.Getenv("SUM_ACCOUNT_EVIDENCE"))
@@ -370,6 +392,10 @@ func (h *Host) serveClient(conn net.Conn) {
 					taskResponse := h.handleTask(req)
 					taskResponse.EngineConfigured = response.EngineConfigured
 					response = taskResponse
+				} else if connectionCommand(req.Command) {
+					connectionResponse := h.handleConnectionCommand(req)
+					connectionResponse.EngineConfigured = response.EngineConfigured
+					response = connectionResponse
 				} else {
 					response.Error = "unknown command"
 				}
@@ -422,11 +448,15 @@ func (h *Host) Close() error {
 			h.workerCancel()
 		}
 		h.worker.Wait()
+		var oauthErr error
+		if h.oauth != nil {
+			oauthErr = h.oauth.Close()
+		}
 		interruptErr := h.store.MarkInterrupted(context.Background())
 		storeErr := h.store.Close()
 		lockErr := unix.Flock(int(h.lock.Fd()), unix.LOCK_UN)
 		closeErr := h.lock.Close()
-		h.closeErr = errors.Join(err, interruptErr, storeErr, lockErr, closeErr)
+		h.closeErr = errors.Join(err, oauthErr, interruptErr, storeErr, lockErr, closeErr)
 	})
 	return h.closeErr
 }

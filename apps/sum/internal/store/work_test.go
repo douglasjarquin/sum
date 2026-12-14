@@ -240,7 +240,7 @@ func TestApprovedVersion1DatabaseGainsWorkTables(t *testing.T) {
 	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 4 {
+	if version != 5 {
 		t.Fatalf("version %d", version)
 	}
 	var selections int

@@ -1,0 +1,267 @@
+package host
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+)
+
+func connectionCommand(command string) bool {
+	switch command {
+	case "register-connection", "list-connections", "inspect-connection", "connection-health", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "list-connection-grants", "start-connection-auth", "complete-connection-auth", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "list-provider-questions", "inspect-provider-question", "settle-provider-question":
+		return true
+	default:
+		return false
+	}
+}
+
+func connectionNow(h *Host) int64 {
+	if h != nil && h.now != nil {
+		return h.now().UnixMilli()
+	}
+	return time.Now().UnixMilli()
+}
+
+func scrubSensitive(message string, req protocol.Request) string {
+	for _, secret := range []string{req.ClientSecret, req.RelaySecret, req.OAuthCode} {
+		if secret != "" {
+			message = strings.ReplaceAll(message, secret, "[redacted]")
+		}
+	}
+	return message
+}
+
+func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
+	response := protocol.Response{Version: protocol.Version}
+	now := connectionNow(h)
+	ctx := h.requestContext()
+	var err error
+	switch req.Command {
+	case "register-connection":
+		if req.ConnectionSpec == nil {
+			err = errors.New("connection spec is required")
+			break
+		}
+		var connection store.Connection
+		connection, err = h.store.RegisterConnection(ctx, *req.ConnectionSpec, now)
+		if err == nil {
+			response.Connection = &connection
+		}
+	case "list-connections":
+		var connections []store.Connection
+		connections, err = h.store.ListConnections(ctx)
+		response.Connections = connections
+	case "inspect-connection":
+		var connection store.Connection
+		connection, err = h.store.InspectConnection(ctx, req.ConnectionID)
+		if err == nil {
+			response.Connection = &connection
+		}
+	case "connection-health":
+		err = h.connectionHealth(ctx, req.ConnectionID, &response)
+	case "pause-connection":
+		var connection store.Connection
+		connection, err = h.store.PauseConnection(ctx, req.ConnectionID, now)
+		if err == nil {
+			response.Connection = &connection
+		}
+	case "resume-connection":
+		var connection store.Connection
+		connection, err = h.store.ResumeConnection(ctx, req.ConnectionID, now)
+		if err == nil {
+			response.Connection = &connection
+		}
+	case "replace-connection-account", "reconnect-connection":
+		if req.ConnectionSpec == nil {
+			err = errors.New("replacement connection spec is required")
+			break
+		}
+		var prior store.Connection
+		prior, err = h.store.InspectConnection(ctx, req.ConnectionID)
+		if err != nil {
+			break
+		}
+		var connection store.Connection
+		connection, err = h.store.ReplaceConnectionAccount(ctx, req.ConnectionID, *req.ConnectionSpec, now)
+		if err == nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			cleanupErr := h.oauth.DiscardEpoch(cleanupCtx, req.ConnectionID, prior.AccountEpoch)
+			cancel()
+			if cleanupErr != nil {
+				err = errors.New("account replaced, but prior credential custody cleanup failed")
+			}
+			response.Connection = &connection
+		}
+	case "remove-connection":
+		var prior store.Connection
+		prior, err = h.store.InspectConnection(ctx, req.ConnectionID)
+		if err != nil {
+			break
+		}
+		var connection store.Connection
+		connection, err = h.store.RemoveConnection(ctx, req.ConnectionID, now)
+		if err == nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			cleanupErr := h.oauth.DiscardEpoch(cleanupCtx, req.ConnectionID, prior.AccountEpoch)
+			cancel()
+			if cleanupErr != nil {
+				err = errors.New("connection removed, but credential custody cleanup failed")
+			}
+			response.Connection = &connection
+		}
+	case "grant-connection":
+		if req.GrantSpec == nil {
+			err = errors.New("connection grant spec is required")
+			break
+		}
+		var grant store.ConnectionGrant
+		grant, err = h.store.GrantConnection(ctx, *req.GrantSpec, now)
+		if err == nil {
+			response.ConnectionGrant = &grant
+		}
+	case "revoke-connection-grant":
+		var grant store.ConnectionGrant
+		grant, err = h.store.RevokeConnectionGrant(ctx, req.GrantID, now)
+		if err == nil {
+			response.ConnectionGrant = &grant
+		}
+	case "list-connection-grants":
+		var grants []store.ConnectionGrant
+		grants, err = h.store.ListConnectionGrants(ctx, req.ConnectionID)
+		response.ConnectionGrants = grants
+	case "start-connection-auth":
+		if req.OAuthConfig == nil {
+			err = errors.New("oauth config is required")
+			break
+		}
+		authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		var started auth.StartResult
+		started, err = h.oauth.StartAuth(authCtx, auth.FlowInput{Config: *req.OAuthConfig, ClientSecret: req.ClientSecret, RelaySecret: req.RelaySecret})
+		cancel()
+		if err == nil {
+			response.AuthAttemptID = started.AttemptID
+			response.AuthorizationURL = started.AuthorizationURL
+			response.AuthExpiresAt = started.ExpiresAt
+		}
+	case "complete-connection-auth":
+		authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err = h.oauth.CompleteAuth(authCtx, auth.CallbackInput{ConnectionID: req.ConnectionID, AttemptID: req.OAuthAttemptID, State: req.OAuthState, Code: req.OAuthCode, RelayTime: req.RelayTime, RelaySignature: req.RelaySignature})
+		cancel()
+		if err == nil {
+			response.CredentialState = h.oauth.CredentialState(ctx, req.ConnectionID)
+		}
+	case "refresh-connection-auth":
+		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		var state string
+		state, err = h.oauth.Refresh(refreshCtx, req.ConnectionID)
+		cancel()
+		response.CredentialState = state
+	case "invoke-action":
+		invokeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		var result connections.InvokeResult
+		result, err = h.gateway.Invoke(invokeCtx, connections.InvokeInput{ConnectionID: req.ConnectionID, ActionID: req.ActionID, Input: req.Input, GrantID: req.GrantID, TaskID: req.TaskID, AttemptID: req.AttemptID, RunID: req.RunID, StepID: req.StepID, IdempotencyKey: req.IdempotencyKey, Capability: req.CapabilityToken})
+		cancel()
+		if result.Intent != nil {
+			response.ActionIntent = result.Intent
+		}
+		if len(result.Receipt) != 0 {
+			response.ActionReceipt = result.Receipt.Clone()
+		}
+		if result.Question != nil {
+			response.ProviderQuestion = result.Question
+		}
+	case "reconcile-action":
+		reconcileCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		var intent store.ActionIntent
+		intent, err = h.gateway.ReconcileAction(reconcileCtx, req.ActionCallID)
+		cancel()
+		if err == nil {
+			response.ActionIntent = &intent
+		}
+	case "issue-capability":
+		var token string
+		token, err = connections.IssueCapability(ctx, h.store, h.custody, connections.CapabilityInput{ConnectionID: req.ConnectionID, GrantID: req.GrantID, ActionID: req.ActionID, TargetScope: req.TargetScope, TaskID: req.TaskID, AttemptID: req.AttemptID, RunID: req.RunID, StepID: req.StepID, ExpiresAt: req.ExpiresAt}, time.UnixMilli(now))
+		if err == nil {
+			response.CapabilityToken = token
+		}
+	case "list-provider-questions":
+		var questions []store.ProviderQuestion
+		questions, err = h.store.ListProviderQuestions(ctx, req.ConnectionID)
+		response.ProviderQuestions = questions
+	case "inspect-provider-question":
+		var question store.ProviderQuestion
+		question, err = h.store.InspectProviderQuestion(ctx, req.QuestionID)
+		if err == nil {
+			response.ProviderQuestion = &question
+		}
+	case "settle-provider-question":
+		settledBy := req.SettledBy
+		if settledBy == "" {
+			settledBy = "local-user"
+		}
+		var question store.ProviderQuestion
+		question, err = h.store.SettleProviderQuestion(ctx, req.QuestionID, req.ProviderRequestID, req.ProviderRequestVersion, req.QuestionOperation, req.Choice, settledBy, req.RequestID, now)
+		if err == nil {
+			response.ProviderQuestion = &question
+		}
+	default:
+		err = errors.New("unknown connection command")
+	}
+	if err != nil {
+		response.Error = scrubSensitive(err.Error(), req)
+	}
+	return response
+}
+
+func (h *Host) connectionHealth(ctx context.Context, connectionID string, response *protocol.Response) error {
+	connection, err := h.store.InspectConnection(ctx, connectionID)
+	if err != nil {
+		return err
+	}
+	response.Connection = &connection
+	state := h.oauth.CredentialState(ctx, connectionID)
+	if _, err = h.store.LoadOAuthConfig(ctx, connectionID); err != nil {
+		response.CredentialState = state
+		return nil
+	}
+	if state == auth.StateExpired {
+		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		state, err = h.oauth.Refresh(refreshCtx, connectionID)
+		cancel()
+		if err != nil {
+			response.CredentialState = state
+			return err
+		}
+	}
+	response.CredentialState = state
+	if refreshed, inspectErr := h.store.InspectConnection(ctx, connectionID); inspectErr == nil {
+		response.Connection = &refreshed
+	}
+	return nil
+}
+
+func (h *Host) credentialRenewalLoop() {
+	defer h.worker.Done()
+	if h == nil || h.oauth == nil {
+		return
+	}
+	_ = h.oauth.RenewExpired(h.shutdownCtx)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.shutdownCtx.Done():
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(h.shutdownCtx, 30*time.Second)
+			_ = h.oauth.RenewExpired(ctx)
+			cancel()
+		}
+	}
+}

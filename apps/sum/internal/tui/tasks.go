@@ -291,7 +291,7 @@ func admitEvidence(value string) bool {
 
 func clearsBusy(command string) bool {
 	switch command {
-	case "board", "create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "inspect-task", "cancel-task", "interrupt-worker", "attach-worker", "launch-worker", "observe-worker", "send-worker", "read-worker", "reconcile-worker", "select-worker", "admit-worker", "judge-advice":
+	case "board", "create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "inspect-task", "cancel-task", "interrupt-worker", "attach-worker", "launch-worker", "observe-worker", "send-worker", "read-worker", "reconcile-worker", "select-worker", "admit-worker", "judge-advice", "list-connections", "pause-connection", "resume-connection", "list-provider-questions", "settle-provider-question":
 		return true
 	default:
 		return false
