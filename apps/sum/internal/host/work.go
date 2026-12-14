@@ -748,6 +748,16 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	if record.Kind == "started" {
 		unlockPublication := h.lockPublication(intent.ID)
 		defer unlockPublication()
+		lockedIntent, ownership, loadErr := h.lockedPublicationState(ctx, req, intent.ID, now)
+		if loadErr == nil {
+			switch classifyWriterPublication(ownership, lockedIntent, record.Address) {
+			case writerPublicationWinner:
+				return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+			case writerPublicationUncertain:
+				return store.WorkTask{}, writerOwnershipUncertainty()
+			}
+			intent = lockedIntent
+		}
 		scopeReq, scopeErr = frozenLaunchRequest(req, task.Selection)
 		if scopeErr != nil {
 			record.Kind = "ambiguous"
@@ -833,6 +843,9 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	recordCancel()
 	if recordErr != nil {
 		if record.Kind == "started" {
+			if errors.Is(recordErr, store.ErrUnresolvedLaunch) {
+				return store.WorkTask{}, h.withPublicationConflictContainment(ctx, task, intent, record.Address, recordErr)
+			}
 			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, recordErr)
 		}
 		return store.WorkTask{}, recordErr
@@ -1056,6 +1069,21 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 	if settled.Outcome == "matched-live" {
 		unlockPublication := h.lockPublication(settled.ID)
 		defer unlockPublication()
+		lockedSettled, ownership, loadErr := h.lockedPublicationState(ctx, req, settled.ID, now)
+		if loadErr != nil {
+			return task, fmt.Errorf("verified containment was unavailable: writer ownership is uncertain: %w", loadErr)
+		}
+		switch classifyWriterPublication(ownership, lockedSettled, lockedSettled.Address) {
+		case writerPublicationWinner:
+			return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+		case writerPublicationUncertain:
+			return task, writerOwnershipUncertainty()
+		}
+		if lockedSettled.Outcome != "matched-live" {
+			return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+		}
+		settled = lockedSettled
+		intent = lockedSettled
 		checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 		if inspErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
@@ -1109,6 +1137,9 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		if err = h.store.RecordLaunch(ctx, settled.ID, store.LaunchRecord{Kind: "started", Address: settled.Address, Host: observedHost, Workspace: observedWorkspace, Account: observedAccount, Pending: true}); err != nil {
+			if errors.Is(err, store.ErrUnresolvedLaunch) {
+				return task, h.withPublicationConflictContainment(ctx, task, settled, settled.Address, err)
+			}
 			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		if intent.ReservationID != "" {
@@ -1241,8 +1272,37 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func (h *Host) lockedPublicationState(ctx context.Context, req protocol.Request, intentID int64, now int64) (store.WorkIntent, store.WriterOwnership, error) {
+	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+	if err != nil {
+		return store.WorkIntent{}, store.WriterOwnership{}, err
+	}
+	var intent store.WorkIntent
+	for _, item := range task.Intents {
+		if item.ID == intentID {
+			intent = item
+			break
+		}
+	}
+	if intent.ID != intentID {
+		return store.WorkIntent{}, store.WriterOwnership{}, errors.New("launch intent is no longer present")
+	}
+	ownershipCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	ownership, err := h.store.WriterOwnership(ownershipCtx, intentID)
+	cancel()
+	if err != nil {
+		return store.WorkIntent{}, store.WriterOwnership{}, err
+	}
+	return intent, ownership, nil
+}
+
+func writerOwnershipUncertainty() error {
+	return errors.New("verified containment was unavailable: writer ownership is uncertain")
+}
+
 func alreadyPublishedWriter(ownership store.WriterOwnership, intent store.WorkIntent, address string) bool {
-	return ownership.State == "started" && ownership.Outcome == "started" && ownership.WriterPresent && ownership.WriterClaimed && ownership.WriterIntentID == intent.ID && ownership.WriterAddress == address
+	return ownership.State == "started" && ownership.Outcome == "started" && ownership.WriterPresent && ownership.WriterClaimed && ownership.WriterIntentID == intent.ID &&
+		address != "" && ownership.Address != "" && ownership.WriterAddress != "" && ownership.Address == ownership.WriterAddress && ownership.WriterAddress == address
 }
 
 type writerPublication int
@@ -1299,6 +1359,9 @@ func (h *Host) withStartedContainment(ctx context.Context, task store.WorkTask, 
 	}
 	if attempted {
 		return errors.Join(cause, fmt.Errorf("verified containment failed: %w", err))
+	}
+	if errors.Is(err, errVerifiedContainmentUnavailable) {
+		return errors.Join(cause, err)
 	}
 	return errors.Join(cause, fmt.Errorf("verified containment was unavailable: %w", err))
 }
@@ -2036,6 +2099,20 @@ func originalCommandAgrees(expected, observed []string, named bool, scalar, dige
 func (h *Host) publishPending(ctx context.Context, req protocol.Request, task store.WorkTask, settled store.WorkIntent, now int64) error {
 	unlockPublication := h.lockPublication(settled.ID)
 	defer unlockPublication()
+	lockedSettled, ownership, loadErr := h.lockedPublicationState(ctx, req, settled.ID, now)
+	if loadErr != nil {
+		return fmt.Errorf("verified containment was unavailable: writer ownership is uncertain: %w", loadErr)
+	}
+	switch classifyWriterPublication(ownership, lockedSettled, lockedSettled.Address) {
+	case writerPublicationWinner:
+		return nil
+	case writerPublicationUncertain:
+		return writerOwnershipUncertainty()
+	}
+	if (lockedSettled.Outcome != "pending" && lockedSettled.Outcome != "pending-live") || lockedSettled.Address == "" {
+		return nil
+	}
+	settled = lockedSettled
 	checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 	if inspErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)

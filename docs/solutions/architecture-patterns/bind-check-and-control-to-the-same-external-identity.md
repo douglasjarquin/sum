@@ -1,7 +1,7 @@
 ---
 title: Bind validation and control to the same external identity
 date: 2026-12-11
-last_updated: 2026-12-12
+last_updated: 2026-12-14
 category: architecture-patterns
 module: sum-host
 problem_type: security_issue
@@ -81,14 +81,23 @@ Inspection failures in pending publication and both started-live recovery paths,
 Containment receives a cancellation-independent bounded context, so host shutdown can cancel admission evidence without making the already started worker impossible to clean up.
 Round-4 regression coverage includes record commit failure, post-record cancellation, host-close cancellation, inspection errors across publication and recovery, a live `terminal.kill` result, kill failure, and wrong-name or wrong-label no-kill boundaries.
 
-Issue #432 round 5 made publication ownership part of the containment decision, and round 6 narrowed that decision to the only branch where it is valid.
+Issue #432 round 5 made publication ownership part of the containment decision, round 6 narrowed that decision to the branches where it is valid, and round 7 completed the locked ownership reload.
 Post-record validation, publication, and started-worker containment are serialized per launch intent across initial launch, matched-live recovery, and pending publication, so overlapping host clients cannot interleave competing publish and cleanup steps.
-Only the direct `PublishWriter` failure branch consults the current intent and writer rows before containment.
-When those rows prove that the same intent and terminal address are already claimed as the started writer, that branch returns the original non-destructive publication-conflict error without invoking `terminal.kill`.
-A failed ownership lookup or an inconsistent claimed ownership row is explicit containment uncertainty and is not treated as permission either to skip silently or to kill a possible winner.
-Inspection, readback, authority, grant, custody, and reservation failures are validation containment rather than publication-conflict containment, so they still enter verified containment for the bound worker even after that worker has been published.
-Regression coverage overlaps launch with reconcile, runs eight concurrent reconcile publishers against the same intent, and proves zero kill calls for confirmed publication races.
+Each locked publication path reloads the current intent row and writer ownership row before acting on a pre-lock snapshot.
+Exact winner proof requires the same intent, started state and outcome, a claimed writer row, a non-empty attempted address, a non-empty intent-row address, and a non-empty writer-row address, with all three addresses identical.
+When ownership meets that exact proof, the already-published path returns without `RecordLaunch` or `terminal.kill`, and a publication-conflict path returns the original non-destructive error.
+Publication-conflict ownership checks apply to direct `PublishWriter` failures and unresolved `RecordLaunch` conflicts; inspection, readback, authority, grant, custody, reservation, and post-publication validation failures remain validation containment and still enter verified containment for the bound worker.
+A failed ownership lookup or inconsistent claimed ownership, including empty or divergent intent-row and writer-row addresses, is explicit containment uncertainty and is not treated as permission either to skip silently or to kill a possible winner.
+An empty containment address or empty generated intent name is also explicit unavailable containment rather than a clean no-op.
+Regression coverage overlaps launch with reconcile, runs eight concurrent reconcile publishers against the same intent, and coordinates two matched-live reconcilers so the loser enters the publication lock only after the winner is published.
+Those races prove zero kill calls for confirmed publication winners.
+Boundary coverage proves that divergent intent-row and writer-row addresses and missing containment identity report uncertainty without a kill.
 It also publishes a writer first, then revokes its grant or corrupts its readback evidence and proves that reconciliation performs exactly one verified kill.
+
+Round 7 also closed the downstream launch-validation gap for verified hyphen-leading template names.
+A verified template-shaped argv is classified before the generic fixed-argv hyphen rejection, but only when the verified harness matches, verified command evidence is present, and the argv names the selected template in the bounded template shape.
+Unverified hyphen-leading fixed argv remains refused.
+The CLI command construction keeps an explicit end-of-options marker before positional argv, and the verified socket launch passes the same argv array directly to `terminal.run`.
 
 Round 6 also made pre-kill state certainty explicit.
 A proven finished terminal with matching durable identity remains a clean no-op, and a live matching terminal is killed and verified finished.
@@ -114,12 +123,13 @@ Performing the readback and control operation through the same verified connecti
 - Validate the object's durable identity immediately before the operation, and execute the operation through that same verified binding.
 - When two backends can reuse the same identifier, regression coverage needs both backends live with that identifier and must prove that the wrong one receives no mutation.
 - Extend the verified control wrapper when adding another HC control operation; do not add a bare-address CLI path beside it.
-- Build command-line invocations with every option before an explicit end-of-options marker when a positional value may legitimately begin with a hyphen.
+- Build command-line invocations with every option before an explicit end-of-options marker when a positional value may legitimately begin with a hyphen, and classify a verified template-shaped argv before applying generic fixed-argv option rejection.
 - Apply the security invariant to exceptional and recovery branches as well as the happy path; a branch audit is part of the fix, not follow-up polish.
 - Bound server-side waits on external evidence even when the caller usually supplies cancellation, especially while a mutex or recovery lifecycle depends on them.
 - Keep the verified connection alive through the operation when context cancellation is also the connection-close mechanism.
-- Cleanup after a rejected start must revalidate durable identity immediately before killing; when identity cannot be proven, fail closed and do not kill.
-- Durable identity proves which external object is present, not whether that object has since been adopted; only a direct publication-conflict failure may use current ownership to skip destructive cleanup, while revocation and validation failures must still enter verified containment for the claimed writer.
+- Cleanup after a rejected start must revalidate durable identity immediately before killing; when identity cannot be proven, fail closed, do not kill, and report containment as unavailable rather than clean.
+- Durable identity proves which external object is present, not whether that object has since been adopted; ownership may skip destructive cleanup only inside the serialized publication boundary and only after exact current evidence proves the same intent and address own the claimed writer.
+- Require the intent-row address and writer-row address to be non-empty and identical before treating ownership as a proven winner; divergent or missing address evidence is uncertainty, never winner proof.
 - Treat uncertain ownership as uncertainty rather than as proof either that cleanup is unnecessary or that killing is safe.
 - When terminal state evidence is missing or outside the recognized live/finished vocabulary, preserve the original failure and surface containment failure without killing; do not confuse that case with either a proven-finished no-op or an identity mismatch.
 - Treat a destructive or mutating control operation as unproven until its returned object or independent readback proves the required final state, not merely until the RPC transport succeeds.

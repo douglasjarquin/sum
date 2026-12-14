@@ -1335,6 +1335,13 @@ func validateLaunch(spec LaunchSpec) error {
 	default:
 		return fmt.Errorf("%w: parentage must outlive a short-lived launcher", ErrLaunchRefused)
 	}
+	templateArgv := len(spec.Argv) > 0 && len(spec.Argv) <= 2 && spec.Argv[0] == spec.Profile
+	if spec.TemplateVerified && templateArgv {
+		if spec.VerifiedHarness == "" || spec.VerifiedHarness != spec.Harness || spec.VerifiedCommand == "" {
+			return fmt.Errorf("%w: argv must name the harness or its verified template", ErrLaunchRefused)
+		}
+		return nil
+	}
 	token, err := commandToken(spec.Argv)
 	if err != nil {
 		return err
@@ -1345,13 +1352,7 @@ func validateLaunch(spec LaunchSpec) error {
 		}
 		return nil
 	}
-	if spec.TemplateVerified {
-		if spec.VerifiedHarness == "" || spec.VerifiedHarness != spec.Harness || spec.VerifiedCommand == "" {
-			return fmt.Errorf("%w: argv must name the harness or its verified template", ErrLaunchRefused)
-		}
-		return nil
-	}
-	if len(spec.Argv) > 0 && len(spec.Argv) <= 2 && spec.Argv[0] == spec.Profile && templateMatches(spec) {
+	if templateArgv && templateMatches(spec) {
 		return nil
 	}
 	return fmt.Errorf("%w: argv must name the harness or its verified template", ErrLaunchRefused)

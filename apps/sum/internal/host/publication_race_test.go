@@ -30,6 +30,16 @@ func waitForPublicationCondition(t *testing.T, timeout time.Duration, condition 
 	t.Fatal(message)
 }
 
+func publicationLockRefs(h *Host, id int64) int {
+	h.publicationMu.Lock()
+	defer h.publicationMu.Unlock()
+	lock := h.publications[id]
+	if lock == nil {
+		return 0
+	}
+	return lock.refs
+}
+
 func receivePublicationResult(t *testing.T, results <-chan error, label string) error {
 	t.Helper()
 	select {
@@ -187,6 +197,55 @@ func TestConcurrentReconcilePublicationDoesNotKillWinner(t *testing.T) {
 	}
 	if successes == 0 {
 		t.Fatal("no concurrent publisher succeeded")
+	}
+}
+
+func TestConcurrentMatchedLiveRecoveryDoesNotKillWinner(t *testing.T) {
+	fixture := newReadbackAuthorityFixtureWithoutStart(t)
+	hostDBExec(t, fixture.host, `UPDATE work_intents SET outcome='list-empty' WHERE id=?`, fixture.intent.ID)
+	installLiveTerminalList(t, fixture.task, fixture.intent, "t1", "mock-host")
+
+	gate := make(chan struct{})
+	fixture.core.mu.Lock()
+	fixture.core.delayGet = gate
+	fixture.core.mu.Unlock()
+
+	firstResults := make(chan error, 1)
+	go func() {
+		_, err := fixture.host.reconcileWorker(context.Background(), fixture.request, 1700000000000)
+		firstResults <- err
+	}()
+	waitForPublicationCondition(t, 2*time.Second, func() bool {
+		return fixture.core.methodCount("terminal.get") == 1
+	}, "first matched-live reconciler did not reach locked terminal readback")
+
+	secondResults := make(chan error, 1)
+	go func() {
+		_, err := fixture.host.reconcileWorker(context.Background(), fixture.request, 1700000000000)
+		secondResults <- err
+	}()
+	waitForPublicationCondition(t, 2*time.Second, func() bool {
+		return publicationLockRefs(fixture.host, fixture.intent.ID) == 2
+	}, "second matched-live reconciler did not contend for the publication lock")
+	close(gate)
+
+	firstErr := receivePublicationResult(t, firstResults, "first matched-live reconciler")
+	secondErr := receivePublicationResult(t, secondResults, "second matched-live reconciler")
+	if firstErr != nil || secondErr != nil {
+		t.Fatalf("matched-live recovery errors: first=%v second=%v terminal.kill count=%d", firstErr, secondErr, fixture.core.methodCount("terminal.kill"))
+	}
+	seen, err := fixture.host.store.InspectTask(context.Background(), "work", fixture.task.ID, 1700000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen.Writer == nil || !seen.Writer.Claimed || seen.Writer.Address != "t1" || seen.Writer.IntentID != fixture.intent.ID {
+		t.Fatalf("matched-live recovery did not keep the winning writer published: %+v", seen.Writer)
+	}
+	if len(seen.Intents) != 1 || seen.Intents[0].State != "started" || seen.Intents[0].Outcome != "started" || seen.Intents[0].Address != "t1" {
+		t.Fatalf("matched-live recovery intent state: %+v", seen.Intents)
+	}
+	if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+		t.Fatalf("matched-live loser killed the published winner: terminal.kill count=%d", got)
 	}
 }
 
@@ -382,6 +441,52 @@ func TestPublicationConflictOwnershipBoundaries(t *testing.T) {
 		}
 		if got := fixture.core.methodCount("terminal.kill"); got != 0 {
 			t.Fatalf("unclaimed started ownership was killed: terminal.kill count=%d", got)
+		}
+	})
+
+	t.Run("divergent intent and writer addresses are uncertain", func(t *testing.T) {
+		fixture := newReadbackAuthorityFixture(t)
+		seen, err := publishReadbackAuthority(t, fixture)
+		if err != nil {
+			t.Fatalf("initial publication failed: %v", err)
+		}
+		if seen.Writer == nil || !seen.Writer.Claimed {
+			t.Fatalf("writer was not published: %+v", seen.Writer)
+		}
+		hostDBExec(t, fixture.host, `UPDATE work_intents SET hc_address='t-divergent' WHERE id=?`, fixture.intent.ID)
+		cause := errors.New("publication conflict")
+		err = fixture.host.withPublicationConflictContainment(context.Background(), fixture.task, fixture.intent, "t1", cause)
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) || !strings.Contains(err.Error(), "verified containment was unavailable") {
+			t.Fatalf("divergent intent/writer ownership was not explicit uncertainty: %v", err)
+		}
+		if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+			t.Fatalf("divergent ownership was killed: terminal.kill count=%d", got)
+		}
+	})
+
+	t.Run("empty containment address is explicit uncertainty", func(t *testing.T) {
+		fixture := newReadbackAuthorityFixture(t)
+		cause := errors.New("started worker rejected")
+		err := fixture.host.withStartedContainment(context.Background(), fixture.task, fixture.intent, "", cause)
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) || !strings.Contains(err.Error(), "verified containment was unavailable") {
+			t.Fatalf("empty containment address error: %v", err)
+		}
+		if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+			t.Fatalf("empty containment address was killed: terminal.kill count=%d", got)
+		}
+	})
+
+	t.Run("empty generated intent name is explicit uncertainty", func(t *testing.T) {
+		fixture := newReadbackAuthorityFixture(t)
+		intent := fixture.intent
+		intent.Name = ""
+		cause := errors.New("started worker rejected")
+		err := fixture.host.withStartedContainment(context.Background(), fixture.task, intent, "t1", cause)
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) || !strings.Contains(err.Error(), "verified containment was unavailable") {
+			t.Fatalf("empty generated intent name error: %v", err)
+		}
+		if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+			t.Fatalf("empty generated intent name was killed: terminal.kill count=%d", got)
 		}
 	})
 

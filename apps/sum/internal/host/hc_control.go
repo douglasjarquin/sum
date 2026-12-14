@@ -10,6 +10,8 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
+var errVerifiedContainmentUnavailable = errors.New("verified containment was unavailable")
+
 type verifiedControlLauncher struct {
 	host   *Host
 	real   realLauncher
@@ -84,7 +86,7 @@ func (l verifiedControlLauncher) target(ctx context.Context, address string) (*h
 
 func (l verifiedControlLauncher) killIfBound(ctx context.Context, address string) (bool, error) {
 	if address == "" || l.intent.Name == "" {
-		return false, nil
+		return false, fmt.Errorf("%w: containment identity is missing", errVerifiedContainmentUnavailable)
 	}
 	opCtx, cancel := l.host.boundedVerifiedControl(ctx)
 	defer cancel()

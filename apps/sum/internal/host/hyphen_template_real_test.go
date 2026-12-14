@@ -3,12 +3,15 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
 func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.T) {
@@ -117,6 +120,57 @@ func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.
 			if len(bindReq.InspectedArgv) == 0 || bindReq.InspectedArgv[0] == "" || bindReq.InspectedHarness != "grok" {
 				t.Fatalf("verified private command for %q: argv=%v harness=%q", name, bindReq.InspectedArgv, bindReq.InspectedHarness)
 			}
+			coreDir, err := os.MkdirTemp(dir, "core-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			core := startSocketHCCore(t, coreDir)
+			configureSocketCore(core, "hyphen-core", "t1")
+			t.Setenv("HC_SOCKET", core.socket)
+			spec := store.LaunchSpec{Profile: name, Harness: selected.Selection.Harness, Argv: []string{name}, Parentage: "no_parent", Cwd: checkout, OriginalCoreID: "hyphen-core", OriginalCoreGeneration: 1, TemplateVerified: true, VerifiedHarness: bindReq.InspectedHarness, VerifiedCommand: bindReq.InspectedExecutable, CommandIdentity: store.CommandDigest(bindReq.InspectedArgv)}
+			intent, err := h.store.BeginLaunch(ctx, "work", task.ID, spec)
+			if err != nil {
+				t.Fatalf("store launch validation for verified template %q: %v", name, err)
+			}
+			args, err := hcclient.Command(spec, intent.Name, task.ID, intent.Ordinal)
+			if err != nil {
+				t.Fatalf("HC launch argv for verified template %q: %v", name, err)
+			}
+			separator := -1
+			for i, arg := range args {
+				if arg == "--" {
+					separator = i
+					break
+				}
+			}
+			if separator < 0 || separator+1 >= len(args) || args[separator+1] != name {
+				t.Fatalf("HC launch argv did not separate positional template %q: %v", name, args)
+			}
+			record, err := (realLauncher{}).boundLaunch(ctx, spec, intent, task.ID)
+			if err != nil {
+				t.Fatalf("terminal.run launch for verified template %q: %v", name, err)
+			}
+			if record.Kind != "started" || record.Address != "t1" {
+				t.Fatalf("terminal.run launch record for %q: %+v", name, record)
+			}
+			runParams := core.methodParam("terminal.run")
+			runArgv, _ := runParams["argv"].([]any)
+			if len(runArgv) != 1 || runArgv[0] != name {
+				t.Fatalf("terminal.run argv for %q: %+v", name, runParams["argv"])
+			}
 		})
+	}
+
+	unverifiedTask, err := h.store.CreateTask(context.Background(), "work", "create-unverified-hyphen", "Unverified hyphen argv", "on-request", 1700000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unverifiedTask, err = h.store.StartTask(context.Background(), "work", unverifiedTask.ID, 1700000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.store.BeginLaunch(context.Background(), "work", unverifiedTask.ID, store.LaunchSpec{Profile: "manual", Harness: "grok", Argv: []string{"-build"}, Parentage: "no_parent", Cwd: checkout})
+	if !errors.Is(err, store.ErrLaunchRefused) {
+		t.Fatalf("unverified hyphen-leading fixed argv was accepted: %v", err)
 	}
 }
