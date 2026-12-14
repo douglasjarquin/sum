@@ -115,4 +115,4 @@ CREATE TABLE oauth_configs (
  has_relay_secret INTEGER NOT NULL DEFAULT 0,
  updated_at INTEGER NOT NULL
 );
-PRAGMA user_version=5;`
+PRAGMA user_version=6;`

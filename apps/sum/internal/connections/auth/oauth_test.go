@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -497,6 +499,155 @@ func TestOAuthRefreshDoesNotWriteAfterConnectionRemoval(t *testing.T) {
 	record, getErr := fixture.custody.Get(t.Context(), key)
 	if getErr != nil || record.Credential.AccessToken != "access-token-one" {
 		t.Fatalf("removed connection credential was overwritten: %+v %v", record, getErr)
+	}
+}
+
+func TestPauseDuringCompleteAuthPreservesExistingEpochCredential(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, state := start(t, fixture, "loopback", "")
+	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
+	if err := fixture.custody.Put(t.Context(), key, Credential{AccessToken: "prior-access-token", RefreshToken: "prior-refresh-token", TokenType: "Bearer", ExpiresAt: fixture.clock.Now().Add(time.Hour).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	started, state = start(t, fixture, "loopback", "")
+	fixture.tokenHook.Store(func() {
+		if _, err := fixture.store.PauseConnection(context.Background(), fixture.connection.ConnectionID, 2000); err != nil {
+			t.Errorf("pause connection during completion: %v", err)
+		}
+	})
+	err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	if err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("paused completion error: %v", err)
+	}
+	connection, inspectErr := fixture.store.InspectConnection(t.Context(), fixture.connection.ConnectionID)
+	if inspectErr != nil || connection.Status != store.ConnectionPaused || connection.AccountEpoch != fixture.connection.AccountEpoch {
+		t.Fatalf("paused completion changed connection lifecycle: %+v %v", connection, inspectErr)
+	}
+	record, getErr := fixture.custody.Get(t.Context(), key)
+	if getErr != nil || record.Credential.AccessToken != "prior-access-token" || record.Credential.RefreshToken != "prior-refresh-token" {
+		t.Fatalf("paused completion destroyed the live epoch credential: %+v %v", record, getErr)
+	}
+	if _, err = fixture.store.ResumeConnection(t.Context(), fixture.connection.ConnectionID, 3000); err != nil {
+		t.Fatalf("resume after paused completion: %v", err)
+	}
+	if got := fixture.manager.CredentialState(t.Context(), fixture.connection.ConnectionID); got != StateReady {
+		t.Fatalf("resumed connection credential state: %s", got)
+	}
+}
+
+func TestPauseDuringRefreshPreservesLiveEpochCredential(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, state := start(t, fixture, "loopback", "")
+	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
+	prior := Credential{AccessToken: "prior-access-token", RefreshToken: "refresh-token-one", TokenType: "Bearer", ExpiresAt: fixture.clock.Now().Add(-time.Second).UnixMilli()}
+	if err := fixture.custody.Put(t.Context(), key, prior); err != nil {
+		t.Fatal(err)
+	}
+	fixture.tokenHook.Store(func() {
+		if _, err := fixture.store.PauseConnection(context.Background(), fixture.connection.ConnectionID, 2000); err != nil {
+			t.Errorf("pause connection during refresh: %v", err)
+		}
+	})
+	refreshState, err := fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
+	if err == nil || refreshState != StateUnavailable || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("paused refresh state=%s err=%v", refreshState, err)
+	}
+	connection, inspectErr := fixture.store.InspectConnection(t.Context(), fixture.connection.ConnectionID)
+	if inspectErr != nil || connection.Status != store.ConnectionPaused || connection.AccountEpoch != fixture.connection.AccountEpoch {
+		t.Fatalf("paused refresh changed connection lifecycle: %+v %v", connection, inspectErr)
+	}
+	record, getErr := fixture.custody.Get(t.Context(), key)
+	if getErr != nil || record.Credential.AccessToken != prior.AccessToken || record.Credential.RefreshToken != prior.RefreshToken {
+		t.Fatalf("paused refresh destroyed the live epoch credential: %+v %v", record, getErr)
+	}
+	if _, err = fixture.store.ResumeConnection(t.Context(), fixture.connection.ConnectionID, 3000); err != nil {
+		t.Fatalf("resume after paused refresh: %v", err)
+	}
+	fixture.tokenHook.Store(func() {})
+	refreshState, err = fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
+	if err != nil || refreshState != StateReady {
+		t.Fatalf("resumed connection could not refresh with the preserved credential: %s %v", refreshState, err)
+	}
+	record, getErr = fixture.custody.Get(t.Context(), key)
+	if getErr != nil || record.Credential.AccessToken != "access-token-two" || record.Credential.RefreshToken != prior.RefreshToken {
+		t.Fatalf("resumed refresh credential: %+v %v", record, getErr)
+	}
+}
+
+func TestOAuthTransientActivationFailureRestoresPriorCredential(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, state := start(t, fixture, "loopback", "")
+	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
+	prior := Credential{AccessToken: "prior-access-token", RefreshToken: "refresh-token-one", TokenType: "Bearer", ExpiresAt: fixture.clock.Now().Add(-time.Second).UnixMilli()}
+	if err := fixture.custody.Put(t.Context(), key, prior); err != nil {
+		t.Fatal(err)
+	}
+	databasePath := filepath.Join(filepath.Dir(fixture.custody.dir), "state.sqlite")
+	blocker, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	blocker.SetMaxOpenConns(1)
+	writeTx, err := blocker.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = writeTx.ExecContext(t.Context(), `UPDATE connections SET updated_at=updated_at WHERE connection_id=?`, fixture.connection.ConnectionID); err != nil {
+		writeTx.Rollback()
+		t.Fatal(err)
+	}
+	refreshState, refreshErr := fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
+	if rollbackErr := writeTx.Rollback(); rollbackErr != nil {
+		t.Fatal(rollbackErr)
+	}
+	if refreshErr == nil || refreshState != StateUnavailable {
+		t.Fatalf("transient activation failure state=%s err=%v", refreshState, refreshErr)
+	}
+	record, getErr := fixture.custody.Get(t.Context(), key)
+	if getErr != nil || record.Credential.AccessToken != prior.AccessToken || record.Credential.RefreshToken != prior.RefreshToken || record.Credential.ExpiresAt != prior.ExpiresAt {
+		t.Fatalf("transient activation failure did not restore the prior credential: %+v %v", record, getErr)
+	}
+	refreshState, refreshErr = fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
+	if refreshErr != nil || refreshState != StateReady {
+		t.Fatalf("activation did not recover after the transient failure: %s %v", refreshState, refreshErr)
+	}
+}
+
+func TestOAuthCompletionRejectsNestedIdentityDecoy(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	fixture.identity.Store(`{"sub":"different-account","profile":{"id":"acct","email":"acct","user_id":"acct","login":"acct"}}`)
+	started, state := start(t, fixture, "loopback", "")
+	err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("nested identity decoy completed: %v", err)
+	}
+	if got := fixture.manager.CredentialState(t.Context(), fixture.connection.ConnectionID); got != StateUnavailable {
+		t.Fatalf("nested identity decoy stored a credential: %s", got)
+	}
+}
+
+func TestAccountIdentityValuesUseProviderCanonicalFields(t *testing.T) {
+	google := map[string]any{"sub": "google-sub", "email": "google@example.test", "nested": map[string]any{"id": "decoy"}}
+	if got := accountIdentityValues("google", google); !slices.Equal(got, []string{"google-sub", "google@example.test"}) {
+		t.Fatalf("google canonical identities: %v", got)
+	}
+	github := map[string]any{"id": float64(42), "login": "octocat", "nested": map[string]any{"sub": "decoy"}}
+	if got := accountIdentityValues("github", github); !slices.Equal(got, []string{"42", "octocat"}) {
+		t.Fatalf("github canonical identities: %v", got)
+	}
+	notion := map[string]any{"id": "bot-user", "bot": map[string]any{"owner": map[string]any{"user": map[string]any{"id": "owner-user"}}}, "workspace_id": "workspace", "nested": map[string]any{"login": "decoy"}}
+	if got := accountIdentityValues("notion", notion); !slices.Equal(got, []string{"bot-user", "owner-user", "workspace"}) {
+		t.Fatalf("notion canonical identities: %v", got)
 	}
 }
 

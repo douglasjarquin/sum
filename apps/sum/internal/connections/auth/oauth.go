@@ -481,33 +481,40 @@ func identityText(value any) string {
 	return ""
 }
 
-func collectIdentityValues(value any, key string, depth int, values *[]string) {
-	if depth > 5 {
-		return
-	}
-	switch typed := value.(type) {
-	case map[string]any:
-		for name, item := range typed {
-			if name == key {
-				if text := identityText(item); text != "" {
-					*values = append(*values, text)
-				}
+func identityPathValues(document any, paths ...string) []string {
+	values := make([]string, 0)
+	for _, path := range paths {
+		current := document
+		for _, part := range strings.Split(path, ".") {
+			object, ok := current.(map[string]any)
+			if !ok {
+				current = nil
+				break
 			}
-			collectIdentityValues(item, key, depth+1, values)
+			current = object[part]
 		}
-	case []any:
-		for _, item := range typed {
-			collectIdentityValues(item, key, depth+1, values)
+		if text := identityText(current); text != "" {
+			values = append(values, text)
 		}
+	}
+	return values
+}
+
+func accountIdentityValues(provider string, document any) []string {
+	switch provider {
+	case "google":
+		return identityPathValues(document, "sub", "email")
+	case "github":
+		return identityPathValues(document, "id", "login")
+	case "notion":
+		return identityPathValues(document, "id", "bot.owner.user.id", "workspace_id")
+	default:
+		return nil
 	}
 }
 
-func identityValues(document any, keys ...string) []string {
-	values := make([]string, 0)
-	for _, key := range keys {
-		collectIdentityValues(document, key, 0, &values)
-	}
-	return values
+func notionWorkspaceIdentityValues(document any) []string {
+	return identityPathValues(document, "workspace_id", "bot.workspace_id")
 }
 
 func identityMatch(values []string, want string) bool {
@@ -549,15 +556,15 @@ func (m *Manager) verifyIdentity(ctx context.Context, connection store.Connectio
 	if err = json.Unmarshal(body, &document); err != nil {
 		return errors.New("oauth identity verification response was not valid JSON")
 	}
-	accountValues := identityValues(document, "sub", "id", "user_id", "account_id", "login", "bot_id", "email")
-	if token.BotID != "" {
+	accountValues := accountIdentityValues(connection.Provider, document)
+	if connection.Provider == "notion" && token.BotID != "" {
 		accountValues = append(accountValues, token.BotID)
 	}
 	if !identityMatch(accountValues, connection.AccountID) {
 		return errors.New("oauth identity verification failed: browser account does not match the connection account")
 	}
 	if connection.Provider == "notion" && connection.WorkspaceID != "" {
-		workspaceValues := identityValues(document, "workspace_id")
+		workspaceValues := notionWorkspaceIdentityValues(document)
 		if token.WorkspaceID != "" {
 			workspaceValues = append(workspaceValues, token.WorkspaceID)
 		}
@@ -572,6 +579,85 @@ func (m *Manager) setConnectionStatus(ctx context.Context, connectionID, status,
 	unlock := m.store.LockConnection(connectionID)
 	_, _ = m.store.SetConnectionStatus(ctx, connectionID, status, reason, m.now().UnixMilli())
 	unlock()
+}
+
+var errConnectionIdentityChanged = errors.New("connection identity changed")
+
+type credentialSnapshot struct {
+	record Record
+	exists bool
+}
+
+func snapshotCredential(ctx context.Context, custody Custody, key string) credentialSnapshot {
+	record, err := custody.Get(ctx, key)
+	if err != nil {
+		return credentialSnapshot{}
+	}
+	return credentialSnapshot{record: record, exists: true}
+}
+
+func activatableConnectionStatus(status string) bool {
+	switch status {
+	case store.ConnectionActive, store.ConnectionExpired, store.ConnectionReauthRequired:
+		return true
+	default:
+		return false
+	}
+}
+
+func restoreCredentialSnapshot(ctx context.Context, custody Custody, key string, snapshot credentialSnapshot) error {
+	if !snapshot.exists {
+		return custody.Delete(ctx, key)
+	}
+	if err := custody.Put(ctx, key, snapshot.record.Credential); err != nil {
+		return err
+	}
+	if snapshot.record.State != "" && snapshot.record.State != StateReady {
+		return custody.MarkState(ctx, key, snapshot.record.State)
+	}
+	return nil
+}
+
+func (m *Manager) settleFailedActivation(ctx context.Context, connectionID, accountEpoch, credentialKey string, snapshot credentialSnapshot) error {
+	connection, err := m.store.InspectConnection(ctx, connectionID)
+	if err == nil && (connection.AccountEpoch != accountEpoch || connection.Status == store.ConnectionRemoved) {
+		return m.custody.Delete(ctx, credentialKey)
+	}
+	return restoreCredentialSnapshot(ctx, m.custody, credentialKey, snapshot)
+}
+
+func (m *Manager) writeCredentialAndActivate(ctx context.Context, connectionID, accountEpoch string, credential Credential, reason string) error {
+	credentialKey := CredentialKey(connectionID, accountEpoch)
+	unlock := m.store.LockConnection(connectionID)
+	defer unlock()
+	connection, err := m.store.InspectConnection(ctx, connectionID)
+	if err != nil {
+		return err
+	}
+	if connection.AccountEpoch != accountEpoch {
+		return fmt.Errorf("%w before oauth credential activation", errConnectionIdentityChanged)
+	}
+	if connection.Status == store.ConnectionRemoved {
+		return errors.New("connection was removed before oauth credential activation")
+	}
+	if !activatableConnectionStatus(connection.Status) {
+		return fmt.Errorf("connection cannot activate oauth credentials while status is %s", connection.Status)
+	}
+	snapshot := snapshotCredential(ctx, m.custody, credentialKey)
+	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
+		return errors.New("oauth credential custody write failed")
+	}
+	if err = m.store.ActivateConnectionForEpoch(ctx, connectionID, accountEpoch, reason, m.now().UnixMilli()); err != nil {
+		activationErr := err
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cleanupErr := m.settleFailedActivation(cleanupCtx, connectionID, accountEpoch, credentialKey, snapshot)
+		cleanupCancel()
+		if cleanupErr != nil {
+			return errors.Join(activationErr, errors.New("oauth credential custody settlement failed"))
+		}
+		return activationErr
+	}
+	return nil
 }
 
 func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
@@ -633,37 +719,7 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
 	if token.ExpiresIn > 0 {
 		credential.ExpiresAt = m.now().Add(time.Duration(token.ExpiresIn) * time.Second).UnixMilli()
 	}
-	unlock := m.store.LockConnection(input.ConnectionID)
-	connection, err = m.store.InspectConnection(ctx, input.ConnectionID)
-	if err != nil {
-		unlock()
-		return err
-	}
-	if connection.AccountEpoch != attempt.AccountEpoch {
-		unlock()
-		return errors.New("connection identity changed before the OAuth callback completed")
-	}
-	if connection.Status == store.ConnectionRemoved {
-		unlock()
-		return errors.New("connection was removed before the OAuth callback completed")
-	}
-	credentialKey := CredentialKey(input.ConnectionID, attempt.AccountEpoch)
-	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
-		unlock()
-		return errors.New("oauth credential custody write failed")
-	}
-	if err = m.store.ActivateConnectionForEpoch(ctx, input.ConnectionID, attempt.AccountEpoch, "oauth credential available", m.now().UnixMilli()); err != nil {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		cleanupErr := m.custody.Delete(cleanupCtx, credentialKey)
-		cleanupCancel()
-		unlock()
-		if cleanupErr != nil {
-			return errors.Join(err, errors.New("orphaned oauth credential cleanup failed"))
-		}
-		return err
-	}
-	unlock()
-	return nil
+	return m.writeCredentialAndActivate(ctx, input.ConnectionID, attempt.AccountEpoch, credential, "oauth credential available")
 }
 
 func (m *Manager) DiscardEpoch(ctx context.Context, connectionID, accountEpoch string) error {
@@ -770,36 +826,12 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	if err = m.verifyIdentity(ctx, connection, identityAttempt, token); err != nil {
 		return StateUnavailable, err
 	}
-	unlock := m.store.LockConnection(connectionID)
-	connection, err = m.store.InspectConnection(ctx, connectionID)
-	if err != nil {
-		unlock()
-		return StateUnavailable, err
-	}
-	if connection.AccountEpoch != config.AccountEpoch {
-		unlock()
-		return StateReauthRequired, errors.New("connection identity changed before the OAuth refresh completed")
-	}
-	if connection.Status == store.ConnectionRemoved {
-		unlock()
-		return StateUnavailable, errors.New("connection was removed before the OAuth refresh completed")
-	}
-	credentialKey := CredentialKey(connectionID, config.AccountEpoch)
-	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
-		unlock()
-		return StateUnavailable, errors.New("refreshed credential custody write failed")
-	}
-	if err = m.store.ActivateConnectionForEpoch(ctx, connectionID, config.AccountEpoch, "oauth credential renewed", m.now().UnixMilli()); err != nil {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		cleanupErr := m.custody.Delete(cleanupCtx, credentialKey)
-		cleanupCancel()
-		unlock()
-		if cleanupErr != nil {
-			return StateUnavailable, errors.Join(err, errors.New("orphaned refreshed credential cleanup failed"))
+	if err = m.writeCredentialAndActivate(ctx, connectionID, config.AccountEpoch, credential, "oauth credential renewed"); err != nil {
+		if errors.Is(err, errConnectionIdentityChanged) {
+			return StateReauthRequired, err
 		}
 		return StateUnavailable, err
 	}
-	unlock()
 	return StateReady, nil
 }
 

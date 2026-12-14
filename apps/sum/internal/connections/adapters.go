@@ -135,6 +135,9 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 		path = "/drive/v3/files"
 		query.Set("q", stringField(input, "query"))
 		if folder := stringField(input, "folder_id"); folder != "" {
+			if err := store.ValidateTargetScope("google", store.TargetScope{FolderID: folder}); err != nil {
+				return nil, &ActionError{Kind: "failed", Message: "google drive folder id is unsafe"}
+			}
 			searchText := strings.ReplaceAll(stringField(input, "query"), `\`, `\\`)
 			searchText = strings.ReplaceAll(searchText, `'`, `\'`)
 			query.Set("q", fmt.Sprintf("'%s' in parents and fullText contains '%s'", folder, searchText))

@@ -9,6 +9,7 @@ symptoms:
   - "A provider write interrupted by account replacement could be overwritten from uncertain back to confirmed"
   - "A replaced connection identity could be reactivated by an OAuth completion belonging to the prior epoch"
   - "A late credential write could survive replacement cleanup as orphaned secret material"
+  - "A same-epoch pause or transient OAuth activation failure could delete the live epoch credential"
   - "A revocation after dispatch could make read-only reconciliation impossible when the write grant was re-evaluated as current authority"
 root_cause: concurrency
 resolution_type: code_fix
@@ -24,12 +25,14 @@ Issue #433 review round 1 found that connection lifecycle state was being rechec
 An ordinary action-completion update accepted both `pending` and `uncertain` rows, so a mid-flight identity replacement could mark a write uncertain and the provider response could then erase that evidence by confirming the same row.
 OAuth completion and refresh had the same shape: token-endpoint I/O, an identity re-inspection, a custody write, and then an unconditional status activation.
 Replacement could land between those steps, leaving the replacement epoch active without its own credential or leaving an old-epoch credential behind after cleanup.
+Review round 2 found that treating every failed activation as a stale epoch had the opposite failure mode for a same-epoch pause or transient store error: the overwrite could destroy the live credential that the connection still needed.
 
 ## Symptoms
 
 - A blocked Notion write replaced mid-flight finished as `confirmed` even though replacement had recorded an uncertain outcome.
 - OAuth activation matched only connection status, so the `reauth_required` replacement epoch satisfied the same predicate as the old epoch.
 - Reconciliation treated the write grant as current authority rather than as provenance recorded when the write was authorized.
+- Pausing a connection during OAuth completion or refresh could delete the existing epoch credential even though the connection remained on that epoch.
 - Global dispatch serialization either blocked unrelated connections or still failed to make lifecycle mutation and external dispatch atomic.
 
 ## What Didn't Work
@@ -68,8 +71,11 @@ WHERE connection_id=?
   AND status IN ('active','expired','reauth_required')
 ```
 
-When activation affects no row, the just-written epoch credential is deleted and the caller receives an explicit identity-changed, removed, or invalid-state error.
-Regression coverage includes a blocked provider write racing replacement, grant revocation before reconciliation, replacement during token exchange and refresh, and restart-after-dispatch reconciliation.
+Before the custody write, the serialized critical section rejects paused, locked, unavailable, or otherwise non-activatable states without touching custody.
+If activation fails because the epoch changed or the connection was removed, the just-written stale credential is deleted.
+If activation fails while the connection remains on the same epoch, the prior credential for that exact epoch is restored; when no prior credential existed, the unactivated new credential is removed.
+A paused, locked, or unavailable connection, or a transient activation failure, therefore cannot destroy the live credential for the current epoch.
+Regression coverage includes a blocked provider write racing replacement, grant revocation before reconciliation, replacement during token exchange and refresh, pause during OAuth completion and refresh, transient activation failure, and restart-after-dispatch reconciliation.
 
 ## Why This Works
 
@@ -82,10 +88,11 @@ Recording authorization provenance preserves the facts needed for safe readback 
 
 - Never let an ordinary completion path overwrite a state whose whole purpose is to preserve interrupted external-effect evidence.
 - Make lifecycle transitions conditional on the exact identity epoch and prior state in the same durable update; do not rely on a prior readback.
-- If credentials or other non-transactional artifacts must be written beside the transition, serialize that critical section with replacement and cleanup, and delete the artifact when activation affects no row.
+- If credentials or other non-transactional artifacts must be written beside the transition, serialize that critical section with replacement and cleanup.
+  Delete the artifact only when the failed transition is stale or removed; when the current epoch survives, restore the prior artifact instead of destroying live state.
 - Keep authority-to-mutate separate from authority-to-inspect; store the original grant provenance when reconciliation is read-only.
 - A race regression must coordinate the contender inside the external operation, not merely overlap wall-clock time.
 
 ## Related Issues
 
-- Issue #433 Milestone C Slice C1 review round 1.
+- Issue #433 Milestone C Slice C1 review rounds 1 and 2.

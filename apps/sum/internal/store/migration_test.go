@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -28,19 +29,113 @@ func TestApprovedFailedMigrationRollsBack(t *testing.T) {
 	}
 }
 
-func TestConnectionMigrationFromVersionFourHasEpochScopedSchema(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.sqlite")
+func writeSchemaFixture(t *testing.T, path string, schemas ...string) *sql.DB {
+	t.Helper()
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, schema := range []string{initialSchema, workSchema, selectionSchema} {
+	for _, schema := range schemas {
 		if _, err = db.Exec(schema); err != nil {
 			db.Close()
 			t.Fatal(err)
 		}
 	}
-	if err = db.Close(); err != nil {
+	return db
+}
+
+func requireTableColumn(t *testing.T, db *sql.DB, table, column string) {
+	t.Helper()
+	var present int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, table, column).Scan(&present); err != nil || present != 1 {
+		t.Fatalf("%s column %s count=%d err=%v", table, column, present, err)
+	}
+}
+
+func requireEpochScopedProviderQuestionIndex(t *testing.T, db *sql.DB) {
+	t.Helper()
+	rows, err := db.Query(`PRAGMA index_list('provider_questions')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexes := make([]string, 0)
+	for rows.Next() {
+		var sequence, unique, partial int
+		var name, origin string
+		if scanErr := rows.Scan(&sequence, &name, &unique, &origin, &partial); scanErr != nil {
+			rows.Close()
+			t.Fatal(scanErr)
+		}
+		if unique != 0 {
+			indexes = append(indexes, name)
+		}
+	}
+	if err = rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"connection_id", "account_epoch", "provider_request_id", "provider_request_version"}
+	for _, index := range indexes {
+		columnRows, queryErr := db.Query(`SELECT name FROM pragma_index_info(?) ORDER BY seqno`, index)
+		if queryErr != nil {
+			t.Fatal(queryErr)
+		}
+		columns := make([]string, 0)
+		for columnRows.Next() {
+			var column string
+			if scanErr := columnRows.Scan(&column); scanErr != nil {
+				columnRows.Close()
+				t.Fatal(scanErr)
+			}
+			columns = append(columns, column)
+		}
+		if closeErr := columnRows.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err = columnRows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Equal(columns, want) {
+			return
+		}
+	}
+	t.Fatalf("provider questions lack the epoch-scoped unique index; indexes=%v", indexes)
+}
+
+func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
+		t.Fatalf("migrated version=%d err=%v", version, err)
+	}
+	requireTableColumn(t, db, "action_intents", "grant_id")
+	for _, column := range []string{"client_id", "auth_endpoint", "token_endpoint", "identity_endpoint", "scopes_json"} {
+		requireTableColumn(t, db, "oauth_attempts", column)
+	}
+	requireTableColumn(t, db, "oauth_configs", "identity_endpoint")
+	requireEpochScopedProviderQuestionIndex(t, db)
+}
+
+func insertProviderQuestionRow(t *testing.T, db *sql.DB, questionID, accountEpoch string) error {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO provider_questions(`+questionColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, questionID, "cn_legacy", accountEpoch, "notion", "provider-request", 1, "notion.confirm_write", `{}`, `["allow","decline"]`, 0, 0, 0, "pending", "", "", 0, "", 0, `[]`, "", 1000, 1000)
+	return err
+}
+
+func insertLegacyConnectionRow(t *testing.T, db *sql.DB) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO connections(connection_id,provider,status,account_id,account_label,workspace_id,workspace_label,server_url,account_epoch,health_state,health_reason,checked_at,supported_actions_json,event_capabilities_json,created_at,updated_at,removed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "cn_legacy", "notion", "active", "acct", "Account", "ws-1", "Workspace", "http://127.0.0.1:9", "epoch-1", "ready", "", 0, `["notion.read_page"]`, `[]`, 1000, 1000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConnectionMigrationFromVersionFourHasEpochScopedSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	db := writeSchemaFixture(t, path, initialSchema, workSchema, selectionSchema)
+	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 	s, err := Open(path)
@@ -48,48 +143,143 @@ func TestConnectionMigrationFromVersionFourHasEpochScopedSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	var version int
-	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 5 {
-		t.Fatalf("migrated version=%d err=%v", version, err)
+	requireConnectionRepairSchema(t, s.db)
+}
+
+func TestConnectionMigrationFromCandidateV5RepairsSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	db := writeSchemaFixture(t, path, initialSchema, workSchema, selectionSchema, candidateConnectionsSchemaV5)
+	insertLegacyConnectionRow(t, db)
+	if err := insertProviderQuestionRow(t, db, "pq_legacy", "epoch-1"); err != nil {
+		t.Fatal(err)
 	}
-	var grantColumn int
-	if err = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('action_intents') WHERE name='grant_id'`).Scan(&grantColumn); err != nil || grantColumn != 1 {
-		t.Fatalf("action intent grant provenance column count=%d err=%v", grantColumn, err)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
 	}
-	indexRows, err := s.db.Query(`PRAGMA index_list('provider_questions')`)
+	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	indexNames := make([]string, 0)
-	for indexRows.Next() {
-		var sequence int
-		var name, unique, origin, partial string
-		if scanErr := indexRows.Scan(&sequence, &name, &unique, &origin, &partial); scanErr != nil {
-			indexRows.Close()
-			t.Fatal(scanErr)
-		}
-		indexNames = append(indexNames, name)
+	defer s.Close()
+	requireConnectionRepairSchema(t, s.db)
+	question, err := s.InspectProviderQuestion(t.Context(), "pq_legacy")
+	if err != nil || question.AccountEpoch != "epoch-1" || question.ProviderRequestID != "provider-request" {
+		t.Fatalf("legacy provider question did not survive migration: %+v %v", question, err)
 	}
-	if closeErr := indexRows.Close(); closeErr != nil {
-		t.Fatal(closeErr)
+	if err = insertProviderQuestionRow(t, s.db, "pq_other_epoch", "epoch-2"); err != nil {
+		t.Fatalf("same provider request in another epoch was rejected: %v", err)
 	}
-	questionColumns := 0
-	for _, name := range indexNames {
-		var columns int
-		if scanErr := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_info('` + name + `')`).Scan(&columns); scanErr != nil {
-			t.Fatal(scanErr)
-		}
-		if columns == 4 {
-			questionColumns = columns
-		}
-	}
-	if questionColumns != 4 {
-		t.Fatalf("provider question unique columns=%d", questionColumns)
-	}
-	for _, column := range []string{"client_id", "auth_endpoint", "token_endpoint", "identity_endpoint", "scopes_json"} {
-		var present int
-		if err = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('oauth_attempts') WHERE name=?`, column).Scan(&present); err != nil || present != 1 {
-			t.Fatalf("oauth attempt immutable column %s count=%d err=%v", column, present, err)
-		}
+	if err = insertProviderQuestionRow(t, s.db, "pq_same_epoch", "epoch-2"); err == nil {
+		t.Fatal("same provider request in the same epoch was not rejected")
 	}
 }
+
+const candidateConnectionsSchemaV5 = `CREATE TABLE connections (
+ connection_id TEXT PRIMARY KEY,
+ provider TEXT NOT NULL,
+ status TEXT NOT NULL,
+ account_id TEXT NOT NULL,
+ account_label TEXT NOT NULL,
+ workspace_id TEXT NOT NULL DEFAULT '',
+ workspace_label TEXT NOT NULL DEFAULT '',
+ server_url TEXT NOT NULL DEFAULT '',
+ account_epoch TEXT NOT NULL,
+ health_state TEXT NOT NULL,
+ health_reason TEXT NOT NULL DEFAULT '',
+ checked_at INTEGER NOT NULL DEFAULT 0,
+ supported_actions_json TEXT NOT NULL,
+ event_capabilities_json TEXT NOT NULL,
+ created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL,
+ removed_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE connection_grants (
+ grant_id TEXT PRIMARY KEY,
+ connection_id TEXT NOT NULL REFERENCES connections(connection_id),
+ account_epoch TEXT NOT NULL,
+ action_id TEXT NOT NULL,
+ target_scope_json TEXT NOT NULL,
+ grant_kind TEXT NOT NULL,
+ task_id INTEGER NOT NULL DEFAULT 0,
+ attempt_id INTEGER NOT NULL DEFAULT 0,
+ granted_by TEXT NOT NULL,
+ originating_authority TEXT NOT NULL,
+ expires_at INTEGER NOT NULL DEFAULT 0,
+ revoked_at INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL
+);
+CREATE INDEX connection_grants_lookup ON connection_grants(connection_id,account_epoch,action_id,revoked_at);
+CREATE TABLE action_intents (
+ action_call_id TEXT PRIMARY KEY,
+ idempotency_key TEXT NOT NULL,
+ connection_id TEXT NOT NULL REFERENCES connections(connection_id),
+ account_epoch TEXT NOT NULL,
+ action_id TEXT NOT NULL,
+ target_scope_json TEXT NOT NULL,
+ request_digest TEXT NOT NULL,
+ task_id INTEGER NOT NULL DEFAULT 0,
+ attempt_id INTEGER NOT NULL DEFAULT 0,
+ run_id INTEGER NOT NULL DEFAULT 0,
+ step_id INTEGER NOT NULL DEFAULT 0,
+ state TEXT NOT NULL,
+ receipt_json TEXT NOT NULL DEFAULT '',
+ error_text TEXT NOT NULL DEFAULT '',
+ created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL,
+ confirmed_at INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(connection_id,account_epoch,idempotency_key)
+);
+CREATE TABLE provider_questions (
+ question_id TEXT PRIMARY KEY,
+ connection_id TEXT NOT NULL REFERENCES connections(connection_id),
+ account_epoch TEXT NOT NULL,
+ provider TEXT NOT NULL,
+ provider_request_id TEXT NOT NULL,
+ provider_request_version INTEGER NOT NULL,
+ provider_action TEXT NOT NULL,
+ target_json TEXT NOT NULL,
+ choices_json TEXT NOT NULL,
+ originating_task_id INTEGER NOT NULL DEFAULT 0,
+ originating_run_id INTEGER NOT NULL DEFAULT 0,
+ originating_step_id INTEGER NOT NULL DEFAULT 0,
+ state TEXT NOT NULL,
+ settled_choice TEXT NOT NULL DEFAULT '',
+ settled_by TEXT NOT NULL DEFAULT '',
+ settled_at INTEGER NOT NULL DEFAULT 0,
+ settlement_idempotency_key TEXT NOT NULL DEFAULT '',
+ expires_at INTEGER NOT NULL DEFAULT 0,
+ prior_completed_step_receipts_json TEXT NOT NULL,
+ continuation_ref TEXT NOT NULL DEFAULT '',
+ created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL,
+ UNIQUE(connection_id,provider_request_id,provider_request_version)
+);
+CREATE TABLE oauth_attempts (
+ attempt_id TEXT PRIMARY KEY,
+ connection_id TEXT NOT NULL REFERENCES connections(connection_id),
+ account_epoch TEXT NOT NULL,
+ provider TEXT NOT NULL,
+ mode TEXT NOT NULL,
+ redirect_uri TEXT NOT NULL,
+ code_challenge TEXT NOT NULL,
+ state_hash TEXT NOT NULL,
+ status TEXT NOT NULL,
+ expires_at INTEGER NOT NULL,
+ consumed_at INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL
+);
+CREATE TABLE oauth_configs (
+ connection_id TEXT PRIMARY KEY REFERENCES connections(connection_id),
+ account_epoch TEXT NOT NULL,
+ provider TEXT NOT NULL,
+ client_id TEXT NOT NULL,
+ auth_endpoint TEXT NOT NULL,
+ token_endpoint TEXT NOT NULL,
+ redirect_uri TEXT NOT NULL,
+ scopes_json TEXT NOT NULL,
+ mode TEXT NOT NULL,
+ has_client_secret INTEGER NOT NULL DEFAULT 0,
+ has_relay_secret INTEGER NOT NULL DEFAULT 0,
+ updated_at INTEGER NOT NULL
+);
+PRAGMA user_version=5;`
