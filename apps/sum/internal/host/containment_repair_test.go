@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,12 +84,50 @@ func assertCleanContainmentKill(t *testing.T, core *socketHCCore, err error) {
 	}
 }
 
+func holdHostDBWriteLock(h *Host, taskID int64) (func(), error) {
+	db, err := sql.Open("sqlite", filepath.Join(h.runtimeDir, "state.sqlite"))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	tx, err := db.Begin()
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if _, err = tx.Exec(`UPDATE work_tasks SET revision=revision WHERE id=?`, taskID); err != nil {
+		_ = tx.Rollback()
+		_ = db.Close()
+		return nil, err
+	}
+	return func() {
+		_ = tx.Rollback()
+		_ = db.Close()
+	}, nil
+}
+
 func TestStartedLaunchRecordCommitFailureContainsStartedWorker(t *testing.T) {
-	core, h, req, _ := containedSocketLaunchFixture(t)
-	core.beforeRunResponse = func() { _ = h.store.Close() }
+	core, h, req, task := containedSocketLaunchFixture(t)
+	lockReady := make(chan error, 1)
+	var releaseLock func()
+	var lockOnce sync.Once
+	core.beforeGetResponse = func() {
+		lockOnce.Do(func() {
+			release, err := holdHostDBWriteLock(h, task.ID)
+			releaseLock = release
+			lockReady <- err
+		})
+	}
 	_, err := h.launchWorker(context.Background(), req, 1700000000000)
+	if lockErr := <-lockReady; lockErr != nil {
+		t.Fatalf("record commit lock injection: %v", lockErr)
+	}
+	if releaseLock == nil {
+		t.Fatal("record commit lock injection did not install a release")
+	}
+	defer releaseLock()
 	assertCleanContainmentKill(t, core, err)
-	if !strings.Contains(err.Error(), "database is closed") {
+	if !strings.Contains(err.Error(), "database is locked") {
 		t.Fatalf("record commit failure was not preserved: %v", err)
 	}
 }

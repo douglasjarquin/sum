@@ -9,8 +9,8 @@ component: service_layer
 symptoms:
   - "A terminal control command could target a short address reused on another HC core even after core-bound launch readback"
   - "A hung HC terminal.get evidence read could hold the admission scope lock or wedge recovery"
-  - "A post-start rejection, cancellation, or recovery persistence failure could leave the started terminal running"
-  - "A destructive terminal.kill could be accepted without proof of finished identity or current ownership"
+  - "A post-start rejection, cancellation, verification failure, or recovery persistence failure could leave the started terminal running"
+  - "A destructive terminal.kill could be accepted without proof of finished identity or current ownership, or a writer-ownership reload failure could be silently ignored"
   - "A terminal read without positive completeness evidence could be mistaken for an idle screen"
 root_cause: missing_validation
 resolution_type: code_fix
@@ -38,6 +38,8 @@ A short address is meaningful only inside one core, so a service environment tha
 - Running the CLI by bare address made the action depend on whichever core that CLI invocation resolved.
 - Bounding only the explicit control operations left admission, publication, launch recovery, and authority-qualification evidence reads able to wait indefinitely.
 - Containing only the first post-readback mismatch left later revocation, reservation-loss, reconciliation, and publication branches able to record failure while the untrusted process continued.
+- Applying post-start command verification containment only when the selection named a template left fixed commands fail-open even though the same bind operation verifies their helper argv, digest, and current permission facts.
+- Continuing with the pre-lock launch intent when the writer-ownership reload failed hid the uncertainty and made that defense ineffective exactly when its evidence was unavailable.
 - Treating any successful `terminal.kill` RPC as proof of containment ignored the terminal record HC returned when bounded escalation could time out.
 - Revalidating only the terminal's durable identity before containment could not distinguish an abandoned losing worker from the same terminal after another publisher claimed it as the writer.
 - Reusing the caller or shutdown context for containment allowed cancellation to abandon an already started process.
@@ -81,18 +83,25 @@ Inspection failures in pending publication and both started-live recovery paths,
 Containment receives a cancellation-independent bounded context, so host shutdown can cancel admission evidence without making the already started worker impossible to clean up.
 Round-4 regression coverage includes record commit failure, post-record cancellation, host-close cancellation, inspection errors across publication and recovery, a live `terminal.kill` result, kill failure, and wrong-name or wrong-label no-kill boundaries.
 
-Issue #432 round 5 made publication ownership part of the containment decision, round 6 narrowed that decision to the branches where it is valid, and round 7 completed the locked ownership reload.
+Issue #432 round 5 made publication ownership part of the containment decision, round 6 narrowed that decision to the branches where it is valid, round 7 completed the locked ownership reload, and round 8 made initial-launch reload failure explicit.
 Post-record validation, publication, and started-worker containment are serialized per launch intent across initial launch, matched-live recovery, and pending publication, so overlapping host clients cannot interleave competing publish and cleanup steps.
 Each locked publication path reloads the current intent row and writer ownership row before acting on a pre-lock snapshot.
 Exact winner proof requires the same intent, started state and outcome, a claimed writer row, a non-empty attempted address, a non-empty intent-row address, and a non-empty writer-row address, with all three addresses identical.
 When ownership meets that exact proof, the already-published path returns without `RecordLaunch` or `terminal.kill`, and a publication-conflict path returns the original non-destructive error.
 Publication-conflict ownership checks apply to direct `PublishWriter` failures and unresolved `RecordLaunch` conflicts; inspection, readback, authority, grant, custody, reservation, and post-publication validation failures remain validation containment and still enter verified containment for the bound worker.
-A failed ownership lookup or inconsistent claimed ownership, including empty or divergent intent-row and writer-row addresses, is explicit containment uncertainty and is not treated as permission either to skip silently or to kill a possible winner.
+A failed ownership lookup in any locked publication path, including the initial launch path, or inconsistent claimed ownership, including empty or divergent intent-row and writer-row addresses, is explicit containment uncertainty and is not treated as permission either to skip silently or to kill a possible winner.
 An empty containment address or empty generated intent name is also explicit unavailable containment rather than a clean no-op.
 Regression coverage overlaps launch with reconcile, runs eight concurrent reconcile publishers against the same intent, and coordinates two matched-live reconcilers so the loser enters the publication lock only after the winner is published.
 Those races prove zero kill calls for confirmed publication winners.
 Boundary coverage proves that divergent intent-row and writer-row addresses and missing containment identity report uncertainty without a kill.
 It also publishes a writer first, then revokes its grant or corrupts its readback evidence and proves that reconciliation performs exactly one verified kill.
+
+Issue #432 round 8 removed the remaining fixed-command exemption after process start.
+Every post-start `bindPrivateCommand` failure now enters verified containment before reservation claim or publication, whether the verified command came from a named template or a fixed helpers argv.
+The regression proves that two pre-start fixed-command verification calls can succeed, a changed permission posture on the post-start verification call after `terminal.run` still rejects the worker, exactly one verified `terminal.kill` occurs, and no writer is published.
+The initial launch path now mirrors matched-live and pending publication when the locked writer-ownership reload itself fails: it returns explicit writer-ownership uncertainty before any publication decision and performs zero kills because ownership is uncertain.
+The record-commit containment regression therefore uses a held external SQLite write lock after the ownership reload, so it measures a later record-write failure rather than confusing that failure with ownership-reload uncertainty.
+The launch/reconcile overlap regression now requires the reconciler to reach the per-intent publication lock before the launch path is released, so the race proof cannot pass merely because the goroutine was never scheduled into the overlap.
 
 Round 7 also closed the downstream launch-validation gap for verified hyphen-leading template names.
 A verified template-shaped argv is classified before the generic fixed-argv hyphen rejection, but only when the verified harness matches, verified command evidence is present, and the argv names the selected template in the bounded template shape.
@@ -125,6 +134,9 @@ Performing the readback and control operation through the same verified connecti
 - Extend the verified control wrapper when adding another HC control operation; do not add a bare-address CLI path beside it.
 - Build command-line invocations with every option before an explicit end-of-options marker when a positional value may legitimately begin with a hyphen, and classify a verified template-shaped argv before applying generic fixed-argv option rejection.
 - Apply the security invariant to exceptional and recovery branches as well as the happy path; a branch audit is part of the fix, not follow-up polish.
+- Apply post-start verification failure handling identically to every command form the verifier covers; a fixed-command exemption is a fail-open branch, not a harmless specialization.
+- When a locked ownership reload cannot be read, return visible uncertainty and do not silently act on the pre-lock snapshot; uncertain ownership is neither permission to publish nor proof that a kill is safe.
+- A race regression must observe the contending participant inside the lock or critical section before releasing the first participant; wall-clock overlap alone is not proof of contention.
 - Bound server-side waits on external evidence even when the caller usually supplies cancellation, especially while a mutex or recovery lifecycle depends on them.
 - Keep the verified connection alive through the operation when context cancellation is also the connection-close mechanism.
 - Cleanup after a rejected start must revalidate durable identity immediately before killing; when identity cannot be proven, fail closed, do not kill, and report containment as unavailable rather than clean.
@@ -146,4 +158,5 @@ Performing the readback and control operation through the same verified connecti
 - Issue #432 round 4 findings R4-P1-1 through R4-P1-4, R4-P2-1, and R4-P2-2.
 - Issue #432 round 5 findings R5-P1-1 and R5-P2-1.
 - Issue #432 round 6 findings R6-P1-1, R6-P2-1, and R6-P3-1.
+- Issue #432 round 8 findings R8-P1-1, R8-P3-2, and R8-P3-3.
 - `apps/sum/internal/host/hc_control.go`, `apps/sum/internal/host/hc_verified.go`, `apps/sum/internal/host/work.go`, `apps/sum/internal/host/selection.go`, and `apps/sum/internal/host/hc_control_test.go`.

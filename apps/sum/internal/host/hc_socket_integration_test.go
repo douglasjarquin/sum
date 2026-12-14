@@ -43,6 +43,7 @@ type socketHCCore struct {
 	labelsOverride     map[string]any
 	hangGet            bool
 	delayGet           chan struct{}
+	beforeGetResponse  func()
 	beforeRunResponse  func()
 	afterRunClose      func()
 	afterGetClose      func()
@@ -179,6 +180,12 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			if result == nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "not_found"}})
 				continue
+			}
+			f.mu.Lock()
+			beforeResponse := f.beforeGetResponse
+			f.mu.Unlock()
+			if beforeResponse != nil {
+				beforeResponse()
 			}
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		case "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.kill":

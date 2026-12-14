@@ -749,15 +749,16 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		unlockPublication := h.lockPublication(intent.ID)
 		defer unlockPublication()
 		lockedIntent, ownership, loadErr := h.lockedPublicationState(ctx, req, intent.ID, now)
-		if loadErr == nil {
-			switch classifyWriterPublication(ownership, lockedIntent, record.Address) {
-			case writerPublicationWinner:
-				return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
-			case writerPublicationUncertain:
-				return store.WorkTask{}, writerOwnershipUncertainty()
-			}
-			intent = lockedIntent
+		if loadErr != nil {
+			return store.WorkTask{}, fmt.Errorf("verified containment was unavailable: writer ownership is uncertain: %w", loadErr)
 		}
+		switch classifyWriterPublication(ownership, lockedIntent, record.Address) {
+		case writerPublicationWinner:
+			return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+		case writerPublicationUncertain:
+			return store.WorkTask{}, writerOwnershipUncertainty()
+		}
+		intent = lockedIntent
 		scopeReq, scopeErr = frozenLaunchRequest(req, task.Selection)
 		if scopeErr != nil {
 			record.Kind = "ambiguous"
@@ -816,7 +817,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 	}
 	if record.Kind == "started" && task.Selection != nil && (task.Selection.ReservationState == admission.Reserved || task.Selection.ReservationState == admission.Uncertain) && task.Selection.ReservationID != "" {
-		if err = h.bindPrivateCommand(ctx, &req, task.Selection); err != nil && (task.Selection.Template != "") {
+		if err = h.bindPrivateCommand(ctx, &req, task.Selection); err != nil {
 			record.Kind = "ambiguous"
 			cause := h.withStartedContainment(ctx, task, intent, record.Address, err)
 			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", cause)
@@ -1273,7 +1274,9 @@ func firstNonEmpty(values ...string) string {
 }
 
 func (h *Host) lockedPublicationState(ctx context.Context, req protocol.Request, intentID int64, now int64) (store.WorkIntent, store.WriterOwnership, error) {
-	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+	inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	task, err := h.store.InspectTask(inspectCtx, req.Space, req.TaskID, now)
+	inspectCancel()
 	if err != nil {
 		return store.WorkIntent{}, store.WriterOwnership{}, err
 	}

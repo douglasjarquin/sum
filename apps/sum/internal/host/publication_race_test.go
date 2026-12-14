@@ -153,6 +153,139 @@ func (r *reservationRaceRoutes) Invoke(ctx context.Context, _, _ string, _ time.
 	}
 }
 
+type fixedVerificationRoutes struct {
+	*reservationRaceRoutes
+	digest      string
+	selectCalls int
+}
+
+func (r *fixedVerificationRoutes) Invoke(ctx context.Context, checkout, target string, timeout time.Duration, args []string) (route.Envelope, error) {
+	if len(args) > 0 && args[0] == "select" {
+		r.mu.Lock()
+		r.selectCalls++
+		calls := r.selectCalls
+		r.mu.Unlock()
+		posture := "requested"
+		if calls == 3 {
+			posture = "changed-after-terminal-run"
+		}
+		output, err := json.Marshal(map[string]any{
+			"state":       "selected",
+			"argv_digest": r.digest,
+			"launch": map[string]any{
+				"launch_digest":        r.digest,
+				"executable":           "grok",
+				"effective_permission": "approved-permission",
+				"permission_posture":   posture,
+			},
+		})
+		if err != nil {
+			panic(err)
+		}
+		return route.Envelope{Schema: route.InvocationSchema, State: "completed", Output: output}, nil
+	}
+	return r.reservationRaceRoutes.Invoke(ctx, checkout, target, timeout, args)
+}
+
+func (r *fixedVerificationRoutes) selects() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.selectCalls
+}
+
+func TestFixedCommandPostStartVerificationFailureContainsStartedWorker(t *testing.T) {
+	core, h, req, task := containedSocketLaunchFixture(t)
+	machine, err := localMachineIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := comparableCheckout(req.Cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := filepath.Dir(req.Cwd)
+	namespace := filepath.Join(scratch, "coordination")
+	if err = os.Mkdir(namespace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	helpers := filepath.Join(scratch, "helpers.json")
+	if err = os.WriteFile(helpers, []byte(`{"worker":{"argv":["grok"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	digest := argvDigest([]string{"grok"})
+	launch, err := json.Marshal(map[string]any{
+		"launch_digest":        digest,
+		"executable":           "grok",
+		"helpers_path":         helpers,
+		"effective_permission": "approved-permission",
+		"permission_posture":   "requested",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment := assignmentKey(task)
+	attempt := fmt.Sprintf(`{"assignment":%q,"role":"worker","checkout":%q,"namespace":%q,"host":%q}`, assignment, root, namespace, machine)
+	if _, err = h.store.SaveSelection(context.Background(), "work", task.ID, store.Selection{
+		Role: "worker", State: "completed", Harness: "grok", HelperState: "completed", Launch: launch,
+		ReservationID: "rsv-owned", ReservationState: admission.Reserved, Coordination: namespace,
+		AdmissionAttempt: attempt, Text: "fixed command post-start verification selection",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	close(gate)
+	routes := &fixedVerificationRoutes{
+		reservationRaceRoutes: &reservationRaceRoutes{
+			state: admission.Reserved, task: task, assignment: assignment, checkout: root,
+			gate: gate, blocked: make(chan struct{}),
+		},
+		digest: digest,
+	}
+	h.SetRoutes(routes)
+
+	_, err = h.launchWorker(context.Background(), req, 1700000000000)
+	if err == nil || !strings.Contains(err.Error(), "launch refused: argv does not match the verified launch") {
+		t.Fatalf("post-start fixed-command verification error: %v", err)
+	}
+	if strings.Contains(err.Error(), "verified containment failed") || strings.Contains(err.Error(), "verified containment was unavailable") {
+		t.Fatalf("successful fixed-command containment was reported as uncertain: %v", err)
+	}
+	if got := core.methodCount("terminal.run"); got != 1 {
+		t.Fatalf("terminal.run count = %d", got)
+	}
+	if got := core.methodCount("terminal.kill"); got != 1 {
+		t.Fatalf("fixed-command verification failure terminal.kill count = %d", got)
+	}
+	if got := routes.selects(); got != 3 {
+		t.Fatalf("fixed-command verification select calls = %d", got)
+	}
+	seen, inspectErr := h.store.InspectTask(context.Background(), "work", task.ID, 1700000000000)
+	if inspectErr != nil {
+		t.Fatal(inspectErr)
+	}
+	if seen.Writer != nil && seen.Writer.Claimed {
+		t.Fatalf("fixed-command verification failure published a writer: %+v", seen.Writer)
+	}
+	if len(seen.Intents) != 1 || seen.Intents[0].State != "ambiguous" || seen.Intents[0].Outcome != "ambiguous" || seen.Intents[0].Address != "t3" {
+		t.Fatalf("fixed-command verification failure intent state: %+v", seen.Intents)
+	}
+}
+
+func TestLaunchPublicationOwnershipReloadFailureIsUncertainAndDoesNotKill(t *testing.T) {
+	core, h, req, _ := containedSocketLaunchFixture(t)
+	core.beforeRunResponse = func() { _ = h.store.Close() }
+	_, err := h.launchWorker(context.Background(), req, 1700000000000)
+	if err == nil || !strings.Contains(err.Error(), "verified containment was unavailable: writer ownership is uncertain") {
+		t.Fatalf("launch ownership reload failure error: %v", err)
+	}
+	if got := core.methodCount("terminal.run"); got != 1 {
+		t.Fatalf("terminal.run count = %d", got)
+	}
+	if got := core.methodCount("terminal.kill"); got != 0 {
+		t.Fatalf("uncertain launch ownership terminal.kill count = %d", got)
+	}
+}
+
 func TestConcurrentReconcilePublicationDoesNotKillWinner(t *testing.T) {
 	fixture := newReadbackAuthorityFixture(t)
 	installLiveTerminalList(t, fixture.task, fixture.intent, "t1", "mock-host")
@@ -302,20 +435,23 @@ func TestLaunchAndReconcilePublicationOverlapDoesNotKillWinner(t *testing.T) {
 		t.Fatal("launch did not reach post-record publication")
 	}
 
+	locked, inspectErr := h.store.InspectTask(context.Background(), "work", task.ID, 1700000000000)
+	if inspectErr != nil {
+		t.Fatal(inspectErr)
+	}
+	if len(locked.Intents) != 1 {
+		t.Fatalf("launch did not create exactly one intent before publication overlap: %+v", locked.Intents)
+	}
+	intentID := locked.Intents[0].ID
+
 	reconcileResults := make(chan error, 1)
 	go func() {
 		_, err := h.reconcileWorker(context.Background(), req, 1700000000000)
 		reconcileResults <- err
 	}()
-
-	deadline := time.Now().Add(200 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		seen, inspectErr := h.store.InspectTask(context.Background(), "work", task.ID, 1700000000000)
-		if inspectErr == nil && seen.Writer != nil && seen.Writer.Claimed {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitForPublicationCondition(t, 2*time.Second, func() bool {
+		return publicationLockRefs(h, intentID) == 2
+	}, "reconciler did not contend for the launch publication lock")
 	releasePublication()
 
 	launchErr := receivePublicationResult(t, launchResults, "overlapping launch")
