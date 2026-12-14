@@ -21,17 +21,21 @@ func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	checkout := filepath.Join(dir, "checkout")
+	policyCheckout := filepath.Join(dir, "policy-checkout")
 	xdg := filepath.Join(dir, "xdg")
 	templates := filepath.Join(xdg, "herdr-core", "templates")
 	t.Setenv("XDG_CONFIG_HOME", xdg)
-	for _, path := range []string{checkout, templates} {
+	for _, path := range []string{policyCheckout, templates} {
 		if err = os.MkdirAll(path, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if out, err := exec.Command("git", "init", "-q", checkout).CombinedOutput(); err != nil {
+	if out, err := exec.Command("git", "init", "-q", policyCheckout).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %s %v", out, err)
+	}
+	policyCheckout, err = canonicalPath(policyCheckout)
+	if err != nil {
+		t.Fatal(err)
 	}
 	worker := filepath.Join(dir, "grok")
 	if err = os.WriteFile(worker, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
@@ -54,7 +58,7 @@ func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.
 	}
 	policyTemplates := map[string]any{}
 	for _, name := range names {
-		inspectOut, err := exec.Command(binary, "inspect", "--templates-dir", templates, "--launch-cwd", checkout, "--", name).Output()
+		inspectOut, err := exec.Command(binary, "inspect", "--templates-dir", templates, "--launch-cwd", policyCheckout, "--", name).Output()
 		if err != nil {
 			t.Fatalf("inspect fixture template %q: %v", name, err)
 		}
@@ -97,6 +101,17 @@ func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
+			checkout := filepath.Join(dir, "checkout-"+name)
+			if err := os.Mkdir(checkout, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("git", "init", "-q", checkout).CombinedOutput(); err != nil {
+				t.Fatalf("git init template checkout %q: %s %v", name, out, err)
+			}
+			checkout, err := canonicalPath(checkout)
+			if err != nil {
+				t.Fatal(err)
+			}
 			const now int64 = 1700000000000
 			task, err := h.store.CreateTask(ctx, "work", "create-"+name, "Template "+name, "on-request", now)
 			if err != nil {
@@ -169,7 +184,7 @@ func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.store.BeginLaunch(context.Background(), "work", unverifiedTask.ID, store.LaunchSpec{Profile: "manual", Harness: "grok", Argv: []string{"-build"}, Parentage: "no_parent", Cwd: checkout})
+	_, err = h.store.BeginLaunch(context.Background(), "work", unverifiedTask.ID, store.LaunchSpec{Profile: "manual", Harness: "grok", Argv: []string{"-build"}, Parentage: "no_parent", Cwd: policyCheckout})
 	if !errors.Is(err, store.ErrLaunchRefused) {
 		t.Fatalf("unverified hyphen-leading fixed argv was accepted: %v", err)
 	}
