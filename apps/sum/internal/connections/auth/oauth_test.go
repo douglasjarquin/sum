@@ -736,7 +736,7 @@ func TestOAuthRestartSupersedesPriorAttemptAndKeepsImmutableSnapshot(t *testing.
 	secondConfig.ClientID = "replacement-client"
 	second, err := fixture.manager.StartAuth(t.Context(), FlowInput{Config: secondConfig, ClientSecret: "client-secret-test", TTL: 5 * time.Minute})
 	if err != nil {
-		t.Fatalf("restart on the same loopback redirect did not close the prior listener: %v", err)
+		t.Fatalf("loopback restart after the relay attempt failed: %v", err)
 	}
 	if second.AttemptID == first.AttemptID {
 		t.Fatal("restart reused the superseded oauth attempt")
@@ -756,6 +756,35 @@ func TestOAuthRestartSupersedesPriorAttemptAndKeepsImmutableSnapshot(t *testing.
 	}
 	if fixture.tokenCalls.Load() != 0 {
 		t.Fatalf("superseded callback reached token endpoint %d times", fixture.tokenCalls.Load())
+	}
+}
+
+func TestOAuthRestartClosesPriorLoopbackListener(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	firstConfig := fixture.config(t, "loopback")
+	first, err := fixture.manager.StartAuth(t.Context(), FlowInput{Config: firstConfig, ClientSecret: "client-secret-test", TTL: 5 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondConfig := fixture.config(t, "loopback")
+	secondConfig.RedirectURI = firstConfig.RedirectURI
+	secondConfig.ClientID = "replacement-client"
+	second, err := fixture.manager.StartAuth(t.Context(), FlowInput{Config: secondConfig, ClientSecret: "client-secret-test", TTL: 5 * time.Minute})
+	if err != nil {
+		t.Fatalf("restart on the same loopback redirect did not close the prior listener: %v", err)
+	}
+	if second.AttemptID == first.AttemptID {
+		t.Fatal("restart reused the superseded oauth attempt")
+	}
+	firstAttempt, err := fixture.store.InspectOAuthAttempt(t.Context(), first.AttemptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstAttempt.Status != "invalidated" {
+		t.Fatalf("prior loopback attempt status %q", firstAttempt.Status)
+	}
+	if got := fixture.custody.State(t.Context(), verifierKey(first.AttemptID)); got != StateUnavailable {
+		t.Fatalf("prior loopback verifier remains in custody: %s", got)
 	}
 }
 
