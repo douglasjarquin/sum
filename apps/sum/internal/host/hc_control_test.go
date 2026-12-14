@@ -693,24 +693,37 @@ func TestPublishPendingReservationRejectionContainsStartedTerminal(t *testing.T)
 
 func TestRejectedStartedLaunchContainment(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		mutate           func(*socketHCCore)
-		wantKill         int
-		wantFailure      bool
-		wantStateLive    bool
-		wantNoContainErr bool
-		mismatchCommand  bool
+		name            string
+		mutate          func(*socketHCCore)
+		wantKill        int
+		wantFailure     bool
+		wantUnavailable bool
+		wantStateLive   bool
+		wantState       string
+		mismatchCommand bool
 	}{
 		{name: "command mismatch is contained", wantKill: 1, mismatchCommand: true},
 		{name: "kill failure is surfaced", mutate: func(core *socketHCCore) { core.failKills(1) }, wantKill: 1, wantFailure: true, wantStateLive: true, mismatchCommand: true},
 		{name: "still live kill result is surfaced", mutate: func(core *socketHCCore) { core.killLeavesLive = true }, wantKill: 1, wantFailure: true, wantStateLive: true, mismatchCommand: true},
+		{name: "unknown pre-kill state is a containment failure", mutate: func(core *socketHCCore) {
+			core.setTerminalState("stopping", "")
+		}, wantFailure: true, wantState: "stopping"},
+		{name: "missing pre-kill state is a containment failure", mutate: func(core *socketHCCore) {
+			core.stateOmit = true
+		}, wantFailure: true, wantStateLive: true},
+		{name: "empty pre-kill state is a containment failure", mutate: func(core *socketHCCore) {
+			core.stateEmpty = true
+		}, wantFailure: true, wantStateLive: true},
+		{name: "finished matching terminal is a safe no-op", mutate: func(core *socketHCCore) {
+			core.setTerminalState("finished", "")
+		}, wantState: "finished"},
 		{name: "wrong task label is not killed", mutate: func(core *socketHCCore) {
 			core.labelsOverride = map[string]any{"sum_task": "999", "sum_attempt": "1"}
-		}, wantNoContainErr: true, wantStateLive: true},
+		}, wantUnavailable: true, wantStateLive: true},
 		{name: "wrong generated name is not killed", mutate: func(core *socketHCCore) {
 			wrong := "sum-bbbbbbbbbbbbbbbbbbbbbbbbbb"
 			core.nameOverride = &wrong
-		}, wantNoContainErr: true, wantStateLive: true},
+		}, wantUnavailable: true, wantStateLive: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, err := os.MkdirTemp("/tmp", "sum-containment-")
@@ -742,8 +755,11 @@ func TestRejectedStartedLaunchContainment(t *testing.T) {
 			if !tc.wantFailure && strings.Contains(err.Error(), "verified containment failed") {
 				t.Fatalf("successful or skipped containment reported a failure: %v", err)
 			}
-			if tc.wantNoContainErr && strings.Contains(err.Error(), "verified containment") {
-				t.Fatalf("identity mismatch reported containment as a failure: %v", err)
+			if tc.wantUnavailable && !strings.Contains(err.Error(), "verified containment was unavailable") {
+				t.Fatalf("identity mismatch was not surfaced as unavailable containment: %v", err)
+			}
+			if !tc.wantUnavailable && strings.Contains(err.Error(), "verified containment was unavailable") {
+				t.Fatalf("available containment reported an identity mismatch: %v", err)
 			}
 			if got := core.methodCount("terminal.kill"); got != tc.wantKill {
 				t.Fatalf("terminal.kill count = %d, want %d", got, tc.wantKill)
@@ -751,11 +767,15 @@ func TestRejectedStartedLaunchContainment(t *testing.T) {
 			core.mu.Lock()
 			state := core.state
 			core.mu.Unlock()
-			if tc.wantStateLive && state != "live" {
-				t.Fatalf("terminal was killed despite the fixture expectation: state %q", state)
+			expectedState := tc.wantState
+			if expectedState == "" {
+				expectedState = "finished"
+				if tc.wantStateLive {
+					expectedState = "live"
+				}
 			}
-			if !tc.wantStateLive && state != "finished" {
-				t.Fatalf("rejected terminal was not contained: state %q", state)
+			if state != expectedState {
+				t.Fatalf("terminal state = %q, want %q", state, expectedState)
 			}
 			seen, inspectErr := h.store.InspectTask(context.Background(), "work", task.ID, 1700000000000)
 			if inspectErr != nil {

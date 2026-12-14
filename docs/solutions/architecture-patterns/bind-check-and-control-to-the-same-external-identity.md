@@ -68,7 +68,8 @@ Host-level reads decode the HC read envelope before exposing screen text, while 
 
 Post-start rejection now attempts verified containment across initial validation, reservation or custody loss, active-hold loss, reconciliation, and publication failure paths.
 Containment re-reads the terminal through the original core binding and kills it only after the address, generated name, task label, attempt label, live state, and unfinished state all match the launch intent.
-A wrong label, wrong generated name, finished terminal, foreign core, missing address, or unreadable identity is a deliberate no-kill boundary because killing there could hit an unrelated terminal.
+A wrong label, wrong generated name, foreign core, missing address, or unreadable identity is a deliberate no-kill boundary because killing there could hit an unrelated terminal, and that boundary is surfaced as unavailable containment rather than mistaken for clean containment.
+A matching finished terminal is a proven safe no-op.
 A failed kill is surfaced separately from the original refusal instead of being hidden by it.
 Regression coverage proves containment for command mismatch, grant or account loss, reservation loss, custody loss, reconciliation mismatch, and publication rejection, including one isolated real-HC containment smoke test.
 
@@ -80,11 +81,18 @@ Inspection failures in pending publication and both started-live recovery paths,
 Containment receives a cancellation-independent bounded context, so host shutdown can cancel admission evidence without making the already started worker impossible to clean up.
 Round-4 regression coverage includes record commit failure, post-record cancellation, host-close cancellation, inspection errors across publication and recovery, a live `terminal.kill` result, kill failure, and wrong-name or wrong-label no-kill boundaries.
 
-Issue #432 round 5 made publication ownership part of the containment decision.
+Issue #432 round 5 made publication ownership part of the containment decision, and round 6 narrowed that decision to the only branch where it is valid.
 Post-record validation, publication, and started-worker containment are serialized per launch intent across initial launch, matched-live recovery, and pending publication, so overlapping host clients cannot interleave competing publish and cleanup steps.
-Before any started-worker kill, the host also re-reads the current intent and writer rows.
-When that current state shows the same intent and terminal address already claimed as the published writer, containment returns the original non-destructive conflict or validation cause without invoking `terminal.kill`.
-Regression coverage now overlaps launch with reconcile and runs eight concurrent reconcile publishers against the same intent, asserting one claimed writer and zero kill calls.
+Only the direct `PublishWriter` failure branch consults the current intent and writer rows before containment.
+When those rows prove that the same intent and terminal address are already claimed as the started writer, that branch returns the original non-destructive publication-conflict error without invoking `terminal.kill`.
+A failed ownership lookup or an inconsistent claimed ownership row is explicit containment uncertainty and is not treated as permission either to skip silently or to kill a possible winner.
+Inspection, readback, authority, grant, custody, and reservation failures are validation containment rather than publication-conflict containment, so they still enter verified containment for the bound worker even after that worker has been published.
+Regression coverage overlaps launch with reconcile, runs eight concurrent reconcile publishers against the same intent, and proves zero kill calls for confirmed publication races.
+It also publishes a writer first, then revokes its grant or corrupts its readback evidence and proves that reconciliation performs exactly one verified kill.
+
+Round 6 also made pre-kill state certainty explicit.
+A proven finished terminal with matching durable identity remains a clean no-op, and a live matching terminal is killed and verified finished.
+A missing, empty, or unrecognized state with matching durable identity is an explicit containment failure, not clean containment and not an identity-mismatch unavailability, so regression coverage proves zero kill calls while the original validation error and `verified containment failed` both remain visible.
 
 Screen text now crosses one decoding boundary only.
 `realLauncher.Read` decodes the HC terminal.read envelope into plain terminal text.
@@ -106,11 +114,14 @@ Performing the readback and control operation through the same verified connecti
 - Validate the object's durable identity immediately before the operation, and execute the operation through that same verified binding.
 - When two backends can reuse the same identifier, regression coverage needs both backends live with that identifier and must prove that the wrong one receives no mutation.
 - Extend the verified control wrapper when adding another HC control operation; do not add a bare-address CLI path beside it.
+- Build command-line invocations with every option before an explicit end-of-options marker when a positional value may legitimately begin with a hyphen.
 - Apply the security invariant to exceptional and recovery branches as well as the happy path; a branch audit is part of the fix, not follow-up polish.
 - Bound server-side waits on external evidence even when the caller usually supplies cancellation, especially while a mutex or recovery lifecycle depends on them.
 - Keep the verified connection alive through the operation when context cancellation is also the connection-close mechanism.
 - Cleanup after a rejected start must revalidate durable identity immediately before killing; when identity cannot be proven, fail closed and do not kill.
-- Durable identity proves which external object is present, not whether that object has since been adopted; before destructive cleanup after a failed publication or mutation, re-read current ownership and never kill the object already claimed by the winner.
+- Durable identity proves which external object is present, not whether that object has since been adopted; only a direct publication-conflict failure may use current ownership to skip destructive cleanup, while revocation and validation failures must still enter verified containment for the claimed writer.
+- Treat uncertain ownership as uncertainty rather than as proof either that cleanup is unnecessary or that killing is safe.
+- When terminal state evidence is missing or outside the recognized live/finished vocabulary, preserve the original failure and surface containment failure without killing; do not confuse that case with either a proven-finished no-op or an identity mismatch.
 - Treat a destructive or mutating control operation as unproven until its returned object or independent readback proves the required final state, not merely until the RPC transport succeeds.
 - Run cleanup for an externally started process with a bounded context independent of caller or shutdown cancellation; cancellation may explain the original failure, but it must not erase the cleanup obligation.
 - Decode a transport envelope exactly once at its boundary and pass the decoded value as plain data; downstream policy consumers must not reinterpret it as the same envelope.
@@ -124,4 +135,5 @@ Performing the readback and control operation through the same verified connecti
 - Issue #432 round 3 findings P1-1, P1-2, and P2-1.
 - Issue #432 round 4 findings R4-P1-1 through R4-P1-4, R4-P2-1, and R4-P2-2.
 - Issue #432 round 5 findings R5-P1-1 and R5-P2-1.
-- `apps/sum/internal/host/hc_control.go`, `apps/sum/internal/host/hc_verified.go`, `apps/sum/internal/host/work.go`, and `apps/sum/internal/host/hc_control_test.go`.
+- Issue #432 round 6 findings R6-P1-1, R6-P2-1, and R6-P3-1.
+- `apps/sum/internal/host/hc_control.go`, `apps/sum/internal/host/hc_verified.go`, `apps/sum/internal/host/work.go`, `apps/sum/internal/host/selection.go`, and `apps/sum/internal/host/hc_control_test.go`.

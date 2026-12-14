@@ -30,6 +30,8 @@ type socketHCCore struct {
 	foreignAfterHello  int
 	foreignID          string
 	state              string
+	stateOmit          bool
+	stateEmpty         bool
 	status             string
 	screen             string
 	observedArgv       []string
@@ -282,9 +284,14 @@ func (f *socketHCCore) terminalLocked(params map[string]any) map[string]any {
 	}
 	status := f.status
 	result := map[string]any{
-		"address": f.address, "name": name, "argv": argv, "cwd": cwd, "state": state, "created_ms": 1,
+		"address": f.address, "name": name, "argv": argv, "cwd": cwd, "created_ms": 1,
 		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "turn": 0, "notify": false,
 		"status": map[string]any{"state": status},
+	}
+	if f.stateEmpty {
+		result["state"] = ""
+	} else if !f.stateOmit {
+		result["state"] = state
 	}
 	if !f.templateOmit {
 		result["template"] = template

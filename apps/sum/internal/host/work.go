@@ -858,7 +858,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		}
 		if err = h.store.PublishWriter(ctx, intent.ID); err != nil {
 			_ = h.store.UnresolvePublication(ctx, intent.ID)
-			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
+			return store.WorkTask{}, h.withPublicationConflictContainment(ctx, task, intent, record.Address, err)
 		}
 	}
 	if record.Kind != "started" {
@@ -1125,7 +1125,7 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		}
 		if err = h.store.PublishWriter(ctx, settled.ID); err != nil {
 			_ = h.store.UnresolvePublication(ctx, settled.ID)
-			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
+			return task, h.withPublicationConflictContainment(ctx, task, settled, settled.Address, err)
 		}
 		return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	}
@@ -1245,20 +1245,48 @@ func alreadyPublishedWriter(ownership store.WriterOwnership, intent store.WorkIn
 	return ownership.State == "started" && ownership.Outcome == "started" && ownership.WriterPresent && ownership.WriterClaimed && ownership.WriterIntentID == intent.ID && ownership.WriterAddress == address
 }
 
-func (h *Host) containmentAlreadyPublished(ctx context.Context, intent store.WorkIntent, address string) bool {
+type writerPublication int
+
+const (
+	writerPublicationNotWinner writerPublication = iota
+	writerPublicationWinner
+	writerPublicationUncertain
+)
+
+func classifyWriterPublication(ownership store.WriterOwnership, intent store.WorkIntent, address string) writerPublication {
+	if alreadyPublishedWriter(ownership, intent, address) {
+		return writerPublicationWinner
+	}
+	claimedOverlap := ownership.WriterPresent && ownership.WriterClaimed && (ownership.WriterIntentID == intent.ID || ownership.WriterAddress == address)
+	if ownership.Outcome == "started" || claimedOverlap {
+		return writerPublicationUncertain
+	}
+	return writerPublicationNotWinner
+}
+
+func (h *Host) withPublicationConflictContainment(ctx context.Context, task store.WorkTask, intent store.WorkIntent, address string, cause error) error {
+	if _, verified := h.controlLauncher(task, intent).(verifiedControlLauncher); !verified {
+		return cause
+	}
 	if h.store == nil {
-		return false
+		return errors.Join(cause, errors.New("verified containment was unavailable: writer ownership is uncertain"))
 	}
 	ownershipCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	ownership, err := h.store.WriterOwnership(ownershipCtx, intent.ID)
 	cancel()
-	return err == nil && alreadyPublishedWriter(ownership, intent, address)
+	if err != nil {
+		return errors.Join(cause, fmt.Errorf("verified containment was unavailable: writer ownership is uncertain: %w", err))
+	}
+	switch classifyWriterPublication(ownership, intent, address) {
+	case writerPublicationWinner:
+		return cause
+	case writerPublicationUncertain:
+		return errors.Join(cause, errors.New("verified containment was unavailable: writer ownership is uncertain"))
+	}
+	return h.withStartedContainment(ctx, task, intent, address, cause)
 }
 
 func (h *Host) withStartedContainment(ctx context.Context, task store.WorkTask, intent store.WorkIntent, address string, cause error) error {
-	if h.containmentAlreadyPublished(ctx, intent, address) {
-		return cause
-	}
 	launcher, verified := h.controlLauncher(task, intent).(verifiedControlLauncher)
 	if !verified {
 		return cause
@@ -2062,7 +2090,7 @@ func (h *Host) publishPending(ctx context.Context, req protocol.Request, task st
 	}
 	if err := h.store.PublishWriter(ctx, settled.ID); err != nil {
 		_ = h.store.UnresolvePublication(ctx, settled.ID)
-		return h.withStartedContainment(ctx, task, settled, settled.Address, err)
+		return h.withPublicationConflictContainment(ctx, task, settled, settled.Address, err)
 	}
 	return nil
 }

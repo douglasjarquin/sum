@@ -1531,7 +1531,7 @@ func (h *Host) bindPrivateCommand(ctx context.Context, req *protocol.Request, se
 	if err != nil {
 		return errors.New("launch refused: argv does not match the verified launch")
 	}
-	args := []string{"inspect", selection.Template, "--templates-dir", templates, "--launch-cwd", req.Cwd, "--policy", selection.PolicyPath, "--private-command"}
+	args := []string{"inspect", "--templates-dir", templates, "--launch-cwd", req.Cwd, "--policy", selection.PolicyPath, "--private-command"}
 	if project := attemptField(selection.AdmissionAttempt, "project"); project != "" {
 		args = append(args, "--project", project)
 	}
@@ -1566,6 +1566,7 @@ func (h *Host) bindPrivateCommand(ctx context.Context, req *protocol.Request, se
 			args = append(args, "--require", capability)
 		}
 	}
+	args = append(args, "--", selection.Template)
 	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, req.Cwd, 5*time.Second, args)
 	if err != nil || envelope.State != "completed" {
 		return errors.New("launch refused: argv does not match the verified launch")

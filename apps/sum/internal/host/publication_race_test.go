@@ -283,3 +283,120 @@ func TestLaunchAndReconcilePublicationOverlapDoesNotKillWinner(t *testing.T) {
 		t.Fatalf("overlapping publication killed the winning terminal: terminal.kill count=%d launch=%v reconcile=%v", got, launchErr, reconcileErr)
 	}
 }
+
+func TestPublishedWriterPostPublicationValidationFailureStillContainsTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, *readbackAuthorityFixture)
+		want   string
+	}{
+		{name: "readback mismatch", mutate: func(_ *testing.T, fixture *readbackAuthorityFixture) {
+			fixture.core.observedArgv = []string{"unapproved-worker"}
+		}, want: "launch refused: HC readback does not match the verified launch"},
+		{name: "grant revoked", mutate: func(t *testing.T, fixture *readbackAuthorityFixture) {
+			writeAuthorityGrantPolicy(t, fixture.policy, "grant-1", "other-account")
+		}, want: "launch refused: the current grant is not usable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newReadbackAuthorityFixture(t)
+			installLiveTerminalList(t, fixture.task, fixture.intent, "t1", "mock-host")
+			seen, err := publishReadbackAuthority(t, fixture)
+			if err != nil {
+				t.Fatalf("initial publication failed: %v", err)
+			}
+			if seen.Writer == nil || !seen.Writer.Claimed || seen.Writer.Address != "t1" || seen.Writer.IntentID != fixture.intent.ID {
+				t.Fatalf("writer was not published before post-publication validation: %+v", seen.Writer)
+			}
+			tc.mutate(t, &fixture)
+			_, err = fixture.host.reconcileWorker(context.Background(), fixture.request, 1700000000000)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("post-publication validation error=%v want substring %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "verified containment failed") || strings.Contains(err.Error(), "verified containment was unavailable") {
+				t.Fatalf("successful post-publication containment was reported as uncertain: %v", err)
+			}
+			if got := fixture.core.methodCount("terminal.kill"); got != 1 {
+				t.Fatalf("published but invalid writer terminal.kill count = %d", got)
+			}
+		})
+	}
+}
+
+func TestPublicationConflictOwnershipBoundaries(t *testing.T) {
+	t.Run("confirmed winner is non destructive", func(t *testing.T) {
+		fixture := newReadbackAuthorityFixture(t)
+		seen, err := publishReadbackAuthority(t, fixture)
+		if err != nil {
+			t.Fatalf("initial publication failed: %v", err)
+		}
+		if seen.Writer == nil || !seen.Writer.Claimed {
+			t.Fatalf("writer was not published: %+v", seen.Writer)
+		}
+		cause := errors.New("publication conflict")
+		err = fixture.host.withPublicationConflictContainment(context.Background(), fixture.task, fixture.intent, "t1", cause)
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) {
+			t.Fatalf("publication conflict cause was not preserved: %v", err)
+		}
+		if strings.Contains(err.Error(), "verified containment") {
+			t.Fatalf("confirmed publication winner gained containment uncertainty: %v", err)
+		}
+		if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+			t.Fatalf("confirmed publication winner was killed: terminal.kill count=%d", got)
+		}
+	})
+
+	t.Run("inconsistent claimed ownership is uncertain", func(t *testing.T) {
+		fixture := newReadbackAuthorityFixture(t)
+		seen, err := publishReadbackAuthority(t, fixture)
+		if err != nil {
+			t.Fatalf("initial publication failed: %v", err)
+		}
+		if seen.Writer == nil || !seen.Writer.Claimed {
+			t.Fatalf("writer was not published: %+v", seen.Writer)
+		}
+		hostDBExec(t, fixture.host, `UPDATE work_intents SET state='ambiguous' WHERE id=?`, fixture.intent.ID)
+		cause := errors.New("publication conflict")
+		err = fixture.host.withPublicationConflictContainment(context.Background(), fixture.task, fixture.intent, "t1", cause)
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) || !strings.Contains(err.Error(), "verified containment was unavailable") {
+			t.Fatalf("inconsistent publication ownership error: %v", err)
+		}
+		if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+			t.Fatalf("uncertain publication ownership was killed: terminal.kill count=%d", got)
+		}
+	})
+
+	t.Run("unclaimed started outcome is uncertain", func(t *testing.T) {
+		fixture := newReadbackAuthorityFixture(t)
+		seen, err := publishReadbackAuthority(t, fixture)
+		if err != nil {
+			t.Fatalf("initial publication failed: %v", err)
+		}
+		if seen.Writer == nil || !seen.Writer.Claimed {
+			t.Fatalf("writer was not published: %+v", seen.Writer)
+		}
+		hostDBExec(t, fixture.host, `UPDATE work_writers SET claimed=0 WHERE task_id=?`, fixture.task.ID)
+		cause := errors.New("publication conflict")
+		err = fixture.host.withPublicationConflictContainment(context.Background(), fixture.task, fixture.intent, "t1", cause)
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) || !strings.Contains(err.Error(), "verified containment was unavailable") {
+			t.Fatalf("unclaimed started ownership error: %v", err)
+		}
+		if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+			t.Fatalf("unclaimed started ownership was killed: terminal.kill count=%d", got)
+		}
+	})
+
+	t.Run("ownership lookup failure is uncertain", func(t *testing.T) {
+		fixture := newReadbackAuthorityFixture(t)
+		if err := fixture.host.store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cause := errors.New("publication conflict")
+		err := fixture.host.withPublicationConflictContainment(context.Background(), fixture.task, fixture.intent, "t1", cause)
+		if err == nil || !strings.Contains(err.Error(), cause.Error()) || !strings.Contains(err.Error(), "verified containment was unavailable") {
+			t.Fatalf("ownership lookup failure error: %v", err)
+		}
+		if got := fixture.core.methodCount("terminal.kill"); got != 0 {
+			t.Fatalf("ownership lookup failure was killed: terminal.kill count=%d", got)
+		}
+	})
+}

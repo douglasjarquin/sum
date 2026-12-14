@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -28,9 +29,14 @@ func (l verifiedControlLauncher) identity() hcclient.CoreIdentity {
 	return hcclient.CoreIdentity{ID: l.intent.OriginalCoreID, Generation: l.intent.OriginalCoreGeneration}
 }
 
+func boundTerminalIdentity(intent store.WorkIntent, taskID int64, address string, observed terminalReadback) bool {
+	row := observed.listedTerminal()
+	return row.Address == address && store.TerminalIdentityMatches(intent, taskID, row)
+}
+
 func qualifiedBoundWorker(intent store.WorkIntent, taskID int64, address string, observed terminalReadback) bool {
 	row := observed.listedTerminal()
-	return row.Address == address && (row.Live || row.Terminal) && store.TerminalIdentityMatches(intent, taskID, row)
+	return (row.Live || row.Terminal) && boundTerminalIdentity(intent, taskID, address, observed)
 }
 
 func (l verifiedControlLauncher) controlTarget(ctx context.Context, address string) (*hcclient.VerifiedConn, terminalReadback, context.CancelFunc, error) {
@@ -88,8 +94,17 @@ func (l verifiedControlLauncher) killIfBound(ctx context.Context, address string
 	}
 	defer release()
 	defer conn.Close()
-	if !observed.Live || observed.Finished || !qualifiedBoundWorker(l.intent, l.task.ID, address, observed) {
+	if !boundTerminalIdentity(l.intent, l.task.ID, address, observed) {
+		return false, errors.New("HC containment target does not match the verified launch")
+	}
+	if observed.Finished {
 		return false, nil
+	}
+	if !observed.Live {
+		if observed.State == "" {
+			return true, errors.New("terminal state is missing")
+		}
+		return true, fmt.Errorf("terminal state %q is neither live nor terminal", observed.State)
 	}
 	var result json.RawMessage
 	if err = conn.Call(l.identity(), "terminal.kill", map[string]any{"terminal": address}, &result); err != nil {
