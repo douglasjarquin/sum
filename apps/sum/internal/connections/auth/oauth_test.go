@@ -51,6 +51,7 @@ type oauthFixture struct {
 	tokenCalls *atomic.Int64
 	invalid    *atomic.Bool
 	tokenHook  *atomic.Value
+	identity   *atomic.Value
 }
 
 func newOAuthFixture(t *testing.T, mode string) oauthFixture {
@@ -63,7 +64,15 @@ func newOAuthFixtureProvider(t *testing.T, provider string) oauthFixture {
 	tokenCalls := atomic.Int64{}
 	invalid := atomic.Bool{}
 	tokenHook := &atomic.Value{}
+	identity := &atomic.Value{}
+	identity.Store(`{"sub":"acct","id":"acct","user_id":"acct","login":"acct","workspace_id":"ws-1"}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth2/v3/userinfo" || r.URL.Path == "/v1/users/me" || r.URL.Path == "/user" {
+			w.Header().Set("Content-Type", "application/json")
+			body, _ := identity.Load().(string)
+			_, _ = w.Write([]byte(body))
+			return
+		}
 		if r.URL.Path != "/token" {
 			http.NotFound(w, r)
 			return
@@ -124,7 +133,7 @@ func newOAuthFixtureProvider(t *testing.T, provider string) oauthFixture {
 	}
 	manager := NewManager(st, custody, server.Client(), clock.Now)
 	t.Cleanup(func() { _ = manager.Close() })
-	return oauthFixture{store: st, custody: custody, manager: manager, server: server, connection: connection, clock: clock, verifier: verifier, tokenCalls: &tokenCalls, invalid: &invalid, tokenHook: tokenHook}
+	return oauthFixture{store: st, custody: custody, manager: manager, server: server, connection: connection, clock: clock, verifier: verifier, tokenCalls: &tokenCalls, invalid: &invalid, tokenHook: tokenHook, identity: identity}
 }
 
 func loopbackRedirectURI(t *testing.T) string {
@@ -350,6 +359,9 @@ func TestOAuthCompletionDoesNotActivateReplacedConnectionIdentity(t *testing.T) 
 	}
 	if got := fixture.manager.CredentialState(t.Context(), fixture.connection.ConnectionID); got != StateUnavailable {
 		t.Fatalf("new epoch unexpectedly has a credential: %s", got)
+	}
+	if got := fixture.custody.State(t.Context(), CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)); got != StateUnavailable {
+		t.Fatalf("orphaned prior epoch credential remains after activation rejection: %s", got)
 	}
 
 	fixture = newOAuthFixture(t, "loopback")
@@ -618,5 +630,217 @@ func TestOAuthRenewalSkipsRemovedConnection(t *testing.T) {
 	}
 	if fixture.tokenCalls.Load() != calls {
 		t.Fatal("renewal used a refresh token after connection removal")
+	}
+}
+
+func TestOAuthCompletionRejectsMismatchedBrowserAccount(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, state := start(t, fixture, "loopback", "")
+	if _, err := fixture.store.SetConnectionStatus(t.Context(), fixture.connection.ConnectionID, store.ConnectionReauthRequired, "test reauthentication", 1500); err != nil {
+		t.Fatal(err)
+	}
+	fixture.identity.Store(`{"sub":"different-account","id":"different-account","workspace_id":"ws-1"}`)
+	err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	if err == nil || !strings.Contains(err.Error(), "browser account does not match") {
+		t.Fatalf("mismatched browser account completion: %v", err)
+	}
+	if got := fixture.manager.CredentialState(t.Context(), fixture.connection.ConnectionID); got != StateUnavailable {
+		t.Fatalf("mismatched browser account produced a credential: %s", got)
+	}
+	connection, inspectErr := fixture.store.InspectConnection(t.Context(), fixture.connection.ConnectionID)
+	if inspectErr != nil || connection.Status != store.ConnectionReauthRequired {
+		t.Fatalf("mismatched browser account activated the connection: %+v %v", connection, inspectErr)
+	}
+}
+
+func TestOAuthRefreshVerifiesIdentityBeforeWritingCredential(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, state := start(t, fixture, "loopback", "")
+	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
+	if err := fixture.custody.Put(t.Context(), key, Credential{AccessToken: "access-token-one", RefreshToken: "refresh-token-one", TokenType: "Bearer", ExpiresAt: fixture.clock.Now().Add(-time.Second).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.identity.Store(`{"sub":"different-account","id":"different-account","workspace_id":"ws-1"}`)
+	refreshState, err := fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
+	if err == nil || refreshState != StateUnavailable || !strings.Contains(err.Error(), "browser account does not match") {
+		t.Fatalf("mismatched refresh state=%s err=%v", refreshState, err)
+	}
+	record, getErr := fixture.custody.Get(t.Context(), key)
+	if getErr != nil || record.Credential.AccessToken != "access-token-one" {
+		t.Fatalf("mismatched refresh overwrote the existing credential: %+v %v", record, getErr)
+	}
+}
+
+func TestOAuthLoopbackMalformedCallbackDoesNotCloseListener(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, state := start(t, fixture, "loopback", "")
+	authorizationURL, err := url.Parse(started.AuthorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callbackURL, err := url.Parse(authorizationURL.Query().Get("redirect_uri"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed, err := fixture.server.Client().Get(callbackURL.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = malformed.Body.Close()
+	if malformed.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed callback status %d", malformed.StatusCode)
+	}
+	wrongQuery := callbackURL.Query()
+	wrongQuery.Set("state", "wrong-state")
+	wrongQuery.Set("code", "authorization-code-secret")
+	wrongURL := *callbackURL
+	wrongURL.RawQuery = wrongQuery.Encode()
+	wrongState, err := fixture.server.Client().Get(wrongURL.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wrongState.Body.Close()
+	if wrongState.StatusCode != http.StatusBadRequest {
+		t.Fatalf("wrong-state callback status %d", wrongState.StatusCode)
+	}
+	query := callbackURL.Query()
+	query.Set("state", state)
+	query.Set("code", "authorization-code-secret")
+	callbackURL.RawQuery = query.Encode()
+	completed, err := fixture.server.Client().Get(callbackURL.String())
+	if err != nil {
+		t.Fatalf("listener closed after malformed or wrong-state callback: %v", err)
+	}
+	_ = completed.Body.Close()
+	if completed.StatusCode != http.StatusOK {
+		t.Fatalf("valid callback after rejected callbacks status %d", completed.StatusCode)
+	}
+}
+
+func TestOAuthRestartSupersedesPriorAttemptAndKeepsImmutableSnapshot(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	config := fixture.config(t, "relay")
+	first, err := fixture.manager.StartAuth(t.Context(), FlowInput{Config: config, ClientSecret: "client-secret-test", RelaySecret: "first-relay-secret", TTL: 5 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstURL, err := url.Parse(first.AuthorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstState := firstURL.Query().Get("state")
+	secondConfig := fixture.config(t, "loopback")
+	secondConfig.ClientID = "replacement-client"
+	second, err := fixture.manager.StartAuth(t.Context(), FlowInput{Config: secondConfig, ClientSecret: "client-secret-test", TTL: 5 * time.Minute})
+	if err != nil {
+		t.Fatalf("restart on the same loopback redirect did not close the prior listener: %v", err)
+	}
+	if second.AttemptID == first.AttemptID {
+		t.Fatal("restart reused the superseded oauth attempt")
+	}
+	firstAttempt, err := fixture.store.InspectOAuthAttempt(t.Context(), first.AttemptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstAttempt.Status != "invalidated" || firstAttempt.Mode != "relay" || firstAttempt.ClientID != config.ClientID || firstAttempt.TokenEndpoint != config.TokenEndpoint || firstAttempt.RedirectURI != config.RedirectURI {
+		t.Fatalf("first attempt was mutated by the replacement config: %+v", firstAttempt)
+	}
+	if got := fixture.custody.State(t.Context(), verifierKey(first.AttemptID)); got != StateUnavailable {
+		t.Fatalf("superseded verifier remains in custody: %s", got)
+	}
+	if err = fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: first.AttemptID, State: firstState, Code: "authorization-code-secret"}); err == nil || !strings.Contains(err.Error(), "relay authentication failed") {
+		t.Fatalf("superseded relay callback was validated with replacement loopback semantics: %v", err)
+	}
+	if fixture.tokenCalls.Load() != 0 {
+		t.Fatalf("superseded callback reached token endpoint %d times", fixture.tokenCalls.Load())
+	}
+}
+
+func TestOAuthRelayTimestampWindowBoundaries(t *testing.T) {
+	fixture := newOAuthFixture(t, "relay")
+	started, state := start(t, fixture, "relay", "relay-secret")
+	attempt, err := fixture.store.InspectOAuthAttempt(t.Context(), started.AttemptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := fixture.clock.Now().UnixMilli()
+	for _, test := range []struct {
+		name  string
+		delta int64
+		want  bool
+	}{
+		{"oldest accepted boundary", -5 * 60 * 1000, true},
+		{"newest accepted boundary", 60 * 1000, true},
+		{"one millisecond too old", -5*60*1000 - 1, false},
+		{"one millisecond too new", 60*1000 + 1, false},
+	} {
+		relayTime := now + test.delta
+		input := CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret", RelayTime: relayTime, RelaySignature: relaySignature("relay-secret", started.AttemptID, state, fixture.connection.ConnectionID, relayTime)}
+		if got := fixture.manager.relayValid(t.Context(), attempt, input, now); got != test.want {
+			t.Fatalf("%s: relay validity %v want %v", test.name, got, test.want)
+		}
+	}
+}
+
+func TestOAuthExpiredAttemptSweepRemovesVerifierAndLoopback(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, _ := start(t, fixture, "loopback", "")
+	if got := fixture.custody.State(t.Context(), verifierKey(started.AttemptID)); got != StateReady {
+		t.Fatalf("initial verifier state %s", got)
+	}
+	fixture.clock.Add(6 * time.Minute)
+	if err := fixture.manager.SweepExpiredAttempts(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := fixture.store.InspectOAuthAttempt(t.Context(), started.AttemptID)
+	if err != nil || attempt.Status != "expired" {
+		t.Fatalf("expired attempt after sweep: %+v %v", attempt, err)
+	}
+	if got := fixture.custody.State(t.Context(), verifierKey(started.AttemptID)); got != StateUnavailable {
+		t.Fatalf("expired verifier remains in custody: %s", got)
+	}
+	fixture.manager.loopbackMu.Lock()
+	_, listenerPresent := fixture.manager.loopback[started.AttemptID]
+	fixture.manager.loopbackMu.Unlock()
+	if listenerPresent {
+		t.Fatal("expired loopback listener remains registered")
+	}
+}
+
+func TestFileCustodyReopensPersistedKey(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "custody")
+	custody, err := OpenFileCustody(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.Put(t.Context(), "reopen-test", Credential{AccessToken: "persisted-secret", TokenType: "Bearer"}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenFileCustody(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := reopened.Get(t.Context(), "reopen-test")
+	if err != nil || record.Credential.AccessToken != "persisted-secret" {
+		t.Fatalf("reopened custody record: %+v %v", record, err)
+	}
+}
+
+func TestOAuthCompletionActivatesExactReauthenticationEpoch(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, state := start(t, fixture, "loopback", "")
+	if _, err := fixture.store.SetConnectionStatus(t.Context(), fixture.connection.ConnectionID, store.ConnectionReauthRequired, "test reauthentication", 1500); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	connection, err := fixture.store.InspectConnection(t.Context(), fixture.connection.ConnectionID)
+	if err != nil || connection.Status != store.ConnectionActive || connection.HealthState != StateReady || connection.AccountEpoch != fixture.connection.AccountEpoch {
+		t.Fatalf("reauthentication epoch did not activate exactly: %+v %v", connection, err)
 	}
 }

@@ -179,6 +179,13 @@ func Open(dir string) (*Host, error) {
 	}
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	oauth := auth.NewManager(database, custody, nil, nil)
+	if err = oauth.SweepExpiredAttempts(context.Background()); err != nil {
+		shutdownCancel()
+		_ = oauth.Close()
+		database.Close()
+		listener.Close()
+		return fail(err)
+	}
 	gateway := connections.NewGateway(database, custody, connections.DefaultAdapters(nil), nil)
 	host := &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel, custody: custody, oauth: oauth, gateway: gateway}
 	host.worker.Add(1)

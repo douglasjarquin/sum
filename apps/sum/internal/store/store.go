@@ -8,13 +8,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
 
 var ErrConflict = errors.New("request ID already used with different content")
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db             *sql.DB
+	connectionLock sync.Map
+}
 
 type Receipt struct {
 	MessageID int64 `json:"message_id"`
@@ -156,6 +160,13 @@ func migrate(db *sql.DB, schema string) error {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) LockConnection(connectionID string) func() {
+	value, _ := s.connectionLock.LoadOrStore(connectionID, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
 
 // Send commits a request and its attempt intent atomically before returning its receipt.
 func (s *Store) Send(ctx context.Context, space, requestID, text string) (Receipt, error) {

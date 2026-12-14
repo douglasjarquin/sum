@@ -206,20 +206,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.connections = append([]store.Connection{}, msg.value.Connections...)
 		}
 		if msg.command == "list-provider-questions" {
-			m.questions = append([]store.ProviderQuestion{}, msg.value.ProviderQuestions...)
+			m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
 		}
 		if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
-			replaced := false
-			for index := range m.questions {
-				if m.questions[index].QuestionID == msg.value.ProviderQuestion.QuestionID {
-					m.questions[index] = *msg.value.ProviderQuestion
-					replaced = true
-					break
-				}
-			}
-			if !replaced {
-				m.questions = append(m.questions, *msg.value.ProviderQuestion)
-			}
+			m.questions = upsertProviderQuestion(m.questions, *msg.value.ProviderQuestion)
 		}
 		if msg.value.Skill != nil {
 			m.skill = msg.value.Skill
@@ -259,7 +249,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.decisions = msg.value.Snapshot.Decisions
 			m.memory = msg.value.Snapshot.Memory
 			m.connections = append([]store.Connection{}, msg.value.Snapshot.Connections...)
-			m.questions = append([]store.ProviderQuestion{}, msg.value.Snapshot.ProviderQuestions...)
+			m.questions = projectAuthoritativeQuestions(m.questions, msg.value.Snapshot.ProviderQuestions)
 		}
 	case tea.KeyPressMsg:
 		if len(m.decisions) == 0 {
@@ -685,6 +675,8 @@ func (m model) View() tea.View {
 	}
 	for _, question := range m.questions {
 		fmt.Fprintf(&b, "Provider question %s · %s · %s · choices %s\n", safeText(question.QuestionID), safeText(question.State), safeText(question.ProviderAction), safeText(strings.Join(question.Choices, ",")))
+		fmt.Fprintf(&b, "Provider request %s · version %d · expires %s\n", safeText(question.ProviderRequestID), question.ProviderRequestVersion, questionExpiryText(question.ExpiresAt))
+		fmt.Fprintf(&b, "Answer command %s\n", safeText(providerQuestionAnswerCommand(question)))
 		fmt.Fprintf(&b, "Target %s\n", safeText(question.Target.String()))
 		if len(question.PriorCompletedStepReceipts) != 0 {
 			fmt.Fprintf(&b, "Prior completed steps %s\n", safeText(question.PriorCompletedStepReceipts.String()))
@@ -734,4 +726,22 @@ func (m model) View() tea.View {
 		return tea.NewView(strings.Join(append(bodyLines[start:end], footerLines...), "\n"))
 	}
 	return tea.NewView(b.String() + footer)
+}
+
+func questionExpiryText(expiresAt int64) string {
+	if expiresAt == 0 {
+		return "never"
+	}
+	return fmt.Sprintf("%s UTC (%d)", time.UnixMilli(expiresAt).UTC().Format(time.RFC3339), expiresAt)
+}
+
+func providerQuestionAnswerCommand(question store.ProviderQuestion) string {
+	choice := "allow"
+	if len(question.Choices) != 0 {
+		choice = question.Choices[0]
+	}
+	if strings.ContainsAny(choice, " \t") {
+		choice = `"` + choice + `"`
+	}
+	return fmt.Sprintf("/question-answer %s %s %d allow %s", question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, choice)
 }

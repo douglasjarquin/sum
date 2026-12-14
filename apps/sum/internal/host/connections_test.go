@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -336,6 +337,11 @@ func TestHostRestartMarksInterruptedWriteUncertainAndRefusesBlindReplay(t *testi
 func TestOAuthProtocolFlowDoesNotReturnOrPersistSecrets(t *testing.T) {
 	verifier := atomic.Value{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/users/me" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"acct-1","workspace_id":"ws-1"}`))
+			return
+		}
 		if r.URL.Path != "/token" {
 			http.NotFound(w, r)
 			return
@@ -404,5 +410,79 @@ func TestOAuthProtocolFlowDoesNotReturnOrPersistSecrets(t *testing.T) {
 		if strings.Contains(string(encoded), secret) {
 			t.Fatalf("snapshot leaked secret %q", secret)
 		}
+	}
+}
+
+func TestHostRestartReconcilesDispatchedWriteWithoutReplay(t *testing.T) {
+	patches := atomic.Int64{}
+	var mu sync.Mutex
+	writes := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := strings.TrimPrefix(r.URL.Path, "/v1/pages/")
+		if r.Method == http.MethodPatch {
+			patches.Add(1)
+			raw, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				t.Errorf("patch body read: %v", readErr)
+			}
+			mu.Lock()
+			writes[page] = string(raw)
+			mu.Unlock()
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("fixture does not support hijacking")
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		mu.Lock()
+		content := writes[page]
+		mu.Unlock()
+		response, _ := json.Marshal(map[string]string{"content": content})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(response)
+	}))
+	defer server.Close()
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	socket := filepath.Join(dir, "host.sock")
+	ctx := context.Background()
+	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(server.URL)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection := *registered.Connection
+	if err = h.custody.Put(ctx, auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch), auth.Credential{AccessToken: "restart-reconcile-secret", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	if _, err = protocol.Call(ctx, socket, protocol.Request{Command: "grant-connection", GrantSpec: &store.GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: "notion.update_page", TargetScope: scope, GrantKind: "standing", GrantedBy: "owner", OriginatingAuthority: "test"}}); err != nil {
+		t.Fatal(err)
+	}
+	invoked, err := protocol.Call(ctx, socket, protocol.Request{Command: "invoke-action", ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"dispatched"}`), IdempotencyKey: "restart-dispatched-write"})
+	if err == nil || invoked.ActionIntent == nil || invoked.ActionIntent.State != "uncertain" {
+		t.Fatalf("dispatched write with lost response: %+v %v", invoked, err)
+	}
+	if patches.Load() != 1 {
+		t.Fatalf("patch count after dispatch %d", patches.Load())
+	}
+	callID := invoked.ActionIntent.ActionCallID
+	stopTestHost(t, h, done)
+	h, done = startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	restarted, err := h.store.InspectActionIntent(ctx, callID)
+	if err != nil || restarted.State != "uncertain" {
+		t.Fatalf("dispatched intent after restart: %+v %v", restarted, err)
+	}
+	reconciled, err := protocol.Call(ctx, socket, protocol.Request{Command: "reconcile-action", ActionCallID: callID})
+	if err != nil || reconciled.ActionIntent == nil || reconciled.ActionIntent.State != "confirmed" {
+		t.Fatalf("restart-after-dispatch reconciliation: %+v %v", reconciled, err)
+	}
+	if patches.Load() != 1 {
+		t.Fatalf("reconciliation replayed the write; patches=%d", patches.Load())
 	}
 }

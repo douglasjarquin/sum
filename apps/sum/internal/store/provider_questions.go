@@ -145,7 +145,7 @@ func (s *Store) RaiseProviderQuestion(ctx context.Context, input ProviderQuestio
 		}
 		return q, true, tx.Commit()
 	}
-	existing, scanErr := scanQuestion(tx.QueryRowContext(ctx, `SELECT `+questionColumns+` FROM provider_questions WHERE connection_id=? AND provider_request_id=? AND provider_request_version=?`, input.ConnectionID, input.ProviderRequestID, input.ProviderRequestVersion))
+	existing, scanErr := scanQuestion(tx.QueryRowContext(ctx, `SELECT `+questionColumns+` FROM provider_questions WHERE connection_id=? AND account_epoch=? AND provider_request_id=? AND provider_request_version=?`, input.ConnectionID, q.AccountEpoch, input.ProviderRequestID, input.ProviderRequestVersion))
 	if scanErr != nil {
 		return q, false, err
 	}
@@ -231,6 +231,9 @@ func (s *Store) SettleProviderQuestion(ctx context.Context, questionID, provider
 	if q.State != "pending" {
 		if q.SettlementIdempotencyKey == idempotencyKey && q.State == state && q.SettledChoice == choice && q.SettledBy == settledBy {
 			return q, tx.Commit()
+		}
+		if q.State == "expired" || q.State == "invalidated" {
+			return q, errors.New("provider question is " + q.State)
 		}
 		return q, ErrQuestionAlreadySettled
 	}

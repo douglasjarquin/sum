@@ -5,7 +5,82 @@ import (
 	"strings"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
+
+func providerQuestionIdentity(question store.ProviderQuestion) string {
+	return question.ConnectionID + "\x00" + question.AccountEpoch + "\x00" + question.ProviderRequestID + "\x00" + strconv.FormatInt(question.ProviderRequestVersion, 10)
+}
+
+func providerQuestionPreferred(candidate, current store.ProviderQuestion) bool {
+	if candidate.QuestionID == current.QuestionID && candidate.UpdatedAt == current.UpdatedAt && candidate.State == current.State {
+		return false
+	}
+	if current.State == "pending" && candidate.State != "pending" {
+		return true
+	}
+	if current.State != "pending" && candidate.State == "pending" {
+		return false
+	}
+	if candidate.UpdatedAt != current.UpdatedAt {
+		return candidate.UpdatedAt > current.UpdatedAt
+	}
+	return candidate.QuestionID > current.QuestionID
+}
+
+func sameProviderQuestion(left, right store.ProviderQuestion) bool {
+	return left.QuestionID == right.QuestionID || providerQuestionIdentity(left) == providerQuestionIdentity(right)
+}
+
+func projectAuthoritativeQuestions(current, incoming []store.ProviderQuestion) []store.ProviderQuestion {
+	projected := make([]store.ProviderQuestion, 0, len(incoming))
+	for _, question := range incoming {
+		duplicate := -1
+		for index, existing := range projected {
+			if sameProviderQuestion(existing, question) {
+				duplicate = index
+				break
+			}
+		}
+		if duplicate >= 0 {
+			if providerQuestionPreferred(question, projected[duplicate]) {
+				projected[duplicate] = question
+			}
+			continue
+		}
+		for _, prior := range current {
+			if sameProviderQuestion(prior, question) && providerQuestionPreferred(prior, question) {
+				question = prior
+				break
+			}
+		}
+		projected = append(projected, question)
+	}
+	return projected
+}
+
+func upsertProviderQuestion(questions []store.ProviderQuestion, question store.ProviderQuestion) []store.ProviderQuestion {
+	updated := make([]store.ProviderQuestion, 0, len(questions)+1)
+	inserted := false
+	for _, existing := range questions {
+		if sameProviderQuestion(existing, question) {
+			if !inserted {
+				if providerQuestionPreferred(question, existing) {
+					updated = append(updated, question)
+				} else {
+					updated = append(updated, existing)
+				}
+				inserted = true
+			}
+			continue
+		}
+		updated = append(updated, existing)
+	}
+	if !inserted {
+		updated = append(updated, question)
+	}
+	return updated
+}
 
 func connectionUsage() string {
 	return "/connections · /connection-pause CONNECTION · /connection-resume CONNECTION · /questions [CONNECTION] · /question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE"

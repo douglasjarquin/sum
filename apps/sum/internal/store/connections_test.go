@@ -89,7 +89,7 @@ func TestConnectionRemovalPreservesUncertainActionReceipt(t *testing.T) {
 	if err != nil || !execute {
 		t.Fatalf("begin: %+v %v %v", intent, execute, err)
 	}
-	intent, err = s.CompleteActionIntent(ctx, intent.ActionCallID, "uncertain", "", "provider write response was lost after dispatch", 1003)
+	intent, err = s.CompleteActionIntent(ctx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, "uncertain", "", "provider write response was lost after dispatch", 1003)
 	if err != nil || intent.State != "uncertain" {
 		t.Fatalf("uncertain intent: %+v %v", intent, err)
 	}
@@ -123,7 +123,7 @@ func TestActionIntentDuplicateDigestAndTerminalBoundaries(t *testing.T) {
 	if err != nil || !execute {
 		t.Fatalf("begin: %+v %v %v", intent, execute, err)
 	}
-	if _, err = s.CompleteActionIntent(ctx, intent.ActionCallID, "confirmed", `{"ok":true}`, "", 1003); err != nil {
+	if _, err = s.CompleteActionIntent(ctx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, "confirmed", `{"ok":true}`, "", 1003); err != nil {
 		t.Fatal(err)
 	}
 	duplicate, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "write-1", RequestDigest: digest, Now: 1004})
@@ -171,12 +171,16 @@ func TestExpiredProviderQuestionSettlementCommitsExpiration(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired", 1005)
-	if err == nil {
-		t.Fatal("expired settlement unexpectedly succeeded")
+	if err == nil || err.Error() != "provider question expired" {
+		t.Fatalf("expired settlement error: %v", err)
 	}
 	question, err = s.InspectProviderQuestion(ctx, question.QuestionID)
 	if err != nil || question.State != "expired" {
 		t.Fatalf("expired settlement did not commit expiration: %+v %v", question, err)
+	}
+	_, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired-again", 1006)
+	if err == nil || err.Error() != "provider question is expired" {
+		t.Fatalf("already expired settlement error: %v", err)
 	}
 }
 
@@ -222,7 +226,7 @@ func TestActionIdempotencyIsScopedToAccountEpoch(t *testing.T) {
 	if err != nil || !execute {
 		t.Fatalf("first begin: %+v %v %v", first, execute, err)
 	}
-	if _, err = s.CompleteActionIntent(ctx, first.ActionCallID, "confirmed", `{"ok":true}`, "", 1003); err != nil {
+	if _, err = s.CompleteActionIntent(ctx, first.ActionCallID, first.ConnectionID, first.AccountEpoch, "confirmed", `{"ok":true}`, "", 1003); err != nil {
 		t.Fatal(err)
 	}
 	replacement := notionSpec("http://127.0.0.2")
@@ -290,5 +294,68 @@ func TestProviderQuestionRevalidation(t *testing.T) {
 	locked, err = s.InspectProviderQuestion(ctx, locked.QuestionID)
 	if err != nil || locked.State != "invalidated" {
 		t.Fatalf("invalidated question: %+v %v", locked, err)
+	}
+}
+
+func TestProviderQuestionIdentityIsScopedToAccountEpoch(t *testing.T) {
+	ctx := t.Context()
+	s := openConnectionStore(t)
+	connection, err := s.RegisterConnection(ctx, notionSpec("http://127.0.0.1"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ProviderQuestionInput{ConnectionID: connection.ConnectionID, ProviderRequestID: "shared-provider-request", ProviderRequestVersion: 3, ProviderAction: "notion.confirm_write", Target: jsontext.Value(`{"page_id":"page-1"}`), Choices: []string{"allow", "decline"}}
+	first, created, err := s.RaiseProviderQuestion(ctx, input, 1001)
+	if err != nil || !created {
+		t.Fatalf("first question: %+v %v %v", first, created, err)
+	}
+	replacement := notionSpec("http://127.0.0.2")
+	replacement.AccountID = "acct-2"
+	replaced, err := s.ReplaceConnectionAccount(ctx, connection.ConnectionID, replacement, 1002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.SetConnectionStatus(ctx, connection.ConnectionID, ConnectionActive, "test reauthenticated replacement", 1003); err != nil {
+		t.Fatal(err)
+	}
+	second, created, err := s.RaiseProviderQuestion(ctx, input, 1004)
+	if err != nil || !created {
+		t.Fatalf("same provider request in replacement epoch did not raise distinctly: %+v %v %v", second, created, err)
+	}
+	if second.QuestionID == first.QuestionID || second.AccountEpoch != replaced.AccountEpoch || first.AccountEpoch != connection.AccountEpoch {
+		t.Fatalf("epoch-scoped question identity mismatch first=%+v second=%+v", first, second)
+	}
+	questions, err := s.ListProviderQuestions(ctx, connection.ConnectionID)
+	if err != nil || len(questions) != 2 {
+		t.Fatalf("epoch-scoped questions: %+v %v", questions, err)
+	}
+}
+
+func TestActionIntentRecordsAuthorizingGrantProvenance(t *testing.T) {
+	ctx := t.Context()
+	s := openConnectionStore(t)
+	connection, err := s.RegisterConnection(ctx, notionSpec("http://127.0.0.1"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	grant, err := s.GrantConnection(ctx, GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: "notion.update_page", TargetScope: scope, GrantKind: "standing", GrantedBy: "owner", OriginatingAuthority: "test"}, 1001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "grant-provenance", RequestDigest: strings.Repeat("e", 64), Now: 1002})
+	if err != nil || !execute {
+		t.Fatalf("begin: %+v %v %v", intent, execute, err)
+	}
+	if intent.GrantID != grant.GrantID {
+		t.Fatalf("intent provenance grant %q want %q", intent.GrantID, grant.GrantID)
+	}
+}
+
+func TestInspectConnectionNotFoundIsStable(t *testing.T) {
+	s := openConnectionStore(t)
+	_, err := s.InspectConnection(t.Context(), "cn_missing")
+	if err == nil || err.Error() != "connection not found" {
+		t.Fatalf("stable connection not-found error: %v", err)
 	}
 }

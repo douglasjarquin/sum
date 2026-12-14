@@ -7,7 +7,6 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
@@ -19,7 +18,6 @@ type Gateway struct {
 	custody  auth.Custody
 	adapters map[string]Adapter
 	now      func() time.Time
-	mu       sync.Mutex
 }
 
 type InvokeInput struct {
@@ -74,13 +72,63 @@ func digestCanonical(actionID string, canonical jsontext.Value) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func (g *Gateway) completeActionIntent(ctx context.Context, intent store.ActionIntent, state, receiptText, errorText string) (store.ActionIntent, error) {
+	var completed store.ActionIntent
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		completed, err = g.store.CompleteActionIntent(persistCtx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, state, receiptText, errorText, g.now().UnixMilli())
+		cancel()
+		if err == nil || errors.Is(err, store.ErrActionCompletionSuperseded) {
+			return completed, err
+		}
+		if attempt+1 < 3 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return completed, err
+}
+
+func (g *Gateway) raiseQuestionDurable(ctx context.Context, input store.ProviderQuestionInput) (store.ProviderQuestion, error) {
+	var question store.ProviderQuestion
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		questionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		question, _, err = g.store.RaiseProviderQuestion(questionCtx, input, g.now().UnixMilli())
+		cancel()
+		if err == nil {
+			return question, nil
+		}
+		if attempt+1 < 3 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return question, err
+}
+
+func (g *Gateway) questionResult(ctx context.Context, result *InvokeResult, connection store.Connection, questionInput store.ProviderQuestionInput, taskID, runID, stepID, now int64) error {
+	questionInput.ConnectionID = connection.ConnectionID
+	questionInput.OriginatingTaskID = taskID
+	questionInput.OriginatingRunID = runID
+	questionInput.OriginatingStepID = stepID
+	if questionInput.ExpiresAt == 0 {
+		questionInput.ExpiresAt = now + 10*time.Minute.Milliseconds()
+	}
+	question, err := g.raiseQuestionDurable(ctx, questionInput)
+	if err != nil {
+		return fmt.Errorf("provider question persistence failed: %w", err)
+	}
+	result.Question = &question
+	return nil
+}
+
 func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, error) {
 	var result InvokeResult
 	if g == nil || g.store == nil || g.custody == nil {
 		return result, errors.New("typed gateway is not configured")
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	unlock := g.store.LockConnection(input.ConnectionID)
+	defer unlock()
 	now := g.now().UnixMilli()
 	connection, err := g.store.InspectConnection(ctx, input.ConnectionID)
 	if err != nil {
@@ -90,7 +138,7 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	if err != nil {
 		return result, err
 	}
-	canonical, target, _, err := adapter.ValidateInput(input.ActionID, input.Input)
+	canonical, target, err := adapter.ValidateInput(input.ActionID, input.Input)
 	if err != nil {
 		return result, err
 	}
@@ -116,7 +164,8 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 		runID = claims.RunID
 		stepID = claims.StepID
 	}
-	connection, grant, err := g.store.AuthorizeConnectionAction(ctx, store.ActionAuthorization{ConnectionID: input.ConnectionID, ActionID: input.ActionID, TargetScope: target, GrantID: grantID, TaskID: taskID, AttemptID: attemptID, Now: now})
+	authorization := store.ActionAuthorization{ConnectionID: input.ConnectionID, ActionID: input.ActionID, TargetScope: target, GrantID: grantID, TaskID: taskID, AttemptID: attemptID, Now: now}
+	connection, grant, err := g.store.AuthorizeConnectionAction(ctx, authorization)
 	if err != nil {
 		return result, err
 	}
@@ -144,6 +193,22 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 			return result, nil
 		}
 	}
+	connection, grant, err = g.store.AuthorizeConnectionAction(ctx, authorization)
+	if err == nil {
+		err = adapter.EnforceScope(input.ActionID, grant.TargetScope, target)
+	}
+	if err == nil {
+		credential, err = credentialFor(ctx, g.custody, connection)
+	}
+	if err != nil {
+		if mutating {
+			failed, completeErr := g.completeActionIntent(ctx, intent, "failed", "", "action authorization changed before dispatch")
+			if completeErr == nil || errors.Is(completeErr, store.ErrActionCompletionSuperseded) {
+				result.Intent = &failed
+			}
+		}
+		return result, err
+	}
 	executeRequest := ExecuteRequest{Connection: connection, ActionID: input.ActionID, Payload: canonical, Credential: credential}
 	if mutating {
 		executeRequest.IntentID = intent.ActionCallID
@@ -152,9 +217,8 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	if !mutating {
 		if actionErr != nil {
 			if actionErr.Question != nil {
-				question, questionErr := g.raiseQuestion(ctx, connection, *actionErr.Question, taskID, runID, stepID, now)
-				if questionErr == nil {
-					result.Question = &question
+				if questionErr := g.questionResult(ctx, &result, connection, *actionErr.Question, taskID, runID, stepID, now); questionErr != nil {
+					return result, errors.Join(errors.New(actionErr.Message), questionErr)
 				}
 			}
 			return result, errors.New(actionErr.Message)
@@ -178,18 +242,27 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	} else {
 		receiptText = receipt.String()
 	}
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	completed, completeErr := g.store.CompleteActionIntent(persistCtx, intent.ActionCallID, state, receiptText, errorText, g.now().UnixMilli())
-	cancel()
+	completed, completeErr := g.completeActionIntent(ctx, intent, state, receiptText, errorText)
+	if completed.ActionCallID != "" {
+		result.Intent = &completed
+	}
 	if completeErr != nil {
+		if errors.Is(completeErr, store.ErrActionCompletionSuperseded) {
+			message := "action outcome was superseded before persistence"
+			if completed.ErrorText != "" {
+				message = completed.ErrorText
+			}
+			if actionErr != nil {
+				return result, errors.Join(errors.New(actionErr.Message), errors.New(message))
+			}
+			return result, errors.New(message)
+		}
 		return result, errors.Join(errors.New("action outcome persistence failed"), completeErr)
 	}
-	result.Intent = &completed
 	if actionErr != nil {
 		if actionErr.Question != nil {
-			question, questionErr := g.raiseQuestion(ctx, connection, *actionErr.Question, taskID, runID, stepID, now)
-			if questionErr == nil {
-				result.Question = &question
+			if questionErr := g.questionResult(ctx, &result, connection, *actionErr.Question, taskID, runID, stepID, now); questionErr != nil {
+				return result, errors.Join(errors.New(actionErr.Message), questionErr)
 			}
 		}
 		return result, errors.New(actionErr.Message)
@@ -198,22 +271,14 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	return result, nil
 }
 
-func (g *Gateway) raiseQuestion(ctx context.Context, connection store.Connection, input store.ProviderQuestionInput, taskID, runID, stepID, now int64) (store.ProviderQuestion, error) {
-	input.ConnectionID = connection.ConnectionID
-	input.OriginatingTaskID = taskID
-	input.OriginatingRunID = runID
-	input.OriginatingStepID = stepID
-	if input.ExpiresAt == 0 {
-		input.ExpiresAt = now + 10*time.Minute.Milliseconds()
-	}
-	question, _, err := g.store.RaiseProviderQuestion(ctx, input, now)
-	return question, err
-}
-
 func (g *Gateway) ReconcileAction(ctx context.Context, actionCallID string) (store.ActionIntent, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	intent, err := g.store.InspectActionIntent(ctx, actionCallID)
+	if err != nil {
+		return intent, err
+	}
+	unlock := g.store.LockConnection(intent.ConnectionID)
+	defer unlock()
+	intent, err = g.store.InspectActionIntent(ctx, actionCallID)
 	if err != nil {
 		return intent, err
 	}
@@ -227,12 +292,22 @@ func (g *Gateway) ReconcileAction(ctx context.Context, actionCallID string) (sto
 	if connection.AccountEpoch != intent.AccountEpoch {
 		return intent, errors.New("uncertain action belongs to a replaced connection epoch")
 	}
+	if connection.Status != store.ConnectionActive {
+		return intent, errors.New("uncertain action cannot reconcile while the connection is " + connection.Status)
+	}
 	adapter, err := adapterFor(g.adapters, connection.Provider)
 	if err != nil {
 		return intent, err
 	}
-	if _, _, err = g.store.AuthorizeConnectionAction(ctx, store.ActionAuthorization{ConnectionID: intent.ConnectionID, ActionID: intent.ActionID, TargetScope: intent.TargetScope, TaskID: intent.TaskID, AttemptID: intent.AttemptID, Now: g.now().UnixMilli()}); err != nil {
+	if intent.GrantID == "" {
+		return intent, errors.New("uncertain action has no recorded authorization grant")
+	}
+	grant, err := g.store.InspectConnectionGrant(ctx, intent.GrantID)
+	if err != nil {
 		return intent, err
+	}
+	if grant.ConnectionID != intent.ConnectionID || grant.AccountEpoch != intent.AccountEpoch || grant.ActionID != intent.ActionID || !store.TargetScopeCovers(connection.Provider, grant.TargetScope, intent.TargetScope) {
+		return intent, errors.New("uncertain action authorization provenance does not match its recorded grant")
 	}
 	credential, err := credentialFor(ctx, g.custody, connection)
 	if err != nil {
@@ -251,7 +326,7 @@ func (g *Gateway) ReconcileAction(ctx context.Context, actionCallID string) (sto
 		receiptText = receipt.String()
 	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	completed, err := g.store.CompleteActionIntent(persistCtx, intent.ActionCallID, state, receiptText, errorText, g.now().UnixMilli())
+	completed, err := g.store.ReconcileActionIntent(persistCtx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, state, receiptText, errorText, g.now().UnixMilli())
 	cancel()
 	return completed, err
 }

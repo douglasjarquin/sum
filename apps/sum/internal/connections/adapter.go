@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -38,7 +37,7 @@ type ExecuteRequest struct {
 type Adapter interface {
 	Provider() string
 	Mutating(actionID string) bool
-	ValidateInput(actionID string, input jsontext.Value) (canonical jsontext.Value, target store.TargetScope, payload jsontext.Value, err error)
+	ValidateInput(actionID string, input jsontext.Value) (canonical jsontext.Value, target store.TargetScope, err error)
 	EnforceScope(actionID string, grantScope, requestScope store.TargetScope) error
 	Execute(ctx context.Context, request ExecuteRequest) (jsontext.Value, *ActionError)
 	Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error)
@@ -192,7 +191,7 @@ func endpointURL(base, path string, query url.Values) (string, error) {
 	return parsed.String(), nil
 }
 
-func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool) (jsontext.Value, *ActionError) {
+func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string) (jsontext.Value, *ActionError) {
 	var body io.Reader
 	if len(payload) != 0 {
 		body = bytes.NewReader(payload)
@@ -212,6 +211,9 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 		}
 		request.Header.Set("Authorization", tokenType+" "+credential.AccessToken)
 	}
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		kind := "failed"
@@ -223,13 +225,20 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 		return nil, &ActionError{Kind: kind, Message: message}
 	}
 	defer response.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 256*1024))
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 256*1024+1))
 	if err != nil {
 		kind := "failed"
 		if mutating {
 			kind = "uncertain"
 		}
 		return nil, &ActionError{Kind: kind, Message: "provider response could not be read completely"}
+	}
+	if len(responseBody) > 256*1024 {
+		kind := "failed"
+		if mutating {
+			kind = "uncertain"
+		}
+		return nil, &ActionError{Kind: kind, Message: "provider response exceeded the receipt size limit"}
 	}
 	var envelope providerQuestionEnvelope
 	if json.Unmarshal(responseBody, &envelope) == nil && envelope.ProviderRequiredQuestion.RequestID != "" {
@@ -275,14 +284,5 @@ func validateConnectionEndpoint(connection store.Connection, provider string) er
 	if connection.ServerURL == "" {
 		return errors.New("connection has no provider server URL")
 	}
-	parsed, err := url.Parse(connection.ServerURL)
-	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return errors.New("connection server URL is not a valid HTTP endpoint")
-	}
-	host := parsed.Hostname()
-	loopback := host == "localhost" || net.ParseIP(host).IsLoopback()
-	if parsed.Scheme == "https" || (parsed.Scheme == "http" && loopback) {
-		return nil
-	}
-	return errors.New("connection server URL must use HTTPS outside loopback")
+	return store.ValidateServerURL(connection.ServerURL)
 }

@@ -127,6 +127,18 @@ func nonNilStrings(values []string) []string {
 	return append([]string{}, values...)
 }
 
+func ValidateServerURL(serverURL string) error {
+	parsed, err := url.Parse(serverURL)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return errors.New("connection server URL must be a valid HTTP or HTTPS endpoint")
+	}
+	host := parsed.Hostname()
+	if parsed.Scheme == "http" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
+		return errors.New("connection server URL must use HTTPS outside loopback")
+	}
+	return nil
+}
+
 func validateCatalog(spec ConnectionSpec) error {
 	if !validProvider(spec.Provider) {
 		return errors.New("connection provider must be notion, google, or github")
@@ -140,13 +152,8 @@ func validateCatalog(spec ConnectionSpec) error {
 	if spec.EventCapabilities == nil {
 		return errors.New("event capabilities must be an explicit JSON slice")
 	}
-	parsed, err := url.Parse(spec.ServerURL)
-	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
-		return errors.New("connection server URL must be a valid HTTP or HTTPS endpoint")
-	}
-	host := parsed.Hostname()
-	if parsed.Scheme == "http" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
-		return errors.New("connection server URL must use HTTPS outside loopback")
+	if err := ValidateServerURL(spec.ServerURL); err != nil {
+		return err
 	}
 	allowed := providerActions[spec.Provider]
 	for _, action := range spec.SupportedActions {
@@ -310,7 +317,51 @@ func (s *Store) RegisterConnection(ctx context.Context, spec ConnectionSpec, now
 }
 
 func (s *Store) InspectConnection(ctx context.Context, connectionID string) (Connection, error) {
-	return scanConnection(s.db.QueryRowContext(ctx, `SELECT `+connectionColumns+` FROM connections WHERE connection_id=?`, connectionID))
+	connection, err := scanConnection(s.db.QueryRowContext(ctx, `SELECT `+connectionColumns+` FROM connections WHERE connection_id=?`, connectionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return connection, errors.New("connection not found")
+	}
+	return connection, err
+}
+
+func (s *Store) ActivateConnectionForEpoch(ctx context.Context, connectionID, accountEpoch, reason string, now int64) error {
+	if connectionID == "" || accountEpoch == "" || now <= 0 {
+		return errors.New("connection activation requires exact identity and time")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE connections SET status='active',health_state='ready',health_reason=?,checked_at=?,updated_at=? WHERE connection_id=? AND account_epoch=? AND status IN ('active','expired','reauth_required')`, reason, now, now, connectionID, accountEpoch)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		var status, epoch string
+		inspectErr := tx.QueryRowContext(ctx, `SELECT status,account_epoch FROM connections WHERE connection_id=?`, connectionID).Scan(&status, &epoch)
+		if errors.Is(inspectErr, sql.ErrNoRows) {
+			return errors.New("connection not found")
+		}
+		if inspectErr != nil {
+			return inspectErr
+		}
+		if epoch != accountEpoch {
+			return errors.New("connection identity changed before oauth credential activation")
+		}
+		if status == ConnectionRemoved {
+			return errors.New("connection was removed before oauth credential activation")
+		}
+		return errors.New("connection cannot activate an oauth credential in its current state")
+	}
+	if err = appendGlobalUpdate(ctx, tx, "connections"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ListConnections(ctx context.Context) ([]Connection, error) {

@@ -227,7 +227,8 @@ func TestMutatingActionReceiptReuseDigestMismatchUncertaintyAndReconciliation(t 
 			}
 			page := strings.TrimPrefix(r.URL.Path, "/v1/pages/")
 			mu.Lock()
-			writes[page], _ = body["content"].(string)
+			encodedBody, _ := json.Marshal(body)
+			writes[page] = string(encodedBody)
 			mu.Unlock()
 			if closeNext.Swap(false) {
 				hijacker, ok := w.(http.Hijacker)
@@ -254,7 +255,7 @@ func TestMutatingActionReceiptReuseDigestMismatchUncertaintyAndReconciliation(t 
 		_, _ = w.Write(response)
 	})
 	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
-	grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
+	writeGrant := grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
 	input := jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"first"}`)
 	first, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: input, IdempotencyKey: "write-1"})
 	if err != nil || first.Intent == nil || first.Intent.State != "confirmed" {
@@ -287,6 +288,9 @@ func TestMutatingActionReceiptReuseDigestMismatchUncertaintyAndReconciliation(t 
 	}
 	if patches.Load() != before {
 		t.Fatalf("uncertain write blindly replayed")
+	}
+	if _, err = fixture.store.RevokeConnectionGrant(t.Context(), writeGrant.GrantID, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
 	}
 	reconciled, err := fixture.gateway.ReconcileAction(t.Context(), uncertain.Intent.ActionCallID)
 	if err != nil || reconciled.State != "confirmed" || !strings.Contains(reconciled.ReceiptJSON, "sum-action:"+uncertain.Intent.ActionCallID) {
@@ -375,5 +379,306 @@ func TestProviderRequiredQuestionIsDurableAndDistinct(t *testing.T) {
 	}
 	if !strings.Contains(stored.Target.String(), "[redacted]") || !strings.Contains(stored.PriorCompletedStepReceipts.String(), "[redacted]") {
 		t.Fatalf("provider question credential material was not redacted: %+v", stored)
+	}
+}
+
+func TestMutatingCompletionNeverOverwritesIdentityUncertainty(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page"}, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":""}`))
+			return
+		}
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
+	type outcome struct {
+		result InvokeResult
+		err    error
+	}
+	outcomes := make(chan outcome, 1)
+	go func() {
+		result, err := fixture.gateway.Invoke(context.Background(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"race"}`), IdempotencyKey: "identity-race"})
+		outcomes <- outcome{result: result, err: err}
+	}()
+	<-entered
+	replacement := store.ConnectionSpec{Provider: fixture.connection.Provider, AccountID: "replacement-account", AccountLabel: "Replacement", WorkspaceID: "ws-1", ServerURL: fixture.server.URL, SupportedActions: fixture.connection.SupportedActions, EventCapabilities: fixture.connection.EventCapabilities}
+	if _, err := fixture.store.ReplaceConnectionAccount(context.Background(), fixture.connection.ConnectionID, replacement, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	completed := <-outcomes
+	if completed.err == nil || completed.result.Intent == nil {
+		t.Fatalf("identity-racing write unexpectedly completed cleanly: %+v %v", completed.result, completed.err)
+	}
+	intent, err := fixture.store.InspectActionIntent(context.Background(), completed.result.Intent.ActionCallID)
+	if err != nil || intent.State != "uncertain" || !strings.Contains(intent.ErrorText, "identity changed") {
+		t.Fatalf("identity replacement uncertainty was overwritten: %+v %v", intent, err)
+	}
+	if _, err = fixture.gateway.ReconcileAction(context.Background(), intent.ActionCallID); err == nil || !strings.Contains(err.Error(), "replaced connection epoch") {
+		t.Fatalf("replaced epoch reconciliation: %v", err)
+	}
+}
+
+func TestGatewaySerializationIsPerConnectionNotGlobal(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	fixture := newGatewayFixture(t, "notion", []string{"notion.read_page"}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/pages/page-1" {
+			enterOnce.Do(func() { close(entered) })
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	firstScope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	secondScope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-2"}
+	grant(t, fixture, "notion.read_page", firstScope, "standing", 0, 0)
+	second, err := fixture.store.RegisterConnection(t.Context(), store.ConnectionSpec{Provider: "notion", AccountID: "acct-2", AccountLabel: "Second", WorkspaceID: "ws-1", ServerURL: fixture.server.URL, SupportedActions: []string{"notion.read_page"}, EventCapabilities: []string{}}, 1002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = fixture.custody.Put(t.Context(), auth.CredentialKey(second.ConnectionID, second.AccountEpoch), auth.Credential{AccessToken: "second-token", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fixture.store.GrantConnection(t.Context(), store.GrantSpec{ConnectionID: second.ConnectionID, AccountEpoch: second.AccountEpoch, ActionID: "notion.read_page", TargetScope: secondScope, GrantKind: "standing", GrantedBy: "owner", OriginatingAuthority: "test"}, 1003); err != nil {
+		t.Fatal(err)
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := fixture.gateway.Invoke(context.Background(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.read_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1"}`)})
+		firstDone <- err
+	}()
+	<-entered
+	secondCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_, secondErr := fixture.gateway.Invoke(secondCtx, InvokeInput{ConnectionID: second.ConnectionID, ActionID: "notion.read_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-2"}`)})
+	cancel()
+	if secondErr != nil {
+		t.Fatalf("independent connection convoyed behind the first request: %v", secondErr)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNotionMutationsUseProviderWireShapesAndVersionHeader(t *testing.T) {
+	type captured struct {
+		method  string
+		path    string
+		version string
+		body    map[string]any
+	}
+	var mu sync.Mutex
+	requests := make([]captured, 0)
+	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page", "notion.append_brief"}, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		raw, _ := io.ReadAll(r.Body)
+		if len(raw) != 0 {
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Errorf("mutation JSON: %v", err)
+			}
+		}
+		mu.Lock()
+		requests = append(requests, captured{method: r.Method, path: r.URL.Path, version: r.Header.Get("Notion-Version"), body: body})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
+	grant(t, fixture, "notion.append_brief", scope, "standing", 0, 0)
+	input := jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"brief"}`)
+	if _, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: input, IdempotencyKey: "shape-update"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: input, IdempotencyKey: "shape-append"}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 2 {
+		t.Fatalf("captured mutation count %d", len(requests))
+	}
+	update := requests[0]
+	if update.method != http.MethodPatch || update.path != "/v1/pages/page-1" || update.version == "" {
+		t.Fatalf("update request shape: %+v", update)
+	}
+	if _, topLevel := update.body["content"]; topLevel {
+		t.Fatalf("update sent the old flat content shape: %+v", update.body)
+	}
+	properties, ok := update.body["properties"].(map[string]any)
+	if !ok || properties["content"] == nil {
+		t.Fatalf("update missing notion properties payload: %+v", update.body)
+	}
+	appendRequest := requests[1]
+	if appendRequest.method != http.MethodPatch || appendRequest.path != "/v1/blocks/page-1/children" || appendRequest.version == "" {
+		t.Fatalf("append request shape: %+v", appendRequest)
+	}
+	children, ok := appendRequest.body["children"].([]any)
+	if !ok || len(children) != 1 {
+		t.Fatalf("append missing notion children block payload: %+v", appendRequest.body)
+	}
+	encoded, _ := json.Marshal(appendRequest.body)
+	if !strings.Contains(string(encoded), "sum-action:") {
+		t.Fatalf("append payload omitted the reconciliation marker: %s", string(encoded))
+	}
+}
+
+func TestNotionReconciliationPaginatesAndRefusesTruncatedReadback(t *testing.T) {
+	credential := auth.Credential{AccessToken: "reconcile-token", TokenType: "Bearer"}
+	intent := store.ActionIntent{ActionCallID: "ac_reconcile", ActionID: "notion.append_brief", TargetScope: store.TargetScope{PageID: "page-1"}}
+	connection := store.Connection{Provider: "notion"}
+	t.Run("pagination", func(t *testing.T) {
+		calls := atomic.Int64{}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.URL.Path != "/v1/blocks/page-1/children" {
+				t.Errorf("append reconciliation readback path %s", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("start_cursor") == "" {
+				_, _ = w.Write([]byte(`{"results":[],"has_more":true,"next_cursor":"cursor-2"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"results":[{"content":"sum-action:ac_reconcile"}],"has_more":false}`))
+		}))
+		defer server.Close()
+		connection.ServerURL = server.URL
+		adapter := DefaultAdapters(server.Client())["notion"]
+		_, applied, err := adapter.Reconcile(t.Context(), connection, intent, credential)
+		if err != nil || !applied || calls.Load() != 2 {
+			t.Fatalf("paginated reconciliation applied=%v calls=%d err=%v", applied, calls.Load(), err)
+		}
+	})
+	t.Run("truncation", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"padding":"` + strings.Repeat("x", 256*1024) + `"}`))
+		}))
+		defer server.Close()
+		connection.ServerURL = server.URL
+		adapter := DefaultAdapters(server.Client())["notion"]
+		_, applied, err := adapter.Reconcile(t.Context(), connection, intent, credential)
+		if err == nil || applied {
+			t.Fatalf("truncated reconciliation readback was settled: applied=%v err=%v", applied, err)
+		}
+	})
+}
+
+func TestProviderQuestionPersistenceFailureIsExplicit(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	fixture := newGatewayFixture(t, "notion", []string{"notion.read_page"}, func(w http.ResponseWriter, r *http.Request) {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"provider_required_question":{"request_id":"persistence-probe","version":1,"action":"notion.confirm_write","target":{},"choices":["allow","decline"]}}`))
+	})
+	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	grant(t, fixture, "notion.read_page", scope, "standing", 0, 0)
+	type outcome struct {
+		result InvokeResult
+		err    error
+	}
+	outcomes := make(chan outcome, 1)
+	go func() {
+		result, err := fixture.gateway.Invoke(context.Background(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.read_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1"}`)})
+		outcomes <- outcome{result: result, err: err}
+	}()
+	<-entered
+	if err := fixture.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	completed := <-outcomes
+	if completed.err == nil || !strings.Contains(completed.err.Error(), "provider question persistence failed") {
+		t.Fatalf("question persistence failure was not explicit: %+v %v", completed.result, completed.err)
+	}
+}
+
+func TestTruncatedReconciliationReadbackLeavesIntentUncertain(t *testing.T) {
+	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page"}, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("fixture does not support hijacking")
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"padding":"` + strings.Repeat("x", 256*1024) + `"}`))
+	})
+	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"truncated-readback"}`), IdempotencyKey: "truncated-readback"})
+	if err == nil || result.Intent == nil || result.Intent.State != "uncertain" {
+		t.Fatalf("lost write response did not become uncertain: %+v %v", result, err)
+	}
+	if _, err = fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID); err == nil || !strings.Contains(err.Error(), "receipt size limit") {
+		t.Fatalf("truncated reconciliation error: %v", err)
+	}
+	intent, err := fixture.store.InspectActionIntent(t.Context(), result.Intent.ActionCallID)
+	if err != nil || intent.State != "uncertain" {
+		t.Fatalf("truncated readback changed uncertain intent: %+v %v", intent, err)
+	}
+}
+
+func TestReconcileUsesRecordedGrantProvenanceAfterRevocation(t *testing.T) {
+	var mu sync.Mutex
+	patchBody := ""
+	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page"}, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			raw, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				t.Errorf("patch body read: %v", readErr)
+			}
+			mu.Lock()
+			patchBody = string(raw)
+			mu.Unlock()
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("fixture does not support hijacking")
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		mu.Lock()
+		content := patchBody
+		mu.Unlock()
+		response, _ := json.Marshal(map[string]string{"content": content})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(response)
+	})
+	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	writeGrant := grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"revoked-grant-reconcile"}`), IdempotencyKey: "revoked-grant-reconcile"})
+	if err == nil || result.Intent == nil || result.Intent.State != "uncertain" || result.Intent.GrantID != writeGrant.GrantID {
+		t.Fatalf("uncertain write provenance: %+v %v", result, err)
+	}
+	if _, err = fixture.store.RevokeConnectionGrant(t.Context(), writeGrant.GrantID, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	reconciled, err := fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID)
+	if err != nil || reconciled.State != "confirmed" {
+		t.Fatalf("reconciliation after write grant revocation: %+v %v", reconciled, err)
 	}
 }

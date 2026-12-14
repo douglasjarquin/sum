@@ -41,6 +41,7 @@ CREATE TABLE action_intents (
  connection_id TEXT NOT NULL REFERENCES connections(connection_id),
  account_epoch TEXT NOT NULL,
  action_id TEXT NOT NULL,
+ grant_id TEXT NOT NULL DEFAULT '',
  target_scope_json TEXT NOT NULL,
  request_digest TEXT NOT NULL,
  task_id INTEGER NOT NULL DEFAULT 0,
@@ -78,7 +79,7 @@ CREATE TABLE provider_questions (
  continuation_ref TEXT NOT NULL DEFAULT '',
  created_at INTEGER NOT NULL,
  updated_at INTEGER NOT NULL,
- UNIQUE(connection_id,provider_request_id,provider_request_version)
+ UNIQUE(connection_id,account_epoch,provider_request_id,provider_request_version)
 );
 CREATE TABLE oauth_attempts (
  attempt_id TEXT PRIMARY KEY,
@@ -86,7 +87,12 @@ CREATE TABLE oauth_attempts (
  account_epoch TEXT NOT NULL,
  provider TEXT NOT NULL,
  mode TEXT NOT NULL,
+ client_id TEXT NOT NULL,
+ auth_endpoint TEXT NOT NULL,
+ token_endpoint TEXT NOT NULL,
+ identity_endpoint TEXT NOT NULL DEFAULT '',
  redirect_uri TEXT NOT NULL,
+ scopes_json TEXT NOT NULL,
  code_challenge TEXT NOT NULL,
  state_hash TEXT NOT NULL,
  status TEXT NOT NULL,
@@ -101,6 +107,7 @@ CREATE TABLE oauth_configs (
  client_id TEXT NOT NULL,
  auth_endpoint TEXT NOT NULL,
  token_endpoint TEXT NOT NULL,
+ identity_endpoint TEXT NOT NULL DEFAULT '',
  redirect_uri TEXT NOT NULL,
  scopes_json TEXT NOT NULL,
  mode TEXT NOT NULL,

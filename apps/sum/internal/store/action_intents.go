@@ -9,10 +9,11 @@ import (
 )
 
 var (
-	ErrActionDigestMismatch = errors.New("action idempotency key was reused with a different request digest")
-	ErrActionInProgress     = errors.New("action intent is already in progress")
-	ErrActionUncertain      = errors.New("action write is uncertain and requires reconciliation")
-	ErrActionTerminal       = errors.New("action idempotency key already reached a terminal state")
+	ErrActionDigestMismatch       = errors.New("action idempotency key was reused with a different request digest")
+	ErrActionInProgress           = errors.New("action intent is already in progress")
+	ErrActionUncertain            = errors.New("action write is uncertain and requires reconciliation")
+	ErrActionTerminal             = errors.New("action idempotency key already reached a terminal state")
+	ErrActionCompletionSuperseded = errors.New("action intent outcome was superseded before ordinary completion")
 )
 
 type ActionAuthorization struct {
@@ -45,6 +46,7 @@ type ActionIntent struct {
 	ConnectionID   string      `json:"connection_id"`
 	AccountEpoch   string      `json:"account_epoch"`
 	ActionID       string      `json:"action_id"`
+	GrantID        string      `json:"grant_id,omitempty"`
 	TargetScope    TargetScope `json:"target_scope"`
 	RequestDigest  string      `json:"request_digest"`
 	TaskID         int64       `json:"task_id,omitempty"`
@@ -136,7 +138,7 @@ func (s *Store) AuthorizeConnectionAction(ctx context.Context, input ActionAutho
 func scanActionIntent(row interface{ Scan(...any) error }) (ActionIntent, error) {
 	var intent ActionIntent
 	var scope string
-	err := row.Scan(&intent.ActionCallID, &intent.IdempotencyKey, &intent.ConnectionID, &intent.AccountEpoch, &intent.ActionID, &scope, &intent.RequestDigest, &intent.TaskID, &intent.AttemptID, &intent.RunID, &intent.StepID, &intent.State, &intent.ReceiptJSON, &intent.ErrorText, &intent.CreatedAt, &intent.UpdatedAt, &intent.ConfirmedAt)
+	err := row.Scan(&intent.ActionCallID, &intent.IdempotencyKey, &intent.ConnectionID, &intent.AccountEpoch, &intent.ActionID, &intent.GrantID, &scope, &intent.RequestDigest, &intent.TaskID, &intent.AttemptID, &intent.RunID, &intent.StepID, &intent.State, &intent.ReceiptJSON, &intent.ErrorText, &intent.CreatedAt, &intent.UpdatedAt, &intent.ConfirmedAt)
 	if err != nil {
 		return intent, err
 	}
@@ -144,7 +146,7 @@ func scanActionIntent(row interface{ Scan(...any) error }) (ActionIntent, error)
 	return intent, err
 }
 
-const actionIntentColumns = `action_call_id,idempotency_key,connection_id,account_epoch,action_id,target_scope_json,request_digest,task_id,attempt_id,run_id,step_id,state,receipt_json,error_text,created_at,updated_at,confirmed_at`
+const actionIntentColumns = `action_call_id,idempotency_key,connection_id,account_epoch,action_id,grant_id,target_scope_json,request_digest,task_id,attempt_id,run_id,step_id,state,receipt_json,error_text,created_at,updated_at,confirmed_at`
 
 func (s *Store) BeginActionIntent(ctx context.Context, input ActionIntentInput) (ActionIntent, bool, error) {
 	var intent ActionIntent
@@ -186,8 +188,8 @@ func (s *Store) BeginActionIntent(ctx context.Context, input ActionIntentInput) 
 	if err != nil {
 		return intent, false, err
 	}
-	intent = ActionIntent{ActionCallID: "ac_" + uuid.NewV7().String(), IdempotencyKey: input.IdempotencyKey, ConnectionID: input.ConnectionID, AccountEpoch: authorized.connection.AccountEpoch, ActionID: input.ActionID, TargetScope: input.TargetScope, RequestDigest: input.RequestDigest, TaskID: input.TaskID, AttemptID: input.AttemptID, RunID: input.RunID, StepID: input.StepID, State: "pending", CreatedAt: input.Now, UpdatedAt: input.Now}
-	_, err = tx.ExecContext(ctx, `INSERT INTO action_intents(`+actionIntentColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`, intent.ActionCallID, intent.IdempotencyKey, intent.ConnectionID, intent.AccountEpoch, intent.ActionID, scope, intent.RequestDigest, intent.TaskID, intent.AttemptID, intent.RunID, intent.StepID, intent.State, intent.ReceiptJSON, intent.ErrorText, intent.CreatedAt, intent.UpdatedAt)
+	intent = ActionIntent{ActionCallID: "ac_" + uuid.NewV7().String(), IdempotencyKey: input.IdempotencyKey, ConnectionID: input.ConnectionID, AccountEpoch: authorized.connection.AccountEpoch, ActionID: input.ActionID, GrantID: authorized.grant.GrantID, TargetScope: input.TargetScope, RequestDigest: input.RequestDigest, TaskID: input.TaskID, AttemptID: input.AttemptID, RunID: input.RunID, StepID: input.StepID, State: "pending", CreatedAt: input.Now, UpdatedAt: input.Now}
+	_, err = tx.ExecContext(ctx, `INSERT INTO action_intents(`+actionIntentColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`, intent.ActionCallID, intent.IdempotencyKey, intent.ConnectionID, intent.AccountEpoch, intent.ActionID, intent.GrantID, scope, intent.RequestDigest, intent.TaskID, intent.AttemptID, intent.RunID, intent.StepID, intent.State, intent.ReceiptJSON, intent.ErrorText, intent.CreatedAt, intent.UpdatedAt)
 	if err != nil {
 		existing, scanErr := scanActionIntent(tx.QueryRowContext(ctx, `SELECT `+actionIntentColumns+` FROM action_intents WHERE connection_id=? AND account_epoch=? AND idempotency_key=?`, input.ConnectionID, authorized.connection.AccountEpoch, input.IdempotencyKey))
 		if scanErr == nil {
@@ -201,15 +203,18 @@ func (s *Store) BeginActionIntent(ctx context.Context, input ActionIntentInput) 
 	return intent, true, nil
 }
 
-func (s *Store) CompleteActionIntent(ctx context.Context, actionCallID, state, receiptJSON, errorText string, now int64) (ActionIntent, error) {
+func (s *Store) CompleteActionIntent(ctx context.Context, actionCallID, connectionID, accountEpoch, state, receiptJSON, errorText string, now int64) (ActionIntent, error) {
 	if state != "confirmed" && state != "failed" && state != "uncertain" && state != "invalidated" {
 		return ActionIntent{}, errors.New("action completion state must be confirmed, failed, uncertain, or invalidated")
+	}
+	if connectionID == "" || accountEpoch == "" {
+		return ActionIntent{}, errors.New("action completion requires the exact connection identity")
 	}
 	confirmedAt := int64(0)
 	if state == "confirmed" {
 		confirmedAt = now
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE action_intents SET state=?,receipt_json=?,error_text=?,updated_at=?,confirmed_at=? WHERE action_call_id=? AND (state='pending' OR state='uncertain')`, state, receiptJSON, errorText, now, confirmedAt, actionCallID)
+	result, err := s.db.ExecContext(ctx, `UPDATE action_intents SET state=?,receipt_json=?,error_text=?,updated_at=?,confirmed_at=? WHERE action_call_id=? AND connection_id=? AND account_epoch=? AND state='pending'`, state, receiptJSON, errorText, now, confirmedAt, actionCallID, connectionID, accountEpoch)
 	if err != nil {
 		return ActionIntent{}, err
 	}
@@ -222,10 +227,42 @@ func (s *Store) CompleteActionIntent(ctx context.Context, actionCallID, state, r
 		if inspectErr != nil {
 			return intent, inspectErr
 		}
-		if intent.State == state && intent.ReceiptJSON == receiptJSON && intent.ErrorText == errorText {
+		if intent.ConnectionID == connectionID && intent.AccountEpoch == accountEpoch && intent.State == state && state != "uncertain" && intent.ReceiptJSON == receiptJSON && intent.ErrorText == errorText {
 			return intent, nil
 		}
-		return intent, errors.New("action intent already reached a different state")
+		return intent, ErrActionCompletionSuperseded
+	}
+	return s.InspectActionIntent(ctx, actionCallID)
+}
+
+func (s *Store) ReconcileActionIntent(ctx context.Context, actionCallID, connectionID, accountEpoch, state, receiptJSON, errorText string, now int64) (ActionIntent, error) {
+	if state != "confirmed" && state != "failed" {
+		return ActionIntent{}, errors.New("action reconciliation state must be confirmed or failed")
+	}
+	if connectionID == "" || accountEpoch == "" {
+		return ActionIntent{}, errors.New("action reconciliation requires the exact connection identity")
+	}
+	confirmedAt := int64(0)
+	if state == "confirmed" {
+		confirmedAt = now
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE action_intents SET state=?,receipt_json=?,error_text=?,updated_at=?,confirmed_at=? WHERE action_call_id=? AND connection_id=? AND account_epoch=? AND state='uncertain'`, state, receiptJSON, errorText, now, confirmedAt, actionCallID, connectionID, accountEpoch)
+	if err != nil {
+		return ActionIntent{}, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return ActionIntent{}, err
+	}
+	if affected == 0 {
+		intent, inspectErr := s.InspectActionIntent(ctx, actionCallID)
+		if inspectErr != nil {
+			return intent, inspectErr
+		}
+		if intent.ConnectionID == connectionID && intent.AccountEpoch == accountEpoch && intent.State == state && intent.ReceiptJSON == receiptJSON && intent.ErrorText == errorText {
+			return intent, nil
+		}
+		return intent, errors.New("action intent is no longer uncertain")
 	}
 	return s.InspectActionIntent(ctx, actionCallID)
 }

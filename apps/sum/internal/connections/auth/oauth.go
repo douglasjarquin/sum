@@ -67,6 +67,8 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int64  `json:"expires_in"`
+	WorkspaceID  string `json:"workspace_id"`
+	BotID        string `json:"bot_id"`
 	Error        string `json:"error"`
 }
 
@@ -98,13 +100,66 @@ func (m *Manager) Close() error {
 		m.loopback = make(map[string]*loopbackCallback)
 		m.loopbackMu.Unlock()
 		for _, callback := range callbacks {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			err = errors.Join(err, callback.server.Shutdown(ctx))
-			cancel()
+			err = errors.Join(err, callback.server.Close())
 			_ = callback.listener.Close()
 		}
 	})
 	return err
+}
+
+func (m *Manager) closeLoopbackAttempt(attemptID string) {
+	m.loopbackMu.Lock()
+	callback, ok := m.loopback[attemptID]
+	if ok {
+		delete(m.loopback, attemptID)
+	}
+	m.loopbackMu.Unlock()
+	if !ok {
+		return
+	}
+	_ = callback.server.Close()
+	_ = callback.listener.Close()
+}
+
+func (m *Manager) discardAttemptArtifacts(ctx context.Context, attempts []store.OAuthAttempt) error {
+	var err error
+	for _, attempt := range attempts {
+		m.closeLoopbackAttempt(attempt.AttemptID)
+		err = errors.Join(err, m.custody.Delete(ctx, verifierKey(attempt.AttemptID)))
+	}
+	return err
+}
+
+func (m *Manager) SweepExpiredAttempts(ctx context.Context) error {
+	expired, err := m.store.ExpireOAuthAttempts(ctx, m.now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	err = errors.Join(err, m.discardAttemptArtifacts(cleanupCtx, expired))
+	cancel()
+	return err
+}
+
+func identityEndpointFor(provider, serverURL, configured string) string {
+	if configured != "" {
+		return configured
+	}
+	parsed, err := url.Parse(serverURL)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	switch provider {
+	case "notion":
+		parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/v1/users/me"
+	case "github":
+		parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/user"
+	default:
+		parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/oauth2/v3/userinfo"
+	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
 }
 
 func CredentialKey(connectionID, accountEpoch string) string {
@@ -194,18 +249,18 @@ func (m *Manager) startLoopbackCallback(connectionID, attemptID, redirectURI str
 		codes := query["code"]
 		if len(states) != 1 || len(codes) != 1 || states[0] == "" || codes[0] == "" {
 			http.Error(w, "OAuth callback was incomplete; return to Sum and restart authorization.", http.StatusBadRequest)
-		} else {
-			state, code := states[0], codes[0]
-			callbackCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			err := m.CompleteAuth(callbackCtx, CallbackInput{ConnectionID: connectionID, AttemptID: attemptID, State: state, Code: code})
-			cancel()
-			if err != nil {
-				http.Error(w, "OAuth authorization could not be completed; return to Sum for the exact error.", http.StatusBadRequest)
-			} else {
-				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				_, _ = w.Write([]byte("Sum connection authorization is complete. You may close this browser tab.\n"))
-			}
+			return
 		}
+		state, code := states[0], codes[0]
+		callbackCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := m.CompleteAuth(callbackCtx, CallbackInput{ConnectionID: connectionID, AttemptID: attemptID, State: state, Code: code})
+		cancel()
+		if err != nil {
+			http.Error(w, "OAuth authorization could not be completed; return to Sum for the exact error.", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("Sum connection authorization is complete. You may close this browser tab.\n"))
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = callback.server.Shutdown(ctx)
@@ -247,6 +302,8 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	if m == nil || m.store == nil || m.custody == nil {
 		return result, errors.New("oauth manager is not configured")
 	}
+	unlock := m.store.LockConnection(input.Config.ConnectionID)
+	defer unlock()
 	connection, err := m.store.InspectConnection(ctx, input.Config.ConnectionID)
 	if err != nil {
 		return result, err
@@ -263,16 +320,28 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	if input.TTL > 30*time.Minute {
 		return result, errors.New("oauth attempt TTL is too long")
 	}
-	if !validEndpoint(input.Config.AuthEndpoint, false) || !validEndpoint(input.Config.TokenEndpoint, false) || !validRedirect(input.Config.Mode, input.Config.RedirectURI) {
+	identityEndpoint := identityEndpointFor(connection.Provider, connection.ServerURL, input.Config.IdentityEndpoint)
+	if identityEndpoint == "" || !validEndpoint(input.Config.AuthEndpoint, false) || !validEndpoint(input.Config.TokenEndpoint, false) || !validEndpoint(identityEndpoint, false) || !validRedirect(input.Config.Mode, input.Config.RedirectURI) {
 		return result, errors.New("oauth endpoints or redirect URI are not valid for the selected mode")
 	}
 	now := m.now().UnixMilli()
 	input.Config.UpdatedAt = now
+	input.Config.IdentityEndpoint = identityEndpoint
 	input.Config.HasClientSecret = input.ClientSecret != ""
 	input.Config.HasRelaySecret = input.RelaySecret != ""
 	if input.Config.Mode == "relay" && input.RelaySecret == "" {
 		return result, errors.New("relay mode requires a configured relay secret")
 	}
+	superseded, err := m.store.InvalidatePendingOAuthAttempts(ctx, connection.ConnectionID)
+	if err != nil {
+		return result, err
+	}
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	if err = m.discardAttemptArtifacts(cleanupCtx, superseded); err != nil {
+		cleanupCancel()
+		return result, errors.New("superseded oauth attempt cleanup failed")
+	}
+	cleanupCancel()
 	state, err := randomURLSafe(32)
 	if err != nil {
 		return result, err
@@ -288,11 +357,15 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 		if err = m.custody.Put(ctx, clientSecretKey(connection.ConnectionID, connection.AccountEpoch), Credential{AccessToken: input.ClientSecret}); err != nil {
 			return result, errors.New("client secret custody write failed")
 		}
+	} else {
+		_ = m.custody.Delete(ctx, clientSecretKey(connection.ConnectionID, connection.AccountEpoch))
 	}
 	if input.RelaySecret != "" {
 		if err = m.custody.Put(ctx, relaySecretKey(connection.ConnectionID, connection.AccountEpoch), Credential{AccessToken: input.RelaySecret}); err != nil {
 			return result, errors.New("relay secret custody write failed")
 		}
+	} else {
+		_ = m.custody.Delete(ctx, relaySecretKey(connection.ConnectionID, connection.AccountEpoch))
 	}
 	if err = m.store.SaveOAuthConfig(ctx, input.Config, now); err != nil {
 		return result, err
@@ -302,7 +375,7 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	}
 	stateSum := sha256.Sum256([]byte(state))
 	expires := now + input.TTL.Milliseconds()
-	attempt := store.OAuthAttempt{AttemptID: attemptID, ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, Mode: input.Config.Mode, RedirectURI: input.Config.RedirectURI, CodeChallenge: challenge, ExpiresAt: expires}
+	attempt := store.OAuthAttempt{AttemptID: attemptID, ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, Mode: input.Config.Mode, ClientID: input.Config.ClientID, AuthEndpoint: input.Config.AuthEndpoint, TokenEndpoint: input.Config.TokenEndpoint, IdentityEndpoint: identityEndpoint, RedirectURI: input.Config.RedirectURI, Scopes: append([]string{}, input.Config.Scopes...), CodeChallenge: challenge, ExpiresAt: expires}
 	var callback *loopbackCallback
 	if input.Config.Mode == "loopback" {
 		callback, err = m.startLoopbackCallback(connection.ConnectionID, attemptID, input.Config.RedirectURI, expires)
@@ -342,7 +415,7 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	return StartResult{AttemptID: attemptID, AuthorizationURL: authURL.String(), ExpiresAt: expires}, nil
 }
 
-func (m *Manager) relayValid(ctx context.Context, config store.OAuthConfig, input CallbackInput, now int64) bool {
+func (m *Manager) relayValid(ctx context.Context, config store.OAuthAttempt, input CallbackInput, now int64) bool {
 	if config.Mode == "loopback" {
 		return input.RelaySignature == "" && input.RelayTime == 0
 	}
@@ -396,30 +469,138 @@ func (m *Manager) tokenRequest(ctx context.Context, endpoint string, values url.
 	return token, false, nil
 }
 
+func identityText(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case float64:
+		if typed == float64(int64(typed)) {
+			return strconv.FormatInt(int64(typed), 10)
+		}
+	}
+	return ""
+}
+
+func collectIdentityValues(value any, key string, depth int, values *[]string) {
+	if depth > 5 {
+		return
+	}
+	switch typed := value.(type) {
+	case map[string]any:
+		for name, item := range typed {
+			if name == key {
+				if text := identityText(item); text != "" {
+					*values = append(*values, text)
+				}
+			}
+			collectIdentityValues(item, key, depth+1, values)
+		}
+	case []any:
+		for _, item := range typed {
+			collectIdentityValues(item, key, depth+1, values)
+		}
+	}
+}
+
+func identityValues(document any, keys ...string) []string {
+	values := make([]string, 0)
+	for _, key := range keys {
+		collectIdentityValues(document, key, 0, &values)
+	}
+	return values
+}
+
+func identityMatch(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) verifyIdentity(ctx context.Context, connection store.Connection, attempt store.OAuthAttempt, token tokenResponse) error {
+	if attempt.IdentityEndpoint == "" {
+		return errors.New("oauth identity verification endpoint is unavailable")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, attempt.IdentityEndpoint, nil)
+	if err != nil {
+		return errors.New("oauth identity verification endpoint is invalid")
+	}
+	request.Header.Set("Accept", "application/json")
+	tokenType := token.TokenType
+	if tokenType == "" {
+		tokenType = "Bearer"
+	}
+	request.Header.Set("Authorization", tokenType+" "+token.AccessToken)
+	response, err := m.client.Do(request)
+	if err != nil {
+		return errors.New("oauth identity verification request failed")
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024+1))
+	if err != nil || len(body) > 64*1024 {
+		return errors.New("oauth identity verification response could not be read")
+	}
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		return errors.New("oauth identity verification endpoint rejected the credential")
+	}
+	var document any
+	if err = json.Unmarshal(body, &document); err != nil {
+		return errors.New("oauth identity verification response was not valid JSON")
+	}
+	accountValues := identityValues(document, "sub", "id", "user_id", "account_id", "login", "bot_id", "email")
+	if token.BotID != "" {
+		accountValues = append(accountValues, token.BotID)
+	}
+	if !identityMatch(accountValues, connection.AccountID) {
+		return errors.New("oauth identity verification failed: browser account does not match the connection account")
+	}
+	if connection.Provider == "notion" && connection.WorkspaceID != "" {
+		workspaceValues := identityValues(document, "workspace_id")
+		if token.WorkspaceID != "" {
+			workspaceValues = append(workspaceValues, token.WorkspaceID)
+		}
+		if !identityMatch(workspaceValues, connection.WorkspaceID) {
+			return errors.New("oauth identity verification failed: provider workspace does not match the connection workspace")
+		}
+	}
+	return nil
+}
+
+func (m *Manager) setConnectionStatus(ctx context.Context, connectionID, status, reason string) {
+	unlock := m.store.LockConnection(connectionID)
+	_, _ = m.store.SetConnectionStatus(ctx, connectionID, status, reason, m.now().UnixMilli())
+	unlock()
+}
+
 func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
 	if input.ConnectionID == "" || input.AttemptID == "" || input.State == "" || input.Code == "" {
 		return errors.New("oauth callback requires attempt, connection, state, and code")
 	}
-	config, err := m.store.LoadOAuthConfig(ctx, input.ConnectionID)
+	attempt, err := m.store.InspectOAuthAttempt(ctx, input.AttemptID)
 	if err != nil {
-		return err
+		return store.ErrOAuthCallbackRejected
+	}
+	if attempt.ConnectionID != input.ConnectionID {
+		return store.ErrOAuthCallbackRejected
 	}
 	now := m.now().UnixMilli()
 	connection, err := m.store.InspectConnection(ctx, input.ConnectionID)
 	if err != nil {
 		return err
 	}
-	if connection.AccountEpoch != config.AccountEpoch {
+	if connection.AccountEpoch != attempt.AccountEpoch {
 		return errors.New("oauth callback does not match the current connection epoch")
 	}
 	if connection.Status == store.ConnectionRemoved {
 		return errors.New("oauth callback belongs to a removed connection")
 	}
-	if !m.relayValid(ctx, config, input, now) {
+	if !m.relayValid(ctx, attempt, input, now) {
 		return errors.New("oauth callback relay authentication failed")
 	}
 	stateSum := sha256.Sum256([]byte(input.State))
-	if err = m.store.ConsumeOAuthAttempt(ctx, input.ConnectionID, config.AccountEpoch, input.AttemptID, hex.EncodeToString(stateSum[:]), now); err != nil {
+	if err = m.store.ConsumeOAuthAttempt(ctx, input.ConnectionID, attempt.AccountEpoch, input.AttemptID, hex.EncodeToString(stateSum[:]), now); err != nil {
 		return err
 	}
 	verifierRecord, err := m.custody.Get(ctx, verifierKey(input.AttemptID))
@@ -429,57 +610,73 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
 	values := url.Values{}
 	values.Set("grant_type", "authorization_code")
 	values.Set("code", input.Code)
-	values.Set("redirect_uri", config.RedirectURI)
-	values.Set("client_id", config.ClientID)
+	values.Set("redirect_uri", attempt.RedirectURI)
+	values.Set("client_id", attempt.ClientID)
 	values.Set("code_verifier", verifierRecord.Credential.AccessToken)
-	if config.HasClientSecret {
-		secret, secretErr := m.custody.Get(ctx, clientSecretKey(config.ConnectionID, config.AccountEpoch))
-		if secretErr != nil || secret.Credential.AccessToken == "" {
-			return errors.New("oauth client secret is unavailable")
-		}
+	if secret, secretErr := m.custody.Get(ctx, clientSecretKey(attempt.ConnectionID, attempt.AccountEpoch)); secretErr == nil && secret.Credential.AccessToken != "" {
 		values.Set("client_secret", secret.Credential.AccessToken)
 	}
-	token, invalidGrant, err := m.tokenRequest(ctx, config.TokenEndpoint, values)
+	token, invalidGrant, err := m.tokenRequest(ctx, attempt.TokenEndpoint, values)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	_ = m.custody.Delete(cleanupCtx, verifierKey(input.AttemptID))
 	cancel()
 	if err != nil {
 		if invalidGrant {
-			_, _ = m.store.SetConnectionStatus(context.WithoutCancel(ctx), input.ConnectionID, store.ConnectionReauthRequired, "provider rejected the authorization grant", m.now().UnixMilli())
+			m.setConnectionStatus(context.WithoutCancel(ctx), input.ConnectionID, store.ConnectionReauthRequired, "provider rejected the authorization grant")
 		}
+		return err
+	}
+	if err = m.verifyIdentity(ctx, connection, attempt, token); err != nil {
 		return err
 	}
 	credential := Credential{AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, TokenType: token.TokenType}
 	if token.ExpiresIn > 0 {
 		credential.ExpiresAt = m.now().Add(time.Duration(token.ExpiresIn) * time.Second).UnixMilli()
 	}
+	unlock := m.store.LockConnection(input.ConnectionID)
 	connection, err = m.store.InspectConnection(ctx, input.ConnectionID)
 	if err != nil {
+		unlock()
 		return err
 	}
-	if connection.AccountEpoch != config.AccountEpoch {
+	if connection.AccountEpoch != attempt.AccountEpoch {
+		unlock()
 		return errors.New("connection identity changed before the OAuth callback completed")
 	}
 	if connection.Status == store.ConnectionRemoved {
+		unlock()
 		return errors.New("connection was removed before the OAuth callback completed")
 	}
-	if err = m.custody.Put(ctx, CredentialKey(input.ConnectionID, config.AccountEpoch), credential); err != nil {
+	credentialKey := CredentialKey(input.ConnectionID, attempt.AccountEpoch)
+	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
+		unlock()
 		return errors.New("oauth credential custody write failed")
 	}
-	if connection.Status == store.ConnectionReauthRequired || connection.Status == store.ConnectionExpired {
-		if _, err = m.store.SetConnectionStatus(ctx, input.ConnectionID, store.ConnectionActive, "oauth credential renewed", m.now().UnixMilli()); err != nil {
-			return err
+	if err = m.store.ActivateConnectionForEpoch(ctx, input.ConnectionID, attempt.AccountEpoch, "oauth credential available", m.now().UnixMilli()); err != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cleanupErr := m.custody.Delete(cleanupCtx, credentialKey)
+		cleanupCancel()
+		unlock()
+		if cleanupErr != nil {
+			return errors.Join(err, errors.New("orphaned oauth credential cleanup failed"))
 		}
+		return err
 	}
-	_, err = m.store.UpdateConnectionHealth(ctx, input.ConnectionID, StateReady, "oauth credential available", m.now().UnixMilli())
-	return err
+	unlock()
+	return nil
 }
 
 func (m *Manager) DiscardEpoch(ctx context.Context, connectionID, accountEpoch string) error {
 	if connectionID == "" || accountEpoch == "" {
 		return errors.New("connection and account epoch are required for credential cleanup")
 	}
+	attempts, err := m.store.ListOAuthAttempts(ctx, connectionID, accountEpoch)
+	if err != nil {
+		return err
+	}
+	artifactErr := m.discardAttemptArtifacts(ctx, attempts)
 	return errors.Join(
+		artifactErr,
 		m.custody.Delete(ctx, CredentialKey(connectionID, accountEpoch)),
 		m.custody.Delete(ctx, clientSecretKey(connectionID, accountEpoch)),
 		m.custody.Delete(ctx, relaySecretKey(connectionID, accountEpoch)),
@@ -513,7 +710,7 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	}
 	record, err := m.custody.Get(ctx, CredentialKey(connectionID, config.AccountEpoch))
 	if err != nil {
-		_, _ = m.store.SetConnectionStatus(ctx, connectionID, store.ConnectionUnavailable, "credential custody is unavailable", m.now().UnixMilli())
+		m.setConnectionStatus(ctx, connectionID, store.ConnectionUnavailable, "credential custody is unavailable")
 		return StateUnavailable, errors.New("credential custody is unavailable")
 	}
 	state := m.CredentialState(ctx, connectionID)
@@ -521,16 +718,16 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 		return state, nil
 	}
 	if state == StateReauthRequired || record.State == StateReauthRequired {
-		_, _ = m.store.SetConnectionStatus(ctx, connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant", m.now().UnixMilli())
+		m.setConnectionStatus(ctx, connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant")
 		return StateReauthRequired, errors.New("credential requires interactive reauthentication")
 	}
 	if state == StateLocked || state == StateUnavailable {
-		_, _ = m.store.SetConnectionStatus(ctx, connectionID, state, "credential custody is not ready", m.now().UnixMilli())
+		m.setConnectionStatus(ctx, connectionID, state, "credential custody is not ready")
 		return state, errors.New("credential custody is not ready")
 	}
 	if record.Credential.RefreshToken == "" {
 		_ = m.custody.MarkState(ctx, CredentialKey(connectionID, config.AccountEpoch), StateExpired)
-		_, _ = m.store.SetConnectionStatus(ctx, connectionID, store.ConnectionExpired, "access token expired without a refresh token", m.now().UnixMilli())
+		m.setConnectionStatus(ctx, connectionID, store.ConnectionExpired, "access token expired without a refresh token")
 		return StateExpired, errors.New("credential expired and has no refresh token")
 	}
 	values := url.Values{}
@@ -548,10 +745,10 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	if err != nil {
 		if invalidGrant {
 			_ = m.custody.MarkState(context.WithoutCancel(ctx), CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
-			_, _ = m.store.SetConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant", m.now().UnixMilli())
+			m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant")
 			return StateReauthRequired, errors.New("credential requires interactive reauthentication")
 		}
-		_, _ = m.store.SetConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionExpired, "oauth token refresh failed", m.now().UnixMilli())
+		m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionExpired, "oauth token refresh failed")
 		return StateExpired, err
 	}
 	credential := record.Credential
@@ -565,31 +762,51 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	} else {
 		credential.ExpiresAt = 0
 	}
+	identityEndpoint := config.IdentityEndpoint
+	if identityEndpoint == "" {
+		identityEndpoint = identityEndpointFor(connection.Provider, connection.ServerURL, "")
+	}
+	identityAttempt := store.OAuthAttempt{IdentityEndpoint: identityEndpoint}
+	if err = m.verifyIdentity(ctx, connection, identityAttempt, token); err != nil {
+		return StateUnavailable, err
+	}
+	unlock := m.store.LockConnection(connectionID)
 	connection, err = m.store.InspectConnection(ctx, connectionID)
 	if err != nil {
+		unlock()
 		return StateUnavailable, err
 	}
 	if connection.AccountEpoch != config.AccountEpoch {
+		unlock()
 		return StateReauthRequired, errors.New("connection identity changed before the OAuth refresh completed")
 	}
 	if connection.Status == store.ConnectionRemoved {
+		unlock()
 		return StateUnavailable, errors.New("connection was removed before the OAuth refresh completed")
 	}
-	if err = m.custody.Put(ctx, CredentialKey(connectionID, config.AccountEpoch), credential); err != nil {
+	credentialKey := CredentialKey(connectionID, config.AccountEpoch)
+	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
+		unlock()
 		return StateUnavailable, errors.New("refreshed credential custody write failed")
 	}
-	if connection.Status == store.ConnectionExpired || connection.Status == store.ConnectionReauthRequired {
-		if _, err = m.store.SetConnectionStatus(ctx, connectionID, store.ConnectionActive, "oauth credential renewed", m.now().UnixMilli()); err != nil {
-			return StateUnavailable, err
+	if err = m.store.ActivateConnectionForEpoch(ctx, connectionID, config.AccountEpoch, "oauth credential renewed", m.now().UnixMilli()); err != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cleanupErr := m.custody.Delete(cleanupCtx, credentialKey)
+		cleanupCancel()
+		unlock()
+		if cleanupErr != nil {
+			return StateUnavailable, errors.Join(err, errors.New("orphaned refreshed credential cleanup failed"))
 		}
-	}
-	if _, err = m.store.UpdateConnectionHealth(ctx, connectionID, StateReady, "oauth credential renewed", m.now().UnixMilli()); err != nil {
 		return StateUnavailable, err
 	}
+	unlock()
 	return StateReady, nil
 }
 
 func (m *Manager) RenewExpired(ctx context.Context) error {
+	if err := m.SweepExpiredAttempts(ctx); err != nil {
+		return err
+	}
 	configs, err := m.store.ListOAuthConfigs(ctx)
 	if err != nil {
 		return err

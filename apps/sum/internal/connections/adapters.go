@@ -27,10 +27,9 @@ func (a *httpAdapter) Mutating(actionID string) bool {
 	return actionID == "notion.update_page" || actionID == "notion.append_brief"
 }
 
-func (a *httpAdapter) ValidateInput(actionID string, input jsontext.Value) (jsontext.Value, store.TargetScope, jsontext.Value, error) {
+func (a *httpAdapter) ValidateInput(actionID string, input jsontext.Value) (jsontext.Value, store.TargetScope, error) {
 	var fields map[string]fieldSpec
 	var target store.TargetScope
-	omit := []string{}
 	switch actionID {
 	case "notion.search":
 		fields = map[string]fieldSpec{"query": {kind: "string"}, "workspace_id": {kind: "string"}}
@@ -47,49 +46,39 @@ func (a *httpAdapter) ValidateInput(actionID string, input jsontext.Value) (json
 	case "github.pr.read":
 		fields = map[string]fieldSpec{"owner": {kind: "string", required: true}, "repo": {kind: "string", required: true}, "number": {kind: "number", required: true}}
 	default:
-		return nil, target, nil, errors.New("unknown typed action")
+		return nil, target, errors.New("unknown typed action")
 	}
 	object, canonical, err := decodeTypedInput(input, fields)
 	if err != nil {
-		return nil, target, nil, err
+		return nil, target, err
 	}
 	if value, ok := object["number"].(float64); ok && math.Trunc(value) != value {
-		return nil, target, nil, errors.New("github pull request number must be an integer")
+		return nil, target, errors.New("github pull request number must be an integer")
 	}
 	switch a.provider {
 	case "notion":
 		target.WorkspaceID = stringField(object, "workspace_id")
 		target.PageID = stringField(object, "page_id")
-		omit = append(omit, "workspace_id")
-		if actionID != "notion.search" {
-			omit = append(omit, "page_id")
-		}
 	case "google":
 		target.DocumentID = stringField(object, "document_id")
 		if docID := stringField(object, "doc_id"); docID != "" {
 			if target.DocumentID != "" && target.DocumentID != docID {
-				return nil, target, nil, errors.New("google document id aliases conflict")
+				return nil, target, errors.New("google document id aliases conflict")
 			}
 			target.DocumentID = docID
 		}
 		if actionID == "google.docs.read" && target.DocumentID == "" {
-			return nil, target, nil, errors.New("google docs read requires doc_id")
+			return nil, target, errors.New("google docs read requires doc_id")
 		}
 		target.FolderID = stringField(object, "folder_id")
-		omit = append(omit, "folder_id", "document_id", "doc_id")
 	case "github":
 		target.Owner = stringField(object, "owner")
 		target.Repo = stringField(object, "repo")
-		omit = append(omit, "owner", "repo")
 	}
-	if err = storeTargetScopeValid(a.provider, target); err != nil {
-		return nil, target, nil, err
+	if err = store.ValidateTargetScope(a.provider, target); err != nil {
+		return nil, target, err
 	}
-	return canonical, target, copyPayload(object, omit...), nil
-}
-
-func storeTargetScopeValid(provider string, scope store.TargetScope) error {
-	return store.ValidateTargetScope(provider, scope)
+	return canonical, target, nil
 }
 
 func (a *httpAdapter) EnforceScope(actionID string, grantScope, requestScope store.TargetScope) error {
@@ -98,20 +87,6 @@ func (a *httpAdapter) EnforceScope(actionID string, grantScope, requestScope sto
 	}
 	if !store.TargetScopeCovers(a.provider, grantScope, requestScope) {
 		return errors.New("action target is outside the granted concrete destination scope")
-	}
-	switch a.provider {
-	case "notion":
-		if grantScope.WorkspaceID != "" && grantScope.PageID == "" && requestScope.WorkspaceID != grantScope.WorkspaceID {
-			return errors.New("notion workspace destination cannot be verified")
-		}
-	case "google":
-		if grantScope.FolderID != "" && requestScope.FolderID != grantScope.FolderID {
-			return errors.New("google folder restriction cannot be verified for this request")
-		}
-	case "github":
-		if !store.ScopeEmpty(grantScope) && (requestScope.Owner != grantScope.Owner || requestScope.Repo != grantScope.Repo) {
-			return errors.New("github owner/repo restriction cannot be verified for this request")
-		}
 	}
 	return nil
 }
@@ -151,11 +126,11 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	case "notion.update_page":
 		method = http.MethodPatch
 		path = "/v1/pages/" + url.PathEscape(stringField(input, "page_id"))
-		payload = mutationPayload(input, request.IntentID)
+		payload = mutationPayload(input, request.ActionID, request.IntentID)
 	case "notion.append_brief":
-		method = http.MethodPost
+		method = http.MethodPatch
 		path = "/v1/blocks/" + url.PathEscape(stringField(input, "page_id")) + "/children"
-		payload = mutationPayload(input, request.IntentID)
+		payload = mutationPayload(input, request.ActionID, request.IntentID)
 	case "google.drive.search":
 		path = "/drive/v3/files"
 		query.Set("q", stringField(input, "query"))
@@ -190,37 +165,73 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	if err != nil {
 		return nil, &ActionError{Kind: "failed", Message: err.Error()}
 	}
-	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating)
+	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, providerHeaders(a.provider))
 }
 
-func mutationPayload(input map[string]any, intentID string) jsontext.Value {
-	copy := make(map[string]any, len(input)+1)
-	for key, value := range input {
-		if key != "workspace_id" && key != "page_id" {
-			copy[key] = value
-		}
+func providerHeaders(provider string) map[string]string {
+	if provider == "notion" {
+		return map[string]string{"Notion-Version": "2022-06-28"}
 	}
-	content, _ := copy["content"].(string)
-	if !strings.Contains(content, "sum-action:"+intentID) {
-		copy["content"] = content + "\n<!-- sum-action:" + intentID + " -->"
+	return nil
+}
+
+func notionText(content string) []any {
+	return []any{map[string]any{"type": "text", "text": map[string]any{"content": content}}}
+}
+
+func mutationPayload(input map[string]any, actionID, intentID string) jsontext.Value {
+	content, _ := input["content"].(string)
+	marker := "sum-action:" + intentID
+	if !strings.Contains(content, marker) {
+		content += "\n<!-- " + marker + " -->"
 	}
-	body, _ := json.Marshal(copy)
-	return jsontext.Value(body)
+	var body map[string]any
+	if actionID == "notion.append_brief" {
+		body = map[string]any{"children": []any{map[string]any{"object": "block", "type": "paragraph", "paragraph": map[string]any{"rich_text": notionText(content)}}}}
+	} else {
+		body = map[string]any{"properties": map[string]any{"content": map[string]any{"rich_text": notionText(content)}}}
+	}
+	encoded, _ := json.Marshal(body)
+	return jsontext.Value(encoded)
 }
 
 func (a *routedHTTPAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error) {
 	if a.provider != "notion" || (intent.ActionID != "notion.update_page" && intent.ActionID != "notion.append_brief") {
 		return nil, false, errors.New("reconciliation is not implemented for this action")
 	}
-	endpoint, err := endpointURL(connection.ServerURL, "/v1/pages/"+url.PathEscape(intent.TargetScope.PageID), nil)
-	if err != nil {
-		return nil, false, err
+	path := "/v1/pages/" + url.PathEscape(intent.TargetScope.PageID)
+	query := url.Values{}
+	if intent.ActionID == "notion.append_brief" {
+		path = "/v1/blocks/" + url.PathEscape(intent.TargetScope.PageID) + "/children"
+		query.Set("page_size", "100")
 	}
-	receipt, actionErr := doProviderHTTP(ctx, a.client, http.MethodGet, endpoint, nil, credential, false)
-	if actionErr != nil {
-		return nil, false, errors.New(actionErr.Message)
+	var receipt jsontext.Value
+	for page := 0; page < 20; page++ {
+		endpoint, err := endpointURL(connection.ServerURL, path, query)
+		if err != nil {
+			return nil, false, err
+		}
+		var actionErr *ActionError
+		receipt, actionErr = doProviderHTTP(ctx, a.client, http.MethodGet, endpoint, nil, credential, false, providerHeaders(a.provider))
+		if actionErr != nil {
+			return nil, false, errors.New(actionErr.Message)
+		}
+		if strings.Contains(receipt.String(), "sum-action:"+intent.ActionCallID) {
+			return receipt, true, nil
+		}
+		if intent.ActionID != "notion.append_brief" {
+			return receipt, false, nil
+		}
+		var page struct {
+			NextCursor string `json:"next_cursor"`
+			HasMore    bool   `json:"has_more"`
+		}
+		if err := json.Unmarshal(receipt, &page); err != nil || !page.HasMore || page.NextCursor == "" {
+			return receipt, false, nil
+		}
+		query.Set("start_cursor", page.NextCursor)
 	}
-	return receipt, strings.Contains(receipt.String(), "sum-action:"+intent.ActionCallID), nil
+	return receipt, false, errors.New("notion reconciliation pagination exceeded the bounded readback limit")
 }
 
 func DefaultAdapters(client *http.Client) map[string]Adapter {

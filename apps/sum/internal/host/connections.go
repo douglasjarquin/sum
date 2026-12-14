@@ -37,6 +37,58 @@ func scrubSensitive(message string, req protocol.Request) string {
 	return message
 }
 
+func (h *Host) pauseConnection(ctx context.Context, connectionID string, now int64) (store.Connection, error) {
+	unlock := h.store.LockConnection(connectionID)
+	defer unlock()
+	return h.store.PauseConnection(ctx, connectionID, now)
+}
+
+func (h *Host) resumeConnection(ctx context.Context, connectionID string, now int64) (store.Connection, error) {
+	unlock := h.store.LockConnection(connectionID)
+	defer unlock()
+	return h.store.ResumeConnection(ctx, connectionID, now)
+}
+
+func (h *Host) replaceConnectionAccount(ctx context.Context, connectionID string, spec store.ConnectionSpec, now int64) (store.Connection, error) {
+	unlock := h.store.LockConnection(connectionID)
+	defer unlock()
+	prior, err := h.store.InspectConnection(ctx, connectionID)
+	if err != nil {
+		return store.Connection{}, err
+	}
+	connection, err := h.store.ReplaceConnectionAccount(ctx, connectionID, spec, now)
+	if err != nil {
+		return connection, err
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	cleanupErr := h.oauth.DiscardEpoch(cleanupCtx, connectionID, prior.AccountEpoch)
+	cancel()
+	if cleanupErr != nil {
+		return connection, errors.New("account replaced, but prior credential custody cleanup failed")
+	}
+	return connection, nil
+}
+
+func (h *Host) removeConnection(ctx context.Context, connectionID string, now int64) (store.Connection, error) {
+	unlock := h.store.LockConnection(connectionID)
+	defer unlock()
+	prior, err := h.store.InspectConnection(ctx, connectionID)
+	if err != nil {
+		return store.Connection{}, err
+	}
+	connection, err := h.store.RemoveConnection(ctx, connectionID, now)
+	if err != nil {
+		return connection, err
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	cleanupErr := h.oauth.DiscardEpoch(cleanupCtx, connectionID, prior.AccountEpoch)
+	cancel()
+	if cleanupErr != nil {
+		return connection, errors.New("connection removed, but credential custody cleanup failed")
+	}
+	return connection, nil
+}
+
 func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 	response := protocol.Response{Version: protocol.Version}
 	now := connectionNow(h)
@@ -67,13 +119,13 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 		err = h.connectionHealth(ctx, req.ConnectionID, &response)
 	case "pause-connection":
 		var connection store.Connection
-		connection, err = h.store.PauseConnection(ctx, req.ConnectionID, now)
+		connection, err = h.pauseConnection(ctx, req.ConnectionID, now)
 		if err == nil {
 			response.Connection = &connection
 		}
 	case "resume-connection":
 		var connection store.Connection
-		connection, err = h.store.ResumeConnection(ctx, req.ConnectionID, now)
+		connection, err = h.resumeConnection(ctx, req.ConnectionID, now)
 		if err == nil {
 			response.Connection = &connection
 		}
@@ -82,37 +134,15 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 			err = errors.New("replacement connection spec is required")
 			break
 		}
-		var prior store.Connection
-		prior, err = h.store.InspectConnection(ctx, req.ConnectionID)
-		if err != nil {
-			break
-		}
 		var connection store.Connection
-		connection, err = h.store.ReplaceConnectionAccount(ctx, req.ConnectionID, *req.ConnectionSpec, now)
+		connection, err = h.replaceConnectionAccount(ctx, req.ConnectionID, *req.ConnectionSpec, now)
 		if err == nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			cleanupErr := h.oauth.DiscardEpoch(cleanupCtx, req.ConnectionID, prior.AccountEpoch)
-			cancel()
-			if cleanupErr != nil {
-				err = errors.New("account replaced, but prior credential custody cleanup failed")
-			}
 			response.Connection = &connection
 		}
 	case "remove-connection":
-		var prior store.Connection
-		prior, err = h.store.InspectConnection(ctx, req.ConnectionID)
-		if err != nil {
-			break
-		}
 		var connection store.Connection
-		connection, err = h.store.RemoveConnection(ctx, req.ConnectionID, now)
+		connection, err = h.removeConnection(ctx, req.ConnectionID, now)
 		if err == nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			cleanupErr := h.oauth.DiscardEpoch(cleanupCtx, req.ConnectionID, prior.AccountEpoch)
-			cancel()
-			if cleanupErr != nil {
-				err = errors.New("connection removed, but credential custody cleanup failed")
-			}
 			response.Connection = &connection
 		}
 	case "grant-connection":
