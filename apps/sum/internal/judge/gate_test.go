@@ -4,11 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExactCheckBeforeJev(t *testing.T) {
@@ -74,6 +78,66 @@ func TestExactCheckBeforeJev(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(body)), "\n")
 	if len(lines) != 4 || lines[0] != "contract" || lines[1] != "contract" || lines[2] != "digest" || lines[3] != "judgment" {
 		t.Fatalf("judgment did not follow the exact check: %#v", lines)
+	}
+}
+
+func TestExplicitEmptyCategoriesSerializeAsEmptyArray(t *testing.T) {
+	body, err := consumerInvocation("reviewer", nil, 1, 1, true, []string{}, []byte(`{"use":"reviewer"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document struct {
+		Policy struct {
+			Categories []string `json:"permitted_data_categories"`
+		} `json:"policy"`
+	}
+	if json.Unmarshal(body, &document) != nil {
+		t.Fatalf("invocation is not JSON: %s", body)
+	}
+	if document.Policy.Categories == nil || len(document.Policy.Categories) != 0 || !strings.Contains(string(body), `"permitted_data_categories":[]`) {
+		t.Fatalf("explicit empty categories did not serialize as an empty array: %s", body)
+	}
+}
+
+func TestExplicitEmptyQualifiedCapabilitiesSerializeAsEmptyArray(t *testing.T) {
+	body, err := consumerInvocation("reviewer", []string{}, 1, 1, true, nil, []byte(`{"use":"reviewer"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document struct {
+		Policy struct {
+			Qualified []string `json:"qualified_capabilities"`
+		} `json:"policy"`
+	}
+	if err = json.Unmarshal(body, &document); err != nil {
+		t.Fatal(err)
+	}
+	if document.Policy.Qualified == nil || len(document.Policy.Qualified) != 0 || !strings.Contains(string(body), `"qualified_capabilities":[]`) || strings.Contains(string(body), `"qualified_capabilities":["native"]`) {
+		t.Fatalf("explicit empty qualified capabilities did not serialize as an empty array: %s", body)
+	}
+}
+
+func TestRealHelperAcceptsExplicitEmptyCategories(t *testing.T) {
+	_, source, _, _ := runtime.Caller(0)
+	repo := filepath.Clean(filepath.Join(filepath.Dir(source), "../../../.."))
+	binary := Artifact(repo)
+	if _, err := os.Stat(binary); err != nil {
+		t.Skip("qualified local judge artifact is not built")
+	}
+	body, err := consumerInvocation("reviewer", nil, 1, 1, true, []string{}, []byte(`{"use":"reviewer"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "digest")
+	cmd.Stdin = strings.NewReader(string(body))
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("real helper rejected explicit empty categories: %v output %s invocation %s", err, output, body)
+	}
+	if !validDigest(strings.TrimSpace(string(output))) {
+		t.Fatalf("real helper digest for explicit empty categories: %q", output)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,8 +20,10 @@ import (
 )
 
 type terminalReadback struct {
+	Socket         string
 	Live           bool
 	Finished       bool
+	State          string
 	Status         string
 	Workspace      string
 	Host           string
@@ -34,6 +37,10 @@ type terminalReadback struct {
 	TaskID         int64
 	Attempt        int64
 	Argv           []string
+}
+
+func (observed terminalReadback) listedTerminal() store.ListedTerminal {
+	return store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
 }
 
 // WorkerLauncher is the qualified HC boundary. A nil launcher uses the installed hc binary.
@@ -193,6 +200,7 @@ func parseTerminalReadback(stdout, address string) (terminalReadback, error) {
 	var payload struct {
 		Cwd      string   `json:"cwd"`
 		Address  string   `json:"address"`
+		State    string   `json:"state"`
 		Argv     []string `json:"argv"`
 		Template string   `json:"template"`
 		Model    string   `json:"model"`
@@ -203,7 +211,7 @@ func parseTerminalReadback(stdout, address string) (terminalReadback, error) {
 	if payload.Address != "" && payload.Address != address {
 		return terminalReadback{}, errors.New("hc readback does not match the verified launch")
 	}
-	return terminalReadback{Live: identity.Live, Finished: identity.Terminal, Status: status, Workspace: payload.Cwd, Model: payload.Model, Template: payload.Template, Address: payload.Address, Name: identity.Name, TaskID: identity.TaskID, Attempt: identity.Attempt, Argv: payload.Argv}, nil
+	return terminalReadback{Live: identity.Live, Finished: identity.Terminal, State: payload.State, Status: status, Workspace: payload.Cwd, Model: payload.Model, Template: payload.Template, Address: payload.Address, Name: identity.Name, TaskID: identity.TaskID, Attempt: identity.Attempt, Argv: payload.Argv}, nil
 }
 
 func (r realLauncher) ObservedArgv(ctx context.Context, address string) ([]string, error) {
@@ -252,9 +260,9 @@ func (r realLauncher) Read(ctx context.Context, address string) (string, error) 
 		return "", hcclient.Failure(stdout, stderr, "read was not accepted")
 	}
 	if stdout != "" {
-		return stdout, nil
+		return hcclient.ReadScreenText(stdout)
 	}
-	return stderr, nil
+	return "", errors.New("hc read response has no terminal text")
 }
 
 func (r realLauncher) Keys(ctx context.Context, address string, keys []string) error {
@@ -291,7 +299,7 @@ func (h *Host) taskNow() int64 {
 func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	response := protocol.Response{Version: protocol.Version}
 	now := h.taskNow()
-	ctx := context.Background()
+	ctx := h.requestContext()
 	var task store.WorkTask
 	var err error
 	switch req.Command {
@@ -341,13 +349,14 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	case "interrupt-worker":
 		task, err = h.interruptWorker(ctx, req, now)
 	case "attach-worker":
-		task, attach, attachErr := h.attachWorker(ctx, req, now)
+		task, attach, socket, attachErr := h.attachWorker(ctx, req, now)
 		if attachErr != nil {
 			response.Error = attachErr.Error()
 			return response
 		}
 		response.Task = &task
 		response.Attach = attach
+		response.AttachSocket = socket
 		return response
 	case "select-worker":
 		task, err = h.selectWorker(ctx, req, now)
@@ -372,7 +381,7 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 			return response
 		}
 		response.Task = &task
-		response.Screen = screen
+		response.Screen = &screen
 		return response
 	case "cancel-task":
 		task, err = h.cancelWorker(ctx, req, now)
@@ -543,6 +552,9 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		}
 		namedExpected = append([]string(nil), req.InspectedArgv...)
 		namedScalar = req.InspectedCommand
+		if namedScalar == "" {
+			namedScalar = namedTemplateScalar(task.Selection.Template)
+		}
 		if !namedCommandAgrees(task.Selection.Harness, req.InspectedHarness, req.InspectedExecutable, req.InspectedNoDaemon) {
 			h.scopeMu.Unlock()
 			return task, errors.New("launch refused: argv does not match the verified launch")
@@ -575,7 +587,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 			h.scopeMu.Unlock()
 			return task, errors.New("launch refused: machine and account authority cannot be verified")
 		}
-		authority, authErr := h.launchAuthority.VerifyLaunch(ctx, task, identity)
+		authority, authErr := h.verifyLaunchAuthority(ctx, task, identity)
 		if authErr != nil || authority.Core != identity || authority.Host == "" || authority.Account == "" || (approvedAccount != "" && authority.Account != approvedAccount) {
 			h.scopeMu.Unlock()
 			return task, errors.New("launch refused: machine and account authority cannot be verified")
@@ -708,7 +720,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		if readErr != nil {
 			return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", errors.New("launch refused: current machine or account authority is unavailable"))
 		}
-		authority, authErr := h.launchAuthority.VerifyLaunch(ctx, current, expected)
+		authority, authErr := h.verifyLaunchAuthority(ctx, current, expected)
 		accountNow, scopeErr := h.currentScopeAllows(ctx, scopeReq)
 		if authErr != nil || authority.Core != expected || authority.Host != intent.OriginalHost || authority.Account != intent.OriginalAccount || scopeErr != nil || accountNow != approvedAccount {
 			return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", errors.New("launch refused: current machine or account authority is unavailable"))
@@ -734,36 +746,57 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, kind, err)
 	}
 	if record.Kind == "started" {
+		unlockPublication := h.lockPublication(intent.ID)
+		defer unlockPublication()
+		lockedIntent, ownership, loadErr := h.lockedPublicationState(ctx, req, intent.ID, now)
+		if loadErr != nil {
+			return store.WorkTask{}, fmt.Errorf("verified containment was unavailable: writer ownership is uncertain: %w", loadErr)
+		}
+		switch classifyWriterPublication(ownership, lockedIntent, record.Address) {
+		case writerPublicationWinner:
+			return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+		case writerPublicationUncertain:
+			return store.WorkTask{}, writerOwnershipUncertainty()
+		}
+		intent = lockedIntent
 		scopeReq, scopeErr = frozenLaunchRequest(req, task.Selection)
 		if scopeErr != nil {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", scopeErr)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, scopeErr)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 		if accountNow, scopeErr := h.currentScopeAllows(ctx, scopeReq); scopeErr != nil || accountNow != approvedAccount {
 			record.Kind = "ambiguous"
 			if scopeErr == nil {
 				scopeErr = errors.New("launch refused: the current grant is not usable")
 			}
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", scopeErr)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, scopeErr)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
-		observed, obsErr := h.readbackForIntent(ctx, intent, record.Address)
+		verifyCtx, cancelVerify := h.boundedVerifiedControl(ctx)
+		observed, obsErr := h.readbackForIntent(verifyCtx, intent, record.Address)
 		if obsErr != nil {
+			cancelVerify()
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("hc readback is not readable"))
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, errors.New("hc readback is not readable"))
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 		named := task.Selection != nil && task.Selection.Template != ""
 		expectedArgv := namedExpected
 		if len(expectedArgv) == 0 {
 			expectedArgv = req.Argv
 		}
-		observed, obsErr = h.qualifyLiveAuthority(ctx, task, intent, observed)
+		observed, obsErr = h.qualifyLiveAuthority(verifyCtx, task, intent, observed)
+		cancelVerify()
 		if obsErr != nil {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", obsErr)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, obsErr)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
-		if !qualifiedLiveWorker(intent, task.ID, record.Address, observed) || record.Address == "" || observed.Workspace != cwd || observed.Host == "" || !approvedHostMatches(task, observed.Host) || (len(expectedArgv) > 0 && !argvReadbackMatches(expectedArgv, observed.Argv, named, namedScalar)) || (named && observed.Template != task.Selection.Template) || (approvedAccount != "" && observed.Account != approvedAccount) {
+		if !qualifiedLiveWorker(intent, task.ID, record.Address, observed) || record.Address == "" || observed.Workspace != cwd || observed.Host == "" || !approvedHostMatches(task, observed.Host) || (len(expectedArgv) > 0 && !argvReadbackMatches(expectedArgv, observed.Argv, named, namedScalar)) || (named && !templateReadbackMatches(task.Selection.Template, observed.Template)) || (approvedAccount != "" && observed.Account != approvedAccount) {
 			record.Kind = "rejected"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("launch refused: HC readback does not match the verified launch"))
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, errors.New("launch refused: HC readback does not match the verified launch"))
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 		record.Workspace = observed.Workspace
 		record.Host = observed.Host
@@ -774,28 +807,33 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		freshAccount, grantErr := currentGrantAllows(task, scopeReq, time.Now().UnixMilli())
 		if grantErr != nil || freshAccount != approvedAccount || (freshAccount != "" && !hostAccountAllows(h.accountEvidence, &freshAccount)) {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("launch refused: the current grant is not usable"))
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, errors.New("launch refused: the current grant is not usable"))
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 		}
 	}
 	if record.Kind == "started" && approvedAccount != "" && record.Account != approvedAccount {
 		record.Kind = "rejected"
-		return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", errors.New("launch refused: HC readback does not match the approved account"))
+		cause := h.withStartedContainment(ctx, task, intent, record.Address, errors.New("launch refused: HC readback does not match the approved account"))
+		return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "ambiguous", cause)
 	}
 	if record.Kind == "started" && task.Selection != nil && (task.Selection.ReservationState == admission.Reserved || task.Selection.ReservationState == admission.Uncertain) && task.Selection.ReservationID != "" {
-		if err = h.bindPrivateCommand(ctx, &req, task.Selection); err != nil && (task.Selection.Template != "") {
+		if err = h.bindPrivateCommand(ctx, &req, task.Selection); err != nil {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", err)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, err)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", cause)
 		}
 		if err = h.claimReserved(ctx, req.Space, task, cwd, req.CurrentRevision, strconv.FormatInt(intent.ID, 10)); err != nil {
 			record.Kind = "ambiguous"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", err)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, err)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", cause)
 		}
 		task.Selection.ReservationState = admission.Active
 	}
 	if record.Kind == "started" && intent.ReservationID != "" {
 		if err = h.requireHeldActive(ctx, req, task, &intent, now); err != nil {
 			record.Kind = "rejected"
-			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", err)
+			cause := h.withStartedContainment(ctx, task, intent, record.Address, err)
+			return store.WorkTask{}, h.recordLaunchResultFailure(ctx, req, task, &intent, record, "", cause)
 		}
 	}
 	if record.Kind == "started" {
@@ -805,27 +843,36 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	recordErr := h.store.RecordLaunch(recordCtx, intent.ID, record)
 	recordCancel()
 	if recordErr != nil {
+		if record.Kind == "started" {
+			if errors.Is(recordErr, store.ErrUnresolvedLaunch) {
+				return store.WorkTask{}, h.withPublicationConflictContainment(ctx, task, intent, record.Address, recordErr)
+			}
+			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, recordErr)
+		}
 		return store.WorkTask{}, recordErr
 	}
 	if err := ctx.Err(); err != nil {
+		if record.Kind == "started" {
+			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
+		}
 		return store.WorkTask{}, err
 	}
 	if record.Kind == "started" && intent.ReservationID != "" {
 		if err = h.requireHeldActive(ctx, req, task, &intent, now); err != nil {
 			_ = h.store.UnresolvePublication(ctx, intent.ID)
-			return store.WorkTask{}, err
+			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
 		}
 	}
 	if record.Kind == "started" {
 		if intent.ReservationID != "" {
 			if err = h.writerStillHeld(ctx, req, task, intent); err != nil {
 				_ = h.store.UnresolvePublication(ctx, intent.ID)
-				return store.WorkTask{}, err
+				return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
 			}
 		}
 		if err = h.store.PublishWriter(ctx, intent.ID); err != nil {
 			_ = h.store.UnresolvePublication(ctx, intent.ID)
-			return store.WorkTask{}, err
+			return store.WorkTask{}, h.withPublicationConflictContainment(ctx, task, intent, record.Address, err)
 		}
 	}
 	if record.Kind != "started" {
@@ -1021,16 +1068,33 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	}
 	if settled.Outcome == "matched-live" {
+		unlockPublication := h.lockPublication(settled.ID)
+		defer unlockPublication()
+		lockedSettled, ownership, loadErr := h.lockedPublicationState(ctx, req, settled.ID, now)
+		if loadErr != nil {
+			return task, fmt.Errorf("verified containment was unavailable: writer ownership is uncertain: %w", loadErr)
+		}
+		switch classifyWriterPublication(ownership, lockedSettled, lockedSettled.Address) {
+		case writerPublicationWinner:
+			return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+		case writerPublicationUncertain:
+			return task, writerOwnershipUncertainty()
+		}
+		if lockedSettled.Outcome != "matched-live" {
+			return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+		}
+		settled = lockedSettled
+		intent = lockedSettled
 		checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 		if inspErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, inspErr
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, inspErr)
 		}
 		task = withOwner(task, owner)
 		scopeReq, scopeErr := frozenLaunchRequest(checked, owner)
 		if scopeErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, scopeErr
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 		}
 		if settled.Address == "" || settled.Cwd == "" {
 			h.noteUncertainReservation(ctx, req, task, settled)
@@ -1040,17 +1104,17 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 		named := template != ""
 		if obsErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, errors.New("hc readback is not readable")
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("hc readback is not readable"))
 		}
 		bound := attemptTask(task, owner, settled.ReservationID)
 		observed, obsErr = h.qualifyLiveAuthority(ctx, bound, settled, observed)
 		if obsErr != nil {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, obsErr
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, obsErr)
 		}
-		if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && observed.Template != template) {
+		if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && !templateReadbackMatches(template, observed.Template)) {
 			h.noteUncertainReservation(ctx, req, task, settled)
-			return task, errors.New("launch refused: HC readback does not match the verified launch")
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("launch refused: HC readback does not match the verified launch"))
 		}
 		grantAccount, err := h.currentScopeAllows(ctx, scopeReq)
 		if err != nil || (grantAccount != "" && observed.Account != grantAccount) {
@@ -1058,39 +1122,42 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 			if err == nil {
 				err = errors.New("launch refused: HC readback does not match the verified launch")
 			}
-			return task, err
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		observedHost := observed.Host
 		observedWorkspace := observed.Workspace
 		observedAccount := observed.Account
 		if settled.State != "dispatching" && settled.State != "ambiguous" {
-			return task, errors.New("launch refused: HC readback does not match the verified launch")
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("launch refused: HC readback does not match the verified launch"))
 		}
 		if intent.ReservationID != "" {
 			if err = h.requireHeldActive(ctx, req, bound, &settled, now); err != nil {
-				return task, err
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 			}
 		} else if err = h.isolatedCustody(ctx, req, bound, settled.Cwd, settled.ID, settled.ReservationID); err != nil {
-			return task, err
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		if err = h.store.RecordLaunch(ctx, settled.ID, store.LaunchRecord{Kind: "started", Address: settled.Address, Host: observedHost, Workspace: observedWorkspace, Account: observedAccount, Pending: true}); err != nil {
-			return task, err
+			if errors.Is(err, store.ErrUnresolvedLaunch) {
+				return task, h.withPublicationConflictContainment(ctx, task, settled, settled.Address, err)
+			}
+			return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 		if intent.ReservationID != "" {
 			if err = h.requireHeldActive(ctx, req, bound, &settled, now); err != nil {
 				_ = h.store.UnresolvePublication(ctx, settled.ID)
-				return task, err
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 			}
 		}
 		if settled.ReservationID != "" {
 			if err = h.writerStillHeld(ctx, req, bound, settled); err != nil {
 				_ = h.store.UnresolvePublication(ctx, settled.ID)
-				return task, err
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, err)
 			}
 		}
 		if err = h.store.PublishWriter(ctx, settled.ID); err != nil {
 			_ = h.store.UnresolvePublication(ctx, settled.ID)
-			return task, err
+			return task, h.withPublicationConflictContainment(ctx, task, settled, settled.Address, err)
 		}
 		return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	}
@@ -1103,7 +1170,7 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 			checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 			if inspErr != nil {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, inspErr
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, inspErr)
 			}
 			task = withOwner(task, owner)
 			if settled.Address == "" || settled.Cwd == "" {
@@ -1114,22 +1181,22 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 			named := template != ""
 			if obsErr != nil {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, errors.New("hc readback is not readable")
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("hc readback is not readable"))
 			}
 			bound := attemptTask(task, owner, settled.ReservationID)
 			observed, obsErr = h.qualifyLiveAuthority(ctx, bound, settled, observed)
 			if obsErr != nil {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, obsErr
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, obsErr)
 			}
-			if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace == "" || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && observed.Template != template) {
+			if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace == "" || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && !templateReadbackMatches(template, observed.Template)) {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, errors.New("launch refused: HC readback does not match the verified launch")
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("launch refused: HC readback does not match the verified launch"))
 			}
 			scopeReq, scopeErr := frozenLaunchRequest(checked, owner)
 			if scopeErr != nil {
 				h.noteUncertainReservation(ctx, req, task, settled)
-				return task, scopeErr
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 			}
 			accountNow, scopeErr := h.currentScopeAllows(ctx, scopeReq)
 			if scopeErr != nil || (accountNow != "" && observed.Account != accountNow) {
@@ -1137,7 +1204,7 @@ func (h *Host) reconcileWorker(ctx context.Context, req protocol.Request, now in
 				if scopeErr == nil {
 					scopeErr = errors.New("launch refused: HC readback does not match the verified launch")
 				}
-				return task, scopeErr
+				return task, h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 			}
 		}
 		h.settleLaunchReservation(ctx, req, task, &settled, kind)
@@ -1204,6 +1271,102 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func (h *Host) lockedPublicationState(ctx context.Context, req protocol.Request, intentID int64, now int64) (store.WorkIntent, store.WriterOwnership, error) {
+	inspectCtx, inspectCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	task, err := h.store.InspectTask(inspectCtx, req.Space, req.TaskID, now)
+	inspectCancel()
+	if err != nil {
+		return store.WorkIntent{}, store.WriterOwnership{}, err
+	}
+	var intent store.WorkIntent
+	for _, item := range task.Intents {
+		if item.ID == intentID {
+			intent = item
+			break
+		}
+	}
+	if intent.ID != intentID {
+		return store.WorkIntent{}, store.WriterOwnership{}, errors.New("launch intent is no longer present")
+	}
+	ownershipCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	ownership, err := h.store.WriterOwnership(ownershipCtx, intentID)
+	cancel()
+	if err != nil {
+		return store.WorkIntent{}, store.WriterOwnership{}, err
+	}
+	return intent, ownership, nil
+}
+
+func writerOwnershipUncertainty() error {
+	return errors.New("verified containment was unavailable: writer ownership is uncertain")
+}
+
+func alreadyPublishedWriter(ownership store.WriterOwnership, intent store.WorkIntent, address string) bool {
+	return ownership.State == "started" && ownership.Outcome == "started" && ownership.WriterPresent && ownership.WriterClaimed && ownership.WriterIntentID == intent.ID &&
+		address != "" && ownership.Address != "" && ownership.WriterAddress != "" && ownership.Address == ownership.WriterAddress && ownership.WriterAddress == address
+}
+
+type writerPublication int
+
+const (
+	writerPublicationNotWinner writerPublication = iota
+	writerPublicationWinner
+	writerPublicationUncertain
+)
+
+func classifyWriterPublication(ownership store.WriterOwnership, intent store.WorkIntent, address string) writerPublication {
+	if alreadyPublishedWriter(ownership, intent, address) {
+		return writerPublicationWinner
+	}
+	claimedOverlap := ownership.WriterPresent && ownership.WriterClaimed && (ownership.WriterIntentID == intent.ID || ownership.WriterAddress == address)
+	if ownership.Outcome == "started" || claimedOverlap {
+		return writerPublicationUncertain
+	}
+	return writerPublicationNotWinner
+}
+
+func (h *Host) withPublicationConflictContainment(ctx context.Context, task store.WorkTask, intent store.WorkIntent, address string, cause error) error {
+	if _, verified := h.controlLauncher(task, intent).(verifiedControlLauncher); !verified {
+		return cause
+	}
+	if h.store == nil {
+		return errors.Join(cause, errors.New("verified containment was unavailable: writer ownership is uncertain"))
+	}
+	ownershipCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	ownership, err := h.store.WriterOwnership(ownershipCtx, intent.ID)
+	cancel()
+	if err != nil {
+		return errors.Join(cause, fmt.Errorf("verified containment was unavailable: writer ownership is uncertain: %w", err))
+	}
+	switch classifyWriterPublication(ownership, intent, address) {
+	case writerPublicationWinner:
+		return cause
+	case writerPublicationUncertain:
+		return errors.Join(cause, errors.New("verified containment was unavailable: writer ownership is uncertain"))
+	}
+	return h.withStartedContainment(ctx, task, intent, address, cause)
+}
+
+func (h *Host) withStartedContainment(ctx context.Context, task store.WorkTask, intent store.WorkIntent, address string, cause error) error {
+	launcher, verified := h.controlLauncher(task, intent).(verifiedControlLauncher)
+	if !verified {
+		return cause
+	}
+	containCtx, cancel := h.boundedVerifiedControl(context.WithoutCancel(ctx))
+	attempted, err := launcher.killIfBound(containCtx, address)
+	cancel()
+	if err == nil {
+		return cause
+	}
+	if attempted {
+		return errors.Join(cause, fmt.Errorf("verified containment failed: %w", err))
+	}
+	if errors.Is(err, errVerifiedContainmentUnavailable) {
+		return errors.Join(cause, err)
+	}
+	return errors.Join(cause, fmt.Errorf("verified containment was unavailable: %w", err))
 }
 
 func (h *Host) recordLaunchFailure(ctx context.Context, req protocol.Request, task store.WorkTask, intent *store.WorkIntent, kind string, cause error) error {
@@ -1458,7 +1621,7 @@ func listedLive(address string, listOK bool, listed []store.ListedTerminal) bool
 }
 
 func qualifiedLiveWorker(intent store.WorkIntent, taskID int64, address string, observed terminalReadback) bool {
-	row := store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
+	row := observed.listedTerminal()
 	return row.Address == address && row.Live && !row.Terminal && store.TerminalIdentityMatches(intent, taskID, row)
 }
 
@@ -1467,7 +1630,7 @@ func (h *Host) qualifiedTerminalExit(ctx context.Context, intent store.WorkInten
 	if err != nil {
 		return store.ListedTerminal{}, false
 	}
-	row := store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
+	row := observed.listedTerminal()
 	return row, row.Address == address && row.Terminal && !row.Live && store.TerminalIdentityMatches(intent, taskID, row)
 }
 
@@ -1816,7 +1979,12 @@ func (h *Host) originalInspection(ctx context.Context, req protocol.Request, tas
 	if len(expected) == 0 {
 		expected = legacyArgv(settled)
 	}
-	return checked, owner, expected, checked.InspectedCommand, attemptTemplate(owner), nil
+	scalar := checked.InspectedCommand
+	template := attemptTemplate(owner)
+	if scalar == "" {
+		scalar = namedTemplateScalar(template)
+	}
+	return checked, owner, expected, scalar, template, nil
 }
 
 func (h *Host) attemptSelection(ctx context.Context, task store.WorkTask, settled store.WorkIntent) (*store.Selection, error) {
@@ -1932,36 +2100,52 @@ func originalCommandAgrees(expected, observed []string, named bool, scalar, dige
 }
 
 func (h *Host) publishPending(ctx context.Context, req protocol.Request, task store.WorkTask, settled store.WorkIntent, now int64) error {
+	unlockPublication := h.lockPublication(settled.ID)
+	defer unlockPublication()
+	lockedSettled, ownership, loadErr := h.lockedPublicationState(ctx, req, settled.ID, now)
+	if loadErr != nil {
+		return fmt.Errorf("verified containment was unavailable: writer ownership is uncertain: %w", loadErr)
+	}
+	switch classifyWriterPublication(ownership, lockedSettled, lockedSettled.Address) {
+	case writerPublicationWinner:
+		return nil
+	case writerPublicationUncertain:
+		return writerOwnershipUncertainty()
+	}
+	if (lockedSettled.Outcome != "pending" && lockedSettled.Outcome != "pending-live") || lockedSettled.Address == "" {
+		return nil
+	}
+	settled = lockedSettled
 	checked, owner, expected, scalar, template, inspErr := h.originalInspection(ctx, req, task, settled)
 	if inspErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return inspErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, inspErr)
 	}
 	task = withOwner(task, owner)
 	observed, obsErr := h.readbackForIntent(ctx, settled, settled.Address)
 	if obsErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return errors.New("hc readback is not readable")
+		return h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("hc readback is not readable"))
 	}
 	named := template != ""
 	bound := attemptTask(task, owner, settled.ReservationID)
 	observed, obsErr = h.qualifyLiveAuthority(ctx, bound, settled, observed)
 	if obsErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return obsErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, obsErr)
 	}
-	if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && observed.Template != template) {
+	if !originalCommandAgrees(expected, observed.Argv, named, scalar, settled.CommandDigest) || !qualifiedLiveWorker(settled, task.ID, settled.Address, observed) || observed.Workspace != settled.Cwd || observed.Host == "" || !attemptHostAgrees(bound, settled, observed.Host) || (named && !templateReadbackMatches(template, observed.Template)) {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return errors.New("launch refused: HC readback does not match the verified launch")
+		return h.withStartedContainment(ctx, task, settled, settled.Address, errors.New("launch refused: HC readback does not match the verified launch"))
 	}
 	scopeReq, scopeErr := frozenLaunchRequest(checked, owner)
 	if scopeErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return scopeErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 	}
 	if scopeErr = attemptScopeAgrees(owner, scopeReq); scopeErr != nil {
 		h.noteUncertainReservation(ctx, req, task, settled)
-		return scopeErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 	}
 	accountNow, scopeErr := h.currentScopeAllows(ctx, scopeReq)
 	if scopeErr != nil || (accountNow != "" && observed.Account != accountNow) {
@@ -1969,24 +2153,24 @@ func (h *Host) publishPending(ctx context.Context, req protocol.Request, task st
 		if scopeErr == nil {
 			scopeErr = errors.New("launch refused: HC readback does not match the verified launch")
 		}
-		return scopeErr
+		return h.withStartedContainment(ctx, task, settled, settled.Address, scopeErr)
 	}
 	if settled.ReservationID != "" {
 		if err := h.requireHeldActive(ctx, req, task, &settled, now); err != nil {
-			return err
+			return h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 	} else if err := h.isolatedCustody(ctx, req, task, settled.Cwd, settled.ID, settled.ReservationID); err != nil {
-		return err
+		return h.withStartedContainment(ctx, task, settled, settled.Address, err)
 	}
 	if settled.ReservationID != "" {
 		if err := h.writerStillHeld(ctx, req, task, settled); err != nil {
 			_ = h.store.UnresolvePublication(ctx, settled.ID)
-			return err
+			return h.withStartedContainment(ctx, task, settled, settled.Address, err)
 		}
 	}
 	if err := h.store.PublishWriter(ctx, settled.ID); err != nil {
 		_ = h.store.UnresolvePublication(ctx, settled.ID)
-		return err
+		return h.withPublicationConflictContainment(ctx, task, settled, settled.Address, err)
 	}
 	return nil
 }
@@ -2003,14 +2187,10 @@ func verifiedReadbackArgv(fallback []string, scalar string) []string {
 }
 
 func namedLaunchScalar(task store.WorkTask) string {
-	if task.Selection == nil || task.Selection.Template == "" {
+	if task.Selection == nil {
 		return ""
 	}
-	command, ok := store.TemplateCommand(task.Selection.Template)
-	if !ok {
-		return ""
-	}
-	return command
+	return namedTemplateScalar(task.Selection.Template)
 }
 
 func attemptScopeAgrees(selection *store.Selection, req protocol.Request) error {
@@ -2026,7 +2206,7 @@ func attemptScopeAgrees(selection *store.Selection, req protocol.Request) error 
 	if saved := attemptField(selection.AdmissionAttempt, "template"); saved != "" && saved != selection.Template {
 		return errors.New("launch refused: the current grant does not match the template")
 	}
-	if saved := attemptField(selection.AdmissionAttempt, "grant"); saved != "" && saved != selection.Grant {
+	if saved := attemptField(selection.AdmissionAttempt, "grant"); saved != selection.Grant {
 		return errors.New("launch refused: the current grant is not usable")
 	}
 	if saved := attemptField(selection.AdmissionAttempt, "source"); saved != "" && saved != selection.Source {
@@ -2103,6 +2283,10 @@ func splitShellCommand(command string) ([]string, error) {
 		if quote == '"' {
 			if c == '\\' && i+1 < len(command) {
 				next := command[i+1]
+				if next == '\n' {
+					i++
+					continue
+				}
 				if next == '"' || next == '\\' || next == '$' || next == '`' {
 					word.WriteByte(next)
 					i++
@@ -2147,7 +2331,7 @@ func splitShellCommand(command string) ([]string, error) {
 			if !inWord && c == '#' {
 				return nil, errors.New("unsupported shell comment")
 			}
-			if strings.ContainsRune("$;|&<>()*?[~{}", rune(c)) {
+			if strings.ContainsRune("$`;|&<>()*?[~{}", rune(c)) {
 				return nil, errors.New("unsupported shell syntax")
 			}
 			word.WriteByte(c)
@@ -2175,6 +2359,18 @@ func fixedArgvLaunch(selection *store.Selection) bool {
 		Digest  string   `json:"launch_digest"`
 	}
 	return json.Unmarshal(selection.Launch, &facts) == nil && len(facts.Command) == 0 && facts.Digest != ""
+}
+
+func templateReadbackMatches(expected, observed string) bool {
+	return expected != "" && observed == expected
+}
+
+func namedTemplateScalar(template string) string {
+	command, ok := store.TemplateCommand(template)
+	if !ok {
+		return ""
+	}
+	return command
 }
 
 func namedCommandAgrees(expectedHarness, harness, executable string, noDaemon bool) bool {
@@ -2215,7 +2411,9 @@ func (h *Host) observeWorker(ctx context.Context, req protocol.Request, now int6
 			break
 		}
 	}
-	readback, err := h.readbackForIntent(ctx, original, task.Writer.Address)
+	readCtx, cancelRead := h.boundedVerifiedControl(ctx)
+	readback, err := h.readbackForIntent(readCtx, original, task.Writer.Address)
+	cancelRead()
 	if err != nil {
 		return task, err
 	}
@@ -2248,7 +2446,7 @@ func (h *Host) observeWorker(ctx context.Context, req protocol.Request, now int6
 		if store.LegacyLaunchIdentity(*observed, task.ID) {
 			return task, errors.New("legacy launch identity cannot qualify terminal evidence; writer and reservation remain unresolved")
 		}
-		row := store.ListedTerminal{Address: readback.Address, Name: readback.Name, Host: readback.Host, CoreID: readback.CoreID, CoreGeneration: readback.CoreGeneration, TaskID: readback.TaskID, Attempt: readback.Attempt, Live: readback.Live, Terminal: readback.Finished}
+		row := readback.listedTerminal()
 		if row.Address != task.Writer.Address || row.Live || !row.Terminal || !store.TerminalIdentityMatches(*observed, task.ID, row) {
 			return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 		}
@@ -2440,7 +2638,7 @@ func (h *Host) confirmDirectoryTrust(ctx context.Context, launcher WorkerLaunche
 		if err != nil {
 			return false, err
 		}
-		text = hcclient.ScreenText(screen)
+		text = screen
 	}
 	if !directoryTrustPrompt(text) {
 		if unrecognizedDialog(text) {
@@ -2585,7 +2783,7 @@ func (h *Host) pollScreen(ctx context.Context, launcher WorkerLauncher, address 
 		if err != nil {
 			return "", "", err
 		}
-		status, text = next, hcclient.ScreenText(screen)
+		status, text = next, screen
 		if done(status, text) {
 			return status, text, nil
 		}
@@ -2746,22 +2944,72 @@ func (h *Host) interruptWorker(ctx context.Context, req protocol.Request, now in
 	return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 }
 
-func (h *Host) attachWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, string, error) {
+func (h *Host) requestContext() context.Context {
+	if h != nil && h.shutdownCtx != nil {
+		return h.shutdownCtx
+	}
+	return context.Background()
+}
+
+func (h *Host) attachTimeout() time.Duration {
+	if h != nil && h.attachReadbackTimeout > 0 {
+		return h.attachReadbackTimeout
+	}
+	return 5 * time.Second
+}
+
+func (h *Host) verifiedControlTimeout() time.Duration {
+	if h != nil && h.controlTimeout > 0 {
+		return h.controlTimeout
+	}
+	return 10 * time.Second
+}
+
+func (h *Host) boundedVerifiedControl(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, h.verifiedControlTimeout())
+}
+
+func (h *Host) attachWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, string, string, error) {
 	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	if err != nil {
-		return task, "", err
+		return task, "", "", err
 	}
 	if task.Writer == nil || !task.Writer.Claimed || task.Writer.Address == "" {
-		return task, "", errors.New("task has no claimed writer")
+		return task, "", "", errors.New("task has no claimed writer")
 	}
 	intent, ok := intentOf(task)
 	if !ok {
-		return task, "", errors.New("task has no launch intent")
+		return task, "", "", errors.New("task has no launch intent")
 	}
 	if err = h.writerStillHeld(ctx, req, task, intent); err != nil {
-		return task, "", err
+		return task, "", "", err
 	}
-	return task, task.Writer.Address, nil
+	launcher := h.controlLauncher(task, intent)
+	readCtx, cancel := context.WithTimeout(ctx, h.attachTimeout())
+	defer cancel()
+	observed, err := launcher.Readback(readCtx, task.Writer.Address)
+	if err != nil {
+		return task, "", "", err
+	}
+	socket := ""
+	if _, verified := launcher.(verifiedControlLauncher); verified {
+		socket = observed.Socket
+		if socket == "" || !filepath.IsAbs(socket) {
+			return task, "", "", errors.New("HC control target has no verified absolute socket")
+		}
+	}
+	selector, err := verifiedAttachSelector(intent, observed)
+	if err != nil {
+		return task, "", "", err
+	}
+	return task, selector, socket, nil
+}
+
+func verifiedAttachSelector(intent store.WorkIntent, observed terminalReadback) (string, error) {
+	if intent.Name == "" || observed.Name != intent.Name {
+		return "", errors.New("HC control target does not match the verified launch")
+	}
+	return intent.Name, nil
 }
 
 func (h *Host) writerStillHeld(ctx context.Context, req protocol.Request, task store.WorkTask, intent store.WorkIntent) error {

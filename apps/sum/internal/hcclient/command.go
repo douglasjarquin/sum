@@ -386,17 +386,26 @@ func errorMessage(body string) string {
 	return ""
 }
 
-// ScreenText reads a raw terminal or hc read JSON without treating the envelope as the prompt.
-func ScreenText(body string) string {
-	body = strings.TrimSpace(body)
-	var payload map[string]any
-	if json.Unmarshal([]byte(body), &payload) != nil {
-		return body
+// ReadScreenText decodes the terminal text from an hc read JSON response.
+func ReadScreenText(body string) (string, error) {
+	var payload struct {
+		Text     *string `json:"text"`
+		Complete *bool   `json:"complete"`
+		Why      string  `json:"why"`
 	}
-	if text, ok := payload["text"].(string); ok {
-		return text
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &payload) != nil || payload.Text == nil {
+		return "", errors.New("hc read response has no terminal text")
 	}
-	return body
+	if payload.Complete == nil {
+		return "", errors.New("hc read response has no completeness evidence")
+	}
+	if !*payload.Complete {
+		if payload.Why != "" {
+			return "", errors.New("hc read response is incomplete: " + payload.Why)
+		}
+		return "", errors.New("hc read response is incomplete")
+	}
+	return *payload.Text, nil
 }
 
 func stringField(object map[string]any, key string) string {

@@ -31,12 +31,20 @@ type productionLaunchAuthority struct {
 }
 
 func (v productionLaunchAuthority) VerifyLaunch(ctx context.Context, task store.WorkTask, core hcclient.CoreIdentity) (launchAuthority, error) {
+	return v.verifyLaunchOn(ctx, task, core, "")
+}
+
+func (v productionLaunchAuthority) verifyLaunchOn(ctx context.Context, task store.WorkTask, core hcclient.CoreIdentity, boundSocket string) (launchAuthority, error) {
 	if core.ID == "" || core.Generation != 1 {
 		return launchAuthority{}, errors.New("launch authority has no verified HC core identity")
 	}
-	socket, err := localHCSocket()
-	if err != nil {
-		return launchAuthority{}, err
+	socket := boundSocket
+	if socket == "" {
+		var err error
+		socket, err = canonicalHCSocket()
+		if err != nil {
+			return launchAuthority{}, err
+		}
 	}
 	verifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	conn, err := hcclient.DialVerified(verifyCtx, socket, core)
@@ -257,11 +265,36 @@ func grantAccountAuthority(task store.WorkTask) (string, error) {
 }
 
 func (r realLauncher) core(ctx context.Context, expected hcclient.CoreIdentity) (*hcclient.VerifiedConn, error) {
-	socket, err := localHCSocket()
+	socket, err := canonicalHCSocket()
 	if err != nil {
 		return nil, err
 	}
 	return hcclient.DialVerified(ctx, socket, expected)
+}
+
+func canonicalHCSocket() (string, error) {
+	socket, err := localHCSocket()
+	if err != nil {
+		return "", err
+	}
+	return canonicalSocketPath(socket)
+}
+
+func canonicalSocketPath(socket string) (string, error) {
+	if socket == "" {
+		return "", errors.New("HC socket is not bound")
+	}
+	absolute, err := filepath.Abs(socket)
+	if err != nil {
+		return "", err
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(absolute); resolveErr == nil {
+		return resolved, nil
+	}
+	if parent, parentErr := filepath.EvalSymlinks(filepath.Dir(absolute)); parentErr == nil {
+		return filepath.Join(parent, filepath.Base(absolute)), nil
+	}
+	return absolute, nil
 }
 
 func localHCSocket() (string, error) {
@@ -323,6 +356,12 @@ func localHCSocket() (string, error) {
 	return filepath.Join(state, session+".sock"), nil
 }
 
+func (h *Host) verifyLaunchAuthority(ctx context.Context, task store.WorkTask, identity hcclient.CoreIdentity) (launchAuthority, error) {
+	opCtx, cancel := h.boundedVerifiedControl(ctx)
+	defer cancel()
+	return h.launchAuthority.VerifyLaunch(opCtx, task, identity)
+}
+
 func (h *Host) qualifyLiveAuthority(ctx context.Context, task store.WorkTask, intent store.WorkIntent, observed terminalReadback) (terminalReadback, error) {
 	if _, real := h.useLauncher().(realLauncher); !real {
 		return observed, nil
@@ -330,8 +369,16 @@ func (h *Host) qualifyLiveAuthority(ctx context.Context, task store.WorkTask, in
 	if h.launchAuthority == nil || intent.OriginalHost == "" || intent.OriginalAccount == "" {
 		return terminalReadback{}, errors.New("launch refused: current machine or account authority is unavailable")
 	}
+	opCtx, cancel := h.boundedVerifiedControl(ctx)
+	defer cancel()
 	identity := hcclient.CoreIdentity{ID: observed.CoreID, Generation: observed.CoreGeneration}
-	authority, err := h.launchAuthority.VerifyLaunch(ctx, task, identity)
+	var authority launchAuthority
+	var err error
+	if verifier, ok := h.launchAuthority.(productionLaunchAuthority); ok && observed.Socket != "" {
+		authority, err = verifier.verifyLaunchOn(opCtx, task, identity, observed.Socket)
+	} else {
+		authority, err = h.launchAuthority.VerifyLaunch(opCtx, task, identity)
+	}
 	if err != nil || authority.Core != identity || identity.ID != intent.OriginalCoreID || identity.Generation != intent.OriginalCoreGeneration || authority.Host != intent.OriginalHost || authority.Account != intent.OriginalAccount {
 		return terminalReadback{}, errors.New("launch refused: current machine or account authority is unavailable")
 	}
@@ -341,11 +388,13 @@ func (h *Host) qualifyLiveAuthority(ctx context.Context, task store.WorkTask, in
 }
 
 func (h *Host) readbackForIntent(ctx context.Context, intent store.WorkIntent, address string) (terminalReadback, error) {
+	opCtx, cancel := h.boundedVerifiedControl(ctx)
+	defer cancel()
 	launcher := h.useLauncher()
 	if real, ok := launcher.(realLauncher); ok {
-		return real.boundReadback(ctx, intent, address)
+		return real.boundReadback(opCtx, intent, address)
 	}
-	return launcher.Readback(ctx, address)
+	return launcher.Readback(opCtx, address)
 }
 
 func (r realLauncher) boundReadback(ctx context.Context, intent store.WorkIntent, address string) (terminalReadback, error) {
@@ -376,6 +425,7 @@ func (r realLauncher) boundReadbackOn(conn *hcclient.VerifiedConn, intent store.
 	}
 	observed.CoreID = identity.ID
 	observed.CoreGeneration = identity.Generation
+	observed.Socket = conn.Socket()
 	return observed, nil
 }
 

@@ -13,7 +13,14 @@ fi
 cargo_available=0
 if cargo --version >/dev/null 2>&1; then
   cargo_available=1
-  mise run route:build >/dev/null
+  env -u CARGO_TARGET_DIR mise run route:build >/dev/null
+  env -u CARGO_TARGET_DIR mise run judge:build >/dev/null
+  route_artifact="tools/route/target/release/sum-route"
+  judge_artifact="tools/judge/target/release/sum-judge"
+  if [ ! -x "$route_artifact" ] || [ ! -x "$judge_artifact" ]; then
+    echo "checkout-local release artifacts are missing after helper builds" >&2
+    exit 1
+  fi
 fi
 hc_available=0
 if command -v hc >/dev/null 2>&1; then
@@ -33,6 +40,11 @@ if [ "$hc_available" -eq 1 ]; then
   record_lane hc executed
 else
   record_lane hc skipped
+fi
+if [ "$cargo_available" -eq 1 ] && [ "$hc_available" -eq 1 ]; then
+  record_lane cargo+hc executed
+else
+  record_lane cargo+hc skipped
 fi
 (cd tools/verify && go test ./...)
 # -count=1: these tests drive the binary built from tools/verify, which the Go test cache does not track.

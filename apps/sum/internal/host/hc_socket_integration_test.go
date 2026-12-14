@@ -22,19 +22,41 @@ type socketHCCore struct {
 	coreID  string
 	address string
 
-	mu                sync.Mutex
-	runParams         map[string]any
-	runCount          int
-	getCount          int
-	helloCount        int
-	foreignAfterHello int
-	foreignID         string
-	state             string
-	status            string
-	screen            string
-	clearOnKeys       bool
-	methodCounts      map[string]int
-	methodParams      map[string]map[string]any
+	mu                 sync.Mutex
+	runParams          map[string]any
+	runCount           int
+	getCount           int
+	helloCount         int
+	foreignAfterHello  int
+	foreignID          string
+	state              string
+	stateOmit          bool
+	stateEmpty         bool
+	status             string
+	screen             string
+	observedArgv       []string
+	workspaceOverride  *string
+	templateOverride   *string
+	templateOmit       bool
+	templateNull       bool
+	nameOverride       *string
+	labelsOverride     map[string]any
+	hangGet            bool
+	delayGet           chan struct{}
+	beforeGetResponse  func()
+	beforeRunResponse  func()
+	afterRunClose      func()
+	afterGetClose      func()
+	killLeavesLive     bool
+	clearOnKeys        bool
+	sendFailures       int
+	killFailures       int
+	readResultOverride map[string]any
+	killMalformed      bool
+	killNullResult     bool
+	killResultMutate   func(map[string]any) map[string]any
+	methodCounts       map[string]int
+	methodParams       map[string]map[string]any
 }
 
 func startSocketHCCore(t *testing.T, dir string) *socketHCCore {
@@ -80,6 +102,8 @@ func (f *socketHCCore) serve(conn net.Conn) {
 	defer conn.Close()
 	dec := json.NewDecoder(conn)
 	enc := json.NewEncoder(conn)
+	sawRun := false
+	sawGet := false
 	for {
 		var req struct {
 			ID     int             `json:"id"`
@@ -87,6 +111,16 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			Params json.RawMessage `json:"params"`
 		}
 		if dec.Decode(&req) != nil {
+			f.mu.Lock()
+			runClose := f.afterRunClose
+			getClose := f.afterGetClose
+			f.mu.Unlock()
+			if sawRun && runClose != nil {
+				runClose()
+			}
+			if sawGet && getClose != nil {
+				getClose()
+			}
 			return
 		}
 		switch req.Method {
@@ -98,8 +132,9 @@ func (f *socketHCCore) serve(conn net.Conn) {
 				coreID = f.foreignID
 			}
 			f.mu.Unlock()
-			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23", "core": map[string]any{"id": coreID}, "methods": []string{"terminal.run", "terminal.get", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt"}, "framed": false, "features": []string{}}})
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23", "core": map[string]any{"id": coreID}, "methods": []string{"terminal.run", "terminal.get", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.kill"}, "framed": false, "features": []string{}}})
 		case "terminal.run":
+			sawRun = true
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
@@ -110,9 +145,14 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.runParams = copySocketParams(params)
 			f.recordSocketMethod(req.Method, params)
 			result := f.terminalLocked(params)
+			beforeResponse := f.beforeRunResponse
 			f.mu.Unlock()
+			if beforeResponse != nil {
+				beforeResponse()
+			}
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		case "terminal.get":
+			sawGet = true
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
@@ -121,6 +161,16 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.mu.Lock()
 			f.getCount++
 			f.recordSocketMethod(req.Method, params)
+			hang := f.hangGet
+			delay := f.delayGet
+			f.mu.Unlock()
+			if delay != nil {
+				<-delay
+			}
+			if hang {
+				select {}
+			}
+			f.mu.Lock()
 			run := copySocketParams(f.runParams)
 			var result map[string]any
 			if run != nil && params["terminal"] == f.address {
@@ -131,8 +181,14 @@ func (f *socketHCCore) serve(conn net.Conn) {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "not_found"}})
 				continue
 			}
+			f.mu.Lock()
+			beforeResponse := f.beforeGetResponse
+			f.mu.Unlock()
+			if beforeResponse != nil {
+				beforeResponse()
+			}
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
-		case "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt":
+		case "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.kill":
 			var params map[string]any
 			if json.Unmarshal(req.Params, &params) != nil {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "invalid_params"}})
@@ -142,12 +198,22 @@ func (f *socketHCCore) serve(conn net.Conn) {
 			f.recordSocketMethod(req.Method, params)
 			missing := f.runParams == nil || params["terminal"] != f.address
 			var result map[string]any
+			sendErr := ""
 			if !missing {
 				switch req.Method {
 				case "terminal.read":
-					result = map[string]any{"text": f.screen, "complete": true, "how": "screen"}
+					if f.readResultOverride != nil {
+						result = copySocketParams(f.readResultOverride)
+					} else {
+						result = map[string]any{"text": f.screen, "complete": true, "how": "screen"}
+					}
 				case "terminal.send":
-					result = map[string]any{"turn": 1, "started": true, "status": f.status}
+					if f.sendFailures > 0 {
+						f.sendFailures--
+						sendErr = "output has not settled"
+					} else {
+						result = map[string]any{"turn": 1, "started": true, "status": f.status}
+					}
 				case "terminal.keys":
 					if f.clearOnKeys {
 						f.screen = ""
@@ -156,11 +222,36 @@ func (f *socketHCCore) serve(conn net.Conn) {
 					result = map[string]any{"turn": 1, "status": f.status}
 				case "terminal.interrupt":
 					result = map[string]any{"outcome": "stopped", "key": "esc"}
+				case "terminal.kill":
+					if f.killFailures > 0 {
+						f.killFailures--
+						sendErr = "kill refused"
+					} else {
+						if !f.killLeavesLive {
+							f.state = "finished"
+							f.status = ""
+						}
+						if !f.killNullResult {
+							result = f.terminalLocked(f.runParams)
+							if f.killResultMutate != nil {
+								result = f.killResultMutate(result)
+							}
+						}
+					}
 				}
 			}
+			killMalformed := f.killMalformed && req.Method == "terminal.kill" && !missing && sendErr == ""
 			f.mu.Unlock()
+			if killMalformed {
+				_, _ = fmt.Fprintf(conn, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":\n", req.ID)
+				continue
+			}
 			if missing {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": "not_found"}})
+				continue
+			}
+			if sendErr != "" {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"message": sendErr}})
 				continue
 			}
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
@@ -172,18 +263,47 @@ func (f *socketHCCore) serve(conn net.Conn) {
 
 func (f *socketHCCore) terminalLocked(params map[string]any) map[string]any {
 	name, _ := params["name"].(string)
+	if f.nameOverride != nil {
+		name = *f.nameOverride
+	}
 	cwd, _ := params["cwd"].(string)
+	if f.workspaceOverride != nil {
+		cwd = *f.workspaceOverride
+	}
 	labels, _ := params["labels"].(map[string]any)
+	if f.labelsOverride != nil {
+		labels = copySocketParams(f.labelsOverride)
+	}
+	template := any("pin")
+	if f.templateOverride != nil {
+		template = *f.templateOverride
+	}
+	if f.templateNull {
+		template = nil
+	}
+	argv := f.observedArgv
+	if argv == nil {
+		argv = []string{"grok"}
+	}
 	state := f.state
 	if state == "" {
 		state = "live"
 	}
 	status := f.status
-	return map[string]any{
-		"address": f.address, "name": name, "argv": []string{"grok"}, "cwd": cwd, "state": state, "created_ms": 1,
-		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "template": "pin", "turn": 0, "notify": false,
+	result := map[string]any{
+		"address": f.address, "name": name, "argv": argv, "cwd": cwd, "created_ms": 1,
+		"screen": "exact", "cols": 80, "rows": 24, "labels": labels, "turn": 0, "notify": false,
 		"status": map[string]any{"state": status},
 	}
+	if f.stateEmpty {
+		result["state"] = ""
+	} else if !f.stateOmit {
+		result["state"] = state
+	}
+	if !f.templateOmit {
+		result["template"] = template
+	}
+	return result
 }
 
 func (f *socketHCCore) seedTerminal(params map[string]any) {
@@ -203,6 +323,24 @@ func (f *socketHCCore) setScreen(screen string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.screen = screen
+}
+
+func (f *socketHCCore) failSends(count int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sendFailures = count
+}
+
+func (f *socketHCCore) failKills(count int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.killFailures = count
+}
+
+func (f *socketHCCore) methodParam(method string) map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return copySocketParams(f.methodParams[method])
 }
 
 func (f *socketHCCore) methodCount(method string) int {
@@ -352,5 +490,30 @@ func TestApprovedSocketLaunchPublishesThroughRealGovernedReservation(t *testing.
 	}
 	if len(receipts) != 1 || receipts[0].ID != intent.ReservationID || receipts[0].State != admission.Settled || !claimOwned(receipts[0], intent.ID) {
 		t.Fatalf("governed settlement receipts: %+v", receipts)
+	}
+	firstReceipt := intent.ReservationID
+	second, err := h.store.CreateTask(ctx, "work", "create-second", "Socket governed second attempt", "on-request", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err = h.store.StartTask(ctx, "work", second.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.store.SaveSelection(ctx, "work", second.ID, store.Selection{Role: "worker", State: "completed", Template: "pin", Harness: "grok", Launch: launch, AdmissionAttempt: string(attempt), HelperState: "completed", PolicyPath: policy, PolicyRevision: revision, TemplateRevision: "template", Text: "Qualified governed selection"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err = h.store.InspectTask(ctx, "work", second.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondReq := protocol.Request{Space: "work", TaskID: second.ID, Cwd: checkout, Coordination: namespace}
+	if err = h.reserveCheckout(ctx, secondReq, &second, checkout); err != nil {
+		t.Fatalf("second governed reserve after settlement: %v", err)
+	}
+	second, err = h.store.InspectTask(ctx, "work", second.ID, now)
+	if err != nil || second.Selection == nil || second.Selection.ReservationID == "" || second.Selection.ReservationID == firstReceipt || second.Selection.ReservationState != admission.Reserved {
+		t.Fatalf("later attempt did not receive a distinct reserved receipt: first %s second %+v error %v", firstReceipt, second.Selection, err)
 	}
 }

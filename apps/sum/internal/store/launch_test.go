@@ -738,6 +738,31 @@ func TestApprovedLaunchArgvNamesTheHarnessOrVerifiedTemplate(t *testing.T) {
 	}
 }
 
+func TestValidateLaunchVerifiedHyphenLeadingTemplate(t *testing.T) {
+	base := LaunchSpec{Profile: "-build", Harness: "grok", Argv: []string{"-build"}, Parentage: "no_parent", Cwd: "/tmp/work", TemplateVerified: true, VerifiedHarness: "grok", VerifiedCommand: "/tmp/grok"}
+	if err := validateLaunch(base); err != nil {
+		t.Fatalf("verified hyphen-leading template was refused: %v", err)
+	}
+	withText := base
+	withText.Argv = []string{"-build", "fix the build"}
+	if err := validateLaunch(withText); err != nil {
+		t.Fatalf("verified hyphen-leading template with text was refused: %v", err)
+	}
+
+	refused := []LaunchSpec{
+		{Profile: "-build", Harness: "grok", Argv: []string{"-build"}, Parentage: "no_parent", Cwd: "/tmp/work", TemplateVerified: true, VerifiedHarness: "devin", VerifiedCommand: "/tmp/grok"},
+		{Profile: "-build", Harness: "grok", Argv: []string{"-build"}, Parentage: "no_parent", Cwd: "/tmp/work", TemplateVerified: true, VerifiedHarness: "grok"},
+		{Profile: "-build", Harness: "grok", Argv: []string{"other"}, Parentage: "no_parent", Cwd: "/tmp/work", TemplateVerified: true, VerifiedHarness: "grok", VerifiedCommand: "/tmp/grok"},
+		{Profile: "-build", Harness: "grok", Argv: []string{"-build", "one", "two"}, Parentage: "no_parent", Cwd: "/tmp/work", TemplateVerified: true, VerifiedHarness: "grok", VerifiedCommand: "/tmp/grok"},
+		{Profile: "manual", Harness: "grok", Argv: []string{"-build"}, Parentage: "no_parent", Cwd: "/tmp/work"},
+	}
+	for _, spec := range refused {
+		if err := validateLaunch(spec); !errors.Is(err, ErrLaunchRefused) {
+			t.Fatalf("invalid launch argv %v accepted: %v", spec.Argv, err)
+		}
+	}
+}
+
 func TestPendingStartedAttemptStaysUnclaimedUntilPublish(t *testing.T) {
 	ctx := context.Background()
 	s := openWork(t)

@@ -21,40 +21,51 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type publicationLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type Host struct {
-	store           *store.Store
-	lock            *os.File
-	listener        net.Listener
-	mu              sync.Mutex
-	scopeMu         sync.RWMutex
-	worktreeMu      sync.Mutex
-	closing         bool
-	stopAck         chan struct{}
-	active          map[net.Conn]struct{}
-	clients         sync.WaitGroup
-	closeOnce       sync.Once
-	closeErr        error
-	backend         engine.Backend
-	workerCtx       context.Context
-	workerCancel    context.CancelFunc
-	worker          sync.WaitGroup
-	wake            chan struct{}
-	activeMu        sync.Mutex
-	activeID        int64
-	activeCancel    context.CancelFunc
-	launcher        WorkerLauncher
-	routes          route.Invoker
-	helperCheckout  string
-	runtimeDir      string
-	judgePin        string
-	judgeHooks      []string
-	judgmentGrants  string
-	accountEvidence []string
-	launchAuthority launchAuthorityVerifier
-	inflight        map[int64]struct{}
-	now             func() time.Time
-	screenPause     time.Duration
-	screenBudget    time.Duration
+	store                 *store.Store
+	lock                  *os.File
+	listener              net.Listener
+	mu                    sync.Mutex
+	scopeMu               sync.RWMutex
+	worktreeMu            sync.Mutex
+	publicationMu         sync.Mutex
+	publications          map[int64]*publicationLock
+	closing               bool
+	stopAck               chan struct{}
+	active                map[net.Conn]struct{}
+	clients               sync.WaitGroup
+	closeOnce             sync.Once
+	closeErr              error
+	backend               engine.Backend
+	workerCtx             context.Context
+	workerCancel          context.CancelFunc
+	shutdownCtx           context.Context
+	shutdownCancel        context.CancelFunc
+	worker                sync.WaitGroup
+	wake                  chan struct{}
+	activeMu              sync.Mutex
+	activeID              int64
+	activeCancel          context.CancelFunc
+	launcher              WorkerLauncher
+	routes                route.Invoker
+	helperCheckout        string
+	runtimeDir            string
+	judgePin              string
+	judgeHooks            []string
+	judgmentGrants        string
+	accountEvidence       []string
+	launchAuthority       launchAuthorityVerifier
+	inflight              map[int64]struct{}
+	now                   func() time.Time
+	screenPause           time.Duration
+	screenBudget          time.Duration
+	attachReadbackTimeout time.Duration
+	controlTimeout        time.Duration
 }
 
 func Open(dir string) (*Host, error) {
@@ -148,7 +159,8 @@ func Open(dir string) (*Host, error) {
 		database.Close()
 		return fail(err)
 	}
-	host := &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, wake: make(chan struct{}, 1), runtimeDir: dir}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	host := &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel}
 	host.SetHelper(os.Getenv("SUM_HELPER_CHECKOUT"), os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"))
 	host.SetJudgmentGrants(os.Getenv("SUM_JUDGMENT_GRANTS"))
 	host.SetAccountEvidence(os.Getenv("SUM_ACCOUNT_EVIDENCE"))
@@ -402,6 +414,9 @@ func (h *Host) Close() error {
 			conn.Close()
 		}
 		h.mu.Unlock()
+		if h.shutdownCancel != nil {
+			h.shutdownCancel()
+		}
 		h.clients.Wait()
 		if h.workerCancel != nil {
 			h.workerCancel()

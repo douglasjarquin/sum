@@ -22,6 +22,7 @@ var ErrNotSubmitted = errors.New("HC operation was not submitted")
 
 type VerifiedConn struct {
 	conn       net.Conn
+	socket     string
 	reader     *bufio.Reader
 	identity   CoreIdentity
 	methods    map[string]bool
@@ -39,7 +40,7 @@ func DialVerified(ctx context.Context, socket string, expected CoreIdentity) (*V
 	if err != nil {
 		return nil, err
 	}
-	v := &VerifiedConn{conn: c, reader: bufio.NewReader(c)}
+	v := &VerifiedConn{conn: c, socket: socket, reader: bufio.NewReader(c)}
 	v.stopCancel = context.AfterFunc(ctx, func() { _ = c.Close() })
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(deadline)
@@ -77,6 +78,7 @@ func DialVerified(ctx context.Context, socket string, expected CoreIdentity) (*V
 	return v, nil
 }
 func (v *VerifiedConn) Identity() CoreIdentity { return v.identity }
+func (v *VerifiedConn) Socket() string         { return v.socket }
 func (v *VerifiedConn) Close() error {
 	if v.stopCancel != nil {
 		v.stopCancel()
@@ -90,7 +92,7 @@ func (v *VerifiedConn) Call(expected CoreIdentity, method string, params any, re
 		return fmt.Errorf("%w: no matching core binding", ErrNotSubmitted)
 	}
 	switch method {
-	case "terminal.get", "terminal.run", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt":
+	case "terminal.get", "terminal.run", "terminal.read", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.kill":
 	default:
 		return fmt.Errorf("%w: unsupported HC operation", ErrNotSubmitted)
 	}

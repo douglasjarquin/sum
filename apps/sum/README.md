@@ -22,6 +22,8 @@ Restart a running host after login.
 
 Run `.artifacts/sum/sum host run` in the foreground, or opt into the user service with `sum host setup` and `sum host start`.
 Set `SUM_HELPER_CHECKOUT` to the helper checkout, `SUM_JUDGE_PIN` to the judge artifact digest, `SUM_JUDGE_HOOKS` to the comma-separated qualified hooks, and `SUM_JUDGMENT_GRANTS` to the absolute path of the use-bound judgment-grant file before either start.
+`SUM_JEV_ENDPOINT` is an optional TypeSafe endpoint override read by a foreground host for bounded judgment integration and loopback tests.
+`sum host setup` does not copy that endpoint override into a service definition.
 The grant file is not a key store and is not a launch `task_grants` entry.
 It is a regular file of at most 2 MiB, readable only by the host user, outside the helper checkout.
 Each use names the current task, an unexpired approved revision, permitted data categories, a typed hook list, allowed answerers, fallback order, account context, and usage cap.
@@ -53,13 +55,17 @@ Otherwise exactly one configured account may stand in when the task carries no s
 The account must appear exactly in `SUM_ACCOUNT_EVIDENCE`; empty, ambiguous, mismatched, unreadable, remote, stale, or foreign authority refuses launch before `terminal.run`, and authority is rechecked before dispatch and before writer publication.
 `SUM_ACCOUNT_EVIDENCE` never contains credentials, and the verifier does not infer an account from a provider or fabricate a default.
 The app does not run Cargo or load a Rust library to build or start.
+When Cargo is available, the repository test and verification tasks build the optional `sum-route` and `sum-judge` release artifacts before app checks so conditional disposable integration coverage can run.
+Those conditional tests use disposable checkouts, sockets, loopback provider fixtures, and isolated HC sessions; they do not sign in to or call live provider accounts.
 Those commands keep lifecycle, activity, start policy, dependencies, holds, decisions and closure separate, and the board groups are derived from those facts.
 A worker turn report does not close a task.
 A launch intent is stored before HC is asked to start a worker, and an unresolved launch is reconciled before a replacement.
 Before upgrading an existing installation, finish its known workers and reconcile their shared reservations while the previous version can still identify them.
 After upgrade, an unresolved worker without a trusted original core binding cannot qualify terminal evidence, including workers with older store-local names; the app keeps its writer and reservation unresolved.
 Do not clear a writer or reservation merely to bypass that hold; later observations cannot supply missing original identity.
-`/task-attach` runs `hc attach` only when that task has a claimed writer.
+`/task-attach` first revalidates the claimed writer on its original HC core and requires the canonical absolute socket used by that verified connection.
+It returns the verified generated terminal name as the attach selector and runs `hc attach` only with the verified socket exported and inherited terminal scope cleared; a missing, empty, or relative socket refuses the attach.
+The generated name and pinned socket narrow accidental short-address collisions, but the interactive HC handoff is still best-effort because `hc attach` cannot enforce the expected core id, generation, or labels or close the replacement gap inside the external process.
 
 Without an engine sign-in the host can retain and display Thread state, but it does not generate assistant responses.
 The engine currently restores completed text turns from the same space, not incomplete turns or hidden provider history.

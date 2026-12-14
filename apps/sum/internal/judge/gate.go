@@ -37,6 +37,7 @@ type Use struct {
 type Gate struct {
 	Checkout      string
 	Pin           string
+	Endpoint      string
 	Qualified     []string
 	Answerers     []string
 	FallbackOrder []string
@@ -167,10 +168,7 @@ func (g Gate) Start(ctx context.Context, useID string, qualified []string, key s
 			return nil, err
 		}
 	}
-	hooks := append([]string(nil), qualified...)
-	if hooks == nil {
-		hooks = []string{}
-	}
+	hooks := append([]string{}, qualified...)
 	if err = admitUse(contract, useID, hooks, key, disabled); err != nil {
 		return nil, err
 	}
@@ -196,6 +194,9 @@ func (g Gate) Start(ctx context.Context, useID string, qualified []string, key s
 	cmd.Stdin = bytes.NewReader(body)
 	cmd.WaitDelay = 200 * time.Millisecond
 	cmd.Env = []string{"PATH=" + pathOrDefault(), "TYPESAFE_API_KEY=" + key}
+	if strings.TrimSpace(g.Endpoint) != "" {
+		cmd.Env = append(cmd.Env, "SUM_JEV_ENDPOINT="+strings.TrimSpace(g.Endpoint))
+	}
 	stdout := &limitedBuffer{limit: 2 << 20}
 	stderr := &limitedBuffer{limit: 2 << 20}
 	cmd.Stdout = stdout
@@ -261,6 +262,7 @@ func (g Gate) consumerInvocation(useID string, qualified []string, taskRevision 
 	if categories == nil {
 		categories = []string{}
 	}
+	categories = append([]string{}, categories...)
 	for i := 1; i < len(categories); i++ {
 		for j := i; j > 0 && categories[j] < categories[j-1]; j-- {
 			categories[j], categories[j-1] = categories[j-1], categories[j]
@@ -315,6 +317,9 @@ func invocationDigest(raw []byte) string {
 }
 
 func answerersOrNative(values []string) []string {
+	if len(values) == 0 {
+		return []string{"native"}
+	}
 	return sortedCopy(values)
 }
 
@@ -322,14 +327,14 @@ func preserveOrder(values []string) []string {
 	if len(values) == 0 {
 		return []string{"native"}
 	}
-	return append([]string(nil), values...)
+	return append([]string{}, values...)
 }
 
 func sortedCopy(values []string) []string {
-	if len(values) == 0 {
-		return []string{"native"}
+	copied := append([]string{}, values...)
+	if copied == nil {
+		copied = []string{}
 	}
-	copied := append([]string(nil), values...)
 	for i := 1; i < len(copied); i++ {
 		for j := i; j > 0 && copied[j] < copied[j-1]; j-- {
 			copied[j], copied[j-1] = copied[j-1], copied[j]

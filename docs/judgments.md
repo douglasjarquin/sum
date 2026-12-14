@@ -60,12 +60,17 @@ Place it outside the helper checkout, keep it a regular file of at most 2 MiB, a
 Each use object requires `task_id`, `approved`, `policy_revision`, `permitted_data_categories`, `qualified_capabilities`, `allowed_answerers`, `fallback_order`, `account_context`, and `usage_cap`.
 `qualified_capabilities` is a typed list: an empty list authorizes no hooks, including when the host has hooks configured.
 `account_context` is null or a non-secret account name.
-A named account is accepted only when `SUM_ACCOUNT_EVIDENCE` lists that name. The request's account evidence does not authorize the grant. Both generated service definitions copy that name list the same way a foreground start reads it, and neither definition stores a key.
+A named account is accepted only when `SUM_ACCOUNT_EVIDENCE` lists that name.
+The request's account evidence does not authorize the grant.
+Both generated service definitions copy that name list the same way a foreground start reads it, and neither definition stores a key.
 `usage_cap` is null or a non-negative integer carried into the invocation.
 A missing, unreadable, expired, revoked, or mismatched grant refuses the advice before the key-bearing helper starts.
 A foreground process reads the current file at the call.
 A supervised service copies the path at setup and does not inherit a later shell.
 The copied path is not rewritten when it contains a dollar sign or a percent sign.
+A foreground host may read `SUM_JEV_ENDPOINT` as an optional TypeSafe endpoint override.
+`sum host setup` does not copy that endpoint override into a service definition.
+Loopback endpoint coverage does not qualify a live TypeSafe account.
 
 ## Native workflow consumers
 

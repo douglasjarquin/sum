@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -297,13 +298,27 @@ func clearsBusy(command string) bool {
 	}
 }
 
-func attachCommand(address string) *exec.Cmd {
-	if address == "" {
+func attachCommand(address, socket string) *exec.Cmd {
+	if address == "" || socket == "" || !filepath.IsAbs(socket) {
 		return nil
 	}
 	bin := os.Getenv("SUM_HC")
 	if bin == "" {
 		bin = "hc"
 	}
-	return exec.Command(bin, "attach", address)
+	cmd := exec.Command(bin, "attach", "--", address)
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, item := range os.Environ() {
+		key, _, _ := strings.Cut(item, "=")
+		switch key {
+		case "HC_SOCKET", "HC_SESSION", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE":
+			continue
+		}
+		env = append(env, item)
+	}
+	if socket != "" {
+		env = append(env, "HC_SOCKET="+socket)
+	}
+	cmd.Env = env
+	return cmd
 }

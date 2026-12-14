@@ -11,8 +11,71 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
+
+func TestAttachCommandPinsVerifiedSocketAndClearsInheritedHCScope(t *testing.T) {
+	t.Setenv("HC_SOCKET", "/tmp/inherited.sock")
+	t.Setenv("HC_SESSION", "inherited-session")
+	t.Setenv("HC_TERMINAL_ID", "inherited-terminal")
+	t.Setenv("HC_TERMINAL_SOCKET", "/tmp/inherited-terminal.sock")
+	t.Setenv("HC_SCOPE", "inherited-scope")
+	cmd := attachCommand("t3", "/tmp/verified.sock")
+	if cmd == nil {
+		t.Fatal("verified attach did not build a command")
+	}
+	if len(cmd.Args) != 4 || cmd.Args[1] != "attach" || cmd.Args[2] != "--" || cmd.Args[3] != "t3" {
+		t.Fatalf("attach argv: %+v", cmd.Args)
+	}
+	env := map[string]string{}
+	for _, item := range cmd.Env {
+		key, value, _ := strings.Cut(item, "=")
+		env[key] = value
+	}
+	if env["HC_SOCKET"] != "/tmp/verified.sock" {
+		t.Fatalf("attach env HC_SOCKET: %+v", env)
+	}
+	for _, key := range []string{"HC_SESSION", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"} {
+		if _, ok := env[key]; ok {
+			t.Fatalf("attach inherited %s: %+v", key, env)
+		}
+	}
+}
+
+func TestAttachCommandRefusesMissingEmptyAndRelativeSockets(t *testing.T) {
+	for _, socket := range []string{"", "relative.sock", "tmp/verified.sock"} {
+		if cmd := attachCommand("t3", socket); cmd != nil {
+			t.Fatalf("socket %q built attach argv %+v", socket, cmd.Args)
+		}
+	}
+	if cmd := attachCommand("t3", "/tmp/verified.sock"); cmd == nil {
+		t.Fatal("absolute verified socket did not build an attach command")
+	}
+}
+
+func TestAttachResponseWithoutVerifiedSocketSpawnsNoProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		socket string
+	}{
+		{name: "missing"},
+		{name: "empty", socket: ""},
+		{name: "relative", socket: "relative.sock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := model{}
+			next, cmd := m.Update(response{command: "attach-worker", value: protocol.Response{Attach: "t3", AttachSocket: tc.socket}})
+			if cmd != nil {
+				t.Fatalf("attach response socket %q spawned a process command", tc.socket)
+			}
+			updated := next.(model)
+			if !strings.Contains(updated.notice, "verified absolute HC socket") {
+				t.Fatalf("attach refusal notice %q", updated.notice)
+			}
+		})
+	}
+}
 
 func TestApprovedWorkerCommandsOutlastStartup(t *testing.T) {
 	if requestTimeout("send-worker") <= 5*time.Second || requestTimeout("launch-worker") <= 5*time.Second {
@@ -32,7 +95,7 @@ func TestApprovedTaskCommandsKeepSurroundingSpaceOutOfThePayload(t *testing.T) {
 }
 
 func TestApprovedThreadCommandsShowTheBoardAndRefuseAttachWithoutAWriter(t *testing.T) {
-	if attachCommand("") != nil {
+	if attachCommand("", "") != nil {
 		t.Fatal("an empty address built an attach command")
 	}
 	dir, err := os.MkdirTemp("/tmp", "sum-tui-board-")

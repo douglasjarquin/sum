@@ -691,7 +691,7 @@ Then re-run the bounded `inspect --templates-dir <dir> --launch-cwd <cwd> --requ
 Treat inspection failure, a missing `executable`, or any mismatch in those fields as grounds to stop before launch; discard the decision, run `select` again, and update the private task note.
 Re-running the bounded `select` invocation catches a retargeted executable symlink as `executable-changed` until the policy approves the new target.
 After the launch starts and before relying on its output, inspect both the returned terminal and the named template.
-Read the returned terminal with `hc get <addr> --json` and reconcile its `template` with the selected decision's `template`.
+Read the returned terminal with `hc get <addr> --json` and reconcile its `template` exactly with the selected decision's `template`; an absent, null, or empty observation is a mismatch for a named-template launch.
 Privately split the quoted command from the same revision-verified template bytes without a shell, including any `env` wrapper assignments and every harness argument.
 HC 0.1.23 may report that command either as the parsed argv or as exactly `["sh", "-c", "<command>"]`, where `<command>` is the complete command scalar byte-for-byte as stored in the revision-verified template.
 Accept the wrapped form only when it has exactly three elements, the first two are exactly `sh` and `-c`, the third equals that exact command scalar, and the scalar parses cleanly with the same shell-free splitter to the complete expected argv; otherwise require direct element-for-element equality in order and count.
@@ -699,7 +699,8 @@ The private inspect returns that command string from the same template load as t
 A join of the parsed argv is not that scalar.
 Never accept an arbitrary `sh -c` string, a tampered command scalar, extra tokens, or a mismatched template name as launch evidence.
 After applying only that exact representation equivalence, an identically computed length-framed digest of both complete argv arrays is an equivalent private comparison.
-Reread that scalar from the revision-verified template at comparison. Do not store it on the attempt or in the public limits object.
+Reread that scalar from the revision-verified template at comparison.
+Do not store it on the attempt or in the public limits object.
 Never write raw argv or environment values into the task note or a report.
 At the same time, re-run the bounded `inspect --templates-dir <dir> --launch-cwd <cwd> --require-technical-boundary <boundary> -- <template>` invocation with the exact same trusted launch working directory and repeated boundary flags used for selection, and confirm that `output.template_revision`, `output.launch_digest`, `output.executable`, `output.env_wrapper`, `output.effective_permission`, `output.permission_posture`, `output.permission_config_digest`, and `output.exec_rules_present` still match the selected decision's corresponding `launch` fields.
 Also rerun the same scoped bounded `select` or `explain` invocation after launch with the same `--policy`, `--task-id`, `--project`, `--operation`, `--launch-cwd`, account evidence, and every `--require-technical-boundary`; confirm that `policy_revision`, authorization source, `task_scope.grant_id`, expiry state, template, and launch evidence still match the prelaunch decision.

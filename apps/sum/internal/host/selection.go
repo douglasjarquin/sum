@@ -51,6 +51,30 @@ func (h *Host) launchInFlight(id int64) bool {
 	return ok
 }
 
+func (h *Host) lockPublication(id int64) func() {
+	h.publicationMu.Lock()
+	if h.publications == nil {
+		h.publications = map[int64]*publicationLock{}
+	}
+	lock := h.publications[id]
+	if lock == nil {
+		lock = &publicationLock{}
+		h.publications[id] = lock
+	}
+	lock.refs++
+	h.publicationMu.Unlock()
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		h.publicationMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(h.publications, id)
+		}
+		h.publicationMu.Unlock()
+	}
+}
+
 func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
 	if req.Role == "" || req.Cwd == "" {
 		return store.WorkTask{}, errors.New("role and launch directory are required")
@@ -779,7 +803,7 @@ func (h *Host) judgeAdvice(ctx context.Context, req protocol.Request, now int64)
 	}
 	key := os.Getenv("TYPESAFE_API_KEY")
 	disabled := os.Getenv("SUM_JEV_DISABLED") != ""
-	gate := judge.Gate{Checkout: h.helperCheckout, Pin: h.judgePin, Qualified: h.judgeHooks}
+	gate := judge.Gate{Checkout: h.helperCheckout, Pin: h.judgePin, Endpoint: os.Getenv("SUM_JEV_ENDPOINT"), Qualified: h.judgeHooks}
 	if req.Text == "" {
 		return task, nil, gate.Admit(ctx, req.UseID, key, disabled)
 	}
@@ -1507,7 +1531,7 @@ func (h *Host) bindPrivateCommand(ctx context.Context, req *protocol.Request, se
 	if err != nil {
 		return errors.New("launch refused: argv does not match the verified launch")
 	}
-	args := []string{"inspect", selection.Template, "--templates-dir", templates, "--launch-cwd", req.Cwd, "--policy", selection.PolicyPath, "--private-command"}
+	args := []string{"inspect", "--templates-dir", templates, "--launch-cwd", req.Cwd, "--policy", selection.PolicyPath, "--private-command"}
 	if project := attemptField(selection.AdmissionAttempt, "project"); project != "" {
 		args = append(args, "--project", project)
 	}
@@ -1542,6 +1566,7 @@ func (h *Host) bindPrivateCommand(ctx context.Context, req *protocol.Request, se
 			args = append(args, "--require", capability)
 		}
 	}
+	args = append(args, "--", selection.Template)
 	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, req.Cwd, 5*time.Second, args)
 	if err != nil || envelope.State != "completed" {
 		return errors.New("launch refused: argv does not match the verified launch")
@@ -2730,6 +2755,9 @@ func (h *Host) confirmedEvidence(ctx context.Context, task store.WorkTask, evide
 				return errors.New("reconcile evidence does not match HC")
 			}
 			scalar = probe.InspectedCommand
+			if scalar == "" {
+				scalar = namedTemplateScalar(attemptTemplate(owner))
+			}
 		}
 		expected := savedArgv(owner)
 		if len(expected) == 0 {
@@ -2749,14 +2777,14 @@ func (h *Host) confirmedEvidence(ctx context.Context, task store.WorkTask, evide
 		if intent.Account != "" && observed.Account != intent.Account {
 			return errors.New("reconcile evidence does not match HC")
 		}
-		if templateName != "" && observed.Template != templateName {
+		if templateName != "" && !templateReadbackMatches(templateName, observed.Template) {
 			return errors.New("reconcile evidence does not match HC")
 		}
 	case "settled", "failed":
 		if observed.Finished && store.LegacyLaunchIdentity(*intent, task.ID) {
 			return errors.New("legacy launch identity cannot qualify terminal evidence; writer and reservation remain unresolved")
 		}
-		row := store.ListedTerminal{Address: observed.Address, Name: observed.Name, Host: observed.Host, CoreID: observed.CoreID, CoreGeneration: observed.CoreGeneration, TaskID: observed.TaskID, Attempt: observed.Attempt, Live: observed.Live, Terminal: observed.Finished}
+		row := observed.listedTerminal()
 		if row.Address != intent.Address || row.Live || !row.Terminal || !store.TerminalIdentityMatches(*intent, task.ID, row) {
 			return errors.New("reconcile evidence does not match HC")
 		}

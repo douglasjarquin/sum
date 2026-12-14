@@ -7,7 +7,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
-const Version = 1
+const Version = 2
 
 type Skill struct {
 	Source  store.SkillSource `json:"source"`
@@ -89,7 +89,8 @@ type Response struct {
 	Projects         []store.Project     `json:"projects,omitempty"`
 	Task             *store.WorkTask     `json:"task,omitempty"`
 	Board            *store.Board        `json:"board,omitempty"`
-	Screen           string              `json:"screen,omitempty"`
+	Screen           *string             `json:"screen,omitempty"`
 	Attach           string              `json:"attach,omitempty"`
+	AttachSocket     string              `json:"attach_socket,omitempty"`
 	Advice           json.RawMessage     `json:"advice,omitempty"`
 }
