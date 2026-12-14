@@ -145,7 +145,7 @@ func (s *Store) EnrolledCoordination(ctx context.Context, checkout string) (stri
 		var saved struct {
 			Checkout string `json:"checkout"`
 		}
-		if json.Unmarshal([]byte(attempt), &saved) != nil || saved.Checkout == "" || saved.Checkout != checkout {
+		if json.Unmarshal([]byte(attempt), &saved) != nil || saved.Checkout == "" || !sameCheckoutPath(saved.Checkout, checkout) {
 			continue
 		}
 		if found != "" && found != coordination {
@@ -168,7 +168,7 @@ func pendingCheckout(attempt, checkout string) (bool, error) {
 		if fields["checkout"] == "" {
 			return false, errors.New("pending admission effect has no checkout")
 		}
-		if fields["checkout"] == checkout {
+		if sameCheckoutPath(fields["checkout"], checkout) {
 			return true, nil
 		}
 	}
@@ -180,7 +180,7 @@ func pendingCheckout(attempt, checkout string) (bool, error) {
 		if json.Unmarshal([]byte(value), &effect) != nil || effect.Checkout == "" {
 			return false, errors.New("admission effect is unreadable")
 		}
-		if effect.Checkout == checkout {
+		if sameCheckoutPath(effect.Checkout, checkout) {
 			return true, nil
 		}
 	}
@@ -208,7 +208,7 @@ func (s *Store) CheckoutHolding(ctx context.Context, checkout string) (bool, err
 		var saved struct {
 			Checkout string `json:"checkout"`
 		}
-		if json.Unmarshal([]byte(attempt), &saved) != nil || saved.Checkout != checkout {
+		if json.Unmarshal([]byte(attempt), &saved) != nil || !sameCheckoutPath(saved.Checkout, checkout) {
 			continue
 		}
 		return true, nil
@@ -243,7 +243,7 @@ func (s *Store) ForeignHold(ctx context.Context, checkout, exceptReservation str
 		var saved struct {
 			Checkout string `json:"checkout"`
 		}
-		if json.Unmarshal([]byte(attempt), &saved) != nil || saved.Checkout != checkout {
+		if json.Unmarshal([]byte(attempt), &saved) != nil || !sameCheckoutPath(saved.Checkout, checkout) {
 			continue
 		}
 		return true, nil
@@ -302,9 +302,12 @@ func unresolvedIntent(state, outcome string) bool {
 }
 
 func pathWithin(cwd, checkout string) bool {
-	cwd = filepath.Clean(cwd)
-	checkout = filepath.Clean(checkout)
-	if cwd == "" || checkout == "" || cwd == "." {
+	if cwd == "" || checkout == "" {
+		return false
+	}
+	cwd = canonicalCheckoutPath(cwd)
+	checkout = canonicalCheckoutPath(checkout)
+	if cwd == "" || checkout == "" || cwd == "." || checkout == "." {
 		return false
 	}
 	if cwd == checkout {
@@ -312,6 +315,85 @@ func pathWithin(cwd, checkout string) bool {
 	}
 	rel, err := filepath.Rel(checkout, cwd)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func sameCheckoutPath(left, right string) bool {
+	left = canonicalCheckoutPath(left)
+	right = canonicalCheckoutPath(right)
+	return left != "" && right != "" && left == right
+}
+
+func canonicalCheckoutPath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
+	}
+	resolved, elements := checkoutPathResolutionRoot(path)
+	unresolved := make([]string, 0)
+	for _, element := range elements {
+		switch element {
+		case "", ".":
+			continue
+		case "..":
+			if len(unresolved) > 0 {
+				unresolved = unresolved[:len(unresolved)-1]
+				continue
+			}
+			resolved = filepath.Join(resolved, element)
+			if next, err := filepath.EvalSymlinks(resolved); err == nil {
+				resolved = filepath.Clean(next)
+			}
+		default:
+			if len(unresolved) > 0 {
+				unresolved = append(unresolved, element)
+				continue
+			}
+			candidate := filepath.Join(resolved, element)
+			next, err := filepath.EvalSymlinks(candidate)
+			if err != nil {
+				unresolved = append(unresolved, element)
+				continue
+			}
+			resolved = filepath.Clean(next)
+		}
+	}
+	return joinUnresolvedCheckoutSuffix(resolved, unresolved)
+}
+
+func checkoutPathResolutionRoot(path string) (string, []string) {
+	volume := filepath.VolumeName(path)
+	rest := strings.TrimPrefix(path, volume)
+	root := volume
+	if len(rest) > 0 && checkoutPathSeparator(rest[0]) {
+		root += string(filepath.Separator)
+	}
+	if root == "" {
+		root = "."
+	}
+	elements := make([]string, 0)
+	start := 0
+	for index := 0; index <= len(rest); index++ {
+		if index != len(rest) && !checkoutPathSeparator(rest[index]) {
+			continue
+		}
+		element := rest[start:index]
+		if element != "" && element != "." {
+			elements = append(elements, element)
+		}
+		start = index + 1
+	}
+	return root, elements
+}
+
+func checkoutPathSeparator(char byte) bool {
+	return char == '/' || (char == '\\' && filepath.Separator == '\\')
+}
+
+func joinUnresolvedCheckoutSuffix(prefix string, suffix []string) string {
+	parts := append([]string{prefix}, suffix...)
+	return filepath.Clean(filepath.Join(parts...))
 }
 
 func refuseConflictingEnrollment(ctx context.Context, tx *sql.Tx, coordination, attempt string) error {
@@ -337,7 +419,7 @@ func refuseConflictingEnrollment(ctx context.Context, tx *sql.Tx, coordination, 
 		var prior struct {
 			Checkout string `json:"checkout"`
 		}
-		if json.Unmarshal([]byte(raw), &prior) != nil || prior.Checkout != saved.Checkout {
+		if json.Unmarshal([]byte(raw), &prior) != nil || !sameCheckoutPath(prior.Checkout, saved.Checkout) {
 			continue
 		}
 		if existing != coordination {
@@ -429,7 +511,7 @@ func (s *Store) MatchAdmissionEvidence(ctx context.Context, space string, taskID
 		if json.Unmarshal([]byte(value), &pending) != nil {
 			return false, errors.New("admission effect is unreadable")
 		}
-		if (evidence.Operation == "" || pending.Operation == evidence.Operation) && (pending.Reservation == "" || pending.Reservation == evidence.Reservation) && pending.Assignment == evidence.Assignment && pending.Namespace == evidence.Namespace && pending.Checkout == evidence.Checkout && pending.Task == evidence.Task && pending.Role == evidence.Role && pending.Template == evidence.Template && pending.PolicyRevision == evidence.PolicyRevision && pending.TemplateRevision == evidence.TemplateRevision && pending.Expected == evidence.Expected && pending.Claim == evidence.Claim {
+		if (evidence.Operation == "" || pending.Operation == evidence.Operation) && (pending.Reservation == "" || pending.Reservation == evidence.Reservation) && pending.Assignment == evidence.Assignment && pending.Namespace == evidence.Namespace && sameCheckoutPath(pending.Checkout, evidence.Checkout) && pending.Task == evidence.Task && pending.Role == evidence.Role && pending.Template == evidence.Template && pending.PolicyRevision == evidence.PolicyRevision && pending.TemplateRevision == evidence.TemplateRevision && pending.Expected == evidence.Expected && pending.Claim == evidence.Claim {
 			if matched != "" {
 				return false, errors.New("admission evidence matches more than one operation")
 			}
