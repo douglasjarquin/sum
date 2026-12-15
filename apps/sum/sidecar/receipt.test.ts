@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isToolResult } from './events.ts';
 
-test('approved Memory results fit the private tool-response boundary', () => {
+test('approved tool results fit the private tool-response boundary', () => {
   const content = 'Build passed.\n'.repeat(4681);
   const text = JSON.stringify({ id: 1, revision: 1, name: 'build-notes', content, state: 'pending' });
   assert.ok(content.length <= 64 * 1024);

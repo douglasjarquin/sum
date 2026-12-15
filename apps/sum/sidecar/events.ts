@@ -1,5 +1,5 @@
 import type { AgentSession } from '@earendil-works/pi-coding-agent';
-import type { Invoke } from './policy.ts';
+import { allowedTools, type Invoke } from './policy.ts';
 
 export function isToolResult(value: { callId?: unknown; text?: unknown }): value is { callId: string; text: string } {
   return typeof value.callId === 'string' && typeof value.text === 'string' && value.text.length <= 512 * 1024;
@@ -13,7 +13,7 @@ export function attachEvents(session: AgentSession, send: (message: unknown) => 
       if (seen.has(event.toolCallId)) throw new Error('duplicate tool call identity');
       seen.add(event.toolCallId);
       started.set(event.toolCallId, { name: event.toolName, args: event.args });
-      if (event.toolName !== 'lookup_memory' && event.toolName !== 'propose_memory') {
+      if (!(allowedTools as readonly string[]).includes(event.toolName)) {
         try { await invoke(event.toolName, event.toolCallId, event.args ?? null, signal); } catch (err) { if (!signal?.aborted) throw err; }
       }
     }

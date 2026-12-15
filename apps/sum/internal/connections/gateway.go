@@ -21,22 +21,26 @@ type Gateway struct {
 }
 
 type InvokeInput struct {
-	ConnectionID   string
-	ActionID       string
-	Input          jsontext.Value
-	GrantID        string
-	TaskID         int64
-	AttemptID      int64
-	RunID          int64
-	StepID         int64
-	IdempotencyKey string
-	Capability     string
+	ConnectionID               string
+	ActionID                   string
+	Input                      jsontext.Value
+	GrantID                    string
+	TaskID                     int64
+	AttemptID                  int64
+	RunID                      int64
+	StepID                     int64
+	IdempotencyKey             string
+	Capability                 string
+	ContinuationRef            string
+	PriorCompletedStepReceipts jsontext.Value
+	RequiredTargetScope        store.TargetScope
 }
 
 type InvokeResult struct {
-	Intent   *store.ActionIntent
-	Receipt  jsontext.Value
-	Question *store.ProviderQuestion
+	Intent      *store.ActionIntent
+	Receipt     jsontext.Value
+	Question    *store.ProviderQuestion
+	TargetScope store.TargetScope
 }
 
 func NewGateway(st *store.Store, custody auth.Custody, adapters map[string]Adapter, now func() time.Time) *Gateway {
@@ -89,6 +93,24 @@ func (g *Gateway) completeActionIntent(ctx context.Context, intent store.ActionI
 	return completed, err
 }
 
+func (g *Gateway) completeActionIntentWithProviderQuestion(ctx context.Context, intent store.ActionIntent, errorText string, questionInput store.ProviderQuestionInput) (store.ActionIntent, store.ProviderQuestion, error) {
+	var completed store.ActionIntent
+	var question store.ProviderQuestion
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		completed, question, err = g.store.CompleteActionIntentWithProviderQuestion(persistCtx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, errorText, questionInput, g.now().UnixMilli())
+		cancel()
+		if err == nil || errors.Is(err, store.ErrActionCompletionSuperseded) {
+			return completed, question, err
+		}
+		if attempt+1 < 3 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return completed, question, err
+}
+
 func (g *Gateway) raiseQuestionDurable(ctx context.Context, input store.ProviderQuestionInput) (store.ProviderQuestion, error) {
 	var question store.ProviderQuestion
 	var err error
@@ -106,14 +128,26 @@ func (g *Gateway) raiseQuestionDurable(ctx context.Context, input store.Provider
 	return question, err
 }
 
-func (g *Gateway) questionResult(ctx context.Context, result *InvokeResult, connection store.Connection, questionInput store.ProviderQuestionInput, taskID, runID, stepID, now int64) error {
-	questionInput.ConnectionID = connection.ConnectionID
-	questionInput.OriginatingTaskID = taskID
-	questionInput.OriginatingRunID = runID
-	questionInput.OriginatingStepID = stepID
-	if questionInput.ExpiresAt == 0 {
-		questionInput.ExpiresAt = now + 10*time.Minute.Milliseconds()
+func prepareProviderQuestionInput(connection store.Connection, input store.ProviderQuestionInput, taskID, runID, stepID, now int64, continuationRef string, priorReceipts jsontext.Value) store.ProviderQuestionInput {
+	input.ConnectionID = connection.ConnectionID
+	input.OriginatingTaskID = taskID
+	input.OriginatingRunID = runID
+	input.OriginatingStepID = stepID
+	if input.ExpiresAt == 0 {
+		input.ExpiresAt = now + 10*time.Minute.Milliseconds()
 	}
+	if input.ContinuationRef == "" {
+		input.ContinuationRef = continuationRef
+	}
+	if len(input.PriorCompletedStepReceipts) == 0 || input.PriorCompletedStepReceipts.String() == "[]" || input.PriorCompletedStepReceipts.String() == "null" {
+		if len(priorReceipts) != 0 {
+			input.PriorCompletedStepReceipts = priorReceipts.Clone()
+		}
+	}
+	return input
+}
+
+func (g *Gateway) questionResult(ctx context.Context, result *InvokeResult, questionInput store.ProviderQuestionInput) error {
 	question, err := g.raiseQuestionDurable(ctx, questionInput)
 	if err != nil {
 		return fmt.Errorf("provider question persistence failed: %w", err)
@@ -129,7 +163,8 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	}
 	unlock := g.store.LockConnection(input.ConnectionID)
 	defer unlock()
-	now := g.now().UnixMilli()
+	nowTime := g.now()
+	now := nowTime.UnixMilli()
 	connection, err := g.store.InspectConnection(ctx, input.ConnectionID)
 	if err != nil {
 		return result, err
@@ -142,13 +177,17 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	if err != nil {
 		return result, err
 	}
+	result.TargetScope = target
+	if !store.ScopeEmpty(input.RequiredTargetScope) && !store.TargetScopeCovers(connection.Provider, input.RequiredTargetScope, target) {
+		return result, errors.New("action target is outside the caller's exact routine binding")
+	}
 	grantID := input.GrantID
 	taskID := input.TaskID
 	attemptID := input.AttemptID
 	runID := input.RunID
 	stepID := input.StepID
 	if input.Capability != "" {
-		claims, claimsErr := ValidateCapability(ctx, g.store, g.custody, input.Capability, g.now())
+		claims, claimsErr := ValidateCapability(ctx, g.store, g.custody, input.Capability, nowTime)
 		if claimsErr != nil {
 			return result, claimsErr
 		}
@@ -209,7 +248,7 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 		}
 		return result, err
 	}
-	executeRequest := ExecuteRequest{Connection: connection, ActionID: input.ActionID, Payload: canonical, Credential: credential}
+	executeRequest := ExecuteRequest{Connection: connection, ActionID: input.ActionID, Payload: canonical, Credential: credential, Now: nowTime}
 	if mutating {
 		executeRequest.IntentID = intent.ActionCallID
 	}
@@ -217,7 +256,8 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	if !mutating {
 		if actionErr != nil {
 			if actionErr.Question != nil {
-				if questionErr := g.questionResult(ctx, &result, connection, *actionErr.Question, taskID, runID, stepID, now); questionErr != nil {
+				questionInput := prepareProviderQuestionInput(connection, *actionErr.Question, taskID, runID, stepID, now, input.ContinuationRef, input.PriorCompletedStepReceipts)
+				if questionErr := g.questionResult(ctx, &result, questionInput); questionErr != nil {
 					return result, errors.Join(errors.New(actionErr.Message), questionErr)
 				}
 			}
@@ -226,17 +266,28 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 		result.Receipt = receipt.Clone()
 		return result, nil
 	}
+	if actionErr != nil && actionErr.Question != nil {
+		questionInput := prepareProviderQuestionInput(connection, *actionErr.Question, taskID, runID, stepID, now, input.ContinuationRef, input.PriorCompletedStepReceipts)
+		completed, question, completeErr := g.completeActionIntentWithProviderQuestion(ctx, intent, actionErr.Message, questionInput)
+		if completed.ActionCallID != "" {
+			result.Intent = &completed
+		}
+		if question.QuestionID != "" {
+			result.Question = &question
+		}
+		if completeErr != nil {
+			return result, errors.Join(errors.New(actionErr.Message), errors.New("provider-question action outcome persistence failed"), completeErr)
+		}
+		return result, errors.New(actionErr.Message)
+	}
 	state := "confirmed"
 	errorText := ""
 	receiptText := ""
 	if actionErr != nil {
 		errorText = actionErr.Message
-		switch actionErr.Kind {
-		case "uncertain":
+		if actionErr.Kind == "uncertain" {
 			state = "uncertain"
-		case "provider_question":
-			state = "failed"
-		default:
+		} else {
 			state = "failed"
 		}
 	} else {
@@ -260,11 +311,6 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 		return result, errors.Join(errors.New("action outcome persistence failed"), completeErr)
 	}
 	if actionErr != nil {
-		if actionErr.Question != nil {
-			if questionErr := g.questionResult(ctx, &result, connection, *actionErr.Question, taskID, runID, stepID, now); questionErr != nil {
-				return result, errors.Join(errors.New(actionErr.Message), questionErr)
-			}
-		}
 		return result, errors.New(actionErr.Message)
 	}
 	result.Receipt = jsontext.Value(completed.ReceiptJSON).Clone()

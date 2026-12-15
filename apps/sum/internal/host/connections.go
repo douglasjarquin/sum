@@ -22,8 +22,8 @@ func connectionCommand(command string) bool {
 }
 
 func connectionNow(h *Host) int64 {
-	if h != nil && h.now != nil {
-		return h.now().UnixMilli()
+	if h != nil {
+		return h.currentTime().UnixMilli()
 	}
 	return time.Now().UnixMilli()
 }
@@ -213,6 +213,9 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 		cancel()
 		if err == nil {
 			response.ActionIntent = &intent
+			if intent.RunID != 0 {
+				h.notifyRoutineService()
+			}
 		}
 	case "issue-capability":
 		var token string
@@ -239,6 +242,9 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 		question, err = h.store.SettleProviderQuestion(ctx, req.QuestionID, req.ProviderRequestID, req.ProviderRequestVersion, req.QuestionOperation, req.Choice, settledBy, req.RequestID, now)
 		if err == nil {
 			response.ProviderQuestion = &question
+			if question.OriginatingRunID != 0 {
+				h.notifyRoutineService()
+			}
 		}
 	default:
 		err = errors.New("unknown connection command")

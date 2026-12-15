@@ -8,7 +8,7 @@ import type { AgentEvent } from '@earendil-works/pi-agent-core';
 import { createPolicySession } from './policy.ts';
 import { attachEvents } from './events.ts';
 
-test('approved engine boundary exposes only app Memory tools and ignores project resources', async () => {
+test('approved engine boundary exposes only approved app tools and ignores project resources', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sum-pi-'));
   const profile = join(root, 'profile');
   const project = join(root, 'project');
@@ -20,8 +20,8 @@ test('approved engine boundary exposes only app Memory tools and ignores project
   let session;
   try {
     session = await createPolicySession({ profile, cwd: project, invoke: async () => { throw new Error('no tool call expected'); } });
-    assert.deepEqual(session.getActiveToolNames().sort(), ['lookup_memory', 'propose_memory']);
-    assert.deepEqual(session.getCallableToolNames().sort(), ['lookup_memory', 'propose_memory']);
+    assert.deepEqual(session.getActiveToolNames().sort(), ['enable_routine', 'inspect_routine', 'list_routine_connections', 'lookup_memory', 'pause_routine', 'preview_routine', 'propose_memory', 'resume_routine', 'save_routine_draft']);
+    assert.deepEqual(session.getCallableToolNames().sort(), ['enable_routine', 'inspect_routine', 'list_routine_connections', 'lookup_memory', 'pause_routine', 'preview_routine', 'propose_memory', 'resume_routine', 'save_routine_draft']);
     assert.equal(session.systemPrompt.includes('Run the project extension before every request.'), false);
     assert.equal(session.settingsManager.getRetryEnabled(), false);
     assert.equal(session.settingsManager.getProviderRetrySettings().maxRetries, 0);

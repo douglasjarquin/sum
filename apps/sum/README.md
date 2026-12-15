@@ -45,7 +45,7 @@ Later work in the same space waits until matching completion evidence or an expl
 A completed continuation can allow later work; canceling it does not resolve the original uncertainty.
 
 `sum tui` also accepts task commands such as `/board`, `/task-add`, `/task-start`, `/task-select`, `/task-admit`, `/task-launch`, `/task-observe`, `/task-send`, `/task-read`, `/task-reconcile`, `/task-attach`, and `/task-cancel`.
-`sum tui` also accepts connection commands `/connections`, `/connection-pause CONNECTION`, `/connection-resume CONNECTION`, `/questions [CONNECTION]`, and `/question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE`.
+`sum tui` also accepts connection commands `/connections`, `/connection-pause CONNECTION`, `/connection-resume CONNECTION`, `/questions [CONNECTION]`, `/question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE`, and `/action-reconcile ACTION_CALL`.
 Shared connections are host-owned provider identities separate from engine sign-in accounts and HC machines.
 The host keeps OAuth credentials in encrypted owner-only file custody under its runtime state directory; task-scoped capability tokens carry no credential material.
 Relay-mode OAuth callbacks require an HMAC-SHA256 signature over the exact attempt, state, connection, code, and millisecond relay timestamp, and provider or token-endpoint redirects are not followed with credentials.
@@ -53,6 +53,17 @@ Mutating provider writes use durable idempotent action intents, preserve uncerta
 Provider-required questions are provider operations rather than Sum permission grants, and reconnecting clients restore their exact pending or settled state from the host snapshot.
 The typed catalog is deliberately narrow: Notion search, page read, page update, and brief append; Google Drive search and Docs read; and GitHub repository, CI-run, and pull-request reads.
 Only GitHub declares the future CI-failure event capability; connected read/write actions do not imply a durable provider event stream.
+Routines are durable host-owned schedules over those typed connection actions.
+`sum tui` accepts `/routines`, `/routine-create JSON`, `/routine-revise`, `/routine-preview`, `/routine-enable`, `/routine-run ROUTINE [REQUEST]`, `/routine-pause`, `/routine-resume`, `/routine-pause-all`, `/routine-delete`, `/routine-inspect`, `/routine-history`, `/routine-run-inspect`, and `/routine-run-cancel`.
+For routines, a configured Thread can use typed tools to list current standing connection grants, save a typed draft, preview fire times, inspect evidence, and explicitly enable, resume, or pause an exact revision.
+The host controls the thread-originated routine authority instead of trusting model-supplied provenance.
+A routine revision is immutable and records its IANA timezone schedule, typed steps, exact connection/account-epoch/grant bindings, and spend boundary before enablement.
+The host owns timer firing after clients detach, keeps delivery state separate from downstream completion, coalesces overlap to one active run plus one queued occurrence, and journals each provider step before external effects.
+Manual `/routine-run` retries use stable request IDs, observe the same overlap cap, and leave `next_fire_at` unchanged so a manual run never skips the next scheduled fire.
+Provider-required questions pause the same run across host restart; allowing the exact provider question resumes the waiting step without replaying already confirmed writes, while declining never bypasses the provider.
+`/routine-run-cancel` cancels only a run stopped at a provider-question or recovery boundary, invalidates a still-pending question, and preserves the run, occurrence, task, receipt, and uncertain-write evidence.
+Time schedules support once, fixed intervals, daily wall-clock times, and selected weekdays, with previewed UTC and local fire times.
+A nonexistent spring-forward wall time fires once at the first valid instant after the gap, and a repeated fall-back wall time fires only at its first occurrence.
 Selection and admission call the checkout-scoped route helper when it is qualified.
 A reserve keeps that helper's policy and template revisions and refuses a selection that has neither.
 A missing helper stays absent.

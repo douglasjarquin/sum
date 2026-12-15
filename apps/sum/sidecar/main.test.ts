@@ -22,7 +22,7 @@ test('approved private engine protocol rejects commands other than its narrow co
     assert.equal(first.done, false);
     const ready = JSON.parse(first.value);
     assert.equal(ready.type, 'ready');
-    assert.deepEqual(ready.tools.sort(), ['lookup_memory', 'propose_memory']);
+    assert.deepEqual(ready.tools.sort(), ['enable_routine', 'inspect_routine', 'list_routine_connections', 'lookup_memory', 'pause_routine', 'preview_routine', 'propose_memory', 'resume_routine', 'save_routine_draft']);
     assert.ok(typeof ready.sessionId === 'string' && ready.sessionId.length > 0);
     child.stdin.write(`${JSON.stringify({ type: 'exec', command: `touch ${marker}` })}\n`);
     const reply = await iterator.next();

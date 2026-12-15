@@ -50,6 +50,10 @@ type model struct {
 	projects         []store.Project
 	connections      []store.Connection
 	questions        []store.ProviderQuestion
+	routines         []store.RoutineView
+	routine          *store.RoutineView
+	routinePreview   []store.RoutineFirePreview
+	routineRun       *store.RoutineRunDetail
 	board            *store.Board
 	task             *store.WorkTask
 	screen           string
@@ -208,6 +212,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.command == "list-provider-questions" {
 			m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
 		}
+		if msg.command == "reconcile-action" && msg.value.ActionIntent != nil {
+			m.notice = "Action " + safeText(msg.value.ActionIntent.ActionCallID) + " reconciled as " + safeText(msg.value.ActionIntent.State)
+		}
 		if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
 			m.questions = upsertProviderQuestion(m.questions, *msg.value.ProviderQuestion)
 		}
@@ -230,6 +237,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.screen = *msg.value.Screen
 			}
 		}
+		if msg.command == "routine-list" {
+			m.routines = append([]store.RoutineView{}, msg.value.RoutineViews...)
+		}
+		if msg.value.RoutineView != nil {
+			view := *msg.value.RoutineView
+			m.routine = &view
+			m.routines = upsertRoutineView(m.routines, view)
+		}
+		if msg.command == "routine-preview" {
+			m.routinePreview = append([]store.RoutineFirePreview{}, msg.value.RoutinePreview...)
+		}
+		if (msg.command == "routine-run-inspect" || msg.command == "routine-run-cancel") && msg.value.RoutineRun != nil {
+			detail := *msg.value.RoutineRun
+			m.routineRun = &detail
+		}
 		if msg.command == "attach-worker" && msg.value.Attach != "" {
 			if cmd := attachCommand(msg.value.Attach, msg.value.AttachSocket); cmd != nil {
 				return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return response{err: err, command: "attached"} })
@@ -250,6 +272,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.memory = msg.value.Snapshot.Memory
 			m.connections = append([]store.Connection{}, msg.value.Snapshot.Connections...)
 			m.questions = projectAuthoritativeQuestions(m.questions, msg.value.Snapshot.ProviderQuestions)
+			m.routines = append([]store.RoutineView{}, msg.value.Snapshot.Routines...)
 		}
 	case tea.KeyPressMsg:
 		if len(m.decisions) == 0 {
@@ -378,6 +401,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				req.Space = m.space
 				if !ok {
 					m.notice = connectionUsage()
+					return m, nil
+				}
+				m.input.SetValue("")
+				m.busy = true
+				return m, m.request(req, false)
+			}
+			if len(parts) > 0 && (parts[0] == "/routines" || strings.HasPrefix(parts[0], "/routine-")) {
+				req, ok := routineRequest(m.space, text, hex.EncodeToString(id[:]))
+				if !ok {
+					m.notice = routineUsage()
 					return m, nil
 				}
 				m.input.SetValue("")
@@ -592,7 +625,7 @@ func (m model) View() tea.View {
 		return tea.NewView(b.String())
 	}
 	if m.help {
-		fmt.Fprintln(&b, taskUsage()+" · "+connectionUsage()+" · /projects · /skills · /view-open NAME")
+		fmt.Fprintln(&b, taskUsage()+" · "+connectionUsage()+" · "+routineUsage()+" · /projects · /skills · /view-open NAME")
 	}
 	if m.board != nil {
 		fmt.Fprintln(&b, "Board")
@@ -670,12 +703,25 @@ func (m model) View() tea.View {
 			}
 		}
 	}
+	for _, routine := range m.routines {
+		renderRoutineSummary(&b, routine)
+	}
+	if m.routine != nil {
+		renderRoutineDetail(&b, *m.routine)
+	}
+	renderRoutinePreview(&b, m.routinePreview)
+	if m.routineRun != nil {
+		renderRoutineRunDetail(&b, *m.routineRun)
+	}
 	for _, connection := range m.connections {
 		fmt.Fprintf(&b, "Connection %s · %s · %s · %s\n", safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.AccountLabel))
 	}
 	for _, question := range m.questions {
 		fmt.Fprintf(&b, "Provider question %s · %s · %s · choices %s\n", safeText(question.QuestionID), safeText(question.State), safeText(question.ProviderAction), safeText(strings.Join(question.Choices, ",")))
 		fmt.Fprintf(&b, "Provider request %s · version %d · expires %s\n", safeText(question.ProviderRequestID), question.ProviderRequestVersion, questionExpiryText(question.ExpiresAt))
+		if question.OriginatingRunID != 0 {
+			fmt.Fprintf(&b, "Originating task %d · run %d · step %d\n", question.OriginatingTaskID, question.OriginatingRunID, question.OriginatingStepID)
+		}
 		fmt.Fprintf(&b, "Answer command %s\n", safeText(providerQuestionAnswerCommand(question)))
 		fmt.Fprintf(&b, "Target %s\n", safeText(question.Target.String()))
 		if len(question.PriorCompletedStepReceipts) != 0 {

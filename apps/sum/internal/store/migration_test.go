@@ -107,10 +107,16 @@ func requireEpochScopedProviderQuestionIndex(t *testing.T, db *sql.DB) {
 func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 7 {
 		t.Fatalf("migrated version=%d err=%v", version, err)
 	}
 	requireTableColumn(t, db, "action_intents", "grant_id")
+	requireTableColumn(t, db, "action_intents", "provider_question_id")
+	for _, table := range []string{"routines", "routine_revisions", "routine_occurrences", "routine_trigger_sources", "routine_deliveries", "routine_steps"} {
+		requireTableColumn(t, db, table, "created_at")
+	}
+	requireTableColumn(t, db, "routine_requests", "routine_id")
+	requireTableColumn(t, db, "routine_runs", "started_at")
 	for _, column := range []string{"client_id", "auth_endpoint", "token_endpoint", "identity_endpoint", "scopes_json"} {
 		requireTableColumn(t, db, "oauth_attempts", column)
 	}
@@ -144,6 +150,10 @@ func TestConnectionMigrationFromVersionFourHasEpochScopedSchema(t *testing.T) {
 	}
 	defer s.Close()
 	requireConnectionRepairSchema(t, s.db)
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireReopenClean(t, path)
 }
 
 func TestConnectionMigrationFromCandidateV5RepairsSchema(t *testing.T) {
@@ -160,7 +170,6 @@ func TestConnectionMigrationFromCandidateV5RepairsSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
 	requireConnectionRepairSchema(t, s.db)
 	question, err := s.InspectProviderQuestion(t.Context(), "pq_legacy")
 	if err != nil || question.AccountEpoch != "epoch-1" || question.ProviderRequestID != "provider-request" {
@@ -172,6 +181,51 @@ func TestConnectionMigrationFromCandidateV5RepairsSchema(t *testing.T) {
 	if err = insertProviderQuestionRow(t, s.db, "pq_same_epoch", "epoch-2"); err == nil {
 		t.Fatal("same provider request in the same epoch was not rejected")
 	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireReopenClean(t, path)
+}
+
+func requireReopenClean(t *testing.T, path string) {
+	t.Helper()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen migrated database: %v", err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFreshDatabaseMigratesCleanlyToVersionSeven(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireConnectionRepairSchema(t, s.db)
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireReopenClean(t, path)
+}
+
+func TestConnectionMigrationFromVersionSixAddsRoutineSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	db := writeSchemaFixture(t, path, initialSchema, workSchema, selectionSchema, connectionsSchema)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireConnectionRepairSchema(t, s.db)
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireReopenClean(t, path)
 }
 
 const candidateConnectionsSchemaV5 = `CREATE TABLE connections (

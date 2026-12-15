@@ -83,7 +83,7 @@ func upsertProviderQuestion(questions []store.ProviderQuestion, question store.P
 }
 
 func connectionUsage() string {
-	return "/connections · /connection-pause CONNECTION · /connection-resume CONNECTION · /questions [CONNECTION] · /question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE"
+	return "/connections · /connection-pause CONNECTION · /connection-resume CONNECTION · /questions [CONNECTION] · /question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE · /action-reconcile ACTION_CALL"
 }
 
 func connectionRequest(text, requestID string) (protocol.Request, bool) {
@@ -116,6 +116,12 @@ func connectionRequest(text, requestID string) (protocol.Request, bool) {
 		if len(parts) == 2 {
 			req.ConnectionID = parts[1]
 		}
+	case "/action-reconcile":
+		if len(parts) != 2 {
+			return req, false
+		}
+		req.Command = "reconcile-action"
+		req.ActionCallID = parts[1]
 	case "/question-answer":
 		if len(parts) != 6 {
 			return req, false

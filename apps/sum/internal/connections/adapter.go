@@ -32,6 +32,7 @@ type ExecuteRequest struct {
 	Payload    jsontext.Value
 	Credential auth.Credential
 	IntentID   string
+	Now        time.Time
 }
 
 type Adapter interface {
@@ -191,7 +192,7 @@ func endpointURL(base, path string, query url.Values) (string, error) {
 	return parsed.String(), nil
 }
 
-func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string) (jsontext.Value, *ActionError) {
+func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time) (jsontext.Value, *ActionError) {
 	var body io.Reader
 	if len(payload) != 0 {
 		body = bytes.NewReader(payload)
@@ -251,7 +252,10 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 		}
 		expiresAt := question.ExpiresAt
 		if expiresAt == 0 && question.ExpiresInMS > 0 {
-			expiresAt = time.Now().UnixMilli() + question.ExpiresInMS
+			if now.IsZero() {
+				now = time.Now()
+			}
+			expiresAt = now.UnixMilli() + question.ExpiresInMS
 		}
 		choices := append([]string{}, question.Choices...)
 		for index := range choices {
