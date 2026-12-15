@@ -359,3 +359,103 @@ func TestInspectConnectionNotFoundIsStable(t *testing.T) {
 		t.Fatalf("stable connection not-found error: %v", err)
 	}
 }
+
+func TestProviderQuestionActionCompletionIsAtomicAndReopensOnlyAfterAllow(t *testing.T) {
+	ctx := t.Context()
+	s := openConnectionStore(t)
+	connection, err := s.RegisterConnection(ctx, notionSpec("http://127.0.0.1"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	if _, err = s.GrantConnection(ctx, GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: "notion.update_page", TargetScope: scope, GrantKind: "standing", GrantedBy: "owner", OriginatingAuthority: "test"}, 1001); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("f", 64)
+	intent, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1002})
+	if err != nil || !execute {
+		t.Fatalf("begin: %+v execute=%v err=%v", intent, execute, err)
+	}
+	questionInput := ProviderQuestionInput{ConnectionID: connection.ConnectionID, ProviderRequestID: "write-confirm-1", ProviderRequestVersion: 2, ProviderAction: "notion.confirm_write", Target: jsontext.Value(`{"page_id":"page-1"}`), Choices: []string{"allow", "decline"}, OriginatingRunID: 44, OriginatingStepID: 1, ContinuationRef: "continuation-1", PriorCompletedStepReceipts: jsontext.Value(`[{"step":"read"}]`)}
+	failed, question, err := s.CompleteActionIntentWithProviderQuestion(ctx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, "provider requires confirmation", questionInput, 1003)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.State != "failed" || failed.ProviderQuestionID != question.QuestionID || question.State != "pending" || question.OriginatingRunID != 44 || question.ContinuationRef != "continuation-1" {
+		t.Fatalf("atomic question completion intent=%+v question=%+v", failed, question)
+	}
+	if _, execute, err = s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1004}); !errors.Is(err, ErrActionTerminal) || execute {
+		t.Fatalf("pending question reopened execute=%v err=%v", execute, err)
+	}
+	if _, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "settle-write", 1005); err != nil {
+		t.Fatal(err)
+	}
+	reopened, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1006})
+	if err != nil || !execute || reopened.ActionCallID != intent.ActionCallID || reopened.State != "pending" {
+		t.Fatalf("allowed reopen intent=%+v execute=%v err=%v", reopened, execute, err)
+	}
+	if _, err = s.CompleteActionIntent(ctx, reopened.ActionCallID, reopened.ConnectionID, reopened.AccountEpoch, "confirmed", `{"ok":true}`, "", 1007); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProviderQuestionDefaultsMissingPriorReceiptsToEmptyArray(t *testing.T) {
+	ctx := t.Context()
+	s := openConnectionStore(t)
+	connection, err := s.RegisterConnection(ctx, notionSpec("http://127.0.0.1"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	question, created, err := s.RaiseProviderQuestion(ctx, ProviderQuestionInput{ConnectionID: connection.ConnectionID, ProviderRequestID: "receipt-default", ProviderRequestVersion: 1, ProviderAction: "notion.confirm_write", Target: jsontext.Value(`{"page_id":"page-1"}`), Choices: []string{"allow", "decline"}, ExpiresAt: 2000}, 1001)
+	if err != nil || !created || question.PriorCompletedStepReceipts.String() != "[]" {
+		t.Fatalf("question receipt default=%+v created=%v err=%v", question, created, err)
+	}
+}
+
+func TestProviderQuestionIdentityCannotBeReusedAcrossRuns(t *testing.T) {
+	ctx := t.Context()
+	s := openConnectionStore(t)
+	connection, err := s.RegisterConnection(ctx, notionSpec("http://127.0.0.1"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ProviderQuestionInput{ConnectionID: connection.ConnectionID, ProviderRequestID: "shared-request", ProviderRequestVersion: 1, ProviderAction: "notion.confirm_write", Target: jsontext.Value(`{"page_id":"page-1"}`), Choices: []string{"allow", "decline"}, OriginatingRunID: 44, OriginatingStepID: 1, ExpiresAt: 2000}
+	if _, _, err = s.RaiseProviderQuestion(ctx, input, 1001); err != nil {
+		t.Fatal(err)
+	}
+	input.OriginatingRunID = 45
+	if _, _, err = s.RaiseProviderQuestion(ctx, input, 1002); err == nil || !strings.Contains(err.Error(), "different originating operation") {
+		t.Fatalf("cross-run provider question reuse err=%v", err)
+	}
+}
+
+func TestProviderQuestionActionCompletionRequiresExactOriginatingStep(t *testing.T) {
+	ctx := t.Context()
+	s := openConnectionStore(t)
+	connection, err := s.RegisterConnection(ctx, notionSpec("http://127.0.0.1"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	if _, err = s.GrantConnection(ctx, GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: "notion.update_page", TargetScope: scope, GrantKind: "standing", GrantedBy: "owner", OriginatingAuthority: "test"}, 1001); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("g", 64)
+	intent, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question-mismatch", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1002})
+	if err != nil || !execute {
+		t.Fatalf("begin: %+v execute=%v err=%v", intent, execute, err)
+	}
+	questionInput := ProviderQuestionInput{ConnectionID: connection.ConnectionID, ProviderRequestID: "write-confirm-mismatch", ProviderRequestVersion: 1, ProviderAction: "notion.confirm_write", Target: jsontext.Value(`{"page_id":"page-1"}`), Choices: []string{"allow", "decline"}, OriginatingRunID: 44, OriginatingStepID: 2}
+	_, _, err = s.CompleteActionIntentWithProviderQuestion(ctx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, "provider requires confirmation", questionInput, 1003)
+	if err == nil || !strings.Contains(err.Error(), "does not match the action intent") {
+		t.Fatalf("mismatched provider question completion err=%v", err)
+	}
+	persisted, inspectErr := s.InspectActionIntent(ctx, intent.ActionCallID)
+	if inspectErr != nil || persisted.State != "pending" || persisted.ProviderQuestionID != "" {
+		t.Fatalf("mismatched completion was partially persisted: %+v err=%v", persisted, inspectErr)
+	}
+	questions, listErr := s.ListProviderQuestions(ctx, "")
+	if listErr != nil || len(questions) != 0 {
+		t.Fatalf("mismatched completion persisted questions: %+v err=%v", questions, listErr)
+	}
+}

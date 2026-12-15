@@ -80,6 +80,18 @@ func (s *Store) AddResult(ctx context.Context, space, requestID, kind, content, 
 	return Result{ID: id, Kind: kind, Content: content, Origin: origin, ArtifactHost: artifactHost, ArtifactPath: artifactPath, Revision: 1}, nil
 }
 
+func (s *Store) InspectResult(ctx context.Context, id int64) (Result, error) {
+	var result Result
+	if id <= 0 {
+		return result, errors.New("result ID is required")
+	}
+	err := s.db.QueryRowContext(ctx, `SELECT id,kind,content,origin,COALESCE(artifact_host,''),COALESCE(artifact_path,''),revision FROM results WHERE id=?`, id).Scan(&result.ID, &result.Kind, &result.Content, &result.Origin, &result.ArtifactHost, &result.ArtifactPath, &result.Revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return result, errors.New("result not found")
+	}
+	return result, err
+}
+
 func (s *Store) SaveView(ctx context.Context, space, requestID, name, kind string, expectedRevision int64) (View, error) {
 	var view View
 	if !validSpace(space) || requestID == "" || name == "" || len(name) > 128 || (kind != "" && !validKind(kind)) || expectedRevision < 0 {

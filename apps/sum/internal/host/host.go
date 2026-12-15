@@ -19,6 +19,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
+	routineexec "github.com/douglasjarquin/sum/apps/sum/internal/routines"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -63,8 +64,12 @@ type Host struct {
 	accountEvidence       []string
 	launchAuthority       launchAuthorityVerifier
 	inflight              map[int64]struct{}
+	nowMu                 sync.RWMutex
+	backendMu             sync.RWMutex
 	now                   func() time.Time
 	gateway               *connections.Gateway
+	routineService        *routineexec.Service
+	routineOnce           sync.Once
 	oauth                 *auth.Manager
 	custody               *auth.FileCustody
 	screenPause           time.Duration
@@ -74,6 +79,10 @@ type Host struct {
 }
 
 func Open(dir string) (*Host, error) {
+	return openWithClock(dir, nil)
+}
+
+func openWithClock(dir string, clock func() time.Time) (*Host, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
@@ -154,11 +163,15 @@ func Open(dir string) (*Host, error) {
 		database.Close()
 		return fail(err)
 	}
-	if err = database.RevalidateProviderQuestions(context.Background(), time.Now().UnixMilli()); err != nil {
+	revalidateNow := time.Now
+	if clock != nil {
+		revalidateNow = clock
+	}
+	if err = database.RevalidateProviderQuestions(context.Background(), revalidateNow().UnixMilli()); err != nil {
 		database.Close()
 		return fail(err)
 	}
-	if err = database.RevalidateActionIntents(context.Background(), time.Now().UnixMilli()); err != nil {
+	if err = database.RevalidateActionIntents(context.Background(), revalidateNow().UnixMilli()); err != nil {
 		database.Close()
 		return fail(err)
 	}
@@ -186,8 +199,15 @@ func Open(dir string) (*Host, error) {
 		listener.Close()
 		return fail(err)
 	}
-	gateway := connections.NewGateway(database, custody, connections.DefaultAdapters(nil), nil)
-	host := &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel, custody: custody, oauth: oauth, gateway: gateway}
+	var host *Host
+	gateway := connections.NewGateway(database, custody, connections.DefaultAdapters(nil), func() time.Time {
+		if host == nil {
+			return time.Now()
+		}
+		return host.currentTime()
+	})
+	host = &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel, custody: custody, oauth: oauth, gateway: gateway, now: clock}
+	host.configureRoutineService()
 	host.worker.Add(1)
 	go host.credentialRenewalLoop()
 	host.SetHelper(os.Getenv("SUM_HELPER_CHECKOUT"), os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"))
@@ -198,6 +218,7 @@ func Open(dir string) (*Host, error) {
 }
 
 func (h *Host) Serve() error {
+	h.startRoutineService()
 	for {
 		conn, err := h.listener.Accept()
 		if err != nil {
@@ -246,7 +267,7 @@ func (h *Host) serveClient(conn net.Conn) {
 	for scanner.Scan() {
 		stop := false
 		var req protocol.Request
-		response := protocol.Response{Version: protocol.Version, EngineConfigured: h.backend != nil}
+		response := protocol.Response{Version: protocol.Version, EngineConfigured: h.getBackend() != nil}
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
 			response.Error = "invalid request"
 		} else if req.Version != protocol.Version {
@@ -403,6 +424,13 @@ func (h *Host) serveClient(conn net.Conn) {
 					connectionResponse := h.handleConnectionCommand(req)
 					connectionResponse.EngineConfigured = response.EngineConfigured
 					response = connectionResponse
+					if response.Error == "" {
+						h.notifyRoutineService()
+					}
+				} else if routineCommand(req.Command) {
+					routineResponse := h.handleRoutineCommand(req)
+					routineResponse.EngineConfigured = response.EngineConfigured
+					response = routineResponse
 				} else {
 					response.Error = "unknown command"
 				}
@@ -423,6 +451,7 @@ func (h *Host) serveClient(conn net.Conn) {
 			}
 			h.mu.Unlock()
 		}
+		ensureRoutineResponseSlices(&response)
 		err := out.Encode(response)
 		if ack != nil {
 			close(ack)
@@ -455,6 +484,9 @@ func (h *Host) Close() error {
 			h.workerCancel()
 		}
 		h.worker.Wait()
+		if h.routineService != nil {
+			h.routineService.Wait()
+		}
 		var oauthErr error
 		if h.oauth != nil {
 			oauthErr = h.oauth.Close()

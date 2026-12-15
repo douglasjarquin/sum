@@ -108,7 +108,10 @@ func validateQuestionInput(input ProviderQuestionInput) error {
 	return nil
 }
 
-func (s *Store) RaiseProviderQuestion(ctx context.Context, input ProviderQuestionInput, now int64) (ProviderQuestion, bool, error) {
+func raiseProviderQuestionTx(ctx context.Context, tx *sql.Tx, input ProviderQuestionInput, now int64) (ProviderQuestion, bool, error) {
+	if len(input.PriorCompletedStepReceipts) == 0 {
+		input.PriorCompletedStepReceipts = jsontext.Value(`[]`)
+	}
 	if err := validateQuestionInput(input); err != nil {
 		return ProviderQuestion{}, false, err
 	}
@@ -122,11 +125,6 @@ func (s *Store) RaiseProviderQuestion(ctx context.Context, input ProviderQuestio
 	if err != nil {
 		return ProviderQuestion{}, false, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return ProviderQuestion{}, false, err
-	}
-	defer tx.Rollback()
 	connection, err := scanConnection(tx.QueryRowContext(ctx, `SELECT `+connectionColumns+` FROM connections WHERE connection_id=?`, input.ConnectionID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return ProviderQuestion{}, false, errors.New("connection not found")
@@ -140,10 +138,7 @@ func (s *Store) RaiseProviderQuestion(ctx context.Context, input ProviderQuestio
 	q := ProviderQuestion{QuestionID: "pq_" + uuid.NewV7().String(), ConnectionID: input.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, ProviderRequestID: input.ProviderRequestID, ProviderRequestVersion: input.ProviderRequestVersion, ProviderAction: input.ProviderAction, Target: input.Target.Clone(), Choices: append([]string{}, input.Choices...), OriginatingTaskID: input.OriginatingTaskID, OriginatingRunID: input.OriginatingRunID, OriginatingStepID: input.OriginatingStepID, State: "pending", ExpiresAt: input.ExpiresAt, PriorCompletedStepReceipts: input.PriorCompletedStepReceipts.Clone(), ContinuationRef: input.ContinuationRef, CreatedAt: now, UpdatedAt: now}
 	_, err = tx.ExecContext(ctx, `INSERT INTO provider_questions(`+questionColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)`, q.QuestionID, q.ConnectionID, q.AccountEpoch, q.Provider, q.ProviderRequestID, q.ProviderRequestVersion, q.ProviderAction, q.Target.String(), string(choices), q.OriginatingTaskID, q.OriginatingRunID, q.OriginatingStepID, q.State, q.SettledChoice, q.SettledBy, q.SettlementIdempotencyKey, q.ExpiresAt, q.PriorCompletedStepReceipts.String(), q.ContinuationRef, q.CreatedAt, q.UpdatedAt)
 	if err == nil {
-		if err = appendGlobalUpdate(ctx, tx, "provider_question"); err != nil {
-			return q, false, err
-		}
-		return q, true, tx.Commit()
+		return q, true, nil
 	}
 	existing, scanErr := scanQuestion(tx.QueryRowContext(ctx, `SELECT `+questionColumns+` FROM provider_questions WHERE connection_id=? AND account_epoch=? AND provider_request_id=? AND provider_request_version=?`, input.ConnectionID, q.AccountEpoch, input.ProviderRequestID, input.ProviderRequestVersion))
 	if scanErr != nil {
@@ -152,10 +147,84 @@ func (s *Store) RaiseProviderQuestion(ctx context.Context, input ProviderQuestio
 	if existing.ProviderAction != q.ProviderAction || existing.Target.String() != q.Target.String() || existing.AccountEpoch != q.AccountEpoch || !slices.Equal(existing.Choices, q.Choices) {
 		return q, false, errors.New("provider question identity was reused with different content")
 	}
+	if existing.OriginatingTaskID != q.OriginatingTaskID || existing.OriginatingRunID != q.OriginatingRunID || existing.OriginatingStepID != q.OriginatingStepID {
+		return q, false, errors.New("provider question identity was reused for a different originating operation")
+	}
+	return existing, false, nil
+}
+
+func (s *Store) RaiseProviderQuestion(ctx context.Context, input ProviderQuestionInput, now int64) (ProviderQuestion, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ProviderQuestion{}, false, err
+	}
+	defer tx.Rollback()
+	q, created, err := raiseProviderQuestionTx(ctx, tx, input, now)
+	if err != nil {
+		return q, false, err
+	}
+	if created {
+		if err = appendGlobalUpdate(ctx, tx, "provider_question"); err != nil {
+			return q, false, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return q, false, err
 	}
-	return existing, false, nil
+	return q, created, nil
+}
+
+func (s *Store) CompleteActionIntentWithProviderQuestion(ctx context.Context, actionCallID, connectionID, accountEpoch, errorText string, questionInput ProviderQuestionInput, now int64) (ActionIntent, ProviderQuestion, error) {
+	if actionCallID == "" || connectionID == "" || accountEpoch == "" || errorText == "" || now <= 0 {
+		return ActionIntent{}, ProviderQuestion{}, errors.New("provider-question action completion requires exact action identity, error, question, and time")
+	}
+	if questionInput.ConnectionID != connectionID {
+		return ActionIntent{}, ProviderQuestion{}, errors.New("provider question connection does not match the action intent")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ActionIntent{}, ProviderQuestion{}, err
+	}
+	defer tx.Rollback()
+	intentBefore, err := scanActionIntent(tx.QueryRowContext(ctx, `SELECT `+actionIntentColumns+` FROM action_intents WHERE action_call_id=? AND connection_id=? AND account_epoch=?`, actionCallID, connectionID, accountEpoch))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ActionIntent{}, ProviderQuestion{}, ErrActionCompletionSuperseded
+	}
+	if err != nil {
+		return ActionIntent{}, ProviderQuestion{}, err
+	}
+	if questionInput.OriginatingTaskID != intentBefore.TaskID || questionInput.OriginatingRunID != intentBefore.RunID || questionInput.OriginatingStepID != intentBefore.StepID {
+		return ActionIntent{}, ProviderQuestion{}, errors.New("provider question origin does not match the action intent")
+	}
+	question, _, err := raiseProviderQuestionTx(ctx, tx, questionInput, now)
+	if err != nil {
+		return ActionIntent{}, ProviderQuestion{}, err
+	}
+	if question.AccountEpoch != accountEpoch || question.OriginatingTaskID != intentBefore.TaskID || question.OriginatingRunID != intentBefore.RunID || question.OriginatingStepID != intentBefore.StepID {
+		return ActionIntent{}, ProviderQuestion{}, errors.New("provider question identity does not match the action intent")
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE action_intents SET state='failed',receipt_json='',error_text=?,provider_question_id=?,updated_at=?,confirmed_at=0 WHERE action_call_id=? AND connection_id=? AND account_epoch=? AND state='pending'`, errorText, question.QuestionID, now, actionCallID, connectionID, accountEpoch)
+	if err != nil {
+		return ActionIntent{}, ProviderQuestion{}, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return ActionIntent{}, ProviderQuestion{}, err
+	}
+	if affected != 1 {
+		return ActionIntent{}, ProviderQuestion{}, ErrActionCompletionSuperseded
+	}
+	intent, err := scanActionIntent(tx.QueryRowContext(ctx, `SELECT `+actionIntentColumns+` FROM action_intents WHERE action_call_id=?`, actionCallID))
+	if err != nil {
+		return ActionIntent{}, ProviderQuestion{}, err
+	}
+	if err = appendGlobalUpdate(ctx, tx, "provider_question"); err != nil {
+		return ActionIntent{}, ProviderQuestion{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return ActionIntent{}, ProviderQuestion{}, err
+	}
+	return intent, question, nil
 }
 
 func (s *Store) InspectProviderQuestion(ctx context.Context, questionID string) (ProviderQuestion, error) {

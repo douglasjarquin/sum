@@ -168,7 +168,7 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	if err != nil {
 		return nil, &ActionError{Kind: "failed", Message: err.Error()}
 	}
-	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, providerHeaders(a.provider))
+	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, providerHeaders(a.provider), request.Now)
 }
 
 func providerHeaders(provider string) map[string]string {
@@ -215,7 +215,7 @@ func (a *routedHTTPAdapter) Reconcile(ctx context.Context, connection store.Conn
 			return nil, false, err
 		}
 		var actionErr *ActionError
-		receipt, actionErr = doProviderHTTP(ctx, a.client, http.MethodGet, endpoint, nil, credential, false, providerHeaders(a.provider))
+		receipt, actionErr = doProviderHTTP(ctx, a.client, http.MethodGet, endpoint, nil, credential, false, providerHeaders(a.provider), time.Now())
 		if actionErr != nil {
 			return nil, false, errors.New(actionErr.Message)
 		}

@@ -356,15 +356,17 @@ func TestProviderRequiredQuestionIsDurableAndDistinct(t *testing.T) {
 	fixture := newGatewayFixture(t, "google", []string{"google.docs.read"}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusPreconditionRequired)
-		_, _ = w.Write([]byte(`{"provider_required_question":{"request_id":"req-1","version":2,"action":"google.confirm_document_access","target":{"document_id":"doc-1","echo":"secret-access-token"},"choices":["allow","decline"],"continuation_ref":"continuation-secret-access-token","prior_completed_step_receipts":[{"step":"read","state":"confirmed","echo":"secret-refresh-token"}]}}`))
+		_, _ = w.Write([]byte(`{"provider_required_question":{"request_id":"req-1","version":2,"action":"google.confirm_document_access","target":{"document_id":"doc-1","echo":"secret-access-token"},"choices":["allow","decline"],"expires_in_ms":30000,"continuation_ref":"continuation-secret-access-token","prior_completed_step_receipts":[{"step":"read","state":"confirmed","echo":"secret-refresh-token"}]}}`))
 	})
+	fixedNow := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	fixture.gateway.now = func() time.Time { return fixedNow }
 	grant(t, fixture, "google.docs.read", store.TargetScope{DocumentID: "doc-1"}, "standing", 0, 0)
 	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "google.docs.read", Input: jsontext.Value(`{"document_id":"doc-1"}`), TaskID: 7, RunID: 8, StepID: 9})
 	if err == nil || result.Question == nil {
 		t.Fatalf("provider question result: %+v %v", result, err)
 	}
 	question := *result.Question
-	if question.State != "pending" || question.ProviderRequestID != "req-1" || question.ProviderRequestVersion != 2 || question.OriginatingTaskID != 7 || question.OriginatingRunID != 8 || question.OriginatingStepID != 9 || question.ContinuationRef != "continuation-[redacted]" {
+	if question.State != "pending" || question.ProviderRequestID != "req-1" || question.ProviderRequestVersion != 2 || question.OriginatingTaskID != 7 || question.OriginatingRunID != 8 || question.OriginatingStepID != 9 || question.ContinuationRef != "continuation-[redacted]" || question.ExpiresAt != fixedNow.Add(30*time.Second).UnixMilli() {
 		t.Fatalf("unexpected question %+v", question)
 	}
 	if question.Choices == nil || len(question.Choices) != 2 {

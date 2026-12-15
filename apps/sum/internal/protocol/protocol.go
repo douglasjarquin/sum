@@ -8,7 +8,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
-const Version = 3
+const Version = 4
 
 type Skill struct {
 	Source  store.SkillSource `json:"source"`
@@ -98,6 +98,11 @@ type Request struct {
 	OAuthCode              string                `json:"oauth_code,omitempty"`
 	RelayTime              int64                 `json:"relay_time,omitempty"`
 	RelaySignature         string                `json:"relay_signature,omitempty"`
+
+	RoutineSpec    *store.RoutineSpec `json:"routine_spec,omitempty"`
+	RoutineID      string             `json:"routine_id,omitempty"`
+	Limit          int64              `json:"limit,omitempty"`
+	IncludeDeleted bool               `json:"include_deleted,omitempty"`
 }
 
 type Response struct {
@@ -137,4 +142,13 @@ type Response struct {
 	AuthExpiresAt     int64                    `json:"auth_expires_at,omitempty"`
 	CredentialState   string                   `json:"credential_state,omitempty"`
 	CapabilityToken   string                   `json:"capability_token,omitempty"`
+
+	Routine           *store.Routine             `json:"routine,omitempty"`
+	RoutineRevision   *store.RoutineRevision     `json:"routine_revision,omitempty"`
+	RoutinePreview    []store.RoutineFirePreview `json:"routine_preview"`
+	RoutineView       *store.RoutineView         `json:"routine_view,omitempty"`
+	RoutineViews      []store.RoutineView        `json:"routine_views"`
+	RoutineOccurrence *store.RoutineOccurrence   `json:"routine_occurrence,omitempty"`
+	RoutineRun        *store.RoutineRunDetail    `json:"routine_run,omitempty"`
+	PausedRoutines    []store.Routine            `json:"paused_routines"`
 }

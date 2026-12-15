@@ -820,8 +820,8 @@ func (h *Host) judgeAdvice(ctx context.Context, req protocol.Request, now int64)
 	gate.Usage = grant.usage
 	gate.Recheck = func() error {
 		currentNow := now
-		if h.now != nil {
-			currentNow = h.now().UnixMilli()
+		if h != nil {
+			currentNow = h.currentTime().UnixMilli()
 		}
 		current, currentErr := h.store.InspectTask(ctx, req.Space, req.TaskID, currentNow)
 		if currentErr != nil {

@@ -41,6 +41,7 @@ type Snapshot struct {
 	Attempts          []Attempt          `json:"attempts"`
 	Connections       []Connection       `json:"connections"`
 	ProviderQuestions []ProviderQuestion `json:"provider_questions"`
+	Routines          []RoutineView      `json:"routines"`
 }
 
 func Open(path string) (*Store, error) {
@@ -96,7 +97,7 @@ func migrate(db *sql.DB, schema string) error {
 		tx.Rollback()
 		return err
 	}
-	if version > 6 {
+	if version > 7 {
 		tx.Rollback()
 		return fmt.Errorf("unsupported database version %d", version)
 	}
@@ -159,6 +160,13 @@ func migrate(db *sql.DB, schema string) error {
 			return err
 		}
 		version = 6
+	}
+	if version == 6 {
+		if _, err = tx.Exec(routinesSchema); err != nil {
+			tx.Rollback()
+			return err
+		}
+		version = 7
 	}
 	if err = ensureIntentBinding(tx); err != nil {
 		tx.Rollback()
@@ -248,7 +256,7 @@ func (s *Store) Snapshot(ctx context.Context, space string) (Snapshot, error) {
 
 // The watermark and rows must describe one committed view, even across a concurrent write.
 func (s *Store) snapshot(ctx context.Context, space string, afterWatermark func()) (Snapshot, error) {
-	snapshot := Snapshot{Messages: []Message{}, Decisions: []Decision{}, Memory: []Memory{}, Attempts: []Attempt{}, Connections: []Connection{}, ProviderQuestions: []ProviderQuestion{}}
+	snapshot := Snapshot{Messages: []Message{}, Decisions: []Decision{}, Memory: []Memory{}, Attempts: []Attempt{}, Connections: []Connection{}, ProviderQuestions: []ProviderQuestion{}, Routines: []RoutineView{}}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return snapshot, err
@@ -375,6 +383,10 @@ func (s *Store) snapshot(ctx context.Context, space string, afterWatermark func(
 		return snapshot, err
 	}
 	if err = rows.Close(); err != nil {
+		return snapshot, err
+	}
+	snapshot.Routines, err = routineViewsTx(ctx, tx, space, false)
+	if err != nil {
 		return snapshot, err
 	}
 	return snapshot, tx.Commit()

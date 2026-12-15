@@ -10,6 +10,16 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
+func TestActionReconcileCommandParsing(t *testing.T) {
+	req, ok := connectionRequest("/action-reconcile ac_test", "request-1")
+	if !ok || req.Command != "reconcile-action" || req.ActionCallID != "ac_test" {
+		t.Fatalf("action reconcile request=%+v ok=%v", req, ok)
+	}
+	if _, ok = connectionRequest("/action-reconcile", "request-2"); ok {
+		t.Fatal("missing action call parsed")
+	}
+}
+
 func TestConnectionCommandsParseExactProviderQuestionSettlement(t *testing.T) {
 	connections, ok := connectionRequest("/connections", "req-1")
 	if !ok || connections.Command != "list-connections" {

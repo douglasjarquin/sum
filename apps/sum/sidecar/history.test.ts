@@ -23,7 +23,7 @@ test('approved Thread context reaches the real Pi runner before the next prompt'
     await session.agent.prompt('Summarize those results.');
     const baseline = observed.find((message) => message.role === 'system');
     assert.ok(typeof baseline?.content === 'string' && baseline.content.includes('Use only the provided application tools.'));
-    assert.deepEqual(getCurrentTools(observed).map((tool) => tool.name).sort(), ['lookup_memory', 'propose_memory']);
+    assert.deepEqual(getCurrentTools(observed).map((tool) => tool.name).sort(), ['enable_routine', 'inspect_routine', 'list_routine_connections', 'lookup_memory', 'pause_routine', 'preview_routine', 'propose_memory', 'resume_routine', 'save_routine_draft']);
     assert.deepEqual(observed.filter((message) => message.role === 'user' || message.role === 'assistant').map((message) => ({ role: message.role, text: typeof message.content === 'string' ? message.content : 'text' in message.content[0] ? message.content[0].text : '' })), [{ role: 'user', text: 'Which tests passed?' }, { role: 'assistant', text: 'The unit tests passed.' }, { role: 'user', text: 'Summarize those results.' }]);
     assert.throws(() => restoreHistory(session, [{ role: 'assistant', text: 'Invalid' }]), /invalid thread history/);
   } finally { session.dispose(); await rm(root, { recursive: true, force: true }); }

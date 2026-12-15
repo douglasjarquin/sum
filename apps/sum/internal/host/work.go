@@ -112,7 +112,21 @@ func splitHooks(value string) []string {
 	return strings.Split(value, ",")
 }
 
-func (h *Host) SetClock(now func() time.Time) { h.now = now }
+func (h *Host) SetClock(now func() time.Time) {
+	h.nowMu.Lock()
+	h.now = now
+	h.nowMu.Unlock()
+}
+
+func (h *Host) currentTime() time.Time {
+	h.nowMu.RLock()
+	now := h.now
+	h.nowMu.RUnlock()
+	if now == nil {
+		return time.Now()
+	}
+	return now()
+}
 
 func (h *Host) useLauncher() WorkerLauncher {
 	if h.launcher != nil {
@@ -290,8 +304,8 @@ func (r realLauncher) Interrupt(ctx context.Context, address string) (bool, erro
 }
 
 func (h *Host) taskNow() int64 {
-	if h.now != nil {
-		return h.now().UnixMilli()
+	if h != nil {
+		return h.currentTime().UnixMilli()
 	}
 	return time.Now().UnixMilli()
 }

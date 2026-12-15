@@ -11,8 +11,70 @@ import { Type } from 'typebox';
 export type Invoke = (name: string, callId: string, params: unknown, signal?: AbortSignal) => Promise<string>;
 type PolicyOptions = { profile: string; cwd: string; invoke: Invoke; modelId?: string };
 
-const allowed = ['lookup_memory', 'propose_memory'];
-const systemPrompt = 'Use only the provided application tools.';
+export const allowedTools = ['lookup_memory', 'propose_memory', 'list_routine_connections', 'save_routine_draft', 'preview_routine', 'inspect_routine', 'enable_routine', 'resume_routine', 'pause_routine'];
+const systemPrompt = 'Use only the provided application tools. For routines, first inspect the connection catalog, save a draft, and preview its fire times. Never invent connection IDs, account epochs, grants, or targets. Routine templates and inputs use {{steps.step-id.text}} placeholders with dot-free step ids. Enable, resume, or pause a routine only when the user explicitly asks.';
+
+const targetScope = Type.Object({
+  workspace_id: Type.Optional(Type.String({ maxLength: 256 })),
+  page_id: Type.Optional(Type.String({ maxLength: 256 })),
+  parent_id: Type.Optional(Type.String({ maxLength: 256 })),
+  document_id: Type.Optional(Type.String({ maxLength: 256 })),
+  folder_id: Type.Optional(Type.String({ maxLength: 256 })),
+  owner: Type.Optional(Type.String({ maxLength: 256 })),
+  repo: Type.Optional(Type.String({ maxLength: 256 })),
+}, { additionalProperties: false });
+const routineInput = Type.Object({
+  query: Type.Optional(Type.String({ maxLength: 4096 })),
+  workspace_id: Type.Optional(Type.String({ maxLength: 256 })),
+  page_id: Type.Optional(Type.String({ maxLength: 256 })),
+  content: Type.Optional(Type.String({ maxLength: 64 * 1024 })),
+  folder_id: Type.Optional(Type.String({ maxLength: 256 })),
+  document_id: Type.Optional(Type.String({ maxLength: 256 })),
+  doc_id: Type.Optional(Type.String({ maxLength: 256 })),
+}, { additionalProperties: false });
+const weekday = Type.Union(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].map((day) => Type.Literal(day)));
+const schedule = Type.Object({
+  timezone: Type.String({ minLength: 1, maxLength: 128 }),
+  weekdays: Type.Array(weekday, { maxItems: 7 }),
+  hour: Type.Optional(Type.Integer({ minimum: 0, maximum: 23 })),
+  minute: Type.Optional(Type.Integer({ minimum: 0, maximum: 59 })),
+  interval_seconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 7 * 24 * 60 * 60 })),
+  once_at: Type.Optional(Type.Integer({ minimum: 0 })),
+  anchor_at: Type.Optional(Type.Integer({ minimum: 0 })),
+}, { additionalProperties: false });
+const routineAction = Type.Union(['google.drive.search', 'google.docs.read', 'notion.search', 'notion.read_page', 'notion.update_page', 'notion.append_brief'].map((action) => Type.Literal(action)));
+const routineStep = Type.Object({
+  step_id: Type.String({ minLength: 1, maxLength: 64 }),
+  kind: Type.Union([Type.Literal('gateway_call'), Type.Literal('engine_synthesize'), Type.Literal('format')]),
+  connection_id: Type.Optional(Type.String({ maxLength: 128 })),
+  action_id: Type.Optional(routineAction),
+  input: Type.Optional(routineInput),
+  template: Type.Optional(Type.String({ maxLength: 64 * 1024 })),
+}, { additionalProperties: false });
+const routineBinding = Type.Object({
+  connection_id: Type.String({ minLength: 1, maxLength: 128 }),
+  account_epoch: Type.String({ minLength: 1, maxLength: 128 }),
+  action_id: routineAction,
+  target_scope: targetScope,
+  grant_id: Type.String({ minLength: 1, maxLength: 128 }),
+}, { additionalProperties: false });
+const spendPolicy = Type.Object({
+  route: Type.Union([Type.Literal('included-allowance'), Type.Literal('none')]),
+  paid_fallback: Type.Literal('denied'),
+  max_engine_steps: Type.Optional(Type.Integer({ minimum: 0, maximum: 32 })),
+  max_output_bytes: Type.Integer({ minimum: 1, maximum: 256 * 1024 }),
+}, { additionalProperties: false });
+const routineSpec = Type.Object({
+  name: Type.String({ minLength: 1, maxLength: 128 }),
+  schedule_kind: Type.Union([Type.Literal('once'), Type.Literal('interval'), Type.Literal('daily'), Type.Literal('weekdays')]),
+  schedule,
+  source_project: Type.Optional(Type.String({ maxLength: 256 })),
+  cwd: Type.Optional(Type.String({ maxLength: 4096 })),
+  prompt: Type.String({ maxLength: 64 * 1024 }),
+  steps: Type.Array(routineStep, { minItems: 1, maxItems: 32 }),
+  permitted_connections: Type.Array(routineBinding, { maxItems: 32 }),
+  spend_policy: spendPolicy,
+}, { additionalProperties: false });
 
 function emptyResources() {
   const runtime = createExtensionRuntime();
@@ -40,9 +102,18 @@ export async function createPolicySession({ profile, cwd, invoke, modelId }: Pol
   });
   const model = modelId ? runtime.getModel('openai-codex', modelId) : undefined;
   if (modelId && !model) throw new Error('requested model is not in the pinned catalog');
+  const routineID = Type.String({ minLength: 1, maxLength: 128 });
+  const routineControl = Type.Object({ routine_id: routineID, target_revision: Type.Integer({ minimum: 1 }) }, { additionalProperties: false });
   const definitions = [
     { name: 'lookup_memory', label: 'Look up Memory', description: 'Read one Memory item in the current space.', parameters: Type.Object({ name: Type.String({ minLength: 1, maxLength: 128 }) }) },
     { name: 'propose_memory', label: 'Propose Memory', description: 'Propose a revision-bound Memory change for user approval.', parameters: Type.Object({ name: Type.String({ minLength: 1, maxLength: 128 }), content: Type.String({ maxLength: 65536 }), revision: Type.Integer({ minimum: 0 }) }) },
+    { name: 'list_routine_connections', label: 'List Routine Connections', description: 'List active provider connections and current standing grants that may be bound to a routine. Credentials are never exposed.', parameters: Type.Object({}, { additionalProperties: false }) },
+    { name: 'save_routine_draft', label: 'Save Routine Draft', description: 'Save one immutable typed routine draft without enabling it. Use exact connection, account epoch, target, and standing grant IDs from list_routine_connections.', parameters: Type.Object({ spec: routineSpec }, { additionalProperties: false }) },
+    { name: 'preview_routine', label: 'Preview Routine', description: 'Preview future UTC and local fire times for either a saved routine_id or one typed draft spec.', parameters: Type.Object({ routine_id: Type.Optional(routineID), spec: Type.Optional(routineSpec), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 32 })) }, { additionalProperties: false }) },
+    { name: 'inspect_routine', label: 'Inspect Routine', description: 'Inspect one saved routine, its immutable revision, and occurrence, delivery, and run evidence.', parameters: Type.Object({ routine_id: routineID }, { additionalProperties: false }) },
+    { name: 'enable_routine', label: 'Enable Routine', description: 'Enable one exact routine revision after the user explicitly approves the previewed draft.', parameters: routineControl },
+    { name: 'resume_routine', label: 'Resume Routine', description: 'Resume one exact paused routine revision from the current time without catch-up for the paused interval.', parameters: routineControl },
+    { name: 'pause_routine', label: 'Pause Routine', description: 'Pause future admissions for one exact enabled routine revision while retaining active run evidence.', parameters: routineControl },
   ].map((definition) => ({
     ...definition,
     execute: async (callId: string, params: unknown, signal?: AbortSignal) => {
@@ -58,10 +129,10 @@ export async function createPolicySession({ profile, cwd, invoke, modelId }: Pol
     resourceLoader: emptyResources(),
     settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', compaction: { enabled: false }, retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } }),
     sessionManager: SessionManager.inMemory(cwd),
-    tools: allowed,
+    tools: allowedTools,
     customTools: definitions,
   });
-  const matches = (names: readonly string[]) => JSON.stringify([...names].sort()) === JSON.stringify([...allowed].sort());
+  const matches = (names: readonly string[]) => JSON.stringify([...names].sort()) === JSON.stringify([...allowedTools].sort());
   if (!matches(session.getActiveToolNames()) || !matches(session.getCallableToolNames())) {
     session.dispose();
     throw new Error('engine tool registry does not match the allowed set');

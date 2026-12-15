@@ -16,12 +16,24 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
+func (h *Host) getBackend() engine.Backend {
+	h.backendMu.RLock()
+	defer h.backendMu.RUnlock()
+	return h.backend
+}
+
 // ConfigureBackend starts one serialized dispatcher; call it before serving clients.
 func (h *Host) ConfigureBackend(backend engine.Backend) error {
-	if backend == nil || h.backend != nil {
+	if backend == nil {
+		return errors.New("backend must be configured exactly once")
+	}
+	h.backendMu.Lock()
+	if h.backend != nil {
+		h.backendMu.Unlock()
 		return errors.New("backend must be configured exactly once")
 	}
 	h.backend = backend
+	h.backendMu.Unlock()
 	h.workerCtx, h.workerCancel = context.WithCancel(context.Background())
 	h.worker.Add(1)
 	go h.dispatchLoop()
@@ -35,10 +47,10 @@ func (h *Host) wakeWorker() {
 	}
 }
 func (h *Host) cancelBackend(id int64) {
-	if h.backend == nil {
+	if h.getBackend() == nil {
 		return
 	}
-	if err := h.backend.Cancel(context.Background(), engine.Attempt{ID: id}); err != nil {
+	if err := h.getBackend().Cancel(context.Background(), engine.Attempt{ID: id}); err != nil {
 		h.activeMu.Lock()
 		if h.activeID == id && h.activeCancel != nil {
 			h.activeCancel()
@@ -48,6 +60,10 @@ func (h *Host) cancelBackend(id int64) {
 }
 func (h *Host) dispatchLoop() {
 	defer h.worker.Done()
+	backend := h.getBackend()
+	if backend == nil {
+		return
+	}
 	for {
 		select {
 		case <-h.workerCtx.Done():
@@ -80,7 +96,7 @@ func (h *Host) dispatchLoop() {
 			}
 			var ordinal int64
 			var eventMu sync.Mutex
-			outcome, dispatchErr := h.backend.Dispatch(ctx, attempt, func(event engine.Event) (string, error) {
+			outcome, dispatchErr := backend.Dispatch(ctx, attempt, func(event engine.Event) (string, error) {
 				eventMu.Lock()
 				defer eventMu.Unlock()
 				switch event.Kind {
@@ -174,6 +190,8 @@ func (h *Host) handleTool(ctx context.Context, attempt engine.Attempt, event eng
 			return "", err
 		}
 		return receipt.Outcome, nil
+	case "list_routine_connections", "save_routine_draft", "preview_routine", "inspect_routine", "enable_routine", "resume_routine", "pause_routine":
+		return h.handleRoutineTool(ctx, attempt, event)
 	default:
 		return h.refuseTool(ctx, attempt, event)
 	}
