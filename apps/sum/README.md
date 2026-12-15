@@ -45,6 +45,14 @@ Later work in the same space waits until matching completion evidence or an expl
 A completed continuation can allow later work; canceling it does not resolve the original uncertainty.
 
 `sum tui` also accepts task commands such as `/board`, `/task-add`, `/task-start`, `/task-select`, `/task-admit`, `/task-launch`, `/task-observe`, `/task-send`, `/task-read`, `/task-reconcile`, `/task-attach`, and `/task-cancel`.
+`sum tui` also accepts connection commands `/connections`, `/connection-pause CONNECTION`, `/connection-resume CONNECTION`, `/questions [CONNECTION]`, and `/question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE`.
+Shared connections are host-owned provider identities separate from engine sign-in accounts and HC machines.
+The host keeps OAuth credentials in encrypted owner-only file custody under its runtime state directory; task-scoped capability tokens carry no credential material.
+Relay-mode OAuth callbacks require an HMAC-SHA256 signature over the exact attempt, state, connection, code, and millisecond relay timestamp, and provider or token-endpoint redirects are not followed with credentials.
+Mutating provider writes use durable idempotent action intents, preserve uncertain outcomes across restart or identity replacement, and require explicit reconciliation instead of blind replay.
+Provider-required questions are provider operations rather than Sum permission grants, and reconnecting clients restore their exact pending or settled state from the host snapshot.
+The typed catalog is deliberately narrow: Notion search, page read, page update, and brief append; Google Drive search and Docs read; and GitHub repository, CI-run, and pull-request reads.
+Only GitHub declares the future CI-failure event capability; connected read/write actions do not imply a durable provider event stream.
 Selection and admission call the checkout-scoped route helper when it is qualified.
 A reserve keeps that helper's policy and template revisions and refuses a selection that has neither.
 A missing helper stays absent.

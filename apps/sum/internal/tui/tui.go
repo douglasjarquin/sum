@@ -48,6 +48,8 @@ type model struct {
 	results          []store.Result
 	skills           []store.SkillSource
 	projects         []store.Project
+	connections      []store.Connection
+	questions        []store.ProviderQuestion
 	board            *store.Board
 	task             *store.WorkTask
 	screen           string
@@ -200,6 +202,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.command == "list-skills" {
 			m.skills = msg.value.SkillSources
 		}
+		if msg.command == "list-connections" {
+			m.connections = append([]store.Connection{}, msg.value.Connections...)
+		}
+		if msg.command == "list-provider-questions" {
+			m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
+		}
+		if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
+			m.questions = upsertProviderQuestion(m.questions, *msg.value.ProviderQuestion)
+		}
 		if msg.value.Skill != nil {
 			m.skill = msg.value.Skill
 		}
@@ -237,6 +248,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.attempts = msg.value.Snapshot.Attempts
 			m.decisions = msg.value.Snapshot.Decisions
 			m.memory = msg.value.Snapshot.Memory
+			m.connections = append([]store.Connection{}, msg.value.Snapshot.Connections...)
+			m.questions = projectAuthoritativeQuestions(m.questions, msg.value.Snapshot.ProviderQuestions)
 		}
 	case tea.KeyPressMsg:
 		if len(m.decisions) == 0 {
@@ -354,6 +367,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				req, ok := taskRequest(m.space, text, hex.EncodeToString(id[:]))
 				if !ok {
 					m.notice = taskUsage()
+					return m, nil
+				}
+				m.input.SetValue("")
+				m.busy = true
+				return m, m.request(req, false)
+			}
+			if len(parts) > 0 && (parts[0] == "/connections" || parts[0] == "/questions" || strings.HasPrefix(parts[0], "/connection-") || strings.HasPrefix(parts[0], "/question-")) {
+				req, ok := connectionRequest(text, hex.EncodeToString(id[:]))
+				req.Space = m.space
+				if !ok {
+					m.notice = connectionUsage()
 					return m, nil
 				}
 				m.input.SetValue("")
@@ -568,7 +592,7 @@ func (m model) View() tea.View {
 		return tea.NewView(b.String())
 	}
 	if m.help {
-		fmt.Fprintln(&b, taskUsage()+" · /projects · /skills · /view-open NAME")
+		fmt.Fprintln(&b, taskUsage()+" · "+connectionUsage()+" · /projects · /skills · /view-open NAME")
 	}
 	if m.board != nil {
 		fmt.Fprintln(&b, "Board")
@@ -646,6 +670,21 @@ func (m model) View() tea.View {
 			}
 		}
 	}
+	for _, connection := range m.connections {
+		fmt.Fprintf(&b, "Connection %s · %s · %s · %s\n", safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.AccountLabel))
+	}
+	for _, question := range m.questions {
+		fmt.Fprintf(&b, "Provider question %s · %s · %s · choices %s\n", safeText(question.QuestionID), safeText(question.State), safeText(question.ProviderAction), safeText(strings.Join(question.Choices, ",")))
+		fmt.Fprintf(&b, "Provider request %s · version %d · expires %s\n", safeText(question.ProviderRequestID), question.ProviderRequestVersion, questionExpiryText(question.ExpiresAt))
+		fmt.Fprintf(&b, "Answer command %s\n", safeText(providerQuestionAnswerCommand(question)))
+		fmt.Fprintf(&b, "Target %s\n", safeText(question.Target.String()))
+		if len(question.PriorCompletedStepReceipts) != 0 {
+			fmt.Fprintf(&b, "Prior completed steps %s\n", safeText(question.PriorCompletedStepReceipts.String()))
+		}
+		if question.ContinuationRef != "" {
+			fmt.Fprintf(&b, "Continuation %s\n", safeText(question.ContinuationRef))
+		}
+	}
 	for _, item := range m.memory {
 		fmt.Fprintf(&b, "\nMemory %s (revision %d): %s\n", safeText(item.Name), item.Revision, safeText(item.Content))
 	}
@@ -687,4 +726,22 @@ func (m model) View() tea.View {
 		return tea.NewView(strings.Join(append(bodyLines[start:end], footerLines...), "\n"))
 	}
 	return tea.NewView(b.String() + footer)
+}
+
+func questionExpiryText(expiresAt int64) string {
+	if expiresAt == 0 {
+		return "never"
+	}
+	return fmt.Sprintf("%s UTC (%d)", time.UnixMilli(expiresAt).UTC().Format(time.RFC3339), expiresAt)
+}
+
+func providerQuestionAnswerCommand(question store.ProviderQuestion) string {
+	choice := "allow"
+	if len(question.Choices) != 0 {
+		choice = question.Choices[0]
+	}
+	if strings.ContainsAny(choice, " \t") {
+		choice = `"` + choice + `"`
+	}
+	return fmt.Sprintf("/question-answer %s %s %d allow %s", question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, choice)
 }

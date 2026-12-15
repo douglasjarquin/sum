@@ -8,13 +8,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
 
 var ErrConflict = errors.New("request ID already used with different content")
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db             *sql.DB
+	connectionLock sync.Map
+}
 
 type Receipt struct {
 	MessageID int64 `json:"message_id"`
@@ -28,13 +32,15 @@ type Message struct {
 }
 
 type Snapshot struct {
-	ThreadID       int64      `json:"thread_id"`
-	ThreadRevision int64      `json:"thread_revision"`
-	Sequence       int64      `json:"sequence"`
-	Messages       []Message  `json:"messages"`
-	Decisions      []Decision `json:"decisions"`
-	Memory         []Memory   `json:"memory"`
-	Attempts       []Attempt  `json:"attempts"`
+	ThreadID          int64              `json:"thread_id"`
+	ThreadRevision    int64              `json:"thread_revision"`
+	Sequence          int64              `json:"sequence"`
+	Messages          []Message          `json:"messages"`
+	Decisions         []Decision         `json:"decisions"`
+	Memory            []Memory           `json:"memory"`
+	Attempts          []Attempt          `json:"attempts"`
+	Connections       []Connection       `json:"connections"`
+	ProviderQuestions []ProviderQuestion `json:"provider_questions"`
 }
 
 func Open(path string) (*Store, error) {
@@ -90,7 +96,7 @@ func migrate(db *sql.DB, schema string) error {
 		tx.Rollback()
 		return err
 	}
-	if version > 4 {
+	if version > 6 {
 		tx.Rollback()
 		return fmt.Errorf("unsupported database version %d", version)
 	}
@@ -134,6 +140,25 @@ func migrate(db *sql.DB, schema string) error {
 			tx.Rollback()
 			return err
 		}
+		version = 4
+	}
+	if version == 4 {
+		if _, err = tx.Exec(connectionsSchema); err != nil {
+			tx.Rollback()
+			return err
+		}
+		version = 5
+	}
+	if version == 5 {
+		if err = migrateConnectionsV5ToV6(tx); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err = tx.Exec(`PRAGMA user_version=6`); err != nil {
+			tx.Rollback()
+			return err
+		}
+		version = 6
 	}
 	if err = ensureIntentBinding(tx); err != nil {
 		tx.Rollback()
@@ -146,6 +171,13 @@ func migrate(db *sql.DB, schema string) error {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) LockConnection(connectionID string) func() {
+	value, _ := s.connectionLock.LoadOrStore(connectionID, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
 
 // Send commits a request and its attempt intent atomically before returning its receipt.
 func (s *Store) Send(ctx context.Context, space, requestID, text string) (Receipt, error) {
@@ -216,7 +248,7 @@ func (s *Store) Snapshot(ctx context.Context, space string) (Snapshot, error) {
 
 // The watermark and rows must describe one committed view, even across a concurrent write.
 func (s *Store) snapshot(ctx context.Context, space string, afterWatermark func()) (Snapshot, error) {
-	snapshot := Snapshot{Messages: []Message{}, Decisions: []Decision{}, Memory: []Memory{}, Attempts: []Attempt{}}
+	snapshot := Snapshot{Messages: []Message{}, Decisions: []Decision{}, Memory: []Memory{}, Attempts: []Attempt{}, Connections: []Connection{}, ProviderQuestions: []ProviderQuestion{}}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return snapshot, err
@@ -299,6 +331,44 @@ func (s *Store) snapshot(ctx context.Context, space string, afterWatermark func(
 			return snapshot, err
 		}
 		snapshot.Attempts = append(snapshot.Attempts, a)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return snapshot, err
+	}
+	if err = rows.Close(); err != nil {
+		return snapshot, err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT `+connectionColumns+` FROM connections ORDER BY created_at,connection_id`)
+	if err != nil {
+		return snapshot, err
+	}
+	for rows.Next() {
+		connection, scanErr := scanConnection(rows)
+		if scanErr != nil {
+			rows.Close()
+			return snapshot, scanErr
+		}
+		snapshot.Connections = append(snapshot.Connections, connection)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return snapshot, err
+	}
+	if err = rows.Close(); err != nil {
+		return snapshot, err
+	}
+	rows, err = tx.QueryContext(ctx, `SELECT `+questionColumns+` FROM provider_questions ORDER BY created_at,question_id`)
+	if err != nil {
+		return snapshot, err
+	}
+	for rows.Next() {
+		question, scanErr := scanQuestion(rows)
+		if scanErr != nil {
+			rows.Close()
+			return snapshot, scanErr
+		}
+		snapshot.ProviderQuestions = append(snapshot.ProviderQuestions, question)
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()

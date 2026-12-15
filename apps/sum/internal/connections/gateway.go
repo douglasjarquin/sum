@@ -1,0 +1,332 @@
+package connections
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/jsontext"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+)
+
+type Gateway struct {
+	store    *store.Store
+	custody  auth.Custody
+	adapters map[string]Adapter
+	now      func() time.Time
+}
+
+type InvokeInput struct {
+	ConnectionID   string
+	ActionID       string
+	Input          jsontext.Value
+	GrantID        string
+	TaskID         int64
+	AttemptID      int64
+	RunID          int64
+	StepID         int64
+	IdempotencyKey string
+	Capability     string
+}
+
+type InvokeResult struct {
+	Intent   *store.ActionIntent
+	Receipt  jsontext.Value
+	Question *store.ProviderQuestion
+}
+
+func NewGateway(st *store.Store, custody auth.Custody, adapters map[string]Adapter, now func() time.Time) *Gateway {
+	if now == nil {
+		now = time.Now
+	}
+	return &Gateway{store: st, custody: custody, adapters: adapters, now: now}
+}
+
+func credentialFor(ctx context.Context, custody auth.Custody, connection store.Connection) (auth.Credential, error) {
+	key := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
+	state := custody.State(ctx, key)
+	if state != auth.StateReady {
+		return auth.Credential{}, fmt.Errorf("connection credential is %s", state)
+	}
+	record, err := custody.Get(ctx, key)
+	if err != nil {
+		return auth.Credential{}, errors.New("connection credential is unavailable")
+	}
+	return record.Credential, nil
+}
+
+func adapterFor(adapters map[string]Adapter, provider string) (Adapter, error) {
+	adapter, ok := adapters[provider]
+	if !ok || adapter == nil {
+		return nil, fmt.Errorf("no typed adapter is configured for %s", provider)
+	}
+	return adapter, nil
+}
+
+func digestCanonical(actionID string, canonical jsontext.Value) string {
+	sum := sha256.Sum256(append([]byte(actionID+"\x00"), canonical...))
+	return hex.EncodeToString(sum[:])
+}
+
+func (g *Gateway) completeActionIntent(ctx context.Context, intent store.ActionIntent, state, receiptText, errorText string) (store.ActionIntent, error) {
+	var completed store.ActionIntent
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		completed, err = g.store.CompleteActionIntent(persistCtx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, state, receiptText, errorText, g.now().UnixMilli())
+		cancel()
+		if err == nil || errors.Is(err, store.ErrActionCompletionSuperseded) {
+			return completed, err
+		}
+		if attempt+1 < 3 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return completed, err
+}
+
+func (g *Gateway) raiseQuestionDurable(ctx context.Context, input store.ProviderQuestionInput) (store.ProviderQuestion, error) {
+	var question store.ProviderQuestion
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		questionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		question, _, err = g.store.RaiseProviderQuestion(questionCtx, input, g.now().UnixMilli())
+		cancel()
+		if err == nil {
+			return question, nil
+		}
+		if attempt+1 < 3 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return question, err
+}
+
+func (g *Gateway) questionResult(ctx context.Context, result *InvokeResult, connection store.Connection, questionInput store.ProviderQuestionInput, taskID, runID, stepID, now int64) error {
+	questionInput.ConnectionID = connection.ConnectionID
+	questionInput.OriginatingTaskID = taskID
+	questionInput.OriginatingRunID = runID
+	questionInput.OriginatingStepID = stepID
+	if questionInput.ExpiresAt == 0 {
+		questionInput.ExpiresAt = now + 10*time.Minute.Milliseconds()
+	}
+	question, err := g.raiseQuestionDurable(ctx, questionInput)
+	if err != nil {
+		return fmt.Errorf("provider question persistence failed: %w", err)
+	}
+	result.Question = &question
+	return nil
+}
+
+func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, error) {
+	var result InvokeResult
+	if g == nil || g.store == nil || g.custody == nil {
+		return result, errors.New("typed gateway is not configured")
+	}
+	unlock := g.store.LockConnection(input.ConnectionID)
+	defer unlock()
+	now := g.now().UnixMilli()
+	connection, err := g.store.InspectConnection(ctx, input.ConnectionID)
+	if err != nil {
+		return result, err
+	}
+	adapter, err := adapterFor(g.adapters, connection.Provider)
+	if err != nil {
+		return result, err
+	}
+	canonical, target, err := adapter.ValidateInput(input.ActionID, input.Input)
+	if err != nil {
+		return result, err
+	}
+	grantID := input.GrantID
+	taskID := input.TaskID
+	attemptID := input.AttemptID
+	runID := input.RunID
+	stepID := input.StepID
+	if input.Capability != "" {
+		claims, claimsErr := ValidateCapability(ctx, g.store, g.custody, input.Capability, g.now())
+		if claimsErr != nil {
+			return result, claimsErr
+		}
+		if claims.ConnectionID != input.ConnectionID || claims.ActionID != input.ActionID {
+			return result, errors.New("capability token does not match the requested connection action")
+		}
+		if !store.TargetScopeCovers(connection.Provider, claims.TargetScope, target) {
+			return result, errors.New("capability token does not cover the concrete action target")
+		}
+		grantID = claims.GrantID
+		taskID = claims.TaskID
+		attemptID = claims.AttemptID
+		runID = claims.RunID
+		stepID = claims.StepID
+	}
+	authorization := store.ActionAuthorization{ConnectionID: input.ConnectionID, ActionID: input.ActionID, TargetScope: target, GrantID: grantID, TaskID: taskID, AttemptID: attemptID, Now: now}
+	connection, grant, err := g.store.AuthorizeConnectionAction(ctx, authorization)
+	if err != nil {
+		return result, err
+	}
+	if err = adapter.EnforceScope(input.ActionID, grant.TargetScope, target); err != nil {
+		return result, err
+	}
+	credential, err := credentialFor(ctx, g.custody, connection)
+	if err != nil {
+		return result, err
+	}
+	mutating := adapter.Mutating(input.ActionID)
+	var intent store.ActionIntent
+	if mutating {
+		if input.IdempotencyKey == "" {
+			return result, errors.New("mutating actions require an idempotency key")
+		}
+		var execute bool
+		intent, execute, err = g.store.BeginActionIntent(ctx, store.ActionIntentInput{ConnectionID: input.ConnectionID, ActionID: input.ActionID, TargetScope: target, GrantID: grantID, TaskID: taskID, AttemptID: attemptID, RunID: runID, StepID: stepID, IdempotencyKey: input.IdempotencyKey, RequestDigest: digestCanonical(input.ActionID, canonical), Now: now})
+		result.Intent = &intent
+		if err != nil {
+			return result, err
+		}
+		if !execute {
+			result.Receipt = jsontext.Value(intent.ReceiptJSON)
+			return result, nil
+		}
+	}
+	connection, grant, err = g.store.AuthorizeConnectionAction(ctx, authorization)
+	if err == nil {
+		err = adapter.EnforceScope(input.ActionID, grant.TargetScope, target)
+	}
+	if err == nil {
+		credential, err = credentialFor(ctx, g.custody, connection)
+	}
+	if err != nil {
+		if mutating {
+			failed, completeErr := g.completeActionIntent(ctx, intent, "failed", "", "action authorization changed before dispatch")
+			if completeErr == nil || errors.Is(completeErr, store.ErrActionCompletionSuperseded) {
+				result.Intent = &failed
+			}
+		}
+		return result, err
+	}
+	executeRequest := ExecuteRequest{Connection: connection, ActionID: input.ActionID, Payload: canonical, Credential: credential}
+	if mutating {
+		executeRequest.IntentID = intent.ActionCallID
+	}
+	receipt, actionErr := adapter.Execute(ctx, executeRequest)
+	if !mutating {
+		if actionErr != nil {
+			if actionErr.Question != nil {
+				if questionErr := g.questionResult(ctx, &result, connection, *actionErr.Question, taskID, runID, stepID, now); questionErr != nil {
+					return result, errors.Join(errors.New(actionErr.Message), questionErr)
+				}
+			}
+			return result, errors.New(actionErr.Message)
+		}
+		result.Receipt = receipt.Clone()
+		return result, nil
+	}
+	state := "confirmed"
+	errorText := ""
+	receiptText := ""
+	if actionErr != nil {
+		errorText = actionErr.Message
+		switch actionErr.Kind {
+		case "uncertain":
+			state = "uncertain"
+		case "provider_question":
+			state = "failed"
+		default:
+			state = "failed"
+		}
+	} else {
+		receiptText = receipt.String()
+	}
+	completed, completeErr := g.completeActionIntent(ctx, intent, state, receiptText, errorText)
+	if completed.ActionCallID != "" {
+		result.Intent = &completed
+	}
+	if completeErr != nil {
+		if errors.Is(completeErr, store.ErrActionCompletionSuperseded) {
+			message := "action outcome was superseded before persistence"
+			if completed.ErrorText != "" {
+				message = completed.ErrorText
+			}
+			if actionErr != nil {
+				return result, errors.Join(errors.New(actionErr.Message), errors.New(message))
+			}
+			return result, errors.New(message)
+		}
+		return result, errors.Join(errors.New("action outcome persistence failed"), completeErr)
+	}
+	if actionErr != nil {
+		if actionErr.Question != nil {
+			if questionErr := g.questionResult(ctx, &result, connection, *actionErr.Question, taskID, runID, stepID, now); questionErr != nil {
+				return result, errors.Join(errors.New(actionErr.Message), questionErr)
+			}
+		}
+		return result, errors.New(actionErr.Message)
+	}
+	result.Receipt = jsontext.Value(completed.ReceiptJSON).Clone()
+	return result, nil
+}
+
+func (g *Gateway) ReconcileAction(ctx context.Context, actionCallID string) (store.ActionIntent, error) {
+	intent, err := g.store.InspectActionIntent(ctx, actionCallID)
+	if err != nil {
+		return intent, err
+	}
+	unlock := g.store.LockConnection(intent.ConnectionID)
+	defer unlock()
+	intent, err = g.store.InspectActionIntent(ctx, actionCallID)
+	if err != nil {
+		return intent, err
+	}
+	if intent.State != "uncertain" {
+		return intent, errors.New("only an uncertain action intent can be reconciled")
+	}
+	connection, err := g.store.InspectConnection(ctx, intent.ConnectionID)
+	if err != nil {
+		return intent, err
+	}
+	if connection.AccountEpoch != intent.AccountEpoch {
+		return intent, errors.New("uncertain action belongs to a replaced connection epoch")
+	}
+	if connection.Status != store.ConnectionActive {
+		return intent, errors.New("uncertain action cannot reconcile while the connection is " + connection.Status)
+	}
+	adapter, err := adapterFor(g.adapters, connection.Provider)
+	if err != nil {
+		return intent, err
+	}
+	if intent.GrantID == "" {
+		return intent, errors.New("uncertain action has no recorded authorization grant")
+	}
+	grant, err := g.store.InspectConnectionGrant(ctx, intent.GrantID)
+	if err != nil {
+		return intent, err
+	}
+	if grant.ConnectionID != intent.ConnectionID || grant.AccountEpoch != intent.AccountEpoch || grant.ActionID != intent.ActionID || !store.TargetScopeCovers(connection.Provider, grant.TargetScope, intent.TargetScope) {
+		return intent, errors.New("uncertain action authorization provenance does not match its recorded grant")
+	}
+	credential, err := credentialFor(ctx, g.custody, connection)
+	if err != nil {
+		return intent, err
+	}
+	receipt, applied, reconcileErr := adapter.Reconcile(ctx, connection, intent, credential)
+	if reconcileErr != nil {
+		return intent, reconcileErr
+	}
+	state := "failed"
+	errorText := "provider readback did not find the uncertain write"
+	receiptText := ""
+	if applied {
+		state = "confirmed"
+		errorText = ""
+		receiptText = receipt.String()
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	completed, err := g.store.ReconcileActionIntent(persistCtx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, state, receiptText, errorText, g.now().UnixMilli())
+	cancel()
+	return completed, err
+}
