@@ -1,7 +1,6 @@
 package host
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,6 +21,26 @@ var skillWritePreRenameHook func()
 func hashSkillContent(data []byte) string {
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])
+}
+
+func hashSkillFile(root *os.Root, relative string) (string, error) {
+	file, err := root.OpenFile(relative, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("Skill source is not a regular file")
+	}
+	hash := sha256.New()
+	if _, err = io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func readSkillFile(root *os.Root, relative string) ([]byte, os.FileMode, error) {
@@ -96,7 +115,7 @@ func syncSkillDirectory(root *os.Root, relative string) error {
 	return directory.Sync()
 }
 
-func restoreSkillFile(source store.SkillSource, original, replacement []byte, mode os.FileMode) error {
+func restoreSkillFile(source store.SkillSource, original []byte, replacementHash string, mode os.FileMode) error {
 	root, err := os.OpenRoot(source.Root)
 	if err != nil {
 		return err
@@ -112,21 +131,21 @@ func restoreSkillFile(source store.SkillSource, original, replacement []byte, mo
 			_ = root.Remove(temp)
 		}
 	}()
-	live, _, err := readSkillFile(root, source.RelativePath)
+	liveHash, err := hashSkillFile(root, source.RelativePath)
 	if err != nil {
-		return fmt.Errorf("read skill source before restore: %w", err)
+		return fmt.Errorf("hash skill source before restore: %w", err)
 	}
-	if bytes.Equal(live, replacement) {
+	if liveHash == replacementHash {
 		if err = root.Rename(temp, source.RelativePath); err != nil {
 			return fmt.Errorf("restore skill source: %w", err)
 		}
 		removeTemp = false
 		return syncSkillDirectory(root, source.RelativePath)
 	}
-	if bytes.Equal(live, original) {
+	if liveHash == hashSkillContent(original) {
 		return nil
 	}
-	return &store.ContentConflictError{Resource: "skill source rollback", ExpectedVersion: hashSkillContent(replacement), CurrentVersion: hashSkillContent(live)}
+	return &store.ContentConflictError{Resource: "skill source rollback", ExpectedVersion: replacementHash, CurrentVersion: liveHash}
 }
 
 // writeSkillAtomically replaces the configured skill inside its registered
@@ -137,6 +156,7 @@ func writeSkillAtomically(source store.SkillSource, content, expectedVersion str
 	if !utf8.ValidString(content) || len(content) > 256*1024 {
 		return result, errors.New("Skill source content must be bounded UTF-8")
 	}
+	replacementHash := hashSkillContent([]byte(content))
 	root, err := os.OpenRoot(source.Root)
 	if err != nil {
 		return result, err
@@ -174,7 +194,7 @@ func writeSkillAtomically(source store.SkillSource, content, expectedVersion str
 	}
 	removeTemp = false
 	restore := func() error {
-		return restoreSkillFile(source, original, []byte(content), mode)
+		return restoreSkillFile(source, original, replacementHash, mode)
 	}
 	restoreOnError := func(err error) (store.SkillWriteResult, error) {
 		if restoreErr := restore(); restoreErr != nil {
@@ -192,7 +212,7 @@ func writeSkillAtomically(source store.SkillSource, content, expectedVersion str
 	if string(updated) != content {
 		return restoreOnError(errors.New("skill source changed during replacement"))
 	}
-	result.ContentHash = hashSkillContent(updated)
+	result.ContentHash = replacementHash
 	result.Restore = restore
 	return result, nil
 }

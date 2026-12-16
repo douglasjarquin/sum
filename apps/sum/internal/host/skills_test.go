@@ -163,6 +163,25 @@ func TestApprovedSkillRollbackRefusesToClobberThirdPartyWrite(t *testing.T) {
 	assertNoSkillTemporaryFiles(t, root, "SKILL.md")
 }
 
+func TestApprovedSkillRollbackRefusesNonUTF8ThirdPartyWrite(t *testing.T) {
+	root := t.TempDir()
+	result, path := writeSkillRollbackFixture(t, root, "SKILL.md", "one", "two")
+	nonUTF8 := []byte{0xff, 's', 0x00}
+	if err := os.WriteFile(path, nonUTF8, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	err := result.Restore()
+	if err == nil {
+		t.Fatal("rollback clobbered non-UTF-8 third-party skill bytes without an error")
+	}
+	var conflict *store.ContentConflictError
+	if !errors.As(err, &conflict) || conflict.ExpectedVersion != hashSkillContent([]byte("two")) || conflict.CurrentVersion != hashSkillContent(nonUTF8) {
+		t.Fatalf("rollback conflict did not hash non-UTF-8 third-party bytes: %v %#v", err, conflict)
+	}
+	assertSkillFileContent(t, path, string(nonUTF8))
+	assertNoSkillTemporaryFiles(t, root, "SKILL.md")
+}
+
 func TestApprovedSkillEditJoinsRollbackConflictWhenStoreTransactionFails(t *testing.T) {
 	dir := hostDir(t)
 	h, err := Open(dir)
