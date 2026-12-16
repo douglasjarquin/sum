@@ -192,3 +192,71 @@ func TestIsolatedFallbackRefusesPresentHelperHoldGitFailureAndEnrollment(t *test
 		})
 	}
 }
+
+func TestApprovedLinkedWorktreeWorkerServesProjectSources(t *testing.T) {
+	repo := worktreeAcceptanceRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "SPACE.md"), []byte("space skill"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "PROJECT.md"), []byte("project skill"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(t.TempDir(), "linked")
+	cmd := exec.Command("git", "-C", repo, "worktree", "add", "--detach", linked)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add: %v %s", err, out)
+	}
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	scripted := &scriptedLauncher{t: t, dir: dir, listOK: true}
+	h.SetLauncher(scripted)
+	h.SetHelper(t.TempDir(), "", "")
+	socket := filepath.Join(dir, "host.sock")
+	ctx := context.Background()
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		response, err := protocol.Call(ctx, socket, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.Error != "" {
+			t.Fatal(response.Error)
+		}
+		return response
+	}
+	call(protocol.Request{Command: "save-project", Space: "work", RequestID: "project-linked", Name: "repo", Root: repo})
+	call(protocol.Request{Command: "edit-memory", Space: "work", RequestID: "memory-space-linked", Name: "shared", Text: "space memory", Scope: "space"})
+	call(protocol.Request{Command: "edit-memory", Space: "work", RequestID: "memory-project-linked", Name: "notes", Text: "project memory", Scope: "project", ProjectRoot: repo})
+	call(protocol.Request{Command: "save-skill-source", Space: "work", RequestID: "skill-space-linked", Name: "shared", Root: repo, RelativePath: "SPACE.md", Scope: "space"})
+	call(protocol.Request{Command: "save-skill-source", Space: "work", RequestID: "skill-project-linked", Name: "project", Root: repo, RelativePath: "PROJECT.md", Scope: "project"})
+	created := call(protocol.Request{Command: "create-task", Space: "work", RequestID: "task-linked", Text: "Linked worktree", Policy: "on-request"})
+	started := call(protocol.Request{Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	launched := call(protocol.Request{Command: "launch-worker", Space: "work", TaskID: started.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: linked})
+	if len(launched.Task.Intents) == 0 {
+		t.Fatalf("launched task lacks worker intent: %+v", launched.Task)
+	}
+	served := call(protocol.Request{Command: "inspect-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: launched.Task.Intents[0].ID})
+	type key struct {
+		sourceType, name, scope string
+	}
+	byKey := map[key]store.ServedSource{}
+	for _, source := range served.ServedSources {
+		byKey[key{source.SourceType, source.Name, source.Scope}] = source
+	}
+	for _, want := range []key{
+		{"memory", "shared", "space"},
+		{"memory", "notes", "project"},
+		{"skill", "shared", "space"},
+		{"skill", "project", "project"},
+	} {
+		source, ok := byKey[want]
+		if !ok {
+			t.Fatalf("linked worktree worker missed %v in served sources: %+v", want, served.ServedSources)
+		}
+		if want.scope == "project" && source.ProjectRoot != repo {
+			t.Fatalf("linked worktree worker recorded wrong project root for %v: %+v", want, source)
+		}
+	}
+}

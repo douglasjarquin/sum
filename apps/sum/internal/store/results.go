@@ -284,20 +284,11 @@ func (s *Store) AddResult(ctx context.Context, space, requestID, kind, content, 
 	return s.addRichResult(ctx, space, requestID, ResultInput{Kind: kind, Content: content, Origin: origin, ArtifactHost: artifactHost, ArtifactPath: artifactPath}, true)
 }
 
-func (s *Store) InspectResult(ctx context.Context, id int64) (Result, error) {
-	var result Result
-	if id <= 0 {
-		return result, errors.New("result ID is required")
-	}
-	result, err := scanResult(s.db.QueryRowContext(ctx, `SELECT `+resultColumns+` FROM results WHERE id=?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return result, errors.New("result not found")
-	}
-	return result, err
-}
-
 func (s *Store) InspectResultInSpace(ctx context.Context, space string, id int64) (Result, error) {
 	var result Result
+	if !validSpace(space) {
+		return result, errors.New("valid space is required")
+	}
 	if id <= 0 {
 		return result, errors.New("result ID is required")
 	}

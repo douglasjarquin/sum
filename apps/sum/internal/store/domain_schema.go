@@ -31,6 +31,7 @@ DROP TABLE memory;
 ALTER TABLE memory_v9 RENAME TO memory;
 ALTER TABLE skill_sources ADD COLUMN scope TEXT NOT NULL DEFAULT 'project';
 ALTER TABLE skill_sources ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE skill_sources ADD COLUMN content_hash_status TEXT NOT NULL DEFAULT 'computed';
 ALTER TABLE skill_sources ADD COLUMN updated_by TEXT NOT NULL DEFAULT '';
 ALTER TABLE skill_sources ADD COLUMN origin TEXT NOT NULL DEFAULT 'legacy';
 ALTER TABLE skill_sources ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
@@ -77,6 +78,7 @@ CREATE TABLE attempt_served_sources (
  location TEXT NOT NULL DEFAULT '',
  revision INTEGER NOT NULL,
  content_hash TEXT NOT NULL DEFAULT '',
+ content TEXT NOT NULL DEFAULT '',
  served_at INTEGER NOT NULL,
  UNIQUE(attempt_id,task_id,work_intent_id,source_type,name,scope,project_root)
 );
@@ -179,9 +181,12 @@ func migrateDomainV8ToV9(ctx context.Context, tx *sql.Tx) error {
 	for _, item := range skills {
 		hash, hashErr := hashSkillFile(item.root, item.relative)
 		if hashErr != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE skill_sources SET content_hash_status='unreadable_at_migration' WHERE space_id=? AND name=?`, item.spaceID, item.name); err != nil {
+				return err
+			}
 			continue
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE skill_sources SET content_hash=? WHERE space_id=? AND name=?`, hash, item.spaceID, item.name); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE skill_sources SET content_hash=?,content_hash_status='computed' WHERE space_id=? AND name=?`, hash, item.spaceID, item.name); err != nil {
 			return err
 		}
 	}

@@ -364,7 +364,7 @@ func (h *Host) serveClient(conn net.Conn) {
 				if expectedVersion == "" {
 					expectedVersion = req.ContentVersion
 				}
-				source, err := h.store.EditSkillSource(context.Background(), req.Space, req.RequestID, req.Name, req.Root, req.Text, expectedVersion, expected, "local-user", "host-command", time.Now().UnixMilli(), func(current store.SkillSource) (string, error) {
+				source, err := h.store.EditSkillSource(context.Background(), req.Space, req.RequestID, req.Name, req.Root, req.Text, expectedVersion, expected, "local-user", "host-command", time.Now().UnixMilli(), func(current store.SkillSource) (store.SkillWriteResult, error) {
 					return writeSkillAtomically(current, req.Text, expectedVersion)
 				})
 				if err != nil {

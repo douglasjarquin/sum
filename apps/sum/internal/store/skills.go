@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,24 +18,30 @@ import (
 )
 
 type SkillSource struct {
-	Name          string `json:"name"`
-	Root          string `json:"root"`
-	RelativePath  string `json:"relative_path"`
-	Location      string `json:"location,omitempty"`
-	Revision      int64  `json:"revision"`
-	Scope         string `json:"scope"`
-	ContentHash   string `json:"content_hash,omitempty"`
-	UpdatedBy     string `json:"updated_by,omitempty"`
-	Origin        string `json:"origin,omitempty"`
-	UpdatedAt     int64  `json:"updated_at,omitempty"`
-	LastRequestID string `json:"last_request_id,omitempty"`
+	Name              string `json:"name"`
+	Root              string `json:"root"`
+	RelativePath      string `json:"relative_path"`
+	Location          string `json:"location,omitempty"`
+	Revision          int64  `json:"revision"`
+	Scope             string `json:"scope"`
+	ContentHash       string `json:"content_hash,omitempty"`
+	ContentHashStatus string `json:"content_hash_status,omitempty"`
+	UpdatedBy         string `json:"updated_by,omitempty"`
+	Origin            string `json:"origin,omitempty"`
+	UpdatedAt         int64  `json:"updated_at,omitempty"`
+	LastRequestID     string `json:"last_request_id,omitempty"`
 }
 
-const skillSourceColumns = `skill_sources.name,skill_sources.root,skill_sources.relative_path,skill_sources.revision,skill_sources.scope,skill_sources.content_hash,skill_sources.updated_by,skill_sources.origin,skill_sources.updated_at,skill_sources.last_request_id`
+type SkillWriteResult struct {
+	ContentHash string
+	Restore     func() error
+}
+
+const skillSourceColumns = `skill_sources.name,skill_sources.root,skill_sources.relative_path,skill_sources.revision,skill_sources.scope,skill_sources.content_hash,skill_sources.content_hash_status,skill_sources.updated_by,skill_sources.origin,skill_sources.updated_at,skill_sources.last_request_id`
 
 func scanSkillSource(row interface{ Scan(...any) error }) (SkillSource, error) {
 	var source SkillSource
-	err := row.Scan(&source.Name, &source.Root, &source.RelativePath, &source.Revision, &source.Scope, &source.ContentHash, &source.UpdatedBy, &source.Origin, &source.UpdatedAt, &source.LastRequestID)
+	err := row.Scan(&source.Name, &source.Root, &source.RelativePath, &source.Revision, &source.Scope, &source.ContentHash, &source.ContentHashStatus, &source.UpdatedBy, &source.Origin, &source.UpdatedAt, &source.LastRequestID)
 	if err == nil && source.Root != "" && source.RelativePath != "" {
 		source.Location = filepath.Join(source.Root, source.RelativePath)
 	}
@@ -164,12 +171,14 @@ func (s *Store) saveScopedSkillSource(ctx context.Context, space, requestID, nam
 		return source, revisionConflict("skill source", expectedRevision, current)
 	}
 	contentHash, hashErr := hashSkillFile(root, relative)
+	contentHashStatus := "computed"
 	if hashErr != nil {
 		contentHash = ""
+		contentHashStatus = "unreadable"
 	}
 	now := time.Now().UnixMilli()
-	source = SkillSource{Name: name, Root: root, RelativePath: relative, Location: filepath.Join(root, relative), Revision: current + 1, Scope: scope, ContentHash: contentHash, UpdatedBy: "local-user", Origin: "save-skill-source", UpdatedAt: now, LastRequestID: requestID}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO skill_sources(space_id,name,root,relative_path,revision,scope,content_hash,updated_by,origin,updated_at,last_request_id) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(space_id,name) DO UPDATE SET root=excluded.root,relative_path=excluded.relative_path,revision=excluded.revision,scope=excluded.scope,content_hash=excluded.content_hash,updated_by=excluded.updated_by,origin=excluded.origin,updated_at=excluded.updated_at,last_request_id=excluded.last_request_id`, spaceID, name, root, relative, source.Revision, source.Scope, source.ContentHash, source.UpdatedBy, source.Origin, source.UpdatedAt, source.LastRequestID); err != nil {
+	source = SkillSource{Name: name, Root: root, RelativePath: relative, Location: filepath.Join(root, relative), Revision: current + 1, Scope: scope, ContentHash: contentHash, ContentHashStatus: contentHashStatus, UpdatedBy: "local-user", Origin: "save-skill-source", UpdatedAt: now, LastRequestID: requestID}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO skill_sources(space_id,name,root,relative_path,revision,scope,content_hash,content_hash_status,updated_by,origin,updated_at,last_request_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(space_id,name) DO UPDATE SET root=excluded.root,relative_path=excluded.relative_path,revision=excluded.revision,scope=excluded.scope,content_hash=excluded.content_hash,content_hash_status=excluded.content_hash_status,updated_by=excluded.updated_by,origin=excluded.origin,updated_at=excluded.updated_at,last_request_id=excluded.last_request_id`, spaceID, name, root, relative, source.Revision, source.Scope, source.ContentHash, source.ContentHashStatus, source.UpdatedBy, source.Origin, source.UpdatedAt, source.LastRequestID); err != nil {
 		return source, err
 	}
 	response, err := json.Marshal(source)
@@ -191,7 +200,7 @@ func (s *Store) saveScopedSkillSource(ctx context.Context, space, requestID, nam
 // EditSkillSource serializes the store half of a skill edit with the host's
 // atomic file write. The write callback must fail unless the on-disk content
 // hash still matches the caller's expected version.
-func (s *Store) EditSkillSource(ctx context.Context, space, requestID, name, root, content, expectedVersion string, expectedRevision int64, updatedBy, origin string, updatedAt int64, write func(SkillSource) (string, error)) (SkillSource, error) {
+func (s *Store) EditSkillSource(ctx context.Context, space, requestID, name, root, content, expectedVersion string, expectedRevision int64, updatedBy, origin string, updatedAt int64, write func(SkillSource) (SkillWriteResult, error)) (SkillSource, error) {
 	var source SkillSource
 	if !validSpace(space) || requestID == "" || name == "" || len(name) > 128 || len(content) > 256*1024 || !utf8.ValidString(content) || len(expectedVersion) != 64 || expectedRevision <= 0 || write == nil || len(updatedBy) > 1024 || len(origin) > 1024 {
 		return source, errors.New("invalid skill edit")
@@ -254,40 +263,50 @@ func (s *Store) EditSkillSource(ctx context.Context, space, requestID, name, roo
 	if source.Revision != expectedRevision {
 		return source, revisionConflict("skill source", expectedRevision, source.Revision)
 	}
-	newHash, err := write(source)
+	writeResult, err := write(source)
 	if err != nil {
+		return source, err
+	}
+	restoreOnError := func(err error) (SkillSource, error) {
+		if writeResult.Restore == nil {
+			return source, err
+		}
+		if restoreErr := writeResult.Restore(); restoreErr != nil {
+			return source, errors.Join(err, fmt.Errorf("restore skill source file: %w", restoreErr))
+		}
 		return source, err
 	}
 	updatedBy, origin, updatedAt = provenanceDefaults(updatedBy, origin, updatedAt)
 	source.Revision++
-	source.ContentHash = newHash
+	source.ContentHash = writeResult.ContentHash
+	source.ContentHashStatus = "computed"
 	source.UpdatedBy = updatedBy
 	source.Origin = origin
 	source.UpdatedAt = updatedAt
 	source.LastRequestID = requestID
-	updated, err := tx.ExecContext(ctx, `UPDATE skill_sources SET revision=?,content_hash=?,updated_by=?,origin=?,updated_at=?,last_request_id=? WHERE space_id=? AND name=? AND revision=?`, source.Revision, source.ContentHash, source.UpdatedBy, source.Origin, source.UpdatedAt, source.LastRequestID, spaceID, name, expectedRevision)
+	updated, err := tx.ExecContext(ctx, `UPDATE skill_sources SET revision=?,content_hash=?,content_hash_status=?,updated_by=?,origin=?,updated_at=?,last_request_id=? WHERE space_id=? AND name=? AND revision=?`, source.Revision, source.ContentHash, source.ContentHashStatus, source.UpdatedBy, source.Origin, source.UpdatedAt, source.LastRequestID, spaceID, name, expectedRevision)
 	if err != nil {
-		return source, err
+		return restoreOnError(err)
 	}
 	affected, err := updated.RowsAffected()
 	if err != nil {
-		return source, err
+		return restoreOnError(err)
 	}
 	if affected != 1 {
-		return source, revisionConflict("skill source", expectedRevision, source.Revision-1)
+		return restoreOnError(revisionConflict("skill source", expectedRevision, source.Revision-1))
 	}
 	response, err := json.Marshal(source)
 	if err != nil {
-		return source, err
+		return restoreOnError(err)
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO skill_edit_requests(space_id,request_id,response_json) VALUES(?,?,?)`, spaceID, requestID, string(response)); err != nil {
-		return source, err
+		return restoreOnError(err)
 	}
 	if err = appendUpdate(ctx, tx, spaceID, "skill-source"); err != nil {
-		return source, err
+		return restoreOnError(err)
 	}
 	if err = tx.Commit(); err != nil {
-		return source, err
+		return restoreOnError(err)
 	}
 	return source, nil
 }

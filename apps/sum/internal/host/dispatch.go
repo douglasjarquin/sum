@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
@@ -166,12 +167,22 @@ func (h *Host) handleTool(ctx context.Context, attempt engine.Attempt, event eng
 	switch event.ToolName {
 	case "lookup_memory":
 		var input struct {
-			Name string `json:"name"`
+			Name        string `json:"name"`
+			Scope       string `json:"scope"`
+			ProjectRoot string `json:"project_root"`
 		}
-		if err := decodeTool(event.ToolInput, &input); err != nil || input.Name == "" || len(input.Name) > 128 {
+		if err := decodeTool(event.ToolInput, &input); err != nil || input.Name == "" || len(input.Name) > 128 || len(input.ProjectRoot) > 4096 {
 			return h.refuseTool(ctx, attempt, event)
 		}
-		receipt, err := h.store.LookupMemoryTool(ctx, attempt.Space, attempt.ID, event.ToolCallID, input.Name)
+		if input.Scope == "" && input.ProjectRoot != "" {
+			input.Scope = "project"
+		}
+		validScope := input.Scope == "" || input.Scope == "space" || input.Scope == "project"
+		validRoot := (input.Scope != "space" || input.ProjectRoot == "") && (input.Scope != "project" || (input.ProjectRoot != "" && filepath.IsAbs(input.ProjectRoot)))
+		if !validScope || !validRoot {
+			return h.refuseTool(ctx, attempt, event)
+		}
+		receipt, err := h.store.LookupMemoryTool(ctx, attempt.Space, attempt.ID, event.ToolCallID, input.Name, input.Scope, input.ProjectRoot)
 		if err != nil {
 			return "", err
 		}

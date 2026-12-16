@@ -115,16 +115,20 @@ func TestDomainMigrationFromVersionEightPreservesScopedSourcesAndViews(t *testin
 	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 9 {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
+	var servedContentColumn int
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('attempt_served_sources') WHERE name='content'`).Scan(&servedContentColumn); err != nil || servedContentColumn != 1 {
+		t.Fatalf("migrated served-source table lacks immutable content column: count=%d err=%v", servedContentColumn, err)
+	}
 	memory, err := s.InspectMemory(context.Background(), "work", "notes", "space", "")
 	if err != nil || memory.Revision != 3 || memory.Scope != "space" || memory.ContentHash == "" || memory.Origin != "legacy" || memory.UpdatedBy != "legacy" {
 		t.Fatalf("legacy memory did not migrate with provenance: %+v %v", memory, err)
 	}
 	sources, err := s.SkillSources(context.Background(), "work")
-	if err != nil || len(sources) != 1 || sources[0].Revision != 2 || sources[0].ContentHash == "" || sources[0].Scope != "project" || sources[0].UpdatedBy != "legacy" {
+	if err != nil || len(sources) != 1 || sources[0].Revision != 2 || sources[0].ContentHash == "" || sources[0].ContentHashStatus != "computed" || sources[0].Scope != "project" || sources[0].UpdatedBy != "legacy" {
 		t.Fatalf("legacy skill did not migrate with provenance: %+v %v", sources, err)
 	}
 	skillRetry, err := s.SaveSkillSource(context.Background(), "work", "skill-req", "review", root, "skills/review.md", 1)
-	if err != nil || skillRetry.Revision != 2 || skillRetry.ContentHash == "" {
+	if err != nil || skillRetry.Revision != 2 || skillRetry.ContentHash == "" || skillRetry.ContentHashStatus != "computed" {
 		t.Fatalf("legacy skill request was not idempotent after migration: %+v %v", skillRetry, err)
 	}
 	result, err := s.InspectResultInSpace(context.Background(), "work", 1)
@@ -180,7 +184,7 @@ func TestDomainMigrationFromVersionFourPreservesMemoryResultsAndViews(t *testing
 		t.Fatalf("v4 memory did not survive domain migration: %+v %v", memory, err)
 	}
 	sources, err := s.SkillSources(ctx, "work")
-	if err != nil || len(sources) != 1 || sources[0].ContentHash == "" {
+	if err != nil || len(sources) != 1 || sources[0].ContentHash == "" || sources[0].ContentHashStatus != "computed" {
 		t.Fatalf("v4 skill did not survive domain migration: %+v %v", sources, err)
 	}
 	result, err := s.InspectResultInSpace(ctx, "work", 1)
@@ -227,7 +231,7 @@ func TestApprovedScopedMemoryEditConflictsAndServedRevisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	served, err := s.ServedSources(ctx, "work", sent.AttemptID, 0, 0)
-	if err != nil || len(served) != 1 || served[0].Revision != 1 {
+	if err != nil || len(served) != 1 || served[0].Revision != 1 || served[0].Content != "one" {
 		t.Fatalf("first served memory revisions: %+v %v", served, err)
 	}
 	second, err := s.EditMemory(ctx, "work", "mem-3", "notes", "two", "space", "", 1, "tester", "test", 1002)
@@ -246,7 +250,7 @@ func TestApprovedScopedMemoryEditConflictsAndServedRevisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	served2, err := s.ServedSources(ctx, "work", sent2.AttemptID, 0, 0)
-	if err != nil || len(served2) != 1 || served2[0].Revision != 2 {
+	if err != nil || len(served2) != 1 || served2[0].Revision != 2 || served2[0].Content != "two" {
 		t.Fatalf("subsequent attempt did not receive the new memory revision: %+v %v", served2, err)
 	}
 }
@@ -333,11 +337,11 @@ func TestApprovedSkillServedRevisionsAdvanceOnlyForSubsequentAttempts(t *testing
 	if err != nil || len(firstServed) != 1 || firstServed[0].Revision != 1 || firstServed[0].ContentHash != memoryContentHash("one") {
 		t.Fatalf("first served skill: %+v %v", firstServed, err)
 	}
-	edited, err := s.EditSkillSource(ctx, "work", "skill-edit-1", "review", root, "two", memoryContentHash("one"), 1, "tester", "test", 1000, func(current SkillSource) (string, error) {
+	edited, err := s.EditSkillSource(ctx, "work", "skill-edit-1", "review", root, "two", memoryContentHash("one"), 1, "tester", "test", 1000, func(current SkillSource) (SkillWriteResult, error) {
 		if err = os.WriteFile(filepath.Join(root, "SKILL.md"), []byte("two"), 0600); err != nil {
-			return "", err
+			return SkillWriteResult{}, err
 		}
-		return memoryContentHash("two"), nil
+		return SkillWriteResult{ContentHash: memoryContentHash("two")}, nil
 	})
 	if err != nil || edited.Revision != 2 {
 		t.Fatalf("skill edit: %+v %v", edited, err)
@@ -391,11 +395,11 @@ func TestApprovedSpaceScopedSkillAppliesAcrossProjectsWithoutEditBroadening(t *t
 	if _, err = s.SaveScopedSkillSource(ctx, "work", "skill-broaden", "shared", firstRoot, "SKILL.md", "project", 1); err == nil {
 		t.Fatal("skill source scope broadening or narrowing was accepted")
 	}
-	edited, err := s.EditSkillSource(ctx, "work", "skill-edit-1", "shared", firstRoot, "# shared\n", "0000000000000000000000000000000000000000000000000000000000000000", 1, "tester", "test", 1000, func(current SkillSource) (string, error) {
+	edited, err := s.EditSkillSource(ctx, "work", "skill-edit-1", "shared", firstRoot, "# shared\n", "0000000000000000000000000000000000000000000000000000000000000000", 1, "tester", "test", 1000, func(current SkillSource) (SkillWriteResult, error) {
 		if current.Scope != "space" {
 			t.Fatalf("edit changed observed scope: %+v", current)
 		}
-		return "1111111111111111111111111111111111111111111111111111111111111111", nil
+		return SkillWriteResult{ContentHash: "1111111111111111111111111111111111111111111111111111111111111111"}, nil
 	})
 	if err != nil || edited.Scope != "space" || edited.Revision != 2 {
 		t.Fatalf("space-scoped edit broadened or lost scope: %+v %v", edited, err)
@@ -592,5 +596,50 @@ func TestApprovedRichResultLinksAndValidation(t *testing.T) {
 	var count int
 	if err = s.db.QueryRow(`SELECT COUNT(*) FROM work_tasks WHERE id=? AND lifecycle='done'`, task.ID).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("worker report mutated task completion: count=%d err=%v", count, err)
+	}
+}
+
+func TestDomainMigrationFromVersionEightMarksUnreadableSkillHash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	root := t.TempDir()
+	db := writeSchemaFixture(t, path, initialSchema, workSchema, selectionSchema, connectionsSchema, routinesSchema, eventsSchema)
+	if _, err := db.Exec(`INSERT INTO spaces(id,name) VALUES(1,'work'); INSERT INTO threads(id,space_id,revision) VALUES(1,1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO projects(id,space_id,name,root,revision) VALUES(1,1,'repo',?,1)`, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO skill_sources(space_id,name,root,relative_path,revision) VALUES(1,'missing',?,?,2)`, root, "skills/missing.md"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("migration bricked a database with an unreadable skill file: %v", err)
+	}
+	var version int
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 9 {
+		t.Fatalf("version=%d err=%v", version, err)
+	}
+	sources, err := s.SkillSources(context.Background(), "work")
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("unreadable migrated skill was not inspectable: %+v %v", sources, err)
+	}
+	if sources[0].ContentHash != "" || sources[0].ContentHashStatus != "unreadable_at_migration" {
+		t.Fatalf("unreadable migrated skill hash was not explicit: %+v", sources[0])
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("migrated database did not reopen: %v", err)
+	}
+	defer reopened.Close()
+	reopenedSources, err := reopened.SkillSources(context.Background(), "work")
+	if err != nil || len(reopenedSources) != 1 || reopenedSources[0].ContentHashStatus != "unreadable_at_migration" {
+		t.Fatalf("unreadable migrated skill state did not survive reopen: %+v %v", reopenedSources, err)
 	}
 }

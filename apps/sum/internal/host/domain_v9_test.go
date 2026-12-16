@@ -186,7 +186,7 @@ func TestApprovedWorkerServedSourceRevisionsAreImmutablePerIntent(t *testing.T) 
 	if _, err := h.store.EditMemory(ctx, "work", "memory-2", "notes", "two", "project", root, 1, "tester", "test", 1002); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.store.EditSkillSource(ctx, "work", "skill-edit", "review", root, "two", hashSkillContent([]byte("one")), 1, "tester", "test", 1002, func(source store.SkillSource) (string, error) {
+	if _, err := h.store.EditSkillSource(ctx, "work", "skill-edit", "review", root, "two", hashSkillContent([]byte("one")), 1, "tester", "test", 1002, func(source store.SkillSource) (store.SkillWriteResult, error) {
 		return writeSkillAtomically(source, "two", hashSkillContent([]byte("one")))
 	}); err != nil {
 		t.Fatal(err)
@@ -391,5 +391,109 @@ func TestApprovedCustomViewProtocolEvaluationAndAction(t *testing.T) {
 	invoked := call(protocol.Request{Command: "invoke-view-action", Space: "work", Name: "on-call", Operation: "queue_task", TaskID: created.Task.ID})
 	if invoked.Error != "" || invoked.Task == nil || invoked.Task.ID != created.Task.ID {
 		t.Fatalf("invoke declared action: %+v", invoked)
+	}
+}
+
+func TestApprovedSkillWritePreRenameDriftConflictPreservesExternalEdit(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "skills"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "skills", "review.md")
+	if err := os.WriteFile(path, []byte("first\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	expected := hashSkillContent([]byte("first\n"))
+	skillWritePreRenameHook = func() {
+		if err := os.WriteFile(path, []byte("external\n"), 0640); err != nil {
+			t.Fatalf("inject external skill edit: %v", err)
+		}
+	}
+	t.Cleanup(func() { skillWritePreRenameHook = nil })
+	result, err := writeSkillAtomically(store.SkillSource{Root: root, RelativePath: "skills/review.md"}, "second\n", expected)
+	var conflict *store.ContentConflictError
+	if !errors.As(err, &conflict) || conflict.ExpectedVersion != expected || conflict.CurrentVersion == expected {
+		t.Fatalf("pre-rename drift did not return a typed conflict: result=%+v err=%v conflict=%#v", result, err, conflict)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil || string(data) != "external\n" {
+		t.Fatalf("external edit was overwritten after drift conflict: %q %v", data, readErr)
+	}
+	entries, readErr := os.ReadDir(filepath.Join(root, "skills"))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".review.md.sum-") {
+			t.Fatalf("temporary skill file survived drift conflict: %s", entry.Name())
+		}
+	}
+}
+
+func TestApprovedResultInspectionAndExportRequireOwningSpace(t *testing.T) {
+	h, socket := startDomainTestHost(t)
+	ctx := context.Background()
+	result, err := h.store.AddRichResult(ctx, "alpha", "result-alpha", store.ResultInput{Kind: "markdown", Content: "secret brief", Origin: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.store.AddRichResult(ctx, "beta", "result-beta", store.ResultInput{Kind: "markdown", Content: "beta brief", Origin: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"inspect-result", "export-result"} {
+		if _, err = protocol.Call(ctx, socket, protocol.Request{Command: command, ResultID: result.ID}); err == nil || !strings.Contains(err.Error(), "valid space") {
+			t.Fatalf("%s with empty space was not rejected: %v", command, err)
+		}
+		if _, err = protocol.Call(ctx, socket, protocol.Request{Command: command, Space: "beta", ResultID: result.ID}); err == nil || !strings.Contains(err.Error(), "result not found") {
+			t.Fatalf("%s with foreign space was not rejected: %v", command, err)
+		}
+	}
+	inspected, err := protocol.Call(ctx, socket, protocol.Request{Command: "inspect-result", Space: "alpha", ResultID: result.ID})
+	if err != nil || inspected.ResultInspection == nil || inspected.ResultInspection.Result.Content != "secret brief" {
+		t.Fatalf("owning space inspect-result: %+v %v", inspected, err)
+	}
+	exported, err := protocol.Call(ctx, socket, protocol.Request{Command: "export-result", Space: "alpha", ResultID: result.ID})
+	if err != nil || exported.ResultExport == nil || !strings.Contains(exported.ResultExport.Text, "secret brief") {
+		t.Fatalf("owning space export-result: %+v %v", exported, err)
+	}
+}
+
+func TestApprovedSkillEditRestoresHostWriteWhenStoreTransactionFails(t *testing.T) {
+	dir := hostDir(t)
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	path := filepath.Join(root, "SKILL.md")
+	if err := os.WriteFile(path, []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.SaveProject(ctx, "work", "project-1", "repo", root, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.SaveSkillSource(ctx, "work", "skill-1", "review", root, "SKILL.md", 0); err != nil {
+		t.Fatal(err)
+	}
+	hostDBExec(t, h, `CREATE TABLE sum_test_fail_skill_edit(flag INTEGER NOT NULL)`)
+	hostDBExec(t, h, `INSERT INTO sum_test_fail_skill_edit(flag) VALUES(0)`)
+	hostDBExec(t, h, `CREATE TRIGGER sum_test_fail_skill_edit_insert BEFORE INSERT ON skill_edit_requests WHEN (SELECT flag FROM sum_test_fail_skill_edit)=1 BEGIN SELECT RAISE(ABORT,'injected skill edit store failure'); END`)
+	hostDBExec(t, h, `UPDATE sum_test_fail_skill_edit SET flag=1`)
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() { stopTestHost(t, h, done) }()
+	socket := filepath.Join(dir, "host.sock")
+	_, err = protocol.Call(ctx, socket, protocol.Request{Command: "edit-skill", Space: "work", RequestID: "skill-edit-store-failure", Name: "review", Text: "two", ExpectedVersion: hashSkillContent([]byte("one")), ExpectedRevision: 1})
+	if err == nil || !strings.Contains(err.Error(), "injected skill edit store failure") {
+		t.Fatalf("injected store failure was not returned: %v", err)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil || string(data) != "one" {
+		t.Fatalf("host skill bytes were not restored after store failure: %q %v", data, readErr)
+	}
+	sources, err := h.store.SkillSources(ctx, "work")
+	if err != nil || len(sources) != 1 || sources[0].Revision != 1 || sources[0].ContentHash != hashSkillContent([]byte("one")) {
+		t.Fatalf("host skill store state changed after store failure: %+v %v", sources, err)
 	}
 }

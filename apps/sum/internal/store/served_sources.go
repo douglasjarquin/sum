@@ -18,6 +18,7 @@ type ServedSource struct {
 	Location    string `json:"location,omitempty"`
 	Revision    int64  `json:"revision"`
 	ContentHash string `json:"content_hash,omitempty"`
+	Content     string `json:"content,omitempty"`
 	ServedAt    int64  `json:"served_at"`
 }
 
@@ -53,16 +54,16 @@ func validateServedTarget(ctx context.Context, tx *sql.Tx, spaceID int64, attemp
 }
 
 func insertServedSource(ctx context.Context, tx *sql.Tx, spaceID, attemptID, taskID, workIntentID int64, source ServedSource) error {
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO attempt_served_sources(space_id,attempt_id,task_id,work_intent_id,source_type,name,scope,project_root,location,revision,content_hash,served_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, spaceID, attemptID, taskID, workIntentID, source.SourceType, source.Name, source.Scope, source.ProjectRoot, source.Location, source.Revision, source.ContentHash, source.ServedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO attempt_served_sources(space_id,attempt_id,task_id,work_intent_id,source_type,name,scope,project_root,location,revision,content_hash,content,served_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, spaceID, attemptID, taskID, workIntentID, source.SourceType, source.Name, source.Scope, source.ProjectRoot, source.Location, source.Revision, source.ContentHash, source.Content, source.ServedAt); err != nil {
 		return err
 	}
 	var revision int64
-	var hash, location string
-	err := tx.QueryRowContext(ctx, `SELECT revision,content_hash,location FROM attempt_served_sources WHERE attempt_id=? AND task_id=? AND work_intent_id=? AND source_type=? AND name=? AND scope=? AND project_root=?`, attemptID, taskID, workIntentID, source.SourceType, source.Name, source.Scope, source.ProjectRoot).Scan(&revision, &hash, &location)
+	var hash, location, content string
+	err := tx.QueryRowContext(ctx, `SELECT revision,content_hash,location,content FROM attempt_served_sources WHERE attempt_id=? AND task_id=? AND work_intent_id=? AND source_type=? AND name=? AND scope=? AND project_root=?`, attemptID, taskID, workIntentID, source.SourceType, source.Name, source.Scope, source.ProjectRoot).Scan(&revision, &hash, &location, &content)
 	if err != nil {
 		return err
 	}
-	if revision != source.Revision || hash != source.ContentHash || location != source.Location {
+	if revision != source.Revision || hash != source.ContentHash || location != source.Location || content != source.Content {
 		return errors.New("conflicting served-source revision for attempt")
 	}
 	return nil
@@ -90,7 +91,7 @@ func (s *Store) RecordServedSources(ctx context.Context, space string, attemptID
 		return err
 	}
 	for _, item := range memory {
-		if item.Name == "" || len(item.Name) > 128 || item.Revision <= 0 || !validMemoryScope(item.Scope) {
+		if item.Name == "" || len(item.Name) > 128 || len(item.Content) > 64*1024 || item.Revision <= 0 || !validMemoryScope(item.Scope) {
 			return errors.New("invalid served memory source")
 		}
 		projectRoot := item.ProjectRoot
@@ -110,7 +111,7 @@ func (s *Store) RecordServedSources(ctx context.Context, space string, attemptID
 		if location == "" && item.Scope == "project" {
 			location = projectRoot
 		}
-		if err = insertServedSource(ctx, tx, spaceID, attemptID, taskID, workIntentID, ServedSource{SourceType: "memory", Name: item.Name, Scope: item.Scope, ProjectRoot: projectRoot, Location: location, Revision: item.Revision, ContentHash: hash, ServedAt: servedAt}); err != nil {
+		if err = insertServedSource(ctx, tx, spaceID, attemptID, taskID, workIntentID, ServedSource{SourceType: "memory", Name: item.Name, Scope: item.Scope, ProjectRoot: projectRoot, Location: location, Revision: item.Revision, ContentHash: hash, Content: item.Content, ServedAt: servedAt}); err != nil {
 			return err
 		}
 	}
@@ -137,14 +138,14 @@ func (s *Store) ServedSources(ctx context.Context, space string, attemptID, task
 	if !validSpace(space) || !validServedTarget(attemptID, taskID, workIntentID) {
 		return result, errors.New("invalid served-source query")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT attempt_served_sources.source_type,attempt_served_sources.name,attempt_served_sources.scope,attempt_served_sources.project_root,attempt_served_sources.location,attempt_served_sources.revision,attempt_served_sources.content_hash,attempt_served_sources.served_at FROM attempt_served_sources JOIN spaces ON spaces.id=attempt_served_sources.space_id WHERE spaces.name=? AND attempt_served_sources.attempt_id=? AND attempt_served_sources.task_id=? AND attempt_served_sources.work_intent_id=? ORDER BY attempt_served_sources.source_type,attempt_served_sources.name,attempt_served_sources.scope,attempt_served_sources.project_root`, space, attemptID, taskID, workIntentID)
+	rows, err := s.db.QueryContext(ctx, `SELECT attempt_served_sources.source_type,attempt_served_sources.name,attempt_served_sources.scope,attempt_served_sources.project_root,attempt_served_sources.location,attempt_served_sources.revision,attempt_served_sources.content_hash,attempt_served_sources.content,attempt_served_sources.served_at FROM attempt_served_sources JOIN spaces ON spaces.id=attempt_served_sources.space_id WHERE spaces.name=? AND attempt_served_sources.attempt_id=? AND attempt_served_sources.task_id=? AND attempt_served_sources.work_intent_id=? ORDER BY attempt_served_sources.source_type,attempt_served_sources.name,attempt_served_sources.scope,attempt_served_sources.project_root`, space, attemptID, taskID, workIntentID)
 	if err != nil {
 		return result, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var source ServedSource
-		if err = rows.Scan(&source.SourceType, &source.Name, &source.Scope, &source.ProjectRoot, &source.Location, &source.Revision, &source.ContentHash, &source.ServedAt); err != nil {
+		if err = rows.Scan(&source.SourceType, &source.Name, &source.Scope, &source.ProjectRoot, &source.Location, &source.Revision, &source.ContentHash, &source.Content, &source.ServedAt); err != nil {
 			return result, err
 		}
 		result = append(result, source)

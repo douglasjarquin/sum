@@ -62,7 +62,7 @@ func (s *Store) BeginDispatch(ctx context.Context, id int64, backendRef string) 
 			memoryRows.Close()
 			return scanErr
 		}
-		if err = insertServedSource(ctx, tx, spaceID, id, 0, 0, ServedSource{SourceType: "memory", Name: item.Name, Scope: item.Scope, ProjectRoot: item.ProjectRoot, Location: item.Location, Revision: item.Revision, ContentHash: item.ContentHash, ServedAt: servedAt}); err != nil {
+		if err = insertServedSource(ctx, tx, spaceID, id, 0, 0, ServedSource{SourceType: "memory", Name: item.Name, Scope: item.Scope, ProjectRoot: item.ProjectRoot, Location: item.Location, Revision: item.Revision, ContentHash: item.ContentHash, Content: item.Content, ServedAt: servedAt}); err != nil {
 			memoryRows.Close()
 			return err
 		}

@@ -9,7 +9,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
-func projectRootForPath(projects []store.Project, path string) string {
+func projectRootForPath(ctx context.Context, projects []store.Project, path string) string {
 	if path == "" {
 		return ""
 	}
@@ -32,6 +32,24 @@ func projectRootForPath(projects []store.Project, path string) string {
 			}
 		}
 	}
+	if configuredBest != "" {
+		return configuredBest
+	}
+	sourceCommonDir := gitCommonDir(ctx, clean)
+	if sourceCommonDir == "" {
+		return ""
+	}
+	for _, project := range projects {
+		configured := filepath.Clean(project.Root)
+		root := configured
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolved
+		}
+		if gitCommonDir(ctx, root) == sourceCommonDir && len(root) > len(best) {
+			best = root
+			configuredBest = configured
+		}
+	}
 	return configuredBest
 }
 
@@ -40,7 +58,7 @@ func (h *Host) recordWorkerServedSources(ctx context.Context, space, sourceRoot 
 	if err != nil {
 		return err
 	}
-	projectRoot := projectRootForPath(projects, sourceRoot)
+	projectRoot := projectRootForPath(ctx, projects, sourceRoot)
 	memory, err := h.store.MemorySources(ctx, space, projectRoot)
 	if err != nil {
 		return err

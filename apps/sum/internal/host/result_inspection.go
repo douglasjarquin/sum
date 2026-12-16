@@ -119,13 +119,10 @@ func previewLocalArtifact(path string, roots []string) (string, bool, int64, err
 
 func (h *Host) inspectResult(ctx context.Context, space string, id int64) (protocol.ResultInspection, error) {
 	inspection := protocol.ResultInspection{}
-	var result store.Result
-	var err error
-	if space == "" {
-		result, err = h.store.InspectResult(ctx, id)
-	} else {
-		result, err = h.store.InspectResultInSpace(ctx, space, id)
+	if !store.ValidSpace(space) {
+		return inspection, errors.New("valid space is required")
 	}
+	result, err := h.store.InspectResultInSpace(ctx, space, id)
 	if err != nil {
 		return inspection, err
 	}
