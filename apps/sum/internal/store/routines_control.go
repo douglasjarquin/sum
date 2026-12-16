@@ -42,11 +42,11 @@ func reviseRoutineFingerprint(routineID string, expectedRevision int64, spec Rou
 }
 
 func insertRoutineRevision(ctx context.Context, tx *sql.Tx, routineID string, revisionNumber int64, spec RoutineSpec, now int64) error {
-	schedule, steps, bindings, spend, err := routineSpecJSON(spec)
+	schedule, steps, bindings, spend, eventTrigger, err := routineSpecJSON(spec)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO routine_revisions(`+routineRevisionColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, routineID, revisionNumber, spec.ScheduleKind, schedule, spec.OriginatingAuthority, spec.CreatedBy, spec.SourceProject, spec.Cwd, spec.Prompt, steps, bindings, spend, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO routine_revisions(`+routineRevisionColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, routineID, revisionNumber, spec.ScheduleKind, schedule, spec.OriginatingAuthority, spec.CreatedBy, spec.SourceProject, spec.Cwd, spec.Prompt, steps, bindings, spend, now, eventTrigger)
 	return err
 }
 
@@ -104,8 +104,11 @@ func (s *Store) CreateRoutine(ctx context.Context, space, requestID string, inpu
 	if err = insertRoutineRevision(ctx, tx, routineID, 1, spec, now); err != nil {
 		return routine, revision, err
 	}
-	revision = RoutineRevision{RoutineID: routineID, Revision: 1, ScheduleKind: spec.ScheduleKind, Schedule: spec.Schedule, Steps: spec.Steps, PermittedConnections: spec.PermittedConnections}
+	revision = RoutineRevision{RoutineID: routineID, Revision: 1, ScheduleKind: spec.ScheduleKind, Schedule: spec.Schedule, EventTrigger: spec.EventTrigger, Steps: spec.Steps, PermittedConnections: spec.PermittedConnections}
 	if err = validateRoutineBindingsTx(ctx, tx, revision, now); err != nil {
+		return routine, revision, err
+	}
+	if err = validateEventTriggerTx(ctx, tx, revision, now); err != nil {
 		return routine, revision, err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO routine_requests(space_id,request_id,routine_id,revision) VALUES(?,?,?,1)`, spaceID, requestID, routineID); err != nil {
@@ -117,7 +120,7 @@ func (s *Store) CreateRoutine(ctx context.Context, space, requestID string, inpu
 	if err = tx.Commit(); err != nil {
 		return routine, revision, err
 	}
-	revision = RoutineRevision{RoutineID: routineID, Revision: 1, ScheduleKind: spec.ScheduleKind, Schedule: spec.Schedule, OriginatingAuthority: spec.OriginatingAuthority, CreatedBy: spec.CreatedBy, SourceProject: spec.SourceProject, Cwd: spec.Cwd, Prompt: spec.Prompt, Steps: append([]RoutineStepSpec{}, spec.Steps...), PermittedConnections: append([]RoutineConnectionBinding{}, spec.PermittedConnections...), SpendPolicy: spec.SpendPolicy, CreatedAt: now}
+	revision = RoutineRevision{RoutineID: routineID, Revision: 1, ScheduleKind: spec.ScheduleKind, Schedule: spec.Schedule, EventTrigger: spec.EventTrigger, OriginatingAuthority: spec.OriginatingAuthority, CreatedBy: spec.CreatedBy, SourceProject: spec.SourceProject, Cwd: spec.Cwd, Prompt: spec.Prompt, Steps: append([]RoutineStepSpec{}, spec.Steps...), PermittedConnections: append([]RoutineConnectionBinding{}, spec.PermittedConnections...), SpendPolicy: spec.SpendPolicy, CreatedAt: now}
 	return routine, revision, nil
 }
 
@@ -186,9 +189,24 @@ func (s *Store) ReviseRoutine(ctx context.Context, space, requestID, routineID s
 	if err = insertRoutineRevision(ctx, tx, routineID, nextRevision, spec, now); err != nil {
 		return routine, revision, err
 	}
-	candidateRevision := RoutineRevision{RoutineID: routineID, Revision: nextRevision, ScheduleKind: spec.ScheduleKind, Schedule: spec.Schedule, Steps: spec.Steps, PermittedConnections: spec.PermittedConnections}
+	candidateRevision := RoutineRevision{RoutineID: routineID, Revision: nextRevision, ScheduleKind: spec.ScheduleKind, Schedule: spec.Schedule, EventTrigger: spec.EventTrigger, Steps: spec.Steps, PermittedConnections: spec.PermittedConnections}
 	if err = validateRoutineBindingsTx(ctx, tx, candidateRevision, now); err != nil {
 		return routine, revision, err
+	}
+	if err = validateEventTriggerTx(ctx, tx, candidateRevision, now); err != nil {
+		return routine, revision, err
+	}
+	oldRevision, err := scanOptionalRoutineRevision(ctx, tx, routineID, expectedRevision)
+	if err != nil {
+		return routine, revision, err
+	}
+	if oldRevision.ScheduleKind == RoutineScheduleEvent || spec.ScheduleKind == RoutineScheduleEvent {
+		targetSame := oldRevision.ScheduleKind == spec.ScheduleKind && oldRevision.EventTrigger != nil && spec.EventTrigger != nil && oldRevision.EventTrigger.sameTarget(*spec.EventTrigger)
+		if !targetSame {
+			if err = resetEventCursorTx(ctx, tx, routineID, now); err != nil {
+				return routine, revision, err
+			}
+		}
 	}
 	state := routine.State
 	nextFire := routine.NextFireAt
@@ -230,7 +248,7 @@ func (s *Store) ReviseRoutine(ctx context.Context, space, requestID, routineID s
 	routine.NextFireAt = nextFire
 	routine.PausedAt = pausedAt
 	routine.UpdatedAt = now
-	revision = RoutineRevision{RoutineID: routineID, Revision: nextRevision, ScheduleKind: spec.ScheduleKind, Schedule: spec.Schedule, OriginatingAuthority: spec.OriginatingAuthority, CreatedBy: spec.CreatedBy, SourceProject: spec.SourceProject, Cwd: spec.Cwd, Prompt: spec.Prompt, Steps: append([]RoutineStepSpec{}, spec.Steps...), PermittedConnections: append([]RoutineConnectionBinding{}, spec.PermittedConnections...), SpendPolicy: spec.SpendPolicy, CreatedAt: now}
+	revision = RoutineRevision{RoutineID: routineID, Revision: nextRevision, ScheduleKind: spec.ScheduleKind, Schedule: spec.Schedule, EventTrigger: spec.EventTrigger, OriginatingAuthority: spec.OriginatingAuthority, CreatedBy: spec.CreatedBy, SourceProject: spec.SourceProject, Cwd: spec.Cwd, Prompt: spec.Prompt, Steps: append([]RoutineStepSpec{}, spec.Steps...), PermittedConnections: append([]RoutineConnectionBinding{}, spec.PermittedConnections...), SpendPolicy: spec.SpendPolicy, CreatedAt: now}
 	return routine, revision, nil
 }
 
@@ -246,6 +264,34 @@ func (s *Store) InspectRoutine(ctx context.Context, space, routineID string) (Ro
 	}
 	defer tx.Rollback()
 	routine, err = scanRoutine(tx.QueryRowContext(ctx, `SELECT `+routineColumns+` FROM `+routineFrom+` WHERE routines.routine_id=? AND spaces.name=?`, routineID, space))
+	if errors.Is(err, sql.ErrNoRows) {
+		return routine, revision, errors.New("routine not found")
+	}
+	if err != nil {
+		return routine, revision, err
+	}
+	revision, err = scanOptionalRoutineRevision(ctx, tx, routineID, routine.CurrentRevision)
+	if err != nil {
+		return routine, revision, err
+	}
+	return routine, revision, tx.Commit()
+}
+
+// InspectRoutineByID reads a routine and its current revision without a space
+// qualifier for host-internal scheduler paths that already operate on exact
+// durable routine identity.
+func (s *Store) InspectRoutineByID(ctx context.Context, routineID string) (Routine, RoutineRevision, error) {
+	var routine Routine
+	var revision RoutineRevision
+	if routineID == "" {
+		return routine, revision, errors.New("routine inspection requires a routine ID")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return routine, revision, err
+	}
+	defer tx.Rollback()
+	routine, err = scanRoutine(tx.QueryRowContext(ctx, `SELECT `+routineColumns+` FROM `+routineFrom+` WHERE routines.routine_id=?`, routineID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return routine, revision, errors.New("routine not found")
 	}
@@ -345,7 +391,7 @@ func (s *Store) ResumeRoutine(ctx context.Context, space, routineID string, expe
 
 func (s *Store) enableRoutine(ctx context.Context, space, routineID string, expectedRevision, nextFireAt, now int64, resume bool) (Routine, error) {
 	var routine Routine
-	if !validSpace(space) || routineID == "" || expectedRevision <= 0 || nextFireAt < 0 || now <= 0 || (resume && nextFireAt <= now) {
+	if !validSpace(space) || routineID == "" || expectedRevision <= 0 || nextFireAt < 0 || now <= 0 {
 		return routine, errors.New("routine enablement requires exact identity, a valid next fire, and time")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -382,6 +428,18 @@ func (s *Store) enableRoutine(ctx context.Context, space, routineID string, expe
 	if err = validateRoutineBindingsTx(ctx, tx, revision, now); err != nil {
 		return routine, err
 	}
+	if err = validateEventTriggerTx(ctx, tx, revision, now); err != nil {
+		return routine, err
+	}
+	isEvent := revision.ScheduleKind == RoutineScheduleEvent
+	if isEvent {
+		if nextFireAt != 0 {
+			return routine, errors.New("event routines never carry a computed next fire time")
+		}
+	} else if nextFireAt <= 0 || (resume && nextFireAt <= now) {
+		return routine, errors.New("timed routines require a positive future next fire time")
+	}
+	wasPaused := routine.State == RoutinePaused
 	priorState := RoutineDraft
 	if resume {
 		priorState = RoutinePaused
@@ -406,6 +464,11 @@ func (s *Store) enableRoutine(ctx context.Context, space, routineID string, expe
 	}
 	if affected != 1 {
 		return routine, ErrStale
+	}
+	if isEvent && wasPaused {
+		if err = resetEventCursorTx(ctx, tx, routineID, now); err != nil {
+			return routine, err
+		}
 	}
 	spaceID, err := routineSpaceID(ctx, tx, routineID)
 	if err != nil {

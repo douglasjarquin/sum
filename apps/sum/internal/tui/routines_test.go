@@ -107,3 +107,34 @@ func TestRoutineProjectionAndDetailRendering(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutineEventStateRendering(t *testing.T) {
+	view := store.RoutineView{
+		Routine:     store.Routine{RoutineID: "rt_ev", Name: "ci-watch", State: "enabled", CurrentRevision: 1},
+		Revision:    store.RoutineRevision{RoutineID: "rt_ev", Revision: 1, ScheduleKind: "event", Prompt: "Summarize.", EventTrigger: &store.RoutineEventTrigger{Source: "github.ci.failure", ConnectionID: "cn_1", AccountEpoch: "ae_1", GrantID: "cg_1", Owner: "octo", Repo: "repo", PollSeconds: 60, RequiredObligations: []string{}}, Steps: []store.RoutineStepSpec{{StepID: "brief", Kind: "format", Template: "x"}}, PermittedConnections: []store.RoutineConnectionBinding{}, SpendPolicy: store.RoutineSpendPolicy{Route: "none", PaidFallback: "denied", MaxOutputBytes: 4096}},
+		Occurrences: []store.RoutineOccurrence{{OccurrenceID: "ro_ev", TriggerKind: "event", EventKey: "github.ci.failure:octo/repo:500:1", PlannedAt: 1767229200000, State: "completed", RunID: 8}},
+		Deliveries:  []store.RoutineDelivery{},
+		Runs:        []store.RoutineRun{{RunID: 8, State: "completed", StartedAt: 1767229201000, FinishedAt: 1767229202000}},
+		EventCursor: &store.RoutineEventCursor{RoutineID: "rt_ev", Cursor: "500", BaselineEstablished: true, CursorGeneration: 2, CursorUpdatedAt: 1767229200000, LastPollAt: 1767229200000, NextPollAt: 1767229260000, RetainedWindow: 3600000, ContinuityGap: true, ContinuityGapReason: "retained source history no longer reaches the stored cursor", ContinuityGapAt: 1767229200000, ResyncCount: 1, RecoveryClass: "rate_limit", RetryAfterAt: 1767229260000, RecoveryAttempts: 2, RecoveryReason: "rate limited by provider"},
+		Screenings:  []store.RoutineEventScreening{{RoutineID: "rt_ev", EventKey: "github.ci.failure:octo/repo:500:1", Disposition: "pass_event", Reason: "jev passed the event as relevant", OccurrenceID: "ro_ev", CreatedAt: 1767229200000}},
+	}
+	m := model{}
+	next, _ := m.Update(response{command: "routine-history", value: protocol.Response{RoutineView: &view}})
+	m = next.(model)
+	rendered := m.View().Content
+	for _, want := range []string{
+		"Event cursor 500",
+		"baseline true",
+		"resyncs 1",
+		"Continuity gap since",
+		"retained source history no longer reaches the stored cursor",
+		"Event poll recovery rate_limit",
+		"attempts 2",
+		"Screening github.ci.failure:octo/repo:500:1 · pass_event",
+		"Screening reason jev passed the event as relevant",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered event state missing %q:\n%s", want, rendered)
+		}
+	}
+}

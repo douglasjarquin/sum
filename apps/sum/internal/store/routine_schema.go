@@ -114,3 +114,50 @@ CREATE TABLE routine_steps (
  PRIMARY KEY(run_id,step_index)
 );
 PRAGMA user_version=7;`
+
+const eventsSchema = `ALTER TABLE routine_revisions ADD COLUMN event_trigger_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE routine_runs ADD COLUMN recovery_class TEXT NOT NULL DEFAULT '';
+ALTER TABLE routine_runs ADD COLUMN retry_after_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE routine_runs ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE routine_runs ADD COLUMN recovery_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE routine_occurrences ADD COLUMN event_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE routine_occurrences ADD COLUMN event_json TEXT NOT NULL DEFAULT '';
+CREATE TABLE routine_event_cursors (
+ routine_id TEXT PRIMARY KEY REFERENCES routines(routine_id),
+ source TEXT NOT NULL,
+ connection_id TEXT NOT NULL,
+ account_epoch TEXT NOT NULL,
+ owner TEXT NOT NULL,
+ repo TEXT NOT NULL,
+ cursor TEXT NOT NULL DEFAULT '',
+ baseline_established INTEGER NOT NULL DEFAULT 0,
+ cursor_generation INTEGER NOT NULL DEFAULT 1,
+ cursor_updated_at INTEGER NOT NULL DEFAULT 0,
+ last_poll_at INTEGER NOT NULL DEFAULT 0,
+ next_poll_at INTEGER NOT NULL DEFAULT 0,
+ retained_window INTEGER NOT NULL DEFAULT 0,
+ scan_floor INTEGER NOT NULL DEFAULT 0,
+ continuity_gap INTEGER NOT NULL DEFAULT 0,
+ continuity_gap_reason TEXT NOT NULL DEFAULT '',
+ continuity_gap_at INTEGER NOT NULL DEFAULT 0,
+ resync_count INTEGER NOT NULL DEFAULT 0,
+ recovery_class TEXT NOT NULL DEFAULT '',
+ retry_after_at INTEGER NOT NULL DEFAULT 0,
+ recovery_attempts INTEGER NOT NULL DEFAULT 0,
+ recovery_reason TEXT NOT NULL DEFAULT '',
+ created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL
+);
+CREATE INDEX routine_event_cursors_due ON routine_event_cursors(next_poll_at);
+CREATE TABLE routine_event_screenings (
+ routine_id TEXT NOT NULL REFERENCES routines(routine_id),
+ event_key TEXT NOT NULL,
+ disposition TEXT NOT NULL,
+ reason TEXT NOT NULL DEFAULT '',
+ occurrence_id TEXT NOT NULL DEFAULT '',
+ event_json TEXT NOT NULL DEFAULT '{}',
+ created_at INTEGER NOT NULL,
+ PRIMARY KEY(routine_id,event_key)
+);
+CREATE INDEX routine_event_screenings_occurrence ON routine_event_screenings(occurrence_id);
+PRAGMA user_version=8;`

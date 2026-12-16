@@ -92,7 +92,7 @@ func (s hostRoutineSynthesizer) Synthesize(ctx context.Context, request routinee
 func (h *Host) configureRoutineService() {
 	synthesizer := hostRoutineSynthesizer{host: h}
 	now := func() time.Time { return routineHostTime(h) }
-	h.routineService = routineexec.NewService(h.shutdownCtx, h.store, h.gateway, synthesizer, now)
+	h.routineService = routineexec.NewService(h.shutdownCtx, h.store, h.gateway, synthesizer, now, hostEventScreener{host: h})
 }
 
 func (h *Host) startRoutineService() {
@@ -152,6 +152,9 @@ func routinePreviewLimit(limit int64) int {
 }
 
 func routineNextFire(h *Host, revision store.RoutineRevision, now time.Time) (int64, error) {
+	if revision.ScheduleKind == store.RoutineScheduleEvent {
+		return 0, nil
+	}
 	next, ok, err := routineexec.NextAfter(revision.ScheduleKind, revision.Schedule, now.UTC())
 	if err != nil {
 		return 0, err
