@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,12 +20,46 @@ import (
 )
 
 type ActionError struct {
-	Kind     string
-	Message  string
-	Question *store.ProviderQuestionInput
+	Kind         string
+	Message      string
+	Question     *store.ProviderQuestionInput
+	Class        string
+	StatusCode   int
+	RetryAfterMS int64
 }
 
 func (e *ActionError) Error() string { return e.Message }
+
+// ClassifiedError carries a typed provider failure class across the gateway so
+// routine steps and event polling can enter bounded typed recovery instead of
+// collapsing every provider failure into a terminal error.
+type ClassifiedError struct {
+	Class        string
+	StatusCode   int
+	RetryAfterMS int64
+	Message      string
+}
+
+func (e *ClassifiedError) Error() string { return e.Message }
+
+func classifiedFailure(actionErr *ActionError) error {
+	if actionErr == nil {
+		return nil
+	}
+	if actionErr.Class != "" || actionErr.StatusCode != 0 {
+		return &ClassifiedError{Class: actionErr.Class, StatusCode: actionErr.StatusCode, RetryAfterMS: actionErr.RetryAfterMS, Message: actionErr.Message}
+	}
+	return errors.New(actionErr.Message)
+}
+
+// ClassifyFailure extracts the typed recovery class from a gateway error.
+func ClassifyFailure(err error) (class string, statusCode int, retryAfterMS int64, ok bool) {
+	var classified *ClassifiedError
+	if errors.As(err, &classified) {
+		return classified.Class, classified.StatusCode, classified.RetryAfterMS, true
+	}
+	return "", 0, 0, false
+}
 
 type ExecuteRequest struct {
 	Connection store.Connection
@@ -223,7 +258,7 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 			kind = "uncertain"
 			message = "provider write response was lost after dispatch"
 		}
-		return nil, &ActionError{Kind: kind, Message: message}
+		return nil, &ActionError{Kind: kind, Message: message, Class: "transport"}
 	}
 	defer response.Body.Close()
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 256*1024+1))
@@ -232,14 +267,14 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 		if mutating {
 			kind = "uncertain"
 		}
-		return nil, &ActionError{Kind: kind, Message: "provider response could not be read completely"}
+		return nil, &ActionError{Kind: kind, Message: "provider response could not be read completely", Class: "transport", StatusCode: response.StatusCode}
 	}
 	if len(responseBody) > 256*1024 {
 		kind := "failed"
 		if mutating {
 			kind = "uncertain"
 		}
-		return nil, &ActionError{Kind: kind, Message: "provider response exceeded the receipt size limit"}
+		return nil, &ActionError{Kind: kind, Message: "provider response exceeded the receipt size limit", StatusCode: response.StatusCode}
 	}
 	var envelope providerQuestionEnvelope
 	if json.Unmarshal(responseBody, &envelope) == nil && envelope.ProviderRequiredQuestion.RequestID != "" {
@@ -278,7 +313,56 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 		kind = "uncertain"
 		message = "provider write outcome is uncertain"
 	}
-	return nil, &ActionError{Kind: kind, Message: message}
+	class, retryAfterMS := classifyProviderStatus(response, now)
+	return nil, &ActionError{Kind: kind, Message: message, Class: class, StatusCode: response.StatusCode, RetryAfterMS: retryAfterMS}
+}
+
+// classifyProviderStatus maps definitive provider responses onto typed bounded
+// recovery classes. Rate limiting honors Retry-After; primary quota exhaustion
+// honors the provider reset deadline; expired or rejected credentials are auth
+// failures; server errors and unreadable responses are transport failures.
+func classifyProviderStatus(response *http.Response, now time.Time) (string, int64) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	retryAfterMS := int64(0)
+	if header := response.Header.Get("Retry-After"); header != "" {
+		if seconds, err := strconv.ParseInt(strings.TrimSpace(header), 10, 64); err == nil && seconds >= 0 {
+			retryAfterMS = seconds * 1000
+		} else if at, parseErr := http.ParseTime(header); parseErr == nil {
+			retryAfterMS = at.UnixMilli() - now.UnixMilli()
+			if retryAfterMS < 0 {
+				retryAfterMS = 0
+			}
+		}
+	}
+	resetMS := int64(0)
+	if reset := response.Header.Get("X-RateLimit-Reset"); reset != "" {
+		if epoch, err := strconv.ParseInt(strings.TrimSpace(reset), 10, 64); err == nil && epoch > 0 {
+			resetMS = epoch*1000 - now.UnixMilli()
+			if resetMS < 0 {
+				resetMS = 0
+			}
+		}
+	}
+	switch {
+	case response.StatusCode == http.StatusTooManyRequests:
+		if retryAfterMS == 0 {
+			retryAfterMS = resetMS
+		}
+		return "rate_limit", retryAfterMS
+	case response.StatusCode == http.StatusForbidden && strings.TrimSpace(response.Header.Get("X-RateLimit-Remaining")) == "0":
+		if resetMS == 0 {
+			resetMS = retryAfterMS
+		}
+		return "quota_wait", resetMS
+	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
+		return "auth_failure", 0
+	case response.StatusCode >= 500:
+		return "transport", 0
+	default:
+		return "", 0
+	}
 }
 
 func validateConnectionEndpoint(connection store.Connection, provider string) error {

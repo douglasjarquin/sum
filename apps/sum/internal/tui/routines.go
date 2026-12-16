@@ -194,6 +194,29 @@ func renderRoutineDetail(b *strings.Builder, view store.RoutineView) {
 	renderRoutineSummary(b, view)
 	revision := view.Revision
 	b.WriteString("Schedule " + safeText(revision.ScheduleKind) + " · zone " + safeText(revision.Schedule.Timezone) + " · hour " + strconv.FormatInt(revision.Schedule.Hour, 10) + " · minute " + strconv.FormatInt(revision.Schedule.Minute, 10) + "\n")
+	if trigger := revision.EventTrigger; trigger != nil {
+		b.WriteString("Event trigger " + safeText(trigger.Source) + " · repo " + safeText(trigger.Owner) + "/" + safeText(trigger.Repo) + " · workflow " + safeText(trigger.Workflow) + " · branch " + safeText(trigger.Branch) + " · poll " + strconv.FormatInt(trigger.PollSeconds, 10) + "s · connection " + safeText(trigger.ConnectionID) + " · epoch " + safeText(trigger.AccountEpoch) + " · grant " + safeText(trigger.GrantID) + "\n")
+		if trigger.Required {
+			b.WriteString("Event screening bypassed · required operational event\n")
+		} else if trigger.RelevanceCondition != "" {
+			b.WriteString("Event relevance condition " + safeText(trigger.RelevanceCondition) + "\n")
+		}
+	}
+	if cursor := view.EventCursor; cursor != nil {
+		b.WriteString("Event cursor " + safeText(cursor.Cursor) + " · baseline " + strconv.FormatBool(cursor.BaselineEstablished) + " · generation " + strconv.FormatInt(cursor.CursorGeneration, 10) + " · updated " + routineClockText(cursor.CursorUpdatedAt) + " · last poll " + routineClockText(cursor.LastPollAt) + " · next poll " + routineClockText(cursor.NextPollAt) + " · retained window " + strconv.FormatInt(cursor.RetainedWindow/1000, 10) + "s · resyncs " + strconv.FormatInt(cursor.ResyncCount, 10) + "\n")
+		if cursor.ContinuityGap {
+			b.WriteString("Continuity gap since " + routineClockText(cursor.ContinuityGapAt) + " · " + safeText(cursor.ContinuityGapReason) + "\n")
+		}
+		if cursor.RecoveryClass != "" {
+			b.WriteString("Event poll recovery " + safeText(cursor.RecoveryClass) + " · retry " + routineClockText(cursor.RetryAfterAt) + " · attempts " + strconv.FormatInt(cursor.RecoveryAttempts, 10) + " · " + safeText(cursor.RecoveryReason) + "\n")
+		}
+	}
+	for _, screening := range view.Screenings {
+		b.WriteString("Screening " + safeText(screening.EventKey) + " · " + safeText(screening.Disposition) + " · " + routineClockText(screening.CreatedAt) + "\n")
+		if screening.Reason != "" {
+			b.WriteString("Screening reason " + safeText(screening.Reason) + "\n")
+		}
+	}
 	b.WriteString("Prompt " + safeText(revision.Prompt) + "\n")
 	for index, step := range revision.Steps {
 		b.WriteString("Step " + strconv.Itoa(index) + " · " + safeText(step.StepID) + " · " + safeText(step.Kind) + " · " + safeText(step.ActionID) + " · connection " + safeText(step.ConnectionID) + "\n")
@@ -208,6 +231,9 @@ func renderRoutineDetail(b *strings.Builder, view store.RoutineView) {
 	b.WriteString("Spend route " + safeText(revision.SpendPolicy.Route) + " · paid fallback " + safeText(revision.SpendPolicy.PaidFallback) + " · engine steps " + strconv.FormatInt(revision.SpendPolicy.MaxEngineSteps, 10) + " · output bytes " + strconv.FormatInt(revision.SpendPolicy.MaxOutputBytes, 10) + "\n")
 	for _, occurrence := range view.Occurrences {
 		b.WriteString("Occurrence " + safeText(occurrence.OccurrenceID) + " · " + safeText(occurrence.TriggerKind) + " · planned " + routineClockText(occurrence.PlannedAt) + " · state " + safeText(occurrence.State) + " · delivery " + safeText(occurrence.DeliveryState) + " · missed " + strconv.FormatInt(occurrence.MissedCount, 10) + " · coalesced " + strconv.FormatInt(occurrence.CoalescedCount, 10) + " · task " + strconv.FormatInt(occurrence.TaskID, 10) + " · run " + strconv.FormatInt(occurrence.RunID, 10) + " · result " + strconv.FormatInt(occurrence.ResultID, 10) + "\n")
+		if occurrence.EventKey != "" {
+			b.WriteString("Occurrence event " + safeText(occurrence.EventKey) + "\n")
+		}
 	}
 	for _, delivery := range view.Deliveries {
 		b.WriteString("Delivery " + safeText(delivery.DeliveryID) + " · " + safeText(delivery.State) + " · attempts " + strconv.FormatInt(delivery.Attempts, 10) + " · delivered " + routineClockText(delivery.DeliveredAt) + "\n")
@@ -217,6 +243,9 @@ func renderRoutineDetail(b *strings.Builder, view store.RoutineView) {
 	}
 	for _, run := range view.Runs {
 		b.WriteString("Run " + strconv.FormatInt(run.RunID, 10) + " · " + safeText(run.State) + " · step " + strconv.FormatInt(run.CurrentStepIndex, 10) + " · question " + safeText(run.PendingQuestionID) + " · started " + routineClockText(run.StartedAt) + " · finished " + routineClockText(run.FinishedAt) + "\n")
+		if run.RecoveryClass != "" {
+			b.WriteString("Run recovery " + safeText(run.RecoveryClass) + " · retry " + routineClockText(run.RetryAfterAt) + " · attempts " + strconv.FormatInt(run.RecoveryAttempts, 10) + " · " + safeText(run.RecoveryReason) + "\n")
+		}
 		if run.ErrorText != "" {
 			b.WriteString("Run error " + safeText(run.ErrorText) + "\n")
 		}
@@ -225,6 +254,12 @@ func renderRoutineDetail(b *strings.Builder, view store.RoutineView) {
 
 func renderRoutineRunDetail(b *strings.Builder, detail store.RoutineRunDetail) {
 	b.WriteString("Run detail " + strconv.FormatInt(detail.Run.RunID, 10) + " · " + safeText(detail.Run.State) + " · occurrence " + safeText(detail.Run.OccurrenceID) + "\n")
+	if detail.Run.RecoveryClass != "" {
+		b.WriteString("Recovery " + safeText(detail.Run.RecoveryClass) + " · retry " + routineClockText(detail.Run.RetryAfterAt) + " · attempts " + strconv.FormatInt(detail.Run.RecoveryAttempts, 10) + " · " + safeText(detail.Run.RecoveryReason) + "\n")
+	}
+	if detail.Occurrence.EventKey != "" {
+		b.WriteString("Event " + safeText(detail.Occurrence.EventKey) + "\n")
+	}
 	for _, step := range detail.Steps {
 		b.WriteString("Journal " + strconv.FormatInt(step.StepIndex, 10) + " · " + safeText(step.StepID) + " · " + safeText(step.Kind) + " · " + safeText(step.State) + " · action " + safeText(step.ActionCallID) + " · idempotency " + safeText(step.IdempotencyKey) + "\n")
 		if step.Output.String() != "" && step.Output.String() != "{}" {

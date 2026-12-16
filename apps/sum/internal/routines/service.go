@@ -32,23 +32,30 @@ type Service struct {
 	store       *store.Store
 	gateway     *connections.Gateway
 	synthesizer Synthesizer
+	screener    EventScreener
 	now         func() time.Time
 	ctx         context.Context
 	wake        chan struct{}
 	mu          sync.Mutex
 	active      map[int64]bool
 	runErrors   map[int64]string
+	activePolls map[string]bool
+	pollErrors  map[string]string
 	wg          sync.WaitGroup
 }
 
-func NewService(ctx context.Context, st *store.Store, gateway *connections.Gateway, synthesizer Synthesizer, now func() time.Time) *Service {
+func NewService(ctx context.Context, st *store.Store, gateway *connections.Gateway, synthesizer Synthesizer, now func() time.Time, screener ...EventScreener) *Service {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{store: st, gateway: gateway, synthesizer: synthesizer, now: now, ctx: ctx, wake: make(chan struct{}, 1), active: make(map[int64]bool), runErrors: make(map[int64]string)}
+	var eventScreener EventScreener
+	if len(screener) != 0 {
+		eventScreener = screener[0]
+	}
+	return &Service{store: st, gateway: gateway, synthesizer: synthesizer, screener: eventScreener, now: now, ctx: ctx, wake: make(chan struct{}, 1), active: make(map[int64]bool), runErrors: make(map[int64]string), activePolls: make(map[string]bool), pollErrors: make(map[string]string)}
 }
 
 func (s *Service) Signals() <-chan struct{} { return s.wake }
@@ -110,13 +117,16 @@ func (s *Service) Tick(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("routine %s occurrence planning: %w", item.Routine.RoutineID, planErr))
 		}
 	}
+	if pollErr := s.pollDueEvents(ctx, nowMS); pollErr != nil {
+		errs = append(errs, pollErr)
+	}
 	if revalidateErr := s.store.RevalidateProviderQuestions(ctx, nowMS); revalidateErr != nil {
 		errs = append(errs, revalidateErr)
 	}
 	if admitErr := s.AdmitPending(ctx, 200); admitErr != nil {
 		errs = append(errs, admitErr)
 	}
-	runs, err := s.store.ListRunnableRoutineRuns(ctx, 200)
+	runs, err := s.store.ListRunnableRoutineRuns(ctx, nowMS, 200)
 	if err != nil {
 		errs = append(errs, err)
 	} else {
@@ -215,6 +225,16 @@ func (s *Service) executeRun(ctx context.Context, runID int64) error {
 		}
 		switch detail.Run.State {
 		case store.RoutineRunWaitingRecovery:
+			if detail.Run.RecoveryClass != "" {
+				resume, resumeErr := s.resumeTypedRecovery(ctx, detail)
+				if resumeErr != nil {
+					return s.failRun(ctx, detail, detail.Run.CurrentStepIndex, resumeErr.Error())
+				}
+				if !resume {
+					return nil
+				}
+				continue
+			}
 			recovered, recoverErr := s.resumeRecoveredStep(ctx, detail)
 			if recoverErr != nil {
 				return s.failRun(ctx, detail, detail.Run.CurrentStepIndex, recoverErr.Error())
@@ -360,6 +380,50 @@ func (s *Service) resumeRecoveredStep(ctx context.Context, detail store.RoutineR
 		}
 	}
 	return false, errors.New("waiting recovery run has no uncertain step")
+}
+
+// resumeTypedRecovery decides whether a run waiting in typed bounded recovery
+// may resume. Deadline-bound classes wait for their persisted deadline; auth
+// failures wait until the exact routine bindings revalidate locally, so a
+// locked, revoked, expired, or reauth-required connection never sees a blind
+// retry storm.
+func (s *Service) resumeTypedRecovery(ctx context.Context, detail store.RoutineRunDetail) (bool, error) {
+	nowMS := s.now().UnixMilli()
+	switch detail.Run.RecoveryClass {
+	case store.RoutineRecoveryTransport, store.RoutineRecoveryRateLimit, store.RoutineRecoveryQuotaWait:
+		if detail.Run.RetryAfterAt == 0 || detail.Run.RetryAfterAt > nowMS {
+			return false, nil
+		}
+	case store.RoutineRecoveryAuthFailure:
+		if err := s.store.ValidateRoutineBindings(ctx, detail.Revision, nowMS); err != nil {
+			return false, nil
+		}
+		pendingIndex := int64(-1)
+		for index, step := range detail.Steps {
+			if step.State == store.RoutineStepPending {
+				pendingIndex = int64(index)
+				break
+			}
+		}
+		if pendingIndex < 0 || pendingIndex >= int64(len(detail.Revision.Steps)) {
+			return false, errors.New("auth recovery run has no exact failing step")
+		}
+		if detail.Revision.Steps[pendingIndex].Kind != store.RoutineStepGatewayCall {
+			return false, errors.New("auth recovery step is not a gateway call")
+		}
+		ready, readyErr := s.gateway.CredentialReady(ctx, detail.Revision.Steps[pendingIndex].ConnectionID)
+		if readyErr != nil || !ready {
+			return false, nil
+		}
+	default:
+		return false, fmt.Errorf("routine run %d waits in unknown recovery class %s", detail.Run.RunID, detail.Run.RecoveryClass)
+	}
+	if err := persistentOperation(ctx, func(storeCtx context.Context) error {
+		return s.store.ResumeRoutineRunRecovery(storeCtx, detail.Run.RunID, nowMS)
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Service) executeStep(ctx context.Context, detail store.RoutineRunDetail, stepIndex int64, completedOutputs map[string]jsontext.Value) (stepOutcome, error) {
@@ -525,6 +589,11 @@ func (s *Service) executeGatewayStep(ctx context.Context, detail store.RoutineRu
 				}
 			}
 		}
+		if intent == nil {
+			if class, _, retryAfterMS, classified := connections.ClassifyFailure(invokeErr); classified && class != "" {
+				return s.enterStepRecovery(ctx, detail, stepIndex, class, retryAfterMS, invokeErr)
+			}
+		}
 		return stepWaiting, invokeErr
 	}
 	return s.completeGatewayStep(ctx, detail, stepIndex, result.Receipt, result.Receipt, actionCallID)
@@ -546,6 +615,75 @@ func (s *Service) completeGatewayStep(ctx context.Context, detail store.RoutineR
 		return stepWaiting, err
 	}
 	return stepCompleted, nil
+}
+
+const (
+	stepMaxRecoveryTries   int64 = 8
+	stepTransportBaseMS    int64 = 5000
+	stepTransportCapMS     int64 = 5 * 60 * 1000
+	stepAuthBaseMS         int64 = 5 * 60 * 1000
+	stepAuthCapMS          int64 = 60 * 60 * 1000
+	stepRateLimitMinWaitMS int64 = 1000
+	stepRateLimitMaxWaitMS int64 = 60 * 60 * 1000
+)
+
+// enterStepRecovery moves the run into typed bounded waiting_recovery while
+// the pending step journal stays intact for an exact retry. Only failures with
+// no mutating intent reach this path, so recovery never replays a write.
+func (s *Service) enterStepRecovery(ctx context.Context, detail store.RoutineRunDetail, stepIndex int64, class string, retryAfterMS int64, invokeErr error) (stepOutcome, error) {
+	nowMS := s.now().UnixMilli()
+	attempts := detail.Run.RecoveryAttempts + 1
+	if attempts > stepMaxRecoveryTries {
+		return stepWaiting, fmt.Errorf("routine step exhausted %d bounded %s recovery attempts: %w", stepMaxRecoveryTries, class, invokeErr)
+	}
+	var retryAfterAt int64
+	switch class {
+	case store.RoutineRecoveryRateLimit, store.RoutineRecoveryQuotaWait:
+		wait := retryAfterMS
+		if wait < stepRateLimitMinWaitMS {
+			wait = stepRateLimitMinWaitMS
+		}
+		if wait > stepRateLimitMaxWaitMS {
+			wait = stepRateLimitMaxWaitMS
+		}
+		retryAfterAt = nowMS + wait
+	case store.RoutineRecoveryTransport:
+		shift := attempts - 1
+		if shift > 8 {
+			shift = 8
+		}
+		backoff := stepTransportBaseMS << shift
+		if backoff > stepTransportCapMS {
+			backoff = stepTransportCapMS
+		}
+		retryAfterAt = nowMS + backoff
+	case store.RoutineRecoveryAuthFailure:
+		// Auth recovery never busy-loops a locked or revoked credential: a
+		// bounded long backoff spaces a small number of honest retries, so an
+		// operator re-auth is picked up cleanly on the next deadline while a
+		// credential that never recovers exhausts to terminal failure.
+		authShift := attempts - 1
+		if authShift > 4 {
+			authShift = 4
+		}
+		authBackoff := stepAuthBaseMS << authShift
+		if authBackoff > stepAuthCapMS {
+			authBackoff = stepAuthCapMS
+		}
+		retryAfterAt = nowMS + authBackoff
+	default:
+		return stepWaiting, invokeErr
+	}
+	reason := class + " during routine step: " + invokeErr.Error()
+	if len(reason) > 512 {
+		reason = reason[:512]
+	}
+	if err := persistentOperation(ctx, func(storeCtx context.Context) error {
+		return s.store.SetRoutineRunRecovery(storeCtx, detail.Run.RunID, stepIndex, class, retryAfterAt, attempts, reason, nowMS)
+	}); err != nil {
+		return stepWaiting, err
+	}
+	return stepWaiting, nil
 }
 
 func finalMarkdown(detail store.RoutineRunDetail) (string, error) {

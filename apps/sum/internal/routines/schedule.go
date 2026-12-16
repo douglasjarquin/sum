@@ -16,7 +16,12 @@ func ValidateSchedule(kind string, spec store.RoutineScheduleSpec) error {
 	switch kind {
 	case store.RoutineScheduleOnce, store.RoutineScheduleInterval, store.RoutineScheduleDaily, store.RoutineScheduleWeekdays:
 	case store.RoutineScheduleEvent:
-		return errors.New("event schedules are reserved and cannot be enabled yet")
+		// Event routines fire from the host-owned polling cadence on their
+		// typed trigger, never from a wall-clock schedule.
+		if spec.OnceAt != 0 || spec.IntervalSeconds != 0 || spec.Hour != 0 || spec.Minute != 0 || len(spec.Weekdays) != 0 {
+			return errors.New("event schedules cannot carry wall-clock timing fields")
+		}
+		return nil
 	default:
 		return errors.New("unknown routine schedule kind")
 	}
@@ -78,6 +83,8 @@ func NextAfter(kind string, spec store.RoutineScheduleSpec, after time.Time) (ti
 	}
 	after = after.UTC()
 	switch kind {
+	case store.RoutineScheduleEvent:
+		return time.Time{}, false, nil
 	case store.RoutineScheduleOnce:
 		fire := time.UnixMilli(spec.OnceAt).UTC()
 		if fire.After(after) {
@@ -290,6 +297,9 @@ func PreviewNext(kind string, spec store.RoutineScheduleSpec, start time.Time, c
 	}
 	if err := ValidateSchedule(kind, spec); err != nil {
 		return preview, err
+	}
+	if kind == store.RoutineScheduleEvent {
+		return preview, nil
 	}
 	location, err := time.LoadLocation(spec.Timezone)
 	if err != nil {

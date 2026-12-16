@@ -41,8 +41,10 @@ func (a *httpAdapter) ValidateInput(actionID string, input jsontext.Value) (json
 		fields = map[string]fieldSpec{"query": {kind: "string", required: true}, "folder_id": {kind: "string"}}
 	case "google.docs.read":
 		fields = map[string]fieldSpec{"document_id": {kind: "string"}, "doc_id": {kind: "string"}}
-	case "github.repo.read", "github.ci.list_runs":
+	case "github.repo.read":
 		fields = map[string]fieldSpec{"owner": {kind: "string", required: true}, "repo": {kind: "string", required: true}}
+	case "github.ci.list_runs":
+		fields = map[string]fieldSpec{"owner": {kind: "string", required: true}, "repo": {kind: "string", required: true}, "workflow": {kind: "string"}, "branch": {kind: "string"}, "page": {kind: "number"}, "per_page": {kind: "number"}}
 	case "github.pr.read":
 		fields = map[string]fieldSpec{"owner": {kind: "string", required: true}, "repo": {kind: "string", required: true}, "number": {kind: "number", required: true}}
 	default:
@@ -54,6 +56,23 @@ func (a *httpAdapter) ValidateInput(actionID string, input jsontext.Value) (json
 	}
 	if value, ok := object["number"].(float64); ok && math.Trunc(value) != value {
 		return nil, target, errors.New("github pull request number must be an integer")
+	}
+	if actionID == "github.ci.list_runs" {
+		if value, ok := object["per_page"].(float64); ok {
+			if math.Trunc(value) != value || value < 1 || value > 100 {
+				return nil, target, errors.New("github run listing per_page must be an integer between 1 and 100")
+			}
+		}
+		if value, ok := object["page"].(float64); ok {
+			if math.Trunc(value) != value || value < 1 || value > 1000 {
+				return nil, target, errors.New("github run listing page must be an integer between 1 and 1000")
+			}
+		}
+		for _, name := range []string{"workflow", "branch"} {
+			if value := stringField(object, name); len(value) > 256 || strings.ContainsAny(value, "\x00\r\n\t") {
+				return nil, target, errors.New("github run listing filters must be bounded control-free text")
+			}
+		}
 	}
 	switch a.provider {
 	case "notion":
@@ -151,7 +170,22 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	case "github.repo.read":
 		path = "/repos/" + url.PathEscape(stringField(input, "owner")) + "/" + url.PathEscape(stringField(input, "repo"))
 	case "github.ci.list_runs":
-		path = "/repos/" + url.PathEscape(stringField(input, "owner")) + "/" + url.PathEscape(stringField(input, "repo")) + "/actions/runs"
+		owner := url.PathEscape(stringField(input, "owner"))
+		repo := url.PathEscape(stringField(input, "repo"))
+		if workflow := stringField(input, "workflow"); workflow != "" {
+			path = "/repos/" + owner + "/" + repo + "/actions/workflows/" + url.PathEscape(workflow) + "/runs"
+		} else {
+			path = "/repos/" + owner + "/" + repo + "/actions/runs"
+		}
+		if branch := stringField(input, "branch"); branch != "" {
+			query.Set("branch", branch)
+		}
+		if value, ok := input["per_page"].(float64); ok && value > 0 {
+			query.Set("per_page", strconv.FormatInt(int64(value), 10))
+		}
+		if value, ok := input["page"].(float64); ok && value > 0 {
+			query.Set("page", strconv.FormatInt(int64(value), 10))
+		}
 	case "github.pr.read":
 		number := int64(0)
 		if value, ok := input["number"].(float64); ok {

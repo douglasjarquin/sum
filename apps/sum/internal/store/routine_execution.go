@@ -91,7 +91,7 @@ func shouldCoalesceOccurrence(active, pending int64) bool {
 }
 
 func insertRoutineOccurrence(ctx context.Context, tx *sql.Tx, spaceID int64, occurrence RoutineOccurrence, now int64) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO routine_occurrences(`+routineOccurrenceColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, occurrence.OccurrenceID, occurrence.RoutineID, occurrence.Revision, occurrence.TriggerKind, occurrence.PlannedAt, occurrence.MissedCount, occurrence.CoalescedCount, occurrence.State, occurrence.DeliveryState, occurrence.DeliveryAt, occurrence.TaskID, occurrence.RunID, occurrence.ResultID, occurrence.ManualRequestID, occurrence.CreatedAt, occurrence.UpdatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO routine_occurrences(`+routineOccurrenceColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, occurrence.OccurrenceID, occurrence.RoutineID, occurrence.Revision, occurrence.TriggerKind, occurrence.PlannedAt, occurrence.MissedCount, occurrence.CoalescedCount, occurrence.State, occurrence.DeliveryState, occurrence.DeliveryAt, occurrence.TaskID, occurrence.RunID, occurrence.ResultID, occurrence.ManualRequestID, occurrence.EventKey, occurrence.EventJSON, occurrence.CreatedAt, occurrence.UpdatedAt); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO routine_deliveries(delivery_id,occurrence_id,routine_id,space_id,state,attempts,last_error,delivered_at,created_at,updated_at) VALUES(?,?,?,?,?,0,'',0,?,?)`, routineDeliveryID(occurrence.OccurrenceID), occurrence.OccurrenceID, occurrence.RoutineID, spaceID, RoutineDeliveryPending, now, now)
@@ -110,8 +110,8 @@ func (s *Store) ListDueRoutines(ctx context.Context, now int64, limit int64) ([]
 	defer rows.Close()
 	for rows.Next() {
 		var item DueRoutine
-		var schedule, steps, bindings, spend string
-		if err = rows.Scan(&item.Routine.RoutineID, &item.Routine.Space, &item.Routine.Name, &item.Routine.State, &item.Routine.CurrentRevision, &item.Routine.NextFireAt, &item.Routine.LastPlannedAt, &item.Routine.PausedAt, &item.Routine.DeletedAt, &item.Routine.CreatedAt, &item.Routine.UpdatedAt, &item.Revision.RoutineID, &item.Revision.Revision, &item.Revision.ScheduleKind, &schedule, &item.Revision.OriginatingAuthority, &item.Revision.CreatedBy, &item.Revision.SourceProject, &item.Revision.Cwd, &item.Revision.Prompt, &steps, &bindings, &spend, &item.Revision.CreatedAt); err != nil {
+		var schedule, steps, bindings, spend, eventTrigger string
+		if err = rows.Scan(&item.Routine.RoutineID, &item.Routine.Space, &item.Routine.Name, &item.Routine.State, &item.Routine.CurrentRevision, &item.Routine.NextFireAt, &item.Routine.LastPlannedAt, &item.Routine.PausedAt, &item.Routine.DeletedAt, &item.Routine.CreatedAt, &item.Routine.UpdatedAt, &item.Revision.RoutineID, &item.Revision.Revision, &item.Revision.ScheduleKind, &schedule, &item.Revision.OriginatingAuthority, &item.Revision.CreatedBy, &item.Revision.SourceProject, &item.Revision.Cwd, &item.Revision.Prompt, &steps, &bindings, &spend, &item.Revision.CreatedAt, &eventTrigger); err != nil {
 			return due, err
 		}
 		item.Revision.Schedule.Weekdays = []string{}
@@ -128,6 +128,14 @@ func (s *Store) ListDueRoutines(ctx context.Context, now int64, limit int64) ([]
 		}
 		if err = json.Unmarshal([]byte(spend), &item.Revision.SpendPolicy); err != nil {
 			return due, err
+		}
+		if eventTrigger != "" {
+			var trigger RoutineEventTrigger
+			if err = json.Unmarshal([]byte(eventTrigger), &trigger); err != nil {
+				return due, err
+			}
+			trigger.RequiredObligations = append([]string{}, trigger.RequiredObligations...)
+			item.Revision.EventTrigger = &trigger
 		}
 		item.Revision.Schedule.Weekdays = append([]string{}, item.Revision.Schedule.Weekdays...)
 		item.Revision.Steps = append([]RoutineStepSpec{}, item.Revision.Steps...)
@@ -388,7 +396,7 @@ func (s *Store) ListPendingRoutineDeliveries(ctx context.Context, limit int64) (
 	if limit <= 0 || limit > 500 {
 		return deliveries, errors.New("pending routine delivery scan requires a bounded limit")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+routineDeliveryColumns+` FROM routine_deliveries JOIN spaces ON spaces.id=routine_deliveries.space_id JOIN routine_occurrences ON routine_occurrences.occurrence_id=routine_deliveries.occurrence_id JOIN routines ON routines.routine_id=routine_deliveries.routine_id WHERE routine_deliveries.state='pending' AND routine_occurrences.state='pending' AND routines.state='enabled' ORDER BY routine_deliveries.created_at,routine_deliveries.delivery_id LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+routineDeliveryColumns+` FROM routine_deliveries JOIN spaces ON spaces.id=routine_deliveries.space_id JOIN routine_occurrences ON routine_occurrences.occurrence_id=routine_deliveries.occurrence_id JOIN routines ON routines.routine_id=routine_deliveries.routine_id WHERE routine_deliveries.state='pending' AND routine_occurrences.state='pending' AND routines.state='enabled' ORDER BY routine_deliveries.created_at,routine_deliveries.rowid LIMIT ?`, limit)
 	if err != nil {
 		return deliveries, err
 	}
@@ -630,12 +638,12 @@ func (s *Store) ListRoutineRuns(ctx context.Context, routineID string, limit int
 	return runs, rows.Err()
 }
 
-func (s *Store) ListRunnableRoutineRuns(ctx context.Context, limit int64) ([]RoutineRun, error) {
+func (s *Store) ListRunnableRoutineRuns(ctx context.Context, now, limit int64) ([]RoutineRun, error) {
 	runs := make([]RoutineRun, 0)
 	if limit <= 0 || limit > 500 {
 		return runs, errors.New("runnable routine scan requires a bounded limit")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+routineRunColumns+` FROM routine_runs WHERE state='running' OR (state='waiting_question' AND pending_question_id!='' AND EXISTS (SELECT 1 FROM provider_questions WHERE provider_questions.question_id=routine_runs.pending_question_id AND provider_questions.state='allowed')) OR (state='waiting_recovery' AND EXISTS (SELECT 1 FROM routine_steps JOIN action_intents ON action_intents.action_call_id=routine_steps.action_call_id WHERE routine_steps.run_id=routine_runs.run_id AND routine_steps.state='uncertain' AND action_intents.state IN ('confirmed','failed'))) ORDER BY run_id LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+routineRunColumns+` FROM routine_runs WHERE state='running' OR (state='waiting_question' AND pending_question_id!='' AND EXISTS (SELECT 1 FROM provider_questions WHERE provider_questions.question_id=routine_runs.pending_question_id AND provider_questions.state='allowed')) OR (state='waiting_recovery' AND recovery_class='' AND EXISTS (SELECT 1 FROM routine_steps JOIN action_intents ON action_intents.action_call_id=routine_steps.action_call_id WHERE routine_steps.run_id=routine_runs.run_id AND routine_steps.state='uncertain' AND action_intents.state IN ('confirmed','failed'))) OR (state='waiting_recovery' AND recovery_class IN ('transport','rate_limit','quota_wait','auth_failure') AND retry_after_at>0 AND retry_after_at<=?) ORDER BY run_id LIMIT ?`, now, limit)
 	if err != nil {
 		return runs, err
 	}

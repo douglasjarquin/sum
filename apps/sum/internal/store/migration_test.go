@@ -107,7 +107,7 @@ func requireEpochScopedProviderQuestionIndex(t *testing.T, db *sql.DB) {
 func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 7 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 8 {
 		t.Fatalf("migrated version=%d err=%v", version, err)
 	}
 	requireTableColumn(t, db, "action_intents", "grant_id")
@@ -122,6 +122,15 @@ func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 	}
 	requireTableColumn(t, db, "oauth_configs", "identity_endpoint")
 	requireEpochScopedProviderQuestionIndex(t, db)
+	requireTableColumn(t, db, "routine_revisions", "event_trigger_json")
+	requireTableColumn(t, db, "routine_occurrences", "event_key")
+	requireTableColumn(t, db, "routine_occurrences", "event_json")
+	for _, column := range []string{"recovery_class", "retry_after_at", "recovery_attempts", "recovery_reason"} {
+		requireTableColumn(t, db, "routine_runs", column)
+	}
+	for _, table := range []string{"routine_event_cursors", "routine_event_screenings"} {
+		requireTableColumn(t, db, table, "created_at")
+	}
 }
 
 func insertProviderQuestionRow(t *testing.T, db *sql.DB, questionID, accountEpoch string) error {
@@ -198,7 +207,7 @@ func requireReopenClean(t *testing.T, path string) {
 	}
 }
 
-func TestFreshDatabaseMigratesCleanlyToVersionSeven(t *testing.T) {
+func TestFreshDatabaseMigratesCleanlyToVersionEight(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.sqlite")
 	s, err := Open(path)
 	if err != nil {

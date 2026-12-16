@@ -7,11 +7,13 @@ import (
 )
 
 type RoutineView struct {
-	Routine     Routine             `json:"routine"`
-	Revision    RoutineRevision     `json:"revision"`
-	Occurrences []RoutineOccurrence `json:"occurrences"`
-	Deliveries  []RoutineDelivery   `json:"deliveries"`
-	Runs        []RoutineRun        `json:"runs"`
+	Routine     Routine                 `json:"routine"`
+	Revision    RoutineRevision         `json:"revision"`
+	Occurrences []RoutineOccurrence     `json:"occurrences"`
+	Deliveries  []RoutineDelivery       `json:"deliveries"`
+	Runs        []RoutineRun            `json:"runs"`
+	EventCursor *RoutineEventCursor     `json:"event_cursor,omitempty"`
+	Screenings  []RoutineEventScreening `json:"screenings"`
 }
 
 func scanRoutineOccurrencesTx(ctx context.Context, tx *sql.Tx, routineID string, limit int64) ([]RoutineOccurrence, error) {
@@ -46,6 +48,34 @@ func scanRoutineDeliveriesTx(ctx context.Context, tx *sql.Tx, routineID string, 
 		deliveries = append(deliveries, delivery)
 	}
 	return deliveries, rows.Err()
+}
+
+func scanRoutineEventCursorTx(ctx context.Context, tx *sql.Tx, routineID string) (*RoutineEventCursor, error) {
+	cursor, err := scanRoutineEventCursor(tx.QueryRowContext(ctx, `SELECT `+routineEventCursorColumns+` FROM routine_event_cursors WHERE routine_id=?`, routineID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cursor, nil
+}
+
+func scanRoutineScreeningsTx(ctx context.Context, tx *sql.Tx, routineID string, limit int64) ([]RoutineEventScreening, error) {
+	screenings := make([]RoutineEventScreening, 0)
+	rows, err := tx.QueryContext(ctx, `SELECT `+routineEventScreeningColumns+` FROM routine_event_screenings WHERE routine_id=? ORDER BY created_at DESC,event_key DESC LIMIT ?`, routineID, limit)
+	if err != nil {
+		return screenings, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		screening, scanErr := scanRoutineEventScreening(rows)
+		if scanErr != nil {
+			return screenings, scanErr
+		}
+		screenings = append(screenings, screening)
+	}
+	return screenings, rows.Err()
 }
 
 func scanRoutineRunsTx(ctx context.Context, tx *sql.Tx, routineID string, limit int64) ([]RoutineRun, error) {
@@ -95,7 +125,7 @@ func routineViewsTx(ctx context.Context, tx *sql.Tx, space string, includeDelete
 		return views, err
 	}
 	for _, routine := range routines {
-		view := RoutineView{Routine: routine, Occurrences: make([]RoutineOccurrence, 0), Deliveries: make([]RoutineDelivery, 0), Runs: make([]RoutineRun, 0)}
+		view := RoutineView{Routine: routine, Occurrences: make([]RoutineOccurrence, 0), Deliveries: make([]RoutineDelivery, 0), Runs: make([]RoutineRun, 0), Screenings: make([]RoutineEventScreening, 0)}
 		view.Revision, err = scanOptionalRoutineRevision(ctx, tx, routine.RoutineID, routine.CurrentRevision)
 		if err != nil {
 			return views, err
@@ -109,6 +139,14 @@ func routineViewsTx(ctx context.Context, tx *sql.Tx, space string, includeDelete
 			return views, err
 		}
 		view.Runs, err = scanRoutineRunsTx(ctx, tx, routine.RoutineID, 20)
+		if err != nil {
+			return views, err
+		}
+		view.EventCursor, err = scanRoutineEventCursorTx(ctx, tx, routine.RoutineID)
+		if err != nil {
+			return views, err
+		}
+		view.Screenings, err = scanRoutineScreeningsTx(ctx, tx, routine.RoutineID, 20)
 		if err != nil {
 			return views, err
 		}
@@ -132,7 +170,7 @@ func (s *Store) ListRoutineViews(ctx context.Context, space string, includeDelet
 }
 
 func (s *Store) InspectRoutineView(ctx context.Context, space, routineID string) (RoutineView, error) {
-	view := RoutineView{Occurrences: make([]RoutineOccurrence, 0), Deliveries: make([]RoutineDelivery, 0), Runs: make([]RoutineRun, 0)}
+	view := RoutineView{Occurrences: make([]RoutineOccurrence, 0), Deliveries: make([]RoutineDelivery, 0), Runs: make([]RoutineRun, 0), Screenings: make([]RoutineEventScreening, 0)}
 	if !validSpace(space) || routineID == "" {
 		return view, errors.New("routine view requires a space and routine ID")
 	}
@@ -161,6 +199,14 @@ func (s *Store) InspectRoutineView(ctx context.Context, space, routineID string)
 		return view, err
 	}
 	view.Runs, err = scanRoutineRunsTx(ctx, tx, routineID, 100)
+	if err != nil {
+		return view, err
+	}
+	view.EventCursor, err = scanRoutineEventCursorTx(ctx, tx, routineID)
+	if err != nil {
+		return view, err
+	}
+	view.Screenings, err = scanRoutineScreeningsTx(ctx, tx, routineID, 100)
 	if err != nil {
 		return view, err
 	}

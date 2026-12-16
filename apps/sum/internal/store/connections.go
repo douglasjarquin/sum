@@ -441,6 +441,9 @@ func (s *Store) SetConnectionStatus(ctx context.Context, connectionID, status, r
 	if _, err = tx.ExecContext(ctx, `UPDATE connections SET status=?,health_state=?,health_reason=?,checked_at=?,updated_at=? WHERE connection_id=?`, status, healthState, reason, now, now, connectionID); err != nil {
 		return Connection{}, err
 	}
+	if err = bumpEventCursorGenerationTx(ctx, tx, connectionID, now); err != nil {
+		return Connection{}, err
+	}
 	if status == ConnectionExpired || status == ConnectionLocked || status == ConnectionUnavailable || status == ConnectionReauthRequired {
 		if _, err = tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE connection_id=? AND account_epoch=? AND state='pending'`, now, connectionID, epoch); err != nil {
 			return Connection{}, err
@@ -516,6 +519,9 @@ func (s *Store) RemoveConnection(ctx context.Context, connectionID string, now i
 		if _, err = tx.ExecContext(ctx, `DELETE FROM oauth_configs WHERE connection_id=?`, connectionID); err != nil {
 			return Connection{}, err
 		}
+		if err = pauseEventRoutinesForConnectionTx(ctx, tx, connectionID, "event connection was removed", now); err != nil {
+			return Connection{}, err
+		}
 		if err = appendGlobalUpdate(ctx, tx, "connections"); err != nil {
 			return Connection{}, err
 		}
@@ -574,6 +580,9 @@ func (s *Store) ReplaceConnectionAccount(ctx context.Context, connectionID strin
 		return Connection{}, err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM oauth_configs WHERE connection_id=? AND account_epoch=?`, connectionID, oldEpoch); err != nil {
+		return Connection{}, err
+	}
+	if err = pauseEventRoutinesForConnectionTx(ctx, tx, connectionID, "event connection account or server identity changed", now); err != nil {
 		return Connection{}, err
 	}
 	if err = appendGlobalUpdate(ctx, tx, "connections"); err != nil {

@@ -54,11 +54,11 @@ func credentialFor(ctx context.Context, custody auth.Custody, connection store.C
 	key := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
 	state := custody.State(ctx, key)
 	if state != auth.StateReady {
-		return auth.Credential{}, fmt.Errorf("connection credential is %s", state)
+		return auth.Credential{}, &ClassifiedError{Class: "auth_failure", Message: fmt.Sprintf("connection credential is %s", state)}
 	}
 	record, err := custody.Get(ctx, key)
 	if err != nil {
-		return auth.Credential{}, errors.New("connection credential is unavailable")
+		return auth.Credential{}, &ClassifiedError{Class: "auth_failure", Message: "connection credential is unavailable"}
 	}
 	return record.Credential, nil
 }
@@ -206,7 +206,7 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	authorization := store.ActionAuthorization{ConnectionID: input.ConnectionID, ActionID: input.ActionID, TargetScope: target, GrantID: grantID, TaskID: taskID, AttemptID: attemptID, Now: now}
 	connection, grant, err := g.store.AuthorizeConnectionAction(ctx, authorization)
 	if err != nil {
-		return result, err
+		return result, &ClassifiedError{Class: "auth_failure", Message: err.Error()}
 	}
 	if err = adapter.EnforceScope(input.ActionID, grant.TargetScope, target); err != nil {
 		return result, err
@@ -258,10 +258,10 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 			if actionErr.Question != nil {
 				questionInput := prepareProviderQuestionInput(connection, *actionErr.Question, taskID, runID, stepID, now, input.ContinuationRef, input.PriorCompletedStepReceipts)
 				if questionErr := g.questionResult(ctx, &result, questionInput); questionErr != nil {
-					return result, errors.Join(errors.New(actionErr.Message), questionErr)
+					return result, errors.Join(classifiedFailure(actionErr), questionErr)
 				}
 			}
-			return result, errors.New(actionErr.Message)
+			return result, classifiedFailure(actionErr)
 		}
 		result.Receipt = receipt.Clone()
 		return result, nil
@@ -276,9 +276,9 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 			result.Question = &question
 		}
 		if completeErr != nil {
-			return result, errors.Join(errors.New(actionErr.Message), errors.New("provider-question action outcome persistence failed"), completeErr)
+			return result, errors.Join(classifiedFailure(actionErr), errors.New("provider-question action outcome persistence failed"), completeErr)
 		}
-		return result, errors.New(actionErr.Message)
+		return result, classifiedFailure(actionErr)
 	}
 	state := "confirmed"
 	errorText := ""
@@ -304,17 +304,34 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 				message = completed.ErrorText
 			}
 			if actionErr != nil {
-				return result, errors.Join(errors.New(actionErr.Message), errors.New(message))
+				return result, errors.Join(classifiedFailure(actionErr), errors.New(message))
 			}
 			return result, errors.New(message)
 		}
 		return result, errors.Join(errors.New("action outcome persistence failed"), completeErr)
 	}
 	if actionErr != nil {
-		return result, errors.New(actionErr.Message)
+		return result, classifiedFailure(actionErr)
 	}
 	result.Receipt = jsontext.Value(completed.ReceiptJSON).Clone()
 	return result, nil
+}
+
+// CredentialReady reports whether the exact connection credential is currently
+// usable without performing any provider call.
+func (g *Gateway) CredentialReady(ctx context.Context, connectionID string) (bool, error) {
+	if g == nil || g.store == nil || g.custody == nil {
+		return false, errors.New("typed gateway is not configured")
+	}
+	connection, err := g.store.InspectConnection(ctx, connectionID)
+	if err != nil {
+		return false, err
+	}
+	if connection.Status != store.ConnectionActive {
+		return false, nil
+	}
+	key := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
+	return g.custody.State(ctx, key) == auth.StateReady, nil
 }
 
 func (g *Gateway) ReconcileAction(ctx context.Context, actionCallID string) (store.ActionIntent, error) {
