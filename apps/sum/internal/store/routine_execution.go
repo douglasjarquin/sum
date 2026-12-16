@@ -396,7 +396,7 @@ func (s *Store) ListPendingRoutineDeliveries(ctx context.Context, limit int64) (
 	if limit <= 0 || limit > 500 {
 		return deliveries, errors.New("pending routine delivery scan requires a bounded limit")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+routineDeliveryColumns+` FROM routine_deliveries JOIN spaces ON spaces.id=routine_deliveries.space_id JOIN routine_occurrences ON routine_occurrences.occurrence_id=routine_deliveries.occurrence_id JOIN routines ON routines.routine_id=routine_deliveries.routine_id WHERE routine_deliveries.state='pending' AND routine_occurrences.state='pending' AND routines.state='enabled' ORDER BY routine_deliveries.created_at,routine_deliveries.delivery_id LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+routineDeliveryColumns+` FROM routine_deliveries JOIN spaces ON spaces.id=routine_deliveries.space_id JOIN routine_occurrences ON routine_occurrences.occurrence_id=routine_deliveries.occurrence_id JOIN routines ON routines.routine_id=routine_deliveries.routine_id WHERE routine_deliveries.state='pending' AND routine_occurrences.state='pending' AND routines.state='enabled' ORDER BY routine_deliveries.created_at,routine_deliveries.rowid LIMIT ?`, limit)
 	if err != nil {
 		return deliveries, err
 	}

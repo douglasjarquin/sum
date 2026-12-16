@@ -222,13 +222,17 @@ func commitTestPoll(t *testing.T, s *Store, commit EventPollCommit) EventPollCom
 	return result
 }
 
-func baselineEventPoll(t *testing.T, s *Store, routine Routine, trigger *RoutineEventTrigger, highWater string) EventPollSnapshot {
+func baselineEventPoll(t *testing.T, s *Store, routine Routine, trigger *RoutineEventTrigger, highWater string, scanFloors ...int64) EventPollSnapshot {
 	t.Helper()
 	if _, err := s.EnsureEventCursor(context.Background(), routine.RoutineID, *trigger, 4001); err != nil {
 		t.Fatal(err)
 	}
+	scanFloor := int64(0)
+	if len(scanFloors) != 0 {
+		scanFloor = scanFloors[0]
+	}
 	snapshot := eventSnapshotFor(t, s, routine.RoutineID, trigger.ConnectionID)
-	result := commitTestPoll(t, s, EventPollCommit{RoutineID: routine.RoutineID, Snapshot: snapshot, Now: 4002, PollSeconds: trigger.PollSeconds, Baseline: true, BaselineCursor: highWater, Events: []PolledEvent{}})
+	result := commitTestPoll(t, s, EventPollCommit{RoutineID: routine.RoutineID, Snapshot: snapshot, Now: 4002, PollSeconds: trigger.PollSeconds, Baseline: true, BaselineCursor: highWater, ScanFloor: scanFloor, Events: []PolledEvent{}})
 	if !result.Committed {
 		t.Fatalf("baseline commit discarded: %s", result.DiscardReason)
 	}
@@ -419,7 +423,14 @@ func TestRuleResumeResetsEventBaseline(t *testing.T) {
 	routine, _ := createEventRoutine2(t, s, connection, grant)
 	enableEventRoutine(t, s, routine.RoutineID, 1)
 	trigger := eventTriggerSpec(connection, grant)
-	baselineEventPoll(t, s, routine, trigger, "100")
+	baselineEventPoll(t, s, routine, trigger, "100", 75)
+	cursorBeforePause, err := s.InspectEventCursor(ctx, routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursorBeforePause.ScanFloor != 75 {
+		t.Fatalf("test baseline did not retain its scan floor %+v", cursorBeforePause)
+	}
 
 	if _, err := s.PauseRoutine(ctx, "work", routine.RoutineID, 1, 5000); err != nil {
 		t.Fatal(err)
@@ -433,6 +444,9 @@ func TestRuleResumeResetsEventBaseline(t *testing.T) {
 	}
 	if cursor.BaselineEstablished || cursor.Cursor != "" {
 		t.Fatalf("rule resume did not reset the baseline %+v", cursor)
+	}
+	if cursor.ScanFloor != 0 {
+		t.Fatalf("rule resume did not clear the scan floor %+v", cursor)
 	}
 	generation := cursor.CursorGeneration
 	if generation < 2 {

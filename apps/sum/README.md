@@ -64,7 +64,7 @@ Typed recovery classes transport, rate limit, quota wait, and auth failure carry
 For routines, a configured Thread can use typed tools to list current standing connection grants, save a typed draft, preview fire times, inspect evidence, and explicitly enable, resume, or pause an exact revision.
 The host controls the thread-originated routine authority instead of trusting model-supplied provenance.
 A routine revision is immutable and records its IANA timezone schedule, typed steps, exact connection/account-epoch/grant bindings, and spend boundary before enablement.
-The host owns timer firing after clients detach, keeps delivery state separate from downstream completion, coalesces overlap to one active run plus one queued occurrence, and journals each provider step before external effects.
+The host owns timer firing after clients detach, keeps delivery state separate from downstream completion, serializes each routine to one active run, coalesces overlapping schedule or manual requests into at most one queued occurrence, keeps distinct event occurrences separately queued in admission order, and journals each provider step before external effects.
 Manual `/routine-run` retries use stable request IDs, observe the same overlap cap, and leave `next_fire_at` unchanged so a manual run never skips the next scheduled fire.
 Provider-required questions pause the same run across host restart; allowing the exact provider question resumes the waiting step without replaying already confirmed writes, while declining never bypasses the provider.
 `/routine-run-cancel` cancels only a run stopped at a provider-question or recovery boundary, invalidates a still-pending question, and preserves the run, occurrence, task, receipt, and uncertain-write evidence.

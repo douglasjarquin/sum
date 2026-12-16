@@ -297,11 +297,6 @@ func (s *Service) pollBaselineScan(ctx context.Context, routineID string, trigge
 			break
 		}
 	}
-	if retentionEnd {
-		// The scan reached the end of retained history: every pre-baseline run
-		// was observed, so no floor exclusion is ever needed below it.
-		scanFloor = 0
-	}
 	retained := int64(0)
 	if retentionEnd && newest > oldest {
 		retained = newest - oldest
@@ -322,14 +317,14 @@ func (s *Service) pollCatchUp(ctx context.Context, routineID string, trigger *st
 		return s.rebaselineAfterCursorLoss(ctx, routineID, trigger, snapshot, cursor, nowMS, pollSeconds)
 	}
 	// Scan the bounded window backwards from the newest runs until the scan
-	// overlaps the stored cursor position, retained history ends, or the page
-	// cap is hit. Every scanned completed failure at or above the baseline
-	// scan floor is a candidate: durable dedup evidence, not the cursor
-	// position, decides novelty. This detects retries of already-cursorred
-	// runs and late completions of runs the cursor has passed, while baseline
-	// markers and the scan floor keep pre-baseline history from flooding.
+	// reaches the persisted scan floor, retained history ends, or the page cap
+	// is hit. The high-water cursor is scan evidence only, never the stopping
+	// condition: durable dedup evidence decides event novelty. This detects
+	// retries and late completions after newer runs push them beyond page one,
+	// while baseline markers and the scan floor keep pre-baseline history from
+	// flooding.
 	runs := make([]workflowRun, 0, eventPollPerPage)
-	overlap := cursorID == 0
+	scanFloorReached := false
 	retentionEnd := false
 	scanCapped := false
 	statusGone := false
@@ -347,16 +342,16 @@ func (s *Service) pollCatchUp(ctx context.Context, routineID string, trigger *st
 			break
 		}
 		for _, run := range pageResult.WorkflowRuns {
-			if run.ID <= cursorID {
-				overlap = true
+			if cursor.ScanFloor != 0 && run.ID <= cursor.ScanFloor {
+				scanFloorReached = true
 			}
 			runs = append(runs, run)
 		}
-		if overlap {
-			break
-		}
 		if int64(len(pageResult.WorkflowRuns)) < eventPollPerPage {
 			retentionEnd = true
+			break
+		}
+		if cursor.ScanFloor != 0 && scanFloorReached {
 			break
 		}
 		if page == eventPollMaxPages {
@@ -436,20 +431,22 @@ func (s *Service) pollCatchUp(ctx context.Context, routineID string, trigger *st
 	if capped && len(filtered) != 0 {
 		newCursor = filtered[len(filtered)-1].run.ID
 	}
-	// Continuity is broken when the scan window no longer reaches the stored
-	// cursor position: events between the cursor and the observable window
-	// are unknowable and the gap must be recorded honestly.
+	// Continuity is broken when the bounded scan cannot prove that it covered
+	// the durable scan window: either the page cap stopped it early, or the
+	// provider's retained history ended before the persisted scan floor. The
+	// high-water cursor's position is irrelevant to that proof.
 	gap := false
 	gapReason := ""
-	if !overlap && cursorID != 0 {
-		switch {
-		case scanCapped:
-			gap = true
-			gapReason = "bounded retained-history scan no longer reaches the stored cursor; intervening events are unobservable"
-		case retentionEnd && len(runs) != 0:
-			gap = true
-			gapReason = "retained source history no longer covers the stored cursor; intervening events are unobservable"
-		}
+	switch {
+	case scanCapped && cursor.ScanFloor != 0:
+		gap = true
+		gapReason = "bounded retained-history scan hit the page limit before reaching the scan floor; intervening events are unobservable"
+	case scanCapped:
+		gap = true
+		gapReason = "bounded retained-history scan hit the page limit before reaching the end of retained history; intervening events are unobservable"
+	case cursor.ScanFloor != 0 && retentionEnd && !scanFloorReached:
+		gap = true
+		gapReason = "retained source history ended before reaching the persisted scan floor; intervening events are unobservable"
 	}
 	retained := int64(0)
 	if retentionEnd && newest > oldest {
@@ -495,20 +492,28 @@ func (s *Service) recordPollRecovery(ctx context.Context, routineID string, trig
 		if len(reason) > 512 {
 			reason = reason[:512]
 		}
-		if _, err := s.store.RecordEventPollRecovery(ctx, routineID, snapshot, class, 0, attempts, reason, nowMS); err != nil {
+		applied, err := s.store.RecordEventPollRecovery(ctx, routineID, snapshot, class, 0, attempts, reason, true, nowMS)
+		if err != nil {
 			return err
 		}
-		return s.store.PauseEventRoutineFailClosed(ctx, routineID, reason, nowMS)
+		if !applied {
+			return nil
+		}
+		return nil
 	}
 	if attempts > eventMaxRecoveryTries {
 		reason := fmt.Sprintf("event polling exhausted %d bounded %s recovery attempts: %s", eventMaxRecoveryTries, class, pollErr.Error())
 		if len(reason) > 512 {
 			reason = reason[:512]
 		}
-		if _, err := s.store.RecordEventPollRecovery(ctx, routineID, snapshot, class, 0, attempts, reason, nowMS); err != nil {
+		applied, err := s.store.RecordEventPollRecovery(ctx, routineID, snapshot, class, 0, attempts, reason, true, nowMS)
+		if err != nil {
 			return err
 		}
-		return s.store.PauseEventRoutineFailClosed(ctx, routineID, reason, nowMS)
+		if !applied {
+			return nil
+		}
+		return nil
 	}
 	var retryAfterAt int64
 	switch class {
@@ -536,7 +541,7 @@ func (s *Service) recordPollRecovery(ctx context.Context, routineID string, trig
 	if len(reason) > 512 {
 		reason = reason[:512]
 	}
-	_, err := s.store.RecordEventPollRecovery(ctx, routineID, snapshot, class, retryAfterAt, attempts, reason, nowMS)
+	_, err := s.store.RecordEventPollRecovery(ctx, routineID, snapshot, class, retryAfterAt, attempts, reason, false, nowMS)
 	return err
 }
 

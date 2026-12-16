@@ -435,28 +435,13 @@ func (s *Store) CommitEventPoll(ctx context.Context, commit EventPollCommit) (Ev
 		}
 		occurrenceID := ""
 		if event.Disposition != RoutineScreeningSuppress {
-			active, pendingCount, countsErr := routineOverlapCounts(ctx, tx, commit.RoutineID)
-			if countsErr != nil {
-				return result, countsErr
+			occurrenceID = routineOccurrenceID(commit.RoutineID, commit.Snapshot.Revision, RoutineTriggerEvent, event.EventKey)
+			occurrence := RoutineOccurrence{OccurrenceID: occurrenceID, RoutineID: commit.RoutineID, Revision: commit.Snapshot.Revision, TriggerKind: RoutineTriggerEvent, PlannedAt: commit.Now, State: RoutineOccurrencePending, DeliveryState: RoutineDeliveryPending, EventKey: event.EventKey, EventJSON: event.EventJSON, CreatedAt: commit.Now, UpdatedAt: commit.Now}
+			if err = insertRoutineOccurrence(ctx, tx, spaceID, occurrence, commit.Now); err != nil {
+				return result, err
 			}
-			pending, hasPending, pendingErr := pendingRoutineOccurrence(ctx, tx, commit.RoutineID)
-			if pendingErr != nil {
-				return result, pendingErr
-			}
-			if hasPending && shouldCoalesceOccurrence(active, pendingCount) {
-				if _, err = tx.ExecContext(ctx, `UPDATE routine_occurrences SET coalesced_count=coalesced_count+1,updated_at=? WHERE occurrence_id=? AND state='pending'`, commit.Now, pending.OccurrenceID); err != nil {
-					return result, err
-				}
-				occurrenceID = pending.OccurrenceID
-			} else {
-				occurrenceID = routineOccurrenceID(commit.RoutineID, commit.Snapshot.Revision, RoutineTriggerEvent, event.EventKey)
-				occurrence := RoutineOccurrence{OccurrenceID: occurrenceID, RoutineID: commit.RoutineID, Revision: commit.Snapshot.Revision, TriggerKind: RoutineTriggerEvent, PlannedAt: commit.Now, State: RoutineOccurrencePending, DeliveryState: RoutineDeliveryPending, EventKey: event.EventKey, EventJSON: event.EventJSON, CreatedAt: commit.Now, UpdatedAt: commit.Now}
-				if err = insertRoutineOccurrence(ctx, tx, spaceID, occurrence, commit.Now); err != nil {
-					return result, err
-				}
-				if _, err = tx.ExecContext(ctx, `INSERT INTO routine_trigger_sources(routine_id,trigger_kind,source_key,occurrence_id,created_at) VALUES(?,?,?,?,?) ON CONFLICT(routine_id,trigger_kind,source_key) DO NOTHING`, commit.RoutineID, RoutineTriggerEvent, event.EventKey, occurrenceID, commit.Now); err != nil {
-					return result, err
-				}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO routine_trigger_sources(routine_id,trigger_kind,source_key,occurrence_id,created_at) VALUES(?,?,?,?,?) ON CONFLICT(routine_id,trigger_kind,source_key) DO NOTHING`, commit.RoutineID, RoutineTriggerEvent, event.EventKey, occurrenceID, commit.Now); err != nil {
+				return result, err
 			}
 			created = append(created, occurrenceID)
 		}
@@ -500,8 +485,11 @@ func recordContinuityGapTx(ctx context.Context, tx *sql.Tx, routineID, reason st
 }
 
 // RecordEventPollRecovery persists a typed bounded poll recovery state with
-// the same late-poll snapshot guard as a successful commit.
-func (s *Store) RecordEventPollRecovery(ctx context.Context, routineID string, snapshot EventPollSnapshot, class string, retryAfterAt, attempts int64, reason string, now int64) (bool, error) {
+// the same late-poll snapshot guard as a successful commit. When the bounded
+// policy requires fail-closed pause, that pause happens in the same transaction
+// under the exact routine, connection, account-epoch, and cursor-generation
+// predicate, so a discarded late failure cannot override a lifecycle change.
+func (s *Store) RecordEventPollRecovery(ctx context.Context, routineID string, snapshot EventPollSnapshot, class string, retryAfterAt, attempts int64, reason string, pauseFailClosed bool, now int64) (bool, error) {
 	if routineID == "" || class == "" || reason == "" || now <= 0 {
 		return false, errors.New("event poll recovery requires exact routine, class, reason, and time")
 	}
@@ -532,6 +520,15 @@ func (s *Store) RecordEventPollRecovery(ctx context.Context, routineID string, s
 	if affected != 1 {
 		return false, ErrStale
 	}
+	if pauseFailClosed {
+		pauseUpdate, pauseErr := tx.ExecContext(ctx, `UPDATE routines SET state='paused',next_fire_at=0,paused_at=?,updated_at=? WHERE routine_id=? AND state='enabled' AND current_revision=? AND EXISTS (SELECT 1 FROM connections WHERE connection_id=? AND status='active' AND account_epoch=?) AND EXISTS (SELECT 1 FROM routine_event_cursors WHERE routine_id=? AND cursor_generation=?)`, now, now, routineID, snapshot.Revision, snapshot.ConnectionID, snapshot.AccountEpoch, routineID, snapshot.CursorGeneration)
+		if pauseErr != nil {
+			return false, pauseErr
+		}
+		if err = requireExactlyOneRow(pauseUpdate); err != nil {
+			return false, err
+		}
+	}
 	spaceID, err := eventPollSpaceID(ctx, tx, routineID)
 	if err != nil {
 		return false, err
@@ -542,40 +539,12 @@ func (s *Store) RecordEventPollRecovery(ctx context.Context, routineID string, s
 	return true, tx.Commit()
 }
 
-// PauseEventRoutineFailClosed pauses an enabled event routine and records the
-// honest cause in its cursor recovery evidence. Already admitted runs and
-// occurrences are never cancelled.
-func (s *Store) PauseEventRoutineFailClosed(ctx context.Context, routineID, reason string, now int64) error {
-	if routineID == "" || reason == "" || now <= 0 {
-		return errors.New("fail-closed pause requires exact routine, reason, and time")
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE routines SET state='paused',next_fire_at=0,paused_at=?,updated_at=? WHERE routine_id=? AND state='enabled'`, now, now, routineID); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE routine_event_cursors SET recovery_class=?,recovery_reason=?,updated_at=? WHERE routine_id=?`, RoutineRecoveryAuthFailure, reason, now, routineID); err != nil {
-		return err
-	}
-	spaceID, err := eventPollSpaceID(ctx, tx, routineID)
-	if err != nil {
-		return err
-	}
-	if err = appendUpdate(ctx, tx, spaceID, "routine"); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 // ResetEventCursorTx re-establishes first-look baseline state for rule resume
 // and revision target changes. It invalidates in-flight poll snapshots through
 // the generation increment and clears continuity and recovery evidence so the
 // fresh baseline starts honestly from the re-enable point.
 func resetEventCursorTx(ctx context.Context, tx *sql.Tx, routineID string, now int64) error {
-	_, err := tx.ExecContext(ctx, `UPDATE routine_event_cursors SET cursor='',baseline_established=0,cursor_generation=cursor_generation+1,cursor_updated_at=0,next_poll_at=?,continuity_gap=0,continuity_gap_reason='',continuity_gap_at=0,recovery_class='',retry_after_at=0,recovery_attempts=0,recovery_reason='',updated_at=? WHERE routine_id=?`, now, now, routineID)
+	_, err := tx.ExecContext(ctx, `UPDATE routine_event_cursors SET cursor='',baseline_established=0,cursor_generation=cursor_generation+1,cursor_updated_at=0,next_poll_at=?,scan_floor=0,continuity_gap=0,continuity_gap_reason='',continuity_gap_at=0,recovery_class='',retry_after_at=0,recovery_attempts=0,recovery_reason='',updated_at=? WHERE routine_id=?`, now, now, routineID)
 	return err
 }
 

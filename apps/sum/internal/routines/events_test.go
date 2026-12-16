@@ -179,6 +179,18 @@ func (f *githubLoopback) addRuns(runs ...loopbackRun) {
 	}
 }
 
+func (f *githubLoopback) updateRun(id int64, mutate func(*loopbackRun)) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for index := range f.runs {
+		if f.runs[index].ID == id {
+			mutate(&f.runs[index])
+			return true
+		}
+	}
+	return false
+}
+
 func (f *githubLoopback) injectFaults(faults ...loopbackFault) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -332,6 +344,9 @@ func TestEventFirstLookBaselineSkipsHistory(t *testing.T) {
 	if !cursor.BaselineEstablished || cursor.Cursor != "101" {
 		t.Fatalf("baseline not established at the honest high-water %+v", cursor)
 	}
+	if cursor.ScanFloor != 100 {
+		t.Fatalf("baseline did not retain the lowest observed run as its scan floor %+v", cursor)
+	}
 
 	// A failure after the baseline produces exactly one occurrence that admits and completes.
 	fixture.github.addRun(failureRun(102, 1, base.Add(time.Minute)))
@@ -389,6 +404,257 @@ func TestEventDedupAcrossOverlappingPolls(t *testing.T) {
 	fixture.tick(t)
 	if got := len(fixture.occurrences(t, routine.RoutineID)); got != 2 {
 		t.Fatalf("distinct run attempt did not produce a distinct occurrence: %d", got)
+	}
+}
+
+func TestEventEmptyBaselineCatchUpScansBeyondFirstPage(t *testing.T) {
+	fixture := newEventServiceFixture(t, nil)
+	base := fixture.clock.Now()
+	routine := fixture.createEnabled(t, nil)
+	fixture.tick(t) // empty baseline: cursor 0 and scan floor 0
+
+	for id := int64(1); id <= eventPollPerPage+20; id++ {
+		if id <= 2 {
+			fixture.github.addRun(failureRun(id, 1, base.Add(time.Duration(id)*time.Minute)))
+		} else {
+			fixture.github.addRun(successRun(id, base.Add(time.Duration(id)*time.Minute)))
+		}
+	}
+	fixture.advance(31)
+	fixture.tick(t)
+
+	occurrences := fixture.occurrences(t, routine.RoutineID)
+	if len(occurrences) != 2 {
+		t.Fatalf("two-page catch-up produced %d occurrences, want 2: %+v", len(occurrences), occurrences)
+	}
+	seen := map[string]bool{}
+	for _, occurrence := range occurrences {
+		seen[occurrence.EventKey] = true
+	}
+	if !seen["github.ci.failure:octo/repo:1:1"] || !seen["github.ci.failure:octo/repo:2:1"] {
+		t.Fatalf("page-two failures from the first catch-up were not admitted: %+v", occurrences)
+	}
+	cursor, err := fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.ContinuityGap {
+		t.Fatalf("complete two-page catch-up falsely recorded a gap %+v", cursor)
+	}
+}
+
+func TestEventLateCompletionBeyondFirstPageIsDelivered(t *testing.T) {
+	fixture := newEventServiceFixture(t, nil)
+	base := fixture.clock.Now()
+	fixture.github.addRun(loopbackRun{ID: 1, Attempt: 1, Status: "in_progress", Conclusion: "", Name: "ci", Path: ".github/workflows/ci.yml", Branch: "main", CreatedAt: base.Add(-100 * time.Minute)})
+	for id := int64(2); id <= eventPollPerPage; id++ {
+		fixture.github.addRun(successRun(id, base.Add(time.Duration(id-100)*time.Minute)))
+	}
+	routine := fixture.createEnabled(t, nil)
+	fixture.tick(t)
+
+	for id := eventPollPerPage + 1; id <= 2*eventPollPerPage; id++ {
+		fixture.github.addRun(successRun(id, base.Add(time.Duration(id-100)*time.Minute)))
+	}
+	fixture.advance(31)
+	fixture.tick(t)
+	cursor, err := fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.Cursor != "200" {
+		t.Fatalf("catch-up cursor did not reach the newest run %+v", cursor)
+	}
+	if got := len(fixture.occurrences(t, routine.RoutineID)); got != 0 {
+		t.Fatalf("successful runs produced %d occurrences", got)
+	}
+
+	if !fixture.github.updateRun(1, func(run *loopbackRun) {
+		run.Status = "completed"
+		run.Conclusion = "failure"
+	}) {
+		t.Fatal("baseline in-progress run missing from fixture")
+	}
+	fixture.advance(31)
+	fixture.tick(t)
+	fixture.tick(t)
+
+	found := false
+	for _, occurrence := range fixture.occurrences(t, routine.RoutineID) {
+		if occurrence.EventKey == "github.ci.failure:octo/repo:1:1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("late completion of a run beyond the first page produced no occurrence")
+	}
+	cursor, err = fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.ContinuityGap {
+		t.Fatalf("continuous multi-page scan falsely recorded a gap %+v", cursor)
+	}
+}
+
+func TestEventCatchUpPageCapRecordsContinuityGap(t *testing.T) {
+	fixture := newEventServiceFixture(t, nil)
+	base := fixture.clock.Now()
+	baselineRuns := eventPollMaxPages*eventPollPerPage + eventPollPerPage
+	for id := int64(1); id <= baselineRuns; id++ {
+		fixture.github.addRun(successRun(id, base.Add(time.Duration(id)*time.Second)))
+	}
+	routine := fixture.createEnabled(t, nil)
+	fixture.tick(t)
+
+	cursor, err := fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFloor := baselineRuns - eventPollMaxPages*eventPollPerPage + 1
+	if cursor.ScanFloor != wantFloor {
+		t.Fatalf("capped baseline scan floor = %d, want %d", cursor.ScanFloor, wantFloor)
+	}
+
+	for id := baselineRuns + 1; id <= baselineRuns+eventPollPerPage; id++ {
+		fixture.github.addRun(successRun(id, base.Add(time.Duration(id)*time.Second)))
+	}
+	fixture.advance(31)
+	fixture.tick(t)
+
+	cursor, err = fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cursor.ContinuityGap || !strings.Contains(cursor.ContinuityGapReason, "page limit") {
+		t.Fatalf("page-capped scan did not record an honest continuity gap %+v", cursor)
+	}
+}
+
+type firstBlockingSynthesizer struct {
+	mu      sync.Mutex
+	calls   int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *firstBlockingSynthesizer) Synthesize(ctx context.Context, _ SynthesisRequest) (string, error) {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.mu.Unlock()
+	if call != 1 {
+		return "synthesis complete", nil
+	}
+	close(s.started)
+	select {
+	case <-s.release:
+		return "synthesis complete", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestDistinctEventFailuresQueueAndDrainInOrder(t *testing.T) {
+	synthesizer := &firstBlockingSynthesizer{started: make(chan struct{}), release: make(chan struct{})}
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(synthesizer.release) }) })
+	fixture := newEventServiceFixture(t, nil)
+	fixture.service.synthesizer = synthesizer
+	base := fixture.clock.Now()
+	routine := fixture.createEnabled(t, func(spec *store.RoutineSpec) {
+		spec.Steps = []store.RoutineStepSpec{{StepID: "summarize", Kind: store.RoutineStepEngineSynthesize, Template: "summarize the CI failure"}}
+		spec.SpendPolicy.MaxEngineSteps = 1
+	})
+	ctx := context.Background()
+	if err := fixture.service.executeEventPoll(ctx, routine.RoutineID); err != nil {
+		t.Fatal(err)
+	}
+
+	fixture.github.addRun(failureRun(501, 1, base.Add(time.Minute)))
+	fixture.advance(31)
+	if err := fixture.service.executeEventPoll(ctx, routine.RoutineID); err != nil {
+		t.Fatal(err)
+	}
+	occurrences := fixture.occurrences(t, routine.RoutineID)
+	if len(occurrences) != 1 {
+		t.Fatalf("first event produced %d occurrences", len(occurrences))
+	}
+	if _, admitted, err := fixture.service.AdmitOccurrence(ctx, occurrences[0].OccurrenceID); err != nil || !admitted {
+		t.Fatalf("first occurrence did not admit admitted=%v err=%v", admitted, err)
+	}
+	select {
+	case <-synthesizer.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first event run never entered synthesis")
+	}
+
+	fixture.github.addRun(failureRun(502, 1, base.Add(2*time.Minute)))
+	fixture.github.addRun(failureRun(503, 1, base.Add(3*time.Minute)))
+	fixture.advance(31)
+	if err := fixture.service.executeEventPoll(ctx, routine.RoutineID); err != nil {
+		t.Fatal(err)
+	}
+
+	occurrences = fixture.occurrences(t, routine.RoutineID)
+	if len(occurrences) != 3 {
+		t.Fatalf("three distinct events produced %d durable occurrences while one run was active", len(occurrences))
+	}
+	byKey := map[string]store.RoutineOccurrence{}
+	for _, occurrence := range occurrences {
+		byKey[occurrence.EventKey] = occurrence
+		if occurrence.CoalescedCount != 0 {
+			t.Fatalf("distinct event occurrences were coalesced %+v", occurrence)
+		}
+	}
+	for _, id := range []int64{501, 502, 503} {
+		key := "github.ci.failure:octo/repo:" + strconv.FormatInt(id, 10) + ":1"
+		occurrence, ok := byKey[key]
+		if !ok {
+			t.Fatalf("distinct event %s has no durable occurrence", key)
+		}
+		if !strings.Contains(occurrence.EventJSON, `"run_id":`+strconv.FormatInt(id, 10)) {
+			t.Fatalf("occurrence %s lost its own event JSON %q", key, occurrence.EventJSON)
+		}
+	}
+	screenings, err := fixture.store.ListEventScreenings(ctx, routine.RoutineID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	screeningByKey := map[string]store.RoutineEventScreening{}
+	for _, screening := range screenings {
+		screeningByKey[screening.EventKey] = screening
+	}
+	for key, occurrence := range byKey {
+		if screeningByKey[key].OccurrenceID != occurrence.OccurrenceID {
+			t.Fatalf("screening for %s points at %q instead of its own occurrence %q", key, screeningByKey[key].OccurrenceID, occurrence.OccurrenceID)
+		}
+	}
+
+	release.Do(func() { close(synthesizer.release) })
+	fixture.service.Wait()
+	occurrences = fixture.occurrences(t, routine.RoutineID)
+	byKey = map[string]store.RoutineOccurrence{}
+	for _, occurrence := range occurrences {
+		byKey[occurrence.EventKey] = occurrence
+	}
+	first := byKey["github.ci.failure:octo/repo:501:1"]
+	second := byKey["github.ci.failure:octo/repo:502:1"]
+	third := byKey["github.ci.failure:octo/repo:503:1"]
+	if first.RunID == 0 || second.RunID == 0 || third.RunID == 0 {
+		t.Fatalf("queued distinct events did not all admit: %+v", occurrences)
+	}
+	if !(first.RunID < second.RunID && second.RunID < third.RunID) {
+		t.Fatalf("distinct events drained out of order: first=%d second=%d third=%d", first.RunID, second.RunID, third.RunID)
+	}
+	for _, occurrence := range []store.RoutineOccurrence{first, second, third} {
+		detail, err := fixture.store.InspectRoutineRun(ctx, occurrence.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if detail.Run.State != store.RoutineRunCompleted {
+			t.Fatalf("event %s did not drain to completion: %s (%s)", occurrence.EventKey, detail.Run.State, detail.Run.ErrorText)
+		}
 	}
 }
 
@@ -523,6 +789,122 @@ func TestEventLatePollResultDiscardedAcrossRulePause(t *testing.T) {
 	}
 	if len(screenings) != 0 {
 		t.Fatalf("late poll recorded %d screenings", len(screenings))
+	}
+}
+
+func TestEventConnectionPauseDuringInFlightAuthFailureDoesNotRulePause(t *testing.T) {
+	fixture := newEventServiceFixture(t, nil)
+	base := fixture.clock.Now()
+	fixture.github.addRun(successRun(400, base.Add(-time.Minute)))
+	routine := fixture.createEnabled(t, nil)
+	fixture.tick(t)
+	fixture.advance(31)
+
+	fixture.github.mu.Lock()
+	fixture.github.blockCh = make(chan struct{})
+	fixture.github.arrived = make(chan struct{}, 4)
+	block := fixture.github.blockCh
+	fixture.github.mu.Unlock()
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(block) }) })
+	fixture.github.injectFaults(loopbackFault{Status: 401, Headers: map[string]string{}})
+
+	if !fixture.service.StartEventPoll(routine.RoutineID) {
+		t.Fatal("poll did not start")
+	}
+	select {
+	case <-fixture.github.arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("poll never reached the provider fixture")
+	}
+	if _, err := fixture.store.PauseConnection(context.Background(), fixture.conn.ConnectionID, fixture.clock.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	release.Do(func() { close(block) })
+	fixture.service.Wait()
+
+	updated, _, err := fixture.store.InspectRoutine(context.Background(), "work", routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.State != store.RoutineEnabled {
+		t.Fatalf("connection pause during an in-flight auth failure changed the rule lifecycle to %s", updated.State)
+	}
+	cursor, err := fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cursor.BaselineEstablished || cursor.Cursor != "400" {
+		t.Fatalf("late auth failure did not retain the pre-poll cursor %+v", cursor)
+	}
+	if cursor.RecoveryClass != "" || cursor.RecoveryAttempts != 0 {
+		t.Fatalf("discarded auth failure persisted recovery evidence %+v", cursor)
+	}
+}
+
+func TestEventRuleResumeDuringInFlightTransportExhaustionDoesNotRulePause(t *testing.T) {
+	fixture := newEventServiceFixture(t, nil)
+	routine := fixture.createEnabled(t, nil)
+	fixture.tick(t)
+
+	fixture.github.mu.Lock()
+	fixture.github.hook = func() *loopbackFault {
+		return &loopbackFault{Status: 500, Headers: map[string]string{}}
+	}
+	fixture.github.mu.Unlock()
+	for attempt := 0; attempt < int(eventMaxRecoveryTries); attempt++ {
+		fixture.advance(400)
+		fixture.tick(t)
+	}
+	cursor, err := fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.RecoveryClass != store.RoutineRecoveryTransport || cursor.RecoveryAttempts != eventMaxRecoveryTries {
+		t.Fatalf("test setup did not reach the final bounded transport attempt %+v", cursor)
+	}
+
+	fixture.github.mu.Lock()
+	fixture.github.blockCh = make(chan struct{})
+	fixture.github.arrived = make(chan struct{}, 4)
+	block := fixture.github.blockCh
+	fixture.github.mu.Unlock()
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(block) }) })
+	fixture.advance(400)
+	if !fixture.service.StartEventPoll(routine.RoutineID) {
+		t.Fatal("exhausting poll did not start")
+	}
+	select {
+	case <-fixture.github.arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("exhausting poll never reached the provider fixture")
+	}
+	if _, err = fixture.store.PauseRoutine(context.Background(), "work", routine.RoutineID, 1, fixture.clock.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fixture.store.ResumeRoutine(context.Background(), "work", routine.RoutineID, 1, 0, fixture.clock.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	release.Do(func() { close(block) })
+	fixture.service.Wait()
+
+	updated, _, err := fixture.store.InspectRoutine(context.Background(), "work", routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.State != store.RoutineEnabled {
+		t.Fatalf("late transport exhaustion re-paused the resumed routine: %s", updated.State)
+	}
+	cursor, err = fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.BaselineEstablished || cursor.Cursor != "" || cursor.ScanFloor != 0 {
+		t.Fatalf("late transport exhaustion disturbed the fresh resumed baseline %+v", cursor)
+	}
+	if cursor.RecoveryClass != "" || cursor.RecoveryAttempts != 0 {
+		t.Fatalf("discarded transport exhaustion persisted recovery evidence %+v", cursor)
 	}
 }
 
@@ -957,6 +1339,9 @@ func TestEventPollTransportExhaustionPausesFailClosed(t *testing.T) {
 	cursor, err := fixture.store.InspectEventCursor(context.Background(), routine.RoutineID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cursor.RecoveryClass != store.RoutineRecoveryTransport {
+		t.Fatalf("transport exhaustion persisted wrong recovery class %+v", cursor)
 	}
 	if !strings.Contains(cursor.RecoveryReason, "exhausted") {
 		t.Fatalf("exhaustion reason missing %+v", cursor)
