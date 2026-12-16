@@ -3,7 +3,7 @@
 ## Scope and baseline
 
 Issue [#433](https://github.com/douglasjarquin/sum/issues/433) closes the Milestone C acceptance boundaries for the optional Sum application: shared connections and the typed gateway (Slice C1), durable routines with IANA time schedules and journaled orchestration (Slice C2), and the qualified GitHub CI-failure event source with cursor, screening, and typed-recovery semantics (Slice C3).
-Slice C1 merged as `7347ac24f6a356f6666748a25d9fc6a27d71f697`; Slice C2 was reviewed at `6a5cbdf6c69ea238e8f1bded0c2ed509775e42ed`, which is also the Slice C3 merge base.
+Slice C1 merged as `7347ac24f6a356f6666748a25d9fc6a27d71f697`; Slice C2 was reviewed at `6a5cbdf6c69ea238e8f1bded0c2ed509775e42ed` and merged into `main` as `b74c6c100ac64167a4a48ee61e84afd08a85421a`, which is the Slice C3 merge base.
 The final Slice C3 candidate identity is recorded in the implementation report.
 The evidence below uses disposable Git checkouts, loopback `httptest.Server` provider fixtures, a real local pinned `sum-judge` release artifact against a loopback TypeSafe fixture, mutable-clock scheduler fixtures, and in-process fakes.
 It does not use live authenticated Google, Notion, GitHub, TypeSafe, or paid AI-provider accounts, and no test performs any network access outside process-local loopback listeners.
@@ -78,7 +78,7 @@ cd apps/sum && go_bin=$(MISE_ENABLE_TOOLS=go mise which go) && env -u GOROOT PAT
 MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 mise run test
 MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 mise run lint
 cargo-free app:build, app:check, and test with every PATH directory containing cargo removed
-go_bin=$(MISE_ENABLE_TOOLS=go mise which go); env -u GOROOT PATH="$(dirname "$go_bin"):$PATH" MISE_DATA_DIR=$HOME/.local/share/mise MISE_CACHE_DIR=$HOME/Library/Caches/mise MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 .agents/skills/verify/scripts/sum-verify run --base 6a5cbdf6c69ea238e8f1bded0c2ed509775e42ed
+go_bin=$(MISE_ENABLE_TOOLS=go mise which go); env -u GOROOT PATH="$(dirname "$go_bin"):$PATH" MISE_DATA_DIR=$HOME/.local/share/mise MISE_CACHE_DIR=$HOME/Library/Caches/mise MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 .agents/skills/verify/scripts/sum-verify run --base b74c6c100ac64167a4a48ee61e84afd08a85421a
 go_bin=$(MISE_ENABLE_TOOLS=go mise which go); env -u GOROOT PATH="$(dirname "$go_bin"):$PATH" MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 .agents/skills/verify/scripts/sum-verify audit
 ```
 
