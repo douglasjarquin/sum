@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -95,13 +96,13 @@ func syncSkillDirectory(root *os.Root, relative string) error {
 	return directory.Sync()
 }
 
-func restoreSkillFile(source store.SkillSource, content []byte, mode os.FileMode) error {
+func restoreSkillFile(source store.SkillSource, original, replacement []byte, mode os.FileMode) error {
 	root, err := os.OpenRoot(source.Root)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	temp, err := writeSkillTemporary(root, source.RelativePath, string(content), mode)
+	temp, err := writeSkillTemporary(root, source.RelativePath, string(original), mode)
 	if err != nil {
 		return err
 	}
@@ -111,11 +112,21 @@ func restoreSkillFile(source store.SkillSource, content []byte, mode os.FileMode
 			_ = root.Remove(temp)
 		}
 	}()
-	if err = root.Rename(temp, source.RelativePath); err != nil {
-		return fmt.Errorf("restore skill source: %w", err)
+	live, _, err := readSkillFile(root, source.RelativePath)
+	if err != nil {
+		return fmt.Errorf("read skill source before restore: %w", err)
 	}
-	removeTemp = false
-	return syncSkillDirectory(root, source.RelativePath)
+	if bytes.Equal(live, replacement) {
+		if err = root.Rename(temp, source.RelativePath); err != nil {
+			return fmt.Errorf("restore skill source: %w", err)
+		}
+		removeTemp = false
+		return syncSkillDirectory(root, source.RelativePath)
+	}
+	if bytes.Equal(live, original) {
+		return nil
+	}
+	return &store.ContentConflictError{Resource: "skill source rollback", ExpectedVersion: hashSkillContent(replacement), CurrentVersion: hashSkillContent(live)}
 }
 
 // writeSkillAtomically replaces the configured skill inside its registered
@@ -163,7 +174,7 @@ func writeSkillAtomically(source store.SkillSource, content, expectedVersion str
 	}
 	removeTemp = false
 	restore := func() error {
-		return restoreSkillFile(source, original, mode)
+		return restoreSkillFile(source, original, []byte(content), mode)
 	}
 	restoreOnError := func(err error) (store.SkillWriteResult, error) {
 		if restoreErr := restore(); restoreErr != nil {
