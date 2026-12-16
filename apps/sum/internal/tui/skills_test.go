@@ -28,7 +28,7 @@ func TestApprovedTerminalInspectsConfiguredSkill(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.Serve() }()
 	defer func() { h.Close(); <-done }()
-	data, err := json.Marshal(map[string]string{"name": "review", "root": root, "path": "SKILL.md"})
+	data, err := json.Marshal(map[string]string{"name": "review", "root": root, "path": "SKILL.md", "scope": "space"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestApprovedTerminalInspectsConfiguredSkill(t *testing.T) {
 	invoke(fmt.Sprintf("/project-add %s", project))
 	invoke(fmt.Sprintf("/skill-add %s", data))
 	invoke("/skills")
-	if len(m.skills) != 1 || m.skills[0].Name != "review" {
+	if len(m.skills) != 1 || m.skills[0].Name != "review" || m.skills[0].Scope != "space" {
 		t.Fatalf("sources: %+v", m.skills)
 	}
 	invoke("/skill-read review")

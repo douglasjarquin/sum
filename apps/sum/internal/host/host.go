@@ -217,6 +217,33 @@ func openWithClock(dir string, clock func() time.Time) (*Host, error) {
 	return host, nil
 }
 
+func defaultMemoryScope(scope string) string {
+	if scope == "" {
+		return "space"
+	}
+	return scope
+}
+
+func emptyProtocolResponse(engineConfigured bool) protocol.Response {
+	return protocol.Response{
+		Version:           protocol.Version,
+		EngineConfigured:  engineConfigured,
+		Memories:          []store.Memory{},
+		ServedSources:     []store.ServedSource{},
+		Views:             []store.View{},
+		Results:           []store.Result{},
+		Spaces:            []string{},
+		SkillSources:      []store.SkillSource{},
+		Projects:          []store.Project{},
+		Connections:       []store.Connection{},
+		ConnectionGrants:  []store.ConnectionGrant{},
+		ProviderQuestions: []store.ProviderQuestion{},
+		RoutinePreview:    []store.RoutineFirePreview{},
+		RoutineViews:      []store.RoutineView{},
+		PausedRoutines:    []store.Routine{},
+	}
+}
+
 func (h *Host) Serve() error {
 	h.startRoutineService()
 	for {
@@ -262,12 +289,12 @@ func (h *Host) Serve() error {
 
 func (h *Host) serveClient(conn net.Conn) {
 	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	scanner.Buffer(make([]byte, 4096), 8*1024*1024)
 	out := json.NewEncoder(conn)
 	for scanner.Scan() {
 		stop := false
 		var req protocol.Request
-		response := protocol.Response{Version: protocol.Version, EngineConfigured: h.getBackend() != nil}
+		response := emptyProtocolResponse(h.getBackend() != nil)
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
 			response.Error = "invalid request"
 		} else if req.Version != protocol.Version {
@@ -308,7 +335,7 @@ func (h *Host) serveClient(conn net.Conn) {
 				}
 			case "save-skill-source":
 				h.scopeMu.Lock()
-				_, err := h.store.SaveSkillSource(context.Background(), req.Space, req.RequestID, req.Name, req.Root, req.RelativePath, req.TargetRevision)
+				_, err := h.store.SaveScopedSkillSource(context.Background(), req.Space, req.RequestID, req.Name, req.Root, req.RelativePath, req.Scope, req.TargetRevision)
 				if err != nil {
 					response.Error = err.Error()
 				}
@@ -320,6 +347,32 @@ func (h *Host) serveClient(conn net.Conn) {
 				} else {
 					response.SkillSources = sources
 				}
+			case "list-skill-sources":
+				sources, err := h.store.SkillSourcesForProject(context.Background(), req.Space, req.ProjectRoot)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.SkillSources = sources
+				}
+			case "edit-skill":
+				h.scopeMu.Lock()
+				expected := req.ExpectedRevision
+				if expected == 0 {
+					expected = req.TargetRevision
+				}
+				expectedVersion := req.ExpectedVersion
+				if expectedVersion == "" {
+					expectedVersion = req.ContentVersion
+				}
+				source, err := h.store.EditSkillSource(context.Background(), req.Space, req.RequestID, req.Name, req.Root, req.Text, expectedVersion, expected, "local-user", "host-command", time.Now().UnixMilli(), func(current store.SkillSource) (string, error) {
+					return writeSkillAtomically(current, req.Text, expectedVersion)
+				})
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.SkillSources = []store.SkillSource{source}
+				}
+				h.scopeMu.Unlock()
 			case "read-skill":
 				h.scopeMu.RLock()
 				sources, err := h.store.SkillSources(context.Background(), req.Space)
@@ -362,6 +415,38 @@ func (h *Host) serveClient(conn net.Conn) {
 					response.AttemptID = id
 					h.wakeWorker()
 				}
+			case "list-memory-sources":
+				memories, err := h.store.MemorySources(context.Background(), req.Space, req.ProjectRoot)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Memories = memories
+				}
+			case "inspect-memory":
+				memory, err := h.store.InspectMemory(context.Background(), req.Space, req.Name, defaultMemoryScope(req.Scope), req.ProjectRoot)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Memory = &memory
+				}
+			case "edit-memory":
+				expected := req.ExpectedRevision
+				if expected == 0 {
+					expected = req.TargetRevision
+				}
+				memory, err := h.store.EditMemory(context.Background(), req.Space, req.RequestID, req.Name, req.Text, defaultMemoryScope(req.Scope), req.ProjectRoot, expected, "local-user", "host-command", time.Now().UnixMilli())
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Memory = &memory
+				}
+			case "inspect-served-sources":
+				sources, err := h.store.ServedSources(context.Background(), req.Space, req.AttemptID, req.TaskID, req.WorkIntentID)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.ServedSources = sources
+				}
 			case "propose-memory":
 				decision, err := h.store.ProposeMemory(context.Background(), req.Space, req.RequestID, req.Name, req.Text, req.TargetRevision)
 				if err != nil {
@@ -380,11 +465,29 @@ func (h *Host) serveClient(conn net.Conn) {
 					response.Error = err.Error()
 				}
 			case "add-result":
-				result, err := h.store.AddResult(context.Background(), req.Space, req.RequestID, req.Kind, req.Text, req.Origin, req.ArtifactHost, req.ArtifactPath)
+				var result store.Result
+				var err error
+				if req.ResultInput != nil {
+					result, err = h.store.AddRichResult(context.Background(), req.Space, req.RequestID, *req.ResultInput)
+				} else {
+					result, err = h.store.AddResult(context.Background(), req.Space, req.RequestID, req.Kind, req.Text, req.Origin, req.ArtifactHost, req.ArtifactPath)
+				}
 				if err != nil {
 					response.Error = err.Error()
 				} else {
 					response.Result = &result
+				}
+			case "inspect-result", "export-result":
+				inspection, err := h.inspectResult(context.Background(), req.Space, req.ResultID)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Result = &inspection.Result
+					response.ResultInspection = &inspection
+					if req.Command == "export-result" {
+						exported := exportResult(inspection)
+						response.ResultExport = &exported
+					}
 				}
 			case "save-view":
 				view, err := h.store.SaveView(context.Background(), req.Space, req.RequestID, req.Name, req.Kind, req.TargetRevision)
@@ -392,6 +495,43 @@ func (h *Host) serveClient(conn net.Conn) {
 					response.Error = err.Error()
 				} else {
 					response.View = &view
+				}
+			case "list-views":
+				views, err := h.store.ListViews(context.Background(), req.Space)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Views = views
+				}
+			case "inspect-view":
+				view, err := h.store.InspectView(context.Background(), req.Space, req.Name)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.View = &view
+				}
+			case "save-custom-view":
+				expected := req.ExpectedRevision
+				if expected == 0 {
+					expected = req.TargetRevision
+				}
+				view, err := h.store.SaveCustomView(context.Background(), req.Space, req.RequestID, req.Name, req.ViewSpec, expected, "local-user", time.Now().UnixMilli())
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.View = &view
+				}
+			case "invoke-view-action":
+				actionResponse := h.invokeViewAction(context.Background(), req)
+				actionResponse.EngineConfigured = response.EngineConfigured
+				response = actionResponse
+			case "evaluate-view", "query-view":
+				evaluation, err := h.store.EvaluateView(context.Background(), req.Space, req.Name, time.Now().UnixMilli())
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.ViewEvaluation = &evaluation
+					response.View = &evaluation.View
 				}
 			case "open-view":
 				view, results, err := h.store.OpenView(context.Background(), req.Space, req.Name)

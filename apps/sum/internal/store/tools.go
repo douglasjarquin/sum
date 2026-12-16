@@ -53,7 +53,7 @@ func (s *Store) LookupMemoryTool(ctx context.Context, space string, attemptID in
 		return receipt, ErrStale
 	}
 	var memory Memory
-	err = tx.QueryRowContext(ctx, `SELECT name,content,revision FROM memory WHERE space_id=? AND name=?`, spaceID, name).Scan(&memory.Name, &memory.Content, &memory.Revision)
+	err = tx.QueryRowContext(ctx, `SELECT `+memoryColumns+` FROM memory WHERE space_id=? AND memory.name=? AND memory.scope='space' AND memory.project_root=''`, spaceID, name).Scan(&memory.Name, &memory.Content, &memory.Revision, &memory.Scope, &memory.ProjectRoot, &memory.Location, &memory.ContentHash, &memory.UpdatedBy, &memory.Origin, &memory.UpdatedAt, &memory.LastRequestID)
 	var outcome []byte
 	if errors.Is(err, sql.ErrNoRows) {
 		outcome = []byte(`{"found":false}`)

@@ -192,6 +192,8 @@ func (h *Host) handleTool(ctx context.Context, attempt engine.Attempt, event eng
 		return receipt.Outcome, nil
 	case "list_routine_connections", "save_routine_draft", "preview_routine", "inspect_routine", "enable_routine", "resume_routine", "pause_routine":
 		return h.handleRoutineTool(ctx, attempt, event)
+	case "list_views", "save_custom_view", "inspect_view":
+		return h.handleViewTool(ctx, attempt, event)
 	default:
 		return h.refuseTool(ctx, attempt, event)
 	}

@@ -53,9 +53,9 @@ type WorkTask struct {
 	Blocked          bool           `json:"blocked"`
 	Group            string         `json:"group"`
 	Writer           *WorkWriter    `json:"writer,omitempty"`
-	Intents          []WorkIntent   `json:"intents,omitempty"`
-	Reports          []WorkReport   `json:"reports,omitempty"`
-	Decisions        []WorkDecision `json:"decisions,omitempty"`
+	Intents          []WorkIntent   `json:"intents"`
+	Reports          []WorkReport   `json:"reports"`
+	Decisions        []WorkDecision `json:"decisions"`
 	Selection        *Selection     `json:"selection,omitempty"`
 	Revision         int64          `json:"revision"`
 }

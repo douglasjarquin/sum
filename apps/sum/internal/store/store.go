@@ -97,7 +97,7 @@ func migrate(db *sql.DB, schema string) error {
 		tx.Rollback()
 		return err
 	}
-	if version > 8 {
+	if version > 9 {
 		tx.Rollback()
 		return fmt.Errorf("unsupported database version %d", version)
 	}
@@ -174,6 +174,13 @@ func migrate(db *sql.DB, schema string) error {
 			return err
 		}
 		version = 8
+	}
+	if version == 8 {
+		if err = migrateDomainV8ToV9(context.Background(), tx); err != nil {
+			tx.Rollback()
+			return err
+		}
+		version = 9
 	}
 	if err = ensureIntentBinding(tx); err != nil {
 		tx.Rollback()
@@ -316,15 +323,15 @@ func (s *Store) snapshot(ctx context.Context, space string, afterWatermark func(
 	if err = rows.Close(); err != nil {
 		return snapshot, err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT memory.name,memory.content,memory.revision FROM memory JOIN spaces ON spaces.id=memory.space_id WHERE spaces.name=? ORDER BY memory.name`, space)
+	rows, err = tx.QueryContext(ctx, `SELECT `+memoryColumns+` FROM memory JOIN spaces ON spaces.id=memory.space_id WHERE spaces.name=? AND (memory.scope='space' OR EXISTS (SELECT 1 FROM projects WHERE projects.space_id=memory.space_id AND projects.root=memory.project_root)) ORDER BY memory.name,memory.scope,memory.project_root`, space)
 	if err != nil {
 		return snapshot, err
 	}
 	for rows.Next() {
-		var m Memory
-		if err = rows.Scan(&m.Name, &m.Content, &m.Revision); err != nil {
+		m, scanErr := scanMemory(rows)
+		if scanErr != nil {
 			rows.Close()
-			return snapshot, err
+			return snapshot, scanErr
 		}
 		snapshot.Memory = append(snapshot.Memory, m)
 	}

@@ -7,6 +7,31 @@ import (
 	"errors"
 )
 
+func (s *Store) InspectWorkIntent(ctx context.Context, space string, id, now int64) (WorkIntent, error) {
+	var intent WorkIntent
+	if id <= 0 {
+		return intent, errors.New("worker intent ID is required")
+	}
+	var taskID int64
+	err := s.db.QueryRowContext(ctx, `SELECT work_intents.task_id FROM work_intents JOIN work_tasks ON work_tasks.id=work_intents.task_id JOIN spaces ON spaces.id=work_tasks.space_id WHERE work_intents.id=? AND spaces.name=?`, id, space).Scan(&taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return intent, errors.New("worker intent not found")
+	}
+	if err != nil {
+		return intent, err
+	}
+	task, err := s.InspectTask(ctx, space, taskID, now)
+	if err != nil {
+		return intent, err
+	}
+	for _, item := range task.Intents {
+		if item.ID == id {
+			return item, nil
+		}
+	}
+	return intent, errors.New("worker intent not found")
+}
+
 func (s *Store) InspectTask(ctx context.Context, space string, id, now int64) (WorkTask, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -24,7 +49,7 @@ func (s *Store) InspectTask(ctx context.Context, space string, id, now int64) (W
 }
 
 func (s *Store) Board(ctx context.Context, space string, now int64) (Board, error) {
-	var board Board
+	board := Board{Waiting: []WorkTask{}, Backlog: []WorkTask{}, Queued: []WorkTask{}, Working: []WorkTask{}, Done: []WorkTask{}, History: []WorkTask{}}
 	if !validSpace(space) {
 		return board, errors.New("space is required")
 	}
@@ -79,7 +104,7 @@ func (s *Store) Board(ctx context.Context, space string, now int64) (Board, erro
 }
 
 func readTask(ctx context.Context, tx *sql.Tx, space string, id, now int64) (WorkTask, error) {
-	var task WorkTask
+	task := WorkTask{Intents: []WorkIntent{}, Reports: []WorkReport{}, Decisions: []WorkDecision{}}
 	var since, started, closed sql.NullInt64
 	err := tx.QueryRowContext(ctx, `SELECT work_tasks.id,title,lifecycle,activity,start_policy,backlog_since,started_at,closed_at,closure_authority,closure_evidence,factory_repo,factory_issue,revision FROM work_tasks JOIN spaces ON spaces.id=work_tasks.space_id WHERE work_tasks.id=? AND spaces.name=?`, id, space).Scan(&task.ID, &task.Title, &task.Lifecycle, &task.Activity, &task.StartPolicy, &since, &started, &closed, &task.ClosureAuthority, &task.ClosureEvidence, &task.FactoryRepo, &task.FactoryIssue, &task.Revision)
 	if errors.Is(err, sql.ErrNoRows) {

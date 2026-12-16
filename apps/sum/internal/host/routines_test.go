@@ -621,8 +621,8 @@ func TestRoutinePreviewIntervalDefaultsAnchorLikeCreate(t *testing.T) {
 }
 
 func TestRoutineProtocolVersionAndNonNilSlices(t *testing.T) {
-	if protocol.Version != 4 {
-		t.Fatalf("protocol version=%d want 4", protocol.Version)
+	if protocol.Version != 5 {
+		t.Fatalf("protocol version=%d want 5", protocol.Version)
 	}
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)

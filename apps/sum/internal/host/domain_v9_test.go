@@ -1,0 +1,395 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+	"golang.org/x/sys/unix"
+)
+
+func startDomainTestHost(t *testing.T) (*Host, string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "sum-host-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	h, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	t.Cleanup(func() { h.Close(); <-done })
+	return h, filepath.Join(dir, "host.sock")
+}
+
+func TestApprovedSkillEditIsAtomicIdempotentAndConflicted(t *testing.T) {
+	_, socket := startDomainTestHost(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "skills"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "skills", "review.md")
+	if err := os.WriteFile(path, []byte("first\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		response, err := protocol.Call(ctx, socket, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	if response := call(protocol.Request{Command: "save-project", Space: "work", RequestID: "project-1", Name: "repo", Root: root}); response.Error != "" {
+		t.Fatal(response.Error)
+	}
+	saved := call(protocol.Request{Command: "save-skill-source", Space: "work", RequestID: "skill-1", Name: "review", Root: root, RelativePath: "skills/review.md"})
+	if saved.Error != "" {
+		t.Fatal(saved.Error)
+	}
+	read := call(protocol.Request{Command: "read-skill", Space: "work", Name: "review"})
+	if read.Error != "" || read.Skill == nil {
+		t.Fatalf("read skill: %+v", read)
+	}
+	edit := protocol.Request{Command: "edit-skill", Space: "work", RequestID: "edit-1", Name: "review", Root: root, Text: "second\n", ExpectedVersion: read.Skill.Version, ExpectedRevision: 1}
+	edited := call(edit)
+	if edited.Error != "" || len(edited.SkillSources) != 1 || edited.SkillSources[0].Revision != 2 || edited.SkillSources[0].UpdatedBy != "local-user" {
+		t.Fatalf("edit skill: %+v", edited)
+	}
+	retry := call(edit)
+	if retry.Error != "" || len(retry.SkillSources) != 1 || retry.SkillSources[0].Revision != 2 {
+		t.Fatalf("edit skill retry: %+v", retry)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "second\n" {
+		t.Fatalf("skill file was not atomically replaced: %q %v", data, err)
+	}
+	if info, statErr := os.Stat(path); statErr != nil || info.Mode().Perm() != 0640 {
+		t.Fatalf("skill edit did not preserve file mode: %v %v", info, statErr)
+	}
+	_, staleRevisionErr := protocol.Call(ctx, socket, protocol.Request{Command: "edit-skill", Space: "work", RequestID: "edit-2", Name: "review", Root: root, Text: "third\n", ContentVersion: edited.SkillSources[0].ContentHash, ExpectedRevision: 1})
+	if staleRevisionErr == nil || !strings.Contains(staleRevisionErr.Error(), "expected 1, current 2") {
+		t.Fatalf("stale store revision was not rejected: %v", staleRevisionErr)
+	}
+	if err = os.WriteFile(path, []byte("external\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, staleContentErr := protocol.Call(ctx, socket, protocol.Request{Command: "edit-skill", Space: "work", RequestID: "edit-3", Name: "review", Root: root, Text: "third\n", ContentVersion: edited.SkillSources[0].ContentHash, ExpectedRevision: 2})
+	if staleContentErr == nil {
+		t.Fatal("external on-disk edit was overwritten")
+	}
+	data, _ = os.ReadFile(path)
+	if string(data) != "external\n" {
+		t.Fatalf("external edit was overwritten despite conflict: %q", data)
+	}
+	_, directContentErr := writeSkillAtomically(store.SkillSource{Root: root, RelativePath: "skills/review.md"}, "third\n", edited.SkillSources[0].ContentHash)
+	var contentConflict *store.ContentConflictError
+	if !errors.As(directContentErr, &contentConflict) || contentConflict.ExpectedVersion != edited.SkillSources[0].ContentHash || contentConflict.CurrentVersion == edited.SkillSources[0].ContentHash {
+		t.Fatalf("content conflict was not typed with expected/current versions: %v %#v", directContentErr, contentConflict)
+	}
+}
+
+func TestApprovedNativeWorkerServedSourcesAreRecorded(t *testing.T) {
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	scripted := &scriptedLauncher{t: t, dir: dir, listOK: true}
+	h.SetLauncher(scripted)
+	socket := filepath.Join(dir, "host.sock")
+	ctx := context.Background()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "SKILL.md"), []byte("native skill"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		response, err := protocol.Call(ctx, socket, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.Error != "" {
+			t.Fatal(response.Error)
+		}
+		return response
+	}
+	call(protocol.Request{Command: "save-project", Space: "work", RequestID: "project-native", Name: "repo", Root: root})
+	memory := call(protocol.Request{Command: "edit-memory", Space: "work", RequestID: "memory-native", Name: "notes", Text: "native memory", Scope: "space"})
+	if memory.Memory == nil || memory.Memory.Revision != 1 {
+		t.Fatalf("memory setup: %+v", memory)
+	}
+	call(protocol.Request{Command: "save-skill-source", Space: "work", RequestID: "skill-native", Name: "review", Root: root, RelativePath: "SKILL.md"})
+	created := call(protocol.Request{Command: "create-task", Space: "work", RequestID: "task-native", Text: "Native worker", Policy: "on-request"})
+	started := call(protocol.Request{Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	launched := call(protocol.Request{Command: "launch-worker", Space: "work", TaskID: started.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
+	if len(launched.Task.Intents) == 0 {
+		t.Fatalf("launched task lacks worker intent: %+v", launched.Task)
+	}
+	served := call(protocol.Request{Command: "inspect-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: launched.Task.Intents[0].ID})
+	if len(served.ServedSources) != 2 {
+		t.Fatalf("native worker served sources: %+v", served.ServedSources)
+	}
+	byType := map[string]store.ServedSource{}
+	for _, source := range served.ServedSources {
+		byType[source.SourceType] = source
+	}
+	if byType["memory"].Revision != 1 || byType["memory"].ContentHash == "" || byType["skill"].Revision != 1 || byType["skill"].ContentHash == "" || byType["skill"].Location != filepath.Join(root, "SKILL.md") {
+		t.Fatalf("native worker served revisions/provenance: %+v", served.ServedSources)
+	}
+
+}
+
+func TestApprovedWorkerServedSourceRevisionsAreImmutablePerIntent(t *testing.T) {
+	h, _ := startDomainTestHost(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "SKILL.md"), []byte("one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.SaveProject(ctx, "work", "project-1", "repo", root, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.EditMemory(ctx, "work", "memory-1", "notes", "one", "project", root, 0, "tester", "test", 1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.SaveSkillSource(ctx, "work", "skill-1", "review", root, "SKILL.md", 0); err != nil {
+		t.Fatal(err)
+	}
+	launch := func(requestID, title string) (int64, int64) {
+		t.Helper()
+		task, err := h.store.CreateTask(ctx, "work", requestID, title, "on-request", 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = h.store.StartTask(ctx, "work", task.ID, 1001); err != nil {
+			t.Fatal(err)
+		}
+		intent, err := h.store.BeginLaunch(ctx, "work", task.ID, store.LaunchSpec{Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = h.recordWorkerServedSources(ctx, "work", root, task.ID, intent.ID); err != nil {
+			t.Fatal(err)
+		}
+		return task.ID, intent.ID
+	}
+	firstTask, firstIntent := launch("task-first", "first")
+	if _, err := h.store.EditMemory(ctx, "work", "memory-2", "notes", "two", "project", root, 1, "tester", "test", 1002); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.EditSkillSource(ctx, "work", "skill-edit", "review", root, "two", hashSkillContent([]byte("one")), 1, "tester", "test", 1002, func(source store.SkillSource) (string, error) {
+		return writeSkillAtomically(source, "two", hashSkillContent([]byte("one")))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	secondTask, secondIntent := launch("task-second", "second")
+	first, err := h.store.ServedSources(ctx, "work", 0, firstTask, firstIntent)
+	if err != nil || len(first) != 2 {
+		t.Fatalf("first worker served sources: %+v %v", first, err)
+	}
+	second, err := h.store.ServedSources(ctx, "work", 0, secondTask, secondIntent)
+	if err != nil || len(second) != 2 {
+		t.Fatalf("second worker served sources: %+v %v", second, err)
+	}
+	byType := func(sources []store.ServedSource) map[string]store.ServedSource {
+		result := map[string]store.ServedSource{}
+		for _, source := range sources {
+			result[source.SourceType] = source
+		}
+		return result
+	}
+	firstByType, secondByType := byType(first), byType(second)
+	if firstByType["memory"].Revision != 1 || firstByType["skill"].Revision != 1 || secondByType["memory"].Revision != 2 || secondByType["skill"].Revision != 2 {
+		t.Fatalf("worker served revisions are not immutable per intent: first=%+v second=%+v", first, second)
+	}
+	if firstByType["memory"].ContentHash == secondByType["memory"].ContentHash || firstByType["skill"].ContentHash == secondByType["skill"].ContentHash {
+		t.Fatalf("worker served hashes did not capture the edited content: first=%+v second=%+v", first, second)
+	}
+}
+
+func TestApprovedRichResultInspectionAndDeterministicExport(t *testing.T) {
+	h, socket := startDomainTestHost(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	artifact := filepath.Join(root, "report.diff")
+	if err := os.WriteFile(artifact, []byte("diff --git a/x b/x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		response, err := protocol.Call(ctx, socket, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	if response := call(protocol.Request{Command: "save-project", Space: "work", RequestID: "project-1", Name: "repo", Root: root}); response.Error != "" {
+		t.Fatal(response.Error)
+	}
+	createdTask := call(protocol.Request{Command: "create-task", Space: "work", RequestID: "task-1", Text: "Evidence", Policy: "on-request"})
+	if createdTask.Error != "" || createdTask.Task == nil {
+		t.Fatalf("create task: %+v", createdTask)
+	}
+	if _, err := h.store.StartTask(ctx, "work", createdTask.Task.ID, 1000); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := h.store.BeginLaunch(ctx, "work", createdTask.Task.ID, store.LaunchSpec{Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := &store.ResultInput{Kind: "diff", Content: "inline diff", Origin: "worker:1", EvidenceClass: "checked_evidence", TaskID: createdTask.Task.ID, WorkIntentID: intent.ID, ArtifactHost: "local", ArtifactPath: artifact, Checks: []store.ResultCheck{{Name: "go test", Command: "go test ./...", Status: "pass", Summary: "ok"}}, SourceRefs: []store.SourceRef{{Path: "x.go", Line: 2, Commit: "abc"}}, ProducedBy: "worker", ProducedAt: 1000, CandidateSHA: "abc"}
+	added := call(protocol.Request{Command: "add-result", Space: "work", RequestID: "result-1", ResultInput: input})
+	if added.Error != "" || added.Result == nil {
+		t.Fatalf("add rich result: %+v", added)
+	}
+	inspected := call(protocol.Request{Command: "inspect-result", Space: "work", ResultID: added.Result.ID})
+	if inspected.Error != "" || inspected.ResultInspection == nil || inspected.ResultInspection.Task == nil || inspected.ResultInspection.ArtifactLocation != "host_local" || inspected.ResultInspection.ArtifactSizeBytes == 0 || inspected.ResultInspection.WorkIntent == nil || inspected.ResultInspection.WorkIntent.ID != intent.ID || !strings.Contains(inspected.ResultInspection.ArtifactPreview, "diff --git") {
+		t.Fatalf("inspect result: %+v", inspected)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err = os.WriteFile(outside, []byte("outside secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "artifact-link.txt")
+	if err = os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	linkInput := *input
+	linkInput.ArtifactPath = link
+	linked, err := h.store.AddRichResult(ctx, "work", "result-link", linkInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkInspection, err := h.inspectResult(ctx, "work", linked.ID)
+	if err != nil || !strings.Contains(linkInspection.ArtifactPreviewError, "outside authorized") || strings.Contains(linkInspection.ArtifactPreview, "outside secret") {
+		t.Fatalf("symlink artifact escape was previewed: %+v %v", linkInspection, err)
+	}
+	largePath := filepath.Join(root, "large.txt")
+	if err = os.WriteFile(largePath, []byte(strings.Repeat("x", artifactPreviewLimit+1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	largePreview, largeTruncated, largeSize, largeErr := previewLocalArtifact(largePath, []string{root})
+	if largeErr != nil || !largeTruncated || len(largePreview) != artifactPreviewLimit || largeSize != int64(artifactPreviewLimit+1) {
+		t.Fatalf("artifact preview was not bounded: len=%d truncated=%t size=%d err=%v", len(largePreview), largeTruncated, largeSize, largeErr)
+	}
+	fifoPath := filepath.Join(root, "artifact.fifo")
+	if err = unix.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, fifoErr := previewLocalArtifact(fifoPath, []string{root}); fifoErr == nil || !strings.Contains(fifoErr.Error(), "not a regular file") {
+		t.Fatalf("fifo artifact preview did not fail closed: %v", fifoErr)
+	}
+	exported := call(protocol.Request{Command: "export-result", Space: "work", ResultID: added.Result.ID})
+	if exported.Error != "" || exported.ResultExport == nil || !strings.Contains(exported.ResultExport.Text, "evidence_class: checked_evidence") || !strings.Contains(exported.ResultExport.Text, "artifact_location: host_local") || !strings.Contains(exported.ResultExport.Text, "command: go test ./...") || !strings.Contains(exported.ResultExport.Text, "worker_intent_state:") || !strings.Contains(exported.ResultExport.Text, "artifact_size_bytes:") {
+		t.Fatalf("export result: %+v", exported)
+	}
+	again := call(protocol.Request{Command: "export-result", Space: "work", ResultID: added.Result.ID})
+	if again.ResultExport == nil || exported.ResultExport.Text != again.ResultExport.Text {
+		t.Fatalf("export is not deterministic: %+v %+v", exported.ResultExport, again.ResultExport)
+	}
+	remoteInput := &store.ResultInput{Kind: "file", Content: "", Origin: "worker:1", ArtifactHost: "remote-example", ArtifactPath: "/remote/report.txt"}
+	remoteAdded := call(protocol.Request{Command: "add-result", Space: "work", RequestID: "result-2", ResultInput: remoteInput})
+	if remoteAdded.Error != "" {
+		t.Fatal(remoteAdded.Error)
+	}
+	remote := call(protocol.Request{Command: "inspect-result", Space: "work", ResultID: remoteAdded.Result.ID})
+	if remote.ResultInspection == nil || remote.ResultInspection.ArtifactLocation != "remote_host" || !strings.Contains(remote.ResultInspection.ArtifactPreviewError, "not opened as a local path") {
+		t.Fatalf("remote artifact boundary: %+v", remote.ResultInspection)
+	}
+	maxInput := &store.ResultInput{Kind: "text", Content: strings.Repeat("x", 1024*1024), Origin: "worker:1"}
+	maxAdded := call(protocol.Request{Command: "add-result", Space: "work", RequestID: "result-max", ResultInput: maxInput})
+	if maxAdded.Error != "" || maxAdded.Result == nil || len(maxAdded.Result.Content) != 1024*1024 {
+		t.Fatalf("protocol rejected a maximum-size bounded result: %+v", maxAdded)
+	}
+}
+
+func TestApprovedArtifactPreviewTruncatesBeforeIncompleteUTF8Rune(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "artifact.txt")
+	content := strings.Repeat("x", artifactPreviewLimit-1) + "😀"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	preview, truncated, size, err := previewLocalArtifact(path, []string{root})
+	if err != nil || !truncated || size != int64(len(content)) || len(preview) != artifactPreviewLimit-1 || !strings.HasSuffix(preview, "xxx") {
+		t.Fatalf("UTF-8 boundary preview len=%d truncated=%v size=%d err=%v", len(preview), truncated, size, err)
+	}
+}
+
+func TestApprovedDomainProtocolResponsesUseNonNilSlices(t *testing.T) {
+	_, socket := startDomainTestHost(t)
+	ctx := context.Background()
+	listed, err := protocol.Call(ctx, socket, protocol.Request{Command: "list-views", Space: "work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNonNilSlices := func(response protocol.Response) []byte {
+		t.Helper()
+		encoded, err := json.Marshal(response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, null := range []string{`"views":null`, `"memories":null`, `"served_sources":null`, `"results":null`, `"spaces":null`, `"skill_sources":null`, `"projects":null`, `"connections":null`, `"connection_grants":null`, `"provider_questions":null`, `"routine_preview":null`, `"routine_views":null`, `"paused_routines":null`} {
+			if strings.Contains(string(encoded), null) {
+				t.Fatalf("protocol response contains a null slice: %s in %s", null, encoded)
+			}
+		}
+		return encoded
+	}
+	encoded := assertNonNilSlices(listed)
+	if !strings.Contains(string(encoded), `"views":[]`) || !strings.Contains(string(encoded), `"memories":[]`) || !strings.Contains(string(encoded), `"routine_views":[]`) {
+		t.Fatalf("protocol response omits empty slice arrays: %s", encoded)
+	}
+	errored, callErr := protocol.Call(ctx, socket, protocol.Request{Command: "unknown-command", Space: "work"})
+	if callErr == nil {
+		t.Fatal("unknown command unexpectedly succeeded")
+	}
+	assertNonNilSlices(errored)
+}
+
+func TestApprovedCustomViewProtocolEvaluationAndAction(t *testing.T) {
+	_, socket := startDomainTestHost(t)
+	ctx := context.Background()
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		response, err := protocol.Call(ctx, socket, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	created := call(protocol.Request{Command: "create-task", Space: "work", RequestID: "task-1", Text: "On call", Policy: "on-request"})
+	if created.Error != "" || created.Task == nil {
+		t.Fatalf("create task: %+v", created)
+	}
+	spec := []byte(`{"name":"on-call","title":"On call","sections":[{"source":"tasks","filters":{"lifecycles":["open","active"]},"columns":["id","title","lifecycle"],"sort":"id","limit":10}],"actions":["queue_task"]}`)
+	saved := call(protocol.Request{Command: "save-custom-view", Space: "work", RequestID: "view-1", Name: "on-call", ViewSpec: spec})
+	if saved.Error != "" || saved.View == nil || saved.View.Revision != 1 || saved.View.CreatedBy != "local-user" {
+		t.Fatalf("save custom view: %+v", saved)
+	}
+	listed := call(protocol.Request{Command: "list-views", Space: "work"})
+	if listed.Error != "" || len(listed.Views) != 1 {
+		t.Fatalf("list views: %+v", listed)
+	}
+	evaluated := call(protocol.Request{Command: "evaluate-view", Space: "work", Name: "on-call"})
+	if evaluated.Error != "" || evaluated.ViewEvaluation == nil || len(evaluated.ViewEvaluation.Sections) != 1 || len(evaluated.ViewEvaluation.Sections[0].Rows) != 1 {
+		t.Fatalf("evaluate view: %+v", evaluated)
+	}
+	_, undeclaredErr := protocol.Call(ctx, socket, protocol.Request{Command: "invoke-view-action", Space: "work", Name: "on-call", Operation: "cancel_task", TaskID: created.Task.ID})
+	if undeclaredErr == nil || !strings.Contains(undeclaredErr.Error(), "does not declare") {
+		t.Fatalf("undeclared action was not rejected: %v", undeclaredErr)
+	}
+	invoked := call(protocol.Request{Command: "invoke-view-action", Space: "work", Name: "on-call", Operation: "queue_task", TaskID: created.Task.ID})
+	if invoked.Error != "" || invoked.Task == nil || invoked.Task.ID != created.Task.ID {
+		t.Fatalf("invoke declared action: %+v", invoked)
+	}
+}

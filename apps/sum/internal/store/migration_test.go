@@ -107,7 +107,7 @@ func requireEpochScopedProviderQuestionIndex(t *testing.T, db *sql.DB) {
 func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 8 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 9 {
 		t.Fatalf("migrated version=%d err=%v", version, err)
 	}
 	requireTableColumn(t, db, "action_intents", "grant_id")
@@ -207,7 +207,7 @@ func requireReopenClean(t *testing.T, path string) {
 	}
 }
 
-func TestFreshDatabaseMigratesCleanlyToVersionEight(t *testing.T) {
+func TestFreshDatabaseMigratesCleanlyToVersionNine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.sqlite")
 	s, err := Open(path)
 	if err != nil {

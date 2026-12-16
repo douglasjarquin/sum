@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
+	"time"
 )
 
 type Attempt struct {
@@ -14,6 +16,18 @@ type Attempt struct {
 	BackendRef      string `json:"backend_ref,omitempty"`
 	Outcome         string `json:"outcome,omitempty"`
 	Text            string `json:"text,omitempty"`
+}
+
+func (s *Store) InspectAttempt(ctx context.Context, id int64) (Attempt, error) {
+	var attempt Attempt
+	if id <= 0 {
+		return attempt, errors.New("attempt ID is required")
+	}
+	err := s.db.QueryRowContext(ctx, `SELECT attempts.id,attempts.message_id,COALESCE(continuations.parent_attempt_id,0),attempts.state,attempts.backend_ref,attempts.outcome,COALESCE((SELECT group_concat(text,'') FROM (SELECT text FROM assistant_chunks WHERE attempt_id=attempts.id ORDER BY ordinal)),'') FROM attempts LEFT JOIN continuations ON continuations.child_attempt_id=attempts.id WHERE attempts.id=?`, id).Scan(&attempt.ID, &attempt.MessageID, &attempt.ParentAttemptID, &attempt.State, &attempt.BackendRef, &attempt.Outcome, &attempt.Text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return attempt, errors.New("attempt not found")
+	}
+	return attempt, err
 }
 
 func (s *Store) BeginDispatch(ctx context.Context, id int64, backendRef string) error {
@@ -36,6 +50,59 @@ func (s *Store) BeginDispatch(ctx context.Context, id int64, backendRef string) 
 	}
 	if state != "pending" {
 		return ErrStale
+	}
+	servedAt := time.Now().UnixMilli()
+	memoryRows, err := tx.QueryContext(ctx, `SELECT `+memoryColumns+` FROM memory WHERE space_id=? AND (memory.scope='space' OR EXISTS (SELECT 1 FROM projects WHERE projects.space_id=memory.space_id AND projects.root=memory.project_root))`, spaceID)
+	if err != nil {
+		return err
+	}
+	for memoryRows.Next() {
+		item, scanErr := scanMemory(memoryRows)
+		if scanErr != nil {
+			memoryRows.Close()
+			return scanErr
+		}
+		if err = insertServedSource(ctx, tx, spaceID, id, 0, 0, ServedSource{SourceType: "memory", Name: item.Name, Scope: item.Scope, ProjectRoot: item.ProjectRoot, Location: item.Location, Revision: item.Revision, ContentHash: item.ContentHash, ServedAt: servedAt}); err != nil {
+			memoryRows.Close()
+			return err
+		}
+	}
+	if err = memoryRows.Err(); err != nil {
+		memoryRows.Close()
+		return err
+	}
+	if err = memoryRows.Close(); err != nil {
+		return err
+	}
+	skillRows, err := tx.QueryContext(ctx, `SELECT `+skillSourceColumns+` FROM skill_sources WHERE space_id=? AND EXISTS (SELECT 1 FROM projects WHERE projects.space_id=skill_sources.space_id AND projects.root=skill_sources.root)`, spaceID)
+	if err != nil {
+		return err
+	}
+	for skillRows.Next() {
+		item, scanErr := scanSkillSource(skillRows)
+		if scanErr != nil {
+			skillRows.Close()
+			return scanErr
+		}
+		contentHash, hashErr := hashSkillFile(item.Root, item.RelativePath)
+		if hashErr != nil {
+			continue
+		}
+		projectRoot := item.Root
+		if item.Scope == "space" {
+			projectRoot = ""
+		}
+		if err = insertServedSource(ctx, tx, spaceID, id, 0, 0, ServedSource{SourceType: "skill", Name: item.Name, Scope: item.Scope, ProjectRoot: projectRoot, Location: filepath.Join(item.Root, item.RelativePath), Revision: item.Revision, ContentHash: contentHash, ServedAt: servedAt}); err != nil {
+			skillRows.Close()
+			return err
+		}
+	}
+	if err = skillRows.Err(); err != nil {
+		skillRows.Close()
+		return err
+	}
+	if err = skillRows.Close(); err != nil {
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE attempts SET state='dispatching',backend_ref=? WHERE id=?`, backendRef, id); err != nil {
 		return err

@@ -25,7 +25,7 @@ func TestApprovedCancelDuringSessionAttachmentDoesNotStartPrompt(t *testing.T) {
 	}
 	marker := filepath.Join(root, "prompt-started")
 	script := filepath.Join(root, "sidecar.ts")
-	source := `import {createInterface} from 'node:readline'; import {writeFileSync} from 'node:fs'; createInterface({input:process.stdin}).on('line',()=>writeFileSync(` + strconv.Quote(marker) + `, 'started')); console.log(JSON.stringify({type:'ready',tools:['lookup_memory','propose_memory','list_routine_connections','save_routine_draft','preview_routine','inspect_routine','enable_routine','resume_routine','pause_routine'],sessionId:'session-1'}));`
+	source := `import {createInterface} from 'node:readline'; import {writeFileSync} from 'node:fs'; createInterface({input:process.stdin}).on('line',()=>writeFileSync(` + strconv.Quote(marker) + `, 'started')); console.log(JSON.stringify({type:'ready',tools:['lookup_memory','propose_memory','list_routine_connections','save_routine_draft','preview_routine','inspect_routine','enable_routine','resume_routine','pause_routine','list_views','save_custom_view','inspect_view'],sessionId:'session-1'}));`
 	if err = os.WriteFile(script, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}

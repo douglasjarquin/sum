@@ -90,7 +90,7 @@ func (h *Host) removeConnection(ctx context.Context, connectionID string, now in
 }
 
 func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
-	response := protocol.Response{Version: protocol.Version}
+	response := emptyProtocolResponse(false)
 	now := connectionNow(h)
 	ctx := h.requestContext()
 	var err error

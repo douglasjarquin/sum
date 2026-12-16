@@ -58,6 +58,12 @@ type model struct {
 	task             *store.WorkTask
 	screen           string
 	skill            *protocol.Skill
+	memoryItem       *store.Memory
+	resultInspection *protocol.ResultInspection
+	resultExport     *protocol.ResultExport
+	views            []store.View
+	viewEvaluation   *store.ViewEvaluation
+	servedSources    []store.ServedSource
 	sequence         int64
 	threadID         int64
 	threadRevision   int64
@@ -91,7 +97,7 @@ func Run(socket, space string) error {
 
 func requestTimeout(command string) time.Duration {
 	switch command {
-	case "launch-worker", "send-worker", "observe-worker", "read-worker", "reconcile-worker", "attach-worker", "interrupt-worker", "select-worker", "admit-worker":
+	case "launch-worker", "send-worker", "observe-worker", "read-worker", "reconcile-worker", "attach-worker", "interrupt-worker", "select-worker", "admit-worker", "invoke-view-action":
 		return 45 * time.Second
 	default:
 		return 5 * time.Second
@@ -194,8 +200,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pending = pending
 			if pending != nil {
 				m.notice = lostSendNotice
+				return m, m.snapshot()
 			}
-			return m, m.snapshot()
 		}
 		if msg.decision {
 			return m, m.snapshot()
@@ -205,6 +211,34 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.command == "list-skills" {
 			m.skills = msg.value.SkillSources
+		}
+		if msg.command == "list-skill-sources" || msg.command == "edit-skill" {
+			m.skills = msg.value.SkillSources
+		}
+		if msg.command == "list-memory-sources" {
+			m.memory = msg.value.Memories
+		}
+		if msg.command == "inspect-memory" || msg.command == "edit-memory" {
+			m.memoryItem = msg.value.Memory
+		}
+		if msg.value.ResultInspection != nil || msg.value.ResultExport != nil {
+			m.resultInspection = msg.value.ResultInspection
+			m.resultExport = msg.value.ResultExport
+		}
+		if msg.command == "list-views" {
+			m.views = msg.value.Views
+		}
+		if msg.command == "inspect-view" {
+			m.view = msg.value.View
+		}
+		if msg.command == "evaluate-view" || msg.command == "query-view" {
+			m.viewEvaluation = msg.value.ViewEvaluation
+			if msg.value.ViewEvaluation != nil {
+				m.view = &msg.value.ViewEvaluation.View
+			}
+		}
+		if msg.command == "inspect-served-sources" {
+			m.servedSources = msg.value.ServedSources
 		}
 		if msg.command == "list-connections" {
 			m.connections = append([]store.Connection{}, msg.value.Connections...)
@@ -252,9 +286,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			detail := *msg.value.RoutineRun
 			m.routineRun = &detail
 		}
-		if msg.command == "attach-worker" && msg.value.Attach != "" {
+		if msg.value.Attach != "" {
 			if cmd := attachCommand(msg.value.Attach, msg.value.AttachSocket); cmd != nil {
-				return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return response{err: err, command: "attached"} })
+				attach := tea.ExecProcess(cmd, func(err error) tea.Msg { return response{err: err, command: "attached"} })
+				if msg.send {
+					return m, tea.Batch(m.snapshot(), attach)
+				}
+				return m, attach
 			}
 			m.notice = "attach refused: host did not return a verified absolute HC socket"
 		}
@@ -273,6 +311,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.connections = append([]store.Connection{}, msg.value.Snapshot.Connections...)
 			m.questions = projectAuthoritativeQuestions(m.questions, msg.value.Snapshot.ProviderQuestions)
 			m.routines = append([]store.RoutineView{}, msg.value.Snapshot.Routines...)
+		}
+		if msg.send {
+			return m, m.snapshot()
 		}
 	case tea.KeyPressMsg:
 		if len(m.decisions) == 0 {
@@ -417,6 +458,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.busy = true
 				return m, m.request(req, false)
 			}
+			if strings.HasPrefix(text, "/memory") || strings.HasPrefix(text, "/result-") || strings.HasPrefix(text, "/views") || strings.HasPrefix(text, "/view-inspect") || strings.HasPrefix(text, "/view-evaluate") || strings.HasPrefix(text, "/view-query") || strings.HasPrefix(text, "/served-") {
+				req, ok := domainReadRequest(m.space, text)
+				if !ok {
+					if !strings.HasPrefix(text, "/memory-edit") && !strings.HasPrefix(text, "/memory-propose") && !strings.HasPrefix(text, "/view-custom-save") && !strings.HasPrefix(text, "/view-action") {
+						m.notice = domainUsage()
+						return m, nil
+					}
+				} else {
+					m.input.SetValue("")
+					m.busy = true
+					return m, m.request(req, false)
+				}
+			}
 			if text == "/help" {
 				m.help = !m.help
 				m.scroll = 0
@@ -428,10 +482,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.busy = true
 				return m, m.request(protocol.Request{Command: "list-projects", Space: m.space}, false)
 			}
-			if text == "/skills" {
+			if len(parts) > 0 && parts[0] == "/skills" {
+				if len(parts) > 2 {
+					m.notice = "Usage: /skills [PROJECT_ROOT]"
+					return m, nil
+				}
 				m.input.SetValue("")
 				m.busy = true
-				return m, m.request(protocol.Request{Command: "list-skills", Space: m.space}, false)
+				req := protocol.Request{Command: "list-skill-sources", Space: m.space}
+				if len(parts) == 2 {
+					req.ProjectRoot = parts[1]
+				}
+				return m, m.request(req, false)
 			}
 			if len(parts) > 0 && parts[0] == "/skill-read" {
 				if len(parts) != 2 {
@@ -481,13 +543,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					Name     string `json:"name"`
 					Root     string `json:"root"`
 					Path     string `json:"path"`
+					Scope    string `json:"scope"`
 					Revision int64  `json:"revision"`
 				}
 				if err := json.Unmarshal([]byte(strings.TrimPrefix(text, "/skill-add ")), &config); err != nil {
 					m.notice = "Usage: /skill-add {\"name\":\"review\",\"root\":\"/project\",\"path\":\"SKILL.md\"}"
 					return m, nil
 				}
-				req = protocol.Request{Command: "save-skill-source", Space: m.space, RequestID: req.RequestID, Name: config.Name, Root: config.Root, RelativePath: config.Path, TargetRevision: config.Revision}
+				req = protocol.Request{Command: "save-skill-source", Space: m.space, RequestID: req.RequestID, Name: config.Name, Root: config.Root, RelativePath: config.Path, Scope: config.Scope, TargetRevision: config.Revision}
 			}
 			if len(parts) > 0 && parts[0] == "/view-save" {
 				if len(parts) != 3 || (parts[2] != "text" && parts[2] != "markdown" && parts[2] != "all") {
@@ -502,6 +565,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.view != nil && m.view.Name == parts[1] {
 					req.TargetRevision = m.view.Revision
 				}
+			}
+			if strings.HasPrefix(text, "/memory-edit ") || strings.HasPrefix(text, "/skill-edit ") || strings.HasPrefix(text, "/view-custom-save ") || strings.HasPrefix(text, "/view-action ") {
+				parsed, ok := domainMutationRequest(m.space, text, req.RequestID)
+				if !ok {
+					m.notice = domainUsage()
+					return m, nil
+				}
+				req = parsed
 			}
 			if err := savePending(m.outbox, req); err != nil {
 				m.notice = err.Error()
@@ -625,7 +696,7 @@ func (m model) View() tea.View {
 		return tea.NewView(b.String())
 	}
 	if m.help {
-		fmt.Fprintln(&b, taskUsage()+" · "+connectionUsage()+" · "+routineUsage()+" · /projects · /skills · /view-open NAME")
+		fmt.Fprintln(&b, taskUsage()+" · "+connectionUsage()+" · "+routineUsage()+" · /projects · /skills · /view-open NAME · /memory · /result-inspect ID · /views · /view-evaluate NAME")
 	}
 	if m.board != nil {
 		fmt.Fprintln(&b, "Board")
@@ -669,7 +740,7 @@ func (m model) View() tea.View {
 		fmt.Fprintf(&b, "Project %s · revision %d · %s\n", safeText(project.Name), project.Revision, safeText(project.Root))
 	}
 	for _, source := range m.skills {
-		fmt.Fprintf(&b, "Skill %s · scope %s · source revision %d\n", safeText(source.Name), safeText(m.space), source.Revision)
+		fmt.Fprintf(&b, "Skill %s · scope %s · root %s · source revision %d · hash %s\n", safeText(source.Name), safeText(source.Scope), safeText(source.Root), source.Revision, safeText(source.ContentHash))
 	}
 	if m.skill != nil {
 		fmt.Fprintf(&b, "Skill %s · content version %s\n%s\n", safeText(m.skill.Source.Name), m.skill.Version, safeText(m.skill.Content))
@@ -731,8 +802,58 @@ func (m model) View() tea.View {
 			fmt.Fprintf(&b, "Continuation %s\n", safeText(question.ContinuationRef))
 		}
 	}
+	if m.memoryItem != nil {
+		item := m.memoryItem
+		fmt.Fprintf(&b, "\nMemory %s · scope %s · revision %d · hash %s\n", safeText(item.Name), safeText(item.Scope), item.Revision, safeText(item.ContentHash))
+		if item.ProjectRoot != "" {
+			fmt.Fprintf(&b, "Project %s · location %s\n", safeText(item.ProjectRoot), safeText(item.Location))
+		}
+		fmt.Fprintf(&b, "Updated by %s · origin %s · at %d · request %s\n%s\n", safeText(item.UpdatedBy), safeText(item.Origin), item.UpdatedAt, safeText(item.LastRequestID), safeText(item.Content))
+	}
 	for _, item := range m.memory {
-		fmt.Fprintf(&b, "\nMemory %s (revision %d): %s\n", safeText(item.Name), item.Revision, safeText(item.Content))
+		fmt.Fprintf(&b, "\nMemory %s · scope %s · revision %d: %s\n", safeText(item.Name), safeText(item.Scope), item.Revision, safeText(item.Content))
+	}
+	for _, view := range m.views {
+		fmt.Fprintf(&b, "View %s · revision %d · title %s · actions %s\n", safeText(view.Name), view.Revision, safeText(view.Title), safeText(strings.Join(view.Spec.Actions, ",")))
+	}
+	if m.view != nil {
+		fmt.Fprintf(&b, "View spec %s · revision %d · updated by %s at %d\n", safeText(m.view.Name), m.view.Revision, safeText(m.view.UpdatedBy), m.view.UpdatedAt)
+	}
+	if m.viewEvaluation != nil {
+		for _, section := range m.viewEvaluation.Sections {
+			fmt.Fprintf(&b, "View section %s · %s\n", safeText(section.Source), safeText(section.Title))
+			for _, row := range section.Rows {
+				cells := make([]string, 0, len(section.Columns))
+				for _, column := range section.Columns {
+					cells = append(cells, column+"="+safeText(formatViewCell(row[column])))
+				}
+				fmt.Fprintf(&b, "  %s\n", strings.Join(cells, " · "))
+			}
+		}
+	}
+	if m.resultInspection != nil {
+		inspection := m.resultInspection
+		fmt.Fprintf(&b, "Result inspection %d · %s · %s · revision %d\n", inspection.Result.ID, safeText(inspection.Result.Kind), safeText(inspection.Result.EvidenceClass), inspection.Result.Revision)
+		fmt.Fprintf(&b, "Task %d · attempt %d · worker intent %d · produced by %s at %d\n", inspection.Result.TaskID, inspection.Result.AttemptID, inspection.Result.WorkIntentID, safeText(inspection.Result.ProducedBy), inspection.Result.ProducedAt)
+		for _, check := range inspection.Result.Checks {
+			fmt.Fprintf(&b, "Check %s · %s · %s\n", safeText(check.Name), safeText(check.Status), safeText(check.Summary))
+		}
+		for _, ref := range inspection.Result.SourceRefs {
+			fmt.Fprintf(&b, "Source %s:%d · %s · %s\n", safeText(ref.Path), ref.Line, safeText(ref.Commit), safeText(ref.URL))
+		}
+		if inspection.Result.ArtifactPath != "" {
+			fmt.Fprintf(&b, "Artifact %s · %s · %s · %d bytes\n", safeText(inspection.Result.ArtifactHost), safeText(inspection.Result.ArtifactPath), safeText(inspection.ArtifactLocation), inspection.ArtifactSizeBytes)
+		}
+		if inspection.ArtifactPreviewError != "" {
+			fmt.Fprintf(&b, "Artifact preview: %s\n", safeText(inspection.ArtifactPreviewError))
+		}
+		fmt.Fprintf(&b, "%s\n", safeText(inspection.Result.Content))
+	}
+	if m.resultExport != nil {
+		fmt.Fprintf(&b, "Result export\n%s\n", safeText(m.resultExport.Text))
+	}
+	for _, source := range m.servedSources {
+		fmt.Fprintf(&b, "Served %s %s · scope %s · revision %d · hash %s\n", safeText(source.SourceType), safeText(source.Name), safeText(source.Scope), source.Revision, safeText(source.ContentHash))
 	}
 	shortcut := m.ctrlRShortcut()
 	keys := "Enter send · PgUp/PgDn history · Ctrl+X cancel"

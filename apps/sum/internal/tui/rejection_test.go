@@ -51,6 +51,22 @@ func TestApprovedHostRejectionClearsPendingButTransportDoesNot(t *testing.T) {
 		t.Fatalf("transport failure lost outbox entry: %v", err)
 	}
 }
+func TestApprovedOutboxAcceptsDomainMutationCommands(t *testing.T) {
+	for _, command := range []string{"edit-memory", "edit-skill", "save-custom-view", "invoke-view-action"} {
+		t.Run(command, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "outbox")
+			req := protocol.Request{Command: command, Space: "work", RequestID: "0123456789abcdef0123456789abcdef"}
+			if err := savePending(dir, req); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := loadPending(dir, "work")
+			if err != nil || loaded == nil || loaded.Command != command {
+				t.Fatalf("pending domain mutation was not recovered: %+v %v", loaded, err)
+			}
+		})
+	}
+}
+
 func TestApprovedOutboxRejectsSymlinks(t *testing.T) {
 	root := t.TempDir()
 	other := t.TempDir()

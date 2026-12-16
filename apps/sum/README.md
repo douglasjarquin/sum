@@ -46,6 +46,10 @@ A completed continuation can allow later work; canceling it does not resolve the
 
 `sum tui` also accepts task commands such as `/board`, `/task-add`, `/task-start`, `/task-select`, `/task-admit`, `/task-launch`, `/task-observe`, `/task-send`, `/task-read`, `/task-reconcile`, `/task-attach`, and `/task-cancel`.
 `sum tui` also accepts connection commands `/connections`, `/connection-pause CONNECTION`, `/connection-resume CONNECTION`, `/questions [CONNECTION]`, `/question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE`, and `/action-reconcile ACTION_CALL`.
+Memory and Skills are scoped host-owned sources with revision and provenance inspection.
+`sum tui` accepts `/memory`, `/memory-inspect`, `/memory-edit`, `/skill-edit`, and `/served-attempt` or `/served-worker` for the immutable source revisions recorded for later attempts.
+Rich results accept `/result-inspect ID` and `/result-export ID`; artifact output always distinguishes host-local paths from remote-owned paths instead of treating a remote filesystem as the caller's laptop.
+Custom views accept `/views`, `/view-inspect`, `/view-evaluate`, `/view-custom-save`, and `/view-action`, and every invoked action is routed through the same guarded built-in host command authority.
 Shared connections are host-owned provider identities separate from engine sign-in accounts and HC machines.
 The host keeps OAuth credentials in encrypted owner-only file custody under its runtime state directory; task-scoped capability tokens carry no credential material.
 Relay-mode OAuth callbacks require an HMAC-SHA256 signature over the exact attempt, state, connection, code, and millisecond relay timestamp, and provider or token-endpoint redirects are not followed with credentials.

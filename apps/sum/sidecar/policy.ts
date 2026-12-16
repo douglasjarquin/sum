@@ -11,8 +11,8 @@ import { Type } from 'typebox';
 export type Invoke = (name: string, callId: string, params: unknown, signal?: AbortSignal) => Promise<string>;
 type PolicyOptions = { profile: string; cwd: string; invoke: Invoke; modelId?: string };
 
-export const allowedTools = ['lookup_memory', 'propose_memory', 'list_routine_connections', 'save_routine_draft', 'preview_routine', 'inspect_routine', 'enable_routine', 'resume_routine', 'pause_routine'];
-const systemPrompt = 'Use only the provided application tools. For routines, first inspect the connection catalog, save a draft, and preview its fire times. Never invent connection IDs, account epochs, grants, or targets. Routine templates and inputs use {{steps.step-id.text}} placeholders with dot-free step ids. Enable, resume, or pause a routine only when the user explicitly asks.';
+export const allowedTools = ['lookup_memory', 'propose_memory', 'list_routine_connections', 'save_routine_draft', 'preview_routine', 'inspect_routine', 'enable_routine', 'resume_routine', 'pause_routine', 'list_views', 'save_custom_view', 'inspect_view'];
+const systemPrompt = 'Use only the provided application tools. For routines, first inspect the connection catalog, save a draft, and preview its fire times. Never invent connection IDs, account epochs, grants, targets, view columns, or view actions. Routine templates and inputs use {{steps.step-id.text}} placeholders with dot-free step ids. Enable, resume, or pause a routine only when the user explicitly asks.';
 
 const targetScope = Type.Object({
   workspace_id: Type.Optional(Type.String({ maxLength: 256 })),
@@ -64,6 +64,38 @@ const spendPolicy = Type.Object({
   max_engine_steps: Type.Optional(Type.Integer({ minimum: 0, maximum: 32 })),
   max_output_bytes: Type.Integer({ minimum: 1, maximum: 256 * 1024 }),
 }, { additionalProperties: false });
+const viewSource = Type.Union(['tasks', 'decisions', 'provider_questions', 'results', 'routines'].map((source) => Type.Literal(source)));
+const viewAction = Type.Union(['queue_task', 'park_task', 'resume_task', 'cancel_task', 'attach_worker', 'answer_decision', 'answer_provider_question', 'inspect_result', 'run_routine', 'pause_routine', 'resume_routine'].map((action) => Type.Literal(action)));
+const viewFilters = Type.Object({
+  lifecycle: Type.Optional(Type.String({ maxLength: 64 })),
+  lifecycles: Type.Optional(Type.Array(Type.String({ maxLength: 64 }), { maxItems: 16 })),
+  activity: Type.Optional(Type.String({ maxLength: 64 })),
+  group: Type.Optional(Type.String({ maxLength: 64 })),
+  space: Type.Optional(Type.String({ maxLength: 128 })),
+  kind: Type.Optional(Type.String({ maxLength: 64 })),
+  evidence_class: Type.Optional(Type.String({ maxLength: 64 })),
+  state: Type.Optional(Type.String({ maxLength: 64 })),
+  states: Type.Optional(Type.Array(Type.String({ maxLength: 64 }), { maxItems: 16 })),
+  pending_only: Type.Optional(Type.Boolean()),
+  task_id: Type.Optional(Type.Integer({ minimum: 0 })),
+  latest_brief: Type.Optional(Type.Boolean()),
+}, { additionalProperties: false });
+const viewSection = Type.Object({
+  source: viewSource,
+  title: Type.Optional(Type.String({ maxLength: 256 })),
+  filters: Type.Optional(viewFilters),
+  columns: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { maxItems: 16 })),
+  sort: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+}, { additionalProperties: false });
+const customViewSpec = Type.Object({
+  name: Type.Optional(Type.String({ maxLength: 128 })),
+  title: Type.Optional(Type.String({ maxLength: 256 })),
+  description: Type.Optional(Type.String({ maxLength: 4096 })),
+  sections: Type.Array(viewSection, { minItems: 1, maxItems: 8 }),
+  actions: Type.Optional(Type.Array(viewAction, { maxItems: 8 })),
+}, { additionalProperties: false });
+
 const routineSpec = Type.Object({
   name: Type.String({ minLength: 1, maxLength: 128 }),
   schedule_kind: Type.Union([Type.Literal('once'), Type.Literal('interval'), Type.Literal('daily'), Type.Literal('weekdays')]),
@@ -114,6 +146,9 @@ export async function createPolicySession({ profile, cwd, invoke, modelId }: Pol
     { name: 'enable_routine', label: 'Enable Routine', description: 'Enable one exact routine revision after the user explicitly approves the previewed draft.', parameters: routineControl },
     { name: 'resume_routine', label: 'Resume Routine', description: 'Resume one exact paused routine revision from the current time without catch-up for the paused interval.', parameters: routineControl },
     { name: 'pause_routine', label: 'Pause Routine', description: 'Pause future admissions for one exact enabled routine revision while retaining active run evidence.', parameters: routineControl },
+    { name: 'list_views', label: 'List Views', description: 'List saved result filters and declarative custom views in the current space.', parameters: Type.Object({}, { additionalProperties: false }) },
+    { name: 'save_custom_view', label: 'Save Custom View', description: 'Save one bounded declarative custom view at its exact expected revision. The host validates sources, filters, columns, sort keys, limits, and action names.', parameters: Type.Object({ name: Type.String({ minLength: 1, maxLength: 128 }), spec: customViewSpec, expected_revision: Type.Integer({ minimum: 0 }) }, { additionalProperties: false }) },
+    { name: 'inspect_view', label: 'Inspect View', description: 'Inspect one saved view declaration, revision, provenance, and allowed actions.', parameters: Type.Object({ name: Type.String({ minLength: 1, maxLength: 128 }) }, { additionalProperties: false }) },
   ].map((definition) => ({
     ...definition,
     execute: async (callId: string, params: unknown, signal?: AbortSignal) => {

@@ -28,7 +28,7 @@ func TestApprovedPiBridgeForwardsToolReceiptAndStreaming(t *testing.T) {
 	source := `import {createInterface} from 'node:readline';
 const send=(m)=>console.log(JSON.stringify(m)); let step=0;
 createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line); if(step++===0 && m.type==='start'){send({type:'tool_call',name:'lookup_memory',callId:'call-1',params:{name:'preferences'}})} else if(m.type==='tool_result' && m.text==='{"found":false}'){send({type:'delta',text:'No preference is saved.'});send({type:'finished',status:'completed'})} else {send({type:'error'})}});
-send({type:'ready',tools:['lookup_memory','propose_memory','list_routine_connections','save_routine_draft','preview_routine','inspect_routine','enable_routine','resume_routine','pause_routine'],sessionId:'session-1'});`
+send({type:'ready',tools:['lookup_memory','propose_memory','list_routine_connections','save_routine_draft','preview_routine','inspect_routine','enable_routine','resume_routine','pause_routine','list_views','save_custom_view','inspect_view'],sessionId:'session-1'});`
 	if err = os.WriteFile(script, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestApprovedPiBridgeCancelsActiveAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := filepath.Join(root, "sidecar.ts")
-	source := `import {createInterface} from 'node:readline'; const send=(m)=>console.log(JSON.stringify(m)); createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line); if(m.type==='start')send({type:'delta',text:'Working'}); if(m.type==='cancel')send({type:'finished',status:'canceled'})}); send({type:'ready',tools:['lookup_memory','propose_memory','list_routine_connections','save_routine_draft','preview_routine','inspect_routine','enable_routine','resume_routine','pause_routine'],sessionId:'session-1'});`
+	source := `import {createInterface} from 'node:readline'; const send=(m)=>console.log(JSON.stringify(m)); createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line); if(m.type==='start')send({type:'delta',text:'Working'}); if(m.type==='cancel')send({type:'finished',status:'canceled'})}); send({type:'ready',tools:['lookup_memory','propose_memory','list_routine_connections','save_routine_draft','preview_routine','inspect_routine','enable_routine','resume_routine','pause_routine','list_views','save_custom_view','inspect_view'],sessionId:'session-1'});`
 	if err = os.WriteFile(script, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}

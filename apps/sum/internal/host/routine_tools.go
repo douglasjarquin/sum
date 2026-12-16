@@ -36,6 +36,12 @@ func (h *Host) invokeRoutineTool(ctx context.Context, attempt engine.Attempt, ev
 	if err != nil {
 		return "", err
 	}
+	if len(outcome) > 256*1024 {
+		outcome, err = jsonv2.Marshal(routineToolError{Error: "tool result exceeds the 256 KiB receipt boundary"})
+		if err != nil {
+			return "", err
+		}
+	}
 	receipt, err = h.store.CommitToolCall(ctx, attempt.Space, attempt.ID, event.ToolCallID, event.ToolName, event.ToolInput, string(outcome))
 	if err != nil {
 		return "", err
