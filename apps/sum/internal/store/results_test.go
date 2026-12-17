@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -32,7 +33,7 @@ func TestApprovedSavedResultView(t *testing.T) {
 		t.Fatalf("view: %+v", view)
 	}
 	repeated, err := s.SaveView(ctx, "work", "view-1", "reports", "markdown", 0)
-	if err != nil || repeated != view {
+	if err != nil || !reflect.DeepEqual(repeated, view) {
 		t.Fatalf("view retry: %+v %v", repeated, err)
 	}
 	if _, err := s.SaveView(ctx, "work", "view-1", "reports", "text", 0); !errors.Is(err, ErrConflict) {
@@ -53,7 +54,7 @@ func TestApprovedSavedResultView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != view || len(results) != 1 || results[0] != markdown {
+	if !reflect.DeepEqual(got, view) || len(results) != 1 || !reflect.DeepEqual(results[0], markdown) {
 		t.Fatalf("reopened: %+v %+v", got, results)
 	}
 }

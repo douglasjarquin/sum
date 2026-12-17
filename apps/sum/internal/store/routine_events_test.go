@@ -701,7 +701,7 @@ func TestEventMigrationFromVersionSevenPreservesData(t *testing.T) {
 	}
 	defer s.Close()
 	var version int
-	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 8 {
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 9 {
 		t.Fatalf("version %d err %v", version, err)
 	}
 	routine, revision, err := s.InspectRoutine(context.Background(), "work", "rt_legacy")

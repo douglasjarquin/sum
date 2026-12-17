@@ -17,6 +17,36 @@ import (
 const routineAttemptBase int64 = 1 << 40
 
 func ensureRoutineResponseSlices(response *protocol.Response) {
+	if response.Memories == nil {
+		response.Memories = []store.Memory{}
+	}
+	if response.ServedSources == nil {
+		response.ServedSources = []store.ServedSource{}
+	}
+	if response.Views == nil {
+		response.Views = []store.View{}
+	}
+	if response.Results == nil {
+		response.Results = []store.Result{}
+	}
+	if response.Spaces == nil {
+		response.Spaces = []string{}
+	}
+	if response.SkillSources == nil {
+		response.SkillSources = []store.SkillSource{}
+	}
+	if response.Projects == nil {
+		response.Projects = []store.Project{}
+	}
+	if response.Connections == nil {
+		response.Connections = []store.Connection{}
+	}
+	if response.ConnectionGrants == nil {
+		response.ConnectionGrants = []store.ConnectionGrant{}
+	}
+	if response.ProviderQuestions == nil {
+		response.ProviderQuestions = []store.ProviderQuestion{}
+	}
 	if response.RoutinePreview == nil {
 		response.RoutinePreview = []store.RoutineFirePreview{}
 	}
@@ -176,7 +206,7 @@ func (h *Host) notifyRoutineService() {
 }
 
 func (h *Host) handleRoutineCommand(req protocol.Request) protocol.Response {
-	response := protocol.Response{Version: protocol.Version, RoutinePreview: []store.RoutineFirePreview{}, RoutineViews: []store.RoutineView{}, PausedRoutines: []store.Routine{}}
+	response := emptyProtocolResponse(false)
 	now := routineHostTime(h)
 	nowMS := now.UnixMilli()
 	ctx := h.requestContext()

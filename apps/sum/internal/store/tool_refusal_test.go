@@ -50,7 +50,7 @@ func TestApprovedToolBoundaryRecordsRefusalWithoutRunningCommand(t *testing.T) {
 	if err != nil || alias.Outcome != `{"error":"tool is not allowed"}` {
 		t.Fatalf("undeclared alias: %+v %v", alias, err)
 	}
-	if _, err = s.LookupMemoryTool(ctx, "work", sent.AttemptID, "call-1", "preferences"); !errors.Is(err, ErrConflict) {
+	if _, err = s.LookupMemoryTool(ctx, "work", sent.AttemptID, "call-1", "preferences", "", ""); !errors.Is(err, ErrConflict) {
 		t.Fatalf("changed tool: %v", err)
 	}
 	if _, err = s.RefuseTool(ctx, "other", sent.AttemptID, "call-2", "exec_command", input); !errors.Is(err, ErrStale) {

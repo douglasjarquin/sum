@@ -235,6 +235,35 @@ func (s *Store) InspectProviderQuestion(ctx context.Context, questionID string) 
 	return q, err
 }
 
+func (s *Store) ProviderQuestionInSpace(ctx context.Context, space, questionID string) error {
+	if !validSpace(space) || questionID == "" {
+		return errors.New("provider question space and exact question id are required")
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var spaceID int64
+	if err = tx.QueryRowContext(ctx, `SELECT id FROM spaces WHERE name=?`, space).Scan(&spaceID); err != nil {
+		return err
+	}
+	var found string
+	err = tx.QueryRowContext(ctx, `SELECT provider_questions.question_id FROM provider_questions
+		LEFT JOIN work_tasks origin_tasks ON origin_tasks.id=provider_questions.originating_task_id
+		LEFT JOIN routine_runs origin_runs ON origin_runs.run_id=provider_questions.originating_run_id
+		LEFT JOIN work_tasks routine_tasks ON routine_tasks.id=origin_runs.task_id
+		WHERE provider_questions.question_id=? AND ((provider_questions.originating_task_id<>0 AND origin_tasks.space_id=? AND (provider_questions.originating_run_id=0 OR routine_tasks.space_id=?))
+		OR (provider_questions.originating_task_id=0 AND provider_questions.originating_run_id<>0 AND routine_tasks.space_id=?))`, questionID, spaceID, spaceID, spaceID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("provider question is not in this space")
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) ListProviderQuestions(ctx context.Context, connectionID string) ([]ProviderQuestion, error) {
 	questions := make([]ProviderQuestion, 0)
 	query := `SELECT ` + questionColumns + ` FROM provider_questions`

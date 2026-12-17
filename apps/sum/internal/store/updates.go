@@ -45,7 +45,7 @@ func (s *Store) Updates(ctx context.Context, space string, after int64) (Updates
 		}
 		if u.Sequence != next {
 			result.Resnapshot = true
-			result.Items = nil
+			result.Items = []Update{}
 			break
 		}
 		result.Items = append(result.Items, u)

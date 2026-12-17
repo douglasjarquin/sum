@@ -75,6 +75,15 @@ func clearPending(dir, id string) error {
 	}
 	return syncDir(dir)
 }
+func validPendingCommand(command string) bool {
+	switch command {
+	case "send", "save-view", "continue-attempt", "cancel-attempt", "save-skill-source", "propose-memory", "save-project", "edit-memory", "edit-skill", "save-custom-view", "invoke-view-action":
+		return true
+	default:
+		return false
+	}
+}
+
 func loadPending(dir, space string) (*protocol.Request, error) {
 	if err := privateOutboxPath(dir, true); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -127,7 +136,7 @@ func loadPending(dir, space string) (*protocol.Request, error) {
 			return nil, err
 		}
 		_, idErr := hex.DecodeString(req.RequestID)
-		if (req.Command != "send" && req.Command != "save-view" && req.Command != "continue-attempt" && req.Command != "cancel-attempt" && req.Command != "save-skill-source" && req.Command != "propose-memory" && req.Command != "save-project") || req.RequestID+".json" != entry.Name() || len(req.RequestID) != 32 || idErr != nil {
+		if !validPendingCommand(req.Command) || req.RequestID+".json" != entry.Name() || len(req.RequestID) != 32 || idErr != nil {
 			return nil, errors.New("invalid pending request")
 		}
 		if req.Space == space {

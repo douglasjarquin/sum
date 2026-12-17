@@ -83,7 +83,7 @@ func TestApprovedCancellationRefusesRacingToolWithoutUncertainty(t *testing.T) {
 	if err = <-b.result; err != nil {
 		t.Fatal(err)
 	}
-	if _, err = h.store.LookupMemoryTool(ctx, "work", sent.Receipt.AttemptID, "call-1", "notes"); !errors.Is(err, store.ErrConflict) {
+	if _, err = h.store.LookupMemoryTool(ctx, "work", sent.Receipt.AttemptID, "call-1", "notes", "", ""); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("canceled tool refusal was not recorded: %v", err)
 	}
 	for {

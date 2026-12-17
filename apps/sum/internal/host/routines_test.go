@@ -252,7 +252,7 @@ func TestRoutineProtocolDetachReattachWeekdayGoogleNotionBrief(t *testing.T) {
 	if err != nil || snapshot.Snapshot == nil || len(snapshot.Snapshot.Routines) != 1 || len(snapshot.Snapshot.Routines[0].Occurrences) != 1 {
 		t.Fatalf("snapshot routine projection: %+v %v", snapshot, err)
 	}
-	result, err := h.store.InspectResult(context.Background(), occurrence.ResultID)
+	result, err := h.store.InspectResultInSpace(context.Background(), "work", occurrence.ResultID)
 	if err != nil || !strings.Contains(result.Content, "scheduled source") {
 		t.Fatalf("result evidence: %+v %v", result, err)
 	}
@@ -558,7 +558,7 @@ func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
 	if err != nil || occurrence.State != store.RoutineOccurrenceCompleted {
 		t.Fatalf("synthesis occurrence=%+v err=%v", occurrence, err)
 	}
-	result, err := h.store.InspectResult(context.Background(), occurrence.ResultID)
+	result, err := h.store.InspectResultInSpace(context.Background(), "work", occurrence.ResultID)
 	if err != nil || !strings.Contains(result.Content, "synthesized operations brief") {
 		t.Fatalf("synthesis result=%+v err=%v", result, err)
 	}
@@ -621,8 +621,8 @@ func TestRoutinePreviewIntervalDefaultsAnchorLikeCreate(t *testing.T) {
 }
 
 func TestRoutineProtocolVersionAndNonNilSlices(t *testing.T) {
-	if protocol.Version != 4 {
-		t.Fatalf("protocol version=%d want 4", protocol.Version)
+	if protocol.Version != 5 {
+		t.Fatalf("protocol version=%d want 5", protocol.Version)
 	}
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)

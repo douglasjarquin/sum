@@ -5,6 +5,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -32,7 +33,7 @@ func TestApprovedViewCanBeSavedAndReopened(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.Result == nil || again.Result == nil || *created.Result != *again.Result {
+	if created.Result == nil || again.Result == nil || !reflect.DeepEqual(*created.Result, *again.Result) {
 		t.Fatalf("duplicate result: %+v %+v", created, again)
 	}
 	saved, err := protocol.Call(ctx, socket, protocol.Request{Command: "save-view", Space: "work", RequestID: "view-1", Name: "reports", Kind: "markdown"})

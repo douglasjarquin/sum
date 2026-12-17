@@ -7,185 +7,294 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"time"
 )
 
+type ResultCheck struct {
+	Name    string `json:"name"`
+	Command string `json:"command,omitempty"`
+	Status  string `json:"status"`
+	Summary string `json:"summary,omitempty"`
+}
+
+type SourceRef struct {
+	Path   string `json:"path,omitempty"`
+	Line   int64  `json:"line,omitempty"`
+	Commit string `json:"commit,omitempty"`
+	URL    string `json:"url,omitempty"`
+}
+
 type Result struct {
-	ID           int64  `json:"id"`
-	Kind         string `json:"kind"`
-	Content      string `json:"content"`
-	Origin       string `json:"origin"`
-	ArtifactHost string `json:"artifact_host,omitempty"`
-	ArtifactPath string `json:"artifact_path,omitempty"`
-	Revision     int64  `json:"revision"`
-}
-type View struct {
-	Name       string `json:"name"`
-	KindFilter string `json:"kind_filter"`
-	Revision   int64  `json:"revision"`
+	ID            int64         `json:"id"`
+	Kind          string        `json:"kind"`
+	Content       string        `json:"content"`
+	Origin        string        `json:"origin"`
+	ArtifactHost  string        `json:"artifact_host,omitempty"`
+	ArtifactPath  string        `json:"artifact_path,omitempty"`
+	Revision      int64         `json:"revision"`
+	EvidenceClass string        `json:"evidence_class"`
+	TaskID        int64         `json:"task_id,omitempty"`
+	AttemptID     int64         `json:"attempt_id,omitempty"`
+	WorkIntentID  int64         `json:"work_intent_id,omitempty"`
+	Checks        []ResultCheck `json:"checks"`
+	SourceRefs    []SourceRef   `json:"source_refs"`
+	ProducedBy    string        `json:"produced_by,omitempty"`
+	ProducedAt    int64         `json:"produced_at,omitempty"`
+	CandidateSHA  string        `json:"candidate_sha,omitempty"`
 }
 
-func validKind(kind string) bool { return kind == "text" || kind == "markdown" }
+type ResultInput struct {
+	Kind          string        `json:"kind"`
+	Content       string        `json:"content"`
+	Origin        string        `json:"origin"`
+	ArtifactHost  string        `json:"artifact_host,omitempty"`
+	ArtifactPath  string        `json:"artifact_path,omitempty"`
+	EvidenceClass string        `json:"evidence_class,omitempty"`
+	TaskID        int64         `json:"task_id,omitempty"`
+	AttemptID     int64         `json:"attempt_id,omitempty"`
+	WorkIntentID  int64         `json:"work_intent_id,omitempty"`
+	Checks        []ResultCheck `json:"checks"`
+	SourceRefs    []SourceRef   `json:"source_refs"`
+	ProducedBy    string        `json:"produced_by,omitempty"`
+	ProducedAt    int64         `json:"produced_at,omitempty"`
+	CandidateSHA  string        `json:"candidate_sha,omitempty"`
+}
 
-func (s *Store) AddResult(ctx context.Context, space, requestID, kind, content, origin, artifactHost, artifactPath string) (Result, error) {
-	var r Result
-	if !validSpace(space) || requestID == "" || origin == "" || len(origin) > 1024 || len(artifactHost) > 256 || len(artifactPath) > 4096 || !validKind(kind) || len(content) > 1024*1024 || ((artifactHost == "") != (artifactPath == "")) {
-		return r, errors.New("invalid result")
+func validKind(kind string) bool {
+	switch kind {
+	case "text", "markdown", "diff", "checks", "source_ref", "file":
+		return true
+	default:
+		return false
 	}
-	payload, err := json.Marshal([]string{kind, content, origin, artifactHost, artifactPath})
+}
+
+func validEvidenceClass(class string) bool {
+	switch class {
+	case "worker_report", "checked_evidence", "published_change":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateResultInput(space, requestID string, input ResultInput) error {
+	if !validSpace(space) || requestID == "" || input.Origin == "" || len(input.Origin) > 1024 || len(input.ArtifactHost) > 256 || len(input.ArtifactPath) > 4096 || !validKind(input.Kind) || len(input.Content) > 1024*1024 || ((input.ArtifactHost == "") != (input.ArtifactPath == "")) {
+		return errors.New("invalid result")
+	}
+	if input.EvidenceClass != "" && !validEvidenceClass(input.EvidenceClass) {
+		return errors.New("invalid result evidence class")
+	}
+	if input.TaskID < 0 || input.AttemptID < 0 || input.WorkIntentID < 0 || input.ProducedAt < 0 || len(input.ProducedBy) > 1024 || len(input.CandidateSHA) > 128 {
+		return errors.New("invalid result provenance")
+	}
+	if len(input.Checks) > 64 || len(input.SourceRefs) > 128 {
+		return errors.New("result checks and source references are bounded")
+	}
+	for _, check := range input.Checks {
+		if check.Name == "" || len(check.Name) > 256 || len(check.Command) > 1024 || check.Status == "" || len(check.Status) > 64 || len(check.Summary) > 4096 {
+			return errors.New("invalid result check")
+		}
+	}
+	for _, ref := range input.SourceRefs {
+		if len(ref.Path) > 4096 || len(ref.Commit) > 128 || len(ref.URL) > 4096 || ref.Line < 0 || (ref.Path == "" && ref.Commit == "" && ref.URL == "") {
+			return errors.New("invalid result source reference")
+		}
+	}
+	return nil
+}
+
+func normalizeResultInput(input ResultInput) ResultInput {
+	if input.EvidenceClass == "" {
+		input.EvidenceClass = "worker_report"
+	}
+	if input.ProducedBy == "" {
+		input.ProducedBy = input.Origin
+	}
+	if input.ProducedAt == 0 {
+		input.ProducedAt = time.Now().UnixMilli()
+	}
+	if input.Checks == nil {
+		input.Checks = []ResultCheck{}
+	}
+	if input.SourceRefs == nil {
+		input.SourceRefs = []SourceRef{}
+	}
+	return input
+}
+
+const resultColumns = `results.id,results.kind,results.content,results.origin,results.artifact_host,results.artifact_path,results.revision,results.evidence_class,results.task_id,results.attempt_id,results.work_intent_id,results.checks_json,results.source_refs_json,results.produced_by,results.produced_at,results.candidate_sha`
+
+func scanResult(row interface{ Scan(...any) error }) (Result, error) {
+	var result Result
+	var checksJSON, refsJSON string
+	err := row.Scan(&result.ID, &result.Kind, &result.Content, &result.Origin, &result.ArtifactHost, &result.ArtifactPath, &result.Revision, &result.EvidenceClass, &result.TaskID, &result.AttemptID, &result.WorkIntentID, &checksJSON, &refsJSON, &result.ProducedBy, &result.ProducedAt, &result.CandidateSHA)
 	if err != nil {
-		return r, err
+		return result, err
+	}
+	result.Checks = []ResultCheck{}
+	result.SourceRefs = []SourceRef{}
+	if err = json.Unmarshal([]byte(checksJSON), &result.Checks); err != nil {
+		return result, err
+	}
+	if err = json.Unmarshal([]byte(refsJSON), &result.SourceRefs); err != nil {
+		return result, err
+	}
+	result.Checks = append([]ResultCheck{}, result.Checks...)
+	result.SourceRefs = append([]SourceRef{}, result.SourceRefs...)
+	return result, nil
+}
+
+func scanResultRows(rows *sql.Rows) ([]Result, error) {
+	results := []Result{}
+	for rows.Next() {
+		result, err := scanResult(rows)
+		if err != nil {
+			return results, err
+		}
+		results = append(results, result)
+	}
+	return results, rows.Err()
+}
+
+func validateResultLinks(ctx context.Context, tx *sql.Tx, spaceID int64, input ResultInput) error {
+	if input.TaskID != 0 {
+		var tasks int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_tasks WHERE id=? AND space_id=?`, input.TaskID, spaceID).Scan(&tasks); err != nil {
+			return err
+		}
+		if tasks != 1 {
+			return errors.New("result task is not in this space")
+		}
+	}
+	if input.WorkIntentID != 0 {
+		var taskID int64
+		err := tx.QueryRowContext(ctx, `SELECT work_intents.task_id FROM work_intents JOIN work_tasks ON work_tasks.id=work_intents.task_id WHERE work_intents.id=? AND work_tasks.space_id=?`, input.WorkIntentID, spaceID).Scan(&taskID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("result worker attempt is not in this space")
+		}
+		if err != nil {
+			return err
+		}
+		if input.TaskID != 0 && input.TaskID != taskID {
+			return errors.New("result worker attempt belongs to another task")
+		}
+	}
+	if input.AttemptID != 0 {
+		var attempts int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM attempts JOIN messages ON messages.id=attempts.message_id WHERE attempts.id=? AND messages.space_id=?`, input.AttemptID, spaceID).Scan(&attempts); err != nil {
+			return err
+		}
+		if attempts != 1 {
+			return errors.New("result thread attempt is not in this space")
+		}
+	}
+	return nil
+}
+
+func insertResult(ctx context.Context, tx *sql.Tx, spaceID int64, input ResultInput) (Result, error) {
+	checksJSON, err := json.Marshal(append([]ResultCheck{}, input.Checks...))
+	if err != nil {
+		return Result{}, err
+	}
+	refsJSON, err := json.Marshal(append([]SourceRef{}, input.SourceRefs...))
+	if err != nil {
+		return Result{}, err
+	}
+	row, err := tx.ExecContext(ctx, `INSERT INTO results(space_id,kind,content,origin,artifact_host,artifact_path,revision,evidence_class,task_id,attempt_id,work_intent_id,checks_json,source_refs_json,produced_by,produced_at,candidate_sha) VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?)`, spaceID, input.Kind, input.Content, input.Origin, input.ArtifactHost, input.ArtifactPath, input.EvidenceClass, input.TaskID, input.AttemptID, input.WorkIntentID, string(checksJSON), string(refsJSON), input.ProducedBy, input.ProducedAt, input.CandidateSHA)
+	if err != nil {
+		return Result{}, err
+	}
+	id, err := row.LastInsertId()
+	if err != nil {
+		return Result{}, err
+	}
+	return scanResult(tx.QueryRowContext(ctx, `SELECT `+resultColumns+` FROM results WHERE id=?`, id))
+}
+
+func (s *Store) addRichResult(ctx context.Context, space, requestID string, input ResultInput, legacyFingerprint bool) (Result, error) {
+	var result Result
+	if err := validateResultInput(space, requestID, input); err != nil {
+		return result, err
+	}
+	var payload []byte
+	var err error
+	if legacyFingerprint {
+		payload, err = json.Marshal([]string{input.Kind, input.Content, input.Origin, input.ArtifactHost, input.ArtifactPath})
+	} else {
+		payloadInput := input
+		payloadInput.Checks = append([]ResultCheck{}, input.Checks...)
+		payloadInput.SourceRefs = append([]SourceRef{}, input.SourceRefs...)
+		payload, err = json.Marshal(payloadInput)
+	}
+	if err != nil {
+		return result, err
 	}
 	digest := sha256.Sum256(payload)
 	fingerprint := hex.EncodeToString(digest[:])
+	input = normalizeResultInput(input)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return r, err
+		return result, err
 	}
 	defer tx.Rollback()
 	spaceID, err := ensureSpace(ctx, tx, space)
 	if err != nil {
-		return r, err
+		return result, err
 	}
 	if err = claimRequest(ctx, tx, spaceID, requestID, "add-result", fingerprint); err != nil {
-		return r, err
+		return result, err
 	}
 	var existingID int64
 	err = tx.QueryRowContext(ctx, `SELECT result_id FROM result_requests WHERE space_id=? AND request_id=?`, spaceID, requestID).Scan(&existingID)
 	if err == nil {
-		if err = tx.Commit(); err != nil {
-			return r, err
+		result, err = scanResult(tx.QueryRowContext(ctx, `SELECT `+resultColumns+` FROM results WHERE id=?`, existingID))
+		if err != nil {
+			return result, err
 		}
-		return Result{ID: existingID, Kind: kind, Content: content, Origin: origin, ArtifactHost: artifactHost, ArtifactPath: artifactPath, Revision: 1}, nil
+		return result, tx.Commit()
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return r, err
+		return result, err
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO results(space_id,kind,content,origin,artifact_host,artifact_path,revision) VALUES(?,?,?,?,?,?,1)`, spaceID, kind, content, origin, artifactHost, artifactPath)
+	if err = validateResultLinks(ctx, tx, spaceID, input); err != nil {
+		return result, err
+	}
+	result, err = insertResult(ctx, tx, spaceID, input)
 	if err != nil {
-		return r, err
+		return result, err
 	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		return r, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO result_requests(space_id,request_id,result_id) VALUES(?,?,?)`, spaceID, requestID, id); err != nil {
-		return r, err
+	if _, err = tx.ExecContext(ctx, `INSERT INTO result_requests(space_id,request_id,result_id) VALUES(?,?,?)`, spaceID, requestID, result.ID); err != nil {
+		return result, err
 	}
 	if err = appendUpdate(ctx, tx, spaceID, "result"); err != nil {
-		return r, err
+		return result, err
 	}
 	if err = tx.Commit(); err != nil {
-		return r, err
+		return result, err
 	}
-	return Result{ID: id, Kind: kind, Content: content, Origin: origin, ArtifactHost: artifactHost, ArtifactPath: artifactPath, Revision: 1}, nil
+	return result, nil
 }
 
-func (s *Store) InspectResult(ctx context.Context, id int64) (Result, error) {
+func (s *Store) AddRichResult(ctx context.Context, space, requestID string, input ResultInput) (Result, error) {
+	return s.addRichResult(ctx, space, requestID, input, false)
+}
+
+func (s *Store) AddResult(ctx context.Context, space, requestID, kind, content, origin, artifactHost, artifactPath string) (Result, error) {
+	return s.addRichResult(ctx, space, requestID, ResultInput{Kind: kind, Content: content, Origin: origin, ArtifactHost: artifactHost, ArtifactPath: artifactPath}, true)
+}
+
+func (s *Store) InspectResultInSpace(ctx context.Context, space string, id int64) (Result, error) {
 	var result Result
+	if !validSpace(space) {
+		return result, errors.New("valid space is required")
+	}
 	if id <= 0 {
 		return result, errors.New("result ID is required")
 	}
-	err := s.db.QueryRowContext(ctx, `SELECT id,kind,content,origin,COALESCE(artifact_host,''),COALESCE(artifact_path,''),revision FROM results WHERE id=?`, id).Scan(&result.ID, &result.Kind, &result.Content, &result.Origin, &result.ArtifactHost, &result.ArtifactPath, &result.Revision)
+	result, err := scanResult(s.db.QueryRowContext(ctx, `SELECT `+resultColumns+` FROM results JOIN spaces ON spaces.id=results.space_id WHERE spaces.name=? AND results.id=?`, space, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, errors.New("result not found")
 	}
 	return result, err
-}
-
-func (s *Store) SaveView(ctx context.Context, space, requestID, name, kind string, expectedRevision int64) (View, error) {
-	var view View
-	if !validSpace(space) || requestID == "" || name == "" || len(name) > 128 || (kind != "" && !validKind(kind)) || expectedRevision < 0 {
-		return view, errors.New("invalid view")
-	}
-	payload, err := json.Marshal(struct {
-		Name     string
-		Kind     string
-		Revision int64
-	}{name, kind, expectedRevision})
-	if err != nil {
-		return view, err
-	}
-	digest := sha256.Sum256(payload)
-	fingerprint := hex.EncodeToString(digest[:])
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return view, err
-	}
-	defer tx.Rollback()
-	spaceID, err := ensureSpace(ctx, tx, space)
-	if err != nil {
-		return view, err
-	}
-	if err = claimRequest(ctx, tx, spaceID, requestID, "save-view", fingerprint); err != nil {
-		return view, err
-	}
-	err = tx.QueryRowContext(ctx, `SELECT name,kind_filter,revision FROM view_requests WHERE space_id=? AND request_id=?`, spaceID, requestID).Scan(&view.Name, &view.KindFilter, &view.Revision)
-	if err == nil {
-		return view, tx.Commit()
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return view, err
-	}
-	var current int64
-	if err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT revision FROM views WHERE space_id=? AND name=?),0)`, spaceID, name).Scan(&current); err != nil {
-		return view, err
-	}
-	if current != expectedRevision {
-		return view, ErrStale
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO views(space_id,name,kind_filter,revision) VALUES(?,?,?,?) ON CONFLICT(space_id,name) DO UPDATE SET kind_filter=excluded.kind_filter,revision=excluded.revision`, spaceID, name, kind, current+1); err != nil {
-		return view, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO view_requests(space_id,request_id,name,kind_filter,revision) VALUES(?,?,?,?,?)`, spaceID, requestID, name, kind, current+1); err != nil {
-		return view, err
-	}
-	if err = appendUpdate(ctx, tx, spaceID, "view"); err != nil {
-		return view, err
-	}
-	if err = tx.Commit(); err != nil {
-		return view, err
-	}
-	return View{Name: name, KindFilter: kind, Revision: current + 1}, nil
-}
-
-func (s *Store) OpenView(ctx context.Context, space, name string) (View, []Result, error) {
-	var view View
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return view, nil, err
-	}
-	defer tx.Rollback()
-	if err = tx.QueryRowContext(ctx, `SELECT views.name,views.kind_filter,views.revision FROM views JOIN spaces ON spaces.id=views.space_id WHERE spaces.name=? AND views.name=?`, space, name).Scan(&view.Name, &view.KindFilter, &view.Revision); err != nil {
-		return view, nil, err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT results.id,results.kind,results.content,results.origin,results.artifact_host,results.artifact_path,results.revision FROM results JOIN spaces ON spaces.id=results.space_id WHERE spaces.name=? AND (?='' OR results.kind=?) ORDER BY results.id LIMIT 101`, space, view.KindFilter, view.KindFilter)
-	if err != nil {
-		return view, nil, err
-	}
-	results := []Result{}
-	totalBytes := 0
-	for rows.Next() {
-		var r Result
-		if err = rows.Scan(&r.ID, &r.Kind, &r.Content, &r.Origin, &r.ArtifactHost, &r.ArtifactPath, &r.Revision); err != nil {
-			rows.Close()
-			return view, nil, err
-		}
-		totalBytes += len(r.Content) + len(r.Origin) + len(r.ArtifactHost) + len(r.ArtifactPath)
-		if totalBytes > 2*1024*1024 {
-			rows.Close()
-			return view, nil, errors.New("view exceeds 2 MiB; narrow the filter")
-		}
-		results = append(results, r)
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return view, nil, err
-	}
-	if err = rows.Close(); err != nil {
-		return view, nil, err
-	}
-	if len(results) > 100 {
-		return view, nil, errors.New("view exceeds 100 results; narrow the filter")
-	}
-	return view, results, tx.Commit()
 }

@@ -112,7 +112,7 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 		}
 		switch event.Type {
 		case "ready":
-			if ready || event.SessionID == "" || len(event.SessionID) > 128 || !slices.Equal(event.Tools, []string{"lookup_memory", "propose_memory", "list_routine_connections", "save_routine_draft", "preview_routine", "inspect_routine", "enable_routine", "resume_routine", "pause_routine"}) {
+			if ready || event.SessionID == "" || len(event.SessionID) > 128 || !slices.Equal(event.Tools, []string{"lookup_memory", "propose_memory", "list_routine_connections", "save_routine_draft", "preview_routine", "inspect_routine", "enable_routine", "resume_routine", "pause_routine", "list_views", "save_custom_view", "inspect_view"}) {
 				return outcome, ErrUncertain
 			}
 			if ctx.Err() != nil {

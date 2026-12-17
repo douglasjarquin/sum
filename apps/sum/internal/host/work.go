@@ -311,7 +311,7 @@ func (h *Host) taskNow() int64 {
 }
 
 func (h *Host) handleTask(req protocol.Request) protocol.Response {
-	response := protocol.Response{Version: protocol.Version}
+	response := emptyProtocolResponse(false)
 	now := h.taskNow()
 	ctx := h.requestContext()
 	var task store.WorkTask
@@ -436,6 +436,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	if err != nil {
 		return task, err
 	}
+	servingRoot := cwd
 	req.Cwd = cwd
 	req, err = frozenLaunchRequest(req, task.Selection)
 	if err != nil {
@@ -689,6 +690,10 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 			_ = h.store.NoteReservation(ctx, req.Space, task.ID, task.Selection.ID, task.Selection.ReservationID, admission.Uncertain)
 		}
 		return store.WorkTask{}, err
+	}
+	if err = h.recordWorkerServedSources(ctx, req.Space, servingRoot, req.TaskID, intent.ID); err != nil {
+		h.scopeMu.Unlock()
+		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", err)
 	}
 	h.markInFlight(intent.ID, true)
 	h.scopeMu.Unlock()
