@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/diagnostics"
+	"github.com/douglasjarquin/sum/apps/sum/internal/redact"
 )
 
 func runDoctor(base string, args []string) error {
@@ -35,7 +36,7 @@ func runDoctor(base string, args []string) error {
 	}
 	if export != "" {
 		if err = diagnostics.WriteExport(report, export); err != nil {
-			return err
+			return errors.New(redact.String(err.Error()))
 		}
 	}
 	if jsonOutput {
@@ -48,7 +49,7 @@ func runDoctor(base string, args []string) error {
 		fmt.Print(diagnostics.Text(report))
 	}
 	if export != "" {
-		fmt.Fprintf(os.Stderr, "diagnostic export written: %s\n", export)
+		fmt.Fprintf(os.Stderr, "diagnostic export written: %s\n", redact.String(export))
 	}
 	return nil
 }

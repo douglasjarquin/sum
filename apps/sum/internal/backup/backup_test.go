@@ -21,9 +21,22 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func prepareRuntime(t *testing.T) (string, store.Connection) {
+func prepareExistingTargetState(t *testing.T, runtimeDir string) {
 	t.Helper()
-	runtimeDir := filepath.Join(t.TempDir(), "runtime")
+	if err := os.MkdirAll(runtimeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(filepath.Join(runtimeDir, "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = database.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func prepareRuntimeAt(t *testing.T, runtimeDir string) store.Connection {
+	t.Helper()
 	if err := os.MkdirAll(runtimeDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +70,13 @@ func prepareRuntime(t *testing.T) (string, store.Connection) {
 	if err := os.WriteFile(artifact, []byte("host-local evidence\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return runtimeDir, connection
+	return connection
+}
+
+func prepareRuntime(t *testing.T) (string, store.Connection) {
+	t.Helper()
+	runtimeDir := filepath.Join(t.TempDir(), "runtime")
+	return runtimeDir, prepareRuntimeAt(t, runtimeDir)
 }
 
 func fileSHA(t *testing.T, path string) string {
@@ -293,6 +312,7 @@ func TestApprovedRestorePreservesValidEncryptedCustodyInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "restored")
+	prepareExistingTargetState(t, target)
 	custody, err := auth.OpenFileCustody(filepath.Join(target, "custody"))
 	if err != nil {
 		t.Fatal(err)

@@ -145,6 +145,91 @@ func TestApprovedDoctorJSONExportStdoutIsSingleJSONDocument(t *testing.T) {
 	}
 }
 
+func TestApprovedDoctorOutputNeverDisclosesExportPathOrCommandStderr(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state-token=CANARY123")
+	if err := os.MkdirAll(filepath.Join(stateDir, "sum", "runtime"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf '%s\\n' 'UNLABELED-STDERR-SECRET-999' >&2\nexit 2\n"
+	if err := os.WriteFile(filepath.Join(bin, "remainder"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("SUM_STATE_DIR", stateDir)
+	t.Setenv("HC_SOCKET", "")
+	t.Setenv("EDITOR", "")
+	export := filepath.Join(stateDir, "report")
+	stdout, stderr, err := captureCLIOutput(t, func() error {
+		return runDoctor("", []string{"--json", "--export", export})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported, err := os.ReadFile(export)
+	if err != nil {
+		t.Fatal(err)
+	}
+	combined := stdout + stderr + string(exported)
+	for _, canary := range []string{"CANARY123", "UNLABELED-STDERR-SECRET-999"} {
+		if strings.Contains(combined, canary) {
+			t.Fatalf("doctor output leaked canary %q:\nstdout:\n%s\nstderr:\n%s\nexport:\n%s", canary, stdout, stderr, exported)
+		}
+	}
+	var report map[string]any
+	if err = json.Unmarshal([]byte(stdout), &report); err != nil || report["schema"] != "sum-doctor-v1" {
+		t.Fatalf("doctor stdout is not the expected JSON report: %v\n%s", err, stdout)
+	}
+	if !strings.Contains(stderr, "diagnostic export written: ") || !strings.Contains(stderr, "token=[redacted]") {
+		t.Fatalf("doctor export acknowledgement missing or not redacted: %q", stderr)
+	}
+}
+
+func TestApprovedDoctorExportErrorRedactsSensitivePath(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state-token=CANARY123")
+	protected := filepath.Join(stateDir, "protected")
+	if err := os.MkdirAll(filepath.Join(stateDir, "sum", "runtime"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(protected, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(protected, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(protected, 0700); err != nil {
+			t.Errorf("restore protected fixture permissions: %v", err)
+		}
+	})
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("SUM_STATE_DIR", stateDir)
+	t.Setenv("HC_SOCKET", "")
+	t.Setenv("EDITOR", "")
+	export := filepath.Join(protected, "report")
+	_, _, err := captureCLIOutput(t, func() error {
+		return runDoctor("", []string{"--json", "--export", export})
+	})
+	if err == nil {
+		t.Fatal("doctor export unexpectedly succeeded in an unwritable directory")
+	}
+	if strings.Contains(err.Error(), "CANARY123") {
+		t.Fatalf("doctor export error leaked sensitive path: %v", err)
+	}
+	if !strings.Contains(err.Error(), "token=[redacted]") {
+		t.Fatalf("doctor export error was not redacted: %v", err)
+	}
+}
+
 func TestApprovedBackupRestoreJSONOutputRedactsSensitivePaths(t *testing.T) {
 	root := t.TempDir()
 	runtimeDir := filepath.Join(root, "state-token=secret-canary-123", "runtime")

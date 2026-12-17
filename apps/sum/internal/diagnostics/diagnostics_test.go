@@ -306,7 +306,7 @@ func TestApprovedDoctorExportRefusesSymlinkPath(t *testing.T) {
 	}
 }
 
-func TestApprovedDoctorRedactsTopLevelPathsAndBoundedCommandEvidence(t *testing.T) {
+func TestApprovedDoctorRedactsTopLevelPathsAndUsesStructuredCommandFailure(t *testing.T) {
 	root := shortTemp(t)
 	stateDir := filepath.Join(root, "state-token=secret-canary-123")
 	if err := os.MkdirAll(filepath.Join(stateDir, "sum", "runtime"), 0700); err != nil {
@@ -314,7 +314,7 @@ func TestApprovedDoctorRedactsTopLevelPathsAndBoundedCommandEvidence(t *testing.
 	}
 	bin := filepath.Join(root, "bin")
 	longNoise := strings.Repeat("A", 1000)
-	script := "#!/bin/sh\nprintf 'failure token=secret-canary-123 \\001" + longNoise + "\\n' >&2\nexit 2\n"
+	script := "#!/bin/sh\nprintf 'failure token=secret-canary-123 UNLABELED-STDERR-SECRET-999 \\001" + longNoise + "\\n' >&2\nexit 2\n"
 	writeExecutable(t, filepath.Join(bin, "remainder"), script)
 	t.Setenv("PATH", bin)
 	t.Setenv("SUM_STATE_DIR", stateDir)
@@ -337,8 +337,8 @@ func TestApprovedDoctorRedactsTopLevelPathsAndBoundedCommandEvidence(t *testing.
 		t.Fatal(err)
 	}
 	combined := Text(report) + string(jsonBody) + string(exported)
-	if strings.Contains(combined, "secret-canary-123") {
-		t.Fatalf("doctor output leaked token canary:\n%s", combined)
+	if strings.Contains(combined, "secret-canary-123") || strings.Contains(combined, "UNLABELED-STDERR-SECRET-999") {
+		t.Fatalf("doctor output leaked a token or unlabeled stderr canary:\n%s", combined)
 	}
 	if strings.ContainsRune(combined, '\x01') {
 		t.Fatalf("doctor output leaked raw control text:\n%s", combined)
@@ -347,9 +347,11 @@ func TestApprovedDoctorRedactsTopLevelPathsAndBoundedCommandEvidence(t *testing.
 		t.Fatalf("doctor output did not redact credential-shaped evidence:\n%s", combined)
 	}
 	remainder := checkByName(report, "remainder")
-	stderr, ok := remainder.Details["stderr"].(string)
-	if !ok || len([]rune(stderr)) > 241 {
-		t.Fatalf("remainder stderr evidence is missing or unbounded: %+v", remainder.Details)
+	if _, present := remainder.Details["stderr"]; present {
+		t.Fatalf("remainder probe emitted raw stderr evidence: %+v", remainder.Details)
+	}
+	if remainder.Details["probe_error_kind"] != "exit_nonzero" || remainder.Details["exit_code"] != 2 {
+		t.Fatalf("remainder probe failure is not structured: %+v", remainder.Details)
 	}
 }
 

@@ -27,6 +27,8 @@ const (
 	StateReauthRequired = "reauth_required"
 )
 
+var errCustodyRecordCorrupt = errors.New("custody record is corrupt")
+
 type Credential struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token,omitempty"`
@@ -195,7 +197,7 @@ func (c *FileCustody) decrypt(body []byte) (Record, envelope, error) {
 	var wrapped envelope
 	var record Record
 	if err := json.Unmarshal(body, &wrapped); err != nil || wrapped.Version != 1 {
-		return record, wrapped, errors.New("custody record is corrupt")
+		return record, wrapped, errCustodyRecordCorrupt
 	}
 	key, err := c.encryptionKey(false)
 	if err != nil {
@@ -216,6 +218,9 @@ func (c *FileCustody) decrypt(body []byte) (Record, envelope, error) {
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
 		return record, wrapped, err
+	}
+	if len(nonce) != gcm.NonceSize() || len(ciphertext) < gcm.Overhead() {
+		return record, wrapped, errCustodyRecordCorrupt
 	}
 	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
 	if err != nil {

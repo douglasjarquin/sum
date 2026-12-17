@@ -56,10 +56,11 @@ type Report struct {
 }
 
 type CommandResult struct {
-	Stdout string
-	Stderr string
-	Exit   int
-	Err    error
+	Stdout  string
+	Stderr  string
+	Exit    int
+	Err     error
+	Timeout bool
 }
 
 type CommandRunner func(ctx context.Context, path string, args ...string) CommandResult

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -58,6 +59,80 @@ func validRepairBackup(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return backupDir
+}
+
+func inventoryTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	inventory := map[string]string{}
+	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case entry.IsDir():
+			inventory[relative] = "dir " + info.Mode().String()
+		case entry.Type()&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			inventory[relative] = "symlink " + info.Mode().String() + " -> " + target
+		case info.Mode().IsRegular():
+			sha := "unreadable"
+			if _, err := os.ReadFile(path); err == nil {
+				sha = fileSHA(t, path)
+			}
+			inventory[relative] = fmt.Sprintf("file %s size=%d sha256=%s", info.Mode().String(), info.Size(), sha)
+		default:
+			inventory[relative] = "special " + info.Mode().String()
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return inventory
+}
+
+func assertSameInventory(t *testing.T, before, after map[string]string, label string) {
+	t.Helper()
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("%s changed during rejected restore:\nbefore: %#v\nafter: %#v", label, before, after)
+	}
+}
+
+func copyFileForTest(t *testing.T, source, destination string) {
+	t.Helper()
+	body, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(destination, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireCaseInsensitiveFilesystem(t *testing.T, dir string) {
+	t.Helper()
+	lower := filepath.Join(dir, "caseprobe")
+	if err := os.Mkdir(lower, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lowerInfo, err := os.Stat(lower)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperInfo, err := os.Stat(filepath.Join(dir, "CASEPROBE"))
+	if err != nil || !os.SameFile(lowerInfo, upperInfo) {
+		t.Skip("test requires a case-insensitive filesystem")
+	}
 }
 
 func TestApprovedRestoreRefusesUnrelatedTargetBeforeMutation(t *testing.T) {
@@ -118,9 +193,7 @@ func TestApprovedRestoreAcceptsCompletelyEmptyTarget(t *testing.T) {
 func TestApprovedRestoreRefusesNewerTargetSchemaWithoutClobbering(t *testing.T) {
 	backupDir := validRepairBackup(t)
 	target := filepath.Join(t.TempDir(), "target")
-	if err := os.MkdirAll(target, 0700); err != nil {
-		t.Fatal(err)
-	}
+	prepareExistingTargetState(t, target)
 	databasePath := filepath.Join(target, "state.sqlite")
 	db, err := sql.Open("sqlite", databasePath)
 	if err != nil {
@@ -140,6 +213,263 @@ func TestApprovedRestoreRefusesNewerTargetSchemaWithoutClobbering(t *testing.T) 
 	if got := fileSHA(t, databasePath); got != before {
 		t.Fatalf("newer target database bytes changed: %s != %s", got, before)
 	}
+}
+
+func TestApprovedRestoreRefusesRuntimeLookalikeTreesBeforeMutation(t *testing.T) {
+	backupDir := validRepairBackup(t)
+	fixtures := []struct {
+		name  string
+		setup func(t *testing.T, target string)
+		want  string
+	}{
+		{
+			name: "logs-only tree",
+			setup: func(t *testing.T, target string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(target, "logs"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(target, "logs", "marker"), []byte("keep logs\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "positive sum runtime ownership",
+		},
+		{
+			name: "artifacts-only tree",
+			setup: func(t *testing.T, target string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(target, "artifacts"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(target, "artifacts", "marker"), []byte("keep artifacts\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "positive sum runtime ownership",
+		},
+		{
+			name: "foreign sqlite database",
+			setup: func(t *testing.T, target string) {
+				t.Helper()
+				db, err := sql.Open("sqlite", filepath.Join(target, "state.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = db.Exec(`CREATE TABLE foreign_data (id INTEGER PRIMARY KEY, body TEXT)`); err != nil {
+					db.Close()
+					t.Fatal(err)
+				}
+				if err = db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "recognized sum schema",
+		},
+		{
+			name: "foreign sqlite database claiming sum version",
+			setup: func(t *testing.T, target string) {
+				t.Helper()
+				db, err := sql.Open("sqlite", filepath.Join(target, "state.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = db.Exec(`CREATE TABLE foreign_data (id INTEGER PRIMARY KEY, body TEXT)`); err != nil {
+					db.Close()
+					t.Fatal(err)
+				}
+				if _, err = db.Exec(fmt.Sprintf("PRAGMA user_version=%d", store.SchemaVersion)); err != nil {
+					db.Close()
+					t.Fatal(err)
+				}
+				if err = db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "recognized sum",
+		},
+	}
+	for _, fixture := range fixtures {
+		t.Run(fixture.name, func(t *testing.T) {
+			parent := t.TempDir()
+			target := filepath.Join(parent, "unrelated")
+			if err := os.MkdirAll(target, 0755); err != nil {
+				t.Fatal(err)
+			}
+			fixture.setup(t, target)
+			beforeTarget := inventoryTree(t, target)
+			beforeParent := inventoryTree(t, parent)
+			if _, err := Restore(context.Background(), backupDir, target); err == nil || !strings.Contains(err.Error(), fixture.want) {
+				t.Fatalf("lookalike target restore error: %v want substring %q", err, fixture.want)
+			}
+			assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+			assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+			if _, err := os.Lstat(filepath.Join(parent, ".unrelated.runtime.lock")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected lookalike target created a sibling runtime lock: %v", err)
+			}
+		})
+	}
+}
+
+func TestApprovedRestoreFailsClosedForUnreadableOrMalformedTargetDatabase(t *testing.T) {
+	backupDir := validRepairBackup(t)
+
+	t.Run("non-sqlite garbage", func(t *testing.T) {
+		parent := t.TempDir()
+		target := filepath.Join(parent, "runtime")
+		if err := os.MkdirAll(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		databasePath := filepath.Join(target, "state.sqlite")
+		if err := os.WriteFile(databasePath, []byte("not a sqlite database\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		beforeSHA := fileSHA(t, databasePath)
+		beforeTarget := inventoryTree(t, target)
+		beforeParent := inventoryTree(t, parent)
+		if _, err := Restore(context.Background(), backupDir, target); err == nil {
+			t.Fatal("restore replaced non-SQLite target garbage")
+		}
+		if got := fileSHA(t, databasePath); got != beforeSHA {
+			t.Fatalf("non-SQLite target bytes changed: %s != %s", got, beforeSHA)
+		}
+		assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+		assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+	})
+
+	t.Run("chmod 000 newer schema", func(t *testing.T) {
+		parent := t.TempDir()
+		target := filepath.Join(parent, "runtime")
+		prepareExistingTargetState(t, target)
+		databasePath := filepath.Join(target, "state.sqlite")
+		db, err := sql.Open("sqlite", databasePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`PRAGMA user_version=12`); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		beforeSHA := fileSHA(t, databasePath)
+		if err = os.Chmod(databasePath, 0000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(databasePath, 0600); err != nil {
+				t.Errorf("restore database fixture permissions: %v", err)
+			}
+		})
+		beforeTarget := inventoryTree(t, target)
+		beforeParent := inventoryTree(t, parent)
+		if _, err = Restore(context.Background(), backupDir, target); err == nil {
+			t.Fatal("restore replaced an unreadable newer target database")
+		}
+		assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+		assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+		if err = os.Chmod(databasePath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := fileSHA(t, databasePath); got != beforeSHA {
+			t.Fatalf("unreadable target database bytes changed: %s != %s", got, beforeSHA)
+		}
+	})
+}
+
+func TestApprovedRejectedRestoreDoesNotCreateSQLiteSidecarsOrSiblingLock(t *testing.T) {
+	backupDir := validRepairBackup(t)
+	sourceRoot := t.TempDir()
+	source := filepath.Join(sourceRoot, "source-runtime")
+	if err := os.MkdirAll(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(filepath.Join(source, "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = database.Send(context.Background(), "ops", "wal-fixture", "write retained in WAL"); err != nil {
+		t.Fatal(err)
+	}
+	sourceDatabase := filepath.Join(source, "state.sqlite")
+	if _, err = os.Lstat(sourceDatabase + "-wal"); err != nil {
+		database.Close()
+		t.Fatalf("WAL fixture did not retain a write-ahead log: %v", err)
+	}
+	parent := t.TempDir()
+	target := filepath.Join(parent, "runtime")
+	if err = os.MkdirAll(filepath.Join(target, "custody"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	copyFileForTest(t, sourceDatabase, filepath.Join(target, "state.sqlite"))
+	copyFileForTest(t, sourceDatabase+"-wal", filepath.Join(target, "state.sqlite-wal"))
+	if _, err = os.Lstat(sourceDatabase + "-shm"); err == nil {
+		copyFileForTest(t, sourceDatabase+"-shm", filepath.Join(target, "state.sqlite-shm"))
+	}
+	if err = database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(target, "custody", "custody.key"), []byte("malformed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	inspection, err := store.Inspect(context.Background(), filepath.Join(target, "state.sqlite"))
+	if err != nil || inspection.UserVersion != store.SchemaVersion {
+		t.Fatalf("WAL-aware isolated inspection did not recover the copied schema: %+v %v", inspection, err)
+	}
+	beforeTarget := inventoryTree(t, target)
+	beforeParent := inventoryTree(t, parent)
+	if _, err = Restore(context.Background(), backupDir, target); err == nil || !strings.Contains(err.Error(), "custody.key") {
+		t.Fatalf("malformed custody over WAL target error: %v", err)
+	}
+	assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+	assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, statErr := os.Lstat(filepath.Join(target, "state.sqlite"+suffix)); statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("target sidecar %s inspection error: %v", suffix, statErr)
+		}
+	}
+	if _, err = os.Lstat(filepath.Join(parent, ".runtime.runtime.lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected WAL custody target created a sibling runtime lock: %v", err)
+	}
+}
+
+func TestApprovedBackupRestoreRejectsCaseInsensitivePhysicalOverlap(t *testing.T) {
+	t.Run("backup destination inside mixed-case runtime", func(t *testing.T) {
+		parent := t.TempDir()
+		requireCaseInsensitiveFilesystem(t, parent)
+		runtimeDir := filepath.Join(parent, "renamed")
+		prepareRuntimeAt(t, runtimeDir)
+		destination := filepath.Join(parent, "RENAMED", "missing", "bak")
+		if _, err := Backup(context.Background(), runtimeDir, destination); err == nil || !strings.Contains(err.Error(), "physically outside") {
+			t.Fatalf("mixed-case backup overlap error: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(runtimeDir, "missing", "bak")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("mixed-case overlapping backup was created: %v", err)
+		}
+	})
+
+	t.Run("restore backup inside mixed-case runtime", func(t *testing.T) {
+		parent := t.TempDir()
+		requireCaseInsensitiveFilesystem(t, parent)
+		target := filepath.Join(parent, "caseDir")
+		prepareRuntimeAt(t, target)
+		backupDir := validRepairBackup(t)
+		nestedBackup := filepath.Join(target, "logs", "bak")
+		if err := os.MkdirAll(filepath.Dir(nestedBackup), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(backupDir, nestedBackup); err != nil {
+			t.Fatal(err)
+		}
+		mixedCaseBackup := filepath.Join(parent, "CASEDIR", "logs", "bak")
+		if _, err := Restore(context.Background(), mixedCaseBackup, target); err == nil || !strings.Contains(err.Error(), "physically disjoint") {
+			t.Fatalf("mixed-case restore overlap error: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(nestedBackup, "manifest.json")); err != nil {
+			t.Fatalf("mixed-case overlapping backup was deleted or mutated: %v", err)
+		}
+	})
 }
 
 func TestApprovedBackupRestoreRejectSymlinkedPhysicalOverlap(t *testing.T) {
@@ -180,17 +510,20 @@ func TestApprovedBackupRestoreRejectSymlinkedPhysicalOverlap(t *testing.T) {
 
 func TestApprovedRestoreFailsClosedForMalformedOrCorruptCustody(t *testing.T) {
 	backupDir := validRepairBackup(t)
+	stateHashes := map[string]string{}
 	newTarget := func() string {
 		target := filepath.Join(t.TempDir(), "target")
+		prepareExistingTargetState(t, target)
+		stateHashes[target] = fileSHA(t, filepath.Join(target, "state.sqlite"))
 		if err := os.MkdirAll(filepath.Join(target, "custody"), 0700); err != nil {
 			t.Fatal(err)
 		}
 		return target
 	}
-	assertNoDatabase := func(target string) {
+	assertStateUnchanged := func(target string) {
 		t.Helper()
-		if _, err := os.Lstat(filepath.Join(target, "state.sqlite")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("corrupt custody restore created or replaced state.sqlite: %v", err)
+		if got := fileSHA(t, filepath.Join(target, "state.sqlite")); got != stateHashes[target] {
+			t.Fatal("corrupt custody restore replaced the target state database")
 		}
 	}
 
@@ -207,7 +540,7 @@ func TestApprovedRestoreFailsClosedForMalformedOrCorruptCustody(t *testing.T) {
 		if got := fileSHA(t, keyPath); got != before {
 			t.Fatal("malformed custody key changed during refused restore")
 		}
-		assertNoDatabase(target)
+		assertStateUnchanged(target)
 	})
 
 	t.Run("invalid short record name", func(t *testing.T) {
@@ -223,7 +556,7 @@ func TestApprovedRestoreFailsClosedForMalformedOrCorruptCustody(t *testing.T) {
 		if _, err := Restore(context.Background(), backupDir, target); err == nil || !strings.Contains(err.Error(), "invalid name") {
 			t.Fatalf("invalid custody record name error: %v", err)
 		}
-		assertNoDatabase(target)
+		assertStateUnchanged(target)
 	})
 
 	t.Run("ciphertext authentication failure", func(t *testing.T) {
@@ -253,8 +586,45 @@ func TestApprovedRestoreFailsClosedForMalformedOrCorruptCustody(t *testing.T) {
 		if got := fileSHA(t, entries[0]); got != before {
 			t.Fatal("corrupt custody record changed during refused restore")
 		}
-		assertNoDatabase(target)
+		assertStateUnchanged(target)
 	})
+}
+
+func TestApprovedRestoreFailsClosedForMalformedCustodyNonceWithoutPanic(t *testing.T) {
+	backupDir := validRepairBackup(t)
+	for _, fixture := range []struct {
+		name  string
+		nonce string
+	}{
+		{name: "short nonce", nonce: "00"},
+		{name: "empty nonce", nonce: ""},
+		{name: "oversized nonce", nonce: strings.Repeat("00", 32)},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			parent := t.TempDir()
+			target := filepath.Join(parent, "runtime")
+			prepareExistingTargetState(t, target)
+			custodyDir := filepath.Join(target, "custody")
+			if err := os.MkdirAll(custodyDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(custodyDir, "custody.key"), []byte(strings.Repeat("0", 64)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			recordPath := filepath.Join(custodyDir, strings.Repeat("a", 64)+".sec")
+			body := []byte(`{"version":1,"nonce":"` + fixture.nonce + `","ciphertext":"ab"}`)
+			if err := os.WriteFile(recordPath, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			beforeTarget := inventoryTree(t, target)
+			beforeParent := inventoryTree(t, parent)
+			if _, err := Restore(context.Background(), backupDir, target); err == nil || !strings.Contains(err.Error(), "authenticated and decrypted") {
+				t.Fatalf("malformed nonce custody restore error: %v", err)
+			}
+			assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+			assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+		})
+	}
 }
 
 func TestApprovedRestoreCleanEmptyCustodyRequiresReauthentication(t *testing.T) {
@@ -264,6 +634,7 @@ func TestApprovedRestoreCleanEmptyCustodyRequiresReauthentication(t *testing.T) 
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "target")
+	prepareExistingTargetState(t, target)
 	if err := os.MkdirAll(filepath.Join(target, "custody"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -425,6 +796,72 @@ func TestApprovedRestoreDetectsPostValidationConcurrentSourceTamper(t *testing.T
 	}
 	if copyErr == nil || !strings.Contains(copyErr.Error(), "approved checksum") {
 		t.Fatalf("post-validation tamper staging error: %v", copyErr)
+	}
+}
+
+func TestApprovedRestoreRejectsConcurrentCustodyMutationOnStagedCopy(t *testing.T) {
+	runtimeDir, connection := prepareRuntime(t)
+	backupDir := filepath.Join(t.TempDir(), "backup")
+	if _, err := Backup(context.Background(), runtimeDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	target := filepath.Join(parent, "runtime")
+	prepareExistingTargetState(t, target)
+	custody, err := auth.OpenFileCustody(filepath.Join(target, "custody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.Put(context.Background(), auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch), auth.Credential{AccessToken: "valid-before-concurrent-mutation", TokenType: "Bearer"}); err != nil {
+		t.Fatal(err)
+	}
+	records, err := filepath.Glob(filepath.Join(target, "custody", "*.sec"))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("custody record fixture: %+v %v", records, err)
+	}
+	recordPath := records[0]
+	beforeTarget := inventoryTree(t, target)
+	beforeParent := inventoryTree(t, parent)
+	mutated := false
+	restoreCustodyCopyProbeForTest = func() {
+		if mutated {
+			return
+		}
+		mutated = true
+		if err := os.WriteFile(recordPath, []byte("corrupt ciphertext"), 0600); err != nil {
+			t.Errorf("mutate custody record in probe: %v", err)
+		}
+	}
+	defer func() { restoreCustodyCopyProbeForTest = nil }()
+	if _, err = Restore(context.Background(), backupDir, target); err == nil || !strings.Contains(err.Error(), "staged credential custody validation") {
+		t.Fatalf("concurrent staged custody mutation error: %v", err)
+	}
+	if !mutated {
+		t.Fatal("custody copy probe did not run")
+	}
+	recordRelative := filepath.Join("custody", filepath.Base(recordPath))
+	afterTarget := inventoryTree(t, target)
+	if afterTarget[recordRelative] == beforeTarget[recordRelative] {
+		t.Fatal("probe mutation did not change the source custody record")
+	}
+	delete(beforeTarget, recordRelative)
+	delete(afterTarget, recordRelative)
+	assertSameInventory(t, beforeTarget, afterTarget, "target inventory outside the probe-mutated record")
+	parentRecordRelative := filepath.Join("runtime", recordRelative)
+	afterParent := inventoryTree(t, parent)
+	if afterParent[parentRecordRelative] == beforeParent[parentRecordRelative] {
+		t.Fatal("probe mutation did not change the parent inventory record")
+	}
+	delete(beforeParent, parentRecordRelative)
+	delete(afterParent, parentRecordRelative)
+	if _, present := afterParent[".runtime.runtime.lock"]; !present {
+		t.Fatal("legitimately acquired runtime transition lock is missing after restore")
+	}
+	delete(afterParent, ".runtime.runtime.lock")
+	assertSameInventory(t, beforeParent, afterParent, "parent inventory outside the probe-mutated record and legitimate transition lock")
+	body, err := os.ReadFile(recordPath)
+	if err != nil || string(body) != "corrupt ciphertext" {
+		t.Fatalf("restore rewrote the probe-mutated custody record: %q %v", body, err)
 	}
 }
 

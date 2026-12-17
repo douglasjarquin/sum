@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -523,21 +524,68 @@ func copyCustodyTree(source, destination string) (bool, error) {
 	if !info.IsDir() {
 		return false, errors.New("existing credential custody is not a directory")
 	}
-	walkErr := filepath.WalkDir(source, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	root, err := os.OpenRoot(source)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return false, err
+	}
+	if err = os.MkdirAll(destination, 0700); err != nil {
+		return false, err
+	}
+	if err = os.Chmod(destination, 0700); err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		before, statErr := root.Lstat(name)
+		if statErr != nil {
+			return false, statErr
 		}
-		relative, relErr := filepath.Rel(source, path)
-		if relErr != nil {
-			return relErr
+		if before.IsDir() {
+			return false, errors.New("existing credential custody contains an unexpected nested directory")
 		}
-		target := filepath.Join(destination, relative)
-		if entry.IsDir() {
-			return os.MkdirAll(target, 0700)
+		if entry.Type()&os.ModeSymlink != 0 || !before.Mode().IsRegular() {
+			return false, errors.New("existing credential custody contains a symlink or non-regular file")
 		}
-		return copyRegularFile(path, target, false)
-	})
-	return true, walkErr
+		input, openErr := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+		if openErr != nil {
+			return false, openErr
+		}
+		opened, statErr := input.Stat()
+		if statErr != nil {
+			input.Close()
+			return false, statErr
+		}
+		if !os.SameFile(before, opened) || !opened.Mode().IsRegular() || !singlyLinked(opened) {
+			input.Close()
+			return false, errors.New("existing credential custody file changed identity before copying")
+		}
+		output, createErr := os.OpenFile(filepath.Join(destination, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if createErr != nil {
+			input.Close()
+			return false, createErr
+		}
+		_, copyErr := io.Copy(output, input)
+		closeInputErr := input.Close()
+		closeOutputErr := output.Close()
+		if copyErr != nil {
+			return false, copyErr
+		}
+		if closeInputErr != nil {
+			return false, closeInputErr
+		}
+		if closeOutputErr != nil {
+			return false, closeOutputErr
+		}
+		if err = os.Chmod(filepath.Join(destination, name), 0600); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func custodyState(ctx context.Context, custodyDir, connectionID, accountEpoch string) string {
@@ -710,6 +758,7 @@ func restorePayloadFiles(validated validatedBackup, stage string) error {
 }
 
 var restoreSwapProbeForTest func()
+var restoreCustodyCopyProbeForTest func()
 
 func restoreSwap(runtimeDir, stage string) (warning string, err error) {
 	parent := filepath.Dir(runtimeDir)
@@ -764,7 +813,7 @@ func runtimeEntryKind(name string) string {
 	}
 }
 
-func validateRestoreTarget(runtimeDir string) error {
+func validateRestoreTarget(ctx context.Context, runtimeDir string) error {
 	info, err := os.Lstat(runtimeDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -779,6 +828,10 @@ func validateRestoreTarget(runtimeDir string) error {
 	if err != nil {
 		return err
 	}
+	if len(entries) == 0 {
+		return nil
+	}
+	hasDatabase := false
 	for _, entry := range entries {
 		kind := runtimeEntryKind(entry.Name())
 		if kind == "" {
@@ -793,6 +846,9 @@ func validateRestoreTarget(runtimeDir string) error {
 			if entry.Type()&os.ModeSymlink != 0 || !entryInfo.Mode().IsRegular() {
 				return fmt.Errorf("restore target entry %s is not a regular file expected in a sum runtime", entry.Name())
 			}
+			if entry.Name() == "state.sqlite" {
+				hasDatabase = true
+			}
 		case "socket":
 			if entryInfo.Mode()&os.ModeSocket == 0 {
 				return fmt.Errorf("restore target entry %s is not the expected host socket", entry.Name())
@@ -803,7 +859,10 @@ func validateRestoreTarget(runtimeDir string) error {
 			}
 		}
 	}
-	return nil
+	if !hasDatabase {
+		return errors.New("non-empty restore target does not contain state.sqlite; restore requires positive sum runtime ownership before replacement")
+	}
+	return validateExistingTargetSchema(ctx, runtimeDir)
 }
 
 func validateExistingTargetSchema(ctx context.Context, runtimeDir string) error {
@@ -811,8 +870,20 @@ func validateExistingTargetSchema(ctx context.Context, runtimeDir string) error 
 	if info.Exists && info.UserVersion > store.SchemaVersion {
 		return fmt.Errorf("existing target database schema version %d is newer than this binary's supported schema version %d; upgrade sum before restoring so the newer database is not downgraded or overwritten", info.UserVersion, store.SchemaVersion)
 	}
-	if inspectErr != nil && strings.Contains(inspectErr.Error(), "unsupported database version") {
-		return fmt.Errorf("existing target database cannot be replaced safely: %w", inspectErr)
+	if inspectErr != nil {
+		return fmt.Errorf("existing target database cannot be inspected safely before replacement: %w", inspectErr)
+	}
+	if !info.Exists {
+		return errors.New("non-empty restore target does not contain state.sqlite; restore requires positive sum runtime ownership before replacement")
+	}
+	if info.UserVersion == 0 {
+		return errors.New("existing target database does not contain a recognized sum schema; restore refuses to replace unrecognized data")
+	}
+	if info.UserVersion > store.SchemaVersion {
+		return fmt.Errorf("existing target database schema version %d is newer than this binary's supported schema version %d; upgrade sum before restoring so the newer database is not downgraded or overwritten", info.UserVersion, store.SchemaVersion)
+	}
+	if info.Integrity != "ok" {
+		return errors.New("existing target database failed SQLite integrity validation; restore refuses to replace it")
 	}
 	return nil
 }
@@ -878,6 +949,12 @@ func Restore(ctx context.Context, backupDir, runtimeDir string) (RestoreReport, 
 	if err != nil {
 		return report, err
 	}
+	if err = validateRestoreTarget(ctx, runtimeDir); err != nil {
+		return report, err
+	}
+	if err = validateCustodyTree(filepath.Join(runtimeDir, "custody")); err != nil {
+		return report, err
+	}
 	transitionLock, err := runlock.Acquire(runtimeDir, true)
 	if err != nil {
 		if errors.Is(err, runlock.ErrContended) {
@@ -888,10 +965,7 @@ func Restore(ctx context.Context, backupDir, runtimeDir string) (RestoreReport, 
 	defer func() {
 		_ = runlock.Release(transitionLock)
 	}()
-	if err = validateRestoreTarget(runtimeDir); err != nil {
-		return report, err
-	}
-	if err = validateExistingTargetSchema(ctx, runtimeDir); err != nil {
+	if err = validateRestoreTarget(ctx, runtimeDir); err != nil {
 		return report, err
 	}
 	if err = validateCustodyTree(filepath.Join(runtimeDir, "custody")); err != nil {
@@ -923,9 +997,17 @@ func Restore(ctx context.Context, backupDir, runtimeDir string) (RestoreReport, 
 	if err != nil {
 		return report, err
 	}
+	if probe := restoreCustodyCopyProbeForTest; probe != nil {
+		probe()
+	}
 	custodyPreserved, err := copyCustodyTree(filepath.Join(runtimeDir, "custody"), filepath.Join(stage, "custody"))
 	if err != nil {
 		return report, fmt.Errorf("preserve existing encrypted credential custody: %w", err)
+	}
+	if custodyPreserved {
+		if err = validateCustodyTree(filepath.Join(stage, "custody")); err != nil {
+			return report, fmt.Errorf("staged credential custody validation failed before reconciliation: %w", err)
+		}
 	}
 	reconciled, reauth, rebaseCount, err := reconcileStaged(ctx, filepath.Join(stage, "state.sqlite"), filepath.Join(stage, "custody"), rebases, []string{"local", "localhost", validated.manifest.RuntimeArtifactHost}, time.Now().UnixMilli())
 	if err != nil {

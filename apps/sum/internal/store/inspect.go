@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -118,6 +120,121 @@ func countIf(ctx context.Context, db *sql.DB, exists bool, query string, args ..
 	return count, nil
 }
 
+func copyInspectionFile(source, destination string) error {
+	info, err := os.Lstat(source)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("database inspection source is not a regular file")
+	}
+	input, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(output, input)
+	closeErr := output.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Chmod(destination, 0600)
+}
+
+func isolatedDatabaseCopy(path string) (string, func(), error) {
+	tempDir, err := os.MkdirTemp("", "sum-store-inspect-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(tempDir) }
+	if err = os.Chmod(tempDir, 0700); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	copyPath := filepath.Join(tempDir, "state.sqlite")
+	if err = copyInspectionFile(path, copyPath); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		source := path + suffix
+		info, statErr := os.Lstat(source)
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			cleanup()
+			return "", nil, statErr
+		}
+		if !info.Mode().IsRegular() {
+			cleanup()
+			return "", nil, fmt.Errorf("database inspection sidecar %s is not a regular file", suffix)
+		}
+		if err = copyInspectionFile(source, copyPath+suffix); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+	}
+	return copyPath, cleanup, nil
+}
+
+func tableHasColumns(ctx context.Context, db *sql.DB, table string, required []string) (bool, error) {
+	exists, err := tableExists(ctx, db, table)
+	if err != nil || !exists {
+		return exists, err
+	}
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var primaryKey int
+		if err = rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return false, err
+		}
+		columns[name] = true
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	rows.Close()
+	for _, column := range required {
+		if !columns[column] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func sumCoreSchemaPresent(ctx context.Context, db *sql.DB) (bool, error) {
+	requirements := map[string][]string{
+		"spaces":   {"id", "name"},
+		"threads":  {"id", "space_id", "revision"},
+		"messages": {"id", "space_id", "text"},
+	}
+	for table, columns := range requirements {
+		present, err := tableHasColumns(ctx, db, table, columns)
+		if err != nil || !present {
+			return present, err
+		}
+	}
+	return true, nil
+}
+
 // Inspect opens a SQLite database read-only, collects schema and continuity
 // facts, and performs no migrations or writes. A missing database is reported
 // rather than created.
@@ -134,7 +251,12 @@ func Inspect(ctx context.Context, path string) (Info, error) {
 		return info, errors.New("database path is not a regular file")
 	}
 	info.Exists = true
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)"}
+	copyPath, cleanup, err := isolatedDatabaseCopy(path)
+	if err != nil {
+		return info, fmt.Errorf("prepare isolated database inspection copy: %w", err)
+	}
+	defer cleanup()
+	dsn := url.URL{Scheme: "file", Path: copyPath, RawQuery: "mode=ro&_pragma=query_only(1)"}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return info, err
@@ -149,6 +271,13 @@ func Inspect(ctx context.Context, path string) (Info, error) {
 	}
 	if info.UserVersion == 0 {
 		return info, nil
+	}
+	coreSchema, err := sumCoreSchemaPresent(ctx, db)
+	if err != nil {
+		return info, err
+	}
+	if !coreSchema {
+		return info, errors.New("database schema is not a recognized sum runtime schema")
 	}
 	if err = db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&info.Integrity); err != nil {
 		info.Integrity = "unavailable: " + err.Error()

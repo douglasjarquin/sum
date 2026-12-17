@@ -117,11 +117,12 @@ Restore refuses to continue when a live host holds the runtime lock, when the ma
 A database with unsupported `user_version` fails closed before mutation with an upgrade message.
 The validated payload is staged beside the target, reconciled, and then installed with a directory swap and rollback path rather than file-by-file clobbering.
 The staged database is opened for artifact rebinding and custody reconciliation, inspected again, and checkpointed before its hash and the replacement runtime are accepted.
-Existing encrypted credential custody in the target runtime is preserved in place without decrypting, exporting, or rewriting it.
+Because portable backups intentionally exclude credential custody, restore never reconstructs it from the backup payload.
+During an in-place restore, existing encrypted custody records are authenticated by decrypting them locally in memory; plaintext is never exported or rewritten, and the verified encrypted custody files are copied into the replacement runtime tree.
 Host-local runtime artifact references in durable result and worker-report rows are rebound exactly from the backup's recorded runtime artifact root to the restored runtime root, and rebound rows use the portable `local` artifact-host marker because the files now belong to the restore host.
 Remote artifact references and project-checkout paths are not rewritten.
 
-When custody is preserved in place and the encrypted record is ready, the matching connection can remain active.
+When restoring in place over a runtime whose encrypted custody record is ready, the matching connection can remain active.
 When restoring after custody loss or onto a fresh runtime, restore marks affected connections `reauth_required`; reauthenticate those providers before relying on provider writes.
 The structured-engine `auth.json` lives in the sibling private engine profile rather than the runtime backup payload.
 It can remain available when restoring in place under the same profile, but a fresh host or profile requires `sum engine login` because that file is never exported.

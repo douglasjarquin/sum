@@ -231,10 +231,71 @@ func artifactRootRuntime(runtimeDir string) string {
 	return filepath.Join(runtimeDir, "artifacts")
 }
 
-func pathWithin(path, root string) bool {
-	path = filepath.Clean(path)
-	root = filepath.Clean(root)
-	return path == root || strings.HasPrefix(path, root+string(os.PathSeparator))
+func splitAbsolutePath(path string) (string, []string) {
+	volume := filepath.VolumeName(path)
+	rest := strings.TrimPrefix(path, volume)
+	root := volume
+	separator := string(os.PathSeparator)
+	if strings.HasPrefix(rest, separator) {
+		root += separator
+		rest = strings.TrimPrefix(rest, separator)
+	}
+	rest = strings.TrimSuffix(rest, separator)
+	if rest == "" {
+		return root, nil
+	}
+	return root, strings.Split(rest, separator)
+}
+
+func joinPathPrefix(root string, components []string) string {
+	if len(components) == 0 {
+		return root
+	}
+	parts := append([]string{root}, components...)
+	return filepath.Join(parts...)
+}
+
+type existingPathPrefix struct {
+	depth int
+	info  os.FileInfo
+}
+
+func existingPathPrefixes(root string, components []string) ([]existingPathPrefix, error) {
+	prefixes := []existingPathPrefix{}
+	current := root
+	if info, err := os.Stat(current); err == nil {
+		prefixes = append(prefixes, existingPathPrefix{info: info})
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for index := range components {
+		current = joinPathPrefix(root, components[:index+1])
+		info, err := os.Stat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		prefixes = append(prefixes, existingPathPrefix{depth: index + 1, info: info})
+	}
+	return prefixes, nil
+}
+
+func tailsOverlap(first, second []string) bool {
+	if len(first) == 0 || len(second) == 0 {
+		return true
+	}
+	limit := len(first)
+	if len(second) < limit {
+		limit = len(second)
+	}
+	for index := 0; index < limit; index++ {
+		if first[index] != second[index] {
+			return false
+		}
+	}
+	return true
 }
 
 func physicallyOverlapping(first, second string) (bool, error) {
@@ -246,7 +307,29 @@ func physicallyOverlapping(first, second string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("canonicalize %s: %w", second, err)
 	}
-	return pathWithin(canonicalFirst, canonicalSecond) || pathWithin(canonicalSecond, canonicalFirst), nil
+	firstRoot, firstParts := splitAbsolutePath(canonicalFirst)
+	secondRoot, secondParts := splitAbsolutePath(canonicalSecond)
+	firstPrefixes, err := existingPathPrefixes(firstRoot, firstParts)
+	if err != nil {
+		return false, fmt.Errorf("inspect existing ancestors of %s: %w", first, err)
+	}
+	secondPrefixes, err := existingPathPrefixes(secondRoot, secondParts)
+	if err != nil {
+		return false, fmt.Errorf("inspect existing ancestors of %s: %w", second, err)
+	}
+	for _, firstPrefix := range firstPrefixes {
+		for _, secondPrefix := range secondPrefixes {
+			if !os.SameFile(firstPrefix.info, secondPrefix.info) {
+				continue
+			}
+			firstTail := firstParts[firstPrefix.depth:]
+			secondTail := secondParts[secondPrefix.depth:]
+			if tailsOverlap(firstTail, secondTail) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func sourceTimestamp(paths []string) string {

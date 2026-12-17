@@ -649,6 +649,7 @@ func TestApprovedRestoreRestartReconciliationWithPreservedCustody(t *testing.T) 
 	}
 	defer os.RemoveAll(targetRoot)
 	target := filepath.Join(targetRoot, "runtime")
+	prepareExistingTargetState(t, target)
 	custody, err := auth.OpenFileCustody(filepath.Join(target, "custody"))
 	if err != nil {
 		t.Fatal(err)
@@ -707,6 +708,8 @@ func TestApprovedRestoreFailsClosedForMissingCustodyEncryptionMaterial(t *testin
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "target")
+	prepareExistingTargetState(t, target)
+	stateBefore := fileSHA(t, filepath.Join(target, "state.sqlite"))
 	custodyDir := filepath.Join(target, "custody")
 	if err := os.MkdirAll(custodyDir, 0700); err != nil {
 		t.Fatal(err)
@@ -721,8 +724,8 @@ func TestApprovedRestoreFailsClosedForMissingCustodyEncryptionMaterial(t *testin
 	if got := fileSHA(t, filepath.Join(custodyDir, strings.Repeat("a", 64)+".sec")); got != before {
 		t.Fatal("incomplete custody file changed during failed restore")
 	}
-	if _, err := os.Lstat(filepath.Join(target, "state.sqlite")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("restore mutated target despite missing custody key: %v", err)
+	if got := fileSHA(t, filepath.Join(target, "state.sqlite")); got != stateBefore {
+		t.Fatal("restore replaced the target database despite missing custody key")
 	}
 }
 
@@ -733,6 +736,7 @@ func TestApprovedRestoreFailsClosedForUnexpectedCustodyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "target")
+	prepareExistingTargetState(t, target)
 	custodyDir := filepath.Join(target, "custody")
 	if err := os.MkdirAll(custodyDir, 0700); err != nil {
 		t.Fatal(err)

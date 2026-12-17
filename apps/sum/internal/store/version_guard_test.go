@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -140,5 +141,61 @@ func TestApprovedInspectCountsOnlyOpenAndActiveTasks(t *testing.T) {
 	}
 	if info.ActiveTaskCount != 2 {
 		t.Fatalf("active task count=%d, want the open and active tasks only; open=%d dropped=%d active=%d done=%d info=%+v", info.ActiveTaskCount, openTask.ID, droppedTask.ID, activeTask.ID, doneTask.ID, info)
+	}
+}
+
+func directoryNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+func TestApprovedInspectUsesIsolatedCopyWithoutTargetSidecars(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.sqlite")
+	database, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := directoryNames(t, dir)
+	info, err := Inspect(context.Background(), path)
+	if err != nil || !info.Exists || info.UserVersion != SchemaVersion {
+		t.Fatalf("isolated inspection failed: %+v %v", info, err)
+	}
+	if after := directoryNames(t, dir); !reflect.DeepEqual(before, after) {
+		t.Fatalf("inspection changed target directory entries: before=%v after=%v", before, after)
+	}
+}
+
+func TestApprovedInspectRejectsForeignSchemaClaimingSupportedVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`CREATE TABLE foreign_data (id INTEGER PRIMARY KEY, body TEXT)`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`PRAGMA user_version=9`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := Inspect(context.Background(), path)
+	if err == nil || !strings.Contains(err.Error(), "recognized sum runtime schema") {
+		t.Fatalf("foreign schema inspection: %+v %v", info, err)
 	}
 }

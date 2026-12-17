@@ -27,7 +27,7 @@ func runLocalCommand(ctx context.Context, path string, args ...string) CommandRe
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	result := CommandResult{Stdout: stdout.String(), Stderr: stderr.String(), Err: err}
+	result := CommandResult{Stdout: stdout.String(), Stderr: stderr.String(), Err: err, Timeout: probeCtx.Err() != nil}
 	if err == nil {
 		return result
 	}
@@ -63,37 +63,30 @@ func executableProbe(path string) (string, string) {
 	return "ok", resolved
 }
 
-func firstLine(value string) string {
-	value = strings.TrimSpace(value)
-	if index := strings.IndexAny(value, "\r\n"); index >= 0 {
-		return value[:index]
-	}
-	return value
-}
-
-func boundedCommandEvidence(value string) string {
-	line := firstLine(value)
-	runes := []rune(line)
-	kept := make([]rune, 0, len(runes))
-	for _, r := range runes {
-		if r == 0x7f || (r < 0x20 && r != '\t') {
-			continue
+func commandFailure(result CommandResult) (string, int) {
+	exitCode := result.Exit
+	if result.Timeout {
+		if exitCode == 0 {
+			exitCode = -1
 		}
-		kept = append(kept, r)
+		return "timeout", exitCode
 	}
-	line = redact.String(string(kept))
-	runes = []rune(line)
-	const limit = 240
-	truncated := false
-	if len(runes) > limit {
-		runes = runes[:limit]
-		truncated = true
+	if result.Err != nil {
+		if exitCode == 0 {
+			exitCode = -1
+		}
+		return "exec_error", exitCode
 	}
-	line = string(runes)
-	if truncated {
-		line += "…"
+	if exitCode != 0 {
+		evidence := strings.ToLower(result.Stdout + "\n" + result.Stderr)
+		for _, marker := range []string{"unknown flag", "unsupported flag", "unrecognized option", "invalid option", "flag provided but not defined"} {
+			if strings.Contains(evidence, marker) {
+				return "unsupported_flag", exitCode
+			}
+		}
+		return "exit_nonzero", exitCode
 	}
-	return line
+	return "", exitCode
 }
 
 func checkHC(ctx context.Context, options Options) Check {
@@ -104,10 +97,12 @@ func checkHC(ctx context.Context, options Options) Check {
 	}
 	details["executable"] = path
 	version := options.RunCommand(ctx, path, "--version")
-	if version.Err == nil {
-		details["version"] = boundedCommandEvidence(version.Stdout + version.Stderr)
+	versionFailure, versionExit := commandFailure(version)
+	details["exit_code"] = versionExit
+	if versionFailure == "" {
+		details["version_probe"] = "completed"
 	} else {
-		details["version_error"] = version.Err.Error()
+		details["version_probe_error_kind"] = versionFailure
 	}
 	socket := os.Getenv("HC_SOCKET")
 	if socket == "" {
@@ -346,16 +341,18 @@ func checkRemainder(ctx context.Context, options Options) Check {
 	}
 	details["executable"] = path
 	result := options.RunCommand(ctx, path, "--format", "json-v2", "--cache", "only", "--freshness", "any", "--all")
-	if result.Stderr != "" {
-		details["stderr"] = boundedCommandEvidence(result.Stderr)
-	}
-	if result.Err != nil {
-		details["error"] = result.Err.Error()
-		return Check{Name: "remainder", Status: StatusUnknown, Summary: "remainder JSON-v2 contract probe could not execute", Details: details}
+	failure, exitCode := commandFailure(result)
+	details["exit_code"] = exitCode
+	if failure != "" {
+		details["probe_error_kind"] = failure
+		if failure == "unsupported_flag" {
+			return Check{Name: "remainder", Status: StatusIncompatible, Summary: "remainder does not accept the JSON-v2 contract probe arguments", Action: "upgrade remainder to the JSON-v2 contract or remove it from configured lanes", Details: details}
+		}
+		return Check{Name: "remainder", Status: StatusUnknown, Summary: "remainder JSON-v2 contract probe did not complete successfully", Details: details}
 	}
 	text := strings.TrimSpace(result.Stdout)
 	if text == "" {
-		details["exit"] = result.Exit
+		details["probe_error_kind"] = "empty_output"
 		return Check{Name: "remainder", Status: StatusUnknown, Summary: "remainder cache-only probe produced no JSON evidence", Details: details}
 	}
 	var envelope struct {
@@ -363,23 +360,28 @@ func checkRemainder(ctx context.Context, options Options) Check {
 		Outcome       string `json:"outcome"`
 		Observations  []any  `json:"observations"`
 	}
-	if err = json.Unmarshal([]byte(text), &envelope); err != nil {
+	if jsonErr := json.Unmarshal([]byte(text), &envelope); jsonErr != nil {
+		details["probe_error_kind"] = "invalid_json"
 		return Check{Name: "remainder", Status: StatusIncompatible, Summary: "remainder output is not JSON", Action: "upgrade remainder to the JSON-v2 contract or remove it from configured lanes", Details: details}
 	}
-	details["schema_version"] = envelope.SchemaVersion
-	details["outcome"] = envelope.Outcome
 	details["observation_count"] = len(envelope.Observations)
 	if envelope.SchemaVersion != "v2" {
+		details["probe_error_kind"] = "unsupported_schema"
 		return Check{Name: "remainder", Status: StatusIncompatible, Summary: "remainder output does not use the JSON-v2 envelope", Action: "upgrade remainder; quota state remains unknown rather than zero or unlimited", Details: details}
 	}
+	details["schema_version"] = "v2"
 	switch envelope.Outcome {
 	case "complete":
+		details["outcome"] = envelope.Outcome
 		return Check{Name: "remainder", Status: StatusOK, Summary: "remainder exposes complete JSON-v2 evidence through a cache-only local probe", Details: details}
 	case "partial":
+		details["outcome"] = envelope.Outcome
 		return Check{Name: "remainder", Status: StatusDegraded, Summary: "remainder exposes only partial JSON-v2 evidence through the local cache", Details: details}
 	case "unavailable":
+		details["outcome"] = envelope.Outcome
 		return Check{Name: "remainder", Status: StatusUnavailable, Summary: "remainder JSON-v2 evidence is unavailable in the local cache", Details: details}
 	default:
+		details["probe_error_kind"] = "unknown_outcome"
 		return Check{Name: "remainder", Status: StatusUnknown, Summary: "remainder JSON-v2 envelope has an unknown outcome; quota state remains unknown rather than zero or unlimited", Details: details}
 	}
 }
