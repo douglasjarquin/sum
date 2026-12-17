@@ -643,7 +643,7 @@ func TestD2SavedCustomViewKeyboardEditInvokeAndRestartReopen(t *testing.T) {
 	if m.viewEvaluation == nil || len(m.viewEvaluation.Sections) != 1 || len(m.viewEvaluation.Sections[0].Rows) != 1 {
 		t.Fatalf("view evaluation: %+v", m.viewEvaluation)
 	}
-	if numberCell(m.viewEvaluation.Sections[0].Rows[0], "id") != taskID {
+	if rowID, ok := strictNumberCell(m.viewEvaluation.Sections[0].Rows[0], "id"); !ok || rowID != taskID {
 		t.Fatalf("view row: %+v", m.viewEvaluation.Sections[0].Rows[0])
 	}
 

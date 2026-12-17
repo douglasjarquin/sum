@@ -86,11 +86,24 @@ The inspector and export show evidence class, task, thread-attempt, worker-inten
 Memory keys are Enter inspect and `e` edit externally.
 Skills keys are Enter read and `e` edit externally.
 Memory and Skills surfaces filter project-scoped sources to the active project while retaining space-scoped sources, and they display revision, hash, hash status, provenance, and location; `/served-attempt` and `/served-worker` load immutable served revisions into the Memory surface.
-Views keys are Enter evaluate and `v` invoke the first declared action.
-The view action uses the first row of the first evaluated section with rows and is dispatched through the same guarded built-in host authority rather than a renderer shortcut.
+On Views, `h`/`l` or Left/Right selects a saved view, and Enter evaluates it.
+After evaluation, `j`/`k` or Down/Up moves the evaluated-row cursor, `[`/`]` cycles among all declared actions, and `v` invokes the selected action against the focused evaluated row.
+The evaluated-row cursor keeps the same row identity across evaluation refreshes and terminal resizing, including when display columns hide that identity from the rendered cells.
+Task, decision, provider-question, result, and routine actions are valid only on rows from their matching source.
+A mismatch refuses with an explicit notice instead of aliasing another numeric identity.
+Decision and provider-question view actions never settle from the single `v` keypress.
+They focus the composer on an exact reply target, and the operator must type the decision answer or the explicit provider operation and choice before Enter.
+Provider replies started from a view must begin with `allow` or `decline`, and any supplied choice must exactly match the provider choices.
+Other view actions are dispatched through `invoke-view-action` and the same guarded built-in host authority rather than a renderer shortcut.
 Connections keys are Enter inspect, `p` pause, `u` resume, `[`/`]` select a provider question, `y` allow, `n` decline, and `t` target a provider-question reply.
-Quick provider answers use an exact matching provider choice or the sole declared choice; ambiguous questions require a targeted reply.
-In a targeted provider reply, type `allow` or `decline` optionally followed by the exact provider choice; a custom choice alone defaults to an allow operation, so use `decline CHOICE` to decline with that choice.
+Quick provider answers use an exact matching provider choice.
+`y` may use the sole declared choice.
+`n` uses an exact `decline` choice when declared.
+When the sole declared choice is `allow`, `n` records the explicit refusal choice `decline`.
+Otherwise `n` refuses rather than guessing or reusing a non-decline choice.
+In a targeted provider reply, type `allow` or `decline` optionally followed by the exact provider choice.
+A custom choice alone defaults to an allow operation outside view-started replies, so use `decline CHOICE` to decline with that choice.
+A bare `decline` uses the declared `decline` choice or the sole-allow synthetic refusal; otherwise use `decline CHOICE`.
 Routines keys are Enter inspect, `r` run, `p` pause, and `u` resume.
 Usage has no mutation keys and labels remainder evidence as active, exhausted, or unknown; unknown capacity is never rendered as zero or unlimited.
 

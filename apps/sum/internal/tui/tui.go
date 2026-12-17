@@ -52,6 +52,7 @@ type replyTarget struct {
 	providerRequestID      string
 	providerRequestVersion int64
 	choice                 string
+	requireOperation       bool
 }
 
 const (
@@ -80,71 +81,73 @@ func (target replyTarget) String() string {
 }
 
 type model struct {
-	socket, space        string
-	outbox               string
-	input                textarea.Model
-	surface              string
-	bodyFocus            bool
-	paletteOpen          bool
-	paletteQuery         string
-	paletteIndex         int
-	taskGroup            string
-	messages             []store.Message
-	attempts             []store.Attempt
-	decisions            []store.Decision
-	memory               []store.Memory
-	view                 *store.View
-	results              []store.Result
-	resultsTruncated     bool
-	skills               []store.SkillSource
-	projects             []store.Project
-	connections          []store.Connection
-	connectionGrants     []store.ConnectionGrant
-	questions            []store.ProviderQuestion
-	routines             []store.RoutineView
-	routine              *store.RoutineView
-	routinePreview       []store.RoutineFirePreview
-	routineRun           *store.RoutineRunDetail
-	board                *store.Board
-	task                 *store.WorkTask
-	screen               string
-	skill                *protocol.Skill
-	memoryItem           *store.Memory
-	resultInspection     *protocol.ResultInspection
-	resultExport         *protocol.ResultExport
-	views                []store.View
-	viewEvaluation       *store.ViewEvaluation
-	servedSources        []store.ServedSource
-	sequence             int64
-	threadID             int64
-	threadRevision       int64
-	engineConfigured     bool
-	pending              *protocol.Request
-	busy                 bool
-	busyCommand          string
-	notice               string
-	width                int
-	height               int
-	decisionPage         int
-	scroll               int
-	help                 bool
-	connected            bool
-	everConnected        bool
-	disconnectSeen       bool
-	selectedTaskID       int64
-	selectedDecisionID   int64
-	selectedQuestionID   string
-	selectedResultID     int64
-	selectedRoutineID    string
-	selectedViewName     string
-	selectedMemoryKey    string
-	selectedSkillName    string
-	selectedConnectionID string
-	replyTarget          replyTarget
-	activeProject        string
-	skillEditRequested   bool
-	detachedMutation     string
-	credentialStates     map[string]string
+	socket, space           string
+	outbox                  string
+	input                   textarea.Model
+	surface                 string
+	bodyFocus               bool
+	paletteOpen             bool
+	paletteQuery            string
+	paletteIndex            int
+	taskGroup               string
+	messages                []store.Message
+	attempts                []store.Attempt
+	decisions               []store.Decision
+	memory                  []store.Memory
+	view                    *store.View
+	results                 []store.Result
+	resultsTruncated        bool
+	skills                  []store.SkillSource
+	projects                []store.Project
+	connections             []store.Connection
+	connectionGrants        []store.ConnectionGrant
+	questions               []store.ProviderQuestion
+	routines                []store.RoutineView
+	routine                 *store.RoutineView
+	routinePreview          []store.RoutineFirePreview
+	routineRun              *store.RoutineRunDetail
+	board                   *store.Board
+	task                    *store.WorkTask
+	screen                  string
+	skill                   *protocol.Skill
+	memoryItem              *store.Memory
+	resultInspection        *protocol.ResultInspection
+	resultExport            *protocol.ResultExport
+	views                   []store.View
+	viewEvaluation          *store.ViewEvaluation
+	servedSources           []store.ServedSource
+	sequence                int64
+	threadID                int64
+	threadRevision          int64
+	engineConfigured        bool
+	pending                 *protocol.Request
+	busy                    bool
+	busyCommand             string
+	notice                  string
+	width                   int
+	height                  int
+	decisionPage            int
+	scroll                  int
+	help                    bool
+	connected               bool
+	everConnected           bool
+	disconnectSeen          bool
+	selectedTaskID          int64
+	selectedDecisionID      int64
+	selectedQuestionID      string
+	selectedResultID        int64
+	selectedRoutineID       string
+	selectedViewName        string
+	selectedViewRowKey      string
+	selectedViewActionIndex int
+	selectedMemoryKey       string
+	selectedSkillName       string
+	selectedConnectionID    string
+	replyTarget             replyTarget
+	activeProject           string
+	skillEditRequested      bool
+	detachedMutation        string
+	credentialStates        map[string]string
 }
 
 func newComposer() textarea.Model {
@@ -955,6 +958,9 @@ func (m model) requestForReplyTarget(text, requestID string) (protocol.Request, 
 		fields := strings.Fields(text)
 		operation := "allow"
 		choice := strings.TrimSpace(text)
+		if target.requireOperation && (len(fields) == 0 || (fields[0] != "allow" && fields[0] != "decline")) {
+			return protocol.Request{}, false, "Provider question reply from a view must start with allow or decline"
+		}
 		if len(fields) > 0 && (fields[0] == "allow" || fields[0] == "decline") {
 			operation = fields[0]
 			choice = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), fields[0]))

@@ -338,7 +338,8 @@ func (m model) renderThread(width int) []string {
 			"Keys: Enter submit · Ctrl+J or Alt+Enter newline · Ctrl+S submit · Ctrl+E editor · Ctrl+P or : palette",
 			"Focus: Tab composer/body · Ctrl+O next surface · j/k or arrows select · PgUp/PgDn scroll · Esc detach",
 			"Tasks: h/l group · q queue · s start · p park · u resume · x cancel · a attach · c close draft · t reply · d answer",
-			"Results: Enter inspect · e export · Memory/Skills: Enter inspect/read · e external edit · Views: Enter evaluate · v action",
+			"Results: Enter inspect · e export · Memory/Skills: Enter inspect/read · e external edit",
+			"Views: h/l select view · Enter evaluate · j/k row · [/] action · v invoke",
 			"Connections: p pause · u resume · y allow question · n decline · t targeted reply · [/] select question",
 			"Routines: Enter inspect · r run · p pause · u resume · Decisions: Ctrl+Y accept · Ctrl+N reject",
 		)
@@ -1019,7 +1020,7 @@ func (m model) renderSkills(width int) []string {
 }
 
 func (m model) renderViews(width int) []string {
-	lines := []string{"Views · Enter evaluate · v invoke first declared action"}
+	lines := []string{"Views · h/l select view · Enter evaluate · j/k row · [/] action · v invoke selected action"}
 	if len(m.views) == 0 {
 		lines = append(lines, "No saved views")
 	}
@@ -1036,23 +1037,30 @@ func (m model) renderViews(width int) []string {
 	}
 	if view := m.selectedView(); view != nil {
 		lines = appendWrapped(lines, "View detail "+safeText(view.Name)+" · "+safeText(view.Description), width)
+		if action := m.selectedViewAction(); action != "" {
+			lines = append(lines, "Selected action "+safeText(action))
+		}
 		for _, section := range view.Spec.Sections {
 			lines = append(lines, "Section "+safeText(section.Source)+" · "+safeText(section.Title))
 		}
 	}
 	if evaluation := m.viewEvaluation; evaluation != nil {
 		lines = append(lines, "Evaluation "+safeText(evaluation.View.Name)+" rev "+strconv.FormatInt(evaluation.View.Revision, 10))
-		for _, section := range evaluation.Sections {
+		for sectionIndex, section := range evaluation.Sections {
 			lines = append(lines, "Section "+safeText(section.Title)+" · source "+safeText(section.Source))
 			if len(section.Rows) == 0 {
 				lines = append(lines, "  no rows")
 			}
-			for _, row := range section.Rows {
+			for rowIndex, row := range section.Rows {
 				cells := make([]string, 0, len(section.Columns))
 				for _, column := range section.Columns {
 					cells = append(cells, column+"="+safeText(formatViewCell(row[column])))
 				}
-				lines = append(lines, "  "+strings.Join(cells, " · "))
+				mark := "  "
+				if evaluatedViewRowKey(sectionIndex, rowIndex, section.Source, row) == m.selectedViewRowKey {
+					mark = "> "
+				}
+				lines = append(lines, mark+strings.Join(cells, " · "))
 			}
 		}
 	}

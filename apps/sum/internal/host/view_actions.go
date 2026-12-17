@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
@@ -48,8 +49,24 @@ func (h *Host) invokeViewAction(ctx context.Context, req protocol.Request) proto
 		inner.Command = "attach-worker"
 		return h.handleTask(inner)
 	case "answer_decision":
-		inner.Command = "settle-decision"
-		return h.handleTask(inner)
+		if req.TaskID != 0 {
+			inner.Command = "settle-decision"
+			return h.handleTask(inner)
+		}
+		answer := strings.ToLower(strings.TrimSpace(req.Text))
+		var err error
+		switch answer {
+		case "y", "yes", "accept":
+			err = h.store.AcceptMemory(ctx, req.Space, req.DecisionID, req.DecisionRevision, req.TargetRevision, true)
+		case "n", "no", "reject":
+			err = h.store.RejectMemory(ctx, req.Space, req.DecisionID, req.DecisionRevision, req.TargetRevision, true)
+		default:
+			err = errors.New("memory decision answer must be accept/yes/y or reject/no/n")
+		}
+		if err != nil {
+			response.Error = err.Error()
+		}
+		return response
 	case "answer_provider_question":
 		if err := h.store.ProviderQuestionInSpace(ctx, req.Space, req.QuestionID); err != nil {
 			response.Error = err.Error()

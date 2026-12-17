@@ -1,9 +1,7 @@
 package tui
 
 import (
-	"encoding/json"
 	"fmt"
-	"strconv"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -352,9 +350,35 @@ func (m model) reconcileSelections() model {
 		}
 		if !found {
 			m.selectedViewName = m.views[0].Name
+			m.selectedViewActionIndex = 0
+			m.selectedViewRowKey = ""
 		}
 	} else {
 		m.selectedViewName = ""
+		m.selectedViewActionIndex = 0
+		m.selectedViewRowKey = ""
+	}
+	if view := m.selectedView(); view != nil && len(view.Spec.Actions) > 0 {
+		if m.selectedViewActionIndex < 0 || m.selectedViewActionIndex >= len(view.Spec.Actions) {
+			m.selectedViewActionIndex = 0
+		}
+	} else {
+		m.selectedViewActionIndex = 0
+	}
+	rows := m.evaluatedViewRows()
+	if len(rows) == 0 {
+		m.selectedViewRowKey = ""
+	} else {
+		found := false
+		for _, row := range rows {
+			if row.key == m.selectedViewRowKey {
+				found = true
+				break
+			}
+		}
+		if !found {
+			m.selectedViewRowKey = rows[0].key
+		}
 	}
 	memorySources := m.effectiveMemorySources()
 	if len(memorySources) > 0 {
@@ -482,11 +506,7 @@ func (m model) moveSelection(delta int) model {
 		}
 		m.selectedSkillName = moveStringID(ids, m.selectedSkillName, delta)
 	case "Views":
-		ids := make([]string, 0, len(m.views))
-		for _, view := range m.views {
-			ids = append(ids, view.Name)
-		}
-		m.selectedViewName = moveStringID(ids, m.selectedViewName, delta)
+		m = m.moveViewSelection(delta)
 	case "Connections":
 		ids := make([]string, 0, len(m.connections))
 		for _, connection := range m.connections {
@@ -724,87 +744,6 @@ func (m model) evaluateSelectedView() (model, tea.Cmd) {
 	return m, m.request(protocol.Request{Command: "evaluate-view", Space: m.space, Name: view.Name}, false)
 }
 
-func numberCell(row map[string]any, keys ...string) int64 {
-	for _, key := range keys {
-		switch value := row[key].(type) {
-		case float64:
-			return int64(value)
-		case int64:
-			return value
-		case int:
-			return int64(value)
-		case json.Number:
-			parsed, _ := value.Int64()
-			return parsed
-		case string:
-			parsed, _ := strconv.ParseInt(value, 10, 64)
-			return parsed
-		}
-	}
-	return 0
-}
-
-func stringCell(row map[string]any, keys ...string) string {
-	for _, key := range keys {
-		if value, ok := row[key].(string); ok {
-			return value
-		}
-	}
-	return ""
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-func (m model) invokeSelectedViewAction() (model, tea.Cmd) {
-	view := m.selectedView()
-	if view == nil || len(view.Spec.Actions) == 0 {
-		m.notice = "Focused view declares no action"
-		return m, nil
-	}
-	operation := view.Spec.Actions[0]
-	row := map[string]any{}
-	if m.viewEvaluation != nil && m.viewEvaluation.View.Name == view.Name {
-		for _, section := range m.viewEvaluation.Sections {
-			if len(section.Rows) > 0 {
-				row = section.Rows[0]
-				break
-			}
-		}
-	}
-	requestID, err := newRequestID()
-	if err != nil {
-		m.notice = err.Error()
-		return m, nil
-	}
-	choice := stringCell(row, "settled_choice")
-	if choice == "" {
-		choice = stringCell(row, "choice")
-	}
-	if choice == "" {
-		for _, question := range m.questions {
-			if question.QuestionID == stringCell(row, "question_id") && len(question.Choices) > 0 {
-				choice = question.Choices[0]
-				break
-			}
-		}
-	}
-	req := protocol.Request{
-		Command: "invoke-view-action", Space: m.space, RequestID: requestID, Name: view.Name, Operation: operation,
-		TaskID: numberCell(row, "task_id", "id"), DecisionID: numberCell(row, "decision_id", "id"), DecisionRevision: numberCell(row, "decision_revision", "revision"),
-		ResultID: numberCell(row, "result_id", "id"), RoutineID: stringCell(row, "routine_id"), TargetRevision: numberCell(row, "target_revision", "current_revision", "revision"),
-		QuestionID: stringCell(row, "question_id"), ProviderRequestID: stringCell(row, "provider_request_id"), ProviderRequestVersion: numberCell(row, "provider_request_version"),
-		Text: stringCell(row, "answer", "decision_answer"), QuestionOperation: firstNonEmpty(stringCell(row, "operation", "question_operation"), "allow"), Choice: choice,
-	}
-	return m.beginMutation(req)
-}
-
 func (m model) inspectSelectedConnection() (model, tea.Cmd) {
 	connection := m.selectedConnection()
 	if connection == nil {
@@ -841,6 +780,12 @@ func providerQuestionChoice(question store.ProviderQuestion, operation string) (
 		}
 	}
 	if len(question.Choices) == 1 {
+		if operation == "decline" {
+			if question.Choices[0] == "allow" {
+				return "decline", true
+			}
+			return "", false
+		}
 		return question.Choices[0], true
 	}
 	return "", false
@@ -858,7 +803,11 @@ func (m model) settleSelectedQuestion(operation string) (model, tea.Cmd) {
 	}
 	choice, ok := providerQuestionChoice(*question, operation)
 	if !ok {
-		m.notice = "Provider question has multiple exact choices; use t and type one explicitly"
+		if operation == "decline" {
+			m.notice = "Provider question has no unambiguous decline choice; use t and type one explicitly"
+		} else {
+			m.notice = "Provider question has multiple exact choices; use t and type one explicitly"
+		}
 		return m, nil
 	}
 	requestID, err := newRequestID()
@@ -955,9 +904,15 @@ func (m model) replyToSelectedMemoryDecision() (model, tea.Cmd) {
 func (m model) handleSurfaceKey(msg tea.KeyPressMsg) (bool, model, tea.Cmd) {
 	key := msg.String()
 	if key == "j" || key == "down" {
+		if m.surface == "Views" && len(m.evaluatedViewRows()) != 0 {
+			return true, m.moveViewRowSelection(1), nil
+		}
 		return true, m.moveSelection(1), nil
 	}
 	if key == "k" || key == "up" {
+		if m.surface == "Views" && len(m.evaluatedViewRows()) != 0 {
+			return true, m.moveViewRowSelection(-1), nil
+		}
 		return true, m.moveSelection(-1), nil
 	}
 	switch m.surface {
@@ -1050,11 +1005,19 @@ func (m model) handleSurfaceKey(msg tea.KeyPressMsg) (bool, model, tea.Cmd) {
 			return true, next, cmd
 		}
 	case "Views":
-		if key == "enter" {
+		switch key {
+		case "h", "left":
+			return true, m.moveViewSelection(-1), nil
+		case "l", "right":
+			return true, m.moveViewSelection(1), nil
+		case "[":
+			return true, m.moveViewActionSelection(-1), nil
+		case "]":
+			return true, m.moveViewActionSelection(1), nil
+		case "enter":
 			next, cmd := m.evaluateSelectedView()
 			return true, next, cmd
-		}
-		if key == "v" {
+		case "v":
 			next, cmd := m.invokeSelectedViewAction()
 			return true, next, cmd
 		}

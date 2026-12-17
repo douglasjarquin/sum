@@ -87,7 +87,7 @@ func (m model) paletteActions() []paletteAction {
 	case "Views":
 		actions = append(actions,
 			paletteAction{id: "view.evaluate", title: "Evaluate focused view", detail: "evaluate-view", run: func(m model) (model, tea.Cmd) { return m.evaluateSelectedView() }},
-			paletteAction{id: "view.action", title: "Invoke first declared view action", detail: "built-in host authority", run: func(m model) (model, tea.Cmd) { return m.invokeSelectedViewAction() }},
+			paletteAction{id: "view.action", title: "Invoke selected declared view action", detail: "focused evaluated row", run: func(m model) (model, tea.Cmd) { return m.invokeSelectedViewAction() }},
 		)
 	case "Connections":
 		actions = append(actions,
