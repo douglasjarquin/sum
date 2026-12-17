@@ -321,6 +321,9 @@ func TestApprovedRestorePreservesValidEncryptedCustodyInPlace(t *testing.T) {
 	if err = custody.Put(context.Background(), auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch), auth.Credential{AccessToken: secret, TokenType: "Bearer"}); err != nil {
 		t.Fatal(err)
 	}
+	if err = custody.Put(context.Background(), auth.CredentialKey("cn_absent_from_backup", "ae_absent_from_backup"), auth.Credential{AccessToken: "valid-orphaned-custody-token", TokenType: "Bearer"}); err != nil {
+		t.Fatal(err)
+	}
 	beforeFiles, err := filepath.Glob(filepath.Join(target, "custody", "*"))
 	if err != nil || len(beforeFiles) == 0 {
 		t.Fatalf("custody fixture files: %v %v", beforeFiles, err)

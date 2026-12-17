@@ -506,7 +506,10 @@ func validateCustodyTree(dir string) error {
 		if readErr != nil {
 			return readErr
 		}
-		if err = custody.ValidateRecordBody(body); err != nil {
+		if err = custody.ValidateRecordBody(record, body); err != nil {
+			if auth.IsCustodyRecordUnbound(err) {
+				continue
+			}
 			return fmt.Errorf("existing credential custody record %s cannot be authenticated and decrypted; restore fails closed instead of preserving corrupt credentials: %w", record, err)
 		}
 	}

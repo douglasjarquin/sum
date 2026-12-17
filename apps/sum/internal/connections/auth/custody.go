@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 	"uuid"
@@ -28,6 +29,13 @@ const (
 )
 
 var errCustodyRecordCorrupt = errors.New("custody record is corrupt")
+var errCustodyRecordUnbound = errors.New("custody record is not identity-bound")
+
+// IsCustodyRecordUnbound reports whether validation authenticated a legacy
+// record whose ciphertext cannot be bound to a canonical record identity.
+func IsCustodyRecordUnbound(err error) bool {
+	return errors.Is(err, errCustodyRecordUnbound)
+}
 
 type Credential struct {
 	AccessToken  string `json:"access_token"`
@@ -61,6 +69,14 @@ type envelope struct {
 	Ciphertext string `json:"ciphertext"`
 }
 
+type plaintextRecord struct {
+	RecordName   string     `json:"record_name"`
+	RecordKey    string     `json:"record_key"`
+	ConnectionID string     `json:"connection_id,omitempty"`
+	AccountEpoch string     `json:"account_epoch,omitempty"`
+	Credential   Credential `json:"credential"`
+}
+
 func OpenFileCustody(dir string) (*FileCustody, error) {
 	return OpenFileCustodyAt(dir, time.Now)
 }
@@ -86,6 +102,25 @@ func OpenFileCustodyAt(dir string, now func() time.Time) (*FileCustody, error) {
 func custodyName(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:]) + ".sec"
+}
+
+func custodyAAD(recordName string) []byte {
+	return []byte("sum-custody-v2:" + recordName)
+}
+
+func connectionIdentityFromKey(key string) (string, string) {
+	for _, prefix := range []string{"connection/", "oauth-client-secret/", "oauth-relay-secret/"} {
+		remainder, found := strings.CutPrefix(key, prefix)
+		if !found {
+			continue
+		}
+		separator := strings.LastIndex(remainder, "/")
+		if separator <= 0 || separator == len(remainder)-1 {
+			return "", ""
+		}
+		return remainder[:separator], remainder[separator+1:]
+	}
+	return "", ""
 }
 
 func (c *FileCustody) keyPath() string { return filepath.Join(c.dir, "custody.key") }
@@ -168,12 +203,12 @@ func atomicWrite(dir, name string, body []byte, perm os.FileMode) error {
 	return nil
 }
 
-func (c *FileCustody) encrypt(credential Credential, state string) ([]byte, error) {
-	key, err := c.encryptionKey(true)
+func (c *FileCustody) encrypt(key string, credential Credential, state string) ([]byte, error) {
+	encryptionKey, err := c.encryptionKey(true)
 	if err != nil {
 		return nil, err
 	}
-	block, err := aes.NewCipher(key)
+	block, err := aes.NewCipher(encryptionKey)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +216,9 @@ func (c *FileCustody) encrypt(credential Credential, state string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	plain, err := json.Marshal(credential)
+	recordName := custodyName(key)
+	connectionID, accountEpoch := connectionIdentityFromKey(key)
+	plain, err := json.Marshal(plaintextRecord{RecordName: recordName, RecordKey: key, ConnectionID: connectionID, AccountEpoch: accountEpoch, Credential: credential})
 	if err != nil {
 		return nil, err
 	}
@@ -189,14 +226,18 @@ func (c *FileCustody) encrypt(credential Credential, state string) ([]byte, erro
 	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
 	}
-	wrapped := envelope{Version: 1, State: state, Nonce: hex.EncodeToString(nonce), Ciphertext: hex.EncodeToString(gcm.Seal(nil, nonce, plain, nil))}
+	wrapped := envelope{Version: 2, State: state, Nonce: hex.EncodeToString(nonce), Ciphertext: hex.EncodeToString(gcm.Seal(nil, nonce, plain, custodyAAD(recordName)))}
 	return json.Marshal(wrapped)
 }
 
-func (c *FileCustody) decrypt(body []byte) (Record, envelope, error) {
+func custodyCorruptionError(message string) error {
+	return fmt.Errorf("%w: %s", errCustodyRecordCorrupt, message)
+}
+
+func (c *FileCustody) decrypt(body []byte, recordName string) (Record, envelope, error) {
 	var wrapped envelope
 	var record Record
-	if err := json.Unmarshal(body, &wrapped); err != nil || wrapped.Version != 1 {
+	if err := json.Unmarshal(body, &wrapped); err != nil || (wrapped.Version != 1 && wrapped.Version != 2) {
 		return record, wrapped, errCustodyRecordCorrupt
 	}
 	key, err := c.encryptionKey(false)
@@ -205,11 +246,11 @@ func (c *FileCustody) decrypt(body []byte) (Record, envelope, error) {
 	}
 	nonce, err := hex.DecodeString(wrapped.Nonce)
 	if err != nil {
-		return record, wrapped, errors.New("custody nonce is invalid")
+		return record, wrapped, custodyCorruptionError("custody nonce is invalid")
 	}
 	ciphertext, err := hex.DecodeString(wrapped.Ciphertext)
 	if err != nil {
-		return record, wrapped, errors.New("custody ciphertext is invalid")
+		return record, wrapped, custodyCorruptionError("custody ciphertext is invalid")
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -222,13 +263,40 @@ func (c *FileCustody) decrypt(body []byte) (Record, envelope, error) {
 	if len(nonce) != gcm.NonceSize() || len(ciphertext) < gcm.Overhead() {
 		return record, wrapped, errCustodyRecordCorrupt
 	}
-	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	var aad []byte
+	if wrapped.Version == 2 {
+		if recordName == "" {
+			return record, wrapped, errCustodyRecordCorrupt
+		}
+		aad = custodyAAD(recordName)
+	}
+	plain, err := gcm.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
-		return record, wrapped, errors.New("custody record cannot be decrypted")
+		return record, wrapped, custodyCorruptionError("custody record cannot be decrypted")
 	}
-	if err = json.Unmarshal(plain, &record.Credential); err != nil {
-		return record, wrapped, errors.New("custody credential is corrupt")
+	if wrapped.Version == 1 {
+		var legacy Credential
+		if err = json.Unmarshal(plain, &legacy); err != nil {
+			return record, wrapped, custodyCorruptionError("custody credential is corrupt")
+		}
+		record.State = wrapped.State
+		if record.State == "" {
+			record.State = StateReady
+		}
+		return record, wrapped, errCustodyRecordUnbound
 	}
+	var bound plaintextRecord
+	if err = json.Unmarshal(plain, &bound); err != nil {
+		return record, wrapped, custodyCorruptionError("custody credential identity is corrupt")
+	}
+	if bound.RecordName != recordName || bound.RecordKey == "" || custodyName(bound.RecordKey) != recordName {
+		return record, wrapped, custodyCorruptionError("custody credential identity does not match the record name")
+	}
+	connectionID, accountEpoch := connectionIdentityFromKey(bound.RecordKey)
+	if bound.ConnectionID != connectionID || bound.AccountEpoch != accountEpoch {
+		return record, wrapped, custodyCorruptionError("custody credential connection identity does not match the record key")
+	}
+	record.Credential = bound.Credential
 	record.State = wrapped.State
 	if record.State == "" {
 		record.State = StateReady
@@ -243,7 +311,7 @@ func (c *FileCustody) Put(ctx context.Context, key string, credential Credential
 	if key == "" || credential.AccessToken == "" {
 		return errors.New("custody key and access token are required")
 	}
-	body, err := c.encrypt(credential, StateReady)
+	body, err := c.encrypt(key, credential, StateReady)
 	if err != nil {
 		return err
 	}
@@ -263,7 +331,7 @@ func (c *FileCustody) Get(ctx context.Context, key string) (Record, error) {
 	if err != nil {
 		return record, err
 	}
-	record, _, err = c.decrypt(body)
+	record, _, err = c.decrypt(body, custodyName(key))
 	return record, err
 }
 
@@ -293,7 +361,7 @@ func (c *FileCustody) MarkState(ctx context.Context, key, state string) error {
 	if err != nil {
 		return err
 	}
-	_, wrapped, err := c.decrypt(body)
+	_, wrapped, err := c.decrypt(body, custodyName(key))
 	if err != nil {
 		return err
 	}
@@ -306,10 +374,11 @@ func (c *FileCustody) MarkState(ctx context.Context, key, state string) error {
 }
 
 // ValidateRecordBody authenticates and decrypts a custody record without
-// exposing or mutating its plaintext. It is used before a restore preserves an
-// existing custody tree.
-func (c *FileCustody) ValidateRecordBody(body []byte) error {
-	_, _, err := c.decrypt(body)
+// exposing or mutating its plaintext. The record name is the canonical
+// filename identity bound into version-2 ciphertext. It is used before a
+// restore preserves an existing custody tree.
+func (c *FileCustody) ValidateRecordBody(recordName string, body []byte) error {
+	_, _, err := c.decrypt(body, recordName)
 	return err
 }
 
@@ -328,6 +397,9 @@ func (c *FileCustody) State(ctx context.Context, key string) string {
 	}
 	record, err := c.Get(ctx, key)
 	if err != nil {
+		if errors.Is(err, errCustodyRecordUnbound) {
+			return StateReauthRequired
+		}
 		return StateLocked
 	}
 	if record.State == StateReauthRequired || record.State == StateLocked || record.State == StateUnavailable {

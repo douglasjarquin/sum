@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -185,16 +186,143 @@ func isolatedDatabaseCopy(path string) (string, func(), error) {
 	return copyPath, cleanup, nil
 }
 
-func tableHasColumns(ctx context.Context, db *sql.DB, table string, required []string) (bool, error) {
-	exists, err := tableExists(ctx, db, table)
-	if err != nil || !exists {
-		return exists, err
+var sumInitialTables = []string{
+	"spaces",
+	"threads",
+	"projects",
+	"project_requests",
+	"tool_receipts",
+	"messages",
+	"attempts",
+	"assistant_chunks",
+	"continuations",
+	"continuation_requests",
+	"cancellation_requests",
+	"updates",
+	"request_keys",
+	"requests",
+	"memory",
+	"skill_sources",
+	"skill_requests",
+	"decisions",
+	"decision_requests",
+	"results",
+	"result_requests",
+	"views",
+	"view_requests",
+}
+
+var sumWorkTables = []string{
+	"work_tasks",
+	"work_dependencies",
+	"work_holds",
+	"work_decisions",
+	"work_intents",
+	"work_reports",
+	"work_writers",
+	"work_requests",
+}
+
+var sumConnectionTables = []string{
+	"connections",
+	"connection_grants",
+	"action_intents",
+	"provider_questions",
+	"oauth_attempts",
+	"oauth_configs",
+}
+
+var sumRoutineTables = []string{
+	"routines",
+	"routine_revisions",
+	"routine_requests",
+	"routine_occurrences",
+	"routine_trigger_sources",
+	"routine_deliveries",
+	"routine_runs",
+	"routine_steps",
+}
+
+var sumEventTables = []string{
+	"routine_event_cursors",
+	"routine_event_screenings",
+}
+
+var sumDomainTables = []string{
+	"memory_edit_requests",
+	"skill_edit_requests",
+	"attempt_served_sources",
+}
+
+func sumSchemaTablesForVersion(version int64) ([]string, bool) {
+	if version < 1 || version > SchemaVersion {
+		return nil, false
 	}
+	tables := append([]string{}, sumInitialTables...)
+	if version >= 2 {
+		tables = append(tables, sumWorkTables...)
+	}
+	if version == 3 {
+		tables = append(tables, "work_selections")
+	}
+	if version >= 4 {
+		tables = append(tables, "work_selections", "work_selection_latest")
+	}
+	if version >= 5 {
+		tables = append(tables, sumConnectionTables...)
+	}
+	if version >= 7 {
+		tables = append(tables, sumRoutineTables...)
+	}
+	if version >= 8 {
+		tables = append(tables, sumEventTables...)
+	}
+	if version >= 9 {
+		tables = append(tables, sumDomainTables...)
+	}
+	return tables, true
+}
+
+type sumColumnExpectation struct {
+	name         string
+	declaredType string
+	notNull      bool
+	primaryKey   bool
+}
+
+var sumCoreTableColumns = map[string][]sumColumnExpectation{
+	"spaces": {
+		{name: "id", declaredType: "INTEGER", primaryKey: true},
+		{name: "name", declaredType: "TEXT", notNull: true},
+	},
+	"threads": {
+		{name: "id", declaredType: "INTEGER", primaryKey: true},
+		{name: "space_id", declaredType: "INTEGER", notNull: true},
+		{name: "revision", declaredType: "INTEGER", notNull: true},
+	},
+	"messages": {
+		{name: "id", declaredType: "INTEGER", primaryKey: true},
+		{name: "space_id", declaredType: "INTEGER", notNull: true},
+		{name: "text", declaredType: "TEXT", notNull: true},
+	},
+}
+
+type sumColumnInfo struct {
+	declaredType string
+	notNull      int
+	primaryKey   int
+}
+
+func normalizeSQLiteType(value string) string {
+	return strings.ToUpper(strings.Join(strings.Fields(value), " "))
+}
+
+func tableColumnInfo(ctx context.Context, db *sql.DB, table string) (map[string]sumColumnInfo, error) {
 	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	columns := map[string]bool{}
+	columns := map[string]sumColumnInfo{}
 	for rows.Next() {
 		var cid int
 		var name, columnType string
@@ -203,36 +331,228 @@ func tableHasColumns(ctx context.Context, db *sql.DB, table string, required []s
 		var primaryKey int
 		if err = rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
 			rows.Close()
+			return nil, err
+		}
+		columns[name] = sumColumnInfo{declaredType: columnType, notNull: notNull, primaryKey: primaryKey}
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	return columns, rows.Close()
+}
+
+func uniqueConstraintOnColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA index_list(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	indexes := []string{}
+	for rows.Next() {
+		var sequence, unique, partial int
+		var name, origin string
+		if err = rows.Scan(&sequence, &name, &unique, &origin, &partial); err != nil {
+			rows.Close()
 			return false, err
 		}
-		columns[name] = true
+		if unique != 0 {
+			indexes = append(indexes, name)
+		}
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
 		return false, err
 	}
-	rows.Close()
-	for _, column := range required {
-		if !columns[column] {
-			return false, nil
+	if err = rows.Close(); err != nil {
+		return false, err
+	}
+	for _, index := range indexes {
+		columnRows, queryErr := db.QueryContext(ctx, `SELECT name FROM pragma_index_info(?) ORDER BY seqno`, index)
+		if queryErr != nil {
+			return false, queryErr
+		}
+		columns := []string{}
+		for columnRows.Next() {
+			var name string
+			if err = columnRows.Scan(&name); err != nil {
+				columnRows.Close()
+				return false, err
+			}
+			columns = append(columns, name)
+		}
+		if err = columnRows.Err(); err != nil {
+			columnRows.Close()
+			return false, err
+		}
+		if err = columnRows.Close(); err != nil {
+			return false, err
+		}
+		if len(columns) == 1 && columns[0] == column {
+			return true, nil
 		}
 	}
-	return true, nil
+	return false, nil
 }
 
-func sumCoreSchemaPresent(ctx context.Context, db *sql.DB) (bool, error) {
-	requirements := map[string][]string{
-		"spaces":   {"id", "name"},
-		"threads":  {"id", "space_id", "revision"},
-		"messages": {"id", "space_id", "text"},
+func foreignKeyOnColumn(ctx context.Context, db *sql.DB, table, column, referencedTable, referencedColumn string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_list(`+table+`)`)
+	if err != nil {
+		return false, err
 	}
-	for table, columns := range requirements {
-		present, err := tableHasColumns(ctx, db, table, columns)
-		if err != nil || !present {
-			return present, err
+	defer rows.Close()
+	for rows.Next() {
+		var id, sequence int
+		var targetTable, from, onUpdate, onDelete, match string
+		var targetColumn sql.NullString
+		if err = rows.Scan(&id, &sequence, &targetTable, &from, &targetColumn, &onUpdate, &onDelete, &match); err != nil {
+			return false, err
+		}
+		if from == column && targetTable == referencedTable && targetColumn.Valid && targetColumn.String == referencedColumn {
+			return true, nil
 		}
 	}
-	return true, nil
+	return false, rows.Err()
+}
+
+func validateCoreTableShape(ctx context.Context, db *sql.DB) error {
+	for _, table := range []string{"spaces", "threads", "messages"} {
+		columns, err := tableColumnInfo(ctx, db, table)
+		if err != nil {
+			return err
+		}
+		for _, expected := range sumCoreTableColumns[table] {
+			actual, present := columns[expected.name]
+			if !present {
+				return fmt.Errorf("core table %s is missing column %s", table, expected.name)
+			}
+			if normalizeSQLiteType(actual.declaredType) != expected.declaredType {
+				return fmt.Errorf("core table %s column %s has type %q instead of %s", table, expected.name, actual.declaredType, expected.declaredType)
+			}
+			if expected.notNull && actual.notNull == 0 {
+				return fmt.Errorf("core table %s column %s is nullable", table, expected.name)
+			}
+			if (actual.primaryKey > 0) != expected.primaryKey {
+				return fmt.Errorf("core table %s column %s has incorrect primary-key placement", table, expected.name)
+			}
+		}
+	}
+	constraints := []struct {
+		table            string
+		column           string
+		unique           bool
+		referencedTable  string
+		referencedColumn string
+	}{
+		{table: "spaces", column: "name", unique: true},
+		{table: "threads", column: "space_id", unique: true, referencedTable: "spaces", referencedColumn: "id"},
+		{table: "messages", column: "space_id", referencedTable: "spaces", referencedColumn: "id"},
+	}
+	for _, constraint := range constraints {
+		if constraint.unique {
+			unique, err := uniqueConstraintOnColumn(ctx, db, constraint.table, constraint.column)
+			if err != nil {
+				return err
+			}
+			if !unique {
+				return fmt.Errorf("core table %s column %s lacks its unique constraint", constraint.table, constraint.column)
+			}
+		}
+		if constraint.referencedTable != "" {
+			references, err := foreignKeyOnColumn(ctx, db, constraint.table, constraint.column, constraint.referencedTable, constraint.referencedColumn)
+			if err != nil {
+				return err
+			}
+			if !references {
+				return fmt.Errorf("core table %s column %s lacks its foreign-key constraint", constraint.table, constraint.column)
+			}
+		}
+	}
+	return nil
+}
+
+func sumSchemaOwnershipError(reason string) error {
+	return errors.New("database schema is not a recognized sum runtime schema: " + reason)
+}
+
+func validateSumSchemaOwnership(ctx context.Context, db *sql.DB, version int64) error {
+	expectedList, supported := sumSchemaTablesForVersion(version)
+	if !supported {
+		return sumSchemaOwnershipError(fmt.Sprintf("schema version %d has no known sum table set", version))
+	}
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name`)
+	if err != nil {
+		return err
+	}
+	actual := map[string]bool{}
+	actualList := []string{}
+	for rows.Next() {
+		var name string
+		if err = rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		actual[name] = true
+		actualList = append(actualList, name)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	expected := map[string]bool{}
+	for _, table := range expectedList {
+		expected[table] = true
+	}
+	missing := []string{}
+	for _, table := range expectedList {
+		if !actual[table] {
+			missing = append(missing, table)
+		}
+	}
+	unexpected := []string{}
+	for _, table := range actualList {
+		if !expected[table] {
+			unexpected = append(unexpected, table)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(unexpected)
+	if len(missing) != 0 || len(unexpected) != 0 {
+		reasons := []string{}
+		if len(missing) != 0 {
+			reasons = append(reasons, "missing sum tables "+strings.Join(missing, ","))
+		}
+		if len(unexpected) != 0 {
+			reasons = append(reasons, "unexpected user tables "+strings.Join(unexpected, ","))
+		}
+		return sumSchemaOwnershipError(strings.Join(reasons, "; "))
+	}
+	objectRows, err := db.QueryContext(ctx, `SELECT type,name FROM sqlite_master WHERE type IN ('view','trigger') AND name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT 1`)
+	if err != nil {
+		return err
+	}
+	if objectRows.Next() {
+		var objectType, name string
+		if err = objectRows.Scan(&objectType, &name); err != nil {
+			objectRows.Close()
+			return err
+		}
+		objectRows.Close()
+		return sumSchemaOwnershipError("unexpected schema " + objectType + " " + name)
+	}
+	if err = objectRows.Err(); err != nil {
+		objectRows.Close()
+		return err
+	}
+	if err = objectRows.Close(); err != nil {
+		return err
+	}
+	if err = validateCoreTableShape(ctx, db); err != nil {
+		return sumSchemaOwnershipError(err.Error())
+	}
+	return nil
 }
 
 // Inspect opens a SQLite database read-only, collects schema and continuity
@@ -272,12 +592,8 @@ func Inspect(ctx context.Context, path string) (Info, error) {
 	if info.UserVersion == 0 {
 		return info, nil
 	}
-	coreSchema, err := sumCoreSchemaPresent(ctx, db)
-	if err != nil {
+	if err = validateSumSchemaOwnership(ctx, db, info.UserVersion); err != nil {
 		return info, err
-	}
-	if !coreSchema {
-		return info, errors.New("database schema is not a recognized sum runtime schema")
 	}
 	if err = db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&info.Integrity); err != nil {
 		info.Integrity = "unavailable: " + err.Error()

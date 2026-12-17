@@ -87,6 +87,15 @@ The Round 1 local probe of the installed Remainder executable observed that `--f
 - Staged custody re-authentication is covered by `TestApprovedRestoreRejectsConcurrentCustodyMutationOnStagedCopy`, which corrupts a record after source validation and proves the staged tree rejects it before reconciliation or swap.
 - Round 2 repair evidence remains local and fixture-based, so no production backup, live provider custody, hostile same-user filesystem race, or native Linux execution is claimed.
 
+## Verification matrix: Round 3 repair regressions
+
+- Version-specific schema ownership is covered by `TestApprovedInspectRejectsPartialForeignSchemaClaimingSumVersions`, `TestApprovedInspectRejectsUnknownUserTableInVersionedSumSchema`, and `TestApprovedRestoreRejectsPartialForeignSchemaClaimingSumVersions`, which require the exact Sum table set for the declared schema version, reject untyped partial core tables and `private_notes` at v1 and v9, and preserve database bytes plus parent and target inventories without a sibling lock.
+- Historical schema compatibility is covered by `TestApprovedInspectAcceptsHistoricalSumSchemas` and `TestApprovedRestoreAcceptsHistoricalSumRuntimeTargets`, which inspect and restore legitimate v1, v4, v8, and v9 Sum runtimes cleanly.
+- Identity-bound custody encryption is covered by `TestApprovedCustodyWritesIdentityBoundVersionTwoRecords`, which proves new records use envelope version 2 and validate only under the canonical filename identity.
+- Wrong-epoch and swapped custody records are covered by `TestApprovedCustodyRejectsWrongEpochRecordRename`, `TestApprovedCustodyRejectsSwappedRecords`, `TestApprovedRestoreRejectsWrongEpochCustodyRecordRename`, and `TestApprovedRestoreRejectsSwappedCustodyRecordsIncludingOrphans`, which prove misfiled ciphertext is locked or rejected before restore mutation without leaking plaintext.
+- Legacy unbound custody records are covered by `TestApprovedLegacyUnboundCustodyRecordRequiresReauthentication` and `TestApprovedRestoreRequiresReauthenticationForLegacyUnboundCustody`, which prove version-1 ciphertext cannot be served as an identity-bound credential and instead requires reauthentication while its encrypted bytes remain preserved.
+- Round 3 repair evidence remains local and fixture-based, so no production backup, live provider custody, hostile same-user filesystem race, or native Linux execution is claimed.
+
 ## Verification matrix: Slice D2 daily-driver terminal interface, inherited and rerun
 
 | Boundary | Success evidence | Refusal evidence | Conditional lane | Remaining limitation |

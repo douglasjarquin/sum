@@ -2,10 +2,16 @@ package backup
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -117,6 +123,54 @@ func copyFileForTest(t *testing.T, source, destination string) {
 	if err = os.WriteFile(destination, body, 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func custodyRecordNameForTest(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:]) + ".sec"
+}
+
+func writeLegacyV1CustodyRecordForTest(t *testing.T, custodyDir, key string, credential auth.Credential) string {
+	t.Helper()
+	keyBody, err := os.ReadFile(filepath.Join(custodyDir, "custody.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, err := hex.DecodeString(string(keyBody))
+	if err != nil || len(keyBytes) != 32 {
+		t.Fatalf("custody key fixture is invalid: %v length=%d", err, len(keyBytes))
+	}
+	block, err := aes.NewCipher(keyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := json.Marshal(credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := struct {
+		Version    int    `json:"version"`
+		State      string `json:"state"`
+		Nonce      string `json:"nonce"`
+		Ciphertext string `json:"ciphertext"`
+	}{Version: 1, State: auth.StateReady, Nonce: hex.EncodeToString(nonce), Ciphertext: hex.EncodeToString(gcm.Seal(nil, nonce, plain, nil))}
+	body, err := json.Marshal(wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(custodyDir, custodyRecordNameForTest(key))
+	if err = os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func requireCaseInsensitiveFilesystem(t *testing.T, dir string) {
@@ -306,6 +360,112 @@ func TestApprovedRestoreRefusesRuntimeLookalikeTreesBeforeMutation(t *testing.T)
 			assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
 			if _, err := os.Lstat(filepath.Join(parent, ".unrelated.runtime.lock")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("rejected lookalike target created a sibling runtime lock: %v", err)
+			}
+		})
+	}
+}
+
+func TestApprovedRestoreRejectsPartialForeignSchemaClaimingSumVersions(t *testing.T) {
+	backupDir := validRepairBackup(t)
+	for _, version := range []int64{1, store.SchemaVersion} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			parent := t.TempDir()
+			target := filepath.Join(parent, fmt.Sprintf("partial%d", version))
+			if err := os.MkdirAll(target, 0700); err != nil {
+				t.Fatal(err)
+			}
+			databasePath := filepath.Join(target, "state.sqlite")
+			db, err := sql.Open("sqlite", databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statements := []string{
+				`CREATE TABLE spaces(id,name)`,
+				`CREATE TABLE threads(id,space_id,revision)`,
+				`CREATE TABLE messages(id,space_id,text)`,
+				`CREATE TABLE private_notes(body)`,
+				`INSERT INTO private_notes(body) VALUES('do not lose')`,
+				fmt.Sprintf(`PRAGMA user_version=%d`, version),
+			}
+			for _, statement := range statements {
+				if _, err = db.Exec(statement); err != nil {
+					db.Close()
+					t.Fatalf("partial foreign fixture statement %q: %v", statement, err)
+				}
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			beforeSHA := fileSHA(t, databasePath)
+			beforeTarget := inventoryTree(t, target)
+			beforeParent := inventoryTree(t, parent)
+			if _, err = Restore(context.Background(), backupDir, target); err == nil || !strings.Contains(err.Error(), "recognized sum") || !strings.Contains(err.Error(), "private_notes") {
+				t.Fatalf("partial foreign schema restore error: %v", err)
+			}
+			if got := fileSHA(t, databasePath); got != beforeSHA {
+				t.Fatalf("partial foreign database bytes changed: %s != %s", got, beforeSHA)
+			}
+			db, err = sql.Open("sqlite", databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var note string
+			if err = db.QueryRow(`SELECT body FROM private_notes`).Scan(&note); err != nil || note != "do not lose" {
+				db.Close()
+				t.Fatalf("private_notes row was not preserved: %q %v", note, err)
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+			assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+			lockPath := filepath.Join(parent, "."+filepath.Base(target)+".runtime.lock")
+			if _, err = os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected partial foreign target created a sibling runtime lock: %v", err)
+			}
+		})
+	}
+}
+
+func TestApprovedRestoreAcceptsHistoricalSumRuntimeTargets(t *testing.T) {
+	backupDir := validRepairBackup(t)
+	initial := schemaConstant(t, "store.go", "initialSchema")
+	work := schemaConstant(t, "work_schema.go", "workSchema")
+	selection := schemaConstant(t, "selection_schema.go", "selectionSchema")
+	connections := schemaConstant(t, "connection_schema.go", "connectionsSchema")
+	routines := schemaConstant(t, "routine_schema.go", "routinesSchema")
+	events := schemaConstant(t, "routine_schema.go", "eventsSchema")
+	cases := []struct {
+		name    string
+		schemas []string
+		version int64
+	}{
+		{name: "v1", schemas: []string{initial}, version: 1},
+		{name: "v4", schemas: []string{initial, work, selection}, version: 4},
+		{name: "v8", schemas: []string{initial, work, selection, connections, routines, events}, version: 8},
+		{name: "v9", version: store.SchemaVersion},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "runtime")
+			if tc.schemas == nil {
+				prepareExistingTargetState(t, target)
+			} else {
+				if err := os.MkdirAll(target, 0700); err != nil {
+					t.Fatal(err)
+				}
+				writeMigrationFixture(t, filepath.Join(target, "state.sqlite"), tc.schemas...)
+			}
+			inspection, err := store.Inspect(context.Background(), filepath.Join(target, "state.sqlite"))
+			if err != nil || inspection.UserVersion != tc.version {
+				t.Fatalf("historical %s target did not pass inspection before restore: %+v %v", tc.name, inspection, err)
+			}
+			report, err := Restore(context.Background(), backupDir, target)
+			if err != nil {
+				t.Fatalf("historical %s target restore: %v", tc.name, err)
+			}
+			if report.PostRestore.UserVersion != store.SchemaVersion || report.PostRestore.Integrity != "ok" {
+				t.Fatalf("historical %s target did not restore cleanly: %+v", tc.name, report.PostRestore)
 			}
 		})
 	}
@@ -624,6 +784,147 @@ func TestApprovedRestoreFailsClosedForMalformedCustodyNonceWithoutPanic(t *testi
 			assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
 			assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
 		})
+	}
+}
+
+func TestApprovedRestoreRejectsWrongEpochCustodyRecordRename(t *testing.T) {
+	runtimeDir, connection := prepareRuntime(t)
+	backupDir := filepath.Join(t.TempDir(), "backup")
+	if _, err := Backup(context.Background(), runtimeDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	target := filepath.Join(parent, "runtime")
+	prepareExistingTargetState(t, target)
+	custodyDir := filepath.Join(target, "custody")
+	custody, err := auth.OpenFileCustody(custodyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedKey := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
+	otherKey := auth.CredentialKey(connection.ConnectionID, "ae_other")
+	if err = custody.Put(context.Background(), expectedKey, auth.Credential{AccessToken: "expected-epoch-restore-token", TokenType: "Bearer"}); err != nil {
+		t.Fatal(err)
+	}
+	expectedPath := filepath.Join(custodyDir, custodyRecordNameForTest(expectedKey))
+	if err = os.Remove(expectedPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.Put(context.Background(), otherKey, auth.Credential{AccessToken: "other-epoch-restore-token", TokenType: "Bearer"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(filepath.Join(custodyDir, custodyRecordNameForTest(otherKey)), expectedPath); err != nil {
+		t.Fatal(err)
+	}
+	beforeTarget := inventoryTree(t, target)
+	beforeParent := inventoryTree(t, parent)
+	report, err := Restore(context.Background(), backupDir, target)
+	if err == nil {
+		t.Fatalf("restore accepted a wrong-epoch custody record: %+v", report)
+	}
+	if !strings.Contains(err.Error(), "authenticated and decrypted") {
+		t.Fatalf("wrong-epoch custody restore error: %v", err)
+	}
+	if strings.Contains(err.Error(), "other-epoch-restore-token") {
+		t.Fatalf("wrong-epoch custody restore error leaked plaintext: %v", err)
+	}
+	assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+	assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+}
+
+func TestApprovedRestoreRejectsSwappedCustodyRecordsIncludingOrphans(t *testing.T) {
+	runtimeDir, connection := prepareRuntime(t)
+	backupDir := filepath.Join(t.TempDir(), "backup")
+	if _, err := Backup(context.Background(), runtimeDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	target := filepath.Join(parent, "runtime")
+	prepareExistingTargetState(t, target)
+	custodyDir := filepath.Join(target, "custody")
+	custody, err := auth.OpenFileCustody(custodyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupKey := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
+	orphanKey := auth.CredentialKey("cn_absent_from_backup", "ae_absent_from_backup")
+	if err = custody.Put(context.Background(), backupKey, auth.Credential{AccessToken: "backup-connection-token", TokenType: "Bearer"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.Put(context.Background(), orphanKey, auth.Credential{AccessToken: "orphan-connection-token", TokenType: "Bearer"}); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(custodyDir, custodyRecordNameForTest(backupKey))
+	orphanPath := filepath.Join(custodyDir, custodyRecordNameForTest(orphanKey))
+	temporaryPath := filepath.Join(custodyDir, "temporary-swap.sec")
+	if err = os.Rename(backupPath, temporaryPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(orphanPath, backupPath); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(temporaryPath, orphanPath); err != nil {
+		t.Fatal(err)
+	}
+	beforeTarget := inventoryTree(t, target)
+	beforeParent := inventoryTree(t, parent)
+	report, err := Restore(context.Background(), backupDir, target)
+	if err == nil {
+		t.Fatalf("restore accepted swapped custody records: %+v", report)
+	}
+	if !strings.Contains(err.Error(), "authenticated and decrypted") {
+		t.Fatalf("swapped custody restore error: %v", err)
+	}
+	assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+	assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+}
+
+func TestApprovedRestoreRequiresReauthenticationForLegacyUnboundCustody(t *testing.T) {
+	runtimeDir, connection := prepareRuntime(t)
+	backupDir := filepath.Join(t.TempDir(), "backup")
+	if _, err := Backup(context.Background(), runtimeDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "runtime")
+	prepareExistingTargetState(t, target)
+	custodyDir := filepath.Join(target, "custody")
+	custody, err := auth.OpenFileCustody(custodyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.Put(context.Background(), "bootstrap", auth.Credential{AccessToken: "bootstrap-token"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.Delete(context.Background(), "bootstrap"); err != nil {
+		t.Fatal(err)
+	}
+	key := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
+	legacyPath := writeLegacyV1CustodyRecordForTest(t, custodyDir, key, auth.Credential{AccessToken: "legacy-unbound-token", TokenType: "Bearer"})
+	legacySHA := fileSHA(t, legacyPath)
+	report, err := Restore(context.Background(), backupDir, target)
+	if err != nil {
+		t.Fatalf("legacy unbound custody restore did not complete with reauthentication: %v", err)
+	}
+	if !report.CustodyPreserved || len(report.ReauthRequired) != 1 || report.ReauthRequired[0] != connection.ConnectionID {
+		t.Fatalf("legacy unbound custody restore report: %+v", report)
+	}
+	matched := false
+	for _, item := range report.ReconciledConnections {
+		if item.ConnectionID == connection.ConnectionID && item.CustodyState == auth.StateReauthRequired && item.AfterStatus == store.ConnectionReauthRequired {
+			matched = true
+		}
+	}
+	if !matched {
+		t.Fatalf("legacy unbound custody was not reconciled to reauthentication: %+v", report.ReconciledConnections)
+	}
+	if got := fileSHA(t, legacyPath); got != legacySHA {
+		t.Fatal("legacy unbound custody record bytes changed during restore")
+	}
+	if _, err = custody.Get(context.Background(), key); err == nil {
+		t.Fatal("legacy unbound custody credential remained usable after restore")
+	}
+	if got := custody.State(context.Background(), key); got != auth.StateReauthRequired {
+		t.Fatalf("legacy unbound custody state after restore=%s, want %s", got, auth.StateReauthRequired)
 	}
 }
 
