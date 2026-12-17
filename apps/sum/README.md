@@ -98,7 +98,7 @@ The report covers host and supervisor state, protocol compatibility, store integ
 Statuses are `ok`, `degraded`, `unavailable`, `locked`, `reauth_required`, `unknown`, or `incompatible`, with an actionable summary for operator repair.
 A newer unsupported SQLite `user_version` is reported as `incompatible` without opening the database for migration or otherwise mutating it.
 HC socket probing is attempted only when `HC_SOCKET` explicitly names an intended isolated socket; diagnostics never attach to or mutate the shared default HC session.
-Correlation IDs for spaces, connections, account epochs, worker intents, action intents, provider questions, routines, runs, and HC core identity are retained, while bearer tokens, OAuth codes, client secrets, access tokens, refresh tokens, relay secrets, TypeSafe keys, custody contents, and `auth.json` contents are never emitted.
+Correlation IDs for spaces, connections, account epochs, tasks, attempts, worker intents, action intents, action idempotency keys, provider questions, provider request IDs, routines, runs, and HC core identity are retained, while bearer tokens, OAuth codes, client secrets, access tokens, refresh tokens, relay secrets, TypeSafe keys, custody contents, and `auth.json` contents are never emitted.
 
 ## Backup and restore
 

@@ -251,7 +251,7 @@ func TestApprovedDoctorCollectsCorrelatedStatusesWithoutSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(encoded) + Text(report)
-	for _, needle := range []string{connectionID, accountEpoch, "ops", fmt.Sprint(taskID), fmt.Sprint(attemptID), "ai_doctor", "pq_doctor", "rt_doctor", "77"} {
+	for _, needle := range []string{connectionID, accountEpoch, "ops", fmt.Sprint(taskID), fmt.Sprint(attemptID), "ai_doctor", "idem-doctor", "pq_doctor", "preq-doctor", "rt_doctor", "77"} {
 		if !strings.Contains(text, needle) {
 			t.Fatalf("doctor output missing correlation %q:\n%s", needle, text)
 		}

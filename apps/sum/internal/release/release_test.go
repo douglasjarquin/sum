@@ -2,6 +2,7 @@ package release
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -214,6 +215,21 @@ func TestApprovedReleaseMatrixBuildsManifestsChecksumsAndInstallLayout(t *testin
 		}
 	}
 
+	secondOut := filepath.Join(t.TempDir(), "release")
+	secondResult, err := Package(context.Background(), Options{SourceDir: source, OutputDir: secondOut, Version: "0.0.0-test", Commit: "0123456789abcdef", NodeBinary: func(context.Context, Target) (string, error) { return nodeBinary, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secondResult.Artifacts) != len(result.Artifacts) {
+		t.Fatalf("second packaging artifact count: %+v", secondResult.Artifacts)
+	}
+	for index, artifact := range result.Artifacts {
+		second := secondResult.Artifacts[index]
+		if artifact.Target != second.Target || artifact.SHA256 != second.SHA256 || artifact.Size != second.Size || filepath.Base(artifact.Path) != filepath.Base(second.Path) {
+			t.Fatalf("release artifact bytes are not reproducible at %d: first=%+v second=%+v", index, artifact, second)
+		}
+	}
+
 	var hostArtifact string
 	hostTarget := runtime.GOOS + "/" + runtime.GOARCH
 	for _, artifact := range result.Artifacts {
@@ -363,7 +379,18 @@ func TestApprovedReleaseArchiveBytesAreDeterministic(t *testing.T) {
 		t.Fatal(err)
 	}
 	if firstSHA != secondSHA {
-		t.Fatalf("archive bytes are not reproducible: %s != %s", firstSHA, secondSHA)
+		t.Fatalf("archive hashes are not reproducible: %s != %s", firstSHA, secondSHA)
+	}
+	firstBytes, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondBytes, err := os.ReadFile(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBytes, secondBytes) {
+		t.Fatal("archive bytes are not reproducible")
 	}
 	if err = verifyTarGz(first, "pkg", root); err != nil {
 		t.Fatal(err)

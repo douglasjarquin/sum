@@ -74,6 +74,10 @@ func writeMigrationFixture(t *testing.T, path string, schemas ...string) {
 type representativeIDs struct {
 	ConnectionID        string
 	AccountEpoch        string
+	SpaceID             int64
+	ThreadID            int64
+	MessageID           int64
+	GrantID             string
 	TaskID              int64
 	AttemptID           int64
 	IntentID            int64
@@ -125,7 +129,8 @@ func populateRepresentativeRuntime(t *testing.T, runtimeDir string) representati
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.GrantConnection(ctx, store.GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: "notion.update_page", TargetScope: store.TargetScope{WorkspaceID: "workspace-representative"}, GrantKind: "standing", GrantedBy: "fixture", OriginatingAuthority: "fixture"}, now+3); err != nil {
+	grant, err := database.GrantConnection(ctx, store.GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: "notion.update_page", TargetScope: store.TargetScope{WorkspaceID: "workspace-representative"}, GrantKind: "standing", GrantedBy: "fixture", OriginatingAuthority: "fixture"}, now+3)
+	if err != nil {
 		t.Fatal(err)
 	}
 	action, _, err := database.BeginActionIntent(ctx, store.ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: store.TargetScope{WorkspaceID: "workspace-representative"}, TaskID: task.ID, AttemptID: receipt.AttemptID, IdempotencyKey: "representative-write", RequestDigest: strings.Repeat("a", 64), Now: now + 4})
@@ -206,6 +211,11 @@ func populateRepresentativeRuntime(t *testing.T, runtimeDir string) representati
 		db.Close()
 		t.Fatal(err)
 	}
+	var threadID int64
+	if err = db.QueryRow(`SELECT id FROM threads WHERE space_id=?`, spaceID).Scan(&threadID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
 	statements := []string{
 		fmt.Sprintf(`UPDATE attempts SET state='dispatching' WHERE id=%d`, receipt.AttemptID),
 		fmt.Sprintf(`INSERT INTO routines(routine_id,space_id,name,state,current_revision,next_fire_at,created_at,updated_at) VALUES('rt_representative',%d,'representative scheduled','paused',1,4102444800000,1,1)`, spaceID),
@@ -228,7 +238,7 @@ func populateRepresentativeRuntime(t *testing.T, runtimeDir string) representati
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return representativeIDs{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, TaskID: task.ID, AttemptID: receipt.AttemptID, IntentID: launch.ID, ActionID: action.ActionCallID, QuestionID: question.QuestionID, RunID: 77, RoutineID: "rt_representative", EventRoutine: "rt_event", ArtifactPath: artifactPath, ProjectArtifactPath: projectArtifactPath, ProjectRoot: projectRoot}
+	return representativeIDs{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, SpaceID: spaceID, ThreadID: threadID, MessageID: receipt.MessageID, GrantID: grant.GrantID, TaskID: task.ID, AttemptID: receipt.AttemptID, IntentID: launch.ID, ActionID: action.ActionCallID, QuestionID: question.QuestionID, RunID: 77, RoutineID: "rt_representative", EventRoutine: "rt_event", ArtifactPath: artifactPath, ProjectArtifactPath: projectArtifactPath, ProjectRoot: projectRoot}
 }
 
 func queryRow(t *testing.T, db *sql.DB, query string, args ...any) map[string]string {
@@ -315,6 +325,43 @@ func exerciseRestoredRepresentative(t *testing.T, backupDir, target string, ids 
 	go func() { serveDone <- h.Serve() }()
 	time.Sleep(150 * time.Millisecond)
 	db := openQueryDB(t, filepath.Join(target, "state.sqlite"))
+	space := queryRow(t, db, `SELECT id,name FROM spaces WHERE id=?`, ids.SpaceID)
+	if space["name"] != "ops" {
+		t.Fatalf("restored space ID/link changed: %+v want id %d", space, ids.SpaceID)
+	}
+	thread := queryRow(t, db, `SELECT id,space_id,revision FROM threads WHERE id=?`, ids.ThreadID)
+	if thread["space_id"] != fmt.Sprint(ids.SpaceID) {
+		t.Fatalf("restored thread ID/link changed: %+v want space %d", thread, ids.SpaceID)
+	}
+	message := queryRow(t, db, `SELECT id,space_id,text FROM messages WHERE id=?`, ids.MessageID)
+	if message["space_id"] != fmt.Sprint(ids.SpaceID) || message["text"] != "representative durable message" {
+		t.Fatalf("restored message ID/link changed: %+v want id %d", message, ids.MessageID)
+	}
+	request := queryRow(t, db, `SELECT request_id,message_id,attempt_id FROM requests WHERE request_id='representative-message'`)
+	if request["message_id"] != fmt.Sprint(ids.MessageID) || request["attempt_id"] != fmt.Sprint(ids.AttemptID) {
+		t.Fatalf("restored request idempotency linkage changed: %+v", request)
+	}
+	workTask := queryRow(t, db, `SELECT id,space_id,title,lifecycle FROM work_tasks WHERE id=?`, ids.TaskID)
+	if workTask["space_id"] != fmt.Sprint(ids.SpaceID) || workTask["title"] != "Representative task" || workTask["lifecycle"] == "" {
+		t.Fatalf("restored work task ID/link changed: %+v", workTask)
+	}
+	connectionRow := queryRow(t, db, `SELECT connection_id,account_epoch,provider,status FROM connections WHERE connection_id=?`, ids.ConnectionID)
+	wantConnectionStatus := "reauth_required"
+	if !expectReauth {
+		wantConnectionStatus = "active"
+	}
+	if connectionRow["account_epoch"] != ids.AccountEpoch || connectionRow["provider"] != "notion" || connectionRow["status"] != wantConnectionStatus {
+		t.Fatalf("restored connection identity/status changed: %+v want status %s", connectionRow, wantConnectionStatus)
+	}
+	grantRow := queryRow(t, db, `SELECT grant_id,connection_id,account_epoch,action_id,grant_kind,revoked_at FROM connection_grants WHERE grant_id=?`, ids.GrantID)
+	if grantRow["connection_id"] != ids.ConnectionID || grantRow["account_epoch"] != ids.AccountEpoch || grantRow["action_id"] != "notion.update_page" || grantRow["grant_kind"] != "standing" || grantRow["revoked_at"] != "0" {
+		t.Fatalf("restored grant ID/link changed: %+v", grantRow)
+	}
+	projectRow := queryRow(t, db, `SELECT name,root,revision FROM projects WHERE name='representative-project'`)
+	if projectRow["root"] != ids.ProjectRoot || projectRow["revision"] != "1" {
+		t.Fatalf("restored project root/revision changed: %+v want root %s", projectRow, ids.ProjectRoot)
+	}
+
 	intent := queryRow(t, db, `SELECT id,task_id,state,outcome,hc_address FROM work_intents WHERE id=?`, ids.IntentID)
 	if intent["id"] != fmt.Sprint(ids.IntentID) || intent["task_id"] != fmt.Sprint(ids.TaskID) || intent["state"] != "started" || intent["outcome"] != "started" || intent["hc_address"] != "representative-worker" {
 		t.Fatalf("active worker intent IDs/links changed or its durable start was misrepresented: %+v", intent)
