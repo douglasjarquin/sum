@@ -355,7 +355,7 @@ func uniqueConstraintOnColumn(ctx context.Context, db *sql.DB, table, column str
 			rows.Close()
 			return false, err
 		}
-		if unique != 0 {
+		if unique == 1 && partial == 0 {
 			indexes = append(indexes, name)
 		}
 	}
@@ -399,19 +399,39 @@ func foreignKeyOnColumn(ctx context.Context, db *sql.DB, table, column, referenc
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	type foreignKeyRow struct {
+		targetTable  string
+		from         string
+		targetColumn sql.NullString
+	}
+	groups := map[int][]foreignKeyRow{}
 	for rows.Next() {
 		var id, sequence int
-		var targetTable, from, onUpdate, onDelete, match string
-		var targetColumn sql.NullString
-		if err = rows.Scan(&id, &sequence, &targetTable, &from, &targetColumn, &onUpdate, &onDelete, &match); err != nil {
+		var row foreignKeyRow
+		var onUpdate, onDelete, match string
+		if err = rows.Scan(&id, &sequence, &row.targetTable, &row.from, &row.targetColumn, &onUpdate, &onDelete, &match); err != nil {
+			rows.Close()
 			return false, err
 		}
-		if from == column && targetTable == referencedTable && targetColumn.Valid && targetColumn.String == referencedColumn {
+		groups[id] = append(groups[id], row)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	if err = rows.Close(); err != nil {
+		return false, err
+	}
+	for _, group := range groups {
+		if len(group) != 1 {
+			continue
+		}
+		row := group[0]
+		if row.from == column && row.targetTable == referencedTable && row.targetColumn.Valid && row.targetColumn.String == referencedColumn {
 			return true, nil
 		}
 	}
-	return false, rows.Err()
+	return false, nil
 }
 
 func validateCoreTableShape(ctx context.Context, db *sql.DB) error {
@@ -419,6 +439,15 @@ func validateCoreTableShape(ctx context.Context, db *sql.DB) error {
 		columns, err := tableColumnInfo(ctx, db, table)
 		if err != nil {
 			return err
+		}
+		primaryKeyCount := 0
+		for _, actual := range columns {
+			if actual.primaryKey > 0 {
+				primaryKeyCount++
+			}
+		}
+		if primaryKeyCount != 1 {
+			return fmt.Errorf("core table %s has %d primary-key columns instead of exactly one", table, primaryKeyCount)
 		}
 		for _, expected := range sumCoreTableColumns[table] {
 			actual, present := columns[expected.name]
@@ -431,7 +460,11 @@ func validateCoreTableShape(ctx context.Context, db *sql.DB) error {
 			if expected.notNull && actual.notNull == 0 {
 				return fmt.Errorf("core table %s column %s is nullable", table, expected.name)
 			}
-			if (actual.primaryKey > 0) != expected.primaryKey {
+			if expected.primaryKey {
+				if actual.primaryKey != 1 {
+					return fmt.Errorf("core table %s column %s has incorrect primary-key placement", table, expected.name)
+				}
+			} else if actual.primaryKey != 0 {
 				return fmt.Errorf("core table %s column %s has incorrect primary-key placement", table, expected.name)
 			}
 		}

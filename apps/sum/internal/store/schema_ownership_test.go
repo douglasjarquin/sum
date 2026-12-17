@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -33,6 +35,104 @@ func writePartialForeignSchemaFixture(t *testing.T, path string, version int64) 
 	}
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func replaceInitialSchemaStatement(t *testing.T, schema, old, replacement string) string {
+	t.Helper()
+	if !strings.Contains(schema, old) {
+		t.Fatalf("initial schema does not contain expected statement %q", old)
+	}
+	return strings.Replace(schema, old, replacement, 1)
+}
+
+func writeCoreConstraintFixture(t *testing.T, path, schema string, statements []string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(schema); err != nil {
+		db.Close()
+		t.Fatalf("core constraint fixture schema: %v", err)
+	}
+	for _, statement := range statements {
+		if _, err = db.Exec(statement); err != nil {
+			db.Close()
+			t.Fatalf("core constraint fixture statement %q: %v", statement, err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApprovedInspectRejectsWeakenedCoreConstraints(t *testing.T) {
+	const spacesTable = `CREATE TABLE spaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);`
+	const messagesTable = `CREATE TABLE messages (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), text TEXT NOT NULL);`
+	cases := []struct {
+		name       string
+		schema     func(t *testing.T) string
+		statements []string
+	}{
+		{
+			name: "partial unique index",
+			schema: func(t *testing.T) string {
+				schema := replaceInitialSchemaStatement(t, initialSchema, spacesTable, `CREATE TABLE spaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL);`)
+				return replaceInitialSchemaStatement(t, schema, `PRAGMA user_version=1;`, "CREATE UNIQUE INDEX fake ON spaces(name) WHERE 0;\nPRAGMA user_version=1;")
+			},
+			statements: []string{
+				`INSERT INTO spaces(id,name) VALUES(1,'duplicate'),(2,'duplicate')`,
+			},
+		},
+		{
+			name: "composite primary key",
+			schema: func(t *testing.T) string {
+				return replaceInitialSchemaStatement(t, initialSchema, spacesTable, `CREATE TABLE spaces (id INTEGER, extra TEXT, name TEXT NOT NULL UNIQUE, PRIMARY KEY(id, extra));`)
+			},
+			statements: []string{
+				`INSERT INTO spaces(id,extra,name) VALUES(1,'first','duplicate-id-one'),(1,'second','duplicate-id-two')`,
+			},
+		},
+		{
+			name: "composite foreign key",
+			schema: func(t *testing.T) string {
+				schema := replaceInitialSchemaStatement(t, initialSchema, spacesTable, `CREATE TABLE spaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, UNIQUE(id,name));`)
+				return replaceInitialSchemaStatement(t, schema, messagesTable, `CREATE TABLE messages (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL, other TEXT, text TEXT NOT NULL, FOREIGN KEY(space_id,other) REFERENCES spaces(id,name));`)
+			},
+			statements: []string{
+				`PRAGMA foreign_keys=ON`,
+				`INSERT INTO spaces(id,name) VALUES(1,'legitimate')`,
+				`INSERT INTO messages(id,space_id,other,text) VALUES(1,999,NULL,'orphaned')`,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.sqlite")
+			writeCoreConstraintFixture(t, path, tc.schema(t), tc.statements)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, inspectErr := Inspect(context.Background(), path)
+			if inspectErr == nil || !strings.Contains(inspectErr.Error(), "recognized sum runtime schema") {
+				t.Fatalf("%s inspection: %+v %v", tc.name, info, inspectErr)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatalf("%s inspection changed database bytes", tc.name)
+			}
+			for _, suffix := range []string{"-wal", "-shm"} {
+				if _, err = os.Lstat(path + suffix); !os.IsNotExist(err) {
+					t.Fatalf("%s inspection created database sidecar %s: %v", tc.name, suffix, err)
+				}
+			}
+		})
 	}
 }
 

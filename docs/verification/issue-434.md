@@ -96,6 +96,12 @@ The Round 1 local probe of the installed Remainder executable observed that `--f
 - Legacy unbound custody records are covered by `TestApprovedLegacyUnboundCustodyRecordRequiresReauthentication` and `TestApprovedRestoreRequiresReauthenticationForLegacyUnboundCustody`, which prove version-1 ciphertext cannot be served as an identity-bound credential and instead requires reauthentication while its encrypted bytes remain preserved.
 - Round 3 repair evidence remains local and fixture-based, so no production backup, live provider custody, hostile same-user filesystem race, or native Linux execution is claimed.
 
+## Verification matrix: Round 4 repair regressions
+
+- Core constraint shape hardening is covered by `TestApprovedInspectRejectsWeakenedCoreConstraints` and `TestApprovedRestoreRejectsWeakenedCoreConstraints`, which exercise partial-unique-index, composite-primary-key, and composite-foreign-key lookalike schemas derived from the complete v1 table catalog through read-only inspection and restore validation.
+- Those regressions prove duplicate space names, duplicate identifiers under a composite key, and a null-component composite foreign-key orphan are rejected without database byte mutation, target or parent inventory mutation, inspection sidecars, or sibling runtime-lock creation.
+- Round 4 repair evidence remains local and fixture-based, so no production backup, live provider custody, hostile same-user filesystem race, or native Linux execution is claimed.
+
 ## Verification matrix: Slice D2 daily-driver terminal interface, inherited and rerun
 
 | Boundary | Success evidence | Refusal evidence | Conditional lane | Remaining limitation |

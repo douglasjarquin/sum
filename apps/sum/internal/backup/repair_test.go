@@ -427,6 +427,105 @@ func TestApprovedRestoreRejectsPartialForeignSchemaClaimingSumVersions(t *testin
 	}
 }
 
+func replaceInitialSchemaStatement(t *testing.T, schema, old, replacement string) string {
+	t.Helper()
+	if !strings.Contains(schema, old) {
+		t.Fatalf("initial schema does not contain expected statement %q", old)
+	}
+	return strings.Replace(schema, old, replacement, 1)
+}
+
+func writeCoreConstraintFixture(t *testing.T, path, schema string, statements []string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(schema); err != nil {
+		db.Close()
+		t.Fatalf("core constraint fixture schema: %v", err)
+	}
+	for _, statement := range statements {
+		if _, err = db.Exec(statement); err != nil {
+			db.Close()
+			t.Fatalf("core constraint fixture statement %q: %v", statement, err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApprovedRestoreRejectsWeakenedCoreConstraints(t *testing.T) {
+	const spacesTable = `CREATE TABLE spaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);`
+	const messagesTable = `CREATE TABLE messages (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL REFERENCES spaces(id), text TEXT NOT NULL);`
+	cases := []struct {
+		name       string
+		schema     func(t *testing.T) string
+		statements []string
+	}{
+		{
+			name: "partial unique index",
+			schema: func(t *testing.T) string {
+				schema := replaceInitialSchemaStatement(t, schemaConstant(t, "store.go", "initialSchema"), spacesTable, `CREATE TABLE spaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL);`)
+				return replaceInitialSchemaStatement(t, schema, `PRAGMA user_version=1;`, "CREATE UNIQUE INDEX fake ON spaces(name) WHERE 0;\nPRAGMA user_version=1;")
+			},
+			statements: []string{
+				`INSERT INTO spaces(id,name) VALUES(1,'duplicate'),(2,'duplicate')`,
+			},
+		},
+		{
+			name: "composite primary key",
+			schema: func(t *testing.T) string {
+				return replaceInitialSchemaStatement(t, schemaConstant(t, "store.go", "initialSchema"), spacesTable, `CREATE TABLE spaces (id INTEGER, extra TEXT, name TEXT NOT NULL UNIQUE, PRIMARY KEY(id, extra));`)
+			},
+			statements: []string{
+				`INSERT INTO spaces(id,extra,name) VALUES(1,'first','duplicate-id-one'),(1,'second','duplicate-id-two')`,
+			},
+		},
+		{
+			name: "composite foreign key",
+			schema: func(t *testing.T) string {
+				schema := replaceInitialSchemaStatement(t, schemaConstant(t, "store.go", "initialSchema"), spacesTable, `CREATE TABLE spaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, UNIQUE(id,name));`)
+				return replaceInitialSchemaStatement(t, schema, messagesTable, `CREATE TABLE messages (id INTEGER PRIMARY KEY, space_id INTEGER NOT NULL, other TEXT, text TEXT NOT NULL, FOREIGN KEY(space_id,other) REFERENCES spaces(id,name));`)
+			},
+			statements: []string{
+				`PRAGMA foreign_keys=ON`,
+				`INSERT INTO spaces(id,name) VALUES(1,'legitimate')`,
+				`INSERT INTO messages(id,space_id,other,text) VALUES(1,999,NULL,'orphaned')`,
+			},
+		},
+	}
+	backupDir := validRepairBackup(t)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			target := filepath.Join(parent, "runtime")
+			if err := os.MkdirAll(target, 0700); err != nil {
+				t.Fatal(err)
+			}
+			databasePath := filepath.Join(target, "state.sqlite")
+			writeCoreConstraintFixture(t, databasePath, tc.schema(t), tc.statements)
+			beforeSHA := fileSHA(t, databasePath)
+			beforeTarget := inventoryTree(t, target)
+			beforeParent := inventoryTree(t, parent)
+			if _, err := Restore(context.Background(), backupDir, target); err == nil || !strings.Contains(err.Error(), "recognized sum") {
+				t.Fatalf("%s restore error: %v", tc.name, err)
+			}
+			if got := fileSHA(t, databasePath); got != beforeSHA {
+				t.Fatalf("%s database bytes changed: %s != %s", tc.name, got, beforeSHA)
+			}
+			assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+			assertSameInventory(t, beforeParent, inventoryTree(t, parent), "parent inventory")
+			lockPath := filepath.Join(parent, "."+filepath.Base(target)+".runtime.lock")
+			if _, err := os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected %s target created a sibling runtime lock: %v", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestApprovedRestoreAcceptsHistoricalSumRuntimeTargets(t *testing.T) {
 	backupDir := validRepairBackup(t)
 	initial := schemaConstant(t, "store.go", "initialSchema")
