@@ -29,6 +29,10 @@ func TestDomainCommandParsing(t *testing.T) {
 	if !ok || mutation.Command != "invoke-view-action" || mutation.Operation != "queue_task" || mutation.TaskID != 3 {
 		t.Fatalf("view action parse: %+v %v", mutation, ok)
 	}
+	mutation, ok = domainMutationRequest("work", `/view-action decisions answer_decision {"kind":"memory","decision_id":1,"decision_revision":1,"text":"accept"}`, "req-2b")
+	if !ok || mutation.Command != "invoke-view-action" || mutation.Operation != "answer_decision" || mutation.Kind != "memory" || mutation.DecisionID != 1 {
+		t.Fatalf("view action kind parse: %+v %v", mutation, ok)
+	}
 	mutation, ok = domainMutationRequest("work", `/view-custom-save on-call 0 {"name":"on-call","sections":[{"source":"tasks"}],"actions":[]}`, "req-3")
 	if !ok || mutation.Command != "save-custom-view" || len(mutation.ViewSpec) == 0 {
 		t.Fatalf("custom view parse: %+v %v", mutation, ok)

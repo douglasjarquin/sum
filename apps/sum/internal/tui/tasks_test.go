@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -110,7 +109,7 @@ func TestApprovedThreadCommandsShowTheBoardAndRefuseAttachWithoutAWriter(t *test
 	done := make(chan error, 1)
 	go func() { done <- h.Serve() }()
 	defer func() { h.Close(); <-done }()
-	input := textinput.New()
+	input := newComposer()
 	input.SetValue("/task-add Ship the board on-request")
 	m := model{socket: filepath.Join(dir, "host.sock"), outbox: filepath.Join(dir, "outbox"), space: "work", input: input, width: 80, height: 24}
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})

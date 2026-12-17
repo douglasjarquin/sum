@@ -284,6 +284,14 @@ func (s *Store) AddResult(ctx context.Context, space, requestID, kind, content, 
 	return s.addRichResult(ctx, space, requestID, ResultInput{Kind: kind, Content: content, Origin: origin, ArtifactHost: artifactHost, ArtifactPath: artifactPath}, true)
 }
 
+func resultProjectionBytes(result Result) int {
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return len(result.Content) + len(result.Origin) + len(result.ArtifactHost) + len(result.ArtifactPath)
+	}
+	return len(encoded)
+}
+
 func (s *Store) InspectResultInSpace(ctx context.Context, space string, id int64) (Result, error) {
 	var result Result
 	if !validSpace(space) {
@@ -297,4 +305,35 @@ func (s *Store) InspectResultInSpace(ctx context.Context, space string, id int64
 		return result, errors.New("result not found")
 	}
 	return result, err
+}
+
+func (s *Store) ListResults(ctx context.Context, space string) ([]Result, error) {
+	results := []Result{}
+	if !validSpace(space) {
+		return results, errors.New("valid space is required")
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+resultColumns+` FROM results JOIN spaces ON spaces.id=results.space_id WHERE spaces.name=? ORDER BY results.id DESC LIMIT 101`, space)
+	if err != nil {
+		return results, err
+	}
+	defer rows.Close()
+	totalBytes := 0
+	for rows.Next() {
+		result, scanErr := scanResult(rows)
+		if scanErr != nil {
+			return results, scanErr
+		}
+		totalBytes += resultProjectionBytes(result)
+		if totalBytes > 2*1024*1024 {
+			return results, errors.New("result projection exceeds 2 MiB; narrow it with a view")
+		}
+		results = append(results, result)
+	}
+	if err = rows.Err(); err != nil {
+		return results, err
+	}
+	if len(results) > 100 {
+		return results, errors.New("result projection exceeds 100 results; narrow it with a view")
+	}
+	return results, nil
 }

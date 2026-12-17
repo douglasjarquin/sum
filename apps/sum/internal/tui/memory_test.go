@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"os"
@@ -22,7 +21,7 @@ func TestApprovedTerminalMemoryProposalAndAcceptance(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.Serve() }()
 	defer func() { h.Close(); <-done }()
-	input := textinput.New()
+	input := newComposer()
 	input.SetValue(`/memory-propose {"name":"preferences","content":"Prefer concise summaries","revision":0}`)
 	m := model{socket: filepath.Join(dir, "host.sock"), outbox: filepath.Join(dir, "outbox"), space: "work", input: input, width: 80, height: 24}
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})

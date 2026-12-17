@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"context"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
@@ -29,7 +28,7 @@ func TestApprovedTerminalSavesAndOpensResultView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := textinput.New()
+	input := newComposer()
 	input.SetValue("/view-save reports markdown")
 	m := model{socket: socket, outbox: filepath.Join(dir, "outbox"), space: "work", input: input}
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})

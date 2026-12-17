@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
@@ -48,8 +49,41 @@ func (h *Host) invokeViewAction(ctx context.Context, req protocol.Request) proto
 		inner.Command = "attach-worker"
 		return h.handleTask(inner)
 	case "answer_decision":
-		inner.Command = "settle-decision"
-		return h.handleTask(inner)
+		kind := strings.ToLower(strings.TrimSpace(req.Kind))
+		if kind != "task" && kind != "memory" {
+			response.Error = "answer_decision requires explicit kind (task or memory)"
+			return response
+		}
+		if req.DecisionID <= 0 || req.DecisionRevision <= 0 {
+			response.Error = "answer_decision requires positive decision id and revision"
+			return response
+		}
+		if kind == "task" {
+			if req.TaskID <= 0 {
+				response.Error = "answer_decision kind task requires a positive task id"
+				return response
+			}
+			inner.Command = "settle-decision"
+			return h.handleTask(inner)
+		}
+		if req.TaskID != 0 {
+			response.Error = "answer_decision kind memory refuses a nonzero task id"
+			return response
+		}
+		answer := strings.ToLower(strings.TrimSpace(req.Text))
+		var err error
+		switch answer {
+		case "y", "yes", "accept":
+			err = h.store.AcceptMemory(ctx, req.Space, req.DecisionID, req.DecisionRevision, req.TargetRevision, true)
+		case "n", "no", "reject":
+			err = h.store.RejectMemory(ctx, req.Space, req.DecisionID, req.DecisionRevision, req.TargetRevision, true)
+		default:
+			err = errors.New("memory decision answer must be accept/yes/y or reject/no/n")
+		}
+		if err != nil {
+			response.Error = err.Error()
+		}
+		return response
 	case "answer_provider_question":
 		if err := h.store.ProviderQuestionInSpace(ctx, req.Space, req.QuestionID); err != nil {
 			response.Error = err.Error()

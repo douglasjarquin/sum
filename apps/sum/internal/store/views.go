@@ -78,7 +78,7 @@ var viewActionAllowlist = map[string]bool{
 
 var viewColumnAllowlist = map[string][]string{
 	"tasks":              {"id", "title", "lifecycle", "activity", "start_policy", "parked", "backlog_since", "started_at", "closed_at", "closure_authority", "closure_evidence", "factory_repo", "factory_issue", "ready_decision", "held", "blocked", "group", "writer", "revision"},
-	"decisions":          {"id", "type", "task_id", "name", "prompt", "content", "state", "revision", "target_revision", "answer"},
+	"decisions":          {"id", "decision_id", "type", "task_id", "name", "prompt", "content", "state", "revision", "target_revision", "answer"},
 	"provider_questions": {"question_id", "connection_id", "account_epoch", "provider", "provider_request_id", "provider_request_version", "provider_action", "originating_task_id", "originating_run_id", "originating_step_id", "state", "settled_choice", "settled_by", "settled_at", "expires_at", "created_at", "updated_at"},
 	"results":            {"id", "kind", "content", "origin", "artifact_host", "artifact_path", "revision", "evidence_class", "task_id", "attempt_id", "work_intent_id", "checks", "source_refs", "produced_by", "produced_at", "candidate_sha"},
 	"routines":           {"routine_id", "space", "name", "state", "current_revision", "next_fire_at", "last_planned_at", "paused_at", "deleted_at", "created_at", "updated_at"},
@@ -94,6 +94,14 @@ var viewDefaultColumns = map[string][]string{
 
 var viewDefaultSort = map[string]string{
 	"tasks": "id", "decisions": "id", "provider_questions": "created_at", "results": "id", "routines": "created_at",
+}
+
+var viewActionIdentityColumns = map[string][]string{
+	"tasks":              {"id", "revision"},
+	"decisions":          {"id", "decision_id", "type", "task_id", "revision", "target_revision"},
+	"provider_questions": {"question_id", "provider_request_id", "provider_request_version"},
+	"results":            {"id", "revision"},
+	"routines":           {"routine_id", "current_revision"},
 }
 
 func ValidViewAction(action string) bool { return viewActionAllowlist[action] }
@@ -652,12 +660,17 @@ func sortViewRows(rows []map[string]any, sortSpec, defaultKey string) {
 	})
 }
 
-func projectViewRows(rows []map[string]any, columns []string) []map[string]any {
+func projectViewRows(rows []map[string]any, source string, columns []string) []map[string]any {
 	projected := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		item := make(map[string]any, len(columns))
+		item := make(map[string]any, len(columns)+len(viewActionIdentityColumns[source]))
 		for _, column := range columns {
 			item[column] = row[column]
+		}
+		for _, column := range viewActionIdentityColumns[source] {
+			if value, ok := row[column]; ok {
+				item[column] = value
+			}
 		}
 		projected = append(projected, item)
 	}
@@ -802,7 +815,7 @@ func loadDecisionViewRows(ctx context.Context, tx *sql.Tx, space string) ([]map[
 			rows.Close()
 			return nil, err
 		}
-		result = append(result, map[string]any{"id": fmt.Sprintf("memory:%d", id), "type": "memory", "task_id": int64(0), "name": name, "prompt": "", "content": content, "state": state, "revision": revision, "target_revision": target, "answer": ""})
+		result = append(result, map[string]any{"id": fmt.Sprintf("memory:%d", id), "decision_id": id, "type": "memory", "task_id": int64(0), "name": name, "prompt": "", "content": content, "state": state, "revision": revision, "target_revision": target, "answer": ""})
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
@@ -822,7 +835,7 @@ func loadDecisionViewRows(ctx context.Context, tx *sql.Tx, space string) ([]map[
 		if err = rows.Scan(&id, &taskID, &prompt, &state, &revision, &answer); err != nil {
 			return nil, err
 		}
-		result = append(result, map[string]any{"id": fmt.Sprintf("task:%d", id), "type": "task", "task_id": taskID, "name": "", "prompt": prompt, "content": "", "state": state, "revision": revision, "target_revision": int64(0), "answer": answer})
+		result = append(result, map[string]any{"id": fmt.Sprintf("task:%d", id), "decision_id": id, "type": "task", "task_id": taskID, "name": "", "prompt": prompt, "content": "", "state": state, "revision": revision, "target_revision": int64(0), "answer": answer})
 	}
 	return result, rows.Err()
 }
@@ -934,7 +947,7 @@ func evaluateViewSection(ctx context.Context, tx *sql.Tx, space string, now int6
 	if int64(len(rows)) > limit {
 		rows = rows[:limit]
 	}
-	projected := projectViewRows(rows, section.Columns)
+	projected := projectViewRows(rows, section.Source, section.Columns)
 	total := 0
 	for _, row := range projected {
 		total += viewRowBytes(row)

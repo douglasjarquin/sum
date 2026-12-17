@@ -316,12 +316,18 @@ func (s *Store) SettleProviderQuestion(ctx context.Context, questionID, provider
 	if q.ProviderRequestID != providerRequestID || q.ProviderRequestVersion != providerRequestVersion {
 		return q, errors.New("provider question request identity mismatch")
 	}
+	if operation == "decline" && choice == "allow" {
+		return q, errors.New("decline settlement cannot reuse the allow choice")
+	}
 	choiceValid := false
 	for _, item := range q.Choices {
 		if item == choice {
 			choiceValid = true
 			break
 		}
+	}
+	if operation == "decline" && choice == "decline" && len(q.Choices) == 1 && q.Choices[0] == "allow" {
+		choiceValid = true
 	}
 	if !choiceValid {
 		return q, errors.New("settlement choice is not one of the provider's exact choices")
