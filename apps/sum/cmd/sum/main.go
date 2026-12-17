@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/buildinfo"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/service"
@@ -43,12 +44,52 @@ func waitForHost(socket string, timeout time.Duration) error {
 	}
 }
 
+func printSupervisorStatus() error {
+	status, err := service.Status()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("supervisor: platform=%s configured=%t loaded=%t running=%t enabled=%t state=%s linger=%s\n", status.Platform, status.Configured, status.Loaded, status.Running, status.Enabled, status.State, status.Linger)
+	fmt.Printf("supervisor session: %s\n", status.SessionRequirement)
+	return nil
+}
+
+func hostSocketAbsent(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func probeExistingHost(socket string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err := protocol.Call(ctx, socket, protocol.Request{Command: "status"})
+	if err == nil {
+		return true, nil
+	}
+	if hostSocketAbsent(err) {
+		return false, nil
+	}
+	return false, fmt.Errorf("cannot safely determine existing host state before service operation: %w", err)
+}
+
 func run(args []string) error {
 	base, err := service.StateDir()
 	if err != nil {
 		return err
 	}
 	dir := filepath.Join(base, "sum", "runtime")
+	if len(args) == 1 && args[0] == "version" {
+		fmt.Println(buildinfo.String())
+		return nil
+	}
+	if len(args) >= 1 && (args[0] == "doctor" || args[0] == "diagnostics") {
+		return runDoctor(base, args[1:])
+	}
+	if len(args) >= 1 && args[0] == "backup" {
+		return runBackup(dir, args[1:])
+	}
+	if len(args) >= 1 && args[0] == "restore" {
+		return runRestore(dir, args[1:])
+	}
 	if len(args) >= 2 && args[0] == "engine" {
 		switch args[1] {
 		case "login":
@@ -86,6 +127,9 @@ func run(args []string) error {
 		_, statusErr := protocol.Call(ctx, socket, protocol.Request{Command: "status"})
 		cancel()
 		if statusErr != nil {
+			if !hostSocketAbsent(statusErr) {
+				return fmt.Errorf("cannot safely determine existing host state before starting the service: %w", statusErr)
+			}
 			configured, err := service.Configured()
 			if err != nil {
 				return err
@@ -115,13 +159,34 @@ func run(args []string) error {
 		return tui.Run(socket, space)
 	}
 	if len(args) != 2 || args[0] != "host" {
-		return errors.New("usage: sum host setup|start|run|status|stop | sum engine login [MODEL]|logout | sum tui [--space NAME]")
+		return errors.New("usage: sum host setup|start|run|status|stop|uninstall | sum backup [--json] [--runtime DIR] DEST | sum restore [--json] [--runtime DIR] BACKUP | sum engine login [MODEL]|logout | sum tui [--space NAME] | sum doctor [--json] [--export PATH] | sum version")
 	}
 	switch args[1] {
 	case "setup":
+		running, err := probeExistingHost(filepath.Join(dir, "host.sock"))
+		if err != nil {
+			return err
+		}
+		if running {
+			return errors.New("host is already running; stop it before installing a supervised service definition")
+		}
 		return service.Setup()
 	case "start":
+		running, err := probeExistingHost(filepath.Join(dir, "host.sock"))
+		if err != nil {
+			return err
+		}
+		if running {
+			fmt.Println("host is already running")
+			return nil
+		}
 		return service.Start()
+	case "uninstall":
+		if err := service.Uninstall(); err != nil {
+			return err
+		}
+		fmt.Println("host service uninstalled; application state retained")
+		return nil
 	case "run":
 		h, err := host.Open(dir)
 		if err != nil {
@@ -160,6 +225,11 @@ func run(args []string) error {
 				}
 			}
 		}
+		if args[1] == "status" {
+			if err := printSupervisorStatus(); err != nil {
+				return err
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, err = protocol.Call(ctx, filepath.Join(dir, "host.sock"), protocol.Request{Command: args[1]})
@@ -179,6 +249,6 @@ func run(args []string) error {
 		}
 		return serviceErr
 	default:
-		return errors.New("usage: sum host setup|start|run|status|stop")
+		return errors.New("usage: sum host setup|start|run|status|stop|uninstall")
 	}
 }

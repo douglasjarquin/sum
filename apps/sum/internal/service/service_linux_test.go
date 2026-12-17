@@ -1,0 +1,106 @@
+package service
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeLinuxFakeCommand(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApprovedLinuxSetupStatusAndUninstallUseUserSystemdAndLingerEvidence(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(root, "systemctl.log")
+	writeLinuxFakeCommand(t, bin, "systemctl", `
+printf '%s\n' "$*" >> '`+log+`'
+case " $* " in
+  *" show "*) printf 'loaded\n'; exit 0 ;;
+  *" is-enabled "*) printf 'enabled\n'; exit 0 ;;
+  *" is-active "*) printf 'active\n'; exit 0 ;;
+esac
+exit 0
+`)
+	writeLinuxFakeCommand(t, bin, "loginctl", `
+if [ "$1" = show-user ]; then printf 'yes\n'; exit 0; fi
+exit 1
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("SUM_STATE_DIR", filepath.Join(root, "state"))
+	t.Setenv("SUM_SERVICE_LABEL", "sum.test-linux")
+	t.Setenv("SUM_HELPER_CHECKOUT", filepath.Join(root, "helper checkout"))
+	t.Setenv("SUM_JUDGE_PIN", "sha256:test")
+	t.Setenv("SUM_JUDGE_HOOKS", "review,routine")
+	t.Setenv("SUM_JUDGMENT_GRANTS", filepath.Join(root, "grants", "$HOME", "100%sure.json"))
+	t.Setenv("SUM_ACCOUNT_EVIDENCE", "work-account")
+	t.Setenv("USER", "sumtest")
+
+	if err := Setup(); err != nil {
+		t.Fatal(err)
+	}
+	unitPath := filepath.Join(root, "config", "systemd", "user", "sum.test-linux.service")
+	info, err := os.Lstat(unitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		t.Fatalf("unit mode=%o", info.Mode().Perm())
+	}
+	body, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	for _, want := range []string{
+		"ExecStart=\"",
+		" host run\n",
+		"Restart=on-failure",
+		"RestartSec=2",
+		"UMask=0077",
+		"StandardOutput=journal",
+		"StandardError=journal",
+		"WantedBy=default.target",
+		`Environment="SUM_STATE_DIR=` + filepath.Join(root, "state") + `"`,
+		`Environment="SUM_ACCOUNT_EVIDENCE=work-account"`,
+		`Environment="SUM_JUDGMENT_GRANTS=` + filepath.Join(root, "grants", "$HOME", "100%%sure.json") + `"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("unit missing %q:\n%s", want, text)
+		}
+	}
+	status, err := Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Configured || !status.Loaded || !status.Running || !status.Enabled || status.Linger != "enabled" || status.Platform != "linux" || status.State != "active" {
+		t.Fatalf("linux supervisor status: %+v", status)
+	}
+	if !strings.Contains(status.SessionRequirement, "linger") || len(status.Prerequisites) == 0 {
+		t.Fatalf("linux supervisor prerequisites missing: %+v", status)
+	}
+	if err = Uninstall(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Lstat(unitPath); !os.IsNotExist(err) {
+		t.Fatalf("unit remains after uninstall: %v", err)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"daemon-reload", "enable --now sum.test-linux.service", "stop sum.test-linux.service", "disable sum.test-linux.service"} {
+		if !strings.Contains(string(calls), want) {
+			t.Fatalf("systemctl calls missing %q:\n%s", want, calls)
+		}
+	}
+}

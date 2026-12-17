@@ -2,6 +2,8 @@ package service
 
 import (
 	"encoding/xml"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,17 +16,25 @@ func TestApprovedServiceDefinitionUsesForegroundHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	var parsed struct {
-		Label string   `xml:"dict>string"`
-		Args  []string `xml:"dict>array>string"`
+		Args []string `xml:"dict>array>string"`
 	}
 	if err = xml.Unmarshal(data, &parsed); err != nil {
 		t.Fatal(err)
 	}
-	if parsed.Label != label || !reflect.DeepEqual(parsed.Args, []string{executable, "host", "run"}) {
-		t.Fatalf("service definition: %+v", parsed)
+	if !reflect.DeepEqual(parsed.Args, []string{executable, "host", "run"}) {
+		t.Fatalf("service program arguments: %+v", parsed)
+	}
+	text := string(data)
+	for _, want := range []string{"<key>Label</key><string>" + label + "</string>", "<key>RunAtLoad</key><true/>", "<key>KeepAlive</key><true/>", "<key>ProcessType</key><string>Background</string>", "<key>StandardOutPath</key>", "<key>StandardErrorPath</key>", "host.out.log", "host.err.log"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("service definition missing %s: %s", want, text)
+		}
 	}
 	if _, err = definition("relative/sum"); err == nil {
 		t.Fatal("relative service executable accepted")
+	}
+	if _, err = definition("/tmp/sum\nmalicious"); err == nil {
+		t.Fatal("service executable with a line break accepted")
 	}
 }
 
@@ -49,5 +59,100 @@ func TestGrantFilenameIsNotRewritten(t *testing.T) {
 	}
 	if !strings.Contains(unit, `Environment="SUM_ACCOUNT_EVIDENCE=work-account"`) || strings.Contains(unit, "TYPESAFE_API_KEY") {
 		t.Fatalf("linux unit did not keep the account name list: %s", unit)
+	}
+}
+
+func TestApprovedDarwinSetupStartAndStatusUseOwnerOnlyLaunchAgent(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(root, "launchctl.log")
+	marker := filepath.Join(root, "loaded")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\nif [ \"$1\" = bootstrap ]; then touch '" + marker + "'; exit 0; fi\nif [ \"$1\" = print ]; then if [ -f '" + marker + "' ]; then printf 'org.sum.test-setup\\n\\tstate = running\\n\\tpid = 441\\n'; exit 0; fi; exit 1; fi\nif [ \"$1\" = bootout ]; then rm -f '" + marker + "'; exit 0; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+	t.Setenv("HOME", root)
+	t.Setenv("SUM_STATE_DIR", filepath.Join(root, "state"))
+	t.Setenv("SUM_SERVICE_LABEL", "org.sum.test-setup")
+	t.Setenv("SUM_ACCOUNT_EVIDENCE", "work-account")
+	if err := Setup(); err != nil {
+		t.Fatal(err)
+	}
+	plist := filepath.Join(root, "Library", "LaunchAgents", "org.sum.test-setup.plist")
+	info, err := os.Lstat(plist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		t.Fatalf("plist mode=%o", info.Mode().Perm())
+	}
+	body, err := os.ReadFile(plist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"<key>RunAtLoad</key><true/>", "<key>KeepAlive</key><true/>", "<key>ProcessType</key><string>Background</string>", "SUM_ACCOUNT_EVIDENCE", "work-account", "host.out.log", "host.err.log"} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("plist missing %q:\n%s", want, body)
+		}
+	}
+	logDir := filepath.Join(root, "state", "sum", "logs")
+	logInfo, err := os.Lstat(logDir)
+	if err != nil || !logInfo.IsDir() || logInfo.Mode().Perm() != 0700 {
+		t.Fatalf("log directory mode: %+v %v", logInfo, err)
+	}
+	status, err := Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Configured || !status.Loaded || !status.Running || status.Platform != "darwin" || status.State != "running" || status.Linger != "not_applicable" {
+		t.Fatalf("darwin supervisor status: %+v", status)
+	}
+	if !strings.Contains(status.SessionRequirement, "Aqua") || len(status.Prerequisites) == 0 {
+		t.Fatalf("darwin prerequisites missing: %+v", status)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil || !strings.Contains(string(calls), "bootstrap gui/") {
+		t.Fatalf("launchctl calls: %q %v", calls, err)
+	}
+}
+
+func TestApprovedDarwinUninstallBootsOutAndRemovesOwnerOnlyDefinition(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("SUM_SERVICE_LABEL", "org.sum.test-uninstall")
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(root, "launchctl.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\nif [ \"$1\" = bootout ]; then echo 'No such process' >&2; exit 3; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+	agents := filepath.Join(root, "Library", "LaunchAgents")
+	if err := os.MkdirAll(agents, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(agents, "org.sum.test-uninstall.plist")
+	if err := os.WriteFile(path, []byte("<plist/>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Uninstall(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("definition remains: %v", err)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil || !strings.Contains(string(calls), "bootout gui/") {
+		t.Fatalf("launchctl calls: %q %v", calls, err)
+	}
+	if err := Uninstall(); err != nil {
+		t.Fatalf("uninstall is not idempotent: %v", err)
 	}
 }

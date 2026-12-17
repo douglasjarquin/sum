@@ -135,7 +135,7 @@ func TestStartedLaunchRecordCommitFailureContainsStartedWorker(t *testing.T) {
 func TestStartedLaunchPostRecordCancellationContainsStartedWorker(t *testing.T) {
 	core, h, req, task := containedSocketLaunchFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	core.afterGetClose = cancel
+	h.afterLaunchRecordForTest = cancel
 	_, err := h.launchWorker(ctx, req, 1700000000000)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("post-record cancellation error: %v", err)

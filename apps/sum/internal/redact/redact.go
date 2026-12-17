@@ -1,0 +1,84 @@
+// Package redact removes credential-shaped values from operational evidence.
+package redact
+
+import (
+	"encoding/json"
+	"reflect"
+	"regexp"
+	"strings"
+)
+
+var (
+	bearerPattern    = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	credentialAssign = regexp.MustCompile(`(?i)\b(access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization[_-]?code|oauth[_-]?code|api[_-]?key|relay[_-]?secret|typesafe[_-]?api[_-]?key|code|token)("?\s*[:=]\s*"?)([^\s",}]+)`)
+	tokenShape       = regexp.MustCompile(`\b(ya29\.[A-Za-z0-9._~-]{8,}|1//[A-Za-z0-9._~-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}|sk-[A-Za-z0-9_-]{8,}|tsafe_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|ntn_[A-Za-z0-9_]{8,}|secret_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})`)
+)
+
+func sensitiveKey(key string) bool {
+	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "", ".", "").Replace(key))
+	switch normalized {
+	case "accesstoken", "refreshtoken", "clientsecret", "authorizationcode", "oauthcode", "authcode", "apikey", "typesafeapikey", "relaysecret", "bearertoken", "token":
+		return true
+	default:
+		return false
+	}
+}
+
+func String(value string) string {
+	value = bearerPattern.ReplaceAllString(value, "Bearer [redacted]")
+	value = credentialAssign.ReplaceAllString(value, "$1$2[redacted]")
+	value = tokenShape.ReplaceAllString(value, "[redacted]")
+	return value
+}
+
+func Value(value any) any {
+	switch typed := value.(type) {
+	case string:
+		return String(typed)
+	case []string:
+		out := make([]string, len(typed))
+		for index, item := range typed {
+			out[index] = String(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(typed))
+		for index, item := range typed {
+			out[index] = Value(item).(map[string]any)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = Value(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			if sensitiveKey(key) {
+				out[key] = "[redacted]"
+			} else {
+				out[key] = Value(item)
+			}
+		}
+		return out
+	default:
+		if value == nil {
+			return nil
+		}
+		kind := reflect.TypeOf(value).Kind()
+		if kind != reflect.Struct && kind != reflect.Slice && kind != reflect.Array && kind != reflect.Map {
+			return value
+		}
+		body, err := json.Marshal(value)
+		if err != nil {
+			return value
+		}
+		var decoded any
+		if json.Unmarshal(body, &decoded) != nil {
+			return value
+		}
+		return Value(decoded)
+	}
+}

@@ -39,6 +39,9 @@ func TestApprovedHostOwnershipAndStop(t *testing.T) {
 	if err = json.NewDecoder(c).Decode(&response); err != nil || response.Error != "" {
 		t.Fatalf("status: %+v %v", response, err)
 	}
+	if response.HostPID != os.Getpid() || response.HostStartedAt <= 0 {
+		t.Fatalf("status missing host identity diagnostics: %+v", response)
+	}
 	if err = h.Close(); err != nil {
 		t.Fatal(err)
 	}

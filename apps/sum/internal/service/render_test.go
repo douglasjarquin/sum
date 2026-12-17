@@ -1,0 +1,47 @@
+package service
+
+import (
+	"encoding/xml"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestApprovedPlatformNeutralSupervisorRendering(t *testing.T) {
+	executable := "/Applications/Sum & Tools/sum"
+	plist := darwinPlist("org.sum.render-test", executable, "/state/sum-config", "/helper checkout", "sha256:test", "review,routine", "/grants/100%.json", "work-account")
+	var parsed struct {
+		Args []string `xml:"dict>array>string"`
+	}
+	if err := xml.Unmarshal([]byte(plist), &parsed); err != nil {
+		t.Fatalf("rendered plist is not valid XML: %v\n%s", err, plist)
+	}
+	if !reflect.DeepEqual(parsed.Args, []string{executable, "host", "run"}) {
+		t.Fatalf("rendered plist program arguments: %+v", parsed.Args)
+	}
+	for _, want := range []string{"<key>RunAtLoad</key><true/>", "<key>KeepAlive</key><true/>", "<key>ProcessType</key><string>Background</string>", "<key>StandardOutPath</key>", "<key>StandardErrorPath</key>", "SUM_HELPER_CHECKOUT", "SUM_JUDGE_PIN", "SUM_JUDGE_HOOKS", "SUM_JUDGMENT_GRANTS", "SUM_ACCOUNT_EVIDENCE", "host.out.log", "host.err.log"} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("rendered plist missing %q:\n%s", want, plist)
+		}
+	}
+
+	unit := linuxUnit("/opt/sum 100%/$bin/sum", "/var/lib/sum-state", "/helper checkout", "sha256:test", "review,routine", "/grants/100%.json", "work-account")
+	for _, want := range []string{"Restart=on-failure", "RestartSec=2", "UMask=0077", "StandardOutput=journal", "StandardError=journal", "WantedBy=default.target", `Environment="SUM_STATE_DIR=/var/lib/sum-state"`, `Environment="SUM_ACCOUNT_EVIDENCE=work-account"`, `Environment="SUM_JUDGMENT_GRANTS=/grants/100%%.json"`, `ExecStart="/opt/sum 100%%/$$bin/sum" host run`} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("rendered systemd unit missing %q:\n%s", want, unit)
+		}
+	}
+}
+
+func TestApprovedServiceEnvironmentRejectsLineBreakInjection(t *testing.T) {
+	for _, value := range []string{"good", "", "100%/$HOME"} {
+		if err := validateServiceEnvironment(value); err != nil {
+			t.Fatalf("valid environment %q rejected: %v", value, err)
+		}
+	}
+	for _, value := range []string{"bad\nExecStart=/bin/false", "bad\r\nEnvironment=X=1", "bad\x00"} {
+		if err := validateServiceEnvironment(value); err == nil {
+			t.Fatalf("line-break environment %q accepted", value)
+		}
+	}
+}

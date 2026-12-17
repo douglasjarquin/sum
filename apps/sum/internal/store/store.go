@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"sync"
 	"time"
 
@@ -15,6 +16,9 @@ import (
 )
 
 var ErrConflict = errors.New("request ID already used with different content")
+
+// SchemaVersion is the newest durable SQLite layout this binary can open or migrate to.
+const SchemaVersion = 9
 
 type Store struct {
 	db             *sql.DB
@@ -52,16 +56,30 @@ type Snapshot struct {
 }
 
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout%285000%29"}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	var userVersion int
+	if err = db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if userVersion > SchemaVersion {
+		db.Close()
+		return nil, fmt.Errorf("unsupported database version %d: this sum binary supports at most schema version %d; upgrade sum before opening or restoring this database", userVersion, SchemaVersion)
+	}
 	if _, err = db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
 		db.Close()
 		return nil, err
 	}
 	if err = migrate(db, initialSchema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err = db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -104,9 +122,9 @@ func migrate(db *sql.DB, schema string) error {
 		tx.Rollback()
 		return err
 	}
-	if version > 9 {
+	if version > SchemaVersion {
 		tx.Rollback()
-		return fmt.Errorf("unsupported database version %d", version)
+		return fmt.Errorf("unsupported database version %d: this sum binary supports at most schema version %d; upgrade sum before opening or restoring this database", version, SchemaVersion)
 	}
 	if version == 0 {
 		var existing int
@@ -195,6 +213,17 @@ func migrate(db *sql.DB, schema string) error {
 	}
 	if err = tx.Commit(); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (s *Store) Checkpoint() error {
+	var busy, frames, checkpointed int
+	if err := s.db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &checkpointed); err != nil {
+		return err
+	}
+	if busy != 0 || frames != checkpointed {
+		return errors.New("sqlite WAL checkpoint is incomplete")
 	}
 	return nil
 }

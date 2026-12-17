@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -121,6 +123,55 @@ func normalizeResultInput(input ResultInput) ResultInput {
 		input.SourceRefs = []SourceRef{}
 	}
 	return input
+}
+
+// RebaseRestoredArtifactPaths rewrites exact host-local runtime artifact
+// locators after a validated restore moves their payload into a new runtime
+// root. It is intentionally limited to exact absolute-path matches so remote
+// artifacts, project artifacts, and provenance metadata are not rewritten.
+func (s *Store) RebaseRestoredArtifactPaths(ctx context.Context, rebases map[string]string, localHosts []string) (int64, error) {
+	var updated int64
+	if len(rebases) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if len(localHosts) == 0 {
+		return 0, errors.New("restored artifact path rebase requires the source host identity")
+	}
+	for oldPath, newPath := range rebases {
+		if !filepath.IsAbs(oldPath) || !filepath.IsAbs(newPath) || len(oldPath) > 4096 || len(newPath) > 4096 || strings.ContainsAny(oldPath+newPath, "\x00") {
+			return 0, errors.New("restored artifact path rebase requires bounded absolute paths")
+		}
+		for _, table := range []string{"results", "work_reports"} {
+			args := []any{newPath, oldPath}
+			placeholders := make([]string, 0, len(localHosts))
+			for _, host := range localHosts {
+				if host == "" || len(host) > 256 || strings.ContainsAny(host, "\x00") {
+					return 0, errors.New("restored artifact host identity is invalid")
+				}
+				placeholders = append(placeholders, "?")
+				args = append(args, host)
+			}
+			hostFilter := " AND artifact_host IN (" + strings.Join(placeholders, ",") + ")"
+			result, execErr := tx.ExecContext(ctx, `UPDATE `+table+` SET artifact_path=?, artifact_host='local' WHERE artifact_path=?`+hostFilter, args...)
+			if execErr != nil {
+				return 0, execErr
+			}
+			rows, rowsErr := result.RowsAffected()
+			if rowsErr != nil {
+				return 0, rowsErr
+			}
+			updated += rows
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updated, nil
 }
 
 const resultColumns = `results.id,results.kind,results.content,results.origin,results.artifact_host,results.artifact_path,results.revision,results.evidence_class,results.task_id,results.attempt_id,results.work_intent_id,results.checks_json,results.source_refs_json,results.produced_by,results.produced_at,results.candidate_sha`

@@ -870,6 +870,9 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		}
 		return store.WorkTask{}, recordErr
 	}
+	if h.afterLaunchRecordForTest != nil {
+		h.afterLaunchRecordForTest()
+	}
 	if err := ctx.Err(); err != nil {
 		if record.Kind == "started" {
 			return store.WorkTask{}, h.withStartedContainment(ctx, task, intent, record.Address, err)
