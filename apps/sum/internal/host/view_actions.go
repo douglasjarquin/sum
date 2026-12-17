@@ -49,9 +49,26 @@ func (h *Host) invokeViewAction(ctx context.Context, req protocol.Request) proto
 		inner.Command = "attach-worker"
 		return h.handleTask(inner)
 	case "answer_decision":
-		if req.TaskID != 0 {
+		kind := strings.ToLower(strings.TrimSpace(req.Kind))
+		if kind != "task" && kind != "memory" {
+			response.Error = "answer_decision requires explicit kind (task or memory)"
+			return response
+		}
+		if req.DecisionID <= 0 || req.DecisionRevision <= 0 {
+			response.Error = "answer_decision requires positive decision id and revision"
+			return response
+		}
+		if kind == "task" {
+			if req.TaskID <= 0 {
+				response.Error = "answer_decision kind task requires a positive task id"
+				return response
+			}
 			inner.Command = "settle-decision"
 			return h.handleTask(inner)
+		}
+		if req.TaskID != 0 {
+			response.Error = "answer_decision kind memory refuses a nonzero task id"
+			return response
 		}
 		answer := strings.ToLower(strings.TrimSpace(req.Text))
 		var err error

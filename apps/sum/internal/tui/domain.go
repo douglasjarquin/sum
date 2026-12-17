@@ -148,6 +148,7 @@ func domainMutationRequest(space, text, requestID string) (protocol.Request, boo
 			raw = parts[3]
 		}
 		var config struct {
+			Kind                   string `json:"kind"`
 			TaskID                 int64  `json:"task_id"`
 			DecisionID             int64  `json:"decision_id"`
 			DecisionRevision       int64  `json:"decision_revision"`
@@ -164,7 +165,7 @@ func domainMutationRequest(space, text, requestID string) (protocol.Request, boo
 		if err := json.Unmarshal([]byte(raw), &config); err != nil {
 			return protocol.Request{}, false
 		}
-		return protocol.Request{Command: "invoke-view-action", Space: space, RequestID: requestID, Name: parts[1], Operation: parts[2], TaskID: config.TaskID, DecisionID: config.DecisionID, DecisionRevision: config.DecisionRevision, Text: config.Text, ResultID: config.ResultID, RoutineID: config.RoutineID, TargetRevision: config.TargetRevision, QuestionID: config.QuestionID, ProviderRequestID: config.ProviderRequestID, ProviderRequestVersion: config.ProviderRequestVersion, QuestionOperation: config.QuestionOperation, Choice: config.Choice}, true
+		return protocol.Request{Command: "invoke-view-action", Space: space, RequestID: requestID, Name: parts[1], Operation: parts[2], Kind: config.Kind, TaskID: config.TaskID, DecisionID: config.DecisionID, DecisionRevision: config.DecisionRevision, Text: config.Text, ResultID: config.ResultID, RoutineID: config.RoutineID, TargetRevision: config.TargetRevision, QuestionID: config.QuestionID, ProviderRequestID: config.ProviderRequestID, ProviderRequestVersion: config.ProviderRequestVersion, QuestionOperation: config.QuestionOperation, Choice: config.Choice}, true
 	}
 	return protocol.Request{}, false
 }

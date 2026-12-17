@@ -95,6 +95,7 @@ Decision and provider-question view actions never settle from the single `v` key
 They focus the composer on an exact reply target, and the operator must type the decision answer or the explicit provider operation and choice before Enter.
 Provider replies started from a view must begin with `allow` or `decline`, and any supplied choice must exactly match the provider choices.
 Other view actions are dispatched through `invoke-view-action` and the same guarded built-in host authority rather than a renderer shortcut.
+`/view-action` `answer_decision` payloads must declare `"kind":"task"` or `"kind":"memory"` explicitly, and mismatched or missing kind/task identity fails closed without touching either decision table.
 Connections keys are Enter inspect, `p` pause, `u` resume, `[`/`]` select a provider question, `y` allow, `n` decline, and `t` target a provider-question reply.
 Quick provider answers use an exact matching provider choice.
 `y` may use the sole declared choice.
