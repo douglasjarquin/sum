@@ -15,7 +15,7 @@ The canonical `mise run test` and verifier lanes build the optional Rust `sum-ro
 Those conditional rows are inherited from Milestones B and C and remain separately accounted in `docs/verification/issue-432.md` and `docs/verification/issue-433.md`.
 The D3 packaging, diagnostics, backup, restore, version-guard, protocol, and distro-independence rows are plain automated rows that do not require Cargo, HC, or a live provider.
 The macOS LaunchAgent lifecycle rows execute on macOS because `launchctl` is platform-specific.
-The Linux user-systemd lifecycle test is Linux-only and therefore is compile-checked but not executed by a macOS-only local lane; the platform-neutral renderer tests execute everywhere, and honest live Linux evidence remains a separate hosted or operator lane.
+The Linux user-systemd lifecycle test is Linux-only and therefore is compile-checked through the explicit `GOOS=linux go test -c` lane recorded in the implementation report but not executed by a macOS-only local lane; the platform-neutral renderer tests execute everywhere, and honest live Linux evidence remains a separate hosted or operator lane.
 Cross-compiled Linux and macOS/amd64 artifacts receive structural binary, archive, checksum, and installer-layout smoke locally; foreign CPU or operating-system execution, real logout, real reboot, FileVault behavior, systemd user-manager behavior at boot, and launchd GUI-session behavior are not claimed unless separately exercised.
 
 ## Verification matrix: Slice D3 operations, diagnostics, backup, and release
@@ -95,6 +95,7 @@ MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 mise run route:b
 MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 mise run judge:build
 cd apps/sum && go_bin=$(MISE_ENABLE_TOOLS=go mise which go) && env -u GOROOT PATH="$(dirname "$go_bin"):$PATH" go test -race -count=1 ./...
 cd apps/sum && go_bin=$(MISE_ENABLE_TOOLS=go mise which go) && env -u GOROOT PATH="$(dirname "$go_bin"):$PATH" go env CGO_ENABLED GOOS GOARCH CC
+cd apps/sum && go_bin=$(MISE_ENABLE_TOOLS=go mise which go) && env -u GOROOT PATH="$(dirname "$go_bin"):$PATH" GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c ./internal/service -o /tmp/sum-d3-linux-service.test
 MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 mise run test
 MISE_ENABLE_TOOLS=go,python,node,aube MISE_RUST_VERSION=1.100.0 mise run lint
 apps/sum/scripts/package-release.sh /tmp/sum-d3-release-smoke 0.1.0-d3smoke
