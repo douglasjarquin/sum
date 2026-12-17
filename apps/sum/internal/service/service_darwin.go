@@ -144,13 +144,11 @@ func Status() (SupervisorStatus, error) {
 	if err != nil {
 		return SupervisorStatus{}, err
 	}
-	status := SupervisorStatus{Platform: "darwin", Label: name, DefinitionPath: path, Linger: "not_applicable", State: "unconfigured", SessionRequirement: "logged-in graphical Aqua user session", Prerequisites: darwinPrerequisites()}
+	status := SupervisorStatus{Platform: "darwin", Label: name, DefinitionPath: path, Enabled: EnabledStateNotApplicable, Linger: "not_applicable", State: "unconfigured", SessionRequirement: "logged-in graphical Aqua user session", Prerequisites: darwinPrerequisites()}
 	if _, err = os.Lstat(path); err == nil {
 		status.Configured = true
 		status.State = "configured_not_loaded"
-	} else if errors.Is(err, os.ErrNotExist) {
-		return status, nil
-	} else {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return status, err
 	}
 	out, err := exec.Command("launchctl", "print", domain()+"/"+name).CombinedOutput()
@@ -162,6 +160,13 @@ func Status() (SupervisorStatus, error) {
 		return status, nil
 	}
 	status.Loaded, status.Running, status.State = parseLaunchdPrint(string(out))
+	if !status.Configured && status.Loaded {
+		if status.Running {
+			status.State = "orphaned_running"
+		} else {
+			status.State = "orphaned_loaded"
+		}
+	}
 	return status, nil
 }
 

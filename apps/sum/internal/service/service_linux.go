@@ -136,6 +136,19 @@ func lingerState() string {
 	return parseLinger(string(out))
 }
 
+func systemdEnabledState(output string) string {
+	switch strings.TrimSpace(output) {
+	case "enabled", "enabled-runtime":
+		return EnabledStateEnabled
+	case "disabled":
+		return EnabledStateDisabled
+	case "static", "indirect", "generated", "transient", "alias":
+		return EnabledStateNotApplicable
+	default:
+		return EnabledStateUnknown
+	}
+}
+
 func Status() (SupervisorStatus, error) {
 	base := strings.TrimSuffix(unitName, ".service")
 	name, err := serviceName(base)
@@ -147,13 +160,11 @@ func Status() (SupervisorStatus, error) {
 	if err != nil {
 		return SupervisorStatus{}, err
 	}
-	status := SupervisorStatus{Platform: "linux", Label: unit, DefinitionPath: path, Linger: lingerState(), State: "unconfigured", SessionRequirement: "systemd user manager; linger is required to survive logout or start at boot before login", Prerequisites: linuxPrerequisites()}
+	status := SupervisorStatus{Platform: "linux", Label: unit, DefinitionPath: path, Enabled: EnabledStateUnknown, Linger: lingerState(), State: "unconfigured", SessionRequirement: "systemd user manager; linger is required to survive logout or start at boot before login", Prerequisites: linuxPrerequisites()}
 	if _, err = os.Lstat(path); err == nil {
 		status.Configured = true
 		status.State = "configured_inactive"
-	} else if errors.Is(err, os.ErrNotExist) {
-		return status, nil
-	} else {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return status, err
 	}
 	loadOut, loadErr := exec.Command("systemctl", "--user", "show", unit, "-p", "LoadState", "--value").Output()
@@ -165,15 +176,24 @@ func Status() (SupervisorStatus, error) {
 		status.State = "unknown"
 		status.Detail = loadErr.Error()
 	}
-	enabledOut, enabledErr := exec.Command("systemctl", "--user", "is-enabled", unit).Output()
-	if enabledErr == nil && strings.TrimSpace(string(enabledOut)) == "enabled" {
-		status.Enabled = true
-	}
+	enabledOut, _ := exec.Command("systemctl", "--user", "is-enabled", unit).Output()
+	status.Enabled = systemdEnabledState(string(enabledOut))
 	activeOut, activeErr := exec.Command("systemctl", "--user", "is-active", unit).Output()
 	if activeErr == nil || len(bytes.TrimSpace(activeOut)) != 0 {
-		status.Running, status.State = parseSystemdActive(string(activeOut))
+		running, activeState := parseSystemdActive(string(activeOut))
+		if status.Configured || status.Loaded || running {
+			status.Running = running
+			status.State = activeState
+		}
 	} else if status.State != "unknown" {
 		status.Detail = strings.TrimSpace(status.Detail + " " + activeErr.Error())
+	}
+	if !status.Configured && status.Loaded {
+		if status.Running {
+			status.State = "orphaned_active"
+		} else {
+			status.State = "orphaned_loaded"
+		}
 	}
 	return status, nil
 }

@@ -71,6 +71,31 @@ func firstLine(value string) string {
 	return value
 }
 
+func boundedCommandEvidence(value string) string {
+	line := firstLine(value)
+	runes := []rune(line)
+	kept := make([]rune, 0, len(runes))
+	for _, r := range runes {
+		if r == 0x7f || (r < 0x20 && r != '\t') {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	line = redact.String(string(kept))
+	runes = []rune(line)
+	const limit = 240
+	truncated := false
+	if len(runes) > limit {
+		runes = runes[:limit]
+		truncated = true
+	}
+	line = string(runes)
+	if truncated {
+		line += "…"
+	}
+	return line
+}
+
 func checkHC(ctx context.Context, options Options) Check {
 	details := map[string]any{}
 	path, lookErr := exec.LookPath("hc")
@@ -80,7 +105,7 @@ func checkHC(ctx context.Context, options Options) Check {
 	details["executable"] = path
 	version := options.RunCommand(ctx, path, "--version")
 	if version.Err == nil {
-		details["version"] = firstLine(version.Stdout + version.Stderr)
+		details["version"] = boundedCommandEvidence(version.Stdout + version.Stderr)
 	} else {
 		details["version_error"] = version.Err.Error()
 	}
@@ -322,7 +347,7 @@ func checkRemainder(ctx context.Context, options Options) Check {
 	details["executable"] = path
 	result := options.RunCommand(ctx, path, "--format", "json-v2", "--cache", "only", "--freshness", "any", "--all")
 	if result.Stderr != "" {
-		details["stderr"] = firstLine(result.Stderr)
+		details["stderr"] = boundedCommandEvidence(result.Stderr)
 	}
 	if result.Err != nil {
 		details["error"] = result.Err.Error()

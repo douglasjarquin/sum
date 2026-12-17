@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -303,6 +304,97 @@ func TestApprovedDoctorExportRefusesSymlinkPath(t *testing.T) {
 	if err != nil || string(body) != "keep" {
 		t.Fatalf("symlink target changed: %q %v", body, err)
 	}
+}
+
+func TestApprovedDoctorRedactsTopLevelPathsAndBoundedCommandEvidence(t *testing.T) {
+	root := shortTemp(t)
+	stateDir := filepath.Join(root, "state-token=secret-canary-123")
+	if err := os.MkdirAll(filepath.Join(stateDir, "sum", "runtime"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "bin")
+	longNoise := strings.Repeat("A", 1000)
+	script := "#!/bin/sh\nprintf 'failure token=secret-canary-123 \\001" + longNoise + "\\n' >&2\nexit 2\n"
+	writeExecutable(t, filepath.Join(bin, "remainder"), script)
+	t.Setenv("PATH", bin)
+	t.Setenv("SUM_STATE_DIR", stateDir)
+	t.Setenv("HC_SOCKET", "")
+	t.Setenv("EDITOR", "")
+	report, err := Run(context.Background(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonBody, err := JSON(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	export := filepath.Join(t.TempDir(), "doctor.json")
+	if err = WriteExport(report, export); err != nil {
+		t.Fatal(err)
+	}
+	exported, err := os.ReadFile(export)
+	if err != nil {
+		t.Fatal(err)
+	}
+	combined := Text(report) + string(jsonBody) + string(exported)
+	if strings.Contains(combined, "secret-canary-123") {
+		t.Fatalf("doctor output leaked token canary:\n%s", combined)
+	}
+	if strings.ContainsRune(combined, '\x01') {
+		t.Fatalf("doctor output leaked raw control text:\n%s", combined)
+	}
+	if !strings.Contains(combined, "[redacted]") {
+		t.Fatalf("doctor output did not redact credential-shaped evidence:\n%s", combined)
+	}
+	remainder := checkByName(report, "remainder")
+	stderr, ok := remainder.Details["stderr"].(string)
+	if !ok || len([]rune(stderr)) > 241 {
+		t.Fatalf("remainder stderr evidence is missing or unbounded: %+v", remainder.Details)
+	}
+}
+
+func TestApprovedDoctorExportRefusesNonregularTargets(t *testing.T) {
+	root := shortTemp(t)
+	report := Report{Schema: "sum-doctor-v1"}
+	assertUnchanged := func(path string, mode os.FileMode) {
+		t.Helper()
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&mode == 0 {
+			t.Fatalf("export replaced or changed %s: mode %v want type %v", path, info.Mode(), mode)
+		}
+	}
+
+	directory := filepath.Join(root, "directory-export")
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteExport(report, directory); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("directory export error: %v", err)
+	}
+	assertUnchanged(directory, os.ModeDir)
+
+	fifo := filepath.Join(root, "fifo-export")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteExport(report, fifo); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("fifo export error: %v", err)
+	}
+	assertUnchanged(fifo, os.ModeNamedPipe)
+
+	socketPath := filepath.Join(root, "socket-export")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err = WriteExport(report, socketPath); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("socket export error: %v", err)
+	}
+	assertUnchanged(socketPath, os.ModeSocket)
 }
 
 func TestApprovedDoctorReportsMissingLoginMissingDependencyAndProtocolMismatch(t *testing.T) {

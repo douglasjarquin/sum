@@ -13,13 +13,14 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/buildinfo"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/redact"
 	"github.com/douglasjarquin/sum/apps/sum/internal/service"
 	"github.com/douglasjarquin/sum/apps/sum/internal/tui"
 )
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, redact.String(err.Error()))
 		os.Exit(1)
 	}
 }
@@ -49,7 +50,7 @@ func printSupervisorStatus() error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("supervisor: platform=%s configured=%t loaded=%t running=%t enabled=%t state=%s linger=%s\n", status.Platform, status.Configured, status.Loaded, status.Running, status.Enabled, status.State, status.Linger)
+	fmt.Printf("supervisor: platform=%s configured=%t loaded=%t running=%t enabled=%s state=%s linger=%s\n", status.Platform, status.Configured, status.Loaded, status.Running, status.Enabled, status.State, status.Linger)
 	fmt.Printf("supervisor session: %s\n", status.SessionRequirement)
 	return nil
 }

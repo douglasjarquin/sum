@@ -156,3 +156,34 @@ func TestApprovedDarwinUninstallBootsOutAndRemovesOwnerOnlyDefinition(t *testing
 		t.Fatalf("uninstall is not idempotent: %v", err)
 	}
 }
+
+func TestApprovedDarwinStatusReportsOrphanedRunningJobWithoutMisleadingEnablement(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("SUM_SERVICE_LABEL", "org.sum.test-orphan")
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+if [ "$1" = print ]; then
+	printf 'state = running\n\tpid = 441\n'
+	exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+	status, err := Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Configured || !status.Loaded || !status.Running || status.State != "orphaned_running" {
+		t.Fatalf("orphaned launchd job status: %+v", status)
+	}
+	if status.Enabled != EnabledStateNotApplicable || status.Enabled == "false" {
+		t.Fatalf("darwin enablement is misleading: %+v", status)
+	}
+}

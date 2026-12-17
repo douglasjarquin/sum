@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/backup"
+	"github.com/douglasjarquin/sum/apps/sum/internal/redact"
 )
 
 func parseBackupArgs(args []string) (runtimeDir string, jsonOutput bool, positional []string, err error) {
@@ -32,7 +33,7 @@ func parseBackupArgs(args []string) (runtimeDir string, jsonOutput bool, positio
 }
 
 func printJSON(value any) error {
-	body, err := json.MarshalIndent(value, "", "  ")
+	body, err := json.MarshalIndent(redact.Value(value), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -60,7 +61,7 @@ func runBackup(defaultRuntime string, args []string) error {
 	if jsonOutput {
 		return printJSON(report)
 	}
-	fmt.Printf("backup complete: %s\n", report.BackupDir)
+	fmt.Printf("backup complete: %s\n", redact.String(report.BackupDir))
 	fmt.Printf("database sha256: %s; supporting artifacts: %d; credential custody exported: %t\n", report.DatabaseSHA, report.ArtifactCount, report.Manifest.CredentialCustodyIncluded)
 	fmt.Println("provider connection custody and engine auth.json were not exported; reauthentication may be required after restoration on another host")
 	return nil
@@ -86,13 +87,13 @@ func runRestore(defaultRuntime string, args []string) error {
 	if jsonOutput {
 		return printJSON(report)
 	}
-	fmt.Printf("restore complete: %s\n", report.RuntimeDir)
+	fmt.Printf("restore complete: %s\n", redact.String(report.RuntimeDir))
 	fmt.Printf("backup database sha256: %s; restored database sha256: %s; supporting artifacts: %d; custody preserved: %t\n", report.BackupDatabaseSHA256, report.DatabaseSHA256, report.ArtifactCount, report.CustodyPreserved)
 	if len(report.ReauthRequired) != 0 {
 		fmt.Printf("reauthentication required for connections: %v\n", report.ReauthRequired)
 	}
 	if report.CleanupWarning != "" {
-		fmt.Printf("warning: %s\n", report.CleanupWarning)
+		fmt.Printf("warning: %s\n", redact.String(report.CleanupWarning))
 	}
 	fmt.Println("start the host only after reviewing reconciliation; uncertain external writes are retained for confirmation and are not blindly replayed")
 	return nil

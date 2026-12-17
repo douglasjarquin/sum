@@ -82,7 +82,7 @@ exit 1
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !status.Configured || !status.Loaded || !status.Running || !status.Enabled || status.Linger != "enabled" || status.Platform != "linux" || status.State != "active" {
+	if !status.Configured || !status.Loaded || !status.Running || status.Enabled != EnabledStateEnabled || status.Linger != "enabled" || status.Platform != "linux" || status.State != "active" {
 		t.Fatalf("linux supervisor status: %+v", status)
 	}
 	if !strings.Contains(status.SessionRequirement, "linger") || len(status.Prerequisites) == 0 {
@@ -101,6 +101,49 @@ exit 1
 	for _, want := range []string{"daemon-reload", "enable --now sum.test-linux.service", "stop sum.test-linux.service", "disable sum.test-linux.service"} {
 		if !strings.Contains(string(calls), want) {
 			t.Fatalf("systemctl calls missing %q:\n%s", want, calls)
+		}
+	}
+}
+
+func TestApprovedLinuxStatusReportsOrphanedRunningJob(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeLinuxFakeCommand(t, bin, "systemctl", `
+case " $* " in
+  *" show "*) printf 'loaded\n'; exit 0 ;;
+  *" is-enabled "*) printf 'transient\n'; exit 0 ;;
+  *" is-active "*) printf 'active\n'; exit 0 ;;
+esac
+exit 1
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("SUM_SERVICE_LABEL", "sum.test-orphan")
+	t.Setenv("USER", "sumtest")
+	status, err := Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Configured || !status.Loaded || !status.Running || status.State != "orphaned_active" {
+		t.Fatalf("orphaned systemd job status: %+v", status)
+	}
+	if status.Enabled != EnabledStateNotApplicable {
+		t.Fatalf("transient orphaned unit enablement: %+v", status)
+	}
+}
+
+func TestApprovedSystemdEnabledStateIsExplicit(t *testing.T) {
+	for output, want := range map[string]string{
+		"enabled\n":   EnabledStateEnabled,
+		"disabled\n":  EnabledStateDisabled,
+		"transient\n": EnabledStateNotApplicable,
+		"unexpected":  EnabledStateUnknown,
+	} {
+		if got := systemdEnabledState(output); got != want {
+			t.Fatalf("systemd enablement %q = %q, want %q", output, got, want)
 		}
 	}
 }

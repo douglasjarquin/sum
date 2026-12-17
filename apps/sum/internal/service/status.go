@@ -2,6 +2,13 @@ package service
 
 import "strings"
 
+const (
+	EnabledStateEnabled       = "enabled"
+	EnabledStateDisabled      = "disabled"
+	EnabledStateNotApplicable = "not_applicable"
+	EnabledStateUnknown       = "unknown"
+)
+
 // SupervisorStatus is the platform-neutral service state reported by the CLI
 // and diagnostics. Running means the supervisor believes the host process is
 // active; socket reachability is probed separately.
@@ -12,7 +19,7 @@ type SupervisorStatus struct {
 	Configured         bool     `json:"configured"`
 	Loaded             bool     `json:"loaded"`
 	Running            bool     `json:"running"`
-	Enabled            bool     `json:"enabled"`
+	Enabled            string   `json:"enabled"`
 	Linger             string   `json:"linger"`
 	State              string   `json:"state"`
 	Detail             string   `json:"detail,omitempty"`

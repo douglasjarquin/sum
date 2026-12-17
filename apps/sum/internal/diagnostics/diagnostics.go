@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/buildinfo"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -142,6 +143,7 @@ func Run(ctx context.Context, options Options) (Report, error) {
 	for index := range report.Checks {
 		redactCheck(&report.Checks[index])
 	}
+	redactReport(&report)
 	report.Overall = overallStatus(report.Checks)
 	return report, nil
 }
@@ -294,6 +296,16 @@ func installedRuntimeFiles() (node, sidecar string, err error) {
 	return filepath.Join(root, "node"), filepath.Join(root, "sidecar"), nil
 }
 
+func redactReport(report *Report) {
+	report.Version = RedactString(report.Version)
+	report.Commit = RedactString(report.Commit)
+	report.Platform = RedactString(report.Platform)
+	report.StateDir = RedactString(report.StateDir)
+	report.RuntimeDir = RedactString(report.RuntimeDir)
+	report.NetworkPolicy = RedactString(report.NetworkPolicy)
+	report.Redaction = RedactString(report.Redaction)
+}
+
 func marshalReport(report Report) ([]byte, error) {
 	body, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
@@ -323,15 +335,22 @@ func Text(report Report) string {
 }
 
 func WriteExport(report Report, path string) error {
-	if path == "" || strings.ContainsAny(path, "\x00") {
-		return errors.New("diagnostic export path is required")
+	if path == "" || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+		return errors.New("diagnostic export path is required without control characters")
 	}
 	body, err := marshalReport(report)
 	if err != nil {
 		return err
 	}
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("diagnostic export path must not be a symlink")
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("diagnostic export path must not be a symlink")
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("diagnostic export path must be a regular file or must not exist")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/diagnostics"
@@ -47,7 +48,7 @@ func runDoctor(base string, args []string) error {
 		fmt.Print(diagnostics.Text(report))
 	}
 	if export != "" {
-		fmt.Printf("diagnostic export written: %s\n", export)
+		fmt.Fprintf(os.Stderr, "diagnostic export written: %s\n", export)
 	}
 	return nil
 }

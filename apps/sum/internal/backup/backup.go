@@ -21,6 +21,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/buildinfo"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/redact"
+	"github.com/douglasjarquin/sum/apps/sum/internal/runlock"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 	sqlite "modernc.org/sqlite"
 )
@@ -236,6 +237,18 @@ func pathWithin(path, root string) bool {
 	return path == root || strings.HasPrefix(path, root+string(os.PathSeparator))
 }
 
+func physicallyOverlapping(first, second string) (bool, error) {
+	canonicalFirst, err := runlock.CanonicalPath(first)
+	if err != nil {
+		return false, fmt.Errorf("canonicalize %s: %w", first, err)
+	}
+	canonicalSecond, err := runlock.CanonicalPath(second)
+	if err != nil {
+		return false, fmt.Errorf("canonicalize %s: %w", second, err)
+	}
+	return pathWithin(canonicalFirst, canonicalSecond) || pathWithin(canonicalSecond, canonicalFirst), nil
+}
+
 func sourceTimestamp(paths []string) string {
 	var newest time.Time
 	for _, path := range paths {
@@ -293,8 +306,14 @@ func Backup(ctx context.Context, runtimeDir, destination string) (BackupReport, 
 	if err != nil {
 		return report, err
 	}
-	if pathWithin(absDestination, runtimeDir) || pathWithin(runtimeDir, absDestination) {
-		return report, errors.New("backup destination must be outside the source runtime directory")
+	destination = absDestination
+	report.BackupDir = destination
+	overlap, err := physicallyOverlapping(absDestination, runtimeDir)
+	if err != nil {
+		return report, err
+	}
+	if overlap {
+		return report, errors.New("backup destination must be physically outside the source runtime directory")
 	}
 	runtimeInfo, err := os.Lstat(runtimeDir)
 	if err != nil {

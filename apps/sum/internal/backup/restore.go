@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,11 +14,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/buildinfo"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/runlock"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -37,8 +40,36 @@ func validHexSHA256(value string) bool {
 }
 
 func credentialLikeArtifact(path string) bool {
-	base := filepath.Base(filepath.FromSlash(path))
-	return base == "auth.json" || base == "custody.key" || strings.HasSuffix(base, ".sec")
+	for _, segment := range strings.Split(filepath.ToSlash(filepath.FromSlash(path)), "/") {
+		name := strings.ToLower(segment)
+		if name == "" || name == "." {
+			continue
+		}
+		if name == "auth.json" || name == "custody.key" || name == "credentials" || name == "credentials.json" || strings.HasPrefix(name, ".env") || name == ".netrc" || name == ".pgpass" || name == ".npmrc" || name == ".pypirc" {
+			return true
+		}
+		for _, suffix := range []string{".sec", ".key", ".pem", ".p12", ".pfx", ".keystore", ".jks", ".kdbx"} {
+			if strings.HasSuffix(name, suffix) {
+				return true
+			}
+		}
+		for _, term := range []string{"oauth", "token", "secret", "credential", "password", "passwd", "apikey", "api-key", "api_key", "accesskey", "access-key", "access_key", "privatekey", "private-key", "private_key", "serviceaccount", "service-account", "service_account", "clientsecret", "client-secret", "client_secret"} {
+			if strings.Contains(name, term) {
+				return true
+			}
+		}
+		for _, prefix := range []string{"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"} {
+			if strings.HasPrefix(name, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func singlyLinked(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return !ok || stat.Nlink == 1
 }
 
 func parseSHA256SUMS(body string) (map[string]string, error) {
@@ -79,6 +110,9 @@ func validateBackup(dir string) (validatedBackup, error) {
 	}
 	if !manifestInfo.Mode().IsRegular() {
 		return validated, errors.New("backup manifest is not a regular file")
+	}
+	if !singlyLinked(manifestInfo) {
+		return validated, errors.New("backup manifest is hard-linked and cannot be trusted for restore")
 	}
 	manifestBody, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -183,6 +217,9 @@ func validateBackup(dir string) (validatedBackup, error) {
 	if !sumsInfo.Mode().IsRegular() {
 		return validated, errors.New("backup SHA256SUMS is not a regular file")
 	}
+	if !singlyLinked(sumsInfo) {
+		return validated, errors.New("backup SHA256SUMS is hard-linked and cannot be trusted for restore")
+	}
 	sumsBody, err := os.ReadFile(sumsPath)
 	if err != nil {
 		return validated, errors.New("backup SHA256SUMS is unreadable; restore cannot validate the artifact set")
@@ -223,6 +260,13 @@ func validateBackup(dir string) (validatedBackup, error) {
 		}
 		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
 			return fmt.Errorf("backup payload file %s is a symlink or non-regular file", clean)
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		if !singlyLinked(info) {
+			return fmt.Errorf("backup payload file %s is hard-linked and cannot be restored safely", clean)
 		}
 		filesOnDisk[clean] = true
 		return nil
@@ -382,6 +426,20 @@ func releaseRuntimeLock(lock *os.File) {
 	_ = lock.Close()
 }
 
+func ownedByCurrentUser(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Getuid())
+}
+
+func validCustodyRecordName(name string) bool {
+	if len(name) != 68 || !strings.HasSuffix(name, ".sec") {
+		return false
+	}
+	stem := strings.TrimSuffix(name, ".sec")
+	decoded, err := hex.DecodeString(stem)
+	return err == nil && len(decoded) == 32 && hex.EncodeToString(decoded) == stem
+}
+
 func validateCustodyTree(dir string) error {
 	info, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -390,47 +448,66 @@ func validateCustodyTree(dir string) error {
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 {
-		return errors.New("existing credential custody is not an owner-only directory; repair or remove it before restoring")
+	if !info.IsDir() || info.Mode().Perm() != 0700 || !ownedByCurrentUser(info) {
+		return errors.New("existing credential custody is not an owner-only private directory; repair or remove it before restoring")
 	}
-	records := 0
 	keyExists := false
-	walkErr := filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if path == dir {
-			return nil
-		}
+	records := []string{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
 		if entry.IsDir() {
 			return errors.New("existing credential custody contains an unexpected nested directory")
 		}
-		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
-			return errors.New("existing credential custody contains a symlink or non-regular file")
-		}
-		info, infoErr := entry.Info()
+		entryInfo, infoErr := entry.Info()
 		if infoErr != nil {
 			return infoErr
 		}
-		if info.Mode().Perm() != 0600 {
-			return errors.New("existing credential custody contains a file that is not mode 0600")
+		if entry.Type()&os.ModeSymlink != 0 || !entryInfo.Mode().IsRegular() {
+			return errors.New("existing credential custody contains a symlink or non-regular file")
 		}
-		switch entry.Name() {
-		case "custody.key":
+		if entryInfo.Mode().Perm() != 0600 || !ownedByCurrentUser(entryInfo) || !singlyLinked(entryInfo) {
+			return errors.New("existing credential custody contains a file that is not a singly linked owner-only mode 0600 file")
+		}
+		switch {
+		case entry.Name() == "custody.key":
 			keyExists = true
+		case validCustodyRecordName(entry.Name()):
+			records = append(records, entry.Name())
+		case strings.HasSuffix(entry.Name(), ".sec"):
+			return errors.New("existing credential custody contains a credential record with an invalid name")
 		default:
-			if !strings.HasSuffix(entry.Name(), ".sec") {
-				return errors.New("existing credential custody contains an unexpected non-credential file")
-			}
-			records++
+			return errors.New("existing credential custody contains an unexpected non-credential file")
 		}
-		return nil
-	})
-	if walkErr != nil {
-		return walkErr
 	}
-	if records != 0 && !keyExists {
+	if len(records) != 0 && !keyExists {
 		return errors.New("existing credential custody is missing custody.key encryption material; restore fails closed instead of locking credentials")
+	}
+	if !keyExists {
+		return nil
+	}
+	keyBody, err := os.ReadFile(filepath.Join(dir, "custody.key"))
+	if err != nil {
+		return err
+	}
+	key, err := hex.DecodeString(string(keyBody))
+	if err != nil || len(key) != 32 {
+		return errors.New("existing credential custody.key is malformed; restore fails closed instead of preserving unusable credentials")
+	}
+	custody, err := auth.OpenFileCustody(dir)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		body, readErr := os.ReadFile(filepath.Join(dir, record))
+		if readErr != nil {
+			return readErr
+		}
+		if err = custody.ValidateRecordBody(body); err != nil {
+			return fmt.Errorf("existing credential custody record %s cannot be authenticated and decrypted; restore fails closed instead of preserving corrupt credentials: %w", record, err)
+		}
 	}
 	return nil
 }
@@ -564,7 +641,56 @@ func reconcileStaged(ctx context.Context, databasePath, custodyDir string, rebas
 	return reports, reauth, rebased, nil
 }
 
+func copyApprovedPayloadFile(root *os.Root, artifactPath, destination string, artifact Artifact) error {
+	source := filepath.FromSlash(artifactPath)
+	before, err := root.Lstat(source)
+	if err != nil {
+		return err
+	}
+	if !before.Mode().IsRegular() || !singlyLinked(before) {
+		return fmt.Errorf("backup artifact %s is not a singly linked regular file", artifactPath)
+	}
+	input, err := root.OpenFile(source, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	opened, err := input.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before, opened) || !opened.Mode().IsRegular() || !singlyLinked(opened) {
+		return fmt.Errorf("backup artifact %s changed identity before staging", artifactPath)
+	}
+	if err = os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
+		return err
+	}
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	size, copyErr := io.Copy(output, io.TeeReader(input, hash))
+	closeErr := output.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	stagedSHA := hex.EncodeToString(hash.Sum(nil))
+	if stagedSHA != artifact.SHA256 || size != artifact.Size {
+		return fmt.Errorf("staged backup artifact %s does not match the approved checksum and size; artifact changed after validation", artifactPath)
+	}
+	return os.Chmod(destination, 0600)
+}
+
 func restorePayloadFiles(validated validatedBackup, stage string) error {
+	root, err := os.OpenRoot(validated.dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	paths := make([]string, 0, len(validated.artifacts))
 	for path := range validated.artifacts {
 		paths = append(paths, path)
@@ -576,12 +702,14 @@ func restorePayloadFiles(validated validatedBackup, stage string) error {
 		if err != nil {
 			return err
 		}
-		if err = copyRegularFile(filepath.Join(validated.dir, filepath.FromSlash(path)), filepath.Join(stage, filepath.FromSlash(clean)), false); err != nil {
+		if err = copyApprovedPayloadFile(root, path, filepath.Join(stage, filepath.FromSlash(clean)), validated.artifacts[path]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
+
+var restoreSwapProbeForTest func()
 
 func restoreSwap(runtimeDir, stage string) (warning string, err error) {
 	parent := filepath.Dir(runtimeDir)
@@ -602,6 +730,9 @@ func restoreSwap(runtimeDir, stage string) (warning string, err error) {
 		}
 		movedOld = true
 	}
+	if probe := restoreSwapProbeForTest; probe != nil {
+		probe()
+	}
 	if err = os.Rename(stage, runtimeDir); err != nil {
 		if movedOld {
 			if rollbackErr := os.Rename(old, runtimeDir); rollbackErr != nil {
@@ -620,9 +751,105 @@ func restoreSwap(runtimeDir, stage string) (warning string, err error) {
 	return warning, nil
 }
 
+func runtimeEntryKind(name string) string {
+	switch name {
+	case "state.sqlite", "state.sqlite-wal", "state.sqlite-shm", "state.sqlite-journal", "host.lock":
+		return "regular"
+	case "host.sock":
+		return "socket"
+	case "artifacts", "custody", "outbox", "logs":
+		return "directory"
+	default:
+		return ""
+	}
+}
+
+func validateRestoreTarget(runtimeDir string) error {
+	info, err := os.Lstat(runtimeDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("restore target exists but is not a directory; restore refuses to replace unrecognized data")
+	}
+	entries, err := os.ReadDir(runtimeDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		kind := runtimeEntryKind(entry.Name())
+		if kind == "" {
+			return fmt.Errorf("restore target contains unrecognized entry %q; move it aside or choose an empty/nonexistent runtime directory", entry.Name())
+		}
+		entryInfo, infoErr := entry.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		switch kind {
+		case "regular":
+			if entry.Type()&os.ModeSymlink != 0 || !entryInfo.Mode().IsRegular() {
+				return fmt.Errorf("restore target entry %s is not a regular file expected in a sum runtime", entry.Name())
+			}
+		case "socket":
+			if entryInfo.Mode()&os.ModeSocket == 0 {
+				return fmt.Errorf("restore target entry %s is not the expected host socket", entry.Name())
+			}
+		case "directory":
+			if entry.Type()&os.ModeSymlink != 0 || !entryInfo.IsDir() {
+				return fmt.Errorf("restore target entry %s is not the expected runtime directory", entry.Name())
+			}
+		}
+	}
+	return nil
+}
+
+func validateExistingTargetSchema(ctx context.Context, runtimeDir string) error {
+	info, inspectErr := store.Inspect(ctx, filepath.Join(runtimeDir, "state.sqlite"))
+	if info.Exists && info.UserVersion > store.SchemaVersion {
+		return fmt.Errorf("existing target database schema version %d is newer than this binary's supported schema version %d; upgrade sum before restoring so the newer database is not downgraded or overwritten", info.UserVersion, store.SchemaVersion)
+	}
+	if inspectErr != nil && strings.Contains(inspectErr.Error(), "unsupported database version") {
+		return fmt.Errorf("existing target database cannot be replaced safely: %w", inspectErr)
+	}
+	return nil
+}
+
+func acquireExistingHostLock(runtimeDir string) (*os.File, error) {
+	lockPath := filepath.Join(runtimeDir, "host.lock")
+	fd, err := unix.Open(lockPath, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	lock := os.NewFile(uintptr(fd), "host.lock")
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	owner, ok := lockInfo.Sys().(*syscall.Stat_t)
+	if !ok || !lockInfo.Mode().IsRegular() || lockInfo.Mode().Perm()&0077 != 0 || owner.Uid != uint32(os.Getuid()) {
+		lock.Close()
+		return nil, errors.New("existing host lock must be an owner-only regular file")
+	}
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return nil, errors.New("a live host holds the runtime lock; stop it with sum host stop before restoring")
+		}
+		return nil, err
+	}
+	return lock, nil
+}
+
 // Restore validates the complete portable artifact set before replacing the
-// target runtime. Existing encrypted custody is copied only within the target
-// host runtime and is never decrypted, unlocked, or exported.
+// target runtime. Existing encrypted custody is authenticated locally, copied
+// only within the target host runtime, and never unlocked, exposed, or exported.
 func Restore(ctx context.Context, backupDir, runtimeDir string) (RestoreReport, error) {
 	report := RestoreReport{Schema: "sum-restore-report-v1", RestoredAt: time.Now().UTC(), BackupDir: backupDir, RuntimeDir: runtimeDir}
 	if backupDir == "" || runtimeDir == "" || strings.ContainsAny(backupDir+runtimeDir, "\x00") {
@@ -638,21 +865,43 @@ func Restore(ctx context.Context, backupDir, runtimeDir string) (RestoreReport, 
 	if err != nil {
 		return report, err
 	}
-	if pathWithin(absBackup, runtimeDir) || pathWithin(runtimeDir, absBackup) {
-		return report, errors.New("backup and restore runtime directories must be disjoint")
+	backupDir = absBackup
+	report.BackupDir = backupDir
+	overlap, err := physicallyOverlapping(backupDir, runtimeDir)
+	if err != nil {
+		return report, err
+	}
+	if overlap {
+		return report, errors.New("backup and restore runtime directories must be physically disjoint")
 	}
 	validated, err := validateBackup(backupDir)
 	if err != nil {
 		return report, err
 	}
+	transitionLock, err := runlock.Acquire(runtimeDir, true)
+	if err != nil {
+		if errors.Is(err, runlock.ErrContended) {
+			return report, errors.New("a live host or host startup holds the runtime transition lock; stop it with sum host stop before restoring")
+		}
+		return report, err
+	}
+	defer func() {
+		_ = runlock.Release(transitionLock)
+	}()
+	if err = validateRestoreTarget(runtimeDir); err != nil {
+		return report, err
+	}
+	if err = validateExistingTargetSchema(ctx, runtimeDir); err != nil {
+		return report, err
+	}
 	if err = validateCustodyTree(filepath.Join(runtimeDir, "custody")); err != nil {
 		return report, err
 	}
-	lock, err := acquireRuntimeLock(runtimeDir)
+	existingHostLock, err := acquireExistingHostLock(runtimeDir)
 	if err != nil {
 		return report, err
 	}
-	defer releaseRuntimeLock(lock)
+	defer releaseRuntimeLock(existingHostLock)
 	parent := filepath.Dir(runtimeDir)
 	stage, err := os.MkdirTemp(parent, ".sum-restore-new-")
 	if err != nil {
@@ -687,6 +936,7 @@ func Restore(ctx context.Context, backupDir, runtimeDir string) (RestoreReport, 
 		return report, fmt.Errorf("post-restore staged database validation failed: %w", err)
 	}
 	post.Path = ""
+	post = redactedSnapshot(post)
 	restoredSHA, _, err := sha256File(filepath.Join(stage, "state.sqlite"))
 	if err != nil {
 		return report, err

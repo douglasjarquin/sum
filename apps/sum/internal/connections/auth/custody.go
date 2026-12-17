@@ -300,15 +300,30 @@ func (c *FileCustody) MarkState(ctx context.Context, key, state string) error {
 	return atomicWrite(c.dir, custodyName(key), updated, 0600)
 }
 
+// ValidateRecordBody authenticates and decrypts a custody record without
+// exposing or mutating its plaintext. It is used before a restore preserves an
+// existing custody tree.
+func (c *FileCustody) ValidateRecordBody(body []byte) error {
+	_, _, err := c.decrypt(body)
+	return err
+}
+
 func (c *FileCustody) State(ctx context.Context, key string) string {
+	if err := ctx.Err(); err != nil {
+		return StateUnavailable
+	}
+	if _, err := os.Lstat(c.recordPath(key)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return StateUnavailable
+		}
+		return StateLocked
+	}
+	if _, err := os.Lstat(c.keyPath()); err != nil {
+		return StateLocked
+	}
 	record, err := c.Get(ctx, key)
 	if err != nil {
-		if _, keyErr := os.Stat(c.keyPath()); errors.Is(keyErr, os.ErrNotExist) {
-			if _, recordErr := os.Stat(c.recordPath(key)); recordErr == nil {
-				return StateLocked
-			}
-		}
-		return StateUnavailable
+		return StateLocked
 	}
 	if record.State == StateReauthRequired || record.State == StateLocked || record.State == StateUnavailable {
 		return record.State
