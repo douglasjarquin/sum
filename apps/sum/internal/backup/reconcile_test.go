@@ -194,6 +194,9 @@ func populateRepresentativeRuntime(t *testing.T, runtimeDir string) representati
 	if _, err = database.AddRichResult(ctx, "ops", "result-project-artifact", store.ResultInput{Kind: "diff", Content: "external project artifact", Origin: "fixture", ArtifactHost: "local", ArtifactPath: projectArtifactPath, EvidenceClass: "checked_evidence", TaskID: task.ID, AttemptID: receipt.AttemptID, WorkIntentID: launch.ID, ProducedBy: "fixture", ProducedAt: now + 11, CandidateSHA: "abc"}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = database.RecordTurn(ctx, "ops", task.ID, launch.ID, now+12, "turn-artifact", "diff", "worker report artifact", sourceHostname, artifactPath); err != nil {
+		t.Fatal(err)
+	}
 	viewSpec := []byte(`{"name":"recovery","sections":[{"source":"provider_questions","columns":["question_id","originating_task_id","state"]},{"source":"results","columns":["id","kind","evidence_class"]}],"actions":[]}`)
 	if _, err = database.SaveCustomView(ctx, "ops", "view-representative", "recovery", json.RawMessage(viewSpec), 0, "fixture", now+10); err != nil {
 		t.Fatal(err)
@@ -420,6 +423,14 @@ func exerciseRestoredRepresentative(t *testing.T, backupDir, target string, ids 
 	if run["routine_id"] != ids.RoutineID || run["task_id"] != fmt.Sprint(ids.TaskID) || run["state"] != "waiting_recovery" || run["recovery_class"] != "transport" {
 		t.Fatalf("routine recovery changed or replayed: %+v", run)
 	}
+	occurrence := queryRow(t, db, `SELECT occurrence_id,routine_id,task_id,run_id,state,delivery_state FROM routine_occurrences WHERE run_id=?`, ids.RunID)
+	if occurrence["routine_id"] != ids.RoutineID || occurrence["task_id"] != fmt.Sprint(ids.TaskID) || occurrence["state"] != "admitted" || occurrence["delivery_state"] != "delivered" {
+		t.Fatalf("routine occurrence linkage changed or replayed: %+v", occurrence)
+	}
+	routineStep := queryRow(t, db, `SELECT run_id,step_index,step_id,action_call_id,idempotency_key,state FROM routine_steps WHERE run_id=?`, ids.RunID)
+	if routineStep["step_index"] != "0" || routineStep["step_id"] != "write" || routineStep["action_call_id"] != ids.ActionID || routineStep["idempotency_key"] != "representative-write" || routineStep["state"] != "uncertain" {
+		t.Fatalf("routine step external-write linkage changed or replayed: %+v", routineStep)
+	}
 	var legacyMemoryCount int
 	if err = db.QueryRow(`SELECT COUNT(*) FROM memory WHERE name='legacy-memory'`).Scan(&legacyMemoryCount); err != nil {
 		t.Fatal(err)
@@ -463,8 +474,12 @@ func exerciseRestoredRepresentative(t *testing.T, backupDir, target string, ids 
 	if result["content"] != "inline representative diff" || result["artifact_host"] != "local" || result["artifact_path"] != expectedArtifactPath || result["task_id"] != fmt.Sprint(ids.TaskID) || result["attempt_id"] != fmt.Sprint(ids.AttemptID) || result["work_intent_id"] != fmt.Sprint(ids.IntentID) {
 		t.Fatalf("result artifact link was not rebound to the restored runtime copy: %+v want path %s", result, expectedArtifactPath)
 	}
-	if report.ArtifactPathRebases != 1 {
-		t.Fatalf("restore artifact path rebase count=%d, want 1: %+v", report.ArtifactPathRebases, report)
+	workReport := queryRow(t, db, `SELECT task_id,intent_id,artifact_host,artifact_path FROM work_reports WHERE request_id='turn-artifact'`)
+	if workReport["task_id"] != fmt.Sprint(ids.TaskID) || workReport["intent_id"] != fmt.Sprint(ids.IntentID) || workReport["artifact_host"] != "local" || workReport["artifact_path"] != expectedArtifactPath {
+		t.Fatalf("work report artifact link was not rebound to the restored runtime copy: %+v want path %s", workReport, expectedArtifactPath)
+	}
+	if report.ArtifactPathRebases != 2 {
+		t.Fatalf("restore artifact path rebase count=%d, want result plus work report: %+v", report.ArtifactPathRebases, report)
 	}
 	if artifact, err := os.ReadFile(expectedArtifactPath); err != nil || !strings.Contains(string(artifact), "representative") {
 		t.Fatalf("host-local artifact was not restored at its rebound path: %q %v", artifact, err)
@@ -551,6 +566,68 @@ func TestApprovedMigrationBackupRestoreRestartReconciliationMatrix(t *testing.T)
 			report := exerciseRestoredRepresentative(t, backupDir, target, ids, true)
 			if report.PostRestore.UserVersion != store.SchemaVersion {
 				t.Fatalf("restored schema version=%d, want %d", report.PostRestore.UserVersion, store.SchemaVersion)
+			}
+		})
+	}
+}
+
+func TestApprovedRestoreMigratesOlderBackupDatabaseForward(t *testing.T) {
+	initial := schemaConstant(t, "store.go", "initialSchema")
+	work := schemaConstant(t, "work_schema.go", "workSchema")
+	selection := schemaConstant(t, "selection_schema.go", "selectionSchema")
+	connections := schemaConstant(t, "connection_schema.go", "connectionsSchema")
+	routines := schemaConstant(t, "routine_schema.go", "routinesSchema")
+	events := schemaConstant(t, "routine_schema.go", "eventsSchema")
+	cases := []struct {
+		name    string
+		schemas []string
+		version int64
+	}{
+		{name: "v4", schemas: []string{initial, work, selection}, version: 4},
+		{name: "v8", schemas: []string{initial, work, selection, connections, routines, events}, version: 8},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runtimeDir := filepath.Join(t.TempDir(), "runtime")
+			if err := os.MkdirAll(runtimeDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			writeMigrationFixture(t, filepath.Join(runtimeDir, "state.sqlite"), tc.schemas...)
+			backupDir := filepath.Join(t.TempDir(), "backup")
+			backupReport, err := Backup(context.Background(), runtimeDir, backupDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if backupReport.Manifest.Snapshot.UserVersion != tc.version {
+				t.Fatalf("backup user_version=%d, want unmigrated fixture v%d", backupReport.Manifest.Snapshot.UserVersion, tc.version)
+			}
+			targetRoot, err := os.MkdirTemp("", "sumrst")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(targetRoot)
+			report, err := Restore(context.Background(), backupDir, filepath.Join(targetRoot, "runtime"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.PostRestore.UserVersion != store.SchemaVersion || report.PostRestore.Integrity != "ok" {
+				t.Fatalf("restore did not migrate v%d backup forward: %+v", tc.version, report.PostRestore)
+			}
+			db := openQueryDB(t, filepath.Join(targetRoot, "runtime", "state.sqlite"))
+			memory := queryRow(t, db, `SELECT content,scope,origin FROM memory WHERE name='legacy-memory'`)
+			if memory["content"] != "legacy memory content" || memory["scope"] != "space" || memory["origin"] != "legacy" {
+				t.Fatalf("legacy memory did not survive restore migration: %+v", memory)
+			}
+			result := queryRow(t, db, `SELECT content,evidence_class,origin FROM results WHERE content='legacy result'`)
+			if result["evidence_class"] != "worker_report" || result["origin"] != "legacy-test" {
+				t.Fatalf("legacy result did not survive restore migration: %+v", result)
+			}
+			view := queryRow(t, db, `SELECT name,kind_filter,spec_json FROM views WHERE name='legacy-view'`)
+			if view["kind_filter"] != "markdown" || !strings.Contains(view["spec_json"], `"kind"`) {
+				t.Fatalf("legacy view did not survive restore migration: %+v", view)
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
