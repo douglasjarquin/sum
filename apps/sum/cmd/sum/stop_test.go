@@ -4,15 +4,53 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
+
+func TestApprovedSetupAndStartDoNotDuplicateRunningHost(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "sum-service-cli-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	t.Setenv("HOME", root)
+	t.Setenv("SUM_STATE_DIR", root)
+	t.Setenv("SUM_SERVICE_LABEL", "org.sum.test-duplicate")
+	bin := filepath.Join(root, "bin")
+	if err = os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, "launchctl-invoked")
+	if err = os.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\ntouch '"+marker+"'\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	h, err := host.Open(filepath.Join(root, "sum", "runtime"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() { h.Close(); <-done }()
+	if err = run([]string{"host", "setup"}); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("setup while host runs: %v", err)
+	}
+	if err = run([]string{"host", "start"}); err != nil {
+		t.Fatalf("start while host runs: %v", err)
+	}
+	if _, err = os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("duplicate service operation invoked launchctl: %v", err)
+	}
+}
 
 func TestApprovedStopHandlesUnloadedServiceAndForegroundHost(t *testing.T) {
 	root, err := os.MkdirTemp("/tmp", "sum-stop-cli-")

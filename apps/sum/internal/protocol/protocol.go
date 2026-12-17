@@ -135,6 +135,8 @@ type Request struct {
 
 type Response struct {
 	Version          int                   `json:"version"`
+	HostPID          int                   `json:"host_pid,omitempty"`
+	HostStartedAt    int64                 `json:"host_started_at,omitempty"`
 	EngineConfigured bool                  `json:"engine_configured,omitempty"`
 	Error            string                `json:"error,omitempty"`
 	Receipt          *store.Receipt        `json:"receipt,omitempty"`

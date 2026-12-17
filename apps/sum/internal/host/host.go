@@ -20,6 +20,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 	routineexec "github.com/douglasjarquin/sum/apps/sum/internal/routines"
+	"github.com/douglasjarquin/sum/apps/sum/internal/runlock"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -30,52 +31,55 @@ type publicationLock struct {
 }
 
 type Host struct {
-	store                 *store.Store
-	lock                  *os.File
-	listener              net.Listener
-	mu                    sync.Mutex
-	scopeMu               sync.RWMutex
-	worktreeMu            sync.Mutex
-	publicationMu         sync.Mutex
-	publications          map[int64]*publicationLock
-	closing               bool
-	stopAck               chan struct{}
-	active                map[net.Conn]struct{}
-	clients               sync.WaitGroup
-	closeOnce             sync.Once
-	closeErr              error
-	backend               engine.Backend
-	workerCtx             context.Context
-	workerCancel          context.CancelFunc
-	shutdownCtx           context.Context
-	shutdownCancel        context.CancelFunc
-	worker                sync.WaitGroup
-	wake                  chan struct{}
-	activeMu              sync.Mutex
-	activeID              int64
-	activeCancel          context.CancelFunc
-	launcher              WorkerLauncher
-	routes                route.Invoker
-	helperCheckout        string
-	runtimeDir            string
-	judgePin              string
-	judgeHooks            []string
-	judgmentGrants        string
-	accountEvidence       []string
-	launchAuthority       launchAuthorityVerifier
-	inflight              map[int64]struct{}
-	nowMu                 sync.RWMutex
-	backendMu             sync.RWMutex
-	now                   func() time.Time
-	gateway               *connections.Gateway
-	routineService        *routineexec.Service
-	routineOnce           sync.Once
-	oauth                 *auth.Manager
-	custody               *auth.FileCustody
-	screenPause           time.Duration
-	screenBudget          time.Duration
-	attachReadbackTimeout time.Duration
-	controlTimeout        time.Duration
+	store                    *store.Store
+	lock                     *os.File
+	transitionLock           *os.File
+	listener                 net.Listener
+	mu                       sync.Mutex
+	scopeMu                  sync.RWMutex
+	worktreeMu               sync.Mutex
+	publicationMu            sync.Mutex
+	publications             map[int64]*publicationLock
+	closing                  bool
+	stopAck                  chan struct{}
+	active                   map[net.Conn]struct{}
+	clients                  sync.WaitGroup
+	closeOnce                sync.Once
+	closeErr                 error
+	backend                  engine.Backend
+	workerCtx                context.Context
+	workerCancel             context.CancelFunc
+	shutdownCtx              context.Context
+	shutdownCancel           context.CancelFunc
+	worker                   sync.WaitGroup
+	wake                     chan struct{}
+	activeMu                 sync.Mutex
+	activeID                 int64
+	activeCancel             context.CancelFunc
+	launcher                 WorkerLauncher
+	routes                   route.Invoker
+	helperCheckout           string
+	runtimeDir               string
+	startedAt                time.Time
+	judgePin                 string
+	judgeHooks               []string
+	judgmentGrants           string
+	accountEvidence          []string
+	launchAuthority          launchAuthorityVerifier
+	inflight                 map[int64]struct{}
+	nowMu                    sync.RWMutex
+	backendMu                sync.RWMutex
+	now                      func() time.Time
+	gateway                  *connections.Gateway
+	routineService           *routineexec.Service
+	routineOnce              sync.Once
+	oauth                    *auth.Manager
+	custody                  *auth.FileCustody
+	screenPause              time.Duration
+	screenBudget             time.Duration
+	attachReadbackTimeout    time.Duration
+	controlTimeout           time.Duration
+	afterLaunchRecordForTest func()
 }
 
 func Open(dir string) (*Host, error) {
@@ -83,37 +87,59 @@ func Open(dir string) (*Host, error) {
 }
 
 func openWithClock(dir string, clock func() time.Time) (*Host, error) {
+	transitionLock, err := runlock.Acquire(dir, false)
+	if err != nil {
+		if errors.Is(err, runlock.ErrContended) {
+			return nil, errors.New("host cannot start while a runtime restore is replacing the runtime directory")
+		}
+		return nil, err
+	}
+	releaseTransition := func() {
+		_ = runlock.Release(transitionLock)
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
+		releaseTransition()
 		return nil, err
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
+		releaseTransition()
 		return nil, err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.IsDir() || info.Mode().Perm() != 0700 || stat.Uid != uint32(os.Getuid()) {
+		releaseTransition()
 		return nil, errors.New("runtime directory must be owned by the current user and have mode 0700")
 	}
 	lockFD, err := unix.Open(filepath.Join(dir, "host.lock"), unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
+		releaseTransition()
 		return nil, err
 	}
 	lock := os.NewFile(uintptr(lockFD), "host.lock")
 	lockInfo, err := lock.Stat()
 	if err != nil {
 		lock.Close()
+		releaseTransition()
 		return nil, err
 	}
 	lockOwner, ok := lockInfo.Sys().(*syscall.Stat_t)
 	if !ok || !lockInfo.Mode().IsRegular() || lockInfo.Mode().Perm()&0077 != 0 || lockOwner.Uid != uint32(os.Getuid()) {
 		lock.Close()
+		releaseTransition()
 		return nil, errors.New("host lock must be an owner-only regular file")
 	}
 	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		lock.Close()
+		releaseTransition()
 		return nil, fmt.Errorf("host lock: %w", err)
 	}
-	fail := func(e error) (*Host, error) { unix.Flock(int(lock.Fd()), unix.LOCK_UN); lock.Close(); return nil, e }
+	fail := func(e error) (*Host, error) {
+		unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+		lock.Close()
+		releaseTransition()
+		return nil, e
+	}
 	socket := filepath.Join(dir, "host.sock")
 	if len([]byte(socket)) >= 104 {
 		return fail(errors.New("runtime path is too long for a Unix socket"))
@@ -206,7 +232,7 @@ func openWithClock(dir string, clock func() time.Time) (*Host, error) {
 		}
 		return host.currentTime()
 	})
-	host = &Host{store: database, lock: lock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel, custody: custody, oauth: oauth, gateway: gateway, now: clock}
+	host = &Host{store: database, lock: lock, transitionLock: transitionLock, listener: listener, active: make(map[net.Conn]struct{}), inflight: map[int64]struct{}{}, publications: map[int64]*publicationLock{}, wake: make(chan struct{}, 1), runtimeDir: dir, startedAt: time.Now(), shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel, custody: custody, oauth: oauth, gateway: gateway, now: clock}
 	host.configureRoutineService()
 	host.worker.Add(1)
 	go host.credentialRenewalLoop()
@@ -295,6 +321,8 @@ func (h *Host) serveClient(conn net.Conn) {
 		stop := false
 		var req protocol.Request
 		response := emptyProtocolResponse(h.getBackend() != nil)
+		response.HostPID = os.Getpid()
+		response.HostStartedAt = h.startedAt.UnixMilli()
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
 			response.Error = "invalid request"
 		} else if req.Version != protocol.Version {
@@ -642,7 +670,8 @@ func (h *Host) Close() error {
 		storeErr := h.store.Close()
 		lockErr := unix.Flock(int(h.lock.Fd()), unix.LOCK_UN)
 		closeErr := h.lock.Close()
-		h.closeErr = errors.Join(err, oauthErr, interruptErr, storeErr, lockErr, closeErr)
+		transitionErr := runlock.Release(h.transitionLock)
+		h.closeErr = errors.Join(err, oauthErr, interruptErr, storeErr, lockErr, closeErr, transitionErr)
 	})
 	return h.closeErr
 }

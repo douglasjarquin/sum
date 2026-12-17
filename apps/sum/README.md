@@ -20,7 +20,37 @@ Pi starts an OAuth flow and stores its credential in the private engine profile;
 Stop the host before running `sum engine logout`; logout removes the local credential but does not revoke it with the provider.
 Restart a running host after login.
 
-Run `.artifacts/sum/sum host run` in the foreground, or opt into the user service with `sum host setup` and `sum host start`.
+## Release packages
+
+`apps/sum/scripts/package-release.sh OUT_DIR [VERSION]` builds the four supported release archives: `darwin/arm64`, `darwin/amd64`, `linux/amd64`, and `linux/arm64`.
+The script requires the exact Go toolchain pinned by `apps/sum/go.mod` and the sidecar dependencies installed by `mise run app:deps`.
+It does not require Rust or Cargo to build or run the Go application.
+Each archive contains `bin/sum`, a pinned private `bin/node` runtime, the pinned sidecar bundle, `install.sh`, `uninstall.sh`, `manifest.json`, and `manifest.sha256`.
+The Go binary is cross-compiled with `CGO_ENABLED=0`, `-trimpath`, and link-time version/commit metadata; SQLite uses the pure-Go `modernc.org/sqlite` driver.
+Node `22.23.4` is downloaded once per target from the pinned upstream distribution URL and accepted only when its SHA-256 matches the pin in `apps/sum/internal/release/node.go`.
+The output directory contains one `sha256` checksum line per archive in `SHA256SUMS`.
+Verify it with `shasum -a 256 -c SHA256SUMS` on macOS or `sha256sum -c SHA256SUMS` on Linux before installation.
+The archives use sorted regular-file entries, fixed ownership and timestamps, and no symlinks, which makes packaging byte-reproducible for the same source, toolchain, version, and commit metadata.
+`sum version` prints the linked application version and commit metadata.
+Unlinked development builds report `dev` and `unknown` until release metadata is supplied at build time.
+
+Install an archive for the current user with commands like:
+
+```sh
+tar -xzf sum-VERSION-darwin-arm64.tar.gz -C /tmp
+sh /tmp/sum-VERSION-darwin-arm64/install.sh "$HOME/.local"
+```
+
+The installer refuses to overwrite an existing installation or an unrelated `bin/sum` link.
+It installs the private runtime under `PREFIX/lib/sum` and links `PREFIX/bin/sum` to it.
+Stop the host before replacing or removing an installation.
+`PREFIX/lib/sum/uninstall.sh` removes only that installation and link; it retains service definitions, application state, credentials, and diagnostic exports.
+
+## Host lifecycle, supervisors, logout, and reboot
+
+Run `.artifacts/sum/sum host run` in the foreground for direct operation, or opt into the user service with `sum host setup`; setup installs and starts the service.
+Use `sum host start` after a stop or supervisor interruption; it is a no-op when a compatible host is already reachable.
+`sum host setup` refuses to install a duplicate supervised host while a compatible foreground or supervised host is running.
 Set `SUM_HELPER_CHECKOUT` to the helper checkout, `SUM_JUDGE_PIN` to the judge artifact digest, `SUM_JUDGE_HOOKS` to the comma-separated qualified hooks, and `SUM_JUDGMENT_GRANTS` to the absolute path of the use-bound judgment-grant file before either start.
 `SUM_JEV_ENDPOINT` is an optional TypeSafe endpoint override read by a foreground host for bounded judgment integration and loopback tests.
 `sum host setup` does not copy that endpoint override into a service definition.
@@ -39,6 +69,73 @@ Selection passes the installed template directory from `XDG_CONFIG_HOME` or the 
 Set `SUM_STATE_DIR` to an absolute, short path to isolate application state or avoid Unix socket path limits.
 Set `SUM_SERVICE_LABEL` to a distinct alphanumeric, dot, underscore, or hyphen label to use a separate user service; use the same values for setup, start, stop, and terminal attachment.
 The service definition carries its configured state directory into the host process.
+`sum host stop` first stops a configured supervised service when one exists and then closes admission on a reachable foreground host.
+`sum host status` reports the service definition, loaded/running/enabled state, Linux linger state when applicable, the session prerequisite, and host socket reachability separately.
+`sum host uninstall` removes the user-service definition after stopping it and explicitly retains application state.
+The direct `sum host run` path remains supported independently of either supervisor.
+A detached shell process, `nohup`, or `&` is not a supported supervisor and must not be expected to survive logout or reboot.
+
+On macOS the supported supervisor is a per-user launchd LaunchAgent.
+The plist runs the foreground `sum host run` command with `RunAtLoad`, `KeepAlive`, `ProcessType=Background`, owner-only permissions, and host stdout/stderr files under the private state directory.
+A LaunchAgent runs only after the owning user logs in to a graphical Aqua session.
+After any reboot, including a FileVault reboot, the user must log in before the agent can start.
+Logging out removes that GUI session; log back in and let `RunAtLoad` start the agent or run `sum host start` again.
+
+On Linux the supported supervisor is a `systemd --user` service.
+The unit runs the foreground `sum host run` command with `Restart=on-failure`, journal output, owner-only umask, the copied runtime environment, and `WantedBy=default.target`.
+The user manager normally stops at the last logout unless lingering is enabled.
+Run `loginctl enable-linger USER` when the service must start at boot before login or remain running after logout.
+Without linger, log in again and start the user manager before using `sum host start`.
+`sum host status` reads the unit's load and active states plus `loginctl show-user USER -p Linger --value` instead of guessing those prerequisites.
+
+## Model-free diagnostics
+
+`sum doctor` and `sum diagnostics` are aliases for the same local health report.
+Use `sum doctor --json` for structured output and `sum doctor --export PATH` to write an owner-only `0600` JSON export.
+The probe is strictly model-free: it never invokes Pi, an LLM, a paid provider, Google, Notion, GitHub, TypeSafe, or any external network API.
+It uses only local executable probes, local Unix sockets, owner-only file metadata, and read-only SQLite inspection.
+The report covers host and supervisor state, protocol compatibility, store integrity and schema version, HC, configured executables, the structured-engine bundle and login state, connection credential custody, provider questions, uncertain actions, recovery runs, continuity gaps, and the Remainder JSON-v2 contract.
+Statuses are `ok`, `degraded`, `unavailable`, `locked`, `reauth_required`, `unknown`, or `incompatible`, with an actionable summary for operator repair.
+A newer unsupported SQLite `user_version` is reported as `incompatible` without opening the database for migration or otherwise mutating it.
+HC socket probing is attempted only when `HC_SOCKET` explicitly names an intended isolated socket; diagnostics never attach to or mutate the shared default HC session.
+Correlation IDs for spaces, connections, account epochs, tasks, attempts, worker intents, action intents, action idempotency keys, provider questions, provider request IDs, routines, runs, and HC core identity are retained, while bearer tokens, OAuth codes, client secrets, access tokens, refresh tokens, relay secrets, TypeSafe keys, custody contents, and `auth.json` contents are never emitted.
+
+## Backup and restore
+
+`sum backup [--json] [--runtime DIR] DEST` writes a new owner-only portable backup directory for the default runtime; use `--runtime DIR` to select another runtime.
+The destination must not already exist.
+The SQLite database is captured with the SQLite online backup API, so a live WAL database is copied as one consistent database snapshot rather than as torn database and WAL files.
+Regular files under the runtime's `artifacts/` tree are copied with count and size limits, symlink rejection, owner-only permissions, and change detection while copying.
+`manifest.json` records the backup schema, application and protocol metadata, durable schema version, snapshot timestamp, snapshot correlation IDs, source runtime artifact root and artifact-host identity, database SHA-256, artifact relative paths, sizes, modes, and SHA-256 checksums.
+`SHA256SUMS` covers the database, every archived artifact, and the manifest itself.
+Portable backups intentionally exclude provider credential custody records, `custody.key`, engine `auth.json`, live sockets, locks, worker worktrees, and external project files.
+Artifacts outside the runtime `artifacts/` tree, including project-checkout files, remain owned by their original locations and are not made portable by this backup.
+
+`sum restore [--json] [--runtime DIR] BACKUP` restores into the default runtime; use `--runtime DIR` to select another runtime.
+Stop the host first.
+Restore refuses to continue when a live host holds the runtime lock, when the manifest or checksum set is missing or inconsistent, when any payload file fails validation, when a payload path is unsafe, or when the backup database is corrupt or newer than the binary's supported schema.
+A database with unsupported `user_version` fails closed before mutation with an upgrade message.
+The validated payload is staged beside the target, reconciled, and then installed with a directory swap and rollback path rather than file-by-file clobbering.
+The staged database is opened for artifact rebinding and custody reconciliation, inspected again, and checkpointed before its hash and the replacement runtime are accepted.
+Because portable backups intentionally exclude credential custody, restore never reconstructs it from the backup payload.
+During an in-place restore, existing encrypted custody records are authenticated by decrypting them locally in memory; plaintext is never exported or rewritten, and the verified encrypted custody files are copied into the replacement runtime tree.
+Host-local runtime artifact references in durable result and worker-report rows are rebound exactly from the backup's recorded runtime artifact root to the restored runtime root, and rebound rows use the portable `local` artifact-host marker because the files now belong to the restore host.
+Remote artifact references and project-checkout paths are not rewritten.
+
+When restoring in place over a runtime whose encrypted custody record is ready, the matching connection can remain active.
+When restoring after custody loss or onto a fresh runtime, restore marks affected connections `reauth_required`; reauthenticate those providers before relying on provider writes.
+The structured-engine `auth.json` lives in the sibling private engine profile rather than the runtime backup payload.
+It can remain available when restoring in place under the same profile, but a fresh host or profile requires `sum engine login` because that file is never exported.
+Restore does not blindly replay active workers, pending provider questions, or uncertain external writes.
+It preserves their IDs and correlation links, marks interrupted work honestly, and leaves uncertain writes for explicit reconciliation through `sum doctor` or the normal host commands.
+Review the restore summary and then start the host with `sum host run` or the configured user service.
+
+## Native Sum distro independence
+
+The ordinary Sum distro path remains `Herdr -> cd sum -> native agent`.
+It requires no `sum` executable, no application database, no host service, no Pi installation, and no engine login.
+The optional application in this directory is additive and must not become a prerequisite for native Sum startup.
+
 Use `sum tui` to select a space, or `sum tui --space NAME` to attach directly.
 The host retains messages before acknowledging them and shows uncertain attempts rather than replaying them.
 Later work in the same space waits until matching completion evidence or an explicit continuation resolves uncertainty.
