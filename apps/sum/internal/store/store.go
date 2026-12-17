@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -42,6 +43,12 @@ type Snapshot struct {
 	Connections       []Connection       `json:"connections"`
 	ProviderQuestions []ProviderQuestion `json:"provider_questions"`
 	Routines          []RoutineView      `json:"routines"`
+	Board             *Board             `json:"board,omitempty"`
+	Results           []Result           `json:"results"`
+	ResultsTruncated  bool               `json:"results_truncated,omitempty"`
+	Projects          []Project          `json:"projects"`
+	SkillSources      []SkillSource      `json:"skill_sources"`
+	Views             []View             `json:"views"`
 }
 
 func Open(path string) (*Store, error) {
@@ -265,11 +272,19 @@ func (s *Store) Send(ctx context.Context, space, requestID, text string) (Receip
 }
 
 func (s *Store) Snapshot(ctx context.Context, space string) (Snapshot, error) {
-	return s.snapshot(ctx, space, nil)
+	return s.snapshotAt(ctx, space, nil, time.Now().UnixMilli())
+}
+
+func (s *Store) SnapshotAt(ctx context.Context, space string, now int64) (Snapshot, error) {
+	return s.snapshotAt(ctx, space, nil, now)
 }
 
 // The watermark and rows must describe one committed view, even across a concurrent write.
 func (s *Store) snapshot(ctx context.Context, space string, afterWatermark func()) (Snapshot, error) {
+	return s.snapshotAt(ctx, space, afterWatermark, time.Now().UnixMilli())
+}
+
+func (s *Store) snapshotAt(ctx context.Context, space string, afterWatermark func(), now int64) (Snapshot, error) {
 	snapshot := Snapshot{Messages: []Message{}, Decisions: []Decision{}, Memory: []Memory{}, Attempts: []Attempt{}, Connections: []Connection{}, ProviderQuestions: []ProviderQuestion{}, Routines: []RoutineView{}}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -401,6 +416,9 @@ func (s *Store) snapshot(ctx context.Context, space string, afterWatermark func(
 	}
 	snapshot.Routines, err = routineViewsTx(ctx, tx, space, false)
 	if err != nil {
+		return snapshot, err
+	}
+	if err = snapshotDomainTx(ctx, tx, &snapshot, space, now); err != nil {
 		return snapshot, err
 	}
 	return snapshot, tx.Commit()

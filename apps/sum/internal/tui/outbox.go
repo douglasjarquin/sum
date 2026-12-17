@@ -25,7 +25,15 @@ func privateOutboxPath(path string, directory bool) error {
 	}
 	return nil
 }
+func validPendingRequest(req protocol.Request) bool {
+	decoded, err := hex.DecodeString(req.RequestID)
+	return validPendingCommand(req.Command) && len(req.RequestID) == 32 && err == nil && hex.EncodeToString(decoded) == req.RequestID
+}
+
 func savePending(dir string, req protocol.Request) error {
+	if !validPendingRequest(req) {
+		return errors.New("invalid pending request")
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -75,13 +83,16 @@ func clearPending(dir, id string) error {
 	}
 	return syncDir(dir)
 }
+
+var outboxEligibleCommands = []string{"send", "save-view", "continue-attempt", "cancel-attempt", "save-skill-source", "propose-memory", "save-project", "edit-memory", "edit-skill", "save-custom-view", "invoke-view-action", "settle-provider-question"}
+
 func validPendingCommand(command string) bool {
-	switch command {
-	case "send", "save-view", "continue-attempt", "cancel-attempt", "save-skill-source", "propose-memory", "save-project", "edit-memory", "edit-skill", "save-custom-view", "invoke-view-action":
-		return true
-	default:
-		return false
+	for _, eligible := range outboxEligibleCommands {
+		if command == eligible {
+			return true
+		}
 	}
+	return false
 }
 
 func loadPending(dir, space string) (*protocol.Request, error) {
@@ -135,8 +146,7 @@ func loadPending(dir, space string) (*protocol.Request, error) {
 		if err = json.Unmarshal(data, &req); err != nil {
 			return nil, err
 		}
-		_, idErr := hex.DecodeString(req.RequestID)
-		if !validPendingCommand(req.Command) || req.RequestID+".json" != entry.Name() || len(req.RequestID) != 32 || idErr != nil {
+		if !validPendingRequest(req) || req.RequestID+".json" != entry.Name() {
 			return nil, errors.New("invalid pending request")
 		}
 		if req.Space == space {

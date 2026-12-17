@@ -41,6 +41,11 @@ func domainReadRequest(space, text string) (protocol.Request, bool) {
 			req.ProjectRoot = parts[3]
 		}
 		return req, true
+	case "/results":
+		if len(parts) != 1 {
+			return protocol.Request{}, false
+		}
+		return protocol.Request{Command: "list-results", Space: space}, true
 	case "/result-inspect", "/result-export":
 		if len(parts) != 2 {
 			return protocol.Request{}, false

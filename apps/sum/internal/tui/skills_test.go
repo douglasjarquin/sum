@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"encoding/json"
 	"fmt"
@@ -32,7 +31,7 @@ func TestApprovedTerminalInspectsConfiguredSkill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := textinput.New()
+	input := newComposer()
 	input.SetValue(fmt.Sprintf("/skill-add %s", data))
 	m := model{socket: filepath.Join(dir, "host.sock"), outbox: filepath.Join(dir, "outbox"), space: "work", input: input}
 	invoke := func(text string) {

@@ -44,6 +44,60 @@ The host retains messages before acknowledging them and shows uncertain attempts
 Later work in the same space waits until matching completion evidence or an explicit continuation resolves uncertainty.
 A completed continuation can allow later work; canceling it does not resolve the original uncertainty.
 
+## Interactive terminal client
+
+`sum tui` uses Bubble Tea v2's alternate screen and bracketed paste mode with ordinary keyboard input.
+The header always shows the selected space, host socket identity, connection state, active project, explicit reply target, composer or body focus, current surface, and update sequence.
+The composer is one persistent multiline draft across Thread, Tasks, Routines, Connections, Usage, Results, Memory, Skills, Views, and the command palette.
+Draft text, the focused record identity, and the reply target survive host refreshes, surface changes, and terminal resizing.
+Host projection context can appear in Thread as compatibility context ahead of the transcript; the dedicated surfaces are the primary interface, and slash read commands switch to those surfaces.
+
+The surface order is Thread, Tasks, Routines, Connections, Usage, Results, Memory, Skills, and Views.
+`Ctrl+O` moves to the next surface.
+`Ctrl+P` opens or closes the command palette, and typing `:` while the body is focused also opens it.
+In the palette, type to filter, use Up/Down or `Ctrl+K`/`Ctrl+J` to move, Enter to run, and Escape or `Ctrl+P` to close.
+The palette can open surfaces, refresh the host projection, select a configured project, open the draft in an external editor, and run the same keyboard actions available on the current surface.
+`Tab` or `Shift+Tab` switches focus between the composer and the body.
+With body focus, `j`/Down and `k`/Up move the durable selection for the current surface, and `PgUp`/`PgDn` scroll the body.
+`Ctrl+R` retries the same saved unacknowledged host request when one exists and otherwise refreshes the snapshot and current surface.
+`Ctrl+C` detaches the client, Escape closes the palette when it is open and otherwise detaches the client, and neither key stops the host or a worker.
+
+In the composer, Enter or `Ctrl+S` submits to the exact reply target shown in the header.
+`Ctrl+J` or Alt+Enter inserts a newline without submitting.
+Bracketed paste inserts multiline and Unicode text into the draft without submitting partial lines.
+`Ctrl+E` writes the draft to an owner-only temporary file and opens `$VISUAL` or `$EDITOR` through Bubble Tea's `ExecProcess` handoff.
+The editor command is parsed as command arguments without a shell, so flags and quoted binary paths are supported.
+A successful exit loads UTF-8 editor content back into the draft; a missing binary, nonzero exit, cancellation, unreadable result, or unchanged file preserves the prior draft and host connection.
+If an unresolved uncertain Thread attempt exists, `Ctrl+E` instead requests its explicit continuation; uncertainty is never canceled away or hidden.
+`Ctrl+X` can cancel a pending or dispatching attempt only when no decision, unresolved uncertainty, or still-unacknowledged host request blocks that action.
+Memory and Skill external edits use the recorded expected revision and, for skills, content version; revision and content conflicts are shown as host refusals and are not overwritten.
+Pending Memory decisions use `Ctrl+Y` to accept and `Ctrl+N` to reject, or `d` in Thread to set an explicit decision reply target before typing an answer.
+
+At 80x24 and other narrow widths, Tasks shows one focused group at a time with a bounded window around the selected task and its detail.
+Use `h` or `[` for the previous group and `l` or `]` for the next group in the order Waiting on you, Backlog, Queued, Working, Done/Dropped.
+At 120 columns or wider, Tasks shows Waiting on you separately, Backlog/Queued/Working side by side, Done/Dropped, and the selected-task detail; bounded list ranges are labeled when more records exist.
+Both layouts expose the same records and actions.
+Task keys are Enter inspect, `q` queue, `s` start, `p` park, `u` resume, `x` cancel, `a` attach a verified live writer, `c` prepare a guarded `/task-close` command in the composer, `t` reply to the task, and `d` reply to its pending decision.
+Attach is offered only for an actual claimed or started writer and runs `hc attach` with the verified absolute socket; unstarted work has no fictional worker.
+`c` replaces the current composer text with the close-command template so the operator can add evidence before Enter; the host still enforces every closure guard.
+
+Results keys are Enter inspect and `e` export.
+The inspector and export show evidence class, task, thread-attempt, worker-intent, checks, source references, provenance, artifact host/path, artifact size or preview errors, and whether an artifact is host-local, remote, or unknown.
+Memory keys are Enter inspect and `e` edit externally.
+Skills keys are Enter read and `e` edit externally.
+Memory and Skills surfaces filter project-scoped sources to the active project while retaining space-scoped sources, and they display revision, hash, hash status, provenance, and location; `/served-attempt` and `/served-worker` load immutable served revisions into the Memory surface.
+Views keys are Enter evaluate and `v` invoke the first declared action.
+The view action uses the first row of the first evaluated section with rows and is dispatched through the same guarded built-in host authority rather than a renderer shortcut.
+Connections keys are Enter inspect, `p` pause, `u` resume, `[`/`]` select a provider question, `y` allow, `n` decline, and `t` target a provider-question reply.
+Quick provider answers use an exact matching provider choice or the sole declared choice; ambiguous questions require a targeted reply.
+In a targeted provider reply, type `allow` or `decline` optionally followed by the exact provider choice; a custom choice alone defaults to an allow operation, so use `decline CHOICE` to decline with that choice.
+Routines keys are Enter inspect, `r` run, `p` pause, and `u` resume.
+Usage has no mutation keys and labels remainder evidence as active, exhausted, or unknown; unknown capacity is never rendered as zero or unlimited.
+
+A disconnected transport shows an explicit `OFFLINE` banner and never presents a detached mutation as host-committed.
+Eligible mutations are written to the private outbox before the host call, remain unacknowledged after a transport failure or restart, and are retried with the exact same request ID by `Ctrl+R`.
+Reconnects resynchronize from the authoritative host snapshot, including after missed update-sequence gaps, without discarding a saved unacknowledged request or redirecting the operator's reply target.
+
 `sum tui` also accepts task commands such as `/board`, `/task-add`, `/task-start`, `/task-select`, `/task-admit`, `/task-launch`, `/task-observe`, `/task-send`, `/task-read`, `/task-reconcile`, `/task-attach`, and `/task-cancel`.
 `sum tui` also accepts connection commands `/connections`, `/connection-pause CONNECTION`, `/connection-resume CONNECTION`, `/questions [CONNECTION]`, `/question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE`, and `/action-reconcile ACTION_CALL`.
 Memory and Skills are scoped host-owned sources with revision and provenance inspection.

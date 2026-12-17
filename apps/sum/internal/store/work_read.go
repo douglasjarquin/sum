@@ -104,7 +104,7 @@ func (s *Store) Board(ctx context.Context, space string, now int64) (Board, erro
 }
 
 func readTask(ctx context.Context, tx *sql.Tx, space string, id, now int64) (WorkTask, error) {
-	task := WorkTask{Intents: []WorkIntent{}, Reports: []WorkReport{}, Decisions: []WorkDecision{}}
+	task := WorkTask{Intents: []WorkIntent{}, Reports: []WorkReport{}, Decisions: []WorkDecision{}, WaitsOn: []WorkBlocker{}, Holds: []WorkHold{}}
 	var since, started, closed sql.NullInt64
 	err := tx.QueryRowContext(ctx, `SELECT work_tasks.id,title,lifecycle,activity,start_policy,backlog_since,started_at,closed_at,closure_authority,closure_evidence,factory_repo,factory_issue,revision FROM work_tasks JOIN spaces ON spaces.id=work_tasks.space_id WHERE work_tasks.id=? AND spaces.name=?`, id, space).Scan(&task.ID, &task.Title, &task.Lifecycle, &task.Activity, &task.StartPolicy, &since, &started, &closed, &task.ClosureAuthority, &task.ClosureEvidence, &task.FactoryRepo, &task.FactoryIssue, &task.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -137,6 +137,44 @@ func readTask(ctx context.Context, tx *sql.Tx, space string, id, now int64) (Wor
 	task.Held = held > 0
 	task.Blocked = blocked > 0
 	task.Group = DeriveGroup(task.Lifecycle, task.Activity, task.StartPolicy, task.Parked, task.ReadyDecision, task.ClosedAt, now)
+	blockerRows, err := tx.QueryContext(ctx, `SELECT waited.id,waited.title,waited.lifecycle FROM work_dependencies JOIN work_tasks waited ON waited.id=work_dependencies.waits_on WHERE work_dependencies.task_id=? AND waited.lifecycle!='done' ORDER BY waited.id`, id)
+	if err != nil {
+		return task, err
+	}
+	for blockerRows.Next() {
+		var blocker WorkBlocker
+		if err = blockerRows.Scan(&blocker.TaskID, &blocker.Title, &blocker.Lifecycle); err != nil {
+			blockerRows.Close()
+			return task, err
+		}
+		task.WaitsOn = append(task.WaitsOn, blocker)
+	}
+	if err = blockerRows.Err(); err != nil {
+		blockerRows.Close()
+		return task, err
+	}
+	if err = blockerRows.Close(); err != nil {
+		return task, err
+	}
+	holdRows, err := tx.QueryContext(ctx, `SELECT id,reason FROM work_holds WHERE task_id=? AND released_at IS NULL ORDER BY id`, id)
+	if err != nil {
+		return task, err
+	}
+	for holdRows.Next() {
+		var hold WorkHold
+		if err = holdRows.Scan(&hold.ID, &hold.Reason); err != nil {
+			holdRows.Close()
+			return task, err
+		}
+		task.Holds = append(task.Holds, hold)
+	}
+	if err = holdRows.Err(); err != nil {
+		holdRows.Close()
+		return task, err
+	}
+	if err = holdRows.Close(); err != nil {
+		return task, err
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT id,ordinal,profile,harness,argv_json,parentage,parent_address,cwd,state,hc_address,hc_host,workspace,conversation,model,account,outcome,first_sent,name,reservation_id,limits_json,command_digest,original_host,original_account,original_core_id,original_core_generation FROM work_intents WHERE task_id=? ORDER BY ordinal`, id)
 	if err != nil {
 		return task, err

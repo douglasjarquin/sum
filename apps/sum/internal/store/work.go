@@ -56,6 +56,8 @@ type WorkTask struct {
 	Intents          []WorkIntent   `json:"intents"`
 	Reports          []WorkReport   `json:"reports"`
 	Decisions        []WorkDecision `json:"decisions"`
+	WaitsOn          []WorkBlocker  `json:"waits_on"`
+	Holds            []WorkHold     `json:"holds"`
 	Selection        *Selection     `json:"selection,omitempty"`
 	Revision         int64          `json:"revision"`
 }
@@ -109,6 +111,17 @@ type WorkDecision struct {
 	Revision int64  `json:"revision"`
 	State    string `json:"state"`
 	Answer   string `json:"answer,omitempty"`
+}
+
+type WorkBlocker struct {
+	TaskID    int64  `json:"task_id"`
+	Title     string `json:"title"`
+	Lifecycle string `json:"lifecycle"`
+}
+
+type WorkHold struct {
+	ID     int64  `json:"id"`
+	Reason string `json:"reason"`
 }
 
 type Board struct {

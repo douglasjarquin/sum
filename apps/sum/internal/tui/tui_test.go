@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
@@ -28,7 +27,7 @@ func TestApprovedComposerRetryUsesSameRequest(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.Serve() }()
 	defer func() { h.Close(); <-done }()
-	input := textinput.New()
+	input := newComposer()
 	input.SetValue("Inspect the build")
 	m := model{socket: filepath.Join(dir, "host.sock"), outbox: filepath.Join(dir, "outbox"), space: "work", input: input}
 	next, send := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -84,7 +83,7 @@ func TestReconnectSnapshotShowsIdleRetry(t *testing.T) {
 	if err != nil || loaded == nil || loaded.RequestID != id {
 		t.Fatalf("saved request = %+v %v", loaded, err)
 	}
-	input := textinput.New()
+	input := newComposer()
 	m := model{space: "work", outbox: filepath.Join(dir, "outbox"), input: input, pending: loaded, width: 80, height: 24}
 	dialErr := errors.New("dial unix /tmp/suma/sum/runtime/host.sock: connect: connection refused")
 	next, cmd := m.Update(response{err: dialErr, send: true, command: "send"})

@@ -114,6 +114,7 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 		connection, err = h.store.InspectConnection(ctx, req.ConnectionID)
 		if err == nil {
 			response.Connection = &connection
+			response.CredentialState = h.oauth.CredentialState(ctx, connection.ConnectionID)
 		}
 	case "connection-health":
 		err = h.connectionHealth(ctx, req.ConnectionID, &response)

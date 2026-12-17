@@ -477,6 +477,13 @@ func (h *Host) serveClient(conn net.Conn) {
 				} else {
 					response.Result = &result
 				}
+			case "list-results":
+				results, err := h.store.ListResults(context.Background(), req.Space)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.Results = results
+				}
 			case "inspect-result", "export-result":
 				inspection, err := h.inspectResult(context.Background(), req.Space, req.ResultID)
 				if err != nil {
@@ -526,7 +533,7 @@ func (h *Host) serveClient(conn net.Conn) {
 				actionResponse.EngineConfigured = response.EngineConfigured
 				response = actionResponse
 			case "evaluate-view", "query-view":
-				evaluation, err := h.store.EvaluateView(context.Background(), req.Space, req.Name, time.Now().UnixMilli())
+				evaluation, err := h.store.EvaluateView(context.Background(), req.Space, req.Name, h.currentTime().UnixMilli())
 				if err != nil {
 					response.Error = err.Error()
 				} else {
@@ -549,7 +556,7 @@ func (h *Host) serveClient(conn net.Conn) {
 					response.Updates = &updates
 				}
 			case "snapshot":
-				snapshot, err := h.store.Snapshot(context.Background(), req.Space)
+				snapshot, err := h.store.SnapshotAt(context.Background(), req.Space, h.currentTime().UnixMilli())
 				if err != nil {
 					response.Error = err.Error()
 				} else {
