@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import {
   createAgentSession,
@@ -276,6 +276,191 @@ function readCredentialFile(path: string): string | null {
   }
 }
 
+type FileIdentity = { dev: number; ino: number };
+
+function sameFileIdentity(a: FileIdentity, b: FileIdentity): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error ? String((error as { code?: unknown }).code) : undefined;
+}
+
+function verifyPrivateProfileDirectory(profile: string): void {
+  let info;
+  try {
+    info = lstatSync(profile);
+  } catch {
+    throw new Error('engine credential profile is not resolvable');
+  }
+  if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o077) !== 0) {
+    throw new Error('engine credential profile is not a private real directory');
+  }
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw new Error('engine credential profile is not owned by the current user');
+  }
+}
+
+function writeAllSync(fd: number, data: Buffer): void {
+  let offset = 0;
+  while (offset < data.length) {
+    const count = writeSync(fd, data, offset, data.length - offset, null);
+    if (count === 0) throw new Error('engine credential write made no progress');
+    offset += count;
+  }
+}
+
+const credentialLockFile = '.auth.json.refresh.lock';
+const credentialLockStaleMs = 30_000;
+const credentialLockAttempts = 200;
+const credentialLockBackoffMs = 25;
+
+function ownedPrivateLockInfo(info: Stats): boolean {
+  if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o077) !== 0 || info.nlink !== 1) return false;
+  return typeof process.getuid !== 'function' || info.uid === process.getuid();
+}
+
+function removeStaleCredentialLock(lockPath: string): boolean {
+  let info;
+  try {
+    info = lstatSync(lockPath);
+  } catch (error) {
+    return errorCode(error) === 'ENOENT';
+  }
+  if (!ownedPrivateLockInfo(info) || Date.now() - info.mtimeMs < credentialLockStaleMs) return false;
+  try {
+    unlinkSync(lockPath);
+    return true;
+  } catch (error) {
+    return errorCode(error) === 'ENOENT';
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type CredentialLock = { fd: number; path: string };
+
+// The exclusive-create lock coordinates trusted same-user writer processes;
+// it is not a boundary against the user who owns the private profile.
+async function acquireCredentialLock(profile: string): Promise<CredentialLock> {
+  if (constants.O_NOFOLLOW === undefined) throw new Error('engine credential rotation requires no-follow file opens');
+  verifyPrivateProfileDirectory(profile);
+  const lockPath = join(profile, credentialLockFile);
+  for (let attempt = 0; attempt < credentialLockAttempts; attempt += 1) {
+    let fd: number;
+    try {
+      fd = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    } catch (error) {
+      if (errorCode(error) !== 'EEXIST') throw error;
+      removeStaleCredentialLock(lockPath);
+      await sleep(credentialLockBackoffMs);
+      continue;
+    }
+    try {
+      writeAllSync(fd, Buffer.from(`${JSON.stringify({ pid: process.pid, created_at: Date.now() })}\n`, 'utf8'));
+      fsyncSync(fd);
+      return { fd, path: lockPath };
+    } catch (error) {
+      let opened: FileIdentity | null = null;
+      try {
+        opened = fstatSync(fd);
+      } catch {}
+      try {
+        closeSync(fd);
+      } catch {}
+      if (opened !== null) {
+        try {
+          if (sameFileIdentity(opened, lstatSync(lockPath))) unlinkSync(lockPath);
+        } catch {}
+      }
+      throw error;
+    }
+  }
+  throw new Error('timed out waiting for the engine credential rotation lock');
+}
+
+function releaseCredentialLock(lock: CredentialLock): void {
+  try {
+    const opened = fstatSync(lock.fd);
+    const current = lstatSync(lock.path);
+    if (sameFileIdentity(opened, current) && ownedPrivateLockInfo(current)) unlinkSync(lock.path);
+  } catch {
+  } finally {
+    try {
+      closeSync(lock.fd);
+    } catch {}
+  }
+}
+
+function writeCredentialFileAtomically(profile: string, path: string, body: string): void {
+  if (constants.O_NOFOLLOW === undefined) throw new Error('engine credential rotation requires no-follow file writes');
+  verifyPrivateProfileDirectory(profile);
+  const data = Buffer.from(body, 'utf8');
+  if (data.length > credentialFileLimit) throw new Error('engine credential document exceeds the bounded size');
+  const temporary = join(profile, `.auth.json.${process.pid}.${randomBytes(12).toString('hex')}.tmp`);
+  let fd: number | undefined;
+  let created = false;
+  try {
+    fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    created = true;
+    fchmodSync(fd, 0o600);
+    writeAllSync(fd, data);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(temporary, path);
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+    if (created) {
+      try {
+        unlinkSync(temporary);
+      } catch {}
+    }
+    throw error;
+  }
+}
+
+function sameOAuthRotationFields(a: VerifiedOAuthCredential, b: VerifiedOAuthCredential): boolean {
+  return a.access === b.access && a.refresh === b.refresh && a.expires === b.expires;
+}
+
+async function persistRotatedOAuthCredential(profile: string, providerId: string, prior: VerifiedOAuthCredential, rotated: VerifiedOAuthCredential, bindingSHA256: string): Promise<void> {
+  const lock = await acquireCredentialLock(profile);
+  try {
+    verifyPrivateProfileDirectory(profile);
+    const authPath = join(profile, 'auth.json');
+    const body = readCredentialFile(authPath);
+    if (body === null) throw new Error('refusing to persist OAuth rotation because the engine credential file is not resolvable');
+    let document: unknown;
+    try {
+      document = JSON.parse(body);
+    } catch {
+      throw new Error('refusing to persist OAuth rotation because the engine credential file is not valid JSON');
+    }
+    if (typeof document !== 'object' || document === null || Array.isArray(document)) {
+      throw new Error('refusing to persist OAuth rotation because the engine credential file is not a provider map');
+    }
+    const providers = document as Record<string, unknown>;
+    const current = validateOAuthCredential(providers[providerId]);
+    if (current === null || current.accountId !== rotated.accountId || credentialBindingSHA256(current.accountId) !== bindingSHA256) {
+      throw new Error('refusing to overwrite a replaced engine credential account');
+    }
+    if (sameOAuthRotationFields(current, rotated)) return;
+    if (!sameOAuthRotationFields(current, prior)) {
+      throw new Error('engine credential changed while its OAuth refresh was rotating');
+    }
+    writeCredentialFileAtomically(profile, authPath, JSON.stringify({ ...providers, [providerId]: { ...rotated } }));
+  } finally {
+    releaseCredentialLock(lock);
+  }
+}
+
 export type ValidatedExecutionBinding = { error: string | null; credential: VerifiedOAuthCredential | null };
 
 // validateExecutionBinding resolves the admitted execution binding against
@@ -313,18 +498,21 @@ export function executionBindingError(profile: string, binding: ExecutionBinding
 
 // BoundOAuthCredentialStore is the entire credential universe visible to a
 // bound runtime. It starts from the one validated snapshot, never rereads
-// auth.json, and revalidates every OAuth refresh before committing it. Because
-// the openai-codex entry is always present or the operation throws, pi-ai's
-// ambient environment fallback is never reached for the bound provider.
+// auth.json for inference, and persists every validated same-account rotation
+// before committing it to memory. Because the openai-codex entry is always
+// present or the operation throws, pi-ai's ambient environment fallback is
+// never reached for the bound provider.
 export class BoundOAuthCredentialStore implements CredentialStore {
   private readonly providerId: string;
   private readonly bindingSHA256: string;
+  private readonly profile: string;
   private credential: VerifiedOAuthCredential;
   private chain: Promise<void> = Promise.resolve();
 
-  constructor(providerId: string, credential: VerifiedOAuthCredential, bindingSHA256: string) {
+  constructor(providerId: string, credential: VerifiedOAuthCredential, bindingSHA256: string, profile: string) {
     this.providerId = providerId;
     this.bindingSHA256 = bindingSHA256;
+    this.profile = profile;
     const verified = validateOAuthCredential(credential);
     if (verified === null || credentialBindingSHA256(verified.accountId) !== bindingSHA256) {
       throw new Error('bound OAuth credential does not match the admitted execution binding');
@@ -363,11 +551,15 @@ export class BoundOAuthCredentialStore implements CredentialStore {
   modify(providerId: string, fn: (current: Credential | undefined) => Promise<Credential | undefined>, options?: AuthOperationOptions): Promise<Credential | undefined> {
     if (providerId !== this.providerId) throw new Error('the bound runtime cannot modify an unbound provider credential');
     return this.enqueue(async () => {
-      const next = await fn(this.snapshot());
+      const prior = this.snapshot();
+      const next = await fn({ ...prior });
       if (next === undefined) return this.snapshot();
       const verified = validateOAuthCredential(next);
       if (verified === null || credentialBindingSHA256(verified.accountId) !== this.bindingSHA256) {
         throw new Error('OAuth credential refresh left the admitted execution account');
+      }
+      if (!sameOAuthRotationFields(prior, verified)) {
+        await persistRotatedOAuthCredential(this.profile, this.providerId, prior, verified, this.bindingSHA256);
       }
       this.credential = verified;
       return { ...verified };
@@ -396,7 +588,7 @@ export async function createPolicySession({ profile, cwd, invoke, modelId, sessi
       throw new Error('validated credential no longer matches the admitted execution binding');
     }
     runtimeOptions = {
-      credentials: new BoundOAuthCredentialStore(boundCredential.provider, verified, boundCredential.credentialSHA256),
+      credentials: new BoundOAuthCredentialStore(boundCredential.provider, verified, boundCredential.credentialSHA256, profile),
       modelsPath: null,
       allowModelNetwork: false,
       refreshOnCreate: false,

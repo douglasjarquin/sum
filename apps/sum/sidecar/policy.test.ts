@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -223,11 +223,13 @@ function codexSSE(text: string): string {
   return `data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item })}\n\ndata: ${JSON.stringify({ type: 'response.completed', response })}\n\n`;
 }
 
-function installFakeCodexTransport(refreshAccount?: string) {
+function installFakeCodexTransport(refreshAccount?: string, hooks: { beforeRefreshResponse?: () => void | Promise<void> } = {}) {
   const globals = globalThis as Record<string, unknown>;
   const originalFetch = globals.fetch;
   const originalWebSocket = globals.WebSocket;
   const inferenceRequests: { url: string; authorization: string | null; account: string | null }[] = [];
+  const refreshTokens: string[] = [];
+  const usedRefreshTokens = new Set<string>();
   let refreshRequests = 0;
   globals.WebSocket = class {
     constructor() { throw new Error('WebSocket disabled for deterministic SSE fake transport'); }
@@ -237,6 +239,13 @@ function installFakeCodexTransport(refreshAccount?: string) {
     if (url === 'https://auth.openai.com/oauth/token') {
       refreshRequests += 1;
       if (!refreshAccount) throw new Error('unexpected OAuth refresh');
+      const refreshToken = new URLSearchParams(String(init?.body ?? '')).get('refresh_token') ?? '';
+      refreshTokens.push(refreshToken);
+      if (usedRefreshTokens.has(refreshToken)) {
+        return new Response('refresh token reuse', { status: 400 });
+      }
+      usedRefreshTokens.add(refreshToken);
+      await hooks.beforeRefreshResponse?.();
       return new Response(JSON.stringify({ access_token: testJWT(refreshAccount, 'refreshed'), refresh_token: 'rotated-refresh', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     const headers = new Headers(init?.headers);
@@ -246,6 +255,7 @@ function installFakeCodexTransport(refreshAccount?: string) {
   return {
     inferenceRequests,
     refreshRequests: () => refreshRequests,
+    refreshTokens: () => [...refreshTokens],
     restore() {
       if (originalFetch === undefined) delete globals.fetch;
       else globals.fetch = originalFetch;
@@ -345,10 +355,94 @@ test('bound runtime accepts a same-account OAuth refresh and uses the rotated to
   }
 });
 
-test('bound credential store rejects deletion, foreign providers, and non-committed cross-account writes', async () => {
+test('bound runtime persists a same-account OAuth rotation for a fresh attempt without touching other providers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-refresh-persist-'));
+  const transport = installFakeCodexTransport('acct-alpha');
+  let session;
+  let secondSession;
+  try {
+    const { binding, credential } = await validatedAlphaBinding(root, Date.now());
+    const unrelated = { type: 'api_key', key: 'unrelated-provider-key' };
+    const authPath = join(root, 'auth.json');
+    await writeFile(authPath, JSON.stringify({ 'openai-codex': credential, 'other-provider': unrelated }), { mode: 0o600 });
+    session = await createPolicySession({
+      profile: root, cwd: root, modelId: 'gpt-6.1-terra', invoke: async () => { throw new Error('no tool call expected'); },
+      boundCredential: { provider: binding.provider, credential, credentialSHA256: binding.credential_sha256 },
+    });
+    await session.agent.prompt('Say pinned');
+    assert.equal(transport.refreshRequests(), 1, 'expired credential did not exercise the OAuth refresh path');
+    assert.equal(transport.inferenceRequests.length, 1, 'same-account refresh did not reach first inference');
+    session.dispose();
+    session = undefined;
+
+    const persisted = JSON.parse(await readFile(authPath, 'utf8')) as { 'openai-codex': { refresh: string }; 'other-provider': unknown };
+    assert.equal(persisted['openai-codex'].refresh, 'rotated-refresh', 'rotated refresh token was not persisted');
+    assert.deepEqual(persisted['other-provider'], unrelated, 'unrelated provider entry was disturbed');
+    assert.equal((await stat(authPath)).mode & 0o777, 0o600, 'persisted auth.json is not private');
+
+    const { validateExecutionBinding } = await import('./policy.ts');
+    const fresh = validateExecutionBinding(root, binding, 'gpt-6.1-terra');
+    assert.equal(fresh.error, null);
+    assert.equal(fresh.credential?.refresh, 'rotated-refresh', 'fresh validation did not observe the persisted rotation');
+    assert.ok(fresh.credential);
+    secondSession = await createPolicySession({
+      profile: root, cwd: root, modelId: 'gpt-6.1-terra', invoke: async () => { throw new Error('no tool call expected'); },
+      boundCredential: { provider: binding.provider, credential: fresh.credential, credentialSHA256: binding.credential_sha256 },
+    });
+    await secondSession.agent.prompt('Say pinned again');
+    assert.equal(transport.refreshRequests(), 1, 'persisted rotation was not reused by the fresh attempt');
+    assert.deepEqual(transport.refreshTokens(), ['initial-refresh'], 'fake refresher accepted reuse of the initial refresh token');
+    assert.equal(transport.inferenceRequests.length, 2, 'fresh attempt did not reach inference');
+    assert.equal(transport.inferenceRequests[1].authorization, `Bearer ${testJWT('acct-alpha', 'refreshed')}`);
+    assert.equal(transport.inferenceRequests[1].account, 'acct-alpha');
+  } finally {
+    session?.dispose();
+    secondSession?.dispose();
+    transport.restore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('bound runtime refuses to persist an OAuth rotation over a replacement login', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-refresh-replace-'));
+  const authPath = join(root, 'auth.json');
+  const replacement = { type: 'oauth', access: testJWT('acct-bravo'), refresh: 'replacement-refresh', expires: Date.now() + 60 * 60 * 1000, accountId: 'acct-bravo' };
+  let replaced = false;
+  const transport = installFakeCodexTransport('acct-alpha', {
+    beforeRefreshResponse: async () => {
+      const temporary = join(root, 'replacement-auth.json');
+      await writeFile(temporary, JSON.stringify({ 'openai-codex': replacement }), { mode: 0o600 });
+      await rename(temporary, authPath);
+      replaced = true;
+    },
+  });
+  let session;
+  try {
+    const { binding, credential } = await validatedAlphaBinding(root, Date.now());
+    session = await createPolicySession({
+      profile: root, cwd: root, modelId: 'gpt-6.1-terra', invoke: async () => { throw new Error('no tool call expected'); },
+      boundCredential: { provider: binding.provider, credential, credentialSHA256: binding.credential_sha256 },
+    });
+    await session.agent.prompt('Say pinned');
+    assert.equal(replaced, true, 'test did not replace auth.json during the OAuth refresh');
+    assert.equal(transport.refreshRequests(), 1, 'expired credential did not exercise the OAuth refresh path');
+    assert.equal(transport.inferenceRequests.length, 0, 'inference proceeded after the replacement login race');
+    const persisted = JSON.parse(await readFile(authPath, 'utf8')) as { 'openai-codex': { accountId: string; refresh: string } };
+    assert.equal(persisted['openai-codex'].accountId, 'acct-bravo', 'replacement login was overwritten');
+    assert.equal(persisted['openai-codex'].refresh, 'replacement-refresh', 'replacement credential material was overwritten');
+  } finally {
+    session?.dispose();
+    transport.restore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('bound credential store rejects deletion, foreign providers, and non-committed cross-account writes', async (t) => {
   const { BoundOAuthCredentialStore, credentialBindingSHA256 } = await import('./policy.ts');
   const credential = { type: 'oauth' as const, access: testJWT('acct-alpha'), refresh: 'refresh', expires: Date.now() + 60 * 60 * 1000, accountId: 'acct-alpha' };
-  const store = new BoundOAuthCredentialStore('openai-codex', credential, credentialBindingSHA256('acct-alpha'));
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-store-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new BoundOAuthCredentialStore('openai-codex', credential, credentialBindingSHA256('acct-alpha'), root);
   assert.equal(await store.read('other-provider'), undefined);
   await assert.rejects(store.delete('openai-codex'), /cannot delete/);
   let foreignThrew = false;

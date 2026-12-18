@@ -445,6 +445,32 @@ func sameFileIdentity(a, b os.FileInfo) bool {
 	return aok && bok && as.Dev == bs.Dev && as.Ino == bs.Ino
 }
 
+// ownedRegularFileInfo verifies type and ownership without the single-link
+// invariant; restoration intentionally creates a second link before removing
+// the staging name.
+func ownedRegularFileInfo(info os.FileInfo) bool {
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Getuid())
+}
+
+func stagedEntryMatchesOpenFile(dirRoot *os.Root, file *os.File, staged string, requireSingleLink bool) bool {
+	info, err := dirRoot.Lstat(staged)
+	if err != nil {
+		return false
+	}
+	opened, err := file.Stat()
+	if err != nil || !sameFileIdentity(info, opened) {
+		return false
+	}
+	if requireSingleLink {
+		return ownedSingleRegularFileInfo(info) && ownedSingleRegularFileInfo(opened)
+	}
+	return ownedRegularFileInfo(info) && ownedRegularFileInfo(opened)
+}
+
 var knowledgeHandoffHashTestHook struct {
 	sync.Mutex
 	fn func()
@@ -495,22 +521,24 @@ func hashStagedHandoff(file *os.File, name string) bool {
 
 // validateAndHashStagedHandoff revalidates the isolated staging entry after
 // the rename, opens it without following links, and compares the opened
-// descriptor's identity with the revalidated entry before hashing it.
-func validateAndHashStagedHandoff(dirRoot *os.Root, staged, name string) bool {
+// descriptor's identity with the revalidated entry before hashing it. The
+// caller retains and closes a successfully opened descriptor so the final
+// unlink can be compared against exactly the bytes that were hashed.
+func validateAndHashStagedHandoff(dirRoot *os.Root, staged, name string) (*os.File, bool) {
 	info, err := dirRoot.Lstat(staged)
 	if err != nil || !ownedSingleRegularFileInfo(info) {
-		return false
+		return nil, false
 	}
 	file, err := dirRoot.OpenFile(staged, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return false
+		return nil, false
 	}
-	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !ownedSingleRegularFileInfo(opened) || !sameFileIdentity(info, opened) {
-		return false
+		_ = file.Close()
+		return nil, false
 	}
-	return hashStagedHandoff(file, name)
+	return file, hashStagedHandoff(file, name)
 }
 
 // removeEmptyPinnedDir removes one empty directory by name beneath its pinned
@@ -530,52 +558,74 @@ func removeEmptyPinnedDir(root *os.Root, dir string) bool {
 	return parent.Remove(name) == nil
 }
 
-func cleanupStagingName(dirRoot *os.Root) (string, error) {
+// createKnowledgeCleanupStaging allocates one unpredictable owner-only staging
+// directory beneath the verified knowledge-handoffs root and returns it pinned.
+func createKnowledgeCleanupStaging(handoffsRoot *os.Root) (string, *os.Root, error) {
+	if err := mkdirPrivateRooted(handoffsRoot, ".cleanup"); err != nil {
+		return "", nil, err
+	}
+	cleanupRoot, err := openVerifiedPrivateDir(handoffsRoot, ".cleanup")
+	if err != nil {
+		return "", nil, err
+	}
+	defer cleanupRoot.Close()
 	for attempt := 0; attempt < 8; attempt++ {
 		var nonce [16]byte
-		if _, err := rand.Read(nonce[:]); err != nil {
-			return "", err
+		if _, err = rand.Read(nonce[:]); err != nil {
+			return "", nil, err
 		}
-		name := ".knowledge-cleanup-" + hex.EncodeToString(nonce[:]) + ".tmp"
-		_, err := dirRoot.Lstat(name)
-		if os.IsNotExist(err) {
-			return name, nil
+		name := hex.EncodeToString(nonce[:])
+		if err = cleanupRoot.Mkdir(name, 0700); err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", nil, err
 		}
-		if err != nil {
-			return "", err
+		stagingRoot, openErr := openVerifiedPrivateDir(cleanupRoot, name)
+		if openErr != nil {
+			return "", nil, openErr
 		}
+		return name, stagingRoot, nil
 	}
-	return "", errors.New("could not allocate knowledge handoff cleanup staging name")
+	return "", nil, errors.New("could not allocate knowledge handoff cleanup staging directory")
+}
+
+func pruneKnowledgeCleanupStaging(handoffsRoot *os.Root, nonce string) {
+	_ = removeEmptyPinnedDir(handoffsRoot, filepath.Join(".cleanup", nonce))
+	_ = removeEmptyPinnedDir(handoffsRoot, ".cleanup")
 }
 
 // restoreStagedHandoff preserves a mismatched regular artifact at its original
 // content-addressed name. Link refuses to clobber a replacement, so a racing
 // substitute is never overwritten or hidden by cleanup.
-func restoreStagedHandoff(dirRoot *os.Root, staged, name string) {
-	info, err := dirRoot.Lstat(staged)
-	if err != nil || !ownedSingleRegularFileInfo(info) {
+func restoreStagedHandoff(handoffsRoot, stagingRoot *os.Root, publicRel, stagedRel string, file *os.File) {
+	staged := filepath.Base(stagedRel)
+	if !stagedEntryMatchesOpenFile(stagingRoot, file, staged, false) {
 		return
 	}
-	if _, err = dirRoot.Lstat(name); err == nil || !os.IsNotExist(err) {
+	if _, err := handoffsRoot.Lstat(publicRel); err == nil || !os.IsNotExist(err) {
 		return
 	}
-	if err = dirRoot.Link(staged, name); err != nil {
+	if err := handoffsRoot.Link(stagedRel, publicRel); err != nil {
 		return
 	}
-	_ = dirRoot.Remove(staged)
+	if stagedEntryMatchesOpenFile(stagingRoot, file, staged, false) {
+		_ = stagingRoot.Remove(staged)
+	}
 }
 
 // removeKnowledgeHandoffArtifact best-effort removes an ephemeral handoff
 // artifact whose launch never crossed HC, pruning its empty parent directories.
 // Removal is rooted at the verified runtime directory and traverses through
 // pinned owner-only current-user directory descriptors. Before validating its
-// content, the candidate is renamed into a random hidden staging name in that
-// same verified directory; validation and deletion then act on the isolated
-// entry rather than on a public path that can be repeatedly resolved. A
-// mismatched regular artifact is restored with a no-clobber hard link, while a
-// racing replacement at the original name is always preserved. Pruning never
-// rises above knowledge-handoffs/ itself. The authoritative immutable snapshot
-// is always the SQLite row, so removal never loses provenance.
+// content, the candidate is renamed into a private owner-only nonce directory
+// beneath knowledge-handoffs/.cleanup, outside the shared intent namespace.
+// Validation and deletion then act on the isolated pinned entry rather than on
+// a public path that can be repeatedly resolved. A mismatched regular artifact
+// is restored with a no-clobber hard link, while a racing replacement at the
+// original name is always preserved. Pruning never rises above
+// knowledge-handoffs/ itself. The authoritative immutable snapshot is always
+// the SQLite row, so removal never loses provenance.
 func removeKnowledgeHandoffArtifact(runtimeDir, path string) {
 	if path == "" || runtimeDir == "" {
 		return
@@ -597,8 +647,13 @@ func removeKnowledgeHandoffArtifact(runtimeDir, path string) {
 		return
 	}
 	defer root.Close()
-	dir := filepath.Dir(rel)
-	dirRoot, err := openVerifiedPrivateDir(root, dir)
+	handoffsRoot, err := openVerifiedPrivateDir(root, "knowledge-handoffs")
+	if err != nil {
+		return
+	}
+	defer handoffsRoot.Close()
+	dir := filepath.Join(parts[1], parts[2])
+	dirRoot, err := openVerifiedPrivateDir(handoffsRoot, dir)
 	if err != nil {
 		return
 	}
@@ -611,27 +666,45 @@ func removeKnowledgeHandoffArtifact(runtimeDir, path string) {
 	if err != nil || !ownedSingleRegularFileInfo(info) {
 		return
 	}
-	staged, err := cleanupStagingName(dirRoot)
+	nonce, stagingRoot, err := createKnowledgeCleanupStaging(handoffsRoot)
 	if err != nil {
 		return
 	}
-	if err = dirRoot.Rename(name, staged); err != nil {
+	defer func() {
+		_ = stagingRoot.Close()
+		pruneKnowledgeCleanupStaging(handoffsRoot, nonce)
+	}()
+	publicRel := filepath.Join(dir, name)
+	stagedRel := filepath.Join(".cleanup", nonce, name)
+	if err = handoffsRoot.Rename(publicRel, stagedRel); err != nil {
 		return
 	}
-	if !validateAndHashStagedHandoff(dirRoot, staged, name) {
-		restoreStagedHandoff(dirRoot, staged, name)
+	file, valid := validateAndHashStagedHandoff(stagingRoot, name, name)
+	if file == nil {
 		return
 	}
-	if err = dirRoot.Remove(staged); err != nil {
+	defer file.Close()
+	if !valid {
+		restoreStagedHandoff(handoffsRoot, stagingRoot, publicRel, stagedRel, file)
+		return
+	}
+	// POSIX unlinkat cannot atomically condition removal on an open descriptor,
+	// so the following comparison is a fail-closed race detector rather than an
+	// authority boundary: same-UID processes with write access to this private
+	// runtime tree share OS-level authority.
+	if !stagedEntryMatchesOpenFile(stagingRoot, file, name, true) {
+		return
+	}
+	if err = stagingRoot.Remove(name); err != nil {
 		return
 	}
 	// Prune the intent and task directories when they are empty, verifying the
 	// chain again at every step and never touching knowledge-handoffs itself.
 	for depth := 0; depth < 2; depth++ {
-		if dir == "" || dir == "." || dir == "knowledge-handoffs" {
+		if dir == "" || dir == "." {
 			return
 		}
-		if !removeEmptyPinnedDir(root, dir) {
+		if !removeEmptyPinnedDir(handoffsRoot, dir) {
 			return
 		}
 		dir = filepath.Dir(dir)
