@@ -375,6 +375,10 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 			}
 			m.pending = pending
 		}
+		if rejection != nil && rejection.Kind == "stale_task_revision" {
+			m.notice = msg.err.Error() + "; task projection is being refreshed"
+			return m, m.snapshot()
+		}
 		return m, nil
 	}
 	m.connected = true
@@ -841,11 +845,28 @@ func (m model) submitComposer() (model, tea.Cmd) {
 	return m.submitRequest(req, true)
 }
 
+func (m model) displayedTaskRevision(id int64) (int64, bool) {
+	if task := findTask(m.board, id); task != nil && task.Revision > 0 {
+		return task.Revision, true
+	}
+	if m.task != nil && m.task.ID == id && m.task.Revision > 0 {
+		return m.task.Revision, true
+	}
+	return 0, false
+}
+
 func (m model) parseSlashCommand(text, requestID string) (protocol.Request, bool, string) {
 	trimmed := strings.TrimSpace(text)
 	parts := strings.Fields(trimmed)
-	if len(parts) > 0 && (parts[0] == "/board" || strings.HasPrefix(parts[0], "/task-")) {
+	if len(parts) > 0 && (parts[0] == "/board" || parts[0] == "/result-add" || strings.HasPrefix(parts[0], "/task-")) {
 		req, ok := taskRequest(m.space, trimmed, requestID)
+		if ok && revisionGuardedTaskCommand(req.Command) {
+			revision, displayed := m.displayedTaskRevision(req.TaskID)
+			if !displayed {
+				return req, false, "Open /board or /task-inspect for the current task projection before lifecycle mutations"
+			}
+			req.ExpectedRevision = revision
+		}
 		return req, ok, taskUsage()
 	}
 	if len(parts) > 0 && (parts[0] == "/connections" || parts[0] == "/questions" || strings.HasPrefix(parts[0], "/connection-") || strings.HasPrefix(parts[0], "/question-")) {

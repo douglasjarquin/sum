@@ -37,6 +37,7 @@ type Host struct {
 	listener                 net.Listener
 	mu                       sync.Mutex
 	scopeMu                  sync.RWMutex
+	delegationMu             sync.Mutex
 	worktreeMu               sync.Mutex
 	publicationMu            sync.Mutex
 	publications             map[int64]*publicationLock
@@ -472,6 +473,13 @@ func (h *Host) serveClient(conn net.Conn) {
 				}
 			case "inspect-served-sources":
 				sources, err := h.store.ServedSources(context.Background(), req.Space, req.AttemptID, req.TaskID, req.WorkIntentID)
+				if err != nil {
+					response.Error = err.Error()
+				} else {
+					response.ServedSources = sources
+				}
+			case "retrieve-served-sources":
+				sources, err := h.store.RetrieveWorkerServedSources(context.Background(), req.Space, req.TaskID, req.WorkIntentID, h.currentTime().UnixMilli())
 				if err != nil {
 					response.Error = err.Error()
 				} else {

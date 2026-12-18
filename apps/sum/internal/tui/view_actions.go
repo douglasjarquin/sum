@@ -343,6 +343,15 @@ func (m model) invokeSelectedViewAction() (model, tea.Cmd) {
 			return m, nil
 		}
 		req.TaskID = taskID
+		switch operation {
+		case "queue_task", "park_task", "resume_task", "cancel_task":
+			revision, revisionOK := strictNumberCell(focused.row, "revision")
+			if !revisionOK || revision <= 0 {
+				m.notice = "Focused task row is missing the displayed positive task revision"
+				return m, nil
+			}
+			req.ExpectedRevision = revision
+		}
 	case "results":
 		resultID, valid := strictNumberCell(focused.row, "id")
 		if !valid || resultID <= 0 {

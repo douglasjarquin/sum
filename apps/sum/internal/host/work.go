@@ -310,6 +310,10 @@ func (h *Host) taskNow() int64 {
 	return time.Now().UnixMilli()
 }
 
+func taskMutationGuard(req protocol.Request) store.TaskMutationGuard {
+	return store.TaskMutationGuard{RequestID: req.RequestID, ExpectedRevision: req.ExpectedRevision}
+}
+
 func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	response := emptyProtocolResponse(false)
 	now := h.taskNow()
@@ -320,20 +324,20 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	case "create-task":
 		task, err = h.store.CreateTask(ctx, req.Space, req.RequestID, req.Text, req.Policy, now)
 	case "queue-task":
-		task, err = h.store.QueueTask(ctx, req.Space, req.TaskID, now)
+		task, err = h.store.QueueTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 	case "start-task":
-		task, err = h.store.StartTask(ctx, req.Space, req.TaskID, now)
+		task, err = h.store.StartTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 	case "park-task":
-		task, err = h.store.ParkTask(ctx, req.Space, req.TaskID, now)
+		task, err = h.store.ParkTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 	case "resume-task":
-		task, err = h.store.ResumeTask(ctx, req.Space, req.TaskID, now)
+		task, err = h.store.ResumeTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 	case "close-task":
 		h.scopeMu.Lock()
 		task, err = h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 		if err == nil && h.reservationUnsettled(ctx, task) {
 			err = errors.New("close refused: settle the live or uncertain reservation first")
 		} else if err == nil {
-			task, err = h.store.CloseTask(ctx, req.Space, req.TaskID, now, req.Text, req.Authority)
+			task, err = h.store.CloseTaskGuarded(ctx, req.Space, req.TaskID, now, req.Text, req.Authority, taskMutationGuard(req))
 		}
 		h.scopeMu.Unlock()
 	case "inspect-task":
@@ -405,6 +409,9 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	}
 	if err != nil {
 		response.Error = err.Error()
+		if errors.Is(err, store.ErrStaleTaskRevision) {
+			response.ErrorKind = "stale_task_revision"
+		}
 		return response
 	}
 	response.Task = &task
@@ -691,9 +698,10 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		}
 		return store.WorkTask{}, err
 	}
-	if err = h.recordWorkerServedSources(ctx, req.Space, servingRoot, req.TaskID, intent.ID); err != nil {
+	knowledgeHandoff, knowledgeErr := h.prepareWorkerServedSources(ctx, req.Space, servingRoot, req.TaskID, intent.ID)
+	if knowledgeErr != nil {
 		h.scopeMu.Unlock()
-		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", err)
+		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", knowledgeErr)
 	}
 	h.markInFlight(intent.ID, true)
 	h.scopeMu.Unlock()
@@ -702,6 +710,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		h.markInFlight(intent.ID, false)
 		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", err)
 	}
+	spec.KnowledgeHandoff = knowledgeHandoff.Ref
 	args, err := hcclient.Command(spec, intent.Name, req.TaskID, intent.Ordinal)
 	if err != nil {
 		h.markInFlight(intent.ID, false)
@@ -3110,7 +3119,7 @@ func (h *Host) cancelWorker(ctx context.Context, req protocol.Request, now int64
 	if h.reservationUnsettled(ctx, task) {
 		return task, errors.New("cancel refused: settle the live or uncertain reservation first")
 	}
-	return h.store.DropTask(ctx, req.Space, req.TaskID, now)
+	return h.store.DropTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 }
 
 func taskCommand(command string) bool {

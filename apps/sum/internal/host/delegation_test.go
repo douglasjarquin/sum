@@ -1,0 +1,303 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
+	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/route"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+)
+
+type delegationRouteFake struct {
+	mu         sync.Mutex
+	receipt    *admission.Receipt
+	operations []string
+}
+
+func delegationArg(args []string, name string) string {
+	for i, arg := range args {
+		if arg == name && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func (f *delegationRouteFake) receiptJSON() json.RawMessage {
+	if f.receipt == nil {
+		return json.RawMessage(`[]`)
+	}
+	row := map[string]any{
+		"reservation_id": f.receipt.ID, "task_id": f.receipt.TaskKey, "assignment_id": f.receipt.Assignment,
+		"role": f.receipt.Role, "template": f.receipt.Template, "checkout": f.receipt.Checkout,
+		"policy_revision": f.receipt.PolicyRevision, "template_revision": f.receipt.TemplateRevision,
+		"state": f.receipt.State, "dispatch_claim": f.receipt.DispatchClaim,
+	}
+	encoded, _ := json.Marshal([]map[string]any{row})
+	return encoded
+}
+
+func (f *delegationRouteFake) oneJSON() json.RawMessage {
+	row := map[string]any{"reservation_id": f.receipt.ID, "state": f.receipt.State, "dispatch_claim": f.receipt.DispatchClaim}
+	encoded, _ := json.Marshal(row)
+	return encoded
+}
+
+func (f *delegationRouteFake) Invoke(_ context.Context, _, _ string, _ time.Duration, args []string) (route.Envelope, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(args) == 0 {
+		return route.Envelope{Schema: route.InvocationSchema, State: "failed"}, nil
+	}
+	f.operations = append(f.operations, args[0]+" "+strings.Join(args[1:], " "))
+	completed := func(output json.RawMessage) route.Envelope {
+		return route.Envelope{Schema: route.InvocationSchema, State: "completed", Available: true, Output: output}
+	}
+	switch args[0] {
+	case "reservations":
+		return completed(f.receiptJSON()), nil
+	case "select":
+		return decisionEnvelope("policy", "grok-4-7-high-worker", ""), nil
+	case "reserve":
+		checkout := delegationArg(args, "--checkout")
+		f.receipt = &admission.Receipt{
+			Namespace: delegationArg(args, "--coordination-dir"), TaskKey: delegationArg(args, "--task-id"), Assignment: delegationArg(args, "--assignment-id"),
+			Role: delegationArg(args, "--role"), Template: delegationArg(args, "--template"), Checkout: checkout,
+			PolicyRevision: delegationArg(args, "--policy-revision"), TemplateRevision: delegationArg(args, "--template-revision"),
+			ID: "rsv-delegation-1", State: admission.Reserved,
+		}
+		return completed(f.oneJSON()), nil
+	case "reconcile":
+		if f.receipt == nil || f.receipt.ID != delegationArg(args, "--reservation-id") {
+			return completed(json.RawMessage(`{"reservation_id":"","state":""}`)), nil
+		}
+		switch delegationArg(args, "--evidence") {
+		case "uncertain":
+			f.receipt.State = admission.Uncertain
+			f.receipt.DispatchClaim = delegationArg(args, "--expect-dispatch-id")
+		case "settled":
+			f.receipt.State = admission.Settled
+		case "failed":
+			f.receipt.State = admission.Failed
+		}
+		return completed(f.oneJSON()), nil
+	case "commit":
+		if f.receipt == nil || f.receipt.ID != delegationArg(args, "--reservation-id") || f.receipt.DispatchClaim != delegationArg(args, "--expect-dispatch-id") {
+			return completed(json.RawMessage(`{"reservation_id":"","state":""}`)), nil
+		}
+		f.receipt.State = admission.Active
+		return completed(f.oneJSON()), nil
+	default:
+		return route.Envelope{Schema: route.InvocationSchema, State: "failed", Diagnostics: []string{"unexpected operation " + args[0]}}, nil
+	}
+}
+
+func TestThreadDelegationLaunchesWorkerAndAcceptsAttemptBoundReports(t *testing.T) {
+	h, dir, call, launcher := serveSelection(t)
+	defer h.Close()
+	checkout := t.TempDir()
+	coordination := t.TempDir()
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(policy, []byte(`{"templates":{"grok-4-7-high-worker":{}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	routes := &delegationRouteFake{}
+	h.SetRoutes(routes)
+	launcher.template = "grok-4-7-high-worker"
+	launcher.readback = []string{"grok"}
+	prompt := "Implement the bounded assignment and report evidence."
+	input := map[string]any{"title": "Delegated integration task", "prompt": prompt, "role": "worker", "cwd": checkout, "policy_path": policy, "coordination": coordination}
+	rawInput, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitted := make(chan error, 1)
+	results := make(chan []string, 1)
+	backend := scriptedBackend{run: func(ctx context.Context, attempt engine.Attempt, emit func(engine.Event) (string, error)) (engine.Outcome, error) {
+		first, err := emit(engine.Event{Kind: "tool_call", ToolName: "delegate_task", ToolCallID: "delegate-1", ToolInput: rawInput})
+		if err == nil {
+			var outcome delegateTaskToolOutcome
+			if err = json.Unmarshal([]byte(first), &outcome); err == nil && (outcome.State != "delegated" || outcome.TaskID == 0 || outcome.WorkIntentID == 0 || outcome.WriterAddress == "" || outcome.ReservationID == "") {
+				err = fmt.Errorf("unexpected delegation outcome: %s", first)
+			}
+		}
+		var second string
+		if err == nil {
+			second, err = emit(engine.Event{Kind: "tool_call", ToolName: "delegate_task", ToolCallID: "delegate-1", ToolInput: rawInput})
+		}
+		if err == nil && second != first {
+			err = errors.New("same tool call was not served from its durable receipt")
+		}
+		var retry string
+		if err == nil {
+			retry, err = emit(engine.Event{Kind: "tool_call", ToolName: "delegate_task", ToolCallID: "delegate-retry", ToolInput: rawInput})
+		}
+		if err == nil {
+			var outcome delegateTaskToolOutcome
+			if jsonErr := json.Unmarshal([]byte(retry), &outcome); jsonErr != nil || outcome.State != "already_delegated" {
+				err = fmt.Errorf("retry did not bind the existing task: %s %v", retry, jsonErr)
+			}
+		}
+		var changedRaw []byte
+		if err == nil {
+			providerRetryInput := map[string]any{}
+			for key, value := range input {
+				providerRetryInput[key] = value
+			}
+			providerRetryInput["policy_path"] = filepath.Join(t.TempDir(), "replacement-policy.json")
+			providerRetryInput["preference"] = "use-before-reset"
+			providerRetryInput["require"] = []string{"replacement-capability"}
+			changedRaw, err = json.Marshal(providerRetryInput)
+		}
+		var providerRetry string
+		if err == nil {
+			providerRetry, err = emit(engine.Event{Kind: "tool_call", ToolName: "delegate_task", ToolCallID: "delegate-provider-retry", ToolInput: changedRaw})
+		}
+		if err == nil {
+			var changed delegateTaskToolOutcome
+			if jsonErr := json.Unmarshal([]byte(providerRetry), &changed); jsonErr != nil || changed.State != "already_delegated" {
+				err = fmt.Errorf("provider retry did not bind the existing task: %s %v", providerRetry, jsonErr)
+			}
+		}
+		if err == nil {
+			_, err = emit(engine.Event{Kind: "delta", Text: "Delegation is running."})
+		}
+		results <- []string{first, retry, providerRetry}
+		emitted <- err
+		return engine.Outcome{Status: "completed"}, err
+	}}
+	if err = h.ConfigureBackend(backend); err != nil {
+		t.Fatal(err)
+	}
+	sent := call(protocol.Request{Version: protocol.Version, Command: "send", Space: "work", RequestID: "delegate-thread-1", Text: "Delegate this task"})
+	if sent.Error != "" {
+		t.Fatalf("send: %+v", sent)
+	}
+	select {
+	case err = <-emitted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("delegation tool did not finish")
+	}
+	toolOutputs := <-results
+	var outcome delegateTaskToolOutcome
+	if err = json.Unmarshal([]byte(toolOutputs[0]), &outcome); err != nil {
+		t.Fatal(err)
+	}
+	inspected := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: outcome.TaskID})
+	if inspected.Error != "" || inspected.Task == nil || inspected.Task.Writer == nil || !inspected.Task.Writer.Claimed || len(inspected.Task.Intents) != 1 {
+		t.Fatalf("delegated task: %+v", inspected)
+	}
+	intent := inspected.Task.Intents[0]
+	if intent.ID != outcome.WorkIntentID || intent.State != "started" || intent.ReservationID == "" {
+		t.Fatalf("intent was not launched: %+v", intent)
+	}
+	if !strings.Contains(strings.Join(launcher.args, "\x00"), prompt) {
+		t.Fatalf("worker launch did not receive the delegated instructions: %v", launcher.args)
+	}
+	if inspected.Task.Selection == nil || inspected.Task.Selection.Coordination == "" || inspected.Task.Selection.ReservationState != admission.Active {
+		t.Fatalf("selection did not reserve shared admission: %+v", inspected.Task.Selection)
+	}
+	turn := call(protocol.Request{Version: protocol.Version, Command: "record-turn", Space: "work", TaskID: outcome.TaskID, AttemptID: intent.ID, RequestID: "turn-delegation-1", Kind: "report", Text: "worker turn finished"})
+	if turn.Error != "" {
+		t.Fatalf("record-turn: %+v", turn)
+	}
+	again := call(protocol.Request{Version: protocol.Version, Command: "record-turn", Space: "work", TaskID: outcome.TaskID, AttemptID: intent.ID, RequestID: "turn-delegation-1", Kind: "report", Text: "worker turn finished"})
+	if again.Error != "" {
+		t.Fatalf("record-turn retry: %+v", again)
+	}
+	resultInput := store.ResultInput{Kind: "markdown", Content: "# Worker report\nImplemented and verified.", Origin: "worker:" + intent.Address, EvidenceClass: "checked_evidence", TaskID: outcome.TaskID, WorkIntentID: intent.ID, Checks: []store.ResultCheck{{Name: "focused", Status: "pass", Command: "go test ./internal/host", Summary: "delegation test passed"}}, SourceRefs: []store.SourceRef{{Path: "internal/host/delegation_test.go", Line: 1}}}
+	added := call(protocol.Request{Version: protocol.Version, Command: "add-result", Space: "work", RequestID: "result-delegation-1", ResultInput: &resultInput})
+	if added.Error != "" || added.Result == nil || added.Result.WorkIntentID != intent.ID || added.Result.TaskID != outcome.TaskID {
+		t.Fatalf("add-result: %+v", added)
+	}
+	replayed := call(protocol.Request{Version: protocol.Version, Command: "add-result", Space: "work", RequestID: "result-delegation-1", ResultInput: &resultInput})
+	if replayed.Error != "" || replayed.Result == nil || replayed.Result.ID != added.Result.ID {
+		t.Fatalf("result retry did not return the immutable result: %+v", replayed)
+	}
+	wrong := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "wrong-owner-task", Text: "Wrong owner", Policy: "on-request"})
+	if wrong.Error != "" {
+		t.Fatalf("wrong-owner create: %+v", wrong)
+	}
+	wrongInput := resultInput
+	wrongInput.TaskID = wrong.Task.ID
+	rejected := call(protocol.Request{Version: protocol.Version, Command: "add-result", Space: "work", RequestID: "result-wrong-owner", ResultInput: &wrongInput})
+	if rejected.Error == "" || !strings.Contains(rejected.Error, "belongs to another task") {
+		t.Fatalf("foreign attempt ownership was not fail-closed: %+v", rejected)
+	}
+	linked := call(protocol.Request{Version: protocol.Version, Command: "link-factory", Space: "work", TaskID: outcome.TaskID, Repo: "douglasjarquin/sum", Issue: 430})
+	if linked.Error != "" || linked.Task == nil || linked.Task.FactoryRepo != "douglasjarquin/sum" || linked.Task.FactoryIssue != 430 {
+		t.Fatalf("link-factory: %+v", linked)
+	}
+	launcher.finished = true
+	observed := call(protocol.Request{Version: protocol.Version, Command: "observe-worker", Space: "work", TaskID: outcome.TaskID})
+	if observed.Error != "" {
+		t.Fatalf("worker exit observation: %+v", observed)
+	}
+	exited := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: outcome.TaskID})
+	if exited.Error != "" || exited.Task == nil || len(exited.Task.Intents) != 1 || exited.Task.Intents[0].Outcome != "finished" || (exited.Task.Writer != nil && exited.Task.Writer.Claimed) {
+		t.Fatalf("worker exit did not settle terminally: %+v", exited)
+	}
+	inspectedResult := call(protocol.Request{Version: protocol.Version, Command: "inspect-result", Space: "work", ResultID: added.Result.ID})
+	if inspectedResult.Error != "" || inspectedResult.ResultInspection == nil || inspectedResult.ResultInspection.Result.WorkIntentID != intent.ID || inspectedResult.ResultInspection.Result.Content != resultInput.Content {
+		t.Fatalf("post-exit result inspection: %+v", inspectedResult)
+	}
+	exported := call(protocol.Request{Version: protocol.Version, Command: "export-result", Space: "work", ResultID: added.Result.ID})
+	if exported.Error != "" || exported.ResultExport == nil || exported.ResultExport.Result.ID != added.Result.ID || !strings.Contains(exported.ResultExport.Text, "Implemented and verified") {
+		t.Fatalf("post-exit result export: %+v", exported)
+	}
+	board := call(protocol.Request{Version: protocol.Version, Command: "board", Space: "work"})
+	delegated := 0
+	if board.Board != nil {
+		for _, task := range board.Board.Working {
+			if task.Title == "Delegated integration task" {
+				delegated++
+			}
+		}
+	}
+	if board.Error != "" || delegated != 1 {
+		t.Fatalf("retry manufactured duplicate tasks: board=%+v count=%d", board, delegated)
+	}
+	operations := strings.Join(routes.operations, "\n")
+	for _, want := range []string{"select ", "reserve ", "reconcile ", "commit "} {
+		if !strings.Contains(operations, want) {
+			t.Fatalf("shared admission operation %q missing:\n%s", want, operations)
+		}
+	}
+	if !strings.Contains(strings.Join(launcher.args, " "), "sum_knowledge=") {
+		t.Fatalf("worker launch did not carry immutable knowledge provenance: %v", launcher.args)
+	}
+	if len(dir) == 0 {
+		t.Fatal("unreachable")
+	}
+}
+
+func TestDelegationIdentityIgnoresRoutingOnlyRetryChanges(t *testing.T) {
+	base := delegateTaskToolInput{TaskID: 7, Title: "Delegate", Prompt: "do the work", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy-a.json", Coordination: "/tmp/admission-a", Preference: "use-before-reset", Repo: "owner/repo", Operation: "implement", Require: []string{"capability-a"}}
+	changed := base
+	changed.TaskID = 0
+	changed.PolicyPath = "/tmp/policy-b.json"
+	changed.Coordination = "/tmp/admission-b"
+	changed.Preference = "prefer-included"
+	changed.Require = []string{"capability-b"}
+	if delegationTaskRequestID(base) != delegationTaskRequestID(changed) {
+		t.Fatal("routing-only retry changes manufactured a new delegation identity")
+	}
+	changed.Prompt = "different instructions"
+	if delegationTaskRequestID(base) == delegationTaskRequestID(changed) {
+		t.Fatal("different instructions reused the delegation identity")
+	}
+}

@@ -11,8 +11,8 @@ import { Type } from 'typebox';
 export type Invoke = (name: string, callId: string, params: unknown, signal?: AbortSignal) => Promise<string>;
 type PolicyOptions = { profile: string; cwd: string; invoke: Invoke; modelId?: string };
 
-export const allowedTools = ['lookup_memory', 'propose_memory', 'list_routine_connections', 'save_routine_draft', 'preview_routine', 'inspect_routine', 'enable_routine', 'resume_routine', 'pause_routine', 'list_views', 'save_custom_view', 'inspect_view'];
-const systemPrompt = 'Use only the provided application tools. For routines, first inspect the connection catalog, save a draft, and preview its fire times. Never invent connection IDs, account epochs, grants, targets, view columns, or view actions. Routine templates and inputs use {{steps.step-id.text}} placeholders with dot-free step ids. Enable, resume, or pause a routine only when the user explicitly asks.';
+export const allowedTools = ['lookup_memory', 'propose_memory', 'list_routine_connections', 'save_routine_draft', 'preview_routine', 'inspect_routine', 'enable_routine', 'resume_routine', 'pause_routine', 'list_views', 'save_custom_view', 'inspect_view', 'delegate_task'];
+const systemPrompt = 'Use only the provided application tools. For routines, first inspect the connection catalog, save a draft, and preview its fire times. Never invent connection IDs, account epochs, grants, targets, view columns, view actions, policy paths, checkout paths, or admission coordination paths. Delegate work only when the user explicitly asks and provides or confirms the routing policy and checkout context. Routine templates and inputs use {{steps.step-id.text}} placeholders with dot-free step ids. Enable, resume, or pause a routine only when the user explicitly asks.';
 
 const targetScope = Type.Object({
   workspace_id: Type.Optional(Type.String({ maxLength: 256 })),
@@ -63,6 +63,11 @@ const spendPolicy = Type.Object({
   paid_fallback: Type.Literal('denied'),
   max_engine_steps: Type.Optional(Type.Integer({ minimum: 0, maximum: 32 })),
   max_output_bytes: Type.Integer({ minimum: 1, maximum: 256 * 1024 }),
+  admission_role: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  admission_policy_path: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+  admission_coordination: Type.Optional(Type.String({ maxLength: 4096 })),
+  admission_preference: Type.Optional(Type.String({ maxLength: 128 })),
+  admission_require: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { maxItems: 32 })),
 }, { additionalProperties: false });
 const viewSource = Type.Union(['tasks', 'decisions', 'provider_questions', 'results', 'routines'].map((source) => Type.Literal(source)));
 const viewAction = Type.Union(['queue_task', 'park_task', 'resume_task', 'cancel_task', 'attach_worker', 'answer_decision', 'answer_provider_question', 'inspect_result', 'run_routine', 'pause_routine', 'resume_routine'].map((action) => Type.Literal(action)));
@@ -149,6 +154,7 @@ export async function createPolicySession({ profile, cwd, invoke, modelId }: Pol
     { name: 'list_views', label: 'List Views', description: 'List saved result filters and declarative custom views in the current space.', parameters: Type.Object({}, { additionalProperties: false }) },
     { name: 'save_custom_view', label: 'Save Custom View', description: 'Save one bounded declarative custom view at its exact expected revision. The host validates sources, filters, columns, sort keys, limits, and action names.', parameters: Type.Object({ name: Type.String({ minLength: 1, maxLength: 128 }), spec: customViewSpec, expected_revision: Type.Integer({ minimum: 0 }) }, { additionalProperties: false }) },
     { name: 'inspect_view', label: 'Inspect View', description: 'Inspect one saved view declaration, revision, provenance, and allowed actions.', parameters: Type.Object({ name: Type.String({ minLength: 1, maxLength: 128 }) }, { additionalProperties: false }) },
+    { name: 'delegate_task', label: 'Delegate Task', description: 'Create or bind one user-visible task, select a worker through the approved routing policy, reserve shared admission, and launch it with the supplied instructions. Use only after explicit user direction.', parameters: Type.Object({ task_id: Type.Optional(Type.Integer({ minimum: 1 })), title: Type.Optional(Type.String({ maxLength: 512 })), prompt: Type.String({ minLength: 1, maxLength: 64 * 1024 }), role: Type.String({ minLength: 1, maxLength: 128 }), cwd: Type.String({ minLength: 1, maxLength: 4096 }), policy_path: Type.String({ minLength: 1, maxLength: 4096 }), coordination: Type.Optional(Type.String({ maxLength: 4096 })), preference: Type.Optional(Type.String({ maxLength: 128 })), repo: Type.Optional(Type.String({ maxLength: 1024 })), operation: Type.Optional(Type.String({ maxLength: 256 })), require: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { maxItems: 32 })) }, { additionalProperties: false }) },
   ].map((definition) => ({
     ...definition,
     execute: async (callId: string, params: unknown, signal?: AbortSignal) => {

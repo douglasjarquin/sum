@@ -153,7 +153,7 @@ func TestApprovedLostRunKeepsSharedClaimAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestApprovedLostRunKeepsSharedClaimAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err = h.store.StartTask(ctx, "work", other.ID, now)
+	other, err = startStoreTaskForTest(h.store, ctx, "work", other.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}

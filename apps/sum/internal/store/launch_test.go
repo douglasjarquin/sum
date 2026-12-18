@@ -23,7 +23,7 @@ func TestApprovedIntentIsDurableBeforeDispatchAndBlocksReplacement(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestApprovedIntentIsDurableBeforeDispatchAndBlocksReplacement(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacementTask, err = s.StartTask(ctx, "work", replacementTask.ID, now)
+	replacementTask, err = startStoreTaskForTest(s, ctx, "work", replacementTask.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestApprovedFinishedWriterCanBeReplacedWithoutALiveDuplicate(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestUnknownListStateDoesNotFinish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestConflictingRowsAndRejectedReadbackStayUnclaimed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestEveryListPhaseStaysDistinct(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			task, err = s.StartTask(ctx, "work", task.ID, now)
+			task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -379,7 +379,7 @@ func TestLiveMatchStaysUnclaimedUntilQualified(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestRejectedAddressIsNotPromoted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func TestOriginalWorkerNameDistinguishesSeparateStoresAfterReopen(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		task, err = s.StartTask(ctx, "work", task.ID, 1)
+		task, err = startStoreTaskForTest(s, ctx, "work", task.ID, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -550,7 +550,7 @@ func TestRestartTerminalSettlementNeedsQualifiedOriginalIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			task, err = s.StartTask(ctx, "work", task.ID, 1)
+			task, err = startStoreTaskForTest(s, ctx, "work", task.ID, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -600,7 +600,7 @@ func TestApprovedRestartKeepsOneWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -771,7 +771,7 @@ func TestPendingStartedAttemptStaysUnclaimedUntilPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -804,7 +804,7 @@ func TestPendingLiveReadbackStaysPublishable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -924,7 +924,7 @@ func openLaunchTask(t *testing.T) (*Store, WorkTask) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, 1)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

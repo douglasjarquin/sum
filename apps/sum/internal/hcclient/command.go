@@ -22,6 +22,9 @@ func Command(spec store.LaunchSpec, name string, taskID, ordinal int64) ([]strin
 		"--label", "sum_task=" + strconv.FormatInt(taskID, 10),
 		"--label", "sum_attempt=" + strconv.FormatInt(ordinal, 10),
 	}
+	if spec.KnowledgeHandoff != "" {
+		args = append(args, "--label", "sum_knowledge="+spec.KnowledgeHandoff)
+	}
 	switch spec.Parentage {
 	case "no_parent":
 		args = append(args, "--no-parent")

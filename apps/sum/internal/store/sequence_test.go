@@ -42,7 +42,7 @@ func applySequence(t *testing.T, s *Store, events []string) {
 		now++
 		switch event {
 		case "start":
-			task, err = s.StartTask(ctx, "work", task.ID, now)
+			task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 		case "launch", "replace":
 			if task.Lifecycle != "active" {
 				continue
@@ -87,7 +87,7 @@ func applySequence(t *testing.T, s *Store, events []string) {
 			claimed = false
 			task, err = s.InspectTask(ctx, "work", task.ID, now)
 		case "close":
-			task, err = s.CloseTask(ctx, "work", task.ID, now, "accepted", "lead")
+			task, err = closeStoreTaskForTest(s, ctx, "work", task.ID, now, "accepted", "lead")
 		}
 		if err != nil && event != "close" && event != "start" && event != "turn" {
 			t.Fatalf("%v: %v", events, err)

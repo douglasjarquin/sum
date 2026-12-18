@@ -107,7 +107,7 @@ func requireEpochScopedProviderQuestionIndex(t *testing.T, db *sql.DB) {
 func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 11 {
 		t.Fatalf("migrated version=%d err=%v", version, err)
 	}
 	requireTableColumn(t, db, "action_intents", "grant_id")
@@ -211,7 +211,82 @@ func requireReopenClean(t *testing.T, path string) {
 	}
 }
 
-func TestFreshDatabaseMigratesCleanlyToVersionTen(t *testing.T) {
+func TestTaskProvenanceMigrationSeparatesDeliveredAttemptsFromPreparedWorkers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	current, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = current.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`DROP TABLE work_mutation_requests`,
+		`ALTER TABLE attempt_served_sources DROP COLUMN delivery_state`,
+		`ALTER TABLE attempt_served_sources DROP COLUMN delivered_at`,
+		`ALTER TABLE attempt_served_sources DROP COLUMN handoff_ref`,
+		`INSERT INTO spaces(id,name) VALUES(1,'work')`,
+		`INSERT INTO attempt_served_sources(space_id,attempt_id,task_id,work_intent_id,source_type,name,scope,project_root,location,revision,content_hash,content,served_at) VALUES(1,7,0,0,'memory','thread notes','space','','',3,'hash-thread','thread content',1234)`,
+		`INSERT INTO attempt_served_sources(space_id,attempt_id,task_id,work_intent_id,source_type,name,scope,project_root,location,revision,content_hash,content,served_at) VALUES(1,0,42,9,'memory','worker notes','space','','',4,'hash-worker','worker content',5678)`,
+		`PRAGMA user_version=10`,
+	} {
+		if _, err = db.Exec(statement); err != nil {
+			db.Close()
+			t.Fatalf("v10 fixture statement %q: %v", statement, err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	var version int
+	if err = migrated.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 11 {
+		t.Fatalf("migrated version=%d err=%v", version, err)
+	}
+	requireTableColumn(t, migrated.db, "work_mutation_requests", "response_json")
+	type row struct {
+		state       string
+		deliveredAt int64
+		handoffRef  string
+	}
+	values := map[int64]row{}
+	rows, err := migrated.db.Query(`SELECT attempt_id,delivery_state,delivered_at,handoff_ref FROM attempt_served_sources ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var attemptID int64
+		var item row
+		if err = rows.Scan(&attemptID, &item.state, &item.deliveredAt, &item.handoffRef); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		values[attemptID] = item
+	}
+	if err = rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if values[7] != (row{state: "delivered", deliveredAt: 1234, handoffRef: ""}) {
+		t.Fatalf("legacy Thread attempt delivery: %+v", values[7])
+	}
+	if values[0] != (row{state: "available", deliveredAt: 0, handoffRef: ""}) {
+		t.Fatalf("legacy worker preparation was falsely marked delivered: %+v", values[0])
+	}
+	if err = migrated.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireReopenClean(t, path)
+}
+
+func TestFreshDatabaseMigratesCleanlyToVersionEleven(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.sqlite")
 	s, err := Open(path)
 	if err != nil {

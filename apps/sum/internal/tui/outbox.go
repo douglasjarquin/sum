@@ -84,7 +84,7 @@ func clearPending(dir, id string) error {
 	return syncDir(dir)
 }
 
-var outboxEligibleCommands = []string{"send", "save-view", "continue-attempt", "cancel-attempt", "save-skill-source", "propose-memory", "save-project", "edit-memory", "edit-skill", "save-custom-view", "invoke-view-action", "settle-provider-question"}
+var outboxEligibleCommands = []string{"send", "save-view", "continue-attempt", "cancel-attempt", "save-skill-source", "propose-memory", "save-project", "edit-memory", "edit-skill", "save-custom-view", "invoke-view-action", "settle-provider-question", "queue-task", "start-task", "park-task", "resume-task", "close-task", "cancel-task", "record-turn", "add-result"}
 
 func validPendingCommand(command string) bool {
 	for _, eligible := range outboxEligibleCommands {

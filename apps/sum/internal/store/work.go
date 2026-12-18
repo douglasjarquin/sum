@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -150,6 +151,9 @@ type LaunchSpec struct {
 	TemplateVerified       bool
 	VerifiedHarness        string
 	VerifiedCommand        string
+	// KnowledgeHandoff is the immutable digest reference passed across HC for
+	// the worker's exact memory/skill snapshot. It carries no secret content.
+	KnowledgeHandoff string
 }
 
 func (s *Store) CreateTask(ctx context.Context, space, requestID, title, policy string, now int64) (WorkTask, error) {
@@ -198,135 +202,6 @@ func (s *Store) CreateTask(ctx context.Context, space, requestID, title, policy 
 		return task, err
 	}
 	return s.InspectTask(ctx, space, id, now)
-}
-
-func (s *Store) QueueTask(ctx context.Context, space string, id, now int64) (WorkTask, error) {
-	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
-		if task.Lifecycle != "open" || task.StartedAt != 0 {
-			return ErrNotStartable
-		}
-		if task.StartPolicy == "when-ready" {
-			return ErrAlreadyQueued
-		}
-		task.StartPolicy = "when-ready"
-		_, err := tx.ExecContext(ctx, `UPDATE work_tasks SET start_policy='when-ready', revision=revision+1 WHERE id=?`, id)
-		return err
-	})
-}
-
-func (s *Store) StartTask(ctx context.Context, space string, id, now int64) (WorkTask, error) {
-	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
-		if task.Lifecycle == "done" || task.Lifecycle == "dropped" {
-			return ErrNotStartable
-		}
-		blocked, held, err := blocks(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if blocked {
-			return ErrBlocked
-		}
-		if held {
-			return ErrHeld
-		}
-		if task.Lifecycle == "active" && task.BacklogSince == 0 {
-			return ErrNotStartable
-		}
-		if task.Lifecycle == "open" {
-			_, err = tx.ExecContext(ctx, `UPDATE work_tasks SET lifecycle='active', activity='starting', started_at=?, revision=revision+1 WHERE id=?`, now, id)
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE work_tasks SET backlog_since=NULL, activity='starting', revision=revision+1 WHERE id=?`, id)
-		return err
-	})
-}
-
-func (s *Store) ParkTask(ctx context.Context, space string, id, now int64) (WorkTask, error) {
-	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
-		if task.Lifecycle != "active" || task.BacklogSince != 0 {
-			return ErrNotParkable
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE work_tasks SET backlog_since=?, activity='idle', revision=revision+1 WHERE id=?`, now, id)
-		return err
-	})
-}
-
-func (s *Store) ResumeTask(ctx context.Context, space string, id, now int64) (WorkTask, error) {
-	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
-		if task.Lifecycle != "active" || task.BacklogSince == 0 {
-			return ErrNotParked
-		}
-		blocked, held, err := blocks(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if blocked {
-			return ErrBlocked
-		}
-		if held {
-			return ErrHeld
-		}
-		activity := "starting"
-		var claimed int
-		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed)
-		if err != nil {
-			return err
-		}
-		if claimed == 1 {
-			activity = "running"
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE work_tasks SET backlog_since=NULL, activity=?, revision=revision+1 WHERE id=?`, activity, id)
-		return err
-	})
-}
-
-func (s *Store) CloseTask(ctx context.Context, space string, id, now int64, evidence, authority string) (WorkTask, error) {
-	if evidence == "" || authority == "" {
-		return WorkTask{}, ErrCloseEvidence
-	}
-	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
-		if task.Lifecycle == "done" {
-			if task.ClosureEvidence == evidence && task.ClosureAuthority == authority {
-				return nil
-			}
-			return ErrConflict
-		}
-		if task.Lifecycle != "active" && task.Lifecycle != "open" {
-			return ErrNotStartable
-		}
-		if err := refuseOpenReservation(ctx, tx, id); err != nil {
-			return err
-		}
-		var claimed int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed); err != nil {
-			return err
-		}
-		if claimed != 0 {
-			return ErrWriterClaimed
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE work_tasks SET lifecycle='done', activity='', closed_at=?, closure_evidence=?, closure_authority=?, backlog_since=NULL, revision=revision+1 WHERE id=?`, now, evidence, authority, id)
-		return err
-	})
-}
-
-func (s *Store) DropTask(ctx context.Context, space string, id, now int64) (WorkTask, error) {
-	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
-		if task.Lifecycle != "open" && task.Lifecycle != "active" {
-			return ErrNotStartable
-		}
-		if err := refuseOpenReservation(ctx, tx, id); err != nil {
-			return err
-		}
-		var claimed int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1`, id).Scan(&claimed); err != nil {
-			return err
-		}
-		if claimed != 0 {
-			return ErrWriterClaimed
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE work_tasks SET lifecycle='dropped', activity='', closed_at=?, backlog_since=NULL, revision=revision+1 WHERE id=?`, now, id)
-		return err
-	})
 }
 
 func (s *Store) AddDependency(ctx context.Context, space string, id, waitsOn, now int64) (WorkTask, error) {
@@ -433,8 +308,8 @@ func (s *Store) InterruptTask(ctx context.Context, space string, id, now int64) 
 }
 
 func (s *Store) RecordTurn(ctx context.Context, space string, id, intentID, now int64, requestID, kind, content, artifactHost, artifactPath string) (WorkTask, error) {
-	if kind == "" || content == "" {
-		return WorkTask{}, errors.New("turn report requires a kind and content")
+	if kind == "" || content == "" || len(kind) > 128 || len(content) > 1024*1024 {
+		return WorkTask{}, errors.New("turn report requires a bounded kind and content")
 	}
 	if (artifactHost == "") != (artifactPath == "") || len(artifactHost) > 256 || len(artifactPath) > 4096 {
 		return WorkTask{}, errors.New("artifact host and path must be paired and within size limits")
@@ -444,13 +319,17 @@ func (s *Store) RecordTurn(ctx context.Context, space string, id, intentID, now 
 			return ErrNotActive
 		}
 		if requestID != "" {
-			var existing int
-			err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_reports WHERE task_id=? AND request_id=?`, id, requestID).Scan(&existing)
-			if err != nil {
-				return err
-			}
-			if existing != 0 {
+			var existingIntent int64
+			var existingKind, existingContent, existingArtifactHost, existingArtifactPath string
+			err := tx.QueryRowContext(ctx, `SELECT intent_id,kind,content,artifact_host,artifact_path FROM work_reports WHERE task_id=? AND request_id=?`, id, requestID).Scan(&existingIntent, &existingKind, &existingContent, &existingArtifactHost, &existingArtifactPath)
+			if err == nil {
+				if existingIntent != intentID || existingKind != kind || existingContent != content || existingArtifactHost != artifactHost || existingArtifactPath != artifactPath {
+					return ErrConflict
+				}
 				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
 			}
 		}
 		var owner int64
@@ -739,6 +618,13 @@ func (s *Store) RecordLaunch(ctx context.Context, intentID int64, record LaunchR
 	case "started":
 		if record.Address == "" {
 			return errors.New("started launch requires an address")
+		}
+		handoffRef, sourceCount, handoffErr := preparedWorkerServedHandoff(ctx, tx, taskID, intentID)
+		if handoffErr != nil {
+			return handoffErr
+		}
+		if err = markWorkerServedDelivery(ctx, tx, taskID, intentID, handoffRef, sourceCount, time.Now().UnixMilli()); err != nil {
+			return err
 		}
 		var otherClaimed int
 		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_writers WHERE task_id=? AND claimed=1 AND intent_id!=?`, taskID, intentID).Scan(&otherClaimed); err != nil {
@@ -1611,6 +1497,7 @@ type rowTask struct {
 	StartedAt        int64
 	ClosureEvidence  string
 	ClosureAuthority string
+	Revision         int64
 }
 
 func (s *Store) mutate(ctx context.Context, space string, id, now int64, fn func(*sql.Tx, *rowTask) error) (WorkTask, error) {
@@ -1639,7 +1526,7 @@ func lockTask(ctx context.Context, tx *sql.Tx, space string, id int64) (rowTask,
 	var task rowTask
 	var since sql.NullInt64
 	var started sql.NullInt64
-	err := tx.QueryRowContext(ctx, `SELECT lifecycle,start_policy,backlog_since,started_at,closure_evidence,closure_authority FROM work_tasks JOIN spaces ON spaces.id=work_tasks.space_id WHERE work_tasks.id=? AND spaces.name=?`, id, space).Scan(&task.Lifecycle, &task.StartPolicy, &since, &started, &task.ClosureEvidence, &task.ClosureAuthority)
+	err := tx.QueryRowContext(ctx, `SELECT lifecycle,start_policy,backlog_since,started_at,closure_evidence,closure_authority,revision FROM work_tasks JOIN spaces ON spaces.id=work_tasks.space_id WHERE work_tasks.id=? AND spaces.name=?`, id, space).Scan(&task.Lifecycle, &task.StartPolicy, &since, &started, &task.ClosureEvidence, &task.ClosureAuthority, &task.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return task, errors.New("task not found")
 	}

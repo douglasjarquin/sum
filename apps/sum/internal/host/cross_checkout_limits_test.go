@@ -85,7 +85,7 @@ func newCrossCheckoutLimitFixture(t *testing.T, templateCap, repositoryCap, pool
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -62,7 +62,7 @@ func (s *Store) BeginDispatch(ctx context.Context, id int64, backendRef string) 
 			memoryRows.Close()
 			return scanErr
 		}
-		if err = insertServedSource(ctx, tx, spaceID, id, 0, 0, ServedSource{SourceType: "memory", Name: item.Name, Scope: item.Scope, ProjectRoot: item.ProjectRoot, Location: item.Location, Revision: item.Revision, ContentHash: item.ContentHash, Content: item.Content, ServedAt: servedAt}); err != nil {
+		if err = insertServedSource(ctx, tx, spaceID, id, 0, 0, ServedSource{SourceType: "memory", Name: item.Name, Scope: item.Scope, ProjectRoot: item.ProjectRoot, Location: item.Location, Revision: item.Revision, ContentHash: item.ContentHash, Content: item.Content, ServedAt: servedAt, DeliveryState: ServedSourceDelivered, DeliveredAt: servedAt}); err != nil {
 			memoryRows.Close()
 			return err
 		}
@@ -84,15 +84,15 @@ func (s *Store) BeginDispatch(ctx context.Context, id int64, backendRef string) 
 			skillRows.Close()
 			return scanErr
 		}
-		contentHash, hashErr := hashSkillFile(item.Root, item.RelativePath)
-		if hashErr != nil {
+		contentHash, content, readErr := readSkillFileSnapshot(item.Root, item.RelativePath)
+		if readErr != nil {
 			continue
 		}
 		projectRoot := item.Root
 		if item.Scope == "space" {
 			projectRoot = ""
 		}
-		if err = insertServedSource(ctx, tx, spaceID, id, 0, 0, ServedSource{SourceType: "skill", Name: item.Name, Scope: item.Scope, ProjectRoot: projectRoot, Location: filepath.Join(item.Root, item.RelativePath), Revision: item.Revision, ContentHash: contentHash, ServedAt: servedAt}); err != nil {
+		if err = insertServedSource(ctx, tx, spaceID, id, 0, 0, ServedSource{SourceType: "skill", Name: item.Name, Scope: item.Scope, ProjectRoot: projectRoot, Location: filepath.Join(item.Root, item.RelativePath), Revision: item.Revision, ContentHash: contentHash, Content: content, ServedAt: servedAt, DeliveryState: ServedSourceDelivered, DeliveredAt: servedAt}); err != nil {
 			skillRows.Close()
 			return err
 		}

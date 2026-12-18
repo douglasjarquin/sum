@@ -37,7 +37,7 @@ func TestApprovedUnsupportedDatabaseVersionFailsClosedWithoutMutation(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Open(path); err == nil || !strings.Contains(err.Error(), "unsupported database version 99") || !strings.Contains(err.Error(), "supports at most schema version 10") || !strings.Contains(err.Error(), "upgrade sum") {
+	if _, err = Open(path); err == nil || !strings.Contains(err.Error(), "unsupported database version 99") || !strings.Contains(err.Error(), "supports at most schema version 11") || !strings.Contains(err.Error(), "upgrade sum") {
 		t.Fatalf("unsupported open error: %v", err)
 	}
 	after, err := os.ReadFile(path)
@@ -116,20 +116,20 @@ func TestApprovedInspectCountsOnlyOpenAndActiveTasks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.StartTask(ctx, "ops", activeTask.ID, 3); err != nil {
+	if _, err = startStoreTaskForTest(database, ctx, "ops", activeTask.ID, 3); err != nil {
 		t.Fatal(err)
 	}
 	doneTask, err := database.CreateTask(ctx, "ops", "inspect-done", "Done task", "on-request", 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.StartTask(ctx, "ops", doneTask.ID, 5); err != nil {
+	if _, err = startStoreTaskForTest(database, ctx, "ops", doneTask.ID, 5); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.CloseTask(ctx, "ops", doneTask.ID, 6, "test evidence", "test"); err != nil {
+	if _, err = closeStoreTaskForTest(database, ctx, "ops", doneTask.ID, 6, "test evidence", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.DropTask(ctx, "ops", droppedTask.ID, 7); err != nil {
+	if _, err = dropStoreTaskForTest(database, ctx, "ops", droppedTask.ID, 7); err != nil {
 		t.Fatal(err)
 	}
 	if err = database.Close(); err != nil {
@@ -197,5 +197,31 @@ func TestApprovedInspectRejectsForeignSchemaClaimingSupportedVersion(t *testing.
 	info, err := Inspect(context.Background(), path)
 	if err == nil || !strings.Contains(err.Error(), "recognized sum runtime schema") {
 		t.Fatalf("foreign schema inspection: %+v %v", info, err)
+	}
+}
+
+func TestApprovedInspectRejectsSchemaElevenWithCorruptMutationReceiptShape(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	database, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`ALTER TABLE work_mutation_requests DROP COLUMN response_json`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := Inspect(context.Background(), path)
+	if err == nil || !strings.Contains(err.Error(), "work_mutation_requests") || !strings.Contains(err.Error(), "response_json") {
+		t.Fatalf("corrupt v11 mutation receipt shape was accepted: %+v %v", info, err)
 	}
 }

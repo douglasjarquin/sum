@@ -129,7 +129,7 @@ func TestApprovedNativeWorkerServedSourcesAreRecorded(t *testing.T) {
 	}
 	call(protocol.Request{Command: "save-skill-source", Space: "work", RequestID: "skill-native", Name: "review", Root: root, RelativePath: "SKILL.md"})
 	created := call(protocol.Request{Command: "create-task", Space: "work", RequestID: "task-native", Text: "Native worker", Policy: "on-request"})
-	started := call(protocol.Request{Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	launched := call(protocol.Request{Command: "launch-worker", Space: "work", TaskID: started.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
 	if len(launched.Task.Intents) == 0 {
 		t.Fatalf("launched task lacks worker intent: %+v", launched.Task)
@@ -145,7 +145,112 @@ func TestApprovedNativeWorkerServedSourcesAreRecorded(t *testing.T) {
 	if byType["memory"].Revision != 1 || byType["memory"].ContentHash == "" || byType["skill"].Revision != 1 || byType["skill"].ContentHash == "" || byType["skill"].Location != filepath.Join(root, "SKILL.md") {
 		t.Fatalf("native worker served revisions/provenance: %+v", served.ServedSources)
 	}
+	for _, source := range served.ServedSources {
+		if source.DeliveryState != store.ServedSourceDelivered || source.DeliveredAt == 0 || source.HandoffRef == "" || source.Content == "" {
+			t.Fatalf("successful worker launch did not deliver an immutable content snapshot: %+v", source)
+		}
+	}
+	handoffRef := byType["memory"].HandoffRef
+	if byType["skill"].HandoffRef != handoffRef || !strings.Contains(strings.Join(scripted.args, " "), "--label sum_knowledge="+handoffRef) {
+		t.Fatalf("HC launch did not receive the immutable knowledge handoff reference: ref=%s args=%v", handoffRef, scripted.args)
+	}
+	artifactPath := knowledgeHandoffPath(dir, started.Task.ID, launched.Task.Intents[0].ID, handoffRef)
+	artifactBody, err := os.ReadFile(artifactPath)
+	if err != nil {
+		t.Fatalf("immutable knowledge artifact missing: %v", err)
+	}
+	var artifact knowledgeHandoffPayload
+	if err = json.Unmarshal(artifactBody, &artifact); err != nil {
+		t.Fatalf("immutable knowledge artifact is not canonical JSON: %v", err)
+	}
+	if artifact.Schema != "sum-knowledge-handoff-v1" || artifact.TaskID != started.Task.ID || artifact.WorkIntentID != launched.Task.Intents[0].ID || len(artifact.Sources) != 2 {
+		t.Fatalf("immutable knowledge artifact identity mismatch: %+v", artifact)
+	}
+	artifactEntries, err := os.ReadDir(filepath.Dir(artifactPath))
+	if err != nil || len(artifactEntries) != 1 || artifactEntries[0].Name() != filepath.Base(artifactPath) {
+		t.Fatalf("immutable knowledge artifact left temporary sibling files: entries=%v err=%v", artifactEntries, err)
+	}
+	if _, err = h.store.EditMemory(ctx, "work", "memory-native-edit", "notes", "edited after launch", "space", "", 1, "tester", "test", 2000); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "SKILL.md"), []byte("edited after launch"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	afterEdit := call(protocol.Request{Command: "inspect-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: launched.Task.Intents[0].ID})
+	byTypeAfter := map[string]store.ServedSource{}
+	for _, source := range afterEdit.ServedSources {
+		byTypeAfter[source.SourceType] = source
+	}
+	if byTypeAfter["memory"].Content != "native memory" || byTypeAfter["skill"].Content != "native skill" || byTypeAfter["memory"].Revision != 1 || byTypeAfter["skill"].Revision != 1 {
+		t.Fatalf("later memory/skill edits mutated historical served provenance: %+v", afterEdit.ServedSources)
+	}
 
+}
+
+type nonstartKnowledgeLauncher struct{ scriptedLauncher }
+
+func (n *nonstartKnowledgeLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
+	n.args = append([]string(nil), args...)
+	return store.LaunchRecord{Kind: "nonstart"}, nil
+}
+
+func TestWorkerKnowledgeNonstartStaysAvailableAndExplicitRetrievalDelivers(t *testing.T) {
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	launcher := &nonstartKnowledgeLauncher{scriptedLauncher: scriptedLauncher{t: t, dir: dir, listOK: true}}
+	h.SetLauncher(launcher)
+	socket := filepath.Join(dir, "host.sock")
+	ctx := context.Background()
+	root := t.TempDir()
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		response, err := protocol.Call(ctx, socket, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	if response := call(protocol.Request{Command: "edit-memory", Space: "work", RequestID: "memory-nonstart", Name: "notes", Text: "available but not delivered", Scope: "space"}); response.Error != "" {
+		t.Fatal(response.Error)
+	}
+	created := call(protocol.Request{Command: "create-task", Space: "work", RequestID: "task-nonstart", Text: "Knowledge nonstart", Policy: "on-request"})
+	if created.Error != "" || created.Task == nil {
+		t.Fatalf("create: %+v", created)
+	}
+	started := call(protocol.Request{Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "start-nonstart", ExpectedRevision: created.Task.Revision})
+	if started.Error != "" || started.Task == nil {
+		t.Fatalf("start: %+v", started)
+	}
+	_, launchErr := protocol.Call(ctx, socket, protocol.Request{Command: "launch-worker", Space: "work", TaskID: started.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
+	if launchErr == nil || !strings.Contains(launchErr.Error(), "nonstart") {
+		t.Fatalf("nonstart launch: %v", launchErr)
+	}
+	task, err := h.store.InspectTask(ctx, "work", started.Task.ID, 1)
+	if err != nil || len(task.Intents) != 1 {
+		t.Fatalf("nonstart task intents: %+v %v", task, err)
+	}
+	served, err := h.store.ServedSources(ctx, "work", 0, started.Task.ID, task.Intents[0].ID)
+	if err != nil || len(served) != 1 {
+		t.Fatalf("nonstart served rows: %+v %v", served, err)
+	}
+	if served[0].DeliveryState != store.ServedSourceAvailable || served[0].DeliveredAt != 0 || served[0].HandoffRef == "" {
+		t.Fatalf("nonstart claimed delivered knowledge provenance: %+v", served[0])
+	}
+	if !strings.Contains(strings.Join(launcher.args, " "), "--label sum_knowledge="+served[0].HandoffRef) {
+		t.Fatalf("HC spawn attempt did not carry the artifact reference: %v", launcher.args)
+	}
+	retrieved, err := protocol.Call(ctx, socket, protocol.Request{Command: "retrieve-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: task.Intents[0].ID})
+	if err != nil || len(retrieved.ServedSources) != 1 {
+		t.Fatalf("explicit retrieval: %+v %v", retrieved, err)
+	}
+	if retrieved.ServedSources[0].DeliveryState != store.ServedSourceDelivered || retrieved.ServedSources[0].DeliveredAt == 0 || retrieved.ServedSources[0].Content != "available but not delivered" {
+		t.Fatalf("explicit retrieval did not mark the exact immutable snapshot delivered: %+v", retrieved.ServedSources[0])
+	}
+	passive, err := h.store.ServedSources(ctx, "work", 0, started.Task.ID, task.Intents[0].ID)
+	if err != nil || len(passive) != 1 || passive[0].DeliveryState != store.ServedSourceDelivered {
+		t.Fatalf("retrieval delivery was not durable: %+v %v", passive, err)
+	}
 }
 
 func TestApprovedWorkerServedSourceRevisionsAreImmutablePerIntent(t *testing.T) {
@@ -170,14 +275,14 @@ func TestApprovedWorkerServedSourceRevisionsAreImmutablePerIntent(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = h.store.StartTask(ctx, "work", task.ID, 1001); err != nil {
+		if _, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, 1001); err != nil {
 			t.Fatal(err)
 		}
 		intent, err := h.store.BeginLaunch(ctx, "work", task.ID, store.LaunchSpec{Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = h.recordWorkerServedSources(ctx, "work", root, task.ID, intent.ID); err != nil {
+		if _, err = h.prepareWorkerServedSources(ctx, "work", root, task.ID, intent.ID); err != nil {
 			t.Fatal(err)
 		}
 		return task.ID, intent.ID
@@ -239,7 +344,7 @@ func TestApprovedRichResultInspectionAndDeterministicExport(t *testing.T) {
 	if createdTask.Error != "" || createdTask.Task == nil {
 		t.Fatalf("create task: %+v", createdTask)
 	}
-	if _, err := h.store.StartTask(ctx, "work", createdTask.Task.ID, 1000); err != nil {
+	if _, err := startStoreTaskForTest(h.store, ctx, "work", createdTask.Task.ID, 1000); err != nil {
 		t.Fatal(err)
 	}
 	intent, err := h.store.BeginLaunch(ctx, "work", createdTask.Task.ID, store.LaunchSpec{Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
@@ -388,7 +493,7 @@ func TestApprovedCustomViewProtocolEvaluationAndAction(t *testing.T) {
 	if undeclaredErr == nil || !strings.Contains(undeclaredErr.Error(), "does not declare") {
 		t.Fatalf("undeclared action was not rejected: %v", undeclaredErr)
 	}
-	invoked := call(protocol.Request{Command: "invoke-view-action", Space: "work", Name: "on-call", Operation: "queue_task", TaskID: created.Task.ID})
+	invoked := call(protocol.Request{Command: "invoke-view-action", Space: "work", Name: "on-call", Operation: "queue_task", TaskID: created.Task.ID, RequestID: "view-action-queue-1", ExpectedRevision: created.Task.Revision})
 	if invoked.Error != "" || invoked.Task == nil || invoked.Task.ID != created.Task.ID {
 		t.Fatalf("invoke declared action: %+v", invoked)
 	}

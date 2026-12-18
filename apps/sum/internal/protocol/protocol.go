@@ -139,6 +139,7 @@ type Response struct {
 	HostStartedAt    int64                 `json:"host_started_at,omitempty"`
 	EngineConfigured bool                  `json:"engine_configured,omitempty"`
 	Error            string                `json:"error,omitempty"`
+	ErrorKind        string                `json:"error_kind,omitempty"`
 	Receipt          *store.Receipt        `json:"receipt,omitempty"`
 	Snapshot         *store.Snapshot       `json:"snapshot,omitempty"`
 	Decision         *store.Decision       `json:"decision,omitempty"`

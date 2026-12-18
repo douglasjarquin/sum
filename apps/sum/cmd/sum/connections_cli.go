@@ -182,6 +182,10 @@ func readSecretLine(reader io.Reader) (string, error) {
 // resumes after each positional. A `--` terminator ends flag parsing for the
 // remainder exactly as it does in the standard package.
 func parseInterspersed(set *flag.FlagSet, args []string) ([]string, error) {
+	if len(args) != 0 && args[0] == "help" {
+		set.Usage()
+		return nil, flag.ErrHelp
+	}
 	head := args
 	var tail []string
 	for index, arg := range args {
@@ -206,9 +210,64 @@ func parseInterspersed(set *flag.FlagSet, args []string) ([]string, error) {
 	}
 }
 
+var leafCommandUsage = map[string]string{
+	"connections list":               "sum connections list [--json]",
+	"connections inspect":            "sum connections inspect CONNECTION [--json]",
+	"connections add":                "sum connections add --provider PROVIDER --account-id ID --account-label LABEL [flags] [--json]",
+	"connections oauth start":        "sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags] [--json]",
+	"connections oauth complete":     "sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE) [--json]",
+	"connections oauth refresh":      "sum connections oauth refresh CONNECTION [--json]",
+	"connections reconnect":          "sum connections reconnect CONNECTION [flags] [--json]",
+	"connections replace":            "sum connections replace CONNECTION [flags] [--json]",
+	"connections grant add":          "sum connections grant add CONNECTION --action ACTION [scope flags] [--json]",
+	"connections grant list":         "sum connections grant list CONNECTION [--json]",
+	"connections grant revoke":       "sum connections grant revoke GRANT [--json]",
+	"connections pause":              "sum connections pause CONNECTION [--json]",
+	"connections resume":             "sum connections resume CONNECTION [--json]",
+	"connections remove":             "sum connections remove CONNECTION [--json]",
+	"connections questions":          "sum connections questions [CONNECTION] [--json]",
+	"connections answer":             "sum connections answer QUESTION PROVIDER_REQUEST_ID VERSION allow|decline CHOICE [--json]",
+	"connections question-reconcile": "sum connections question-reconcile QUESTION [--json]",
+	"connections reconcile":          "sum connections reconcile ACTION_CALL_ID [--json]",
+	"routines list":                  "sum routines list [--space SPACE] [--json]",
+	"routines create":                "sum routines create [--space SPACE] (--spec-file PATH | --spec-stdin) [--request-id ID] [--json]",
+	"routines inspect":               "sum routines inspect [--space SPACE] ROUTINE [--json]",
+	"routines preview":               "sum routines preview [--space SPACE] ROUTINE [COUNT] [--json]",
+	"routines enable":                "sum routines enable [--space SPACE] ROUTINE REVISION [--json]",
+	"routines run":                   "sum routines run [--space SPACE] ROUTINE [--request-id ID] [--json]",
+	"routines run-inspect":           "sum routines run-inspect [--space SPACE] RUN_ID [--json]",
+	"routines history":               "sum routines history [--space SPACE] ROUTINE [--json]",
+	"routines pause":                 "sum routines pause [--space SPACE] ROUTINE REVISION [--json]",
+	"routines resume":                "sum routines resume [--space SPACE] ROUTINE REVISION [--json]",
+	"routines delete":                "sum routines delete [--space SPACE] ROUTINE REVISION [--json]",
+	"tasks board":                    "sum tasks board [--space SPACE] [--json]",
+	"tasks create":                   "sum tasks create [--space SPACE] --policy on-request|when-ready [--request-id ID] TITLE... [--json]",
+	"tasks inspect":                  "sum tasks inspect [--space SPACE] TASK [--json]",
+	"tasks queue":                    "sum tasks queue [--space SPACE] TASK --expected-revision N [--json]",
+	"tasks start":                    "sum tasks start [--space SPACE] TASK --expected-revision N [--json]",
+	"tasks park":                     "sum tasks park [--space SPACE] TASK --expected-revision N [--json]",
+	"tasks resume":                   "sum tasks resume [--space SPACE] TASK --expected-revision N [--json]",
+	"tasks cancel":                   "sum tasks cancel [--space SPACE] TASK --expected-revision N [--json]",
+	"tasks close":                    "sum tasks close [--space SPACE] TASK AUTHORITY EVIDENCE... --expected-revision N [--json]",
+	"tasks record-turn":              "sum tasks record-turn [--space SPACE] TASK INTENT KIND (--text TEXT | --text-stdin) [--artifact-host HOST --artifact-path PATH] [--request-id ID] [--json]",
+	"tasks link-factory":             "sum tasks link-factory [--space SPACE] TASK OWNER/REPO ISSUE [--json]",
+	"results list":                   "sum results list [--space SPACE] [--json]",
+	"results inspect":                "sum results inspect [--space SPACE] RESULT [--json]",
+	"results export":                 "sum results export [--space SPACE] RESULT [--json]",
+	"results add":                    "sum results add [--space SPACE] (--input-file PATH | --input-stdin) [--request-id ID] [--json]",
+}
+
 func newFlagSet(name string) *flag.FlagSet {
 	set := flag.NewFlagSet(name, flag.ContinueOnError)
 	set.SetOutput(cliStdout)
+	set.Usage = func() {
+		fmt.Fprintf(set.Output(), "Usage of %s:\n", name)
+		if usage := leafCommandUsage[name]; usage != "" {
+			fmt.Fprintf(set.Output(), "  %s\n", usage)
+		}
+		fmt.Fprintln(set.Output(), "flags:")
+		set.PrintDefaults()
+	}
 	return set
 }
 

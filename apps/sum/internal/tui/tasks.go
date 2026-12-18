@@ -8,16 +8,26 @@ import (
 	"strings"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
+func revisionGuardedTaskCommand(command string) bool {
+	switch command {
+	case "queue-task", "start-task", "park-task", "resume-task", "close-task", "cancel-task":
+		return true
+	default:
+		return false
+	}
+}
+
 func taskUsage() string {
-	return "Usage: /board · /task-add TITLE on-request|when-ready · /task-queue ID · /task-start ID · /task-park ID · /task-resume ID · /task-cancel ID · /task-interrupt ID · /task-inspect ID · /task-attach ID · /task-close ID AUTHORITY EVIDENCE · /task-select ID ROLE WORKTREE POLICY [coordination DIR] [pin PIN] [preference NAME] [remainder FILE] [project NAME] [operation NAME] [require CAP] [account REF] · /task-admit ID reserve|release|reconcile WORKTREE [COORDINATION] [EVIDENCE] · /task-launch ID auto HARNESS PARENTAGE [PARENT] CWD · /task-launch ID PROFILE HARNESS PARENTAGE CWD -- ARGV · /task-observe ID · /task-send ID TEXT · /task-read ID · /task-reconcile ID"
+	return "Usage: /board · /task-add TITLE on-request|when-ready · /task-queue ID · /task-start ID · /task-park ID · /task-resume ID · /task-cancel ID · /task-interrupt ID · /task-inspect ID · /task-attach ID · /task-close ID AUTHORITY EVIDENCE · /task-select ID ROLE WORKTREE POLICY [coordination DIR] [pin PIN] [preference NAME] [remainder FILE] [project NAME] [operation NAME] [require CAP] [account REF] · /task-admit ID reserve|release|reconcile WORKTREE [COORDINATION] [EVIDENCE] · /task-launch ID auto HARNESS PARENTAGE [PARENT] CWD · /task-launch ID PROFILE HARNESS PARENTAGE CWD -- ARGV · /task-observe ID · /task-send ID TEXT · /task-read ID · /task-reconcile ID · /task-record-turn ID INTENT KIND [artifact HOST PATH] TEXT · /task-link-factory ID OWNER/REPO ISSUE · /result-add TASK INTENT KIND [artifact HOST PATH] TEXT"
 }
 
 func taskRequest(space, text, requestID string) (protocol.Request, bool) {
 	text = strings.TrimSpace(text)
 	parts := strings.Fields(text)
-	if len(parts) == 0 || (parts[0] != "/board" && !strings.HasPrefix(parts[0], "/task-")) {
+	if len(parts) == 0 || (parts[0] != "/board" && parts[0] != "/result-add" && !strings.HasPrefix(parts[0], "/task-")) {
 		return protocol.Request{}, false
 	}
 	req := protocol.Request{Space: space, RequestID: requestID}
@@ -97,6 +107,64 @@ func taskRequest(space, text, requestID string) (protocol.Request, bool) {
 		req.ParentAddress = parent
 		req.Cwd = cwd
 		req.Argv = argv
+	case "/task-record-turn":
+		if len(parts) < 5 {
+			return protocol.Request{}, false
+		}
+		taskID, taskErr := strconv.ParseInt(parts[1], 10, 64)
+		intentID, intentErr := strconv.ParseInt(parts[2], 10, 64)
+		if taskErr != nil || intentErr != nil || taskID <= 0 || intentID <= 0 {
+			return protocol.Request{}, false
+		}
+		req.Command = "record-turn"
+		req.TaskID = taskID
+		req.AttemptID = intentID
+		req.Kind = parts[3]
+		textParts := parts[4:]
+		if len(textParts) >= 4 && textParts[0] == "artifact" {
+			req.ArtifactHost = textParts[1]
+			req.ArtifactPath = textParts[2]
+			textParts = textParts[3:]
+		}
+		req.Text = strings.Join(textParts, " ")
+		if req.Text == "" {
+			return protocol.Request{}, false
+		}
+	case "/task-link-factory":
+		if len(parts) != 4 {
+			return protocol.Request{}, false
+		}
+		id, err := strconv.ParseInt(parts[1], 10, 64)
+		issue, issueErr := strconv.ParseInt(parts[3], 10, 64)
+		if err != nil || issueErr != nil || id <= 0 || issue <= 0 || !strings.Contains(parts[2], "/") {
+			return protocol.Request{}, false
+		}
+		req.Command = "link-factory"
+		req.TaskID = id
+		req.Repo = parts[2]
+		req.Issue = issue
+	case "/result-add":
+		if len(parts) < 5 {
+			return protocol.Request{}, false
+		}
+		taskID, taskErr := strconv.ParseInt(parts[1], 10, 64)
+		intentID, intentErr := strconv.ParseInt(parts[2], 10, 64)
+		if taskErr != nil || intentErr != nil || taskID <= 0 || intentID <= 0 {
+			return protocol.Request{}, false
+		}
+		input := store.ResultInput{Kind: parts[3], Origin: "tui", TaskID: taskID, WorkIntentID: intentID, Checks: []store.ResultCheck{}, SourceRefs: []store.SourceRef{}}
+		textParts := parts[4:]
+		if len(textParts) >= 4 && textParts[0] == "artifact" {
+			input.ArtifactHost = textParts[1]
+			input.ArtifactPath = textParts[2]
+			textParts = textParts[3:]
+		}
+		input.Content = strings.Join(textParts, " ")
+		if input.Content == "" {
+			return protocol.Request{}, false
+		}
+		req.Command = "add-result"
+		req.ResultInput = &input
 	case "/task-close":
 		if len(parts) < 4 {
 			return protocol.Request{}, false
@@ -291,7 +359,7 @@ func admitEvidence(value string) bool {
 
 func clearsBusy(command string) bool {
 	switch command {
-	case "list-memory-sources", "inspect-memory", "edit-memory", "list-skill-sources", "edit-skill", "inspect-served-sources", "list-results", "inspect-result", "export-result", "list-views", "inspect-view", "save-custom-view", "evaluate-view", "query-view", "invoke-view-action", "board", "create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "inspect-task", "cancel-task", "interrupt-worker", "attach-worker", "launch-worker", "observe-worker", "send-worker", "read-worker", "reconcile-worker", "select-worker", "admit-worker", "judge-advice", "list-connections", "inspect-connection", "connection-health", "pause-connection", "resume-connection", "list-connection-grants", "list-provider-questions", "inspect-provider-question", "settle-provider-question", "reconcile-action", "routine-create", "routine-revise", "routine-preview", "routine-enable", "routine-list", "routine-inspect", "routine-history", "routine-run-inspect", "routine-run", "routine-run-cancel", "routine-pause", "routine-resume", "routine-pause-all", "routine-delete":
+	case "list-memory-sources", "inspect-memory", "edit-memory", "list-skill-sources", "edit-skill", "inspect-served-sources", "list-results", "inspect-result", "export-result", "list-views", "inspect-view", "save-custom-view", "evaluate-view", "query-view", "invoke-view-action", "board", "create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "inspect-task", "cancel-task", "interrupt-worker", "attach-worker", "launch-worker", "observe-worker", "send-worker", "read-worker", "reconcile-worker", "select-worker", "admit-worker", "judge-advice", "record-turn", "link-factory", "add-result", "list-connections", "inspect-connection", "connection-health", "pause-connection", "resume-connection", "list-connection-grants", "list-provider-questions", "inspect-provider-question", "settle-provider-question", "reconcile-action", "routine-create", "routine-revise", "routine-preview", "routine-enable", "routine-list", "routine-inspect", "routine-history", "routine-run-inspect", "routine-run", "routine-run-cancel", "routine-pause", "routine-resume", "routine-pause-all", "routine-delete":
 		return true
 	default:
 		return false

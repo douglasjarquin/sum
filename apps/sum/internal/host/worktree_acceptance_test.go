@@ -64,7 +64,7 @@ func startWorktreeAcceptanceTask(t *testing.T, h *Host, title string) store.Work
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestApprovedLinkedWorktreeWorkerServesProjectSources(t *testing.T) {
 	call(protocol.Request{Command: "save-skill-source", Space: "work", RequestID: "skill-space-linked", Name: "shared", Root: repo, RelativePath: "SPACE.md", Scope: "space"})
 	call(protocol.Request{Command: "save-skill-source", Space: "work", RequestID: "skill-project-linked", Name: "project", Root: repo, RelativePath: "PROJECT.md", Scope: "project"})
 	created := call(protocol.Request{Command: "create-task", Space: "work", RequestID: "task-linked", Text: "Linked worktree", Policy: "on-request"})
-	started := call(protocol.Request{Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	launched := call(protocol.Request{Command: "launch-worker", Space: "work", TaskID: started.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: linked})
 	if len(launched.Task.Intents) == 0 {
 		t.Fatalf("launched task lacks worker intent: %+v", launched.Task)

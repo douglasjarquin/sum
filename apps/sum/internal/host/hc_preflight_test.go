@@ -52,7 +52,7 @@ func TestApprovedCanceledHelloDoesNotDispatchOrCreateIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(context.Background(), "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, context.Background(), "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,9 +19,33 @@ type SynthesisRequest struct {
 	StepIndex      int64
 	RoutineID      string
 	Space          string
+	TaskID         int64
 	StepID         string
 	Prompt         string
 	MaxOutputBytes int64
+	Checkout       string
+	Project        string
+	SpendPolicy    store.RoutineSpendPolicy
+}
+
+// AdmissionWaitError tells the runner that synthesis never reached the
+// inference backend because shared admission or qualified quota was
+// unavailable. The runner persists the class and bounded retry deadline rather
+// than bypassing admission or terminally failing a merely busy host.
+type AdmissionWaitError struct {
+	Class        string
+	RetryAfterMS int64
+	Reason       string
+}
+
+func (e *AdmissionWaitError) Error() string {
+	if e == nil {
+		return "routine synthesis admission is unavailable"
+	}
+	if e.Reason == "" {
+		return "routine synthesis admission is unavailable"
+	}
+	return e.Reason
 }
 
 type Synthesizer interface {
@@ -408,7 +432,7 @@ func (s *Service) resumeRecoveredStep(ctx context.Context, detail store.RoutineR
 func (s *Service) resumeTypedRecovery(ctx context.Context, detail store.RoutineRunDetail) (bool, error) {
 	nowMS := s.now().UnixMilli()
 	switch detail.Run.RecoveryClass {
-	case store.RoutineRecoveryTransport, store.RoutineRecoveryRateLimit, store.RoutineRecoveryQuotaWait:
+	case store.RoutineRecoveryTransport, store.RoutineRecoveryRateLimit, store.RoutineRecoveryQuotaWait, store.RoutineRecoveryAdmissionWait:
 		if detail.Run.RetryAfterAt == 0 || detail.Run.RetryAfterAt > nowMS {
 			return false, nil
 		}
@@ -500,8 +524,12 @@ func (s *Service) executeStep(ctx context.Context, detail store.RoutineRunDetail
 		if err != nil {
 			return stepWaiting, err
 		}
-		text, err := s.synthesizer.Synthesize(ctx, SynthesisRequest{RunID: detail.Run.RunID, StepIndex: stepIndex, RoutineID: detail.Run.RoutineID, Space: detail.Routine.Space, StepID: spec.StepID, Prompt: prompt, MaxOutputBytes: detail.Revision.SpendPolicy.MaxOutputBytes})
+		text, err := s.synthesizer.Synthesize(ctx, SynthesisRequest{RunID: detail.Run.RunID, StepIndex: stepIndex, RoutineID: detail.Run.RoutineID, Space: detail.Routine.Space, TaskID: detail.Run.TaskID, StepID: spec.StepID, Prompt: prompt, MaxOutputBytes: detail.Revision.SpendPolicy.MaxOutputBytes, Checkout: detail.Revision.Cwd, Project: detail.Revision.SourceProject, SpendPolicy: detail.Revision.SpendPolicy})
 		if err != nil {
+			var wait *AdmissionWaitError
+			if errors.As(err, &wait) && (wait.Class == store.RoutineRecoveryQuotaWait || wait.Class == store.RoutineRecoveryAdmissionWait) {
+				return s.enterStepRecovery(ctx, detail, stepIndex, wait.Class, wait.RetryAfterMS, err)
+			}
 			return stepWaiting, err
 		}
 		if strings.TrimSpace(text) == "" {
@@ -684,7 +712,7 @@ func (s *Service) enterStepRecovery(ctx context.Context, detail store.RoutineRun
 	}
 	var retryAfterAt int64
 	switch class {
-	case store.RoutineRecoveryRateLimit, store.RoutineRecoveryQuotaWait:
+	case store.RoutineRecoveryRateLimit, store.RoutineRecoveryQuotaWait, store.RoutineRecoveryAdmissionWait:
 		wait := retryAfterMS
 		if wait < stepRateLimitMinWaitMS {
 			wait = stepRateLimitMinWaitMS

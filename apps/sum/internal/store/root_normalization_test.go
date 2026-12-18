@@ -52,7 +52,7 @@ func TestUnresolvedWriterMatchesSymlinkedCheckout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			task, err = s.StartTask(ctx, "work", task.ID, 1700000000000)
+			task, err = startStoreTaskForTest(s, ctx, "work", task.ID, 1700000000000)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,7 +88,7 @@ func TestCheckoutComparisonsResolveSymlinks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			task, err = s.StartTask(ctx, "work", task.ID, 1700000000000)
+			task, err = startStoreTaskForTest(s, ctx, "work", task.ID, 1700000000000)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -258,7 +258,7 @@ func TestUnresolvedWriterMatchesMissingChildBelowSymlinkedCheckout(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, 1700000000000)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, 1700000000000)
 	if err != nil {
 		t.Fatal(err)
 	}

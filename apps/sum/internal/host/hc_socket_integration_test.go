@@ -405,7 +405,7 @@ func TestApprovedSocketLaunchPublishesThroughRealGovernedReservation(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +461,8 @@ func TestApprovedSocketLaunchPublishesThroughRealGovernedReservation(t *testing.
 		t.Fatalf("remote route reached terminal.run: %+v", params)
 	}
 	labels, _ := params["labels"].(map[string]any)
-	if labels["sum_task"] != "1" || labels["sum_attempt"] != "1" {
+	knowledge, knowledgeOK := labels["sum_knowledge"].(string)
+	if labels["sum_task"] != "1" || labels["sum_attempt"] != "1" || !knowledgeOK || len(knowledge) != 64 {
 		t.Fatalf("terminal.run labels: %+v", labels)
 	}
 	argv, _ := params["argv"].([]any)
@@ -496,7 +497,7 @@ func TestApprovedSocketLaunchPublishesThroughRealGovernedReservation(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err = h.store.StartTask(ctx, "work", second.ID, now)
+	second, err = startStoreTaskForTest(h.store, ctx, "work", second.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}

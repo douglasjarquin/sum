@@ -78,7 +78,7 @@ type hostRoutineSynthesizer struct {
 	host *Host
 }
 
-func (s hostRoutineSynthesizer) Synthesize(ctx context.Context, request routineexec.SynthesisRequest) (string, error) {
+func (s hostRoutineSynthesizer) Synthesize(ctx context.Context, request routineexec.SynthesisRequest) (text string, err error) {
 	if s.host == nil {
 		return "", errors.New("routine synthesis requires a configured qualified engine")
 	}
@@ -93,16 +93,35 @@ func (s hostRoutineSynthesizer) Synthesize(ctx context.Context, request routinee
 	if attemptID < routineAttemptBase {
 		return "", errors.New("routine synthesis attempt identity overflow")
 	}
-	var text strings.Builder
-	outcome, err := backend.Dispatch(ctx, engine.Attempt{ID: attemptID, Space: request.Space, Message: request.Prompt, History: []engine.Message{}}, func(event engine.Event) (string, error) {
+	if err = validateRoutineSynthesisAdmissionRequest(request); err != nil {
+		return "", err
+	}
+	admissionRequest, err := s.acquireRoutineSynthesisAdmission(ctx, request)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		// The inference context may already be canceled. Release through a fresh
+		// bounded context so completion, backend errors, cancellation, and panic
+		// unwinding all attempt exactly the same durable admission cleanup.
+		if releaseErr := s.releaseRoutineSynthesisAdmission(ctx, admissionRequest); releaseErr != nil {
+			if err == nil {
+				err = releaseErr
+			} else {
+				err = errors.Join(err, releaseErr)
+			}
+		}
+	}()
+	var output strings.Builder
+	outcome, dispatchErr := backend.Dispatch(ctx, engine.Attempt{ID: attemptID, Space: request.Space, Message: request.Prompt, History: []engine.Message{}}, func(event engine.Event) (string, error) {
 		switch event.Kind {
 		case "session":
 			return "", nil
 		case "delta":
-			if int64(text.Len()+len(event.Text)) > request.MaxOutputBytes {
+			if int64(output.Len()+len(event.Text)) > request.MaxOutputBytes {
 				return "", errors.New("routine engine synthesis exceeds the spend policy output bound")
 			}
-			text.WriteString(event.Text)
+			output.WriteString(event.Text)
 			return "", nil
 		case "tool_call":
 			return "", errors.New("routine synthesis does not permit engine tools")
@@ -110,13 +129,13 @@ func (s hostRoutineSynthesizer) Synthesize(ctx context.Context, request routinee
 			return "", errors.New("unsupported routine synthesis engine event")
 		}
 	})
-	if err != nil {
-		return "", err
+	if dispatchErr != nil {
+		return "", dispatchErr
 	}
 	if outcome.Status != "completed" {
 		return "", fmt.Errorf("routine synthesis engine ended with status %s", outcome.Status)
 	}
-	return text.String(), nil
+	return output.String(), nil
 }
 
 func (h *Host) configureRoutineService() {

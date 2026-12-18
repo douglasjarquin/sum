@@ -213,6 +213,43 @@ func TestApprovedLookupMemoryServesProjectSnapshotImmutable(t *testing.T) {
 	}
 }
 
+func TestApprovedThreadKnowledgeSnapshotIsDeliveredWithImmutableSkillContent(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	root := t.TempDir()
+	if err = os.WriteFile(filepath.Join(root, "SKILL.md"), []byte("original skill\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.SaveProject(ctx, "work", "project-skill", "repo", root, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.SaveSkillSource(ctx, "work", "skill-snapshot", "review", root, "SKILL.md", 0); err != nil {
+		t.Fatal(err)
+	}
+	sent, err := s.Send(ctx, "work", "send-skill-snapshot", "inspect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.BeginDispatch(ctx, sent.AttemptID, "backend-skill-snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "SKILL.md"), []byte("edited after dispatch\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	served, err := s.ServedSources(ctx, "work", sent.AttemptID, 0, 0)
+	if err != nil || len(served) != 1 {
+		t.Fatalf("thread served skill rows: %+v %v", served, err)
+	}
+	row := served[0]
+	if row.SourceType != "skill" || row.Content != "original skill\n" || row.DeliveryState != ServedSourceDelivered || row.DeliveredAt == 0 || row.ContentHash == "" {
+		t.Fatalf("thread dispatch did not preserve an immutable delivered skill snapshot: %+v", row)
+	}
+}
+
 func TestApprovedLookupMemoryScopedSelectionIsDeterministic(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
