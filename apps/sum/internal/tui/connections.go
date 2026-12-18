@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"encoding/json/v2"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -83,15 +85,60 @@ func upsertProviderQuestion(questions []store.ProviderQuestion, question store.P
 }
 
 func connectionUsage() string {
-	return "/connections · /connection-pause CONNECTION · /connection-resume CONNECTION · /questions [CONNECTION] · /question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE · /action-reconcile ACTION_CALL"
+	return "/connections · /connection-add JSON · /connection-oauth-start CONNECTION JSON · /connection-oauth-complete CONNECTION ATTEMPT REDIRECT_URL · /connection-oauth-refresh CONNECTION · /connection-reconnect CONNECTION · /connection-replace CONNECTION JSON · /connection-remove CONNECTION · /connection-grant CONNECTION JSON · /connection-grants CONNECTION · /connection-grant-revoke GRANT · /connection-pause CONNECTION · /connection-resume CONNECTION · /questions [CONNECTION] · /question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE · /question-reconcile QUESTION · /action-reconcile ACTION_CALL"
 }
 
-func connectionRequest(text, requestID string) (protocol.Request, bool) {
+func connectionSpecFor(connections []store.Connection, connectionID string) (store.ConnectionSpec, bool) {
+	for _, connection := range connections {
+		if connection.ConnectionID == connectionID {
+			return store.ConnectionSpec{Provider: connection.Provider, AccountID: connection.AccountID, AccountLabel: connection.AccountLabel, WorkspaceID: connection.WorkspaceID, WorkspaceLabel: connection.WorkspaceLabel, ServerURL: connection.ServerURL, SupportedActions: append([]string{}, connection.SupportedActions...), EventCapabilities: append([]string{}, connection.EventCapabilities...)}, true
+		}
+	}
+	return store.ConnectionSpec{}, false
+}
+
+func connectionEpochFor(connections []store.Connection, connectionID string) string {
+	for _, connection := range connections {
+		if connection.ConnectionID == connectionID {
+			return connection.AccountEpoch
+		}
+	}
+	return ""
+}
+
+// parseOAuthRedirectURL extracts exactly one authorization code and one state
+// from the redirect URL the operator copies out of the browser. The code and
+// state only ever travel inside the protocol request to the local host; they
+// are never written into Thread text, model prompts, or the persisted outbox.
+func parseOAuthRedirectURL(text string) (string, string, bool) {
+	parsed, err := url.Parse(strings.TrimSpace(text))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", "", false
+	}
+	query := parsed.Query()
+	codes := query["code"]
+	states := query["state"]
+	if len(codes) != 1 || len(states) != 1 || codes[0] == "" || states[0] == "" {
+		return "", "", false
+	}
+	return codes[0], states[0], true
+}
+
+func connectionRequest(text, requestID string, connections ...[]store.Connection) (protocol.Request, bool) {
 	parts, quoted := splitQuoted(strings.TrimSpace(text))
 	if !quoted || len(parts) == 0 {
 		return protocol.Request{}, false
 	}
+	var projected []store.Connection
+	if len(connections) == 1 {
+		projected = connections[0]
+	}
 	req := protocol.Request{RequestID: requestID}
+	// JSON-bearing onboarding and lifecycle commands are parsed before the
+	// tokenized forms because their payloads can contain spaces.
+	if handled, parsed, ok := connectionJSONCommand(parts[0], text, projected, requestID); handled {
+		return parsed, ok
+	}
 	switch parts[0] {
 	case "/connections":
 		if len(parts) != 1 {
@@ -137,8 +184,178 @@ func connectionRequest(text, requestID string) (protocol.Request, bool) {
 		req.QuestionOperation = parts[4]
 		req.Choice = parts[5]
 		req.SettledBy = "tui"
+	case "/question-reconcile":
+		if len(parts) != 2 {
+			return req, false
+		}
+		req.Command = "reconcile-provider-question"
+		req.QuestionID = parts[1]
+	case "/connection-oauth-complete":
+		if len(parts) != 4 {
+			return req, false
+		}
+		code, state, valid := parseOAuthRedirectURL(parts[3])
+		if !valid {
+			return req, false
+		}
+		req.Command = "complete-connection-auth"
+		req.ConnectionID = parts[1]
+		req.OAuthAttemptID = parts[2]
+		req.OAuthCode = code
+		req.OAuthState = state
+	case "/connection-oauth-refresh":
+		if len(parts) != 2 {
+			return req, false
+		}
+		req.Command = "refresh-connection-auth"
+		req.ConnectionID = parts[1]
+	case "/connection-reconnect":
+		if len(parts) != 2 {
+			return req, false
+		}
+		spec, found := connectionSpecFor(projected, parts[1])
+		if !found {
+			return req, false
+		}
+		req.Command = "reconnect-connection"
+		req.ConnectionID = parts[1]
+		req.ConnectionSpec = &spec
+	case "/connection-remove":
+		if len(parts) != 2 {
+			return req, false
+		}
+		req.Command = "remove-connection"
+		req.ConnectionID = parts[1]
+	case "/connection-grants":
+		if len(parts) != 2 {
+			return req, false
+		}
+		req.Command = "list-connection-grants"
+		req.ConnectionID = parts[1]
+	case "/connection-grant-revoke":
+		if len(parts) != 2 {
+			return req, false
+		}
+		req.Command = "revoke-connection-grant"
+		req.GrantID = parts[1]
 	default:
 		return req, false
 	}
 	return req, req.Command != ""
+}
+
+// connectionJSONCommand parses the onboarding and lifecycle slash commands
+// whose structured payloads cannot be tokenized. handled reports whether the
+// command name belongs to the JSON family at all, so malformed input fails
+// parsing instead of falling through to unrelated forms.
+func connectionJSONCommand(command, text string, projected []store.Connection, requestID string) (handled bool, parsed protocol.Request, ok bool) {
+	req := protocol.Request{RequestID: requestID}
+	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), command))
+	switch command {
+	case "/connection-add":
+		var spec store.ConnectionSpec
+		if err := json.Unmarshal([]byte(body), &spec, json.RejectUnknownMembers(true)); err != nil {
+			return true, req, false
+		}
+		req.Command = "register-connection"
+		req.ConnectionSpec = &spec
+		return true, req, true
+	case "/connection-replace":
+		fields := strings.Fields(strings.TrimSpace(text))
+		if len(fields) < 3 {
+			return true, req, false
+		}
+		jsonBody := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), command+" "+fields[1]))
+		var spec store.ConnectionSpec
+		if err := json.Unmarshal([]byte(jsonBody), &spec, json.RejectUnknownMembers(true)); err != nil {
+			return true, req, false
+		}
+		req.Command = "replace-connection-account"
+		req.ConnectionID = fields[1]
+		req.ConnectionSpec = &spec
+		return true, req, true
+	case "/connection-oauth-start":
+		fields := strings.Fields(strings.TrimSpace(text))
+		if len(fields) < 3 {
+			return true, req, false
+		}
+		jsonBody := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), command+" "+fields[1]))
+		var input struct {
+			ClientID         string   `json:"client_id"`
+			AuthEndpoint     string   `json:"auth_endpoint"`
+			TokenEndpoint    string   `json:"token_endpoint"`
+			IdentityEndpoint string   `json:"identity_endpoint"`
+			RedirectURI      string   `json:"redirect_uri"`
+			Scopes           []string `json:"scopes"`
+			Mode             string   `json:"mode"`
+			ClientSecret     string   `json:"client_secret"`
+			RelaySecret      string   `json:"relay_secret"`
+		}
+		if err := json.Unmarshal([]byte(jsonBody), &input, json.RejectUnknownMembers(true)); err != nil {
+			return true, req, false
+		}
+		if input.ClientID == "" || input.AuthEndpoint == "" || input.TokenEndpoint == "" || input.RedirectURI == "" {
+			return true, req, false
+		}
+		mode := input.Mode
+		if mode == "" {
+			mode = "loopback"
+		}
+		if mode != "loopback" && mode != "relay" {
+			return true, req, false
+		}
+		epoch := connectionEpochFor(projected, fields[1])
+		if epoch == "" {
+			return true, req, false
+		}
+		provider := ""
+		for _, connection := range projected {
+			if connection.ConnectionID == fields[1] {
+				provider = connection.Provider
+			}
+		}
+		scopes := input.Scopes
+		if scopes == nil {
+			scopes = []string{}
+		}
+		config := store.OAuthConfig{ConnectionID: fields[1], AccountEpoch: epoch, Provider: provider, ClientID: input.ClientID, AuthEndpoint: input.AuthEndpoint, TokenEndpoint: input.TokenEndpoint, IdentityEndpoint: input.IdentityEndpoint, RedirectURI: input.RedirectURI, Scopes: scopes, Mode: mode}
+		req.Command = "start-connection-auth"
+		req.OAuthConfig = &config
+		// Secrets travel only inside the one-shot protocol request. The
+		// command is not outbox-eligible, so they never reach the disk.
+		req.ClientSecret = input.ClientSecret
+		req.RelaySecret = input.RelaySecret
+		return true, req, true
+	case "/connection-grant":
+		fields := strings.Fields(strings.TrimSpace(text))
+		if len(fields) < 3 {
+			return true, req, false
+		}
+		jsonBody := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), command+" "+fields[1]))
+		var input struct {
+			ActionID    string            `json:"action_id"`
+			TargetScope store.TargetScope `json:"target_scope"`
+			GrantKind   string            `json:"grant_kind"`
+			ExpiresAt   int64             `json:"expires_at"`
+		}
+		if err := json.Unmarshal([]byte(jsonBody), &input, json.RejectUnknownMembers(true)); err != nil {
+			return true, req, false
+		}
+		if input.ActionID == "" {
+			return true, req, false
+		}
+		epoch := connectionEpochFor(projected, fields[1])
+		if epoch == "" {
+			return true, req, false
+		}
+		kind := input.GrantKind
+		if kind == "" {
+			kind = "standing"
+		}
+		spec := store.GrantSpec{ConnectionID: fields[1], AccountEpoch: epoch, ActionID: input.ActionID, TargetScope: input.TargetScope, GrantKind: kind, GrantedBy: "tui", OriginatingAuthority: "tui", ExpiresAt: input.ExpiresAt}
+		req.Command = "grant-connection"
+		req.GrantSpec = &spec
+		return true, req, true
+	}
+	return false, req, false
 }

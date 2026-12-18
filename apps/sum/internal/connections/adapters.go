@@ -28,6 +28,13 @@ func (a *httpAdapter) Mutating(actionID string) bool {
 }
 
 func (a *httpAdapter) ValidateInput(actionID string, input jsontext.Value) (jsontext.Value, store.TargetScope, error) {
+	return validateTypedActionInput(a.provider, actionID, input)
+}
+
+// validateTypedActionInput is the shared typed-input schema validation for
+// every provider transport. The canonical form and extracted target scope are
+// identical whether the wire transport is REST-style or hosted MCP.
+func validateTypedActionInput(provider, actionID string, input jsontext.Value) (jsontext.Value, store.TargetScope, error) {
 	var fields map[string]fieldSpec
 	var target store.TargetScope
 	switch actionID {
@@ -74,7 +81,7 @@ func (a *httpAdapter) ValidateInput(actionID string, input jsontext.Value) (json
 			}
 		}
 	}
-	switch a.provider {
+	switch provider {
 	case "notion":
 		target.WorkspaceID = stringField(object, "workspace_id")
 		target.PageID = stringField(object, "page_id")
@@ -94,17 +101,24 @@ func (a *httpAdapter) ValidateInput(actionID string, input jsontext.Value) (json
 		target.Owner = stringField(object, "owner")
 		target.Repo = stringField(object, "repo")
 	}
-	if err = store.ValidateTargetScope(a.provider, target); err != nil {
+	if err = store.ValidateTargetScope(provider, target); err != nil {
 		return nil, target, err
 	}
 	return canonical, target, nil
 }
 
 func (a *httpAdapter) EnforceScope(actionID string, grantScope, requestScope store.TargetScope) error {
-	if a.provider == "notion" && store.ScopeEmpty(grantScope) {
+	return enforceTypedScope(a.provider, grantScope, requestScope)
+}
+
+// enforceTypedScope applies the concrete destination grant boundary. Notion
+// writes must never rely on an unscoped grant because a workspace-wide write
+// cannot be verified against one concrete destination.
+func enforceTypedScope(provider string, grantScope, requestScope store.TargetScope) error {
+	if provider == "notion" && store.ScopeEmpty(grantScope) {
 		return errors.New("notion destination restriction is unsupported for an unscoped action grant")
 	}
-	if !store.TargetScopeCovers(a.provider, grantScope, requestScope) {
+	if !store.TargetScopeCovers(provider, grantScope, requestScope) {
 		return errors.New("action target is outside the granted concrete destination scope")
 	}
 	return nil
@@ -136,20 +150,6 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	query := url.Values{}
 	mutating := a.Mutating(request.ActionID)
 	switch request.ActionID {
-	case "notion.search":
-		method = http.MethodPost
-		path = "/v1/search"
-		payload = copyPayload(input, "workspace_id")
-	case "notion.read_page":
-		path = "/v1/pages/" + url.PathEscape(stringField(input, "page_id"))
-	case "notion.update_page":
-		method = http.MethodPatch
-		path = "/v1/pages/" + url.PathEscape(stringField(input, "page_id"))
-		payload = mutationPayload(input, request.ActionID, request.IntentID)
-	case "notion.append_brief":
-		method = http.MethodPatch
-		path = "/v1/blocks/" + url.PathEscape(stringField(input, "page_id")) + "/children"
-		payload = mutationPayload(input, request.ActionID, request.IntentID)
 	case "google.drive.search":
 		path = "/drive/v3/files"
 		query.Set("q", stringField(input, "query"))
@@ -202,73 +202,40 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	if err != nil {
 		return nil, &ActionError{Kind: "failed", Message: err.Error()}
 	}
-	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, providerHeaders(a.provider), request.Now)
+	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, settlementHeaders(request.Settlement), request.Now)
 }
 
-func providerHeaders(provider string) map[string]string {
-	if provider == "notion" {
-		return map[string]string{"Notion-Version": "2022-06-28"}
+// settlementHeaders carries the verified remote settlement proof as request
+// metadata so it is never confused with typed action input.
+func settlementHeaders(proof *SettlementProof) map[string]string {
+	if proof == nil {
+		return nil
 	}
-	return nil
+	body, err := json.Marshal(proof)
+	if err != nil {
+		return nil
+	}
+	return map[string]string{"X-Sum-Settlement-Proof": string(body)}
 }
 
-func notionText(content string) []any {
-	return []any{map[string]any{"type": "text", "text": map[string]any{"content": content}}}
-}
-
-func mutationPayload(input map[string]any, actionID, intentID string) jsontext.Value {
-	content, _ := input["content"].(string)
+func markerContent(content, intentID string) string {
 	marker := "sum-action:" + intentID
 	if !strings.Contains(content, marker) {
 		content += "\n<!-- " + marker + " -->"
 	}
-	var body map[string]any
-	if actionID == "notion.append_brief" {
-		body = map[string]any{"children": []any{map[string]any{"object": "block", "type": "paragraph", "paragraph": map[string]any{"rich_text": notionText(content)}}}}
-	} else {
-		body = map[string]any{"properties": map[string]any{"content": map[string]any{"rich_text": notionText(content)}}}
-	}
-	encoded, _ := json.Marshal(body)
-	return jsontext.Value(encoded)
+	return content
 }
 
 func (a *routedHTTPAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error) {
-	if a.provider != "notion" || (intent.ActionID != "notion.update_page" && intent.ActionID != "notion.append_brief") {
-		return nil, false, errors.New("reconciliation is not implemented for this action")
-	}
-	path := "/v1/pages/" + url.PathEscape(intent.TargetScope.PageID)
-	query := url.Values{}
-	if intent.ActionID == "notion.append_brief" {
-		path = "/v1/blocks/" + url.PathEscape(intent.TargetScope.PageID) + "/children"
-		query.Set("page_size", "100")
-	}
-	var receipt jsontext.Value
-	for page := 0; page < 20; page++ {
-		endpoint, err := endpointURL(connection.ServerURL, path, query)
-		if err != nil {
-			return nil, false, err
-		}
-		var actionErr *ActionError
-		receipt, actionErr = doProviderHTTP(ctx, a.client, http.MethodGet, endpoint, nil, credential, false, providerHeaders(a.provider), time.Now())
-		if actionErr != nil {
-			return nil, false, errors.New(actionErr.Message)
-		}
-		if strings.Contains(receipt.String(), "sum-action:"+intent.ActionCallID) {
-			return receipt, true, nil
-		}
-		if intent.ActionID != "notion.append_brief" {
-			return receipt, false, nil
-		}
-		var page struct {
-			NextCursor string `json:"next_cursor"`
-			HasMore    bool   `json:"has_more"`
-		}
-		if err := json.Unmarshal(receipt, &page); err != nil || !page.HasMore || page.NextCursor == "" {
-			return receipt, false, nil
-		}
-		query.Set("start_cursor", page.NextCursor)
-	}
-	return receipt, false, errors.New("notion reconciliation pagination exceeded the bounded readback limit")
+	return nil, false, errors.New("reconciliation is not implemented for this action")
+}
+
+func (a *routedHTTPAdapter) SettleQuestion(ctx context.Context, request SettleQuestionRequest) (SettlementOutcome, *ActionError) {
+	return settleQuestionREST(ctx, a.client, request)
+}
+
+func (a *routedHTTPAdapter) InspectSettlement(ctx context.Context, connection store.Connection, providerRequestID string, requestVersion int64, credential auth.Credential, now time.Time) (SettlementStatus, *ActionError) {
+	return inspectSettlementREST(ctx, a.client, connection, providerRequestID, requestVersion, credential, now)
 }
 
 func DefaultAdapters(client *http.Client) map[string]Adapter {
@@ -279,7 +246,7 @@ func DefaultAdapters(client *http.Client) map[string]Adapter {
 	bounded.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 	client = &bounded
 	return map[string]Adapter{
-		"notion": &routedHTTPAdapter{httpAdapter{provider: "notion", client: client}},
+		"notion": newNotionMCPAdapter(client),
 		"google": &routedHTTPAdapter{httpAdapter{provider: "google", client: client}},
 		"github": &routedHTTPAdapter{httpAdapter{provider: "github", client: client}},
 	}

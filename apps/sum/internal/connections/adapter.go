@@ -26,6 +26,9 @@ type ActionError struct {
 	Class        string
 	StatusCode   int
 	RetryAfterMS int64
+	// PreDispatch is true only when the failure is proven local: no bytes were
+	// ever transmitted to the provider, so no remote side effect is possible.
+	PreDispatch bool
 }
 
 func (e *ActionError) Error() string { return e.Message }
@@ -61,6 +64,17 @@ func ClassifyFailure(err error) (class string, statusCode int, retryAfterMS int6
 	return "", 0, 0, false
 }
 
+// SettlementProof is the verified remote settlement evidence the gateway
+// attaches when a question-gated action resumes after an allowed decision.
+// The provider uses it to permit progression exactly once instead of
+// re-asking the question or rejecting the retry.
+type SettlementProof struct {
+	RequestID string `json:"request_id"`
+	Version   int64  `json:"version"`
+	Choice    string `json:"choice"`
+	Token     string `json:"token"`
+}
+
 type ExecuteRequest struct {
 	Connection store.Connection
 	ActionID   string
@@ -68,6 +82,7 @@ type ExecuteRequest struct {
 	Credential auth.Credential
 	IntentID   string
 	Now        time.Time
+	Settlement *SettlementProof
 }
 
 type Adapter interface {
@@ -77,6 +92,49 @@ type Adapter interface {
 	EnforceScope(actionID string, grantScope, requestScope store.TargetScope) error
 	Execute(ctx context.Context, request ExecuteRequest) (jsontext.Value, *ActionError)
 	Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error)
+}
+
+// SettleQuestionRequest carries the exact provider decision identity. The
+// provider request id, version, and choice are transmitted verbatim; the
+// idempotency key correlates retries of the same local submission without
+// ever replaying a different decision.
+type SettleQuestionRequest struct {
+	Connection        store.Connection
+	Credential        auth.Credential
+	ProviderRequestID string
+	RequestVersion    int64
+	Operation         string
+	Choice            string
+	ContinuationRef   string
+	IdempotencyKey    string
+	Now               time.Time
+}
+
+// SettlementOutcome is the confirmed remote settlement. Receipt is the
+// redacted provider response journal; Token is the provider-issued
+// continuation or receipt token later passed into the resumed action.
+type SettlementOutcome struct {
+	Receipt jsontext.Value
+	Token   string
+	Choice  string
+}
+
+// SettlementStatus is the provider-side truth about one request's
+// settlement, used to resolve an uncertain local settlement without blind
+// replay.
+type SettlementStatus struct {
+	Settled bool
+	Choice  string
+	Token   string
+}
+
+// SettlementAdapter is implemented by providers with a remote
+// provider-question settlement path. Adapters without it fail closed: a
+// question can never be falsely reported as remotely settled.
+type SettlementAdapter interface {
+	Adapter
+	SettleQuestion(ctx context.Context, request SettleQuestionRequest) (SettlementOutcome, *ActionError)
+	InspectSettlement(ctx context.Context, connection store.Connection, providerRequestID string, requestVersion int64, credential auth.Credential, now time.Time) (SettlementStatus, *ActionError)
 }
 
 type fieldSpec struct {
@@ -234,7 +292,7 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 	}
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
-		return nil, &ActionError{Kind: "failed", Message: "provider endpoint is invalid"}
+		return nil, &ActionError{Kind: "failed", Message: "provider endpoint is invalid", PreDispatch: true}
 	}
 	request.Header.Set("Accept", "application/json")
 	if len(payload) != 0 {

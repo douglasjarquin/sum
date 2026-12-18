@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +20,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -120,8 +120,15 @@ func TestProviderQuestionConcurrentClientsSingleSettlementAndReconnectProjection
 	defer func() { stopTestHost(t, h, done) }()
 	socket := filepath.Join(dir, "host.sock")
 	ctx := context.Background()
-	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec("http://127.0.0.1")})
+	ledger := mcptest.NewLedger()
+	fake := mcptest.NewNotion()
+	fake.Hook = ledger.Hook
+	defer fake.Close()
+	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(fake.URL())})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err = h.custody.Put(ctx, auth.CredentialKey(registered.Connection.ConnectionID, registered.Connection.AccountEpoch), auth.Credential{AccessToken: "race-token", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
 	question := raiseHostQuestion(t, h, *registered.Connection, "provider-race", 0)
@@ -146,12 +153,15 @@ func TestProviderQuestionConcurrentClientsSingleSettlementAndReconnectProjection
 	for result := range results {
 		if result == nil {
 			successes++
-		} else if strings.Contains(result.Error(), "already settled") {
+		} else if strings.Contains(result.Error(), "already settled") || strings.Contains(result.Error(), "already in flight") {
 			conflicts++
 		}
 	}
-	if successes != 1 || conflicts != 1 {
+	if successes+conflicts != 2 || successes == 0 {
 		t.Fatalf("settlement race successes=%d conflicts=%d", successes, conflicts)
+	}
+	if ledger.SettlementCount() != 1 {
+		t.Fatalf("provider accepted %d settlements for one question, want exactly 1", ledger.SettlementCount())
 	}
 	reconnected, err := protocol.Call(ctx, socket, protocol.Request{Command: "snapshot", Space: "work"})
 	if err != nil || len(reconnected.Snapshot.ProviderQuestions) != 1 {
@@ -215,20 +225,15 @@ func TestHostRestartRevalidatesProviderQuestions(t *testing.T) {
 }
 
 func TestHostRestartDoesNotReplaySettledQuestionOrConfirmedWrite(t *testing.T) {
-	patches := atomic.Int64{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch {
-			patches.Add(1)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
+	ledger := mcptest.NewLedger()
+	server := mcptest.NewNotion()
+	server.Hook = ledger.Hook
 	defer server.Close()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	socket := filepath.Join(dir, "host.sock")
 	ctx := context.Background()
-	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(server.URL)})
+	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(server.URL())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,8 +250,8 @@ func TestHostRestartDoesNotReplaySettledQuestionOrConfirmedWrite(t *testing.T) {
 	if err != nil || invoked.ActionIntent == nil || invoked.ActionIntent.State != "confirmed" {
 		t.Fatalf("invoke: %+v %v", invoked, err)
 	}
-	if patches.Load() != 1 {
-		t.Fatalf("patch count after write %d", patches.Load())
+	if ledger.WriteCalls() != 1 {
+		t.Fatalf("write count after write %d", ledger.WriteCalls())
 	}
 	question := raiseHostQuestion(t, h, connection, "settled-before-restart", 0)
 	if _, err = protocol.Call(ctx, socket, protocol.Request{Command: "settle-provider-question", RequestID: "settle-1", QuestionID: question.QuestionID, ProviderRequestID: question.ProviderRequestID, ProviderRequestVersion: 1, QuestionOperation: "allow", Choice: "allow", SettledBy: "test"}); err != nil {
@@ -256,8 +261,8 @@ func TestHostRestartDoesNotReplaySettledQuestionOrConfirmedWrite(t *testing.T) {
 	stopTestHost(t, h, done)
 	h, done = startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
-	if patches.Load() != 1 {
-		t.Fatalf("host restart replayed confirmed write; patches=%d", patches.Load())
+	if ledger.WriteCalls() != 1 {
+		t.Fatalf("host restart replayed confirmed write; writes=%d", ledger.WriteCalls())
 	}
 	intent, err := h.store.InspectActionIntent(ctx, callID)
 	if err != nil || intent.State != "confirmed" {
@@ -277,20 +282,15 @@ func TestHostRestartDoesNotReplaySettledQuestionOrConfirmedWrite(t *testing.T) {
 }
 
 func TestHostRestartMarksInterruptedWriteUncertainAndRefusesBlindReplay(t *testing.T) {
-	patches := atomic.Int64{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch {
-			patches.Add(1)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
+	ledger := mcptest.NewLedger()
+	server := mcptest.NewNotion()
+	server.Hook = ledger.Hook
 	defer server.Close()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	socket := filepath.Join(dir, "host.sock")
 	ctx := context.Background()
-	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(server.URL)})
+	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(server.URL())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,15 +322,15 @@ func TestHostRestartMarksInterruptedWriteUncertainAndRefusesBlindReplay(t *testi
 	if replayErr == nil || !strings.Contains(replayErr.Error(), "uncertain") {
 		t.Fatalf("blind replay outcome: %v", replayErr)
 	}
-	if patches.Load() != 0 {
-		t.Fatalf("interrupted write was blindly replayed %d times", patches.Load())
+	if ledger.WriteCalls() != 0 {
+		t.Fatalf("interrupted write was blindly replayed %d times", ledger.WriteCalls())
 	}
 	reconciled, err := protocol.Call(ctx, socket, protocol.Request{Command: "reconcile-action", ActionCallID: intent.ActionCallID})
 	if err != nil || reconciled.ActionIntent == nil || reconciled.ActionIntent.State != "failed" {
 		t.Fatalf("explicit reconciliation: %+v %v", reconciled, err)
 	}
-	if patches.Load() != 0 {
-		t.Fatalf("reconciliation replayed the write %d times", patches.Load())
+	if ledger.WriteCalls() != 0 {
+		t.Fatalf("reconciliation replayed the write %d times", ledger.WriteCalls())
 	}
 }
 
@@ -414,44 +414,23 @@ func TestOAuthProtocolFlowDoesNotReturnOrPersistSecrets(t *testing.T) {
 }
 
 func TestHostRestartReconcilesDispatchedWriteWithoutReplay(t *testing.T) {
-	patches := atomic.Int64{}
-	var mu sync.Mutex
-	writes := map[string]string{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		page := strings.TrimPrefix(r.URL.Path, "/v1/pages/")
-		if r.Method == http.MethodPatch {
-			patches.Add(1)
-			raw, readErr := io.ReadAll(r.Body)
-			if readErr != nil {
-				t.Errorf("patch body read: %v", readErr)
-			}
-			mu.Lock()
-			writes[page] = string(raw)
-			mu.Unlock()
-			hijacker, ok := w.(http.Hijacker)
-			if !ok {
-				t.Errorf("fixture does not support hijacking")
-				return
-			}
-			conn, _, err := hijacker.Hijack()
-			if err == nil {
-				_ = conn.Close()
-			}
-			return
+	ledger := mcptest.NewLedger()
+	server := mcptest.NewNotion()
+	server.Hook = ledger.Hook
+	dropped := false
+	server.DropResponse = func(tool string) bool {
+		if tool == "notion_update_page" && !dropped {
+			dropped = true
+			return true
 		}
-		mu.Lock()
-		content := writes[page]
-		mu.Unlock()
-		response, _ := json.Marshal(map[string]string{"content": content})
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(response)
-	}))
+		return false
+	}
 	defer server.Close()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	socket := filepath.Join(dir, "host.sock")
 	ctx := context.Background()
-	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(server.URL)})
+	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(server.URL())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -467,8 +446,8 @@ func TestHostRestartReconcilesDispatchedWriteWithoutReplay(t *testing.T) {
 	if err == nil || invoked.ActionIntent == nil || invoked.ActionIntent.State != "uncertain" {
 		t.Fatalf("dispatched write with lost response: %+v %v", invoked, err)
 	}
-	if patches.Load() != 1 {
-		t.Fatalf("patch count after dispatch %d", patches.Load())
+	if ledger.WriteCalls() != 1 {
+		t.Fatalf("write count after dispatch %d", ledger.WriteCalls())
 	}
 	callID := invoked.ActionIntent.ActionCallID
 	stopTestHost(t, h, done)
@@ -482,7 +461,7 @@ func TestHostRestartReconcilesDispatchedWriteWithoutReplay(t *testing.T) {
 	if err != nil || reconciled.ActionIntent == nil || reconciled.ActionIntent.State != "confirmed" {
 		t.Fatalf("restart-after-dispatch reconciliation: %+v %v", reconciled, err)
 	}
-	if patches.Load() != 1 {
-		t.Fatalf("reconciliation replayed the write; patches=%d", patches.Load())
+	if ledger.WriteCalls() != 1 {
+		t.Fatalf("reconciliation replayed the write; writes=%d", ledger.WriteCalls())
 	}
 }

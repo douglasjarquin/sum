@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,10 +74,52 @@ type fakeAdapter struct {
 	mu       sync.Mutex
 	calls    map[string]int
 	execute  func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError)
+
+	settlements   map[string]string
+	settlePosts   int
+	settleHook    func(connections.SettleQuestionRequest) (connections.SettlementOutcome, *connections.ActionError)
+	inspectHook   func() (connections.SettlementStatus, *connections.ActionError)
+	settlementLog []string
 }
 
 func newFakeAdapter(provider string, execute func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError)) *fakeAdapter {
-	return &fakeAdapter{provider: provider, calls: make(map[string]int), execute: execute}
+	return &fakeAdapter{provider: provider, calls: make(map[string]int), execute: execute, settlements: make(map[string]string)}
+}
+
+// SettleQuestion implements the remote settlement contract in memory: the
+// exact identity is recorded once, duplicates are rejected, and the
+// confirmation token is deterministic so restarts converge.
+func (a *fakeAdapter) SettleQuestion(_ context.Context, request connections.SettleQuestionRequest) (connections.SettlementOutcome, *connections.ActionError) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.settleHook != nil {
+		return a.settleHook(request)
+	}
+	a.settlePosts++
+	key := request.ProviderRequestID + "@" + strconv.FormatInt(request.RequestVersion, 10)
+	if _, exists := a.settlements[key]; exists {
+		return connections.SettlementOutcome{}, &connections.ActionError{Kind: "duplicate_settlement", Message: "settlement already recorded"}
+	}
+	token := "fake-token-" + request.ProviderRequestID + "-" + request.Choice
+	a.settlements[key] = request.Choice + ":" + token
+	a.settlementLog = append(a.settlementLog, request.Choice)
+	receipt, _ := json.Marshal(map[string]any{"settled": true, "choice": request.Choice, "receipt_token": token})
+	return connections.SettlementOutcome{Receipt: jsontext.Value(receipt), Token: token, Choice: request.Choice}, nil
+}
+
+func (a *fakeAdapter) InspectSettlement(_ context.Context, _ store.Connection, providerRequestID string, requestVersion int64, _ auth.Credential, _ time.Time) (connections.SettlementStatus, *connections.ActionError) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.inspectHook != nil {
+		return a.inspectHook()
+	}
+	key := providerRequestID + "@" + strconv.FormatInt(requestVersion, 10)
+	record, exists := a.settlements[key]
+	if !exists {
+		return connections.SettlementStatus{Settled: false}, nil
+	}
+	parts := strings.SplitN(record, ":", 2)
+	return connections.SettlementStatus{Settled: true, Choice: parts[0], Token: parts[1]}, nil
 }
 
 func (a *fakeAdapter) Provider() string { return a.provider }
@@ -384,7 +427,7 @@ func TestProviderQuestionContinuationResumesWithoutReplayingConfirmedWrite(t *te
 		t.Fatalf("confirmed write count before resume=%d", got)
 	}
 	fixture.clock.Set(fixture.clock.Now().Add(time.Second))
-	if _, err = fixture.store.SettleProviderQuestion(context.Background(), question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "settle-allow-1", fixture.clock.Now().UnixMilli()); err != nil {
+	if _, err = fixture.service.gateway.SettleProviderQuestion(context.Background(), connections.QuestionSettlementInput{QuestionID: question.QuestionID, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: "allow", Choice: "allow", SettledBy: "owner", IdempotencyKey: "settle-allow-1"}); err != nil {
 		t.Fatal(err)
 	}
 	resumeService := NewService(context.Background(), fixture.store, fixture.service.gateway, nil, fixture.clock.Now)
@@ -427,7 +470,7 @@ func TestProviderQuestionDeclineLeavesRunWaiting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = fixture.store.SettleProviderQuestion(context.Background(), question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "decline", "decline", "owner", "settle-decline-1", fixture.clock.Now().UnixMilli()); err != nil {
+	if _, err = fixture.service.gateway.SettleProviderQuestion(context.Background(), connections.QuestionSettlementInput{QuestionID: question.QuestionID, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: "decline", Choice: "decline", SettledBy: "owner", IdempotencyKey: "settle-decline-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if err = fixture.service.Tick(context.Background()); err != nil {
@@ -487,7 +530,7 @@ func TestCancelPendingQuestionRunInvalidatesExactQuestion(t *testing.T) {
 	if err != nil || question.State != "invalidated" {
 		t.Fatalf("pending question after cancellation=%+v %v", question, err)
 	}
-	if _, err = fixture.store.SettleProviderQuestion(context.Background(), question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "settle-after-cancel", fixture.clock.Now().UnixMilli()); err == nil {
+	if _, err = fixture.service.gateway.SettleProviderQuestion(context.Background(), connections.QuestionSettlementInput{QuestionID: question.QuestionID, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: "allow", Choice: "allow", SettledBy: "owner", IdempotencyKey: "settle-after-cancel"}); err == nil {
 		t.Fatal("invalidated question accepted a late settlement")
 	}
 }
@@ -1109,7 +1152,7 @@ func TestProviderQuestionOnFirstStepResumesAfterAllow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = fixture.store.SettleProviderQuestion(context.Background(), question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "settle-first-question", fixture.clock.Now().UnixMilli()); err != nil {
+	if _, err = fixture.service.gateway.SettleProviderQuestion(context.Background(), connections.QuestionSettlementInput{QuestionID: question.QuestionID, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: "allow", Choice: "allow", SettledBy: "owner", IdempotencyKey: "settle-first-question"}); err != nil {
 		t.Fatal(err)
 	}
 	if err = fixture.service.Tick(context.Background()); err != nil {

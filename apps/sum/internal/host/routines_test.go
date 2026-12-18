@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	routineexec "github.com/douglasjarquin/sum/apps/sum/internal/routines"
@@ -37,20 +38,21 @@ func (c *routineTestClock) Set(now time.Time) {
 	c.mu.Unlock()
 }
 
+// routineProviderServer is the composite provider fixture: Google keeps its
+// REST shape, while Notion is a real hosted-MCP server whose write path
+// strictly enforces the remote question settlement contract.
 type routineProviderServer struct {
-	server          *httptest.Server
-	mu              sync.Mutex
-	googleReads     int
-	notionWrites    int
-	confirmedWrites int
-	approvalWrites  int
-	questionSent    bool
+	google      *httptest.Server
+	notion      *mcptest.Server
+	strict      *mcptest.StrictProvider
+	mu          sync.Mutex
+	googleReads int
 }
 
 func newRoutineProviderServer(t *testing.T) *routineProviderServer {
 	t.Helper()
 	provider := &routineProviderServer{}
-	provider.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	provider.google = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		provider.mu.Lock()
 		defer provider.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -59,39 +61,39 @@ func newRoutineProviderServer(t *testing.T) *routineProviderServer {
 			_, _ = io.WriteString(w, `{"text":"scheduled source"}`)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v1/blocks/") {
-			provider.notionWrites++
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			text := string(body)
-			if strings.Contains(text, "confirmed-write") {
-				provider.confirmedWrites++
-			}
-			if strings.Contains(text, "needs-approval") {
-				provider.approvalWrites++
-				if !provider.questionSent {
-					provider.questionSent = true
-					_, _ = io.WriteString(w, `{"provider_required_question":{"request_id":"host-rq-1","version":1,"action":"notion.confirm_write","target":{"page_id":"page-1"},"choices":["allow","decline"],"expires_in_ms":60000}}`)
-					return
-				}
-			}
-			_, _ = io.WriteString(w, `{"applied":true}`)
-			return
-		}
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"error":"not found"}`)
 	}))
-	t.Cleanup(provider.server.Close)
+	t.Cleanup(provider.google.Close)
+	provider.strict = mcptest.NewStrictProvider()
+	provider.strict.GatedContent = "needs-approval"
+	provider.notion = mcptest.NewNotion()
+	provider.notion.RequireSession = true
+	provider.notion.Hook = provider.strict.Hook
+	t.Cleanup(provider.notion.Close)
 	return provider
 }
 
+func (p *routineProviderServer) googleURL() string { return p.google.URL }
+func (p *routineProviderServer) notionURL() string { return p.notion.URL() }
+
+// counts reports the Google read count plus accepted Notion writes: total,
+// confirmed-content writes, and approval-gated content writes. Accepted
+// writes are the truthful measure; a question-raising attempt never applied.
 func (p *routineProviderServer) counts() (googleReads, notionWrites, confirmedWrites, approvalWrites int) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.googleReads, p.notionWrites, p.confirmedWrites, p.approvalWrites
+	googleReads = p.googleReads
+	p.mu.Unlock()
+	for _, content := range p.strict.WriteContents() {
+		notionWrites++
+		if strings.Contains(content, "confirmed-write") {
+			confirmedWrites++
+		}
+		if strings.Contains(content, "needs-approval") {
+			approvalWrites++
+		}
+	}
+	return googleReads, notionWrites, confirmedWrites, approvalWrites
 }
 
 func startTestHostWithClock(t *testing.T, dir string, now func() time.Time) (*Host, chan error) {
@@ -159,10 +161,10 @@ func hostRoutineSpec(name string, scheduleKind string, schedule store.RoutineSch
 	}
 }
 
-func setupHostRoutineConnections(t *testing.T, h *Host, socket, serverURL, suffix string) (store.Connection, store.Connection, store.ConnectionGrant, store.ConnectionGrant) {
+func setupHostRoutineConnections(t *testing.T, h *Host, socket string, provider *routineProviderServer, suffix string) (store.Connection, store.Connection, store.ConnectionGrant, store.ConnectionGrant) {
 	t.Helper()
-	googleConnection := registerRoutineProviderConnection(t, socket, "google", serverURL, "google-"+suffix)
-	notionConnection := registerRoutineProviderConnection(t, socket, "notion", serverURL, "notion-"+suffix)
+	googleConnection := registerRoutineProviderConnection(t, socket, "google", provider.googleURL(), "google-"+suffix)
+	notionConnection := registerRoutineProviderConnection(t, socket, "notion", provider.notionURL(), "notion-"+suffix)
 	putRoutineCredential(t, h, googleConnection, "google-token-"+suffix)
 	putRoutineCredential(t, h, notionConnection, "notion-token-"+suffix)
 	googleGrant := grantRoutineProviderAction(t, socket, googleConnection, "google.docs.read", store.TargetScope{DocumentID: "doc-1"})
@@ -196,7 +198,7 @@ func TestRoutineProtocolDetachReattachWeekdayGoogleNotionBrief(t *testing.T) {
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h.SetClock(clock.Now)
 	provider := newRoutineProviderServer(t)
-	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "detach")
+	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "detach")
 	schedule := store.RoutineScheduleSpec{Timezone: "UTC", Weekdays: []string{"mon"}, Hour: 9, Minute: 0}
 	spec := hostRoutineSpec("weekday-operations", store.RoutineScheduleWeekdays, schedule, hostRoutineSteps(googleConnection, notionConnection), googleGrant, notionGrant, googleConnection, notionConnection)
 	routine, revision := createHostRoutine(t, socket, spec, "routine-create-detach")
@@ -285,7 +287,7 @@ func TestProviderQuestionContinuationAcrossHostRestart(t *testing.T) {
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h, done := startTestHostWithClock(t, dir, clock.Now)
 	socket := filepath.Join(dir, "host.sock")
-	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "restart")
+	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "restart")
 	steps := hostQuestionSteps(notionConnection)
 	spec := hostRoutineSpec("restart-question", store.RoutineScheduleOnce, store.RoutineScheduleSpec{Timezone: "UTC", Weekdays: []string{}, OnceAt: clock.Now().Add(time.Hour).UnixMilli()}, steps, googleGrant, notionGrant, googleConnection, notionConnection)
 	routine, revision := createHostRoutine(t, socket, spec, "routine-create-restart")
@@ -356,8 +358,8 @@ func TestProviderQuestionContinuationAcrossHostRestart(t *testing.T) {
 	if confirmedWrites != 1 {
 		t.Fatalf("confirmed write replayed across restart; count=%d", confirmedWrites)
 	}
-	if approvalWrites != 2 {
-		t.Fatalf("question write attempts=%d", approvalWrites)
+	if approvalWrites != 1 {
+		t.Fatalf("approval-gated write accepted %d times, want exactly 1", approvalWrites)
 	}
 }
 
@@ -369,7 +371,7 @@ func TestRoutineRunCancelProtocolInvalidatesPendingQuestion(t *testing.T) {
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h.SetClock(clock.Now)
 	provider := newRoutineProviderServer(t)
-	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "cancel")
+	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "cancel")
 	spec := hostRoutineSpec("cancel-question", store.RoutineScheduleOnce, store.RoutineScheduleSpec{Timezone: "UTC", Weekdays: []string{}, OnceAt: clock.Now().Add(time.Hour).UnixMilli()}, hostQuestionSteps(notionConnection), googleGrant, notionGrant, googleConnection, notionConnection)
 	routine, revision := createHostRoutine(t, socket, spec, "routine-create-cancel")
 	enableHostRoutine(t, socket, routine, revision.Revision)
@@ -409,8 +411,8 @@ func TestAccountReplacementPausesRoutineFailClosedWhileUnrelatedRoutineCompletes
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h.SetClock(clock.Now)
 	provider := newRoutineProviderServer(t)
-	blockedGoogle, blockedNotion, blockedGoogleGrant, blockedNotionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "replace-blocked")
-	independentGoogle, independentNotion, independentGoogleGrant, independentNotionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "replace-independent")
+	blockedGoogle, blockedNotion, blockedGoogleGrant, blockedNotionGrant := setupHostRoutineConnections(t, h, socket, provider, "replace-blocked")
+	independentGoogle, independentNotion, independentGoogleGrant, independentNotionGrant := setupHostRoutineConnections(t, h, socket, provider, "replace-independent")
 	schedule := store.RoutineScheduleSpec{Timezone: "UTC", Weekdays: []string{}, Hour: 9, Minute: 0}
 	blockedSpec := hostRoutineSpec("replace-blocked", store.RoutineScheduleDaily, schedule, hostRoutineSteps(blockedGoogle, blockedNotion), blockedGoogleGrant, blockedNotionGrant, blockedGoogle, blockedNotion)
 	blockedRoutine, blockedRevision := createHostRoutine(t, socket, blockedSpec, "routine-create-replace-blocked")
@@ -419,7 +421,7 @@ func TestAccountReplacementPausesRoutineFailClosedWhileUnrelatedRoutineCompletes
 	independentRoutine, independentRevision := createHostRoutine(t, socket, independentSpec, "routine-create-replace-independent")
 	enableHostRoutine(t, socket, independentRoutine, independentRevision.Revision)
 
-	replacementSpec := &store.ConnectionSpec{Provider: "google", AccountID: "replacement-account", AccountLabel: "Replacement", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: provider.server.URL, SupportedActions: []string{"google.drive.search", "google.docs.read"}, EventCapabilities: []string{}}
+	replacementSpec := &store.ConnectionSpec{Provider: "google", AccountID: "replacement-account", AccountLabel: "Replacement", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: provider.googleURL(), SupportedActions: []string{"google.drive.search", "google.docs.read"}, EventCapabilities: []string{}}
 	replaced, err := protocol.Call(context.Background(), socket, protocol.Request{Command: "replace-connection-account", ConnectionID: blockedGoogle.ConnectionID, ConnectionSpec: replacementSpec})
 	if err != nil || replaced.Connection == nil || replaced.Connection.AccountEpoch == blockedGoogle.AccountEpoch {
 		t.Fatalf("replace account: %+v %v", replaced, err)
@@ -458,7 +460,7 @@ func TestRoutinePauseAllResumeAndDeleteControls(t *testing.T) {
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h.SetClock(clock.Now)
 	provider := newRoutineProviderServer(t)
-	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "controls")
+	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "controls")
 	schedule := store.RoutineScheduleSpec{Timezone: "UTC", Weekdays: []string{}, Hour: 9, Minute: 0}
 	spec := hostRoutineSpec("controls", store.RoutineScheduleDaily, schedule, hostRoutineSteps(googleConnection, notionConnection), googleGrant, notionGrant, googleConnection, notionConnection)
 	routine, revision := createHostRoutine(t, socket, spec, "routine-create-controls")
@@ -534,7 +536,7 @@ func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
 	if err := h.ConfigureBackend(backend); err != nil {
 		t.Fatal(err)
 	}
-	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "synthesis")
+	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "synthesis")
 	steps := []store.RoutineStepSpec{
 		{StepID: "read_source", Kind: store.RoutineStepGatewayCall, ConnectionID: googleConnection.ConnectionID, ActionID: "google.docs.read", Input: jsontext.Value(`{"document_id":"doc-1"}`)},
 		{StepID: "synthesize_brief", Kind: store.RoutineStepEngineSynthesize, Template: "Summarize this source: {{steps.read_source.text}}"},
@@ -651,7 +653,7 @@ func TestRoutineReviseProtocolPausesEnabledRoutineAndReenablesNewRevision(t *tes
 	h.SetClock(clock.Now)
 	provider := newRoutineProviderServer(t)
 	socket := filepath.Join(dir, "host.sock")
-	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "revise")
+	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "revise")
 	steps := hostRoutineSteps(googleConnection, notionConnection)
 	spec := hostRoutineSpec("revisioned", store.RoutineScheduleOnce, store.RoutineScheduleSpec{Timezone: "UTC", Weekdays: []string{}, OnceAt: clock.Now().Add(time.Hour).UnixMilli()}, steps, googleGrant, notionGrant, googleConnection, notionConnection)
 	routine, revision := createHostRoutine(t, socket, spec, "routine-create-revise-e2e")

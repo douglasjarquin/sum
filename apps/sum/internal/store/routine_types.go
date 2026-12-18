@@ -246,19 +246,20 @@ type RoutineRun struct {
 }
 
 type RoutineStep struct {
-	RunID          int64          `json:"run_id"`
-	StepIndex      int64          `json:"step_index"`
-	StepID         string         `json:"step_id"`
-	Kind           string         `json:"kind"`
-	State          string         `json:"state"`
-	ActionCallID   string         `json:"action_call_id,omitempty"`
-	IdempotencyKey string         `json:"idempotency_key,omitempty"`
-	Output         jsontext.Value `json:"output"`
-	Receipt        jsontext.Value `json:"receipt"`
-	ErrorText      string         `json:"error_text,omitempty"`
-	DispatchedAt   int64          `json:"dispatched_at,omitempty"`
-	CreatedAt      int64          `json:"created_at"`
-	UpdatedAt      int64          `json:"updated_at"`
+	RunID                int64          `json:"run_id"`
+	StepIndex            int64          `json:"step_index"`
+	StepID               string         `json:"step_id"`
+	Kind                 string         `json:"kind"`
+	State                string         `json:"state"`
+	ActionCallID         string         `json:"action_call_id,omitempty"`
+	IdempotencyKey       string         `json:"idempotency_key,omitempty"`
+	SettlementQuestionID string         `json:"settlement_question_id,omitempty"`
+	Output               jsontext.Value `json:"output"`
+	Receipt              jsontext.Value `json:"receipt"`
+	ErrorText            string         `json:"error_text,omitempty"`
+	DispatchedAt         int64          `json:"dispatched_at,omitempty"`
+	CreatedAt            int64          `json:"created_at"`
+	UpdatedAt            int64          `json:"updated_at"`
 }
 
 type RoutineRunDetail struct {
@@ -636,7 +637,7 @@ const routineRunColumns = `run_id,occurrence_id,routine_id,revision,task_id,stat
 func scanRoutineStep(row interface{ Scan(...any) error }) (RoutineStep, error) {
 	var step RoutineStep
 	var output, receipt string
-	err := row.Scan(&step.RunID, &step.StepIndex, &step.StepID, &step.Kind, &step.State, &step.ActionCallID, &step.IdempotencyKey, &output, &receipt, &step.ErrorText, &step.DispatchedAt, &step.CreatedAt, &step.UpdatedAt)
+	err := row.Scan(&step.RunID, &step.StepIndex, &step.StepID, &step.Kind, &step.State, &step.ActionCallID, &step.IdempotencyKey, &output, &receipt, &step.ErrorText, &step.DispatchedAt, &step.CreatedAt, &step.UpdatedAt, &step.SettlementQuestionID)
 	if err != nil {
 		return step, err
 	}
@@ -645,7 +646,7 @@ func scanRoutineStep(row interface{ Scan(...any) error }) (RoutineStep, error) {
 	return step, nil
 }
 
-const routineStepColumns = `run_id,step_index,step_id,kind,state,action_call_id,idempotency_key,output_json,receipt_json,error_text,dispatched_at,created_at,updated_at`
+const routineStepColumns = `run_id,step_index,step_id,kind,state,action_call_id,idempotency_key,output_json,receipt_json,error_text,dispatched_at,created_at,updated_at,settlement_question_id`
 
 func routineSpecJSON(spec RoutineSpec) (schedule, steps, bindings, spend, eventTrigger string, err error) {
 	var encoded []byte

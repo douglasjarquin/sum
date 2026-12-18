@@ -537,7 +537,7 @@ func (s *Service) executeGatewayStep(ctx context.Context, detail store.RoutineRu
 		return stepWaiting, err
 	}
 	continuationRef := fmt.Sprintf("routine:%s:run:%d:step:%d", detail.Run.RoutineID, detail.Run.RunID, stepIndex)
-	result, invokeErr := s.gateway.Invoke(ctx, connections.InvokeInput{ConnectionID: spec.ConnectionID, ActionID: spec.ActionID, Input: input, GrantID: binding.GrantID, TaskID: detail.Run.TaskID, RunID: detail.Run.RunID, StepID: stepIndex, IdempotencyKey: idempotencyKey, ContinuationRef: continuationRef, PriorCompletedStepReceipts: priorStepReceipts(detail, stepIndex), RequiredTargetScope: binding.TargetScope})
+	result, invokeErr := s.gateway.Invoke(ctx, connections.InvokeInput{ConnectionID: spec.ConnectionID, ActionID: spec.ActionID, Input: input, GrantID: binding.GrantID, TaskID: detail.Run.TaskID, RunID: detail.Run.RunID, StepID: stepIndex, IdempotencyKey: idempotencyKey, ContinuationRef: continuationRef, PriorCompletedStepReceipts: priorStepReceipts(detail, stepIndex), RequiredTargetScope: binding.TargetScope, SettlementQuestionID: journal.SettlementQuestionID})
 	actionCallID := ""
 	if result.Intent != nil {
 		actionCallID = result.Intent.ActionCallID

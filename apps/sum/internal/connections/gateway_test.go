@@ -5,7 +5,6 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
@@ -55,6 +55,34 @@ func newGatewayFixture(t *testing.T, provider string, actions []string, handler 
 	return gatewayFixture{store: st, custody: custody, gateway: gateway, server: server, connection: connection}
 }
 
+// newMCPNotionFixture builds a gateway fixture whose Notion provider is a
+// real local MCP Streamable HTTP server. The hook scripts tool behavior.
+func newMCPNotionFixture(t *testing.T, actions []string, hook func(tool string, arguments map[string]any) mcptest.ToolOutcome) (gatewayFixture, *mcptest.Server) {
+	t.Helper()
+	fake := mcptest.NewNotion()
+	fake.RequireSession = true
+	fake.Hook = hook
+	t.Cleanup(fake.Close)
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	custody, err := auth.OpenFileCustody(filepath.Join(t.TempDir(), "custody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection, err := st.RegisterConnection(t.Context(), store.ConnectionSpec{Provider: "notion", AccountID: "acct", AccountLabel: "Account", WorkspaceID: "ws-1", ServerURL: fake.URL(), SupportedActions: actions, EventCapabilities: []string{}}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.Put(t.Context(), auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch), auth.Credential{AccessToken: "secret-access-token", RefreshToken: "secret-refresh-token", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	gateway := NewGateway(st, custody, DefaultAdapters(fake.HTTPClient()), nil)
+	return gatewayFixture{store: st, custody: custody, gateway: gateway, connection: connection}, fake
+}
+
 func grant(t *testing.T, fixture gatewayFixture, action string, scope store.TargetScope, kind string, taskID, attemptID int64) store.ConnectionGrant {
 	t.Helper()
 	grant, err := fixture.store.GrantConnection(t.Context(), store.GrantSpec{ConnectionID: fixture.connection.ConnectionID, AccountEpoch: fixture.connection.AccountEpoch, ActionID: action, TargetScope: scope, GrantKind: kind, TaskID: taskID, AttemptID: attemptID, GrantedBy: "owner", OriginatingAuthority: "test"}, 1001)
@@ -66,16 +94,16 @@ func grant(t *testing.T, fixture gatewayFixture, action string, scope store.Targ
 
 func TestTypedGatewayEnforcesConcreteProviderTargets(t *testing.T) {
 	var mu sync.Mutex
-	paths := make([]string, 0)
 	authorizations := make([]string, 0)
-	fixture := newGatewayFixture(t, "notion", []string{"notion.search", "notion.read_page", "notion.update_page", "notion.append_brief"}, func(w http.ResponseWriter, r *http.Request) {
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.search", "notion.read_page", "notion.update_page", "notion.append_brief"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
+	})
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
 		mu.Lock()
-		paths = append(paths, r.URL.Path)
 		authorizations = append(authorizations, r.Header.Get("Authorization"))
 		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	})
+		return false
+	}
 	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
 	grant(t, fixture, "notion.read_page", scope, "standing", 0, 0)
 	input := jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1"}`)
@@ -90,27 +118,32 @@ func TestTypedGatewayEnforcesConcreteProviderTargets(t *testing.T) {
 	if _, err = fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.read_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"../admin"}`)}); err == nil {
 		t.Fatal("path-bearing notion page identifier reached authorization")
 	}
-	mu.Lock()
-	if len(paths) != 1 || paths[0] != "/v1/pages/page-1" || len(authorizations) != 1 || authorizations[0] != "Bearer secret-access-token" {
-		mu.Unlock()
-		t.Fatalf("provider saw unexpected requests paths=%v authorizations=%v", paths, authorizations)
+	calls := fake.Calls()
+	if len(calls) != 1 || calls[0].Tool != "notion_read_page" || calls[0].Arguments["page_id"] != "page-1" || calls[0].Arguments["workspace_id"] != "ws-1" {
+		t.Fatalf("provider saw unexpected tool calls %+v", calls)
 	}
-	mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(authorizations) == 0 {
+		t.Fatal("provider saw no requests")
+	}
+	for _, header := range authorizations {
+		if header != "Bearer secret-access-token" {
+			t.Fatalf("provider saw unexpected authorization headers %v", authorizations)
+		}
+	}
 }
 
 func TestTypedGatewayRejectsUnscopedNotionDestinationRestriction(t *testing.T) {
-	calls := atomic.Int64{}
-	fixture := newGatewayFixture(t, "notion", []string{"notion.read_page"}, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.read_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
 	})
 	grant(t, fixture, "notion.read_page", store.TargetScope{}, "standing", 0, 0)
 	_, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.read_page", Input: jsontext.Value(`{"page_id":"page-1"}`)})
 	if err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Fatalf("unscoped notion grant: %v", err)
 	}
-	if calls.Load() != 0 {
+	if len(fake.Calls()) != 0 {
 		t.Fatalf("unverifiable notion request reached provider")
 	}
 }
@@ -192,13 +225,11 @@ func TestTypedGatewayDoesNotFollowCredentialedRedirects(t *testing.T) {
 		_, _ = w.Write([]byte(`{"unexpected":true}`))
 	}))
 	defer target.Close()
-	fixture := newGatewayFixture(t, "notion", []string{"notion.read_page"}, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/pages/page-1" {
-			http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
-			return
-		}
-		http.NotFound(w, r)
-	})
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.read_page"}, nil)
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+		return true
+	}
 	grant(t, fixture, "notion.read_page", store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}, "standing", 0, 0)
 	_, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.read_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1"}`)})
 	if err == nil {
@@ -211,49 +242,54 @@ func TestTypedGatewayDoesNotFollowCredentialedRedirects(t *testing.T) {
 
 func TestMutatingActionReceiptReuseDigestMismatchUncertaintyAndReconciliation(t *testing.T) {
 	var mu sync.Mutex
-	writes := map[string]string{}
-	patches := atomic.Int64{}
+	writeContents := map[string]string{}
+	writes := atomic.Int64{}
 	closeNext := atomic.Bool{}
-	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page"}, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch {
-			patches.Add(1)
-			var body map[string]any
-			requestBody, readErr := io.ReadAll(r.Body)
-			if readErr != nil {
-				t.Errorf("mutation body read: %v", readErr)
-			}
-			if err := json.Unmarshal(requestBody, &body); err != nil {
-				t.Errorf("mutation body: %v", err)
-			}
-			page := strings.TrimPrefix(r.URL.Path, "/v1/pages/")
-			mu.Lock()
-			encodedBody, _ := json.Marshal(body)
-			writes[page] = string(encodedBody)
-			mu.Unlock()
-			if closeNext.Swap(false) {
-				hijacker, ok := w.(http.Hijacker)
-				if !ok {
-					t.Errorf("fixture does not support hijacking")
-					return
-				}
-				conn, _, err := hijacker.Hijack()
-				if err == nil {
-					_ = conn.Close()
-				}
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true,"access_token":"secret-access-token"}`))
-			return
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page"}, nil)
+	fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if tool == "notion_update_page" {
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "access_token": "secret-access-token"}}
 		}
-		page := strings.TrimPrefix(r.URL.Path, "/v1/pages/")
-		mu.Lock()
-		content := writes[page]
-		mu.Unlock()
-		response, _ := json.Marshal(map[string]string{"content": content})
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(response)
-	})
+		if tool == "notion_read_page" {
+			mu.Lock()
+			content := writeContents["page-1"]
+			mu.Unlock()
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: content}
+		}
+		return mcptest.ToolOutcome{}
+	}
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+		if !strings.Contains(string(raw), "tools/call") || !strings.Contains(string(raw), "notion_update_page") {
+			return false
+		}
+		var envelope struct {
+			Params struct {
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err == nil {
+			if content, ok := envelope.Params.Arguments["content"].(string); ok {
+				mu.Lock()
+				writeContents["page-1"] = content
+				mu.Unlock()
+			}
+		}
+		if closeNext.Swap(false) {
+			writes.Add(1)
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("fixture does not support hijacking")
+				return true
+			}
+			conn, _, err := hijacker.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return true
+		}
+		writes.Add(1)
+		return false
+	}
 	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
 	writeGrant := grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
 	input := jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"first"}`)
@@ -268,8 +304,8 @@ func TestMutatingActionReceiptReuseDigestMismatchUncertaintyAndReconciliation(t 
 	if err != nil || duplicate.Intent == nil || duplicate.Intent.ActionCallID != first.Intent.ActionCallID {
 		t.Fatalf("duplicate write: %+v %v", duplicate, err)
 	}
-	if patches.Load() != 1 {
-		t.Fatalf("duplicate callback replayed write; patches=%d", patches.Load())
+	if writes.Load() != 1 {
+		t.Fatalf("duplicate callback replayed write; writes=%d", writes.Load())
 	}
 	_, err = fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"different"}`), IdempotencyKey: "write-1"})
 	if !errors.Is(err, store.ErrActionDigestMismatch) {
@@ -281,12 +317,12 @@ func TestMutatingActionReceiptReuseDigestMismatchUncertaintyAndReconciliation(t 
 	if err == nil || uncertain.Intent == nil || uncertain.Intent.State != "uncertain" {
 		t.Fatalf("uncertain write: %+v %v", uncertain, err)
 	}
-	before := patches.Load()
+	before := writes.Load()
 	_, err = fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: uncertainInput, IdempotencyKey: "write-2"})
 	if !errors.Is(err, store.ErrActionUncertain) {
 		t.Fatalf("uncertain duplicate: %v", err)
 	}
-	if patches.Load() != before {
+	if writes.Load() != before {
 		t.Fatalf("uncertain write blindly replayed")
 	}
 	if _, err = fixture.store.RevokeConnectionGrant(t.Context(), writeGrant.GrantID, time.Now().UnixMilli()); err != nil {
@@ -296,7 +332,7 @@ func TestMutatingActionReceiptReuseDigestMismatchUncertaintyAndReconciliation(t 
 	if err != nil || reconciled.State != "confirmed" || !strings.Contains(reconciled.ReceiptJSON, "sum-action:"+uncertain.Intent.ActionCallID) {
 		t.Fatalf("reconciled write: %+v %v", reconciled, err)
 	}
-	if patches.Load() != before {
+	if writes.Load() != before {
 		t.Fatalf("reconciliation replayed write")
 	}
 }
@@ -388,17 +424,15 @@ func TestMutatingCompletionNeverOverwritesIdentityUncertainty(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var enterOnce sync.Once
-	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page"}, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPatch {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"content":""}`))
-			return
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if tool != "notion_update_page" {
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
 		}
 		enterOnce.Do(func() { close(entered) })
 		<-release
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
 	})
+	_ = fake
 	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
 	grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
 	type outcome struct {
@@ -411,7 +445,7 @@ func TestMutatingCompletionNeverOverwritesIdentityUncertainty(t *testing.T) {
 		outcomes <- outcome{result: result, err: err}
 	}()
 	<-entered
-	replacement := store.ConnectionSpec{Provider: fixture.connection.Provider, AccountID: "replacement-account", AccountLabel: "Replacement", WorkspaceID: "ws-1", ServerURL: fixture.server.URL, SupportedActions: fixture.connection.SupportedActions, EventCapabilities: fixture.connection.EventCapabilities}
+	replacement := store.ConnectionSpec{Provider: fixture.connection.Provider, AccountID: "replacement-account", AccountLabel: "Replacement", WorkspaceID: "ws-1", ServerURL: fake.URL(), SupportedActions: fixture.connection.SupportedActions, EventCapabilities: fixture.connection.EventCapabilities}
 	if _, err := fixture.store.ReplaceConnectionAccount(context.Background(), fixture.connection.ConnectionID, replacement, time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
@@ -433,18 +467,18 @@ func TestGatewaySerializationIsPerConnectionNotGlobal(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var enterOnce sync.Once
-	fixture := newGatewayFixture(t, "notion", []string{"notion.read_page"}, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/pages/page-1" {
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.read_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if arguments["page_id"] == "page-1" {
 			enterOnce.Do(func() { close(entered) })
 			<-release
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		pageID, _ := arguments["page_id"].(string)
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": pageID, "workspace_id": "ws-1"}}
 	})
 	firstScope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
 	secondScope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-2"}
 	grant(t, fixture, "notion.read_page", firstScope, "standing", 0, 0)
-	second, err := fixture.store.RegisterConnection(t.Context(), store.ConnectionSpec{Provider: "notion", AccountID: "acct-2", AccountLabel: "Second", WorkspaceID: "ws-1", ServerURL: fixture.server.URL, SupportedActions: []string{"notion.read_page"}, EventCapabilities: []string{}}, 1002)
+	second, err := fixture.store.RegisterConnection(t.Context(), store.ConnectionSpec{Provider: "notion", AccountID: "acct-2", AccountLabel: "Second", WorkspaceID: "ws-1", ServerURL: fake.URL(), SupportedActions: []string{"notion.read_page"}, EventCapabilities: []string{}}, 1002)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,29 +506,18 @@ func TestGatewaySerializationIsPerConnectionNotGlobal(t *testing.T) {
 	}
 }
 
-func TestNotionMutationsUseProviderWireShapesAndVersionHeader(t *testing.T) {
-	type captured struct {
-		method  string
-		path    string
-		version string
-		body    map[string]any
-	}
+func TestNotionMutationsUseMCPWireShapes(t *testing.T) {
 	var mu sync.Mutex
-	requests := make([]captured, 0)
-	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page", "notion.append_brief"}, func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		raw, _ := io.ReadAll(r.Body)
-		if len(raw) != 0 {
-			if err := json.Unmarshal(raw, &body); err != nil {
-				t.Errorf("mutation JSON: %v", err)
-			}
-		}
-		mu.Lock()
-		requests = append(requests, captured{method: r.Method, path: r.URL.Path, version: r.Header.Get("Notion-Version"), body: body})
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
+	protocolVersions := make([]string, 0)
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page", "notion.append_brief"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
 	})
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+		mu.Lock()
+		protocolVersions = append(protocolVersions, r.Header.Get("MCP-Protocol-Version"))
+		mu.Unlock()
+		return false
+	}
 	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
 	grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
 	grant(t, fixture, "notion.append_brief", scope, "standing", 0, 0)
@@ -505,86 +528,65 @@ func TestNotionMutationsUseProviderWireShapesAndVersionHeader(t *testing.T) {
 	if _, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: input, IdempotencyKey: "shape-append"}); err != nil {
 		t.Fatal(err)
 	}
+	calls := fake.Calls()
+	if len(calls) != 2 {
+		t.Fatalf("captured mutation count %d", len(calls))
+	}
+	update := calls[0]
+	if update.Tool != "notion_update_page" {
+		t.Fatalf("update tool %q", update.Tool)
+	}
+	if update.Arguments["page_id"] != "page-1" || update.Arguments["workspace_id"] != "ws-1" {
+		t.Fatalf("update call did not enforce the concrete destination on the wire: %+v", update.Arguments)
+	}
+	content, _ := update.Arguments["content"].(string)
+	if !strings.Contains(content, "brief") || !strings.Contains(content, "sum-action:") {
+		t.Fatalf("update content lost the brief or the reconciliation marker: %q", content)
+	}
+	appendCall := calls[1]
+	if appendCall.Tool != "notion_append_brief" {
+		t.Fatalf("append tool %q", appendCall.Tool)
+	}
+	appendContent, _ := appendCall.Arguments["content"].(string)
+	if !strings.Contains(appendContent, "sum-action:") {
+		t.Fatalf("append payload omitted the reconciliation marker: %q", appendContent)
+	}
+	if appendCall.SessionID == "" || appendCall.SessionID != update.SessionID {
+		t.Fatalf("session identifier was not stable across calls: %q vs %q", update.SessionID, appendCall.SessionID)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 2 {
-		t.Fatalf("captured mutation count %d", len(requests))
-	}
-	update := requests[0]
-	if update.method != http.MethodPatch || update.path != "/v1/pages/page-1" || update.version == "" {
-		t.Fatalf("update request shape: %+v", update)
-	}
-	if _, topLevel := update.body["content"]; topLevel {
-		t.Fatalf("update sent the old flat content shape: %+v", update.body)
-	}
-	properties, ok := update.body["properties"].(map[string]any)
-	if !ok || properties["content"] == nil {
-		t.Fatalf("update missing notion properties payload: %+v", update.body)
-	}
-	appendRequest := requests[1]
-	if appendRequest.method != http.MethodPatch || appendRequest.path != "/v1/blocks/page-1/children" || appendRequest.version == "" {
-		t.Fatalf("append request shape: %+v", appendRequest)
-	}
-	children, ok := appendRequest.body["children"].([]any)
-	if !ok || len(children) != 1 {
-		t.Fatalf("append missing notion children block payload: %+v", appendRequest.body)
-	}
-	encoded, _ := json.Marshal(appendRequest.body)
-	if !strings.Contains(string(encoded), "sum-action:") {
-		t.Fatalf("append payload omitted the reconciliation marker: %s", string(encoded))
+	for _, version := range protocolVersions {
+		if version != "2025-06-18" {
+			t.Fatalf("mcp protocol version header missing on the wire: %v", protocolVersions)
+		}
 	}
 }
 
-func TestNotionReconciliationPaginatesAndRefusesTruncatedReadback(t *testing.T) {
+func TestNotionReconciliationRefusesTruncatedReadback(t *testing.T) {
 	credential := auth.Credential{AccessToken: "reconcile-token", TokenType: "Bearer"}
 	intent := store.ActionIntent{ActionCallID: "ac_reconcile", ActionID: "notion.append_brief", TargetScope: store.TargetScope{PageID: "page-1"}}
-	connection := store.Connection{Provider: "notion"}
-	t.Run("pagination", func(t *testing.T) {
-		calls := atomic.Int64{}
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			calls.Add(1)
-			if r.URL.Path != "/v1/blocks/page-1/children" {
-				t.Errorf("append reconciliation readback path %s", r.URL.Path)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			if r.URL.Query().Get("start_cursor") == "" {
-				_, _ = w.Write([]byte(`{"results":[],"has_more":true,"next_cursor":"cursor-2"}`))
-				return
-			}
-			_, _ = w.Write([]byte(`{"results":[{"content":"sum-action:ac_reconcile"}],"has_more":false}`))
-		}))
-		defer server.Close()
-		connection.ServerURL = server.URL
-		adapter := DefaultAdapters(server.Client())["notion"]
-		_, applied, err := adapter.Reconcile(t.Context(), connection, intent, credential)
-		if err != nil || !applied || calls.Load() != 2 {
-			t.Fatalf("paginated reconciliation applied=%v calls=%d err=%v", applied, calls.Load(), err)
-		}
-	})
-	t.Run("truncation", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"padding":"` + strings.Repeat("x", 256*1024) + `"}`))
-		}))
-		defer server.Close()
-		connection.ServerURL = server.URL
-		adapter := DefaultAdapters(server.Client())["notion"]
-		_, applied, err := adapter.Reconcile(t.Context(), connection, intent, credential)
-		if err == nil || applied {
-			t.Fatalf("truncated reconciliation readback was settled: applied=%v err=%v", applied, err)
-		}
-	})
+	fake := mcptest.NewNotion()
+	defer fake.Close()
+	fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: "padding " + strings.Repeat("x", 256*1024)}
+	}
+	connection := store.Connection{Provider: "notion", ServerURL: fake.URL()}
+	adapter := DefaultAdapters(fake.HTTPClient())["notion"]
+	_, applied, err := adapter.Reconcile(t.Context(), connection, intent, credential)
+	if err == nil || applied {
+		t.Fatalf("truncated reconciliation readback was settled: applied=%v err=%v", applied, err)
+	}
 }
 
 func TestProviderQuestionPersistenceFailureIsExplicit(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var enterOnce sync.Once
-	fixture := newGatewayFixture(t, "notion", []string{"notion.read_page"}, func(w http.ResponseWriter, r *http.Request) {
+	fixture, _ := newMCPNotionFixture(t, []string{"notion.read_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
 		enterOnce.Do(func() { close(entered) })
 		<-release
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"provider_required_question":{"request_id":"persistence-probe","version":1,"action":"notion.confirm_write","target":{},"choices":["allow","decline"]}}`))
+		return mcptest.ToolOutcome{Question: &mcptest.Question{RequestID: "persistence-probe", Version: 1, Action: "notion.confirm_write", Target: map[string]any{}, Choices: []string{"allow", "decline"}}}
 	})
 	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
 	grant(t, fixture, "notion.read_page", scope, "standing", 0, 0)
@@ -609,29 +611,34 @@ func TestProviderQuestionPersistenceFailureIsExplicit(t *testing.T) {
 }
 
 func TestTruncatedReconciliationReadbackLeavesIntentUncertain(t *testing.T) {
-	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page"}, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch {
-			hijacker, ok := w.(http.Hijacker)
-			if !ok {
-				t.Errorf("fixture does not support hijacking")
-				return
-			}
-			conn, _, err := hijacker.Hijack()
-			if err == nil {
-				_ = conn.Close()
-			}
-			return
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if tool == "notion_read_page" {
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: strings.Repeat("x", 256*1024)}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"padding":"` + strings.Repeat("x", 256*1024) + `"}`))
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
 	})
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+		if !strings.Contains(string(raw), "notion_update_page") {
+			return false
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("fixture does not support hijacking")
+			return true
+		}
+		conn, _, err := hijacker.Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+		return true
+	}
 	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
 	grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
 	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"truncated-readback"}`), IdempotencyKey: "truncated-readback"})
 	if err == nil || result.Intent == nil || result.Intent.State != "uncertain" {
 		t.Fatalf("lost write response did not become uncertain: %+v %v", result, err)
 	}
-	if _, err = fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID); err == nil || !strings.Contains(err.Error(), "receipt size limit") {
+	if _, err = fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID); err == nil || !strings.Contains(err.Error(), "size limit") {
 		t.Fatalf("truncated reconciliation error: %v", err)
 	}
 	intent, err := fixture.store.InspectActionIntent(t.Context(), result.Intent.ActionCallID)
@@ -642,34 +649,43 @@ func TestTruncatedReconciliationReadbackLeavesIntentUncertain(t *testing.T) {
 
 func TestReconcileUsesRecordedGrantProvenanceAfterRevocation(t *testing.T) {
 	var mu sync.Mutex
-	patchBody := ""
-	fixture := newGatewayFixture(t, "notion", []string{"notion.update_page"}, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch {
-			raw, readErr := io.ReadAll(r.Body)
-			if readErr != nil {
-				t.Errorf("patch body read: %v", readErr)
-			}
+	writeContent := ""
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if tool == "notion_read_page" {
 			mu.Lock()
-			patchBody = string(raw)
+			content := writeContent
 			mu.Unlock()
-			hijacker, ok := w.(http.Hijacker)
-			if !ok {
-				t.Errorf("fixture does not support hijacking")
-				return
-			}
-			conn, _, err := hijacker.Hijack()
-			if err == nil {
-				_ = conn.Close()
-			}
-			return
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: content}
 		}
-		mu.Lock()
-		content := patchBody
-		mu.Unlock()
-		response, _ := json.Marshal(map[string]string{"content": content})
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(response)
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
 	})
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+		if !strings.Contains(string(raw), "notion_update_page") {
+			return false
+		}
+		var envelope struct {
+			Params struct {
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err == nil {
+			if content, ok := envelope.Params.Arguments["content"].(string); ok {
+				mu.Lock()
+				writeContent = content
+				mu.Unlock()
+			}
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("fixture does not support hijacking")
+			return true
+		}
+		conn, _, err := hijacker.Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+		return true
+	}
 	scope := store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
 	writeGrant := grant(t, fixture, "notion.update_page", scope, "standing", 0, 0)
 	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"revoked-grant-reconcile"}`), IdempotencyKey: "revoked-grant-reconcile"})

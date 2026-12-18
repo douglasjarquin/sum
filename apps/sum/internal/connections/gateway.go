@@ -34,6 +34,7 @@ type InvokeInput struct {
 	ContinuationRef            string
 	PriorCompletedStepReceipts jsontext.Value
 	RequiredTargetScope        store.TargetScope
+	SettlementQuestionID       string
 }
 
 type InvokeResult struct {
@@ -251,6 +252,26 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 	executeRequest := ExecuteRequest{Connection: connection, ActionID: input.ActionID, Payload: canonical, Credential: credential, Now: nowTime}
 	if mutating {
 		executeRequest.IntentID = intent.ActionCallID
+	}
+	settlementQuestionID := input.SettlementQuestionID
+	if settlementQuestionID == "" && mutating && intent.ProviderQuestionID != "" {
+		// A reopened question-gated write always carries the verified proof of
+		// its own exact question; the caller never has to reconstruct it.
+		settlementQuestionID = intent.ProviderQuestionID
+	}
+	if settlementQuestionID != "" {
+		input.SettlementQuestionID = settlementQuestionID
+		proof, proofErr := g.verifiedSettlementProof(ctx, input, connection)
+		if proofErr != nil {
+			if mutating {
+				failed, completeErr := g.completeActionIntent(ctx, intent, "failed", "", "settlement proof verification failed: "+proofErr.Error())
+				if completeErr == nil || errors.Is(completeErr, store.ErrActionCompletionSuperseded) {
+					result.Intent = &failed
+				}
+			}
+			return result, proofErr
+		}
+		executeRequest.Settlement = proof
 	}
 	receipt, actionErr := adapter.Execute(ctx, executeRequest)
 	if !mutating {

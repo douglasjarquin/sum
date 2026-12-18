@@ -88,6 +88,20 @@ func run(args []string) error {
 	if len(args) >= 1 && args[0] == "backup" {
 		return runBackup(dir, args[1:])
 	}
+	if len(args) >= 1 && args[0] == "connections" {
+		err := runConnections(dir, args[1:])
+		if errors.Is(err, errHelpRequested) {
+			return nil
+		}
+		return err
+	}
+	if len(args) >= 1 && args[0] == "routines" {
+		err := runRoutines(dir, args[1:])
+		if errors.Is(err, errHelpRequested) {
+			return nil
+		}
+		return err
+	}
 	if len(args) >= 1 && args[0] == "restore" {
 		return runRestore(dir, args[1:])
 	}
@@ -160,7 +174,7 @@ func run(args []string) error {
 		return tui.Run(socket, space)
 	}
 	if len(args) != 2 || args[0] != "host" {
-		return errors.New("usage: sum host setup|start|run|status|stop|uninstall | sum backup [--json] [--runtime DIR] DEST | sum restore [--json] [--runtime DIR] BACKUP | sum engine login [MODEL]|logout | sum tui [--space NAME] | sum doctor [--json] [--export PATH] | sum version")
+		return errors.New("usage: sum host setup|start|run|status|stop|uninstall | sum connections ... | sum routines ... | sum backup [--json] [--runtime DIR] DEST | sum restore [--json] [--runtime DIR] BACKUP | sum engine login [MODEL]|logout | sum tui [--space NAME] | sum doctor [--json] [--export PATH] | sum version")
 	}
 	switch args[1] {
 	case "setup":

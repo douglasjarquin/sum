@@ -529,7 +529,7 @@ func (s *Store) AdmitRoutineOccurrence(ctx context.Context, occurrenceID string,
 		if len(idempotencyKey) > 256 {
 			return run, false, errors.New("routine step idempotency key exceeds the action boundary")
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO routine_steps(`+routineStepColumns+`) VALUES(?,?,?,?,'pending','',?,'{}','{}','',0,?,?)`, runID, index, stepSpec.StepID, stepSpec.Kind, idempotencyKey, now, now); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO routine_steps(`+routineStepColumns+`) VALUES(?,?,?,?,'pending','',?,'{}','{}','',0,?,?,'')`, runID, index, stepSpec.StepID, stepSpec.Kind, idempotencyKey, now, now); err != nil {
 			return run, false, err
 		}
 	}
@@ -776,7 +776,7 @@ func (s *Store) SetRoutineStepWaitingQuestion(ctx context.Context, runID, stepIn
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE routine_steps SET state='waiting_question',action_call_id=?,updated_at=? WHERE run_id=? AND step_index=? AND state='pending'`, actionCallID, now, runID, stepIndex)
+	result, err := tx.ExecContext(ctx, `UPDATE routine_steps SET state='waiting_question',action_call_id=?,settlement_question_id=?,updated_at=? WHERE run_id=? AND step_index=? AND state='pending'`, actionCallID, questionID, now, runID, stepIndex)
 	if err != nil {
 		return err
 	}
@@ -1155,7 +1155,7 @@ func (s *Store) CancelRoutineRun(ctx context.Context, runID, now int64) (Routine
 	}
 	questionInvalidations := int64(0)
 	if run.PendingQuestionID != "" {
-		questionResult, questionErr := tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE question_id=? AND state='pending'`, now, run.PendingQuestionID)
+		questionResult, questionErr := tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE question_id=? AND state IN ('pending','settling','uncertain')`, now, run.PendingQuestionID)
 		if questionErr != nil {
 			return run, questionErr
 		}

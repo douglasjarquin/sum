@@ -107,7 +107,7 @@ func requireEpochScopedProviderQuestionIndex(t *testing.T, db *sql.DB) {
 func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 9 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
 		t.Fatalf("migrated version=%d err=%v", version, err)
 	}
 	requireTableColumn(t, db, "action_intents", "grant_id")
@@ -135,7 +135,7 @@ func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 
 func insertProviderQuestionRow(t *testing.T, db *sql.DB, questionID, accountEpoch string) error {
 	t.Helper()
-	_, err := db.Exec(`INSERT INTO provider_questions(`+questionColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, questionID, "cn_legacy", accountEpoch, "notion", "provider-request", 1, "notion.confirm_write", `{}`, `["allow","decline"]`, 0, 0, 0, "pending", "", "", 0, "", 0, `[]`, "", 1000, 1000)
+	_, err := db.Exec(`INSERT INTO provider_questions(`+providerQuestionsColumnList+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, questionID, "cn_legacy", accountEpoch, "notion", "provider-request", 1, "notion.confirm_write", `{}`, `["allow","decline"]`, 0, 0, 0, "pending", "", "", 0, "", 0, `[]`, "", 1000, 1000)
 	return err
 }
 
@@ -207,7 +207,7 @@ func requireReopenClean(t *testing.T, path string) {
 	}
 }
 
-func TestFreshDatabaseMigratesCleanlyToVersionNine(t *testing.T) {
+func TestFreshDatabaseMigratesCleanlyToVersionTen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.sqlite")
 	s, err := Open(path)
 	if err != nil {

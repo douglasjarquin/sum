@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -98,7 +99,11 @@ func TestD2ViewProviderQuestionActionRequiresExplicitChoiceEndToEnd(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	connection, err := database.RegisterConnection(ctx, store.ConnectionSpec{Provider: "notion", AccountID: "acct-1", AccountLabel: "Research", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: "http://127.0.0.1", SupportedActions: []string{"notion.update_page"}, EventCapabilities: []string{}}, 1001)
+	ledger := mcptest.NewLedger()
+	fake := mcptest.NewNotion()
+	fake.Hook = ledger.Hook
+	t.Cleanup(fake.Close)
+	connection, err := database.RegisterConnection(ctx, store.ConnectionSpec{Provider: "notion", AccountID: "acct-1", AccountLabel: "Research", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: fake.URL(), SupportedActions: []string{"notion.update_page"}, EventCapabilities: []string{}}, 1001)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +127,7 @@ func TestD2ViewProviderQuestionActionRequiresExplicitChoiceEndToEnd(t *testing.T
 	done := make(chan error, 1)
 	go func() { done <- h.Serve() }()
 	defer func() { stopD2Host(t, h, done) }()
+	seedD2Credential(t, dir, connection)
 	socket := filepath.Join(dir, "host.sock")
 	spec := store.CustomViewSpec{Name: "provider-view", Sections: []store.ViewSectionSpec{{Source: "provider_questions", Columns: []string{"state"}, Sort: "created_at", Limit: 10}}, Actions: []string{"answer_provider_question"}}
 	encoded, err := json.Marshal(spec)
@@ -391,7 +397,11 @@ func TestD2QuickKeyDeclineSoleAllowChoiceRecordsDeclineEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	connection, err := database.RegisterConnection(ctx, store.ConnectionSpec{Provider: "notion", AccountID: "acct-1", AccountLabel: "Research", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: "http://127.0.0.1", SupportedActions: []string{"notion.update_page"}, EventCapabilities: []string{}}, 1000)
+	ledger := mcptest.NewLedger()
+	fake := mcptest.NewNotion()
+	fake.Hook = ledger.Hook
+	t.Cleanup(fake.Close)
+	connection, err := database.RegisterConnection(ctx, store.ConnectionSpec{Provider: "notion", AccountID: "acct-1", AccountLabel: "Research", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: fake.URL(), SupportedActions: []string{"notion.update_page"}, EventCapabilities: []string{}}, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,6 +419,7 @@ func TestD2QuickKeyDeclineSoleAllowChoiceRecordsDeclineEndToEnd(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.Serve() }()
 	defer func() { stopD2Host(t, h, done) }()
+	seedD2Credential(t, dir, connection)
 
 	m := d2Client(filepath.Join(dir, "host.sock"), "work", filepath.Join(dir, "outbox"))
 	m = refreshD2Client(t, m)

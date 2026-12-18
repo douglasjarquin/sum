@@ -445,7 +445,7 @@ func (s *Store) SetConnectionStatus(ctx context.Context, connectionID, status, r
 		return Connection{}, err
 	}
 	if status == ConnectionExpired || status == ConnectionLocked || status == ConnectionUnavailable || status == ConnectionReauthRequired {
-		if _, err = tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE connection_id=? AND account_epoch=? AND state='pending'`, now, connectionID, epoch); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE connection_id=? AND account_epoch=? AND state IN ('pending','settling','uncertain')`, now, connectionID, epoch); err != nil {
 			return Connection{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE action_intents SET state='uncertain',error_text='connection credential state changed before the write outcome was persisted',updated_at=? WHERE connection_id=? AND account_epoch=? AND state='pending'`, now, connectionID, epoch); err != nil {
@@ -507,7 +507,7 @@ func (s *Store) RemoveConnection(ctx context.Context, connectionID string, now i
 		if _, err = tx.ExecContext(ctx, `UPDATE connection_grants SET revoked_at=? WHERE connection_id=? AND revoked_at=0`, now, connectionID); err != nil {
 			return Connection{}, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE connection_id=? AND state='pending'`, now, connectionID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE connection_id=? AND state IN ('pending','settling','uncertain')`, now, connectionID); err != nil {
 			return Connection{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE action_intents SET state='uncertain',error_text='connection was removed before the write outcome was persisted',updated_at=? WHERE connection_id=? AND state='pending'`, now, connectionID); err != nil {
@@ -570,7 +570,7 @@ func (s *Store) ReplaceConnectionAccount(ctx context.Context, connectionID strin
 	if _, err = tx.ExecContext(ctx, `UPDATE connection_grants SET revoked_at=? WHERE connection_id=? AND account_epoch=? AND revoked_at=0`, now, connectionID, oldEpoch); err != nil {
 		return Connection{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE connection_id=? AND account_epoch=? AND state='pending'`, now, connectionID, oldEpoch); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE connection_id=? AND account_epoch=? AND state IN ('pending','settling','uncertain')`, now, connectionID, oldEpoch); err != nil {
 		return Connection{}, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE action_intents SET state='uncertain',error_text='connection identity changed before the write outcome was persisted',updated_at=? WHERE connection_id=? AND account_epoch=? AND state='pending'`, now, connectionID, oldEpoch); err != nil {

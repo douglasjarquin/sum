@@ -27,7 +27,7 @@ func TestRoutineThreadToolsCreatePreviewEnableInspectAndPause(t *testing.T) {
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 30, 0, 0, time.UTC)}
 	h.SetClock(clock.Now)
 	provider := newRoutineProviderServer(t)
-	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider.server.URL, "thread")
+	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "thread")
 	ctx := context.Background()
 	sent, err := h.store.Send(ctx, "work", "thread-routine-send", "Create the weekday operations brief routine")
 	if err != nil {

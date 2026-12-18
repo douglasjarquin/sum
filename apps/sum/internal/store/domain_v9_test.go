@@ -112,7 +112,7 @@ func TestDomainMigrationFromVersionEightPreservesScopedSourcesAndViews(t *testin
 	}
 	defer s.Close()
 	var version int
-	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 9 {
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 	var servedContentColumn int
@@ -438,7 +438,7 @@ func TestApprovedProviderQuestionViewCannotEscapeSavedSpace(t *testing.T) {
 	}
 	insertQuestion := func(questionID string, taskID int64) {
 		t.Helper()
-		_, err = s.db.Exec(`INSERT INTO provider_questions(`+questionColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, questionID, "cn-provider-view", "epoch", "notion", questionID, 1, "notion.confirm_write", `{}`, `["allow"]`, taskID, 0, 0, "pending", "", "", 0, "", 0, `[]`, "", 1000, 1000)
+		_, err = s.db.Exec(`INSERT INTO provider_questions(`+questionColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','','','','')`, questionID, "cn-provider-view", "epoch", "notion", questionID, 1, "notion.confirm_write", `{}`, `["allow"]`, taskID, 0, 0, "pending", "", "", 0, "", 0, `[]`, "", 1000, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -620,7 +620,7 @@ func TestDomainMigrationFromVersionEightMarksUnreadableSkillHash(t *testing.T) {
 		t.Fatalf("migration bricked a database with an unreadable skill file: %v", err)
 	}
 	var version int
-	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 9 {
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 	sources, err := s.SkillSources(context.Background(), "work")

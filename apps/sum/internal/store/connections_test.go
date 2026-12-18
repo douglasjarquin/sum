@@ -170,7 +170,7 @@ func TestExpiredProviderQuestionSettlementCommitsExpiration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired", 1005)
+	_, _, err = s.BeginQuestionSettlement(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired", "remote-expired", 1005)
 	if err == nil || err.Error() != "provider question expired" {
 		t.Fatalf("expired settlement error: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestExpiredProviderQuestionSettlementCommitsExpiration(t *testing.T) {
 	if err != nil || question.State != "expired" {
 		t.Fatalf("expired settlement did not commit expiration: %+v %v", question, err)
 	}
-	_, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired-again", 1006)
+	_, _, err = s.BeginQuestionSettlement(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired-again", "remote-expired", 1006)
 	if err == nil || err.Error() != "provider question is expired" {
 		t.Fatalf("already expired settlement error: %v", err)
 	}
@@ -387,7 +387,14 @@ func TestProviderQuestionActionCompletionIsAtomicAndReopensOnlyAfterAllow(t *tes
 	if _, execute, err = s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1004}); !errors.Is(err, ErrActionTerminal) || execute {
 		t.Fatalf("pending question reopened execute=%v err=%v", execute, err)
 	}
-	if _, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "settle-write", 1005); err != nil {
+	if _, drive, err := s.BeginQuestionSettlement(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "settle-write", "remote-settle-write", 1005); err != nil || drive != SettlementTransmit {
+		t.Fatalf("begin settlement drive=%v err=%v", drive, err)
+	}
+	// A journaled but unconfirmed settlement must never reopen the write.
+	if _, execute, err = s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1005}); !errors.Is(err, ErrActionTerminal) || execute {
+		t.Fatalf("unconfirmed settlement reopened execute=%v err=%v", execute, err)
+	}
+	if _, err = s.ConfirmQuestionSettlement(ctx, question.QuestionID, "remote-settle-write", jsontext.Value(`{"settled":true}`), "token-write", 1005); err != nil {
 		t.Fatal(err)
 	}
 	reopened, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1006})
