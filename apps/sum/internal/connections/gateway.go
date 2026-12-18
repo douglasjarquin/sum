@@ -265,7 +265,18 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 		input.SettlementQuestionID = settlementQuestionID
 		proof, proofErr := g.verifiedSettlementProof(ctx, input, connection)
 		if proofErr != nil {
-			if mutating {
+			// Missing custody after a portable restore is unverifiable pre-dispatch
+			// state, not evidence that the write failed. Leave the intent pending and
+			// annotate the exact hold so the same invocation can re-enter after
+			// evidence-bearing proof recovery; all other provenance violations remain
+			// hard failures.
+			proofClass, _, _, _ := ClassifyFailure(proofErr)
+			if mutating && proofClass == store.RoutineRecoverySettlementProof {
+				held, holdErr := g.store.MarkActionIntentSettlementProofHold(ctx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, proofErr.Error(), now)
+				if holdErr == nil {
+					result.Intent = &held
+				}
+			} else if mutating {
 				failed, completeErr := g.completeActionIntent(ctx, intent, "failed", "", "settlement proof verification failed: "+proofErr.Error())
 				if completeErr == nil || errors.Is(completeErr, store.ErrActionCompletionSuperseded) {
 					result.Intent = &failed
@@ -357,6 +368,31 @@ func (g *Gateway) CredentialReady(ctx context.Context, connectionID string) (boo
 	return g.custody.State(ctx, key) == auth.StateReady, nil
 }
 
+// activeSettlementProofSecrets enumerates live settlement-proof material for
+// redaction only. A proof-carrying write can become uncertain after dispatch,
+// so readback receipts must be scrubbed with every ready proof in the exact
+// connection epoch before they are journaled or returned.
+func (g *Gateway) activeSettlementProofSecrets(ctx context.Context, connectionID, accountEpoch string) ([]string, error) {
+	refs, err := g.store.ListSettlementProofRefs(ctx, connectionID, accountEpoch)
+	if err != nil {
+		return nil, err
+	}
+	secrets := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if g.custody.State(ctx, ref) != auth.StateReady {
+			continue
+		}
+		record, getErr := g.custody.Get(ctx, ref)
+		if getErr != nil {
+			return nil, errors.New("settlement proof custody needed for receipt redaction is unreadable")
+		}
+		if record.Credential.TokenType == "settlement-proof" && record.Credential.AccessToken != "" {
+			secrets = append(secrets, record.Credential.AccessToken)
+		}
+	}
+	return secrets, nil
+}
+
 func (g *Gateway) ReconcileAction(ctx context.Context, actionCallID string) (store.ActionIntent, error) {
 	intent, err := g.store.InspectActionIntent(ctx, actionCallID)
 	if err != nil {
@@ -399,17 +435,33 @@ func (g *Gateway) ReconcileAction(ctx context.Context, actionCallID string) (sto
 	if err != nil {
 		return intent, err
 	}
-	receipt, applied, reconcileErr := adapter.Reconcile(ctx, connection, intent, credential)
+	proofSecrets, err := g.activeSettlementProofSecrets(ctx, intent.ConnectionID, intent.AccountEpoch)
+	if err != nil {
+		return intent, err
+	}
+	reconciliation, reconcileErr := adapter.Reconcile(ctx, connection, intent, credential, proofSecrets...)
 	if reconcileErr != nil {
 		return intent, reconcileErr
 	}
-	state := "failed"
-	errorText := "provider readback did not find the uncertain write"
+	state := reconciliation.State
+	errorText := reconciliation.Reason
 	receiptText := ""
-	if applied {
-		state = "confirmed"
+	switch state {
+	case ReconcileConfirmed:
+		if reconciliation.Receipt != nil {
+			receiptText = reconciliation.Receipt.String()
+		}
 		errorText = ""
-		receiptText = receipt.String()
+	case ReconcileFailed:
+		if errorText == "" {
+			errorText = "provider readback verified the uncertain write was not applied"
+		}
+	case ReconcileUncertain:
+		if errorText == "" {
+			errorText = "provider readback could not verify whether the uncertain write was applied"
+		}
+	default:
+		return intent, errors.New("adapter returned an invalid reconciliation state")
 	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	completed, err := g.store.ReconcileActionIntent(persistCtx, intent.ActionCallID, intent.ConnectionID, intent.AccountEpoch, state, receiptText, errorText, g.now().UnixMilli())

@@ -60,10 +60,11 @@ const (
 
 	RoutineEventSourceGitHubCIFailure = "github.ci.failure"
 
-	RoutineRecoveryTransport   = "transport"
-	RoutineRecoveryRateLimit   = "rate_limit"
-	RoutineRecoveryQuotaWait   = "quota_wait"
-	RoutineRecoveryAuthFailure = "auth_failure"
+	RoutineRecoveryTransport       = "transport"
+	RoutineRecoveryRateLimit       = "rate_limit"
+	RoutineRecoveryQuotaWait       = "quota_wait"
+	RoutineRecoveryAuthFailure     = "auth_failure"
+	RoutineRecoverySettlementProof = "settlement_proof"
 
 	RoutineScreeningPassNoCondition = "pass_no_condition"
 	RoutineScreeningPassRequired    = "pass_required"
@@ -80,7 +81,10 @@ const (
 	RoutineEventMaxPollSeconds int64 = 3600
 )
 
-var ErrRoutineBindingInvalid = errors.New("routine connection binding is not current")
+var (
+	ErrRoutineBindingInvalid         = errors.New("routine connection binding is not current")
+	ErrRoutineBindingAuthUnavailable = errors.New("routine connection binding is waiting for credential availability")
+)
 
 type RoutineScheduleSpec struct {
 	Timezone        string   `json:"timezone"`

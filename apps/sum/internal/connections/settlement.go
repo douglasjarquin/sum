@@ -154,6 +154,26 @@ func (g *Gateway) noteSettlementError(ctx context.Context, question store.Provid
 	return question, errors.New(message)
 }
 
+func (g *Gateway) expireSettlementIfDue(ctx context.Context, question store.ProviderQuestion) (store.ProviderQuestion, bool, error) {
+	now := g.now().UnixMilli()
+	if question.ExpiresAt == 0 || question.ExpiresAt > now {
+		return question, false, nil
+	}
+	expired, err := g.store.ExpireQuestionSettlement(ctx, question.QuestionID, question.SettlementRemoteKey, now)
+	return expired, true, err
+}
+
+func (g *Gateway) settlementRequestContext(ctx context.Context, question store.ProviderQuestion) (context.Context, context.CancelFunc) {
+	if question.ExpiresAt == 0 {
+		return ctx, func() {}
+	}
+	remaining := time.UnixMilli(question.ExpiresAt).Sub(g.now())
+	if remaining <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, remaining)
+}
+
 // transmitSettlement performs one settlement transmission only after the exact
 // row has been revalidated under the connection lock. Every duplicate conflict
 // is resolved through evidence-bearing readback, and the drive depth is bounded.
@@ -173,8 +193,25 @@ func (g *Gateway) transmitSettlement(ctx context.Context, question store.Provide
 	if err != nil {
 		return g.noteSettlementError(ctx, question, err.Error())
 	}
-	outcome, actionErr := validation.settler.SettleQuestion(ctx, SettleQuestionRequest{Connection: validation.connection, Credential: credential, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: question.SettlementOperation, Choice: question.SettledChoice, ContinuationRef: question.ContinuationRef, IdempotencyKey: question.SettlementRemoteKey, Now: g.now()})
+	// Credential lookup can be slow enough to cross the provider deadline. The
+	// expiry check at validation time is therefore not sufficient: expire the
+	// journaled row here, before any settlement byte can be transmitted.
+	if expired, due, expireErr := g.expireSettlementIfDue(ctx, question); expireErr != nil {
+		return question, expireErr
+	} else if due {
+		return expired, nil
+	}
+	sendCtx, cancel := g.settlementRequestContext(ctx, question)
+	outcome, actionErr := validation.settler.SettleQuestion(sendCtx, SettleQuestionRequest{Connection: validation.connection, Credential: credential, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: question.SettlementOperation, Choice: question.SettledChoice, ContinuationRef: question.ContinuationRef, IdempotencyKey: question.SettlementRemoteKey, Now: g.now(), ExpiresAt: question.ExpiresAt, Clock: g.now})
+	cancel()
 	if actionErr != nil {
+		if actionErr.Kind == settlementExpiredKind {
+			expired, expireErr := g.store.ExpireQuestionSettlement(ctx, question.QuestionID, question.SettlementRemoteKey, g.now().UnixMilli())
+			if expireErr != nil {
+				return question, expireErr
+			}
+			return expired, nil
+		}
 		if actionErr.PreDispatch {
 			return g.noteSettlementError(ctx, question, actionErr.Message)
 		}
@@ -193,7 +230,7 @@ func (g *Gateway) transmitSettlement(ctx context.Context, question store.Provide
 // the exact settlement identity without containing or revealing the provider
 // continuation token itself.
 func settlementProofRef(question store.ProviderQuestion) string {
-	sum := sha256.Sum256([]byte("settlement-proof\x00" + question.ConnectionID + "\x00" + question.AccountEpoch + "\x00" + question.QuestionID + "\x00" + question.SettlementRemoteKey))
+	sum := sha256.Sum256([]byte("settlement-proof\x00" + question.ConnectionID + "\x00" + question.AccountEpoch + "\x00" + question.QuestionID + "\x00" + question.ProviderRequestID + "\x00" + fmt.Sprint(question.ProviderRequestVersion) + "\x00" + question.SettlementRemoteKey))
 	return "settlement-proof/" + hex.EncodeToString(sum[:])
 }
 
@@ -247,6 +284,23 @@ func (g *Gateway) confirmSettlement(ctx context.Context, question store.Provider
 	// The provider confirmed but the confirmation journal is unsafe. The
 	// question must become uncertain rather than replay: reconciliation reads
 	// the provider's own settlement state and converges without retransmission.
+	// Because SQLite did not commit the reference, the freshly written proof is
+	// otherwise orphaned; remove it before reporting the journal failure. First
+	// re-read the row: an idempotent confirmation race may already have committed
+	// the same reference, in which case this proof is live retry evidence rather
+	// than an orphan.
+	preserveProof := false
+	if fresh, inspectErr := g.store.InspectProviderQuestion(context.WithoutCancel(ctx), question.QuestionID); inspectErr == nil {
+		preserveProof = fresh.SettlementRemoteKey == question.SettlementRemoteKey && fresh.SettlementReceiptRef == ref && (fresh.State == "allowed" || fresh.State == "declined")
+	}
+	if !preserveProof {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cleanupErr := g.custody.Delete(cleanupCtx, ref)
+		cleanupCancel()
+		if cleanupErr != nil {
+			err = errors.Join(err, errors.New("orphaned settlement proof cleanup failed"), cleanupErr)
+		}
+	}
 	if uncertain, markErr := g.uncertainSettlement(ctx, question, "settlement confirmation journal failed after the provider confirmed"); markErr == nil {
 		return uncertain, errors.Join(errors.New("settlement confirmation persistence failed"), err)
 	}
@@ -290,7 +344,9 @@ func (g *Gateway) reconcileSettlement(ctx context.Context, question store.Provid
 	if err != nil {
 		return g.noteSettlementError(ctx, question, err.Error())
 	}
-	status, actionErr := validation.settler.InspectSettlement(ctx, validation.connection, question.ProviderRequestID, question.ProviderRequestVersion, credential, g.now())
+	readCtx, cancel := g.settlementRequestContext(ctx, question)
+	status, actionErr := validation.settler.InspectSettlement(readCtx, validation.connection, question.ProviderRequestID, question.ProviderRequestVersion, credential, g.now())
+	cancel()
 	if actionErr != nil {
 		if actionErr.Kind == "uncertain" {
 			return g.uncertainSettlement(ctx, question, actionErr.Message)
@@ -301,6 +357,12 @@ func (g *Gateway) reconcileSettlement(ctx context.Context, question store.Provid
 		return g.uncertainSettlement(ctx, question, "provider settlement readback did not verify the exact request identity and version")
 	}
 	if !status.Settled {
+		// Negative evidence that nevertheless carries a positive choice or a
+		// receipt token is internally contradictory. It is uncertainty, never
+		// authorization to replay the decision.
+		if status.Choice != "" || status.Token != "" {
+			return g.uncertainSettlement(ctx, question, "provider settlement readback was contradictory negative evidence")
+		}
 		return g.transmitSettlement(ctx, question, depth+1)
 	}
 	if status.Choice != question.SettledChoice {
@@ -327,7 +389,8 @@ func (g *Gateway) ReconcileQuestionSettlement(ctx context.Context, questionID st
 		return question, err
 	}
 	legacy := (question.State == "allowed" || question.State == "declined") && question.SettlementRemoteKey == "" && question.SettlementReceiptRef == "" && len(question.SettlementReceipt) == 0
-	if question.State != "settling" && question.State != "uncertain" && !legacy {
+	proofRecoveryCandidate := question.State == "allowed" && question.SettlementRemoteKey != "" && question.SettlementReceiptRef != ""
+	if question.State != "settling" && question.State != "uncertain" && !legacy && !proofRecoveryCandidate {
 		return question, nil
 	}
 	unlock := g.store.LockConnection(question.ConnectionID)
@@ -350,7 +413,7 @@ func (g *Gateway) ReconcileQuestionSettlement(ctx context.Context, questionID st
 		fresh = recovered
 	}
 	if fresh.State != "settling" && fresh.State != "uncertain" {
-		return fresh, nil
+		return g.recoverTerminalSettlementProof(ctx, fresh)
 	}
 	return g.reconcileSettlement(ctx, fresh, 0)
 }
@@ -378,19 +441,137 @@ func isDuplicateSettlementRejection(actionErr *ActionError) bool {
 	return actionErr != nil && actionErr.Kind == "duplicate_settlement"
 }
 
+const (
+	settlementProofReady   = "ready"
+	settlementProofMissing = "missing"
+)
+
+// settlementProofRecord validates both the derived SQLite reference and the
+// custody record's settlement-proof role before returning secret material.
+// Accepting any ready bearer credential here would let a substituted OAuth
+// custody key act as a settlement proof, so every mismatch is fail-closed.
+func (g *Gateway) settlementProofRecord(ctx context.Context, question store.ProviderQuestion) (auth.Record, string, error) {
+	var empty auth.Record
+	if question.State != "allowed" || question.SettlementReceiptRef == "" {
+		return empty, "", errors.New("settlement question is not remotely confirmed")
+	}
+	expectedRef := settlementProofRef(question)
+	if question.SettlementReceiptRef != expectedRef {
+		return empty, "", errors.New("settlement proof reference does not match the exact journaled settlement identity")
+	}
+	state := g.custody.State(ctx, question.SettlementReceiptRef)
+	if state == auth.StateUnavailable {
+		return empty, settlementProofMissing, nil
+	}
+	if state != auth.StateReady {
+		return empty, "", errors.New("settlement proof custody record is not in a ready state")
+	}
+	record, err := g.custody.Get(ctx, question.SettlementReceiptRef)
+	if err != nil {
+		return empty, "", errors.New("settlement proof custody record is unavailable")
+	}
+	if record.State != auth.StateReady || record.Credential.TokenType != "settlement-proof" || record.Credential.AccessToken == "" {
+		return empty, "", errors.New("settlement proof custody record has the wrong credential role")
+	}
+	return record, settlementProofReady, nil
+}
+
+// SettlementProofReady reports whether the exact verified proof for an allowed
+// question is currently usable. It exposes only availability, never material.
+func (g *Gateway) SettlementProofReady(ctx context.Context, questionID string) (bool, error) {
+	question, err := g.store.InspectProviderQuestion(ctx, questionID)
+	if err != nil {
+		return false, err
+	}
+	_, availability, err := g.settlementProofRecord(ctx, question)
+	if err != nil {
+		return false, err
+	}
+	return availability == settlementProofReady, nil
+}
+
 // settlementProofFor loads the exact verified settlement evidence for a
 // question-gated action retry from private custody. SQLite carries only the
 // opaque reference; the token itself never enters snapshots, views, receipts,
 // or CLI output.
 func (g *Gateway) settlementProofFor(ctx context.Context, question store.ProviderQuestion) (*SettlementProof, error) {
-	if question.State != "allowed" || question.SettlementReceiptRef == "" {
-		return nil, errors.New("settlement question is not remotely confirmed")
+	record, availability, err := g.settlementProofRecord(ctx, question)
+	if err != nil {
+		return nil, err
 	}
-	record, err := g.custody.Get(ctx, question.SettlementReceiptRef)
-	if err != nil || record.State != auth.StateReady || record.Credential.AccessToken == "" {
+	if availability == settlementProofMissing {
+		return nil, &ClassifiedError{Class: store.RoutineRecoverySettlementProof, Message: "settlement proof custody is missing after restore; reconcile the provider question before resuming the write"}
+	}
+	if availability != settlementProofReady {
 		return nil, errors.New("settlement proof custody record is unavailable")
 	}
 	return &SettlementProof{RequestID: question.ProviderRequestID, Version: question.ProviderRequestVersion, Choice: question.SettledChoice, Token: record.Credential.AccessToken}, nil
+}
+
+// recoverConfirmedSettlementProof restores a missing terminal proof solely
+// from evidence-bearing provider settlement readback. It performs no
+// retransmission and writes no journal row: the remote evidence must prove the
+// exact confirmed request/version/choice before custody.Put recreates the
+// derived proof record atomically under the connection lock.
+func (g *Gateway) recoverConfirmedSettlementProof(ctx context.Context, question store.ProviderQuestion) error {
+	connection, settler, err := g.settlementDriveParts(ctx, question)
+	if err != nil {
+		return err
+	}
+	if connection.AccountEpoch != question.AccountEpoch {
+		return errors.New("settlement proof recovery belongs to a replaced connection epoch")
+	}
+	if connection.Status != store.ConnectionActive {
+		return errors.New("settlement proof recovery requires an active reauthenticated connection")
+	}
+	credential, err := credentialFor(ctx, g.custody, connection)
+	if err != nil {
+		return err
+	}
+	status, actionErr := settler.InspectSettlement(ctx, connection, question.ProviderRequestID, question.ProviderRequestVersion, credential, g.now())
+	if actionErr != nil {
+		return errors.New("settlement proof recovery could not read provider evidence: " + actionErr.Message)
+	}
+	if status.RequestID != question.ProviderRequestID || status.Version != question.ProviderRequestVersion {
+		return errors.New("settlement proof recovery evidence did not verify the exact request identity")
+	}
+	if !status.Settled {
+		if status.Choice != "" || status.Token != "" {
+			return errors.New("settlement proof recovery readback was contradictory negative evidence")
+		}
+		return errors.New("settlement proof recovery found authoritative non-delivery for a locally confirmed settlement")
+	}
+	if status.Choice != question.SettledChoice || status.Token == "" {
+		return errors.New("settlement proof recovery evidence did not verify the exact journaled choice")
+	}
+	putCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return g.custody.Put(putCtx, settlementProofRef(question), auth.Credential{AccessToken: status.Token, TokenType: "settlement-proof"})
+}
+
+// recoverTerminalSettlementProof handles one terminal confirmed question whose
+// SQLite journal survived a portable restore while its private proof custody
+// did not. Missing allowed proof is restored only through provider readback.
+// Corrupt, substituted, or wrong-role records remain hard errors rather than
+// being overwritten.
+func (g *Gateway) recoverTerminalSettlementProof(ctx context.Context, question store.ProviderQuestion) (store.ProviderQuestion, error) {
+	if question.State != "allowed" || question.SettlementRemoteKey == "" || question.SettlementReceiptRef == "" {
+		return question, nil
+	}
+	_, availability, err := g.settlementProofRecord(ctx, question)
+	if err != nil {
+		return question, err
+	}
+	if availability == settlementProofReady {
+		return question, nil
+	}
+	if availability != settlementProofMissing {
+		return question, errors.New("settlement proof custody record is unavailable")
+	}
+	if err := g.recoverConfirmedSettlementProof(ctx, question); err != nil {
+		return question, err
+	}
+	return question, nil
 }
 
 // verifiedSettlementProof loads the exact settlement question a resumed

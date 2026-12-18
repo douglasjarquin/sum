@@ -475,3 +475,45 @@ func TestProviderQuestionActionCompletionRequiresExactOriginatingStep(t *testing
 		t.Fatalf("mismatched completion persisted questions: %+v err=%v", questions, listErr)
 	}
 }
+
+func TestActionIntentRevalidationPreservesSettlementProofHolds(t *testing.T) {
+	ctx := t.Context()
+	s := openConnectionStore(t)
+	connection, err := s.RegisterConnection(ctx, notionSpec("http://127.0.0.1"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	if _, err = s.GrantConnection(ctx, GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: "notion.update_page", TargetScope: scope, GrantKind: "standing", GrantedBy: "owner", OriginatingAuthority: "test"}, 1001); err != nil {
+		t.Fatal(err)
+	}
+	held, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "proof-hold", RequestDigest: strings.Repeat("a", 64), Now: 1002})
+	if err != nil || !execute {
+		t.Fatalf("begin proof hold intent: %+v execute=%v err=%v", held, execute, err)
+	}
+	ordinary, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "ordinary-pending", RequestDigest: strings.Repeat("b", 64), Now: 1002})
+	if err != nil || !execute {
+		t.Fatalf("begin ordinary intent: %+v execute=%v err=%v", ordinary, execute, err)
+	}
+	held, err = s.MarkActionIntentSettlementProofHold(ctx, held.ActionCallID, held.ConnectionID, held.AccountEpoch, "settlement proof custody is missing after restore", 1003)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RevalidateActionIntents(ctx, 1004); err != nil {
+		t.Fatal(err)
+	}
+	held, err = s.InspectActionIntent(ctx, held.ActionCallID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held.State != "pending" || !strings.HasPrefix(held.ErrorText, ActionIntentSettlementProofHoldPrefix) {
+		t.Fatalf("settlement-proof hold was restarted as an uncertain write: %+v", held)
+	}
+	ordinary, err = s.InspectActionIntent(ctx, ordinary.ActionCallID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ordinary.State != "uncertain" {
+		t.Fatalf("ordinary pending write was not conservatively marked uncertain: %+v", ordinary)
+	}
+}

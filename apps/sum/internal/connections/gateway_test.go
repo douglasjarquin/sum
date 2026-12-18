@@ -260,7 +260,7 @@ func TestMutatingActionReceiptReuseDigestMismatchUncertaintyAndReconciliation(t 
 			mu.Lock()
 			content := writeContents["page-1"]
 			mu.Unlock()
-			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: content}
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "content": content}}
 		}
 		return mcptest.ToolOutcome{}
 	}
@@ -582,9 +582,9 @@ func TestNotionReconciliationRefusesTruncatedReadback(t *testing.T) {
 	}
 	connection := store.Connection{Provider: "notion", ServerURL: fake.URL()}
 	adapter := DefaultAdapters(fake.HTTPClient())["notion"]
-	_, applied, err := adapter.Reconcile(t.Context(), connection, intent, credential)
-	if err == nil || applied {
-		t.Fatalf("truncated reconciliation readback was settled: applied=%v err=%v", applied, err)
+	reconciliation, err := adapter.Reconcile(t.Context(), connection, intent, credential)
+	if err == nil || reconciliation.State == ReconcileConfirmed {
+		t.Fatalf("truncated reconciliation readback was settled: %+v err=%v", reconciliation, err)
 	}
 }
 
@@ -668,7 +668,7 @@ func TestReconcileUsesRecordedGrantProvenanceAfterRevocation(t *testing.T) {
 			mu.Lock()
 			content := writeContent
 			mu.Unlock()
-			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: content}
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "content": content}}
 		}
 		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
 	})

@@ -174,8 +174,8 @@ func (a *fakeAdapter) callCount(actionID, contains string) int {
 	return total
 }
 
-func (a *fakeAdapter) Reconcile(context.Context, store.Connection, store.ActionIntent, auth.Credential) (jsontext.Value, bool, error) {
-	return nil, false, errors.New("not implemented")
+func (a *fakeAdapter) Reconcile(context.Context, store.Connection, store.ActionIntent, auth.Credential, ...string) (connections.ReconciliationResult, error) {
+	return connections.ReconciliationResult{}, errors.New("not implemented")
 }
 
 type mutableClock struct {

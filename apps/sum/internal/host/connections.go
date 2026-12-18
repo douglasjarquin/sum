@@ -81,7 +81,7 @@ func (h *Host) removeConnection(ctx context.Context, connectionID string, now in
 		return connection, err
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	cleanupErr := h.oauth.DiscardEpoch(cleanupCtx, connectionID, prior.AccountEpoch)
+	cleanupErr := h.oauth.DiscardConnection(cleanupCtx, connectionID, prior.AccountEpoch)
 	cancel()
 	if cleanupErr != nil {
 		return connection, errors.New("connection removed, but credential custody cleanup failed")

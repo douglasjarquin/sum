@@ -5,6 +5,7 @@ import (
 	stdjson "encoding/json"
 	"encoding/json/jsontext"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -495,4 +496,139 @@ func TestMCPReceiptRedactsNestedProofText(t *testing.T) {
 	if strings.Contains(result.String(), token) {
 		t.Fatalf("mcp receipt leaked nested proof text: %s", result.String())
 	}
+}
+
+func TestMCPExactIntegerDecodingRejectsPrecisionLoss(t *testing.T) {
+	for _, raw := range []jsontext.Value{
+		jsontext.Value(`3.00000000000000001`),
+		jsontext.Value(`3.0`),
+		jsontext.Value(`3e0`),
+		jsontext.Value(`03`),
+		jsontext.Value(`9223372036854775808`),
+	} {
+		if value, ok := exactJSONInt64(raw); ok {
+			t.Fatalf("precision-losing or noncanonical integer %s decoded as %d", raw, value)
+		}
+	}
+	if value, ok := exactJSONInt64(jsontext.Value(`3`)); !ok || value != 3 {
+		t.Fatalf("canonical integer did not decode exactly: %d %v", value, ok)
+	}
+
+	evidence := jsontext.Value(`{"settled":true,"choice":"allow","receipt_token":"test-only-precision","request_id":"rq-precision","version":1.00000000000000001}`)
+	if settled, _, _, err := decodeMCPSettlementEvidence(evidence, "rq-precision", 1); err == nil || settled {
+		t.Fatalf("precision-losing settlement version was accepted: settled=%v err=%v", settled, err)
+	}
+	duplicate := jsontext.Value(`{"duplicate_settlement":true,"request_id":"rq-precision","version":1.00000000000000001}`)
+	if exactMCPDuplicateSettlement(duplicate, "rq-precision", 1) {
+		t.Fatal("precision-losing duplicate-settlement version was accepted as exact evidence")
+	}
+
+	for _, sse := range []bool{false, true} {
+		framing := "json"
+		if sse {
+			framing = "sse"
+		}
+		t.Run(framing+" fractional JSON-RPC id fails closed", func(t *testing.T) {
+			fake := mcptest.NewNotion()
+			defer fake.Close()
+			fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+				if !strings.Contains(string(raw), "tools/call") {
+					return false
+				}
+				id := mcpRequestID(t, raw)
+				structured, _ := stdjson.Marshal(mcpReadToolResult())
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d.00000000000000001,"result":%s}`, id, structured)
+				if sse {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", body)
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, body)
+				}
+				return true
+			}
+			adapter := newNotionMCPAdapter(fake.HTTPClient())
+			_, actionErr := adapter.Execute(t.Context(), ExecuteRequest{Connection: mcpConnection(fake.URL()), ActionID: "notion.read_page", Payload: jsontext.Value(`{"page_id":"page-1"}`), Credential: mcpCredential(), Now: time.Now()})
+			if actionErr == nil {
+				t.Fatalf("fractional JSON-RPC id was accepted over %s", framing)
+			}
+			if !strings.Contains(actionErr.Message, "exact integer request id") && !strings.Contains(actionErr.Message, "could not be read") {
+				t.Fatalf("fractional JSON-RPC id over %s failed for an unrelated reason: %+v", framing, actionErr)
+			}
+		})
+	}
+}
+
+func TestMCPClosedToolSchemasFailClosed(t *testing.T) {
+	undeclaredRequired := jsontext.Value(`{"type":"object","properties":{"page_id":{"type":"string"},"content":{"type":"string"}},"required":["page_id","content","workspace_id"],"additionalProperties":false}`)
+	if err := validateMCPToolSchema(mcpToolNotionUpdatePage, undeclaredRequired); err == nil || !strings.Contains(err.Error(), "undeclared field workspace_id") {
+		t.Fatalf("closed schema requiring undeclared workspace_id was accepted: %v", err)
+	}
+
+	validClosed, err := validatedMCPToolSchema(mcpToolNotionUpdatePage, jsontext.Value(`{"type":"object","properties":{"page_id":{"type":"string"},"content":{"type":"string"}},"required":["page_id","content"],"additionalProperties":false}`))
+	if err != nil {
+		t.Fatalf("valid closed schema rejected: %v", err)
+	}
+	if err = validateMCPToolArguments(mcpToolNotionUpdatePage, validClosed, map[string]any{"page_id": "page-1", "content": "x", "workspace_id": "ws-1"}); err == nil || !strings.Contains(err.Error(), "undeclared field workspace_id") {
+		t.Fatalf("closed-schema outgoing argument was accepted: %v", err)
+	}
+	if err = validateMCPToolArguments(mcpToolNotionUpdatePage, validClosed, map[string]any{"page_id": "page-1"}); err == nil || !strings.Contains(err.Error(), "omit schema-required field content") {
+		t.Fatalf("outgoing arguments missing a schema-required field were accepted: %v", err)
+	}
+
+	t.Run("tools/list rejects impossible closed schema before dispatch", func(t *testing.T) {
+		fake := mcptest.NewNotion()
+		defer fake.Close()
+		var schema map[string]any
+		if err := stdjson.Unmarshal([]byte(undeclaredRequired), &schema); err != nil {
+			t.Fatal(err)
+		}
+		fake.Schemas = map[string]map[string]any{mcpToolNotionUpdatePage: schema}
+		adapter := newNotionMCPAdapter(fake.HTTPClient())
+		_, actionErr := adapter.Execute(t.Context(), ExecuteRequest{Connection: mcpConnection(fake.URL()), ActionID: "notion.update_page", Payload: jsontext.Value(`{"page_id":"page-1","content":"x"}`), Credential: mcpCredential(), Now: time.Now()})
+		if actionErr == nil || !strings.Contains(actionErr.Message, "undeclared field workspace_id") {
+			t.Fatalf("impossible closed catalog schema was accepted: %+v", actionErr)
+		}
+		if got := fake.ToolCalls(mcpToolNotionUpdatePage); got != 0 {
+			t.Fatalf("impossible closed schema still dispatched %d writes", got)
+		}
+	})
+
+	t.Run("closed settlement schema rejects undeclared outgoing fields before dispatch", func(t *testing.T) {
+		fake := mcptest.NewNotion()
+		defer fake.Close()
+		closed := map[string]any{"type": "object", "properties": map[string]any{"request_id": map[string]any{"type": "string"}, "version": map[string]any{"type": "integer"}, "choice": map[string]any{"type": "string"}}, "required": []any{"request_id", "version", "choice"}, "additionalProperties": false}
+		fake.Schemas = map[string]map[string]any{mcpToolSettleQuestion: closed}
+		adapter := newNotionMCPAdapter(fake.HTTPClient())
+		_, actionErr := adapter.SettleQuestion(t.Context(), SettleQuestionRequest{Connection: mcpConnection(fake.URL()), Credential: mcpCredential(), ProviderRequestID: "rq-schema", RequestVersion: 1, Operation: "allow", Choice: "allow", ContinuationRef: "continuation", IdempotencyKey: "key", Now: time.Now()})
+		if actionErr == nil || !strings.Contains(actionErr.Message, "undeclared field") {
+			t.Fatalf("closed settlement schema accepted undeclared outgoing fields: %+v", actionErr)
+		}
+		if got := fake.ToolCalls(mcpToolSettleQuestion); got != 0 {
+			t.Fatalf("closed settlement schema dispatched %d times", got)
+		}
+	})
+
+	t.Run("outgoing workspace argument rejected before dispatch", func(t *testing.T) {
+		fake := mcptest.NewNotion()
+		defer fake.Close()
+		closed := map[string]any{"type": "object", "properties": map[string]any{"page_id": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, "required": []any{"page_id", "content"}, "additionalProperties": false}
+		fake.Schemas = map[string]map[string]any{mcpToolNotionUpdatePage: closed}
+		fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+			if tool == mcpToolNotionReadPage {
+				return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
+			}
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
+		}
+		adapter := newNotionMCPAdapter(fake.HTTPClient())
+		_, actionErr := adapter.Execute(t.Context(), ExecuteRequest{Connection: mcpConnection(fake.URL()), ActionID: "notion.update_page", Payload: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"x"}`), Credential: mcpCredential(), Now: time.Now()})
+		if actionErr == nil || !strings.Contains(actionErr.Message, "undeclared field") {
+			t.Fatalf("closed-schema outgoing workspace argument reached dispatch: %+v", actionErr)
+		}
+		if got := fake.ToolCalls(mcpToolNotionUpdatePage); got != 0 {
+			t.Fatalf("closed-schema invalid arguments dispatched %d writes", got)
+		}
+	})
 }

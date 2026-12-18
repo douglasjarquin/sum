@@ -415,6 +415,28 @@ func (s *Service) resumeTypedRecovery(ctx context.Context, detail store.RoutineR
 		if readyErr != nil || !ready {
 			return false, nil
 		}
+	case store.RoutineRecoverySettlementProof:
+		pendingIndex := int64(-1)
+		for index, step := range detail.Steps {
+			if step.State == store.RoutineStepPending {
+				pendingIndex = int64(index)
+				break
+			}
+		}
+		if pendingIndex < 0 || pendingIndex >= int64(len(detail.Revision.Steps)) {
+			return false, errors.New("settlement-proof recovery run has no exact pending step")
+		}
+		questionID := detail.Steps[pendingIndex].SettlementQuestionID
+		if questionID == "" {
+			return false, errors.New("settlement-proof recovery step has no exact provider question")
+		}
+		ready, readyErr := s.gateway.SettlementProofReady(ctx, questionID)
+		if readyErr != nil {
+			return false, readyErr
+		}
+		if !ready {
+			return false, nil
+		}
 	default:
 		return false, fmt.Errorf("routine run %d waits in unknown recovery class %s", detail.Run.RunID, detail.Run.RecoveryClass)
 	}
@@ -521,6 +543,9 @@ func (s *Service) executeGatewayStep(ctx context.Context, detail store.RoutineRu
 		return stepWaiting, err
 	}
 	if err = s.store.ValidateRoutineBindings(ctx, detail.Revision, s.now().UnixMilli()); err != nil {
+		if errors.Is(err, store.ErrRoutineBindingAuthUnavailable) {
+			return s.enterStepRecovery(ctx, detail, stepIndex, store.RoutineRecoveryAuthFailure, 0, err)
+		}
 		return stepWaiting, err
 	}
 	input, err := renderJSONInput(spec.Input, data)
@@ -558,6 +583,9 @@ func (s *Service) executeGatewayStep(ctx context.Context, detail store.RoutineRu
 		return stepWaiting, nil
 	}
 	if invokeErr != nil {
+		if class, _, _, classified := connections.ClassifyFailure(invokeErr); classified && class == store.RoutineRecoverySettlementProof {
+			return s.enterStepRecovery(ctx, detail, stepIndex, class, 0, invokeErr)
+		}
 		intent := result.Intent
 		if intent == nil {
 			found, findErr := s.store.FindActionIntent(ctx, binding.ConnectionID, binding.AccountEpoch, idempotencyKey)
@@ -633,7 +661,7 @@ const (
 func (s *Service) enterStepRecovery(ctx context.Context, detail store.RoutineRunDetail, stepIndex int64, class string, retryAfterMS int64, invokeErr error) (stepOutcome, error) {
 	nowMS := s.now().UnixMilli()
 	attempts := detail.Run.RecoveryAttempts + 1
-	if attempts > stepMaxRecoveryTries {
+	if class != store.RoutineRecoverySettlementProof && attempts > stepMaxRecoveryTries {
 		return stepWaiting, fmt.Errorf("routine step exhausted %d bounded %s recovery attempts: %w", stepMaxRecoveryTries, class, invokeErr)
 	}
 	var retryAfterAt int64
@@ -657,6 +685,11 @@ func (s *Service) enterStepRecovery(ctx context.Context, detail store.RoutineRun
 			backoff = stepTransportCapMS
 		}
 		retryAfterAt = nowMS + backoff
+	case store.RoutineRecoverySettlementProof:
+		// Settlement-proof custody has no time-based retry deadline. The run is
+		// held until proof availability changes through evidence-bearing question
+		// reconciliation; the scheduler may inspect it cheaply on every pass.
+		retryAfterAt = 0
 	case store.RoutineRecoveryAuthFailure:
 		// Auth recovery never busy-loops a locked or revoked credential: a
 		// bounded long backoff spaces a small number of honest retries, so an

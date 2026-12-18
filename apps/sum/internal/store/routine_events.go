@@ -645,7 +645,7 @@ func (s *Store) SetRoutineRunRecovery(ctx context.Context, runID, stepIndex int6
 		return errors.New("routine run recovery requires exact run, step, class, reason, and time")
 	}
 	switch class {
-	case RoutineRecoveryTransport, RoutineRecoveryRateLimit, RoutineRecoveryQuotaWait, RoutineRecoveryAuthFailure:
+	case RoutineRecoveryTransport, RoutineRecoveryRateLimit, RoutineRecoveryQuotaWait, RoutineRecoveryAuthFailure, RoutineRecoverySettlementProof:
 	default:
 		return errors.New("unknown routine recovery class")
 	}
@@ -690,7 +690,7 @@ func (s *Store) ResumeRoutineRunRecovery(ctx context.Context, runID int64, now i
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE routine_runs SET state='running',recovery_class='',retry_after_at=0,recovery_reason='',error_text='',finished_at=0 WHERE run_id=? AND state='waiting_recovery' AND recovery_class IN ('transport','rate_limit','quota_wait','auth_failure')`, runID)
+	result, err := tx.ExecContext(ctx, `UPDATE routine_runs SET state='running',recovery_class='',retry_after_at=0,recovery_reason='',error_text='',finished_at=0 WHERE run_id=? AND state='waiting_recovery' AND recovery_class IN ('transport','rate_limit','quota_wait','auth_failure','settlement_proof')`, runID)
 	if err != nil {
 		return err
 	}

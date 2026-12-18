@@ -253,13 +253,13 @@ func TestMCPReconciliationReadbackFindsMarker(t *testing.T) {
 		if tool != "notion_read_page" {
 			return mcptest.ToolOutcome{}
 		}
-		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: `page body sum-action:ac_reconcile end`}
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "content": `page body sum-action:ac_reconcile end`}}
 	}
 	adapter := newNotionMCPAdapter(fake.HTTPClient())
 	intent := store.ActionIntent{ActionCallID: "ac_reconcile", ActionID: "notion.append_brief", TargetScope: store.TargetScope{PageID: "page-1"}}
-	_, applied, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
-	if err != nil || !applied {
-		t.Fatalf("mcp readback reconciliation: applied=%v err=%v", applied, err)
+	reconciliation, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
+	if err != nil || reconciliation.State != ReconcileConfirmed {
+		t.Fatalf("mcp readback reconciliation: %+v err=%v", reconciliation, err)
 	}
 	calls := fake.Calls()
 	if len(calls) != 1 || calls[0].Tool != "notion_read_page" {
@@ -271,12 +271,12 @@ func TestMCPReconciliationWithoutMarkerStaysUnapplied(t *testing.T) {
 	fake := mcptest.NewNotion()
 	defer fake.Close()
 	fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
-		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: "no marker here"}
+		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "content": "no marker here"}}
 	}
 	adapter := newNotionMCPAdapter(fake.HTTPClient())
 	intent := store.ActionIntent{ActionCallID: "ac_missing", ActionID: "notion.append_brief", TargetScope: store.TargetScope{PageID: "page-1"}}
-	_, applied, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
-	if err != nil || applied {
-		t.Fatalf("unmarked readback was treated as applied: applied=%v err=%v", applied, err)
+	reconciliation, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
+	if err != nil || reconciliation.State != ReconcileFailed {
+		t.Fatalf("unmarked authoritative readback was not a verified nonapplication: %+v err=%v", reconciliation, err)
 	}
 }

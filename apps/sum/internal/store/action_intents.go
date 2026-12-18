@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"uuid"
 )
+
+const ActionIntentSettlementProofHoldPrefix = "settlement_proof_hold:"
 
 var (
 	ErrActionDigestMismatch       = errors.New("action idempotency key was reused with a different request digest")
@@ -173,6 +176,31 @@ func (s *Store) BeginActionIntent(ctx context.Context, input ActionIntentInput) 
 		case "uncertain":
 			return existing, false, ErrActionUncertain
 		case "pending":
+			// A settlement-proof hold is a journaled pre-dispatch state: the write
+			// was reopened after its exact question was allowed, but private proof
+			// custody was missing before any byte reached the provider. It may be
+			// re-entered by the same exact routine invocation. An ordinary pending
+			// row remains in-progress because it can represent a dispatched write.
+			if strings.HasPrefix(existing.ErrorText, ActionIntentSettlementProofHoldPrefix) && existing.ProviderQuestionID != "" && input.RunID > 0 {
+				var questionState, receiptRef string
+				questionErr := tx.QueryRowContext(ctx, `SELECT state,settlement_receipt_ref FROM provider_questions WHERE question_id=? AND connection_id=? AND account_epoch=? AND originating_run_id=? AND originating_step_id=?`, existing.ProviderQuestionID, existing.ConnectionID, existing.AccountEpoch, input.RunID, input.StepID).Scan(&questionState, &receiptRef)
+				if questionErr == nil && questionState == "allowed" && receiptRef != "" {
+					reopened, reopenErr := tx.ExecContext(ctx, `UPDATE action_intents SET error_text='',updated_at=? WHERE action_call_id=? AND connection_id=? AND account_epoch=? AND state='pending' AND provider_question_id=?`, input.Now, existing.ActionCallID, existing.ConnectionID, existing.AccountEpoch, existing.ProviderQuestionID)
+					if reopenErr != nil {
+						return existing, false, reopenErr
+					}
+					if affected, affectedErr := reopened.RowsAffected(); affectedErr != nil {
+						return existing, false, affectedErr
+					} else if affected == 1 {
+						if commitErr := tx.Commit(); commitErr != nil {
+							return existing, false, commitErr
+						}
+						existing.ErrorText = ""
+						existing.UpdatedAt = input.Now
+						return existing, true, nil
+					}
+				}
+			}
 			return existing, false, ErrActionInProgress
 		case "failed":
 			if existing.ProviderQuestionID != "" && input.RunID > 0 {
@@ -231,6 +259,39 @@ func (s *Store) BeginActionIntent(ctx context.Context, input ActionIntentInput) 
 	return intent, true, nil
 }
 
+// MarkActionIntentSettlementProofHold annotates a still-pending intent whose
+// exact write was never dispatched because settlement-proof custody was
+// missing. The state remains pending (it is not evidence of write failure),
+// while the prefix lets the same exact invocation re-enter the journal after
+// evidence-bearing proof recovery instead of hitting ErrActionInProgress.
+func (s *Store) MarkActionIntentSettlementProofHold(ctx context.Context, actionCallID, connectionID, accountEpoch, errorText string, now int64) (ActionIntent, error) {
+	if actionCallID == "" || connectionID == "" || accountEpoch == "" || now <= 0 {
+		return ActionIntent{}, errors.New("settlement-proof hold requires exact action identity and time")
+	}
+	if !strings.HasPrefix(errorText, ActionIntentSettlementProofHoldPrefix) {
+		errorText = ActionIntentSettlementProofHoldPrefix + " " + errorText
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE action_intents SET error_text=?,updated_at=? WHERE action_call_id=? AND connection_id=? AND account_epoch=? AND state='pending'`, errorText, now, actionCallID, connectionID, accountEpoch)
+	if err != nil {
+		return ActionIntent{}, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return ActionIntent{}, err
+	}
+	if affected == 0 {
+		intent, inspectErr := s.InspectActionIntent(ctx, actionCallID)
+		if inspectErr != nil {
+			return intent, inspectErr
+		}
+		if intent.State == "pending" && intent.ErrorText == errorText {
+			return intent, nil
+		}
+		return intent, ErrActionCompletionSuperseded
+	}
+	return s.InspectActionIntent(ctx, actionCallID)
+}
+
 func (s *Store) CompleteActionIntent(ctx context.Context, actionCallID, connectionID, accountEpoch, state, receiptJSON, errorText string, now int64) (ActionIntent, error) {
 	return s.completeActionIntent(ctx, actionCallID, connectionID, accountEpoch, state, receiptJSON, errorText, "", now)
 }
@@ -268,8 +329,8 @@ func (s *Store) completeActionIntent(ctx context.Context, actionCallID, connecti
 }
 
 func (s *Store) ReconcileActionIntent(ctx context.Context, actionCallID, connectionID, accountEpoch, state, receiptJSON, errorText string, now int64) (ActionIntent, error) {
-	if state != "confirmed" && state != "failed" {
-		return ActionIntent{}, errors.New("action reconciliation state must be confirmed or failed")
+	if state != "confirmed" && state != "failed" && state != "uncertain" {
+		return ActionIntent{}, errors.New("action reconciliation state must be confirmed, failed, or uncertain")
 	}
 	if connectionID == "" || accountEpoch == "" {
 		return ActionIntent{}, errors.New("action reconciliation requires the exact connection identity")
@@ -308,10 +369,10 @@ func (s *Store) RevalidateActionIntents(ctx context.Context, now int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE action_intents SET state='uncertain',error_text='connection identity changed before the write outcome was persisted',updated_at=? WHERE state='pending' AND EXISTS (SELECT 1 FROM connections WHERE connections.connection_id=action_intents.connection_id AND (connections.account_epoch!=action_intents.account_epoch OR connections.status IN ('expired','locked','unavailable','reauth_required','removed')))`, now); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE action_intents SET state='uncertain',error_text='connection identity changed before the write outcome was persisted',updated_at=? WHERE state='pending' AND error_text NOT LIKE ? AND EXISTS (SELECT 1 FROM connections WHERE connections.connection_id=action_intents.connection_id AND (connections.account_epoch!=action_intents.account_epoch OR connections.status IN ('expired','locked','unavailable','reauth_required','removed')))`, now, ActionIntentSettlementProofHoldPrefix+"%"); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE action_intents SET state='uncertain',error_text='host restarted before the write outcome was persisted',updated_at=? WHERE state='pending'`, now); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE action_intents SET state='uncertain',error_text='host restarted before the write outcome was persisted',updated_at=? WHERE state='pending' AND error_text NOT LIKE ?`, now, ActionIntentSettlementProofHoldPrefix+"%"); err != nil {
 		return err
 	}
 	return tx.Commit()

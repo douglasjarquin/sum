@@ -99,11 +99,11 @@ func (a *notionMCPAdapter) Execute(ctx context.Context, request ExecuteRequest) 
 		parentID = stringField(input, "database_id")
 	}
 	if mutating && (stringField(input, "workspace_id") != "" || parentID != "") {
-		if membershipErr := a.verifyDestinationMembership(ctx, request.Connection, request.Credential, stringField(input, "page_id"), stringField(input, "workspace_id"), parentID, request.Now); membershipErr != nil {
+		if membershipErr := a.verifyDestinationMembership(ctx, request.Connection, request.Credential, stringField(input, "page_id"), stringField(input, "workspace_id"), parentID, request.Now, settlementSecret(request.Settlement)...); membershipErr != nil {
 			return nil, membershipErr
 		}
 	}
-	result, question, actionErr := a.transport.callTool(ctx, request.Connection, request.Credential, tool, arguments, mutating, request.Now)
+	result, question, actionErr := a.transport.callTool(ctx, request.Connection, request.Credential, tool, arguments, mutating, request.Now, settlementSecret(request.Settlement)...)
 	if actionErr != nil {
 		return nil, actionErr
 	}
@@ -123,7 +123,7 @@ func (a *notionMCPAdapter) Execute(ctx context.Context, request ExecuteRequest) 
 // verifyDestinationMembership obtains the page's container membership from
 // the provider itself before a workspace- or parent-scoped mutation is
 // dispatched. The caller's scope labels are never trusted as evidence.
-func (a *notionMCPAdapter) verifyDestinationMembership(ctx context.Context, connection store.Connection, credential auth.Credential, pageID, workspaceID, parentID string, now time.Time) *ActionError {
+func (a *notionMCPAdapter) verifyDestinationMembership(ctx context.Context, connection store.Connection, credential auth.Credential, pageID, workspaceID, parentID string, now time.Time, extraSecrets ...string) *ActionError {
 	if pageID == "" || (workspaceID == "" && parentID == "") {
 		return &ActionError{Kind: "failed", Message: "scoped notion write requires exact page and container identity", PreDispatch: true}
 	}
@@ -134,14 +134,17 @@ func (a *notionMCPAdapter) verifyDestinationMembership(ctx context.Context, conn
 	if parentID != "" {
 		arguments["parent_id"] = parentID
 	}
-	result, question, actionErr := a.transport.callTool(ctx, connection, credential, mcpToolNotionReadPage, arguments, false, now)
+	result, question, actionErr := a.transport.callTool(ctx, connection, credential, mcpToolNotionReadPage, arguments, false, now, extraSecrets...)
 	if actionErr != nil {
 		return actionErr
 	}
 	if question != nil {
 		return &ActionError{Kind: "failed", Message: "destination membership read unexpectedly required a provider decision", PreDispatch: true}
 	}
-	gotPage, gotWorkspace, gotParent := mcpResultScope(result)
+	gotPage, gotWorkspace, gotParent, conflict := mcpResultScope(result)
+	if conflict {
+		return &ActionError{Kind: "failed", Message: "provider returned conflicting destination aliases during membership verification", PreDispatch: true}
+	}
 	if gotPage != pageID || (workspaceID != "" && gotWorkspace != workspaceID) || (parentID != "" && gotParent != parentID) {
 		return &ActionError{Kind: "failed", Message: "provider could not verify the page belongs to the requested destination scope", PreDispatch: true}
 	}
@@ -181,6 +184,9 @@ func enforceMCPDestination(actionID string, input map[string]any, result jsontex
 		if structured == nil {
 			return destinationVerificationError(mutating, "mcp search result carried no verifiable structured scope")
 		}
+		if _, _, _, conflict := scopeFromObject(structured); conflict {
+			return destinationVerificationError(mutating, "mcp search result carried conflicting destination aliases")
+		}
 		items, ok := structured["results"].([]any)
 		if !ok {
 			return destinationVerificationError(mutating, "mcp search result carried no verifiable result list")
@@ -190,7 +196,10 @@ func enforceMCPDestination(actionID string, input map[string]any, result jsontex
 			if !ok {
 				return destinationVerificationError(mutating, "mcp search result item was not a verifiable object")
 			}
-			workspaceID, _ := object["workspace_id"].(string)
+			_, workspaceID, itemParent, conflict := scopeFromObject(object)
+			if conflict {
+				return destinationVerificationError(mutating, "mcp search result item carried conflicting destination aliases")
+			}
 			if wantWorkspace != "" {
 				if workspaceID == "" {
 					return destinationVerificationError(mutating, "mcp search result item carried no workspace identity")
@@ -200,10 +209,6 @@ func enforceMCPDestination(actionID string, input map[string]any, result jsontex
 				}
 			}
 			if wantParent != "" {
-				itemParent, _ := object["parent_id"].(string)
-				if itemParent == "" {
-					itemParent, _ = object["database_id"].(string)
-				}
 				if itemParent != wantParent {
 					return destinationVerificationError(mutating, "mcp search result item is outside the requested parent")
 				}
@@ -211,7 +216,10 @@ func enforceMCPDestination(actionID string, input map[string]any, result jsontex
 		}
 		return nil
 	}
-	pageID, workspaceID, resultParent := mcpResultScope(result)
+	pageID, workspaceID, resultParent, conflict := mcpResultScope(result)
+	if conflict {
+		return destinationVerificationError(mutating, "mcp tool result carried conflicting destination aliases")
+	}
 	if wantPage != "" {
 		if pageID == "" {
 			return destinationVerificationError(mutating, "mcp tool result carried no verifiable page identity")
@@ -239,33 +247,51 @@ func enforceMCPDestination(actionID string, input map[string]any, result jsontex
 	return nil
 }
 
+// pageContentEvidence returns content only when the provider carries it in an
+// explicit structured page-content field. Text items, arrays, envelopes, and
+// metadata are not authoritative proof about page contents and must never be
+// used to confirm or deny a lost write.
 func pageContentEvidence(result jsontext.Value) (string, bool) {
 	structured := toolResultStructured(result)
-	if structured != nil {
-		if content, ok := structured["content"].(string); ok {
+	if structured == nil {
+		return "", false
+	}
+	for _, field := range []string{"content", "page_content"} {
+		if content, ok := structured[field].(string); ok {
 			return content, true
 		}
 	}
-	text := toolResultText(result)
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return "", false
-	}
-	if strings.HasPrefix(trimmed, "{") {
-		var object map[string]any
-		if json.Unmarshal(jsontext.Value(trimmed), &object) == nil {
-			return "", false
-		}
-	}
-	return text, true
+	return "", false
 }
 
-func (a *notionMCPAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error) {
+func markerBoundary(char byte) bool {
+	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') || char == '_' || char == '-'
+}
+
+func hasExactActionMarker(content, actionCallID string) bool {
+	marker := "sum-action:" + actionCallID
+	for offset := 0; ; {
+		index := strings.Index(content[offset:], marker)
+		if index < 0 {
+			return false
+		}
+		index += offset
+		after := index + len(marker)
+		beforeOK := index == 0 || !markerBoundary(content[index-1])
+		afterOK := after == len(content) || !markerBoundary(content[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = after
+	}
+}
+
+func (a *notionMCPAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential, extraSecrets ...string) (ReconciliationResult, error) {
 	if intent.ActionID != "notion.update_page" && intent.ActionID != "notion.append_brief" {
-		return nil, false, errors.New("reconciliation is not implemented for this action")
+		return ReconciliationResult{}, errors.New("reconciliation is not implemented for this action")
 	}
 	if intent.TargetScope.PageID == "" {
-		return nil, false, errors.New("uncertain notion write has no concrete page identity")
+		return ReconciliationResult{}, errors.New("uncertain notion write has no concrete page identity")
 	}
 	arguments := map[string]any{"page_id": intent.TargetScope.PageID}
 	if intent.TargetScope.WorkspaceID != "" {
@@ -274,70 +300,77 @@ func (a *notionMCPAdapter) Reconcile(ctx context.Context, connection store.Conne
 	if intent.TargetScope.ParentID != "" {
 		arguments["parent_id"] = intent.TargetScope.ParentID
 	}
-	result, _, actionErr := a.transport.callTool(ctx, connection, credential, mcpToolNotionReadPage, arguments, false, time.Now())
+	result, _, actionErr := a.transport.callTool(ctx, connection, credential, mcpToolNotionReadPage, arguments, false, time.Now(), extraSecrets...)
 	if actionErr != nil {
-		return nil, false, errors.New(actionErr.Message)
+		return ReconciliationResult{}, errors.New(actionErr.Message)
 	}
 	if enforceErr := enforceMCPDestination("notion.read_page", arguments, result, false); enforceErr != nil {
-		return nil, false, errors.New(enforceErr.Message)
+		return ReconciliationResult{}, errors.New(enforceErr.Message)
 	}
-	receipt := redactJSON([]byte(result.String()), credential.AccessToken, credential.RefreshToken)
+	receipt := redactJSON([]byte(result.String()), redactionSecrets(credential, extraSecrets)...)
 	content, present := pageContentEvidence(result)
 	if !present {
-		return nil, false, errors.New("provider readback carried no verifiable page content")
+		return ReconciliationResult{State: ReconcileUncertain, Reason: "provider readback carried no authoritative page content"}, nil
 	}
-	if strings.Contains(content, "sum-action:"+intent.ActionCallID) {
-		return receipt, true, nil
+	if hasExactActionMarker(content, intent.ActionCallID) {
+		return ReconciliationResult{Receipt: receipt, State: ReconcileConfirmed}, nil
 	}
-	return receipt, false, nil
+	return ReconciliationResult{State: ReconcileFailed, Reason: "provider readback verified page content without the exact action marker"}, nil
 }
 
 // decodeMCPSettlementEvidence validates presence, exact request identity, and
-// exact request version in structured settlement evidence. A missing settled
-// boolean is malformed evidence, never authoritative non-delivery.
-func decodeMCPSettlementEvidence(structured map[string]any, requestID string, requestVersion int64) (bool, string, string, error) {
-	settled, ok := structured["settled"].(bool)
-	if !ok {
+// exact request version in structured settlement evidence. The version is
+// decoded from the original JSON token, never through float64, so precision-
+// losing numbers cannot round into a legitimate duplicate or confirmation.
+// Negative evidence carrying a contradictory choice or receipt is malformed,
+// never a basis for retransmission.
+func decodeMCPSettlementEvidence(raw jsontext.Value, requestID string, requestVersion int64) (bool, string, string, error) {
+	var wire struct {
+		Settled      *bool          `json:"settled"`
+		RequestID    string         `json:"request_id"`
+		Version      jsontext.Value `json:"version"`
+		Choice       string         `json:"choice"`
+		ReceiptToken string         `json:"receipt_token"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &wire) != nil {
+		return false, "", "", errors.New("settlement evidence was not valid structured data")
+	}
+	if wire.Settled == nil {
 		return false, "", "", errors.New("settlement evidence omitted the settled boolean")
 	}
-	gotRequestID, _ := structured["request_id"].(string)
-	versionValue, versionOK := structured["version"].(float64)
-	if gotRequestID == "" || !versionOK {
+	version, versionOK := exactJSONInt64(wire.Version)
+	if wire.RequestID == "" || !versionOK {
 		return false, "", "", errors.New("settlement evidence omitted the exact request identity")
 	}
-	version := int64(versionValue)
-	if float64(version) != versionValue || gotRequestID != requestID || version != requestVersion {
+	if wire.RequestID != requestID || version != requestVersion {
 		return false, "", "", errors.New("settlement evidence did not match the exact request identity and version")
 	}
-	choice, _ := structured["choice"].(string)
-	token, _ := structured["receipt_token"].(string)
-	if settled {
-		if choice == "" {
-			return false, "", "", errors.New("settlement confirmation omitted the exact choice")
+	if !*wire.Settled {
+		if wire.Choice != "" || wire.ReceiptToken != "" {
+			return false, "", "", errors.New("negative settlement evidence carried a contradictory choice or receipt token")
 		}
-		if token == "" {
-			return false, "", "", errors.New("settlement confirmation carried no receipt token")
-		}
+		return false, "", "", nil
 	}
-	return settled, choice, token, nil
+	if wire.Choice == "" {
+		return false, "", "", errors.New("settlement confirmation omitted the exact choice")
+	}
+	if wire.ReceiptToken == "" {
+		return false, "", "", errors.New("settlement confirmation carried no receipt token")
+	}
+	return true, wire.Choice, wire.ReceiptToken, nil
 }
 
 func exactMCPDuplicateSettlement(data jsontext.Value, requestID string, requestVersion int64) bool {
-	var structured map[string]any
-	if len(data) == 0 || json.Unmarshal(data, &structured) != nil {
+	var wire struct {
+		Duplicate bool           `json:"duplicate_settlement"`
+		RequestID string         `json:"request_id"`
+		Version   jsontext.Value `json:"version"`
+	}
+	if len(data) == 0 || json.Unmarshal(data, &wire) != nil || !wire.Duplicate {
 		return false
 	}
-	duplicate, _ := structured["duplicate_settlement"].(bool)
-	if !duplicate {
-		return false
-	}
-	gotRequestID, _ := structured["request_id"].(string)
-	versionValue, ok := structured["version"].(float64)
-	if !ok {
-		return false
-	}
-	version := int64(versionValue)
-	return float64(version) == versionValue && gotRequestID == requestID && version == requestVersion
+	version, ok := exactJSONInt64(wire.Version)
+	return ok && wire.RequestID == requestID && version == requestVersion
 }
 
 func (a *notionMCPAdapter) SettleQuestion(ctx context.Context, request SettleQuestionRequest) (SettlementOutcome, *ActionError) {
@@ -356,7 +389,8 @@ func (a *notionMCPAdapter) SettleQuestion(ctx context.Context, request SettleQue
 		"continuation_ref": request.ContinuationRef,
 		"idempotency_key":  request.IdempotencyKey,
 	}
-	result, _, actionErr := a.transport.callTool(ctx, request.Connection, request.Credential, mcpToolSettleQuestion, arguments, true, request.Now)
+	boundary := &mcpDispatchBoundary{expiresAt: request.ExpiresAt, clock: settlementRequestClock(request)}
+	result, _, actionErr := a.transport.callToolWithBoundary(ctx, request.Connection, request.Credential, mcpToolSettleQuestion, arguments, true, request.Now, boundary)
 	if actionErr != nil {
 		if actionErr.Kind == "duplicate_settlement" && !exactMCPDuplicateSettlement(actionErr.Data, request.ProviderRequestID, request.RequestVersion) {
 			if len(actionErr.Data) == 0 {
@@ -366,11 +400,11 @@ func (a *notionMCPAdapter) SettleQuestion(ctx context.Context, request SettleQue
 		}
 		return outcome, actionErr
 	}
-	structured := toolResultStructured(result)
-	if structured == nil {
+	raw := toolResultStructuredValue(result)
+	if len(raw) == 0 {
 		return outcome, &ActionError{Kind: "uncertain", Message: "mcp settlement response carried no structured confirmation", Class: "transport"}
 	}
-	settled, choice, token, evidenceErr := decodeMCPSettlementEvidence(structured, request.ProviderRequestID, request.RequestVersion)
+	settled, choice, token, evidenceErr := decodeMCPSettlementEvidence(raw, request.ProviderRequestID, request.RequestVersion)
 	if evidenceErr != nil {
 		return outcome, &ActionError{Kind: "uncertain", Message: "mcp settlement response was not a valid confirmation", Class: "transport"}
 	}
@@ -400,11 +434,11 @@ func (a *notionMCPAdapter) InspectSettlement(ctx context.Context, connection sto
 	if actionErr != nil {
 		return status, actionErr
 	}
-	structured := toolResultStructured(result)
-	if structured == nil {
+	raw := toolResultStructuredValue(result)
+	if len(raw) == 0 {
 		return status, &ActionError{Kind: "uncertain", Message: "mcp settlement status carried no structured content", Class: "transport"}
 	}
-	settled, choice, token, evidenceErr := decodeMCPSettlementEvidence(structured, providerRequestID, requestVersion)
+	settled, choice, token, evidenceErr := decodeMCPSettlementEvidence(raw, providerRequestID, requestVersion)
 	if evidenceErr != nil {
 		return status, &ActionError{Kind: "uncertain", Message: "mcp settlement status was malformed: " + evidenceErr.Error(), Class: "transport"}
 	}

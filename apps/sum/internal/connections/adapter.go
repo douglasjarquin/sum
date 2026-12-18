@@ -92,13 +92,29 @@ type ExecuteRequest struct {
 	Settlement *SettlementProof
 }
 
+// Reconciliation states are a three-way evidence result. Confirmed and failed
+// both require authoritative provider evidence; unverifiable or missing
+// evidence leaves the existing uncertain intent untouched instead of turning
+// ignorance into either success or failure.
+const (
+	ReconcileConfirmed = "confirmed"
+	ReconcileFailed    = "failed"
+	ReconcileUncertain = "uncertain"
+)
+
+type ReconciliationResult struct {
+	Receipt jsontext.Value
+	State   string
+	Reason  string
+}
+
 type Adapter interface {
 	Provider() string
 	Mutating(actionID string) bool
 	ValidateInput(actionID string, input jsontext.Value) (canonical jsontext.Value, target store.TargetScope, err error)
 	EnforceScope(actionID string, grantScope, requestScope store.TargetScope) error
 	Execute(ctx context.Context, request ExecuteRequest) (jsontext.Value, *ActionError)
-	Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error)
+	Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential, extraSecrets ...string) (ReconciliationResult, error)
 }
 
 // SettleQuestionRequest carries the exact provider decision identity. The
@@ -115,6 +131,32 @@ type SettleQuestionRequest struct {
 	ContinuationRef   string
 	IdempotencyKey    string
 	Now               time.Time
+	// ExpiresAt is the provider's logical question deadline in Unix
+	// milliseconds. Clock is the gateway clock used to re-check that deadline
+	// after slow credential or MCP negotiation work, immediately before the
+	// mutating settlement call is placed on the wire.
+	ExpiresAt int64
+	Clock     func() time.Time
+}
+
+const settlementExpiredKind = "expired"
+
+func settlementRequestClock(request SettleQuestionRequest) func() time.Time {
+	if request.Clock != nil {
+		return request.Clock
+	}
+	if request.Now.IsZero() {
+		return time.Now
+	}
+	return func() time.Time { return request.Now }
+}
+
+func settlementDeadlinePassed(expiresAt int64, clock func() time.Time) bool {
+	return expiresAt != 0 && clock != nil && expiresAt <= clock().UnixMilli()
+}
+
+func settlementExpiredError() *ActionError {
+	return &ActionError{Kind: settlementExpiredKind, Message: "provider question expired before settlement dispatch", PreDispatch: true}
 }
 
 // SettlementOutcome is the confirmed remote settlement. Token is the
@@ -295,7 +337,29 @@ func endpointURL(base, path string, query url.Values) (string, error) {
 	return parsed.String(), nil
 }
 
-func doProviderHTTPRaw(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time) (jsontext.Value, *ActionError) {
+func redactionSecrets(credential auth.Credential, extra []string) []string {
+	secrets := make([]string, 0, len(extra)+2)
+	secrets = append(secrets, credential.AccessToken, credential.RefreshToken)
+	secrets = append(secrets, extra...)
+	return secrets
+}
+
+func settlementSecret(proof *SettlementProof) []string {
+	if proof == nil || proof.Token == "" {
+		return nil
+	}
+	return []string{proof.Token}
+}
+
+func redactOptionalJSON(body jsontext.Value, secrets ...string) jsontext.Value {
+	if len(body) == 0 {
+		return nil
+	}
+	return redactJSON(body, secrets...)
+}
+
+func doProviderHTTPRaw(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time, extraSecrets ...string) (jsontext.Value, *ActionError) {
+	secrets := redactionSecrets(credential, extraSecrets)
 	var body io.Reader
 	if len(payload) != 0 {
 		body = bytes.NewReader(payload)
@@ -362,15 +426,15 @@ func doProviderHTTPRaw(ctx context.Context, client *http.Client, method, endpoin
 		}
 		choices := append([]string{}, question.Choices...)
 		for index := range choices {
-			choices[index] = redactString(choices[index], credential.AccessToken, credential.RefreshToken)
+			choices[index] = redactString(choices[index], secrets...)
 		}
 		priorSteps := question.PriorSteps
 		if len(priorSteps) == 0 {
 			priorSteps = jsontext.Value(`[]`)
 		} else {
-			priorSteps = redactJSON(priorSteps, credential.AccessToken, credential.RefreshToken)
+			priorSteps = redactJSON(priorSteps, secrets...)
 		}
-		return nil, &ActionError{Kind: "provider_question", Message: "provider requires an exact user decision before this action", Question: &store.ProviderQuestionInput{ProviderRequestID: redactString(question.RequestID, credential.AccessToken, credential.RefreshToken), ProviderRequestVersion: question.Version, ProviderAction: redactString(question.Action, credential.AccessToken, credential.RefreshToken), Target: redactJSON(question.Target, credential.AccessToken, credential.RefreshToken), Choices: choices, ContinuationRef: redactString(question.Continuation, credential.AccessToken, credential.RefreshToken), ExpiresAt: expiresAt, PriorCompletedStepReceipts: priorSteps}}
+		return nil, &ActionError{Kind: "provider_question", Message: "provider requires an exact user decision before this action", Question: &store.ProviderQuestionInput{ProviderRequestID: redactString(question.RequestID, secrets...), ProviderRequestVersion: question.Version, ProviderAction: redactString(question.Action, secrets...), Target: redactJSON(question.Target, secrets...), Choices: choices, ContinuationRef: redactString(question.Continuation, secrets...), ExpiresAt: expiresAt, PriorCompletedStepReceipts: priorSteps}}
 	}
 	if response.StatusCode >= 200 && response.StatusCode <= 299 {
 		return jsontext.Value(responseBody).Clone(), nil
@@ -382,15 +446,15 @@ func doProviderHTTPRaw(ctx context.Context, client *http.Client, method, endpoin
 		message = "provider write outcome is uncertain"
 	}
 	class, retryAfterMS := classifyProviderStatus(response, now)
-	return nil, &ActionError{Kind: kind, Message: message, Class: class, StatusCode: response.StatusCode, RetryAfterMS: retryAfterMS, PrivateBody: jsontext.Value(responseBody).Clone()}
+	return nil, &ActionError{Kind: kind, Message: message, Class: class, StatusCode: response.StatusCode, RetryAfterMS: retryAfterMS, PrivateBody: redactJSON(responseBody, secrets...)}
 }
 
-func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time) (jsontext.Value, *ActionError) {
-	raw, actionErr := doProviderHTTPRaw(ctx, client, method, endpoint, payload, credential, mutating, headers, now)
+func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time, extraSecrets ...string) (jsontext.Value, *ActionError) {
+	raw, actionErr := doProviderHTTPRaw(ctx, client, method, endpoint, payload, credential, mutating, headers, now, extraSecrets...)
 	if actionErr != nil {
 		return nil, actionErr
 	}
-	return redactJSON(raw, credential.AccessToken, credential.RefreshToken), nil
+	return redactJSON(raw, redactionSecrets(credential, extraSecrets)...), nil
 }
 
 // classifyProviderStatus maps definitive provider responses onto typed bounded

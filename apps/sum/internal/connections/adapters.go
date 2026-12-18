@@ -135,8 +135,8 @@ func (a *httpAdapter) Execute(ctx context.Context, request ExecuteRequest) (json
 	return nil, &ActionError{Kind: "failed", Message: "typed adapter does not route this action"}
 }
 
-func (a *httpAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error) {
-	return nil, false, errors.New("reconciliation is not implemented for this action")
+func (a *httpAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential, extraSecrets ...string) (ReconciliationResult, error) {
+	return ReconciliationResult{}, errors.New("reconciliation is not implemented for this action")
 }
 
 type routedHTTPAdapter struct {
@@ -209,7 +209,7 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	if err != nil {
 		return nil, &ActionError{Kind: "failed", Message: err.Error()}
 	}
-	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, settlementHeaders(request.Settlement), request.Now)
+	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, settlementHeaders(request.Settlement), request.Now, settlementSecret(request.Settlement)...)
 }
 
 // settlementHeaders carries the verified remote settlement proof as request
@@ -233,8 +233,8 @@ func markerContent(content, intentID string) string {
 	return content
 }
 
-func (a *routedHTTPAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error) {
-	return nil, false, errors.New("reconciliation is not implemented for this action")
+func (a *routedHTTPAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential, extraSecrets ...string) (ReconciliationResult, error) {
+	return ReconciliationResult{}, errors.New("reconciliation is not implemented for this action")
 }
 
 func (a *routedHTTPAdapter) SettleQuestion(ctx context.Context, request SettleQuestionRequest) (SettlementOutcome, *ActionError) {

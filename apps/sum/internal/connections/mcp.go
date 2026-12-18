@@ -31,10 +31,16 @@ const mcpRequestTimeout = 10 * time.Second
 // mcpSession is one negotiated MCP Streamable HTTP session. The session
 // identifier, when the server issues one, must be propagated on every
 // subsequent request per the transport contract.
+type mcpToolSchema struct {
+	required   map[string]bool
+	properties map[string]string
+	closed     bool
+}
+
 type mcpSession struct {
 	mu        sync.Mutex
 	sessionID string
-	tools     map[string]bool
+	tools     map[string]mcpToolSchema
 	ready     bool
 }
 
@@ -60,7 +66,7 @@ func (t *mcpTransport) sessionFor(connection store.Connection) *mcpSession {
 	key := mcpSessionKey(connection)
 	session, ok := t.sessions[key]
 	if !ok {
-		session = &mcpSession{tools: make(map[string]bool)}
+		session = &mcpSession{tools: make(map[string]mcpToolSchema)}
 		t.sessions[key] = session
 	}
 	return session
@@ -135,18 +141,41 @@ func encodeMCPNotification(method string, params any) (jsontext.Value, error) {
 	return jsontext.Value(body), nil
 }
 
+// exactJSONInt64 accepts only a canonical JSON integer token. It deliberately
+// never passes through float64: fractional, exponent, leading-zero,
+// precision-loss, and out-of-range representations are malformed rather than
+// being rounded into a different integer.
+func exactJSONInt64(raw jsontext.Value) (int64, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	start := 0
+	if trimmed[0] == '-' {
+		start = 1
+		if len(trimmed) == 1 {
+			return 0, false
+		}
+	}
+	if trimmed[start] < '0' || trimmed[start] > '9' {
+		return 0, false
+	}
+	if trimmed[start] == '0' && len(trimmed) != start+1 {
+		return 0, false
+	}
+	for _, char := range trimmed[start:] {
+		if char < '0' || char > '9' {
+			return 0, false
+		}
+	}
+	value, err := strconv.ParseInt(string(trimmed), 10, 64)
+	return value, err == nil
+}
+
 // mcpEnvelopeRequestID extracts an exact integer JSON-RPC request id.
 // Fractional or non-numeric identifiers are not matches.
 func mcpEnvelopeRequestID(raw jsontext.Value) (int64, bool) {
-	if len(raw) == 0 {
-		return 0, false
-	}
-	var numeric float64
-	if err := json.Unmarshal(raw, &numeric); err != nil {
-		return 0, false
-	}
-	id := int64(numeric)
-	return id, float64(id) == numeric
+	return exactJSONInt64(raw)
 }
 
 func validateMCPEnvelope(envelope *mcpEnvelope, wantID int64) error {
@@ -281,9 +310,9 @@ func readMCPEventPayload(reader io.Reader, wantID int64) ([]byte, error) {
 	want := strconv.FormatInt(wantID, 10)
 	var dataLines []string
 	payloadSize := 0
-	flush := func() ([]byte, bool) {
+	flush := func() ([]byte, bool, error) {
 		if len(dataLines) == 0 {
-			return nil, false
+			return nil, false, nil
 		}
 		payload := strings.Join(dataLines, "\n")
 		dataLines = nil
@@ -291,18 +320,27 @@ func readMCPEventPayload(reader io.Reader, wantID int64) ([]byte, error) {
 			ID jsontext.Value `json:"id,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(payload), &candidate); err != nil {
-			return nil, false
+			return nil, false, errors.New("mcp event stream carried malformed json-rpc data")
 		}
-		id, ok := mcpEnvelopeRequestID(candidate.ID)
-		if ok && strconv.FormatInt(id, 10) == want {
-			return []byte(payload), true
+		if len(candidate.ID) != 0 {
+			id, ok := mcpEnvelopeRequestID(candidate.ID)
+			if !ok {
+				return nil, false, errors.New("mcp response carried no exact integer request id")
+			}
+			if strconv.FormatInt(id, 10) == want {
+				return []byte(payload), true, nil
+			}
 		}
-		return nil, false
+		return nil, false, nil
 	}
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if line == "" {
-			if payload, ok := flush(); ok {
+			payload, matched, flushErr := flush()
+			if flushErr != nil {
+				return nil, flushErr
+			}
+			if matched {
 				return payload, nil
 			}
 			continue
@@ -319,7 +357,11 @@ func readMCPEventPayload(reader io.Reader, wantID int64) ([]byte, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, errors.New("mcp event stream could not be read")
 	}
-	if payload, ok := flush(); ok {
+	payload, matched, flushErr := flush()
+	if flushErr != nil {
+		return nil, flushErr
+	}
+	if matched {
 		return payload, nil
 	}
 	return nil, errors.New("mcp event stream carried no response for the request id")
@@ -346,7 +388,7 @@ func mcpClassifyHTTP(response *http.Response, mutating bool, now time.Time) *Act
 	return &ActionError{Kind: kind, Message: message, Class: class, StatusCode: response.StatusCode, RetryAfterMS: retryAfterMS}
 }
 
-func questionFromValue(value jsontext.Value, credential auth.Credential, now time.Time) *store.ProviderQuestionInput {
+func questionFromValue(value jsontext.Value, credential auth.Credential, now time.Time, extraSecrets ...string) *store.ProviderQuestionInput {
 	if len(value) == 0 {
 		return nil
 	}
@@ -368,46 +410,47 @@ func questionFromValue(value jsontext.Value, credential auth.Credential, now tim
 		}
 		expiresAt = now.UnixMilli() + question.ExpiresInMS
 	}
+	secrets := redactionSecrets(credential, extraSecrets)
 	choices := append([]string{}, question.Choices...)
 	for index := range choices {
-		choices[index] = redactString(choices[index], credential.AccessToken, credential.RefreshToken)
+		choices[index] = redactString(choices[index], secrets...)
 	}
 	priorSteps := question.PriorSteps
 	if len(priorSteps) == 0 {
 		priorSteps = jsontext.Value(`[]`)
 	} else {
-		priorSteps = redactJSON(priorSteps, credential.AccessToken, credential.RefreshToken)
+		priorSteps = redactJSON(priorSteps, secrets...)
 	}
-	return &store.ProviderQuestionInput{ProviderRequestID: redactString(question.RequestID, credential.AccessToken, credential.RefreshToken), ProviderRequestVersion: question.Version, ProviderAction: redactString(question.Action, credential.AccessToken, credential.RefreshToken), Target: redactJSON(question.Target, credential.AccessToken, credential.RefreshToken), Choices: choices, ContinuationRef: redactString(question.Continuation, credential.AccessToken, credential.RefreshToken), ExpiresAt: expiresAt, PriorCompletedStepReceipts: priorSteps}
+	return &store.ProviderQuestionInput{ProviderRequestID: redactString(question.RequestID, secrets...), ProviderRequestVersion: question.Version, ProviderAction: redactString(question.Action, secrets...), Target: redactJSON(question.Target, secrets...), Choices: choices, ContinuationRef: redactString(question.Continuation, secrets...), ExpiresAt: expiresAt, PriorCompletedStepReceipts: priorSteps}
 }
 
 // findProviderQuestion inspects the locations an MCP tool response can carry
 // the provider-required-question envelope: structured content, JSON-RPC error
 // data, or a text content item carrying the serialized envelope.
-func findProviderQuestion(result jsontext.Value, rpcError *mcpRPCError, credential auth.Credential, now time.Time) *store.ProviderQuestionInput {
+func findProviderQuestion(result jsontext.Value, rpcError *mcpRPCError, credential auth.Credential, now time.Time, extraSecrets ...string) *store.ProviderQuestionInput {
 	if rpcError != nil && len(rpcError.Data) != 0 {
-		if question := questionFromValue(rpcError.Data, credential, now); question != nil {
+		if question := questionFromValue(rpcError.Data, credential, now, extraSecrets...); question != nil {
 			return question
 		}
 	}
 	if len(result) == 0 {
 		return nil
 	}
-	if question := questionFromValue(result, credential, now); question != nil {
+	if question := questionFromValue(result, credential, now, extraSecrets...); question != nil {
 		return question
 	}
 	var tool mcpToolResult
 	if json.Unmarshal(result, &tool) != nil {
 		return nil
 	}
-	if question := questionFromValue(tool.StructuredContent, credential, now); question != nil {
+	if question := questionFromValue(tool.StructuredContent, credential, now, extraSecrets...); question != nil {
 		return question
 	}
 	for _, item := range tool.Content {
 		if item.Type != "text" || strings.TrimSpace(item.Text) == "" {
 			continue
 		}
-		if question := questionFromValue(jsontext.Value(item.Text), credential, now); question != nil {
+		if question := questionFromValue(jsontext.Value(item.Text), credential, now, extraSecrets...); question != nil {
 			return question
 		}
 	}
@@ -461,7 +504,7 @@ func (t *mcpTransport) postMCP(ctx context.Context, endpoint string, session *mc
 		if mutating {
 			kind = "uncertain"
 		}
-		return nil, nil, &ActionError{Kind: kind, Message: "mcp response could not be read completely", Class: "transport", StatusCode: response.StatusCode}
+		return nil, nil, &ActionError{Kind: kind, Message: "mcp response could not be read completely: " + err.Error(), Class: "transport", StatusCode: response.StatusCode}
 	}
 	if len(body) > 256*1024 {
 		kind := "failed"
@@ -546,57 +589,135 @@ var mcpRequiredToolInputs = map[string][]string{
 var mcpToolInputTypes = map[string]map[string]string{
 	mcpToolNotionSearch:      {"query": "string", "workspace_id": "string", "parent_id": "string", "database_id": "string"},
 	mcpToolNotionReadPage:    {"page_id": "string", "workspace_id": "string", "parent_id": "string", "database_id": "string"},
-	mcpToolNotionUpdatePage:  {"page_id": "string", "workspace_id": "string", "parent_id": "string", "database_id": "string", "content": "string"},
-	mcpToolNotionAppendBrief: {"page_id": "string", "workspace_id": "string", "parent_id": "string", "database_id": "string", "content": "string"},
+	mcpToolNotionUpdatePage:  {"page_id": "string", "workspace_id": "string", "parent_id": "string", "database_id": "string", "content": "string", "settlement": "object"},
+	mcpToolNotionAppendBrief: {"page_id": "string", "workspace_id": "string", "parent_id": "string", "database_id": "string", "content": "string", "settlement": "object"},
 	mcpToolSettleQuestion:    {"request_id": "string", "version": "integer", "choice": "string", "operation": "string", "continuation_ref": "string", "idempotency_key": "string"},
 	mcpToolQuestionStatus:    {"request_id": "string", "version": "integer"},
 }
 
-// validateMCPToolSchema performs the small schema-compatibility check the
-// adapter depends on: an object input schema must exist, and every required
-// contract field must both be declared required and have a property entry.
-func validateMCPToolSchema(name string, raw jsontext.Value) error {
-	required, known := mcpRequiredToolInputs[name]
+// validateMCPToolSchema performs the schema-compatibility check the adapter
+// depends on. Besides the contract fields required by the typed action
+// catalog, it rejects logically impossible closed schemas: a required property
+// that is not declared cannot ever be satisfied when additionalProperties is
+// false. The returned parsed schema is retained in the session so every later
+// tools/call can be checked fail-closed before dispatch.
+func validatedMCPToolSchema(name string, raw jsontext.Value) (mcpToolSchema, error) {
+	var empty mcpToolSchema
+	requiredContract, known := mcpRequiredToolInputs[name]
 	if !known && name != mcpToolNotionSearch {
-		return nil
+		return empty, nil
 	}
 	if len(raw) == 0 {
-		return errors.New("mcp catalog tool " + name + " carried no input schema")
+		return empty, errors.New("mcp catalog tool " + name + " carried no input schema")
 	}
-	var schema struct {
-		Type       string         `json:"type"`
-		Properties map[string]any `json:"properties"`
-		Required   []string       `json:"required"`
+	var wire struct {
+		Type                 string                         `json:"type"`
+		Properties           map[string]mcpToolPropertyWire `json:"properties"`
+		Required             []string                       `json:"required"`
+		AdditionalProperties jsontext.Value                 `json:"additionalProperties"`
 	}
-	if err := json.Unmarshal(raw, &schema); err != nil || schema.Type != "object" || schema.Properties == nil {
-		return errors.New("mcp catalog tool " + name + " has an incompatible input schema")
+	if err := json.Unmarshal(raw, &wire); err != nil || wire.Type != "object" || wire.Properties == nil {
+		return empty, errors.New("mcp catalog tool " + name + " has an incompatible input schema")
 	}
-	requiredSet := make(map[string]bool, len(schema.Required))
-	for _, field := range schema.Required {
-		requiredSet[field] = true
+	schema := mcpToolSchema{required: make(map[string]bool, len(wire.Required)), properties: make(map[string]string, len(wire.Properties))}
+	if len(wire.AdditionalProperties) != 0 {
+		var additional bool
+		if err := json.Unmarshal(wire.AdditionalProperties, &additional); err == nil && !additional {
+			schema.closed = true
+		}
+	}
+	for field, property := range wire.Properties {
+		schema.properties[field] = property.Type
+	}
+	for _, field := range wire.Required {
+		schema.required[field] = true
 		if _, ok := mcpToolInputTypes[name][field]; !ok {
-			return errors.New("mcp catalog tool " + name + " requires unsupported field " + field)
+			return empty, errors.New("mcp catalog tool " + name + " requires unsupported field " + field)
+		}
+		if _, declared := schema.properties[field]; !declared && schema.closed {
+			return empty, errors.New("mcp catalog tool " + name + " requires undeclared field " + field + " in a closed schema")
 		}
 	}
-	for _, field := range required {
-		if !requiredSet[field] {
-			return errors.New("mcp catalog tool " + name + " does not require contract field " + field)
+	for _, field := range requiredContract {
+		if !schema.required[field] {
+			return empty, errors.New("mcp catalog tool " + name + " does not require contract field " + field)
 		}
-		if _, ok := schema.Properties[field]; !ok {
-			return errors.New("mcp catalog tool " + name + " omits contract field " + field)
+		if _, ok := schema.properties[field]; !ok {
+			return empty, errors.New("mcp catalog tool " + name + " omits contract field " + field)
 		}
 	}
 	for field, wantType := range mcpToolInputTypes[name] {
-		property, present := schema.Properties[field]
+		gotType, present := schema.properties[field]
 		if !present {
 			continue
 		}
-		object, ok := property.(map[string]any)
-		if !ok {
-			return errors.New("mcp catalog tool " + name + " field " + field + " has an incompatible schema")
+		if gotType != wantType {
+			return empty, errors.New("mcp catalog tool " + name + " field " + field + " is not typed " + wantType)
 		}
-		if gotType, _ := object["type"].(string); gotType != wantType {
-			return errors.New("mcp catalog tool " + name + " field " + field + " is not typed " + wantType)
+	}
+	return schema, nil
+}
+
+type mcpToolPropertyWire struct {
+	Type string `json:"type"`
+}
+
+func validateMCPToolSchema(name string, raw jsontext.Value) error {
+	_, err := validatedMCPToolSchema(name, raw)
+	return err
+}
+
+func mcpArgumentType(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	case map[string]any:
+		return "object"
+	case []any:
+		return "array"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return "integer"
+	case float64:
+		if typed == float64(int64(typed)) {
+			return "integer"
+		}
+		return "number"
+	case float32:
+		if typed == float32(int64(typed)) {
+			return "integer"
+		}
+		return "number"
+	default:
+		return "unknown"
+	}
+}
+
+// validateMCPToolArguments applies the negotiated required and closed-object
+// constraints to the exact outgoing arguments before any tools/call byte is
+// transmitted. Provider schema types are checked when a property is declared;
+// undeclared properties remain legal only in an open schema.
+func validateMCPToolArguments(name string, schema mcpToolSchema, arguments map[string]any) error {
+	for field := range schema.required {
+		if _, ok := arguments[field]; !ok {
+			return errors.New("mcp tool " + name + " arguments omit schema-required field " + field)
+		}
+	}
+	for field, value := range arguments {
+		wantType, declared := schema.properties[field]
+		if !declared {
+			if schema.closed {
+				return errors.New("mcp tool " + name + " arguments carry undeclared field " + field + " for a closed schema")
+			}
+			continue
+		}
+		if wantType == "" {
+			continue
+		}
+		gotType := mcpArgumentType(value)
+		if gotType != wantType && !(wantType == "number" && gotType == "integer") {
+			return errors.New("mcp tool " + name + " argument " + field + " is not typed " + wantType)
 		}
 	}
 	return nil
@@ -606,7 +727,7 @@ func validateMCPToolSchema(name string, raw jsontext.Value) error {
 // identity: initialize, session-id propagation, the initialized notification,
 // and the tools/list catalog capture. Any failure leaves the session unready
 // so a later call retries the handshake rather than trusting a partial one.
-func (t *mcpTransport) ensureSession(ctx context.Context, connection store.Connection, credential auth.Credential, now time.Time) (*mcpSession, *ActionError) {
+func (t *mcpTransport) ensureSession(ctx context.Context, connection store.Connection, credential auth.Credential, now time.Time, extraSecrets []string) (*mcpSession, *ActionError) {
 	session := t.sessionFor(connection)
 	// The mutex is per negotiated session, not transport-wide, and is never
 	// the map mutex. Network handshake calls below can therefore proceed for
@@ -617,7 +738,7 @@ func (t *mcpTransport) ensureSession(ctx context.Context, connection store.Conne
 		return session, nil
 	}
 	session.sessionID = ""
-	session.tools = make(map[string]bool)
+	session.tools = make(map[string]mcpToolSchema)
 	initializeParams := map[string]any{
 		"protocolVersion": mcpProtocolVersion,
 		"capabilities":    map[string]any{},
@@ -628,7 +749,7 @@ func (t *mcpTransport) ensureSession(ctx context.Context, connection store.Conne
 		return session, actionErr
 	}
 	if outcome.rpcError != nil {
-		return session, &ActionError{Kind: "failed", Message: "mcp initialize was rejected: " + redactString(outcome.rpcError.Message, credential.AccessToken, credential.RefreshToken), Class: "transport"}
+		return session, &ActionError{Kind: "failed", Message: "mcp initialize was rejected: " + redactString(outcome.rpcError.Message, redactionSecrets(credential, extraSecrets)...), Class: "transport"}
 	}
 	var initialized struct {
 		ProtocolVersion string `json:"protocolVersion"`
@@ -650,7 +771,7 @@ func (t *mcpTransport) ensureSession(ctx context.Context, connection store.Conne
 		return session, actionErr
 	}
 	if tools.rpcError != nil {
-		return session, &ActionError{Kind: "failed", Message: "mcp tools/list was rejected: " + redactString(tools.rpcError.Message, credential.AccessToken, credential.RefreshToken), Class: "transport"}
+		return session, &ActionError{Kind: "failed", Message: "mcp tools/list was rejected: " + redactString(tools.rpcError.Message, redactionSecrets(credential, extraSecrets)...), Class: "transport"}
 	}
 	var catalog struct {
 		Tools []struct {
@@ -661,12 +782,13 @@ func (t *mcpTransport) ensureSession(ctx context.Context, connection store.Conne
 	if err := json.Unmarshal(tools.result, &catalog); err != nil {
 		return session, &ActionError{Kind: "failed", Message: "mcp tools/list result was not a valid catalog", Class: "transport"}
 	}
-	session.tools = make(map[string]bool, len(catalog.Tools))
+	session.tools = make(map[string]mcpToolSchema, len(catalog.Tools))
 	for _, tool := range catalog.Tools {
-		if err := validateMCPToolSchema(tool.Name, tool.InputSchema); err != nil {
+		schema, err := validatedMCPToolSchema(tool.Name, tool.InputSchema)
+		if err != nil {
 			return session, &ActionError{Kind: "failed", Message: err.Error(), Class: "transport"}
 		}
-		session.tools[tool.Name] = true
+		session.tools[tool.Name] = schema
 	}
 	session.ready = true
 	return session, nil
@@ -676,7 +798,7 @@ func (t *mcpTransport) requireTool(session *mcpSession, tool string) *ActionErro
 	if !session.ready {
 		return &ActionError{Kind: "failed", Message: "mcp session is not initialized"}
 	}
-	if !session.tools[tool] {
+	if _, ok := session.tools[tool]; !ok {
 		return &ActionError{Kind: "failed", Message: "mcp endpoint does not expose the required " + tool + " tool"}
 	}
 	return nil
@@ -705,21 +827,47 @@ func mcpSessionExpiredError(rpcError *mcpRPCError) bool {
 	return strings.Contains(message, "unknown") || strings.Contains(message, "expired") || strings.Contains(message, "invalid") || strings.Contains(message, "not found")
 }
 
+// mcpDispatchBoundary is the logical provider deadline applied after all
+// session preparation and immediately before a mutating tool is transmitted.
+type mcpDispatchBoundary struct {
+	expiresAt int64
+	clock     func() time.Time
+}
+
+func (b *mcpDispatchBoundary) expired() bool {
+	return b != nil && settlementDeadlinePassed(b.expiresAt, b.clock)
+}
+
 // callTool invokes one MCP tool over the negotiated session. The returned
 // outcome distinguishes a usable result, a provider-required question, a
 // tool-level error, and a transport-level failure so callers never confuse
 // them.
-func (t *mcpTransport) callTool(ctx context.Context, connection store.Connection, credential auth.Credential, tool string, arguments map[string]any, mutating bool, now time.Time) (jsontext.Value, *store.ProviderQuestionInput, *ActionError) {
-	return t.callToolAttempt(ctx, connection, credential, tool, arguments, mutating, now, true)
+func (t *mcpTransport) callTool(ctx context.Context, connection store.Connection, credential auth.Credential, tool string, arguments map[string]any, mutating bool, now time.Time, extraSecrets ...string) (jsontext.Value, *store.ProviderQuestionInput, *ActionError) {
+	return t.callToolWithBoundary(ctx, connection, credential, tool, arguments, mutating, now, nil, extraSecrets...)
 }
 
-func (t *mcpTransport) callToolAttempt(ctx context.Context, connection store.Connection, credential auth.Credential, tool string, arguments map[string]any, mutating bool, now time.Time, allowSessionRetry bool) (jsontext.Value, *store.ProviderQuestionInput, *ActionError) {
-	session, actionErr := t.ensureSession(ctx, connection, credential, now)
+func (t *mcpTransport) callToolWithBoundary(ctx context.Context, connection store.Connection, credential auth.Credential, tool string, arguments map[string]any, mutating bool, now time.Time, boundary *mcpDispatchBoundary, extraSecrets ...string) (jsontext.Value, *store.ProviderQuestionInput, *ActionError) {
+	return t.callToolAttempt(ctx, connection, credential, tool, arguments, mutating, now, true, boundary, extraSecrets)
+}
+
+func (t *mcpTransport) callToolAttempt(ctx context.Context, connection store.Connection, credential auth.Credential, tool string, arguments map[string]any, mutating bool, now time.Time, allowSessionRetry bool, boundary *mcpDispatchBoundary, extraSecrets []string) (jsontext.Value, *store.ProviderQuestionInput, *ActionError) {
+	session, actionErr := t.ensureSession(ctx, connection, credential, now, extraSecrets)
 	if actionErr != nil {
 		return nil, nil, actionErr
 	}
 	if actionErr = t.requireTool(session, tool); actionErr != nil {
 		return nil, nil, actionErr
+	}
+	if err := validateMCPToolArguments(tool, session.tools[tool], arguments); err != nil {
+		return nil, nil, &ActionError{Kind: "failed", Message: err.Error(), PreDispatch: true}
+	}
+	// initialize/tools/list may have taken arbitrarily long. The settlement
+	// deadline is therefore re-checked here, after all preparation and before
+	// the exact mutating tools/call is serialized onto the wire. A stale-session
+	// retry re-enters this function and re-checks it after the replacement
+	// handshake as well.
+	if boundary.expired() {
+		return nil, nil, settlementExpiredError()
 	}
 	outcome, actionErr := t.rpc(ctx, connection, session, credential, nextMCPCallID(), "tools/call", map[string]any{"name": tool, "arguments": arguments}, mutating, now)
 	if actionErr != nil {
@@ -730,7 +878,7 @@ func (t *mcpTransport) callToolAttempt(ctx context.Context, connection store.Con
 			// proves the stale-session request itself was not applied.
 			t.resetSession(connection, session)
 			if !mutating && allowSessionRetry {
-				return t.callToolAttempt(ctx, connection, credential, tool, arguments, mutating, now, false)
+				return t.callToolAttempt(ctx, connection, credential, tool, arguments, mutating, now, false, boundary, extraSecrets)
 			}
 		}
 		return nil, nil, actionErr
@@ -742,10 +890,10 @@ func (t *mcpTransport) callToolAttempt(ctx context.Context, connection store.Con
 			// never replayed silently and merely benefits the next caller.
 			t.resetSession(connection, session)
 			if !mutating && allowSessionRetry {
-				return t.callToolAttempt(ctx, connection, credential, tool, arguments, mutating, now, false)
+				return t.callToolAttempt(ctx, connection, credential, tool, arguments, mutating, now, false, boundary, extraSecrets)
 			}
 		}
-		question := findProviderQuestion(nil, outcome.rpcError, credential, now)
+		question := findProviderQuestion(nil, outcome.rpcError, credential, now, extraSecrets...)
 		if question != nil {
 			return nil, question, nil
 		}
@@ -753,9 +901,10 @@ func (t *mcpTransport) callToolAttempt(ctx context.Context, connection store.Con
 		if mcpDuplicateSettlementFlag(outcome.rpcError.Data) {
 			kind = "duplicate_settlement"
 		}
-		return nil, nil, &ActionError{Kind: kind, Message: "mcp tool call was rejected: " + redactString(outcome.rpcError.Message, credential.AccessToken, credential.RefreshToken), Class: rpcErrorClass(outcome.rpcError), Data: outcome.rpcError.Data.Clone()}
+		secrets := redactionSecrets(credential, extraSecrets)
+		return nil, nil, &ActionError{Kind: kind, Message: "mcp tool call was rejected: " + redactString(outcome.rpcError.Message, secrets...), Class: rpcErrorClass(outcome.rpcError), Data: redactOptionalJSON(outcome.rpcError.Data, secrets...)}
 	}
-	question := findProviderQuestion(outcome.result, nil, credential, now)
+	question := findProviderQuestion(outcome.result, nil, credential, now, extraSecrets...)
 	if question != nil {
 		return nil, question, nil
 	}
@@ -778,7 +927,7 @@ func (t *mcpTransport) callToolAttempt(ctx context.Context, connection store.Con
 		if text == "" {
 			text = "mcp tool reported an error"
 		}
-		return nil, nil, &ActionError{Kind: "failed", Message: redactString(text, credential.AccessToken, credential.RefreshToken)}
+		return nil, nil, &ActionError{Kind: "failed", Message: redactString(text, redactionSecrets(credential, extraSecrets)...)}
 	}
 	return outcome.result, nil, nil
 }
@@ -819,25 +968,59 @@ func toolResultText(result jsontext.Value) string {
 	return text.String()
 }
 
-// toolResultStructured decodes the structured content of an MCP tool result.
-func toolResultStructured(result jsontext.Value) map[string]any {
+// toolResultStructuredValue returns the raw structured content before any
+// generic map conversion. Settlement evidence must decode integer fields from
+// these bytes so precision-losing JSON numbers can never be rounded into a
+// different exact version.
+func toolResultStructuredValue(result jsontext.Value) jsontext.Value {
 	var toolResult mcpToolResult
 	if json.Unmarshal(result, &toolResult) != nil || len(toolResult.StructuredContent) == 0 {
 		return nil
 	}
+	return toolResult.StructuredContent.Clone()
+}
+
+// toolResultStructured decodes the structured content of an MCP tool result.
+func toolResultStructured(result jsontext.Value) map[string]any {
+	raw := toolResultStructuredValue(result)
+	if len(raw) == 0 {
+		return nil
+	}
 	var structured map[string]any
-	if json.Unmarshal(toolResult.StructuredContent, &structured) != nil {
+	if json.Unmarshal(raw, &structured) != nil {
 		return nil
 	}
 	return structured
 }
 
+// stringAlias resolves a pair of provider destination aliases fail-closed.
+// Two different nonempty values are contradictory evidence rather than an
+// invitation to prefer whichever alias happens to be convenient.
+func stringAlias(object map[string]any, primary, alias string) (value string, conflict bool) {
+	primaryValue, _ := object[primary].(string)
+	aliasValue, _ := object[alias].(string)
+	if primaryValue != "" && aliasValue != "" && primaryValue != aliasValue {
+		return "", true
+	}
+	if primaryValue != "" {
+		return primaryValue, false
+	}
+	return aliasValue, false
+}
+
+func scopeFromObject(structured map[string]any) (pageID, workspaceID, parentID string, conflict bool) {
+	pageID, pageConflict := stringAlias(structured, "page_id", "id")
+	parentID, parentConflict := stringAlias(structured, "parent_id", "database_id")
+	workspaceID, _ = structured["workspace_id"].(string)
+	return pageID, workspaceID, parentID, pageConflict || parentConflict
+}
+
 func mcpResultIdentity(result jsontext.Value) (pageID, workspaceID string) {
-	pageID, workspaceID, _ = mcpResultScope(result)
+	pageID, workspaceID, _, _ = mcpResultScope(result)
 	return pageID, workspaceID
 }
 
-func mcpResultScope(result jsontext.Value) (pageID, workspaceID, parentID string) {
+func mcpResultScope(result jsontext.Value) (pageID, workspaceID, parentID string, conflict bool) {
 	structured := toolResultStructured(result)
 	if structured == nil {
 		var document map[string]any
@@ -856,16 +1039,7 @@ func mcpResultScope(result jsontext.Value) (pageID, workspaceID, parentID string
 		}
 	}
 	if structured == nil {
-		return "", "", ""
+		return "", "", "", false
 	}
-	pageID, _ = structured["page_id"].(string)
-	if pageID == "" {
-		pageID, _ = structured["id"].(string)
-	}
-	workspaceID, _ = structured["workspace_id"].(string)
-	parentID, _ = structured["parent_id"].(string)
-	if parentID == "" {
-		parentID, _ = structured["database_id"].(string)
-	}
-	return pageID, workspaceID, parentID
+	return scopeFromObject(structured)
 }

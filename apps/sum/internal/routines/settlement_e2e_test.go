@@ -3,11 +3,13 @@ package routines
 import (
 	"context"
 	"encoding/json/jsontext"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/backup"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
@@ -19,6 +21,7 @@ import (
 // and the production adapter stack. Restarting means closing every in-memory
 // structure and rebuilding them from the durable state only.
 type strictE2EFixture struct {
+	runtimeDir string
 	dbPath     string
 	custodyDir string
 	fake       *mcptest.Server
@@ -40,7 +43,8 @@ func newStrictE2EFixture(t *testing.T) *strictE2EFixture {
 	fake.RequireSession = true
 	fake.Hook = strict.Hook
 	t.Cleanup(fake.Close)
-	return &strictE2EFixture{dbPath: filepath.Join(t.TempDir(), "state.sqlite"), custodyDir: filepath.Join(t.TempDir(), "custody"), fake: fake, strict: strict}
+	runtimeDir := t.TempDir()
+	return &strictE2EFixture{runtimeDir: runtimeDir, dbPath: filepath.Join(runtimeDir, "state.sqlite"), custodyDir: filepath.Join(runtimeDir, "custody"), fake: fake, strict: strict}
 }
 
 func (f *strictE2EFixture) start(t *testing.T) *strictE2EHost {
@@ -329,5 +333,200 @@ func TestStrictSettlementLostResponseReconcilesAcrossRestart(t *testing.T) {
 	}
 	if confirmedCount != 1 {
 		t.Fatalf("confirmed write replayed after uncertain settlement recovery: %v", fixture.strict.WriteContents())
+	}
+}
+
+func TestStrictSettlementProofRecoversAfterFreshRestoreWithoutReplay(t *testing.T) {
+	fixture := newStrictE2EFixture(t)
+	host := fixture.start(t)
+	connection, grant := fixture.provision(t, host)
+	routine := fixture.createRoutine(t, host, connection, grant, "strict-fresh-restore-routine")
+	detail := fixture.runUntilWaitingQuestion(t, host, routine, "manual-strict-fresh-restore")
+	question, err := host.store.InspectProviderQuestion(context.Background(), detail.Run.PendingQuestionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, err := host.gateway.SettleProviderQuestion(context.Background(), connections.QuestionSettlementInput{QuestionID: question.QuestionID, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: "allow", Choice: "allow", SettledBy: "owner", IdempotencyKey: "strict-fresh-restore-answer"})
+	if err != nil || settled.State != "allowed" || settled.SettlementReceiptRef == "" {
+		t.Fatalf("settlement before backup: %+v %v", settled, err)
+	}
+	proofToken := fixture.strict.Token()
+	proofReady, err := host.gateway.SettlementProofReady(context.Background(), question.QuestionID)
+	if err != nil || !proofReady {
+		t.Fatalf("proof was not ready before backup: ready=%v err=%v", proofReady, err)
+	}
+	settlementPostsBeforeBackup := fixture.strict.Posts()
+	writesBeforeBackup := fixture.strict.WritesCount()
+	host.stop(t)
+
+	backupDir := filepath.Join(t.TempDir(), "backup")
+	if _, err = backup.Backup(context.Background(), fixture.runtimeDir, backupDir); err != nil {
+		t.Fatalf("backup confirmed waiting work: %v", err)
+	}
+	if err = filepath.WalkDir(filepath.Join(backupDir, "payload"), func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if strings.HasSuffix(entry.Name(), ".sec") || entry.Name() == "custody.key" {
+			t.Fatalf("portable backup carried custody artifact %s", entry.Name())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	databaseBytes, err := os.ReadFile(filepath.Join(backupDir, "payload", "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(databaseBytes), proofToken) {
+		t.Fatal("portable backup database contains the raw settlement proof")
+	}
+
+	freshRuntime := filepath.Join(t.TempDir(), "fresh-runtime")
+	restoreReport, err := backup.Restore(context.Background(), backupDir, freshRuntime)
+	if err != nil {
+		t.Fatalf("fresh restore: %v", err)
+	}
+	if restoreReport.CustodyPreserved {
+		t.Fatalf("fresh restore unexpectedly preserved custody: %+v", restoreReport)
+	}
+	if len(restoreReport.ReauthRequired) == 0 {
+		t.Fatalf("fresh restore did not require reauthentication: %+v", restoreReport)
+	}
+	restoredFixture := &strictE2EFixture{runtimeDir: freshRuntime, dbPath: filepath.Join(freshRuntime, "state.sqlite"), custodyDir: filepath.Join(freshRuntime, "custody"), fake: fixture.fake, strict: fixture.strict}
+	host = restoredFixture.start(t)
+	defer host.stop(t)
+	proofReady, err = host.gateway.SettlementProofReady(context.Background(), question.QuestionID)
+	if err != nil {
+		t.Fatalf("missing proof was not distinguished cleanly after fresh restore: %v", err)
+	}
+	if proofReady {
+		t.Fatal("fresh restore unexpectedly had settlement-proof custody")
+	}
+
+	// Reauthenticate the exact connection epoch. The proof itself is still
+	// absent, so the confirmed waiting write must be held rather than failed or
+	// dispatched.
+	if err = host.custody.Put(context.Background(), auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch), auth.Credential{AccessToken: "notion-token", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if err = host.store.ActivateConnectionForEpoch(context.Background(), connection.ConnectionID, connection.AccountEpoch, "test reauthentication after fresh restore", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Host startup revalidates interrupted writes after a restore.
+	if err = host.store.RevalidateActionIntents(context.Background(), time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	fixture.driveRun(t, host)
+	held, err := host.store.InspectRoutineRun(context.Background(), detail.Run.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held.Run.State != store.RoutineRunWaitingRecovery || held.Run.RecoveryClass != store.RoutineRecoverySettlementProof {
+		t.Fatalf("missing proof did not hold waiting work in settlement-proof recovery: %+v steps=%+v", held.Run, held.Steps)
+	}
+	if fixture.strict.WritesCount() != writesBeforeBackup || fixture.strict.Posts() != settlementPostsBeforeBackup {
+		t.Fatalf("held work reached the provider before proof recovery: writes=%d posts=%d", fixture.strict.WritesCount(), fixture.strict.Posts())
+	}
+	intent, err := host.store.InspectActionIntent(context.Background(), held.Steps[1].ActionCallID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intent.State != "pending" || !strings.Contains(intent.ErrorText, store.ActionIntentSettlementProofHoldPrefix) {
+		t.Fatalf("missing-proof write was not left as a pending proof hold: %+v", intent)
+	}
+	// A later host restart must not reinterpret this journaled pre-dispatch
+	// hold as a possibly applied uncertain write.
+	if err = host.store.RevalidateActionIntents(context.Background(), time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	intent, err = host.store.InspectActionIntent(context.Background(), held.Steps[1].ActionCallID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intent.State != "pending" || !strings.Contains(intent.ErrorText, store.ActionIntentSettlementProofHoldPrefix) {
+		t.Fatalf("host revalidation did not preserve the proof hold: %+v", intent)
+	}
+
+	// Explicit reconciliation is readback-only. It restores custody from exact
+	// provider evidence and performs zero settlement retransmission.
+	reconciled, err := host.gateway.ReconcileQuestionSettlement(context.Background(), question.QuestionID)
+	if err != nil {
+		t.Fatalf("readback-only proof recovery: %+v %v", reconciled, err)
+	}
+	if reconciled.State != "allowed" {
+		t.Fatalf("proof recovery changed terminal question state: %+v", reconciled)
+	}
+	if fixture.strict.Posts() != settlementPostsBeforeBackup {
+		t.Fatalf("proof recovery retransmitted settlement: posts %d -> %d", settlementPostsBeforeBackup, fixture.strict.Posts())
+	}
+	proofReady, err = host.gateway.SettlementProofReady(context.Background(), question.QuestionID)
+	if err != nil || !proofReady {
+		t.Fatalf("proof was not restored by exact readback: ready=%v err=%v", proofReady, err)
+	}
+
+	fixture.driveRun(t, host)
+	final, err := host.store.InspectRoutineRun(context.Background(), detail.Run.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Run.State != store.RoutineRunCompleted {
+		t.Fatalf("restored run did not resume cleanly after proof recovery: %+v steps=%+v", final.Run, final.Steps)
+	}
+	if fixture.strict.Posts() != settlementPostsBeforeBackup {
+		t.Fatalf("resume replayed a settlement after fresh restore: posts %d -> %d", settlementPostsBeforeBackup, fixture.strict.Posts())
+	}
+	if fixture.strict.WritesCount() != writesBeforeBackup+1 {
+		t.Fatalf("resumed write count %d, want %d", fixture.strict.WritesCount(), writesBeforeBackup+1)
+	}
+	last := fixture.strict.Writes[len(fixture.strict.Writes)-1]
+	proof, ok := last["settlement"].(map[string]any)
+	if !ok || proof["token"] != proofToken || proof["choice"] != "allow" {
+		t.Fatalf("resumed write did not carry the recovered exact proof: %+v", last)
+	}
+}
+
+func TestSettlementProofCleanupSurvivesSameHostRestore(t *testing.T) {
+	fixture := newStrictE2EFixture(t)
+	host := fixture.start(t)
+	connection, grant := fixture.provision(t, host)
+	routine := fixture.createRoutine(t, host, connection, grant, "strict-proof-cleanup-restore")
+	detail := fixture.runUntilWaitingQuestion(t, host, routine, "manual-proof-cleanup-restore")
+	question, err := host.store.InspectProviderQuestion(context.Background(), detail.Run.PendingQuestionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, err := host.gateway.SettleProviderQuestion(context.Background(), connections.QuestionSettlementInput{QuestionID: question.QuestionID, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: "allow", Choice: "allow", SettledBy: "owner", IdempotencyKey: "proof-cleanup-restore-answer"})
+	if err != nil || settled.State != "allowed" || settled.SettlementReceiptRef == "" {
+		t.Fatalf("settlement before cleanup restore: %+v %v", settled, err)
+	}
+	if got := host.custody.State(context.Background(), settled.SettlementReceiptRef); got != auth.StateReady {
+		t.Fatalf("settlement proof was not in private custody before removal: %s", got)
+	}
+	if _, err = host.store.RemoveConnection(context.Background(), connection.ConnectionID, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	manager := auth.NewManager(host.store, host.custody, nil, nil)
+	if err = manager.DiscardConnection(context.Background(), connection.ConnectionID, connection.AccountEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if got := host.custody.State(context.Background(), settled.SettlementReceiptRef); got != auth.StateUnavailable {
+		t.Fatalf("removed connection proof was not deleted before backup: %s", got)
+	}
+	host.stop(t)
+
+	backupDir := filepath.Join(t.TempDir(), "backup")
+	if _, err = backup.Backup(context.Background(), fixture.runtimeDir, backupDir); err != nil {
+		t.Fatalf("backup after proof cleanup: %v", err)
+	}
+	if _, err = backup.Restore(context.Background(), backupDir, fixture.runtimeDir); err != nil {
+		t.Fatalf("same-host restore after proof cleanup: %v", err)
+	}
+	restoredCustody, err := auth.OpenFileCustody(fixture.custodyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restoredCustody.State(context.Background(), settled.SettlementReceiptRef); got != auth.StateUnavailable {
+		t.Fatalf("same-host restore carried dead settlement-proof custody: %s", got)
 	}
 }

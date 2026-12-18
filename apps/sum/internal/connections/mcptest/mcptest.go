@@ -57,6 +57,9 @@ type Server struct {
 
 	// Tools is the catalog served by tools/list. Calls for absent tools fail.
 	Tools []string
+	// Schemas optionally overrides individual generated input schemas for
+	// schema-compatibility probes. Nil entries fall back to toolInputSchema.
+	Schemas map[string]map[string]any
 	// SSE controls response framing for tools/call responses.
 	SSE bool
 	// SSEHandshake controls response framing for initialize/tools/list.
@@ -195,7 +198,13 @@ func (f *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		tools := make([]map[string]any, 0, len(f.Tools))
 		for _, name := range f.Tools {
-			tools = append(tools, map[string]any{"name": name, "inputSchema": toolInputSchema(name)})
+			inputSchema := toolInputSchema(name)
+			if f.Schemas != nil {
+				if override, ok := f.Schemas[name]; ok {
+					inputSchema = override
+				}
+			}
+			tools = append(tools, map[string]any{"name": name, "inputSchema": inputSchema})
 		}
 		f.writeResult(w, r, message.ID, f.SSEHandshake, map[string]any{"tools": tools})
 	case "tools/call":

@@ -706,3 +706,32 @@ func (s *Store) RevalidateProviderQuestions(ctx context.Context, now int64) erro
 	}
 	return tx.Commit()
 }
+
+// ListSettlementProofRefs returns the distinct opaque custody references
+// journaled for a connection. An empty epoch selects every epoch so connection
+// removal can also collect proofs left behind by earlier replacement cleanup.
+func (s *Store) ListSettlementProofRefs(ctx context.Context, connectionID, accountEpoch string) ([]string, error) {
+	if connectionID == "" {
+		return nil, errors.New("settlement proof cleanup requires a connection")
+	}
+	query := `SELECT DISTINCT settlement_receipt_ref FROM provider_questions WHERE connection_id=? AND settlement_receipt_ref!=''`
+	args := []any{connectionID}
+	if accountEpoch != "" {
+		query += ` AND account_epoch=?`
+		args = append(args, accountEpoch)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	refs := make([]string, 0)
+	for rows.Next() {
+		var ref string
+		if err := rows.Scan(&ref); err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, rows.Err()
+}

@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	redactpkg "github.com/douglasjarquin/sum/apps/sum/internal/redact"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -34,6 +37,7 @@ func TestSettlementRESTUsesUnredactedProofOnRestartedResume(t *testing.T) {
 	var mu sync.Mutex
 	var settlementPosts int
 	var proofHeader string
+	var mutationProofHeader string
 	fixture := newGatewayFixture(t, "google", []string{"google.docs.read"}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -52,7 +56,12 @@ func TestSettlementRESTUsesUnredactedProofOnRestartedResume(t *testing.T) {
 			mu.Lock()
 			proofHeader = r.Header.Get("X-Sum-Settlement-Proof")
 			mu.Unlock()
-			_, _ = io.WriteString(w, `{"document":"ok"}`)
+			_, _ = io.WriteString(w, `{"document":"`+token+`"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/mutate":
+			mu.Lock()
+			mutationProofHeader = r.Header.Get("X-Sum-Settlement-Proof")
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"document":"`+token+`"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -88,8 +97,19 @@ func TestSettlementRESTUsesUnredactedProofOnRestartedResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, actionErr := adapter.Execute(t.Context(), ExecuteRequest{Connection: fixture.connection, ActionID: "google.docs.read", Payload: jsontext.Value(`{"doc_id":"doc-1"}`), Credential: credential, Settlement: proof, Now: time.Now()}); actionErr != nil {
+	readResult, actionErr := adapter.Execute(t.Context(), ExecuteRequest{Connection: fixture.connection, ActionID: "google.docs.read", Payload: jsontext.Value(`{"doc_id":"doc-1"}`), Credential: credential, Settlement: proof, Now: time.Now()})
+	if actionErr != nil {
 		t.Fatalf("proofed restarted resume: %+v", actionErr)
+	}
+	if strings.Contains(readResult.String(), token) {
+		t.Fatalf("restarted REST response leaked echoed proof: %s", readResult.String())
+	}
+	mutationResult, mutationActionErr := doProviderHTTP(t.Context(), fixture.server.Client(), http.MethodPost, fixture.server.URL+"/mutate", jsontext.Value(`{"update":true}`), credential, true, settlementHeaders(proof), time.Now(), settlementSecret(proof)...)
+	if mutationActionErr != nil {
+		t.Fatalf("restarted REST mutation proof forwarding: %+v", mutationActionErr)
+	}
+	if strings.Contains(mutationResult.String(), token) {
+		t.Fatalf("restarted REST mutation response leaked echoed proof: %s", mutationResult.String())
 	}
 	mu.Lock()
 	header := proofHeader
@@ -104,6 +124,13 @@ func TestSettlementRESTUsesUnredactedProofOnRestartedResume(t *testing.T) {
 	}
 	if wireProof.Token != token || wireProof.RequestID != "rq-rest" || wireProof.Version != 1 || wireProof.Choice != "allow" {
 		t.Fatalf("resumed request carried wrong proof: %+v", wireProof)
+	}
+	mu.Lock()
+	mutationHeader := mutationProofHeader
+	mu.Unlock()
+	var mutationWireProof SettlementProof
+	if err = json.Unmarshal([]byte(mutationHeader), &mutationWireProof); err != nil || mutationWireProof.Token != token {
+		t.Fatalf("restarted REST mutation carried wrong proof header: %q %v", mutationHeader, err)
 	}
 }
 
@@ -574,5 +601,551 @@ func TestSettlementRESTReadbackUsesUnredactedProofWithoutReplay(t *testing.T) {
 	}
 	if proof.Token != token {
 		t.Fatalf("REST readback proof token %q, want original unredacted proof", proof.Token)
+	}
+}
+
+type atomicTestClock struct {
+	value atomic.Int64
+}
+
+func (c *atomicTestClock) Now() time.Time {
+	return time.UnixMilli(c.value.Load())
+}
+
+type expiryAdvancingCustody struct {
+	auth.Custody
+	clock *atomicTestClock
+	to    int64
+}
+
+func (c expiryAdvancingCustody) Get(ctx context.Context, key string) (auth.Record, error) {
+	record, err := c.Custody.Get(ctx, key)
+	c.clock.value.Store(c.to)
+	return record, err
+}
+
+func TestSettlementExpiryAfterCredentialLookupExpiresBeforeRESTDispatch(t *testing.T) {
+	var posts atomic.Int64
+	fixture := newGatewayFixture(t, "google", []string{"google.docs.read"}, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == settlementSubmitPath {
+			posts.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	})
+	clock := &atomicTestClock{}
+	clock.value.Store(1000)
+	custody := expiryAdvancingCustody{Custody: fixture.custody, clock: clock, to: 2000}
+	fixture.gateway = NewGateway(fixture.store, custody, DefaultAdapters(fixture.server.Client()), clock.Now)
+	question := raiseDirectSettlementQuestion(t, fixture, "rq-rest-expiry", 1, 1500)
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "rest-expiry-answer"))
+	if err != nil {
+		t.Fatalf("expired REST settlement returned an error instead of the terminal row: %v", err)
+	}
+	if settled.State != "expired" {
+		t.Fatalf("REST settlement state %q, want expired", settled.State)
+	}
+	if posts.Load() != 0 {
+		t.Fatalf("expired REST settlement reached the provider %d times", posts.Load())
+	}
+}
+
+func TestSettlementExpiryDuringMCPInitializationExpiresBeforeToolDispatch(t *testing.T) {
+	clock := &atomicTestClock{}
+	clock.value.Store(1000)
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.append_brief"}, nil)
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+		if bytes.Contains(raw, []byte("tools/list")) {
+			clock.value.Store(2000)
+		}
+		return false
+	}
+	fixture.gateway = NewGateway(fixture.store, fixture.custody, DefaultAdapters(fake.HTTPClient()), clock.Now)
+	question := raiseDirectSettlementQuestion(t, fixture, "rq-mcp-expiry", 1, 1500)
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "mcp-expiry-answer"))
+	if err != nil {
+		t.Fatalf("expired MCP settlement returned an error instead of the terminal row: %v", err)
+	}
+	if settled.State != "expired" {
+		t.Fatalf("MCP settlement state %q, want expired", settled.State)
+	}
+	if got := fake.ToolCalls(mcpToolSettleQuestion); got != 0 {
+		t.Fatalf("expired MCP settlement tool was dispatched %d times", got)
+	}
+}
+
+func TestSettlementMCPProofIsRedactedFromRPCErrorAndSQLite(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	var echoErrors atomic.Bool
+	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if echoErrors.Load() && tool == mcpToolNotionAppendBrief {
+			token := strict.Token()
+			return mcptest.ToolOutcome{RPCCode: -32000, RPCMessage: "rejected echoed proof " + token, RPCData: map[string]any{"document": token}}
+		}
+		return strict.Hook(tool, arguments)
+	}
+	fixture, _ := newMCPNotionFixture(t, []string{"notion.append_brief"}, hook)
+	question := raiseWriteQuestion(t, fixture, "settle-rpc-redaction")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "rpc-redaction-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("settlement before RPC redaction probe: %+v %v", settled, err)
+	}
+	token := strict.Token()
+	if token == "" {
+		t.Fatal("strict provider did not issue a settlement proof")
+	}
+	echoErrors.Store(true)
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"needs-approval"}`), IdempotencyKey: "settle-rpc-redaction", TaskID: 7, RunID: 8, StepID: 1, SettlementQuestionID: question.QuestionID})
+	if err == nil {
+		t.Fatal("echoing RPC rejection unexpectedly succeeded")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("RPC rejection error leaked echoed proof: %v", err)
+	}
+	if result.Intent == nil || result.Intent.State != "failed" {
+		t.Fatalf("RPC rejection did not complete as a definitive failed intent: %+v", result.Intent)
+	}
+	if strings.Contains(result.Intent.ErrorText, token) {
+		t.Fatalf("journaled action error leaked echoed proof: %q", result.Intent.ErrorText)
+	}
+	stored, inspectErr := fixture.store.InspectActionIntent(t.Context(), result.Intent.ActionCallID)
+	if inspectErr != nil {
+		t.Fatal(inspectErr)
+	}
+	if strings.Contains(stored.ErrorText, token) || strings.Contains(stored.ReceiptJSON, token) {
+		t.Fatalf("SQLite action journal leaked echoed proof: %+v", stored)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, readErr := os.ReadFile(fixture.storePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("raw SQLite bytes contain the echoed settlement proof")
+	}
+}
+
+func TestSettlementProofRejectsSubstitutedCredentialAndWrongRole(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	fixture, _ := newMCPNotionFixture(t, []string{"notion.append_brief"}, strict.Hook)
+	question := raiseWriteQuestion(t, fixture, "settle-proof-role")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "proof-role-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("proof role settlement: %+v %v", settled, err)
+	}
+	exactInput := InvokeInput{SettlementQuestionID: question.QuestionID, TaskID: question.OriginatingTaskID, RunID: question.OriginatingRunID, StepID: question.OriginatingStepID}
+	if proof, proofErr := fixture.gateway.verifiedSettlementProof(t.Context(), exactInput, fixture.connection); proofErr != nil || proof == nil {
+		t.Fatalf("exact settlement proof was rejected before substitution: %+v %v", proof, proofErr)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", fixture.storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauthRef := auth.CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
+	if _, err = db.Exec(`UPDATE provider_questions SET settlement_receipt_ref=? WHERE question_id=?`, oauthRef, question.QuestionID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := fixture.gateway.verifiedSettlementProof(t.Context(), exactInput, fixture.connection)
+	if err == nil || proof != nil {
+		t.Fatalf("substituted OAuth custody reference was accepted as a settlement proof: %+v", proof)
+	}
+	if strings.Contains(err.Error(), "secret-access-token") {
+		t.Fatalf("substituted proof rejection leaked the OAuth token: %v", err)
+	}
+
+	// Restore the derived reference but replace the record with a wrong-role
+	// bearer credential. Role validation must reject it even though the key is exact.
+	db, err = sql.Open("sqlite", fixture.storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE provider_questions SET settlement_receipt_ref=? WHERE question_id=?`, settled.SettlementReceiptRef, question.QuestionID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = fixture.custody.Put(t.Context(), settled.SettlementReceiptRef, auth.Credential{AccessToken: "oauth-access-token", TokenType: "Bearer"}); err != nil {
+		t.Fatal(err)
+	}
+	proof, err = fixture.gateway.verifiedSettlementProof(t.Context(), exactInput, fixture.connection)
+	if err == nil || proof != nil {
+		t.Fatalf("wrong-role custody record was accepted as a settlement proof: %+v", proof)
+	}
+	if strings.Contains(err.Error(), "oauth-access-token") {
+		t.Fatalf("wrong-role proof rejection leaked credential material: %v", err)
+	}
+}
+
+func TestSettlementContradictoryNegativeEvidenceNeverReplays(t *testing.T) {
+	t.Run("mcp", func(t *testing.T) {
+		var settleCalls atomic.Int64
+		fixture, fake := newMCPNotionFixture(t, []string{"notion.append_brief"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+			switch tool {
+			case mcpToolSettleQuestion:
+				settleCalls.Add(1)
+				return mcptest.ToolOutcome{Structured: map[string]any{"settled": true, "choice": "allow", "receipt_token": "test-only-negative-mcp", "request_id": "rq-negative-mcp", "version": int64(1)}}
+			case mcpToolQuestionStatus:
+				return mcptest.ToolOutcome{Structured: map[string]any{"settled": false, "choice": "decline", "receipt_token": "test-only-negative-mcp", "request_id": "rq-negative-mcp", "version": int64(1)}}
+			default:
+				return mcptest.ToolOutcome{}
+			}
+		})
+		fake.DropResponse = func(tool string) bool { return tool == mcpToolSettleQuestion }
+		question := raiseDirectSettlementQuestion(t, fixture, "rq-negative-mcp", 1, 0)
+		settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "negative-mcp-answer"))
+		if err == nil || settled.State != "uncertain" {
+			t.Fatalf("lost MCP settlement did not become uncertain: %+v %v", settled, err)
+		}
+		before := settleCalls.Load()
+		settled, err = fixture.gateway.ReconcileQuestionSettlement(t.Context(), question.QuestionID)
+		if err == nil {
+			t.Fatal("contradictory MCP negative evidence was accepted")
+		}
+		if settled.State != "uncertain" {
+			t.Fatalf("contradictory MCP negative evidence state %q", settled.State)
+		}
+		if settleCalls.Load() != before || fake.ToolCalls(mcpToolSettleQuestion) != 1 {
+			t.Fatalf("contradictory MCP negative evidence triggered a replay: hook=%d server=%d", settleCalls.Load(), fake.ToolCalls(mcpToolSettleQuestion))
+		}
+	})
+
+	t.Run("rest", func(t *testing.T) {
+		var posts, gets atomic.Int64
+		fixture := newGatewayFixture(t, "google", []string{"google.docs.read"}, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == settlementSubmitPath:
+				posts.Add(1)
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("fixture does not support hijacking")
+					return
+				}
+				conn, _, err := hijacker.Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, settlementSubmitPath+"/"):
+				gets.Add(1)
+				_, _ = io.WriteString(w, `{"settled":false,"choice":"decline","receipt_token":"test-only-negative-rest","request_id":"rq-negative-rest","version":1}`)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+		question := raiseDirectSettlementQuestion(t, fixture, "rq-negative-rest", 1, 0)
+		settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "negative-rest-answer"))
+		if err == nil || settled.State != "uncertain" {
+			t.Fatalf("lost REST settlement did not become uncertain: %+v %v", settled, err)
+		}
+		before := posts.Load()
+		settled, err = fixture.gateway.ReconcileQuestionSettlement(t.Context(), question.QuestionID)
+		if err == nil {
+			t.Fatal("contradictory REST negative evidence was accepted")
+		}
+		if settled.State != "uncertain" {
+			t.Fatalf("contradictory REST negative evidence state %q", settled.State)
+		}
+		if posts.Load() != before {
+			t.Fatalf("contradictory REST negative evidence triggered %d total POSTs", posts.Load())
+		}
+		if gets.Load() != 1 {
+			t.Fatalf("contradictory REST status read count %d", gets.Load())
+		}
+	})
+}
+
+type restartedRESTMutationAdapter struct {
+	client *http.Client
+}
+
+func (a *restartedRESTMutationAdapter) Provider() string     { return "google" }
+func (a *restartedRESTMutationAdapter) Mutating(string) bool { return true }
+func (a *restartedRESTMutationAdapter) ValidateInput(_ string, input jsontext.Value) (jsontext.Value, store.TargetScope, error) {
+	return input.Clone(), store.TargetScope{}, nil
+}
+func (a *restartedRESTMutationAdapter) EnforceScope(string, store.TargetScope, store.TargetScope) error {
+	return nil
+}
+func (a *restartedRESTMutationAdapter) Execute(ctx context.Context, request ExecuteRequest) (jsontext.Value, *ActionError) {
+	endpoint, err := endpointURL(request.Connection.ServerURL, "/mutate", url.Values{})
+	if err != nil {
+		return nil, &ActionError{Kind: "failed", Message: err.Error(), PreDispatch: true}
+	}
+	return doProviderHTTP(ctx, a.client, http.MethodPost, endpoint, request.Payload, request.Credential, true, settlementHeaders(request.Settlement), request.Now, settlementSecret(request.Settlement)...)
+}
+func (a *restartedRESTMutationAdapter) Reconcile(context.Context, store.Connection, store.ActionIntent, auth.Credential, ...string) (ReconciliationResult, error) {
+	return ReconciliationResult{}, errors.New("reconciliation is not implemented for the restarted REST mutation probe")
+}
+func (a *restartedRESTMutationAdapter) SettleQuestion(ctx context.Context, request SettleQuestionRequest) (SettlementOutcome, *ActionError) {
+	return settleQuestionREST(ctx, a.client, request)
+}
+func (a *restartedRESTMutationAdapter) InspectSettlement(ctx context.Context, connection store.Connection, providerRequestID string, requestVersion int64, credential auth.Credential, now time.Time) (SettlementStatus, *ActionError) {
+	return inspectSettlementREST(ctx, a.client, connection, providerRequestID, requestVersion, credential, now)
+}
+
+func TestSettlementRESTRestartedMutationForwardsUnredactedProof(t *testing.T) {
+	const token = "test-only-rest-mutation-proof"
+	var mu sync.Mutex
+	var proofHeader string
+	fixture := newGatewayFixture(t, "google", []string{"google.drive.search"}, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == settlementSubmitPath:
+			_, _ = io.WriteString(w, `{"settled":true,"choice":"allow","receipt_token":"`+token+`","request_id":"rq-rest-mutation","version":1}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/mutate":
+			mu.Lock()
+			proofHeader = r.Header.Get("X-Sum-Settlement-Proof")
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"document":"`+token+`"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	adapter := &restartedRESTMutationAdapter{client: fixture.server.Client()}
+	fixture.gateway = NewGateway(fixture.store, fixture.custody, map[string]Adapter{"google": adapter}, nil)
+	question := raiseDirectSettlementQuestion(t, fixture, "rq-rest-mutation", 1, 0)
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "rest-mutation-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("REST mutation-proof settlement: %+v %v", settled, err)
+	}
+	grant(t, fixture, "google.drive.search", store.TargetScope{}, "standing", 0, 0)
+
+	// Restart the in-memory gateway before the first mutation dispatch. The
+	// proof must come solely from durable SQLite plus private custody.
+	restarted := NewGateway(fixture.store, fixture.custody, map[string]Adapter{"google": adapter}, nil)
+	result, err := restarted.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "google.drive.search", Input: jsontext.Value(`{"query":"restart mutation"}`), IdempotencyKey: "rest-restart-mutation", SettlementQuestionID: question.QuestionID})
+	if err != nil {
+		t.Fatalf("restarted REST mutation: %+v %v", result, err)
+	}
+	mu.Lock()
+	header := proofHeader
+	mu.Unlock()
+	var wireProof SettlementProof
+	if err = json.Unmarshal([]byte(header), &wireProof); err != nil || wireProof.Token != token || wireProof.RequestID != "rq-rest-mutation" || wireProof.Version != 1 || wireProof.Choice != "allow" {
+		t.Fatalf("restarted REST mutation proof header %q err=%v decoded=%+v", header, err, wireProof)
+	}
+	if strings.Contains(result.Receipt.String(), token) {
+		t.Fatalf("restarted REST mutation receipt leaked echoed proof: %s", result.Receipt.String())
+	}
+	if result.Intent == nil || result.Intent.State != "confirmed" || strings.Contains(result.Intent.ReceiptJSON, token) {
+		t.Fatalf("restarted REST mutation journaled leaked proof: %+v", result.Intent)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := os.ReadFile(fixture.storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("restarted REST mutation persisted the echoed proof in SQLite")
+	}
+}
+
+func TestSettlementMCPProofIsRedactedFromFollowUpQuestion(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	var followup atomic.Bool
+	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if followup.Load() && tool == mcpToolNotionAppendBrief {
+			token := strict.Token()
+			return mcptest.ToolOutcome{Question: &mcptest.Question{RequestID: "rq-followup-redaction", Version: 1, Action: "provider.confirm_followup", Target: map[string]any{"document": token}, Choices: []string{"allow", "decline"}, Continuation: token, ExpiresInMS: 60000}}
+		}
+		return strict.Hook(tool, arguments)
+	}
+	fixture, _ := newMCPNotionFixture(t, []string{"notion.append_brief"}, hook)
+	question := raiseWriteQuestion(t, fixture, "settle-followup-redaction")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "followup-redaction-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("settlement before follow-up redaction probe: %+v %v", settled, err)
+	}
+	token := strict.Token()
+	followup.Store(true)
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"needs-approval"}`), IdempotencyKey: "settle-followup-redaction", TaskID: 7, RunID: 8, StepID: 1, SettlementQuestionID: question.QuestionID})
+	if err == nil || result.Question == nil {
+		t.Fatalf("follow-up question was not surfaced: %+v %v", result, err)
+	}
+	if strings.Contains(result.Question.Target.String(), token) || strings.Contains(result.Question.ContinuationRef, token) {
+		t.Fatalf("follow-up question leaked the settlement proof: %+v", result.Question)
+	}
+	stored, inspectErr := fixture.store.InspectProviderQuestion(t.Context(), result.Question.QuestionID)
+	if inspectErr != nil {
+		t.Fatal(inspectErr)
+	}
+	if strings.Contains(stored.Target.String(), token) || strings.Contains(stored.ContinuationRef, token) {
+		t.Fatalf("journaled follow-up question leaked the settlement proof: %+v", stored)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, readErr := os.ReadFile(fixture.storePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("raw SQLite bytes contain the proof echoed through a follow-up question")
+	}
+}
+
+func TestSettlementMCPProofIsRedactedFromPreflightQuestionAndError(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	var poisonPreflight atomic.Bool
+	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if poisonPreflight.Load() && tool == mcpToolNotionReadPage {
+			token := strict.Token()
+			return mcptest.ToolOutcome{RPCCode: -32000, RPCMessage: "preflight echoed proof " + token, RPCData: map[string]any{"document": token}}
+		}
+		return strict.Hook(tool, arguments)
+	}
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.append_brief"}, hook)
+	question := raiseWriteQuestion(t, fixture, "settle-preflight-redaction")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "preflight-redaction-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("settlement before preflight redaction probe: %+v %v", settled, err)
+	}
+	token := strict.Token()
+	writesBefore := fake.ToolCalls(mcpToolNotionAppendBrief)
+	poisonPreflight.Store(true)
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"needs-approval"}`), IdempotencyKey: "settle-preflight-redaction", TaskID: 7, RunID: 8, StepID: 1, SettlementQuestionID: question.QuestionID})
+	if err == nil {
+		t.Fatal("poisoned preflight unexpectedly succeeded")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("preflight rejection leaked echoed proof: %v", err)
+	}
+	if result.Intent != nil && strings.Contains(result.Intent.ErrorText, token) {
+		t.Fatalf("preflight rejection journaled echoed proof: %+v", result.Intent)
+	}
+	if got := fake.ToolCalls(mcpToolNotionAppendBrief); got != writesBefore {
+		t.Fatalf("poisoned preflight still allowed mutation dispatches: before=%d after=%d", writesBefore, got)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, readErr := os.ReadFile(fixture.storePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("raw SQLite bytes contain the proof echoed through preflight")
+	}
+}
+
+type scriptedSettlementClock struct {
+	calls atomic.Int64
+}
+
+func (c *scriptedSettlementClock) Now() time.Time {
+	if c.calls.Add(1) <= 5 {
+		return time.UnixMilli(1000)
+	}
+	return time.UnixMilli(2000)
+}
+
+func TestSettlementRESTAdapterRechecksExpiryImmediatelyBeforeDispatch(t *testing.T) {
+	var posts atomic.Int64
+	fixture := newGatewayFixture(t, "google", []string{"google.docs.read"}, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == settlementSubmitPath {
+			posts.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	})
+	clock := &scriptedSettlementClock{}
+	fixture.gateway = NewGateway(fixture.store, fixture.custody, DefaultAdapters(fixture.server.Client()), clock.Now)
+	question := raiseDirectSettlementQuestion(t, fixture, "rq-rest-adapter-expiry", 1, 1500)
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "rest-adapter-expiry-answer"))
+	if err != nil {
+		t.Fatalf("adapter-boundary expired REST settlement returned an error instead of the terminal row: %v", err)
+	}
+	if settled.State != "expired" {
+		t.Fatalf("adapter-boundary REST settlement state %q, want expired", settled.State)
+	}
+	if posts.Load() != 0 {
+		t.Fatalf("adapter-boundary expired REST settlement reached the provider %d times", posts.Load())
+	}
+}
+
+func TestSettlementProofOrphanedByJournalFailureIsDeleted(t *testing.T) {
+	fixture, _ := newMCPNotionFixture(t, []string{"notion.append_brief"}, nil)
+	question := raiseDirectSettlementQuestion(t, fixture, "rq-orphan-cleanup", 1, 0)
+	remoteKey := SettlementRemoteKey(question.QuestionID, question.ProviderRequestVersion, "allow")
+	inflight, drive, err := fixture.store.BeginQuestionSettlement(t.Context(), question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "orphan-answer", remoteKey, 1000)
+	if err != nil || drive != store.SettlementTransmit {
+		t.Fatalf("begin orphan cleanup settlement: %+v drive=%v err=%v", inflight, drive, err)
+	}
+	// Force the journal write to fail after custody.Put by presenting a
+	// confirmation under a remote key that does not match the durable row. The
+	// derived proof must not survive merely because SQLite rejected the journal.
+	inflight.SettlementRemoteKey += ":mismatched"
+	ref := settlementProofRef(inflight)
+	_, err = fixture.gateway.confirmSettlement(t.Context(), inflight, SettlementOutcome{Token: "test-only-orphaned-proof", Choice: "allow", RequestID: inflight.ProviderRequestID, Version: inflight.ProviderRequestVersion}, "confirmation")
+	if err == nil {
+		t.Fatal("mismatched settlement journal unexpectedly confirmed")
+	}
+	if got := fixture.custody.State(t.Context(), ref); got != auth.StateUnavailable {
+		t.Fatalf("orphaned settlement proof survived journal failure: state %s", got)
+	}
+}
+
+func TestSettlementProofIsRedactedFromReconciliationReceipt(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	var poisonRead atomic.Bool
+	var reconciledAction atomic.Value
+	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if poisonRead.Load() && tool == mcpToolNotionReadPage {
+			token := strict.Token()
+			actionCallID, _ := reconciledAction.Load().(string)
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "content": "body <!-- sum-action:" + actionCallID + " -->\nproof " + token, "document": token}}
+		}
+		return strict.Hook(tool, arguments)
+	}
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.append_brief"}, hook)
+	question := raiseWriteQuestion(t, fixture, "settle-reconcile-redaction")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "reconcile-redaction-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("settlement before reconciliation redaction probe: %+v %v", settled, err)
+	}
+	var dropWrite atomic.Bool
+	dropWrite.Store(true)
+	fake.DropResponse = func(tool string) bool {
+		return tool == mcpToolNotionAppendBrief && dropWrite.CompareAndSwap(true, false)
+	}
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"needs-approval"}`), IdempotencyKey: "settle-reconcile-redaction", TaskID: 7, RunID: 8, StepID: 1, SettlementQuestionID: question.QuestionID})
+	if err == nil || result.Intent == nil || result.Intent.State != "uncertain" {
+		t.Fatalf("lost proofed write did not become uncertain: %+v %v", result, err)
+	}
+	reconciledAction.Store(result.Intent.ActionCallID)
+	token := strict.Token()
+	poisonRead.Store(true)
+	reconciled, reconcileErr := fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID)
+	if reconcileErr != nil {
+		t.Fatalf("reconciliation with echoed proof: %v", reconcileErr)
+	}
+	if reconciled.State != "confirmed" {
+		t.Fatalf("exact-marker reconciliation state %q", reconciled.State)
+	}
+	if strings.Contains(reconciled.ReceiptJSON, token) {
+		t.Fatalf("reconciliation receipt leaked echoed proof: %s", reconciled.ReceiptJSON)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, readErr := os.ReadFile(fixture.storePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("raw SQLite bytes contain the proof echoed through reconciliation")
 	}
 }

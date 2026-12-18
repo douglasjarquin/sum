@@ -26,11 +26,12 @@ func settlementStatusPath(requestID string) string {
 // fundamentally different from an authoritative false. A bare JSON object is
 // malformed evidence, never proof of non-delivery.
 type settlementWireResponse struct {
-	Settled      *bool  `json:"settled"`
-	Choice       string `json:"choice"`
-	ReceiptToken string `json:"receipt_token"`
-	RequestID    string `json:"request_id"`
-	Version      *int64 `json:"version"`
+	Settled      *bool          `json:"settled"`
+	Choice       string         `json:"choice"`
+	ReceiptToken string         `json:"receipt_token"`
+	RequestID    string         `json:"request_id"`
+	Version      jsontext.Value `json:"version"`
+	VersionValue int64          `json:"-"`
 }
 
 func decodeSettlementWire(body jsontext.Value, requestID string, requestVersion int64) (settlementWireResponse, error) {
@@ -41,12 +42,14 @@ func decodeSettlementWire(body jsontext.Value, requestID string, requestVersion 
 	if wire.Settled == nil {
 		return wire, errors.New("provider settlement evidence omitted the settled boolean")
 	}
-	if wire.RequestID == "" || wire.Version == nil {
+	version, versionOK := exactJSONInt64(wire.Version)
+	if wire.RequestID == "" || !versionOK {
 		return wire, errors.New("provider settlement evidence omitted the exact request identity")
 	}
-	if wire.RequestID != requestID || *wire.Version != requestVersion {
+	if wire.RequestID != requestID || version != requestVersion {
 		return wire, errors.New("provider settlement evidence did not match the exact request identity and version")
 	}
+	wire.VersionValue = version
 	if *wire.Settled {
 		if wire.Choice == "" {
 			return wire, errors.New("provider settlement confirmation omitted the exact choice")
@@ -54,6 +57,8 @@ func decodeSettlementWire(body jsontext.Value, requestID string, requestVersion 
 		if wire.ReceiptToken == "" {
 			return wire, errors.New("provider settlement confirmation carried no receipt token")
 		}
+	} else if wire.Choice != "" || wire.ReceiptToken != "" {
+		return wire, errors.New("negative settlement evidence carried a contradictory choice or receipt token")
 	}
 	return wire, nil
 }
@@ -69,9 +74,9 @@ func validateSettlementEndpoint(serverURL string) *ActionError {
 }
 
 type settlementConflictWire struct {
-	Duplicate *bool  `json:"duplicate_settlement"`
-	RequestID string `json:"request_id"`
-	Version   *int64 `json:"version"`
+	Duplicate *bool          `json:"duplicate_settlement"`
+	RequestID string         `json:"request_id"`
+	Version   jsontext.Value `json:"version"`
 }
 
 // classifySettlementConflict distinguishes an exact duplicate-settlement
@@ -82,7 +87,8 @@ func classifySettlementConflict(body jsontext.Value, requestID string, requestVe
 	if len(body) == 0 || json.Unmarshal(body, &wire) != nil || wire.Duplicate == nil {
 		return "uncertain"
 	}
-	if *wire.Duplicate && wire.RequestID == requestID && wire.Version != nil && *wire.Version == requestVersion {
+	version, versionOK := exactJSONInt64(wire.Version)
+	if *wire.Duplicate && wire.RequestID == requestID && versionOK && version == requestVersion {
 		return "duplicate_settlement"
 	}
 	return "failed"
@@ -100,6 +106,9 @@ func settleQuestionREST(ctx context.Context, client *http.Client, request Settle
 	}
 	if request.ProviderRequestID == "" || request.RequestVersion <= 0 || request.Choice == "" {
 		return outcome, &ActionError{Kind: "failed", Message: "settlement requires exact provider request identity and choice", PreDispatch: true}
+	}
+	if settlementDeadlinePassed(request.ExpiresAt, settlementRequestClock(request)) {
+		return outcome, settlementExpiredError()
 	}
 	body, err := json.Marshal(map[string]any{
 		"request_id":       request.ProviderRequestID,
@@ -139,7 +148,7 @@ func settleQuestionREST(ctx context.Context, client *http.Client, request Settle
 	outcome.Token = wire.ReceiptToken
 	outcome.Choice = wire.Choice
 	outcome.RequestID = wire.RequestID
-	outcome.Version = *wire.Version
+	outcome.Version = wire.VersionValue
 	return outcome, nil
 }
 
@@ -172,6 +181,6 @@ func inspectSettlementREST(ctx context.Context, client *http.Client, connection 
 	status.Choice = wire.Choice
 	status.Token = wire.ReceiptToken
 	status.RequestID = wire.RequestID
-	status.Version = *wire.Version
+	status.Version = wire.VersionValue
 	return status, nil
 }

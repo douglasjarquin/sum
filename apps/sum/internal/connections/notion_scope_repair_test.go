@@ -3,8 +3,10 @@ package connections
 import (
 	"encoding/json/jsontext"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -151,12 +153,12 @@ func TestNotionReconciliationRejectsSerializedEnvelopeAsPageContent(t *testing.T
 	}
 	adapter := newNotionMCPAdapter(fake.HTTPClient())
 	intent := store.ActionIntent{ActionCallID: "ac_envelope_text", ActionID: "notion.update_page", TargetScope: store.TargetScope{PageID: "page-1", WorkspaceID: "ws-1"}}
-	_, applied, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
-	if err == nil || !strings.Contains(err.Error(), "no verifiable page content") {
-		t.Fatalf("serialized envelope readback did not remain unverifiable: %v", err)
+	reconciliation, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
+	if err != nil {
+		t.Fatalf("serialized envelope readback should remain explicitly uncertain, not error: %v", err)
 	}
-	if applied {
-		t.Fatal("serialized envelope metadata marker confirmed the write")
+	if reconciliation.State != ReconcileUncertain {
+		t.Fatalf("serialized envelope metadata marker did not remain uncertain: %+v", reconciliation)
 	}
 }
 
@@ -229,16 +231,132 @@ func TestNotionReconciliationVerifiesParentScopeBeforeMarkerEvidence(t *testing.
 			}
 			adapter := newNotionMCPAdapter(fake.HTTPClient())
 			intent := store.ActionIntent{ActionCallID: "ac_parent_reconcile", ActionID: "notion.append_brief", TargetScope: store.TargetScope{PageID: "page-1", ParentID: "parent-1"}}
-			_, applied, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
+			reconciliation, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
 			if tc.applied && err != nil {
 				t.Fatalf("in-scope parent reconciliation: %v", err)
 			}
 			if !tc.applied && err == nil {
 				t.Fatal("out-of-scope parent readback did not reject reconciliation")
 			}
-			if applied != tc.applied {
-				t.Fatalf("parent reconciliation applied=%v want %v", applied, tc.applied)
+			confirmed := reconciliation.State == ReconcileConfirmed
+			if confirmed != tc.applied {
+				t.Fatalf("parent reconciliation confirmed=%v want %v (%+v)", confirmed, tc.applied, reconciliation)
 			}
 		})
+	}
+}
+
+func TestNotionConflictingReturnedDestinationAliasesFailClosed(t *testing.T) {
+	t.Run("preflight conflict refuses before mutation dispatch", func(t *testing.T) {
+		fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+			if tool == mcpToolNotionReadPage {
+				return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "parent_id": "good-parent", "database_id": "bad-parent"}}
+			}
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "parent_id": "good-parent"}}
+		})
+		grant(t, fixture, "notion.update_page", store.TargetScope{ParentID: "good-parent", PageID: "page-1"}, "standing", 0, 0)
+		result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"page_id":"page-1","parent_id":"good-parent","content":"conflict preflight"}`), IdempotencyKey: "conflicting-preflight"})
+		if err == nil || !strings.Contains(err.Error(), "conflicting destination aliases") {
+			t.Fatalf("conflicting preflight aliases were accepted: %+v %v", result, err)
+		}
+		if got := fake.ToolCalls(mcpToolNotionUpdatePage); got != 0 {
+			t.Fatalf("conflicting preflight aliases allowed %d mutation dispatches", got)
+		}
+	})
+
+	t.Run("post-write conflict is uncertain", func(t *testing.T) {
+		fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+			if tool == mcpToolNotionReadPage {
+				return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "parent_id": "good-parent"}}
+			}
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "parent_id": "good-parent", "database_id": "bad-parent"}}
+		})
+		grant(t, fixture, "notion.update_page", store.TargetScope{ParentID: "good-parent", PageID: "page-1"}, "standing", 0, 0)
+		result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"page_id":"page-1","parent_id":"good-parent","content":"conflict postwrite"}`), IdempotencyKey: "conflicting-postwrite"})
+		if err == nil {
+			t.Fatal("conflicting post-write aliases were accepted")
+		}
+		if result.Intent == nil || result.Intent.State != "uncertain" {
+			t.Fatalf("conflicting post-write aliases did not remain uncertain: %+v", result.Intent)
+		}
+		if got := fake.ToolCalls(mcpToolNotionUpdatePage); got != 1 {
+			t.Fatalf("post-write fixture dispatched %d times, want exactly one", got)
+		}
+	})
+
+	t.Run("search result item conflict is rejected", func(t *testing.T) {
+		fake := mcptest.NewNotion()
+		defer fake.Close()
+		fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+			return mcptest.ToolOutcome{Structured: map[string]any{"results": []any{map[string]any{"page_id": "page-1", "parent_id": "good-parent", "database_id": "bad-parent"}}}}
+		}
+		adapter := newNotionMCPAdapter(fake.HTTPClient())
+		_, actionErr := adapter.Execute(t.Context(), ExecuteRequest{Connection: mcpConnection(fake.URL()), ActionID: "notion.search", Payload: jsontext.Value(`{"parent_id":"good-parent","query":"x"}`), Credential: mcpCredential(), Now: time.Now()})
+		if actionErr == nil || !strings.Contains(actionErr.Message, "conflicting destination aliases") {
+			t.Fatalf("conflicting search item aliases were accepted: %+v", actionErr)
+		}
+	})
+}
+
+func TestNotionReconciliationMetadataArrayStaysUncertainWithoutPageContent(t *testing.T) {
+	var mu sync.Mutex
+	marker := ""
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if tool == mcpToolNotionUpdatePage {
+			content, _ := arguments["content"].(string)
+			if index := strings.Index(content, "sum-action:"); index >= 0 {
+				text := content[index:]
+				if end := strings.Index(text, " "); end >= 0 {
+					text = text[:end]
+				}
+				text = strings.TrimSuffix(text, "-->")
+				mu.Lock()
+				marker = strings.TrimSpace(text)
+				mu.Unlock()
+			}
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
+		}
+		if tool == mcpToolNotionReadPage {
+			mu.Lock()
+			text := marker
+			mu.Unlock()
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: `[{"metadata":"` + text + `"}]`}
+		}
+		return mcptest.ToolOutcome{}
+	})
+	fake.DropResponse = func(tool string) bool { return tool == mcpToolNotionUpdatePage }
+	grant(t, fixture, "notion.update_page", store.TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}, "standing", 0, 0)
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.update_page", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"metadata probe"}`), IdempotencyKey: "metadata-array-reconcile"})
+	if err == nil || result.Intent == nil || result.Intent.State != "uncertain" {
+		t.Fatalf("lost write did not become uncertain: %+v %v", result, err)
+	}
+	reconciled, reconcileErr := fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID)
+	if reconcileErr != nil {
+		t.Fatalf("metadata-only reconciliation should retain uncertainty, not error: %v", reconcileErr)
+	}
+	if reconciled.State != "uncertain" {
+		t.Fatalf("metadata-only array changed reconciliation state to %q", reconciled.State)
+	}
+	if !strings.Contains(reconciled.ErrorText, "authoritative page content") {
+		t.Fatalf("metadata-only uncertainty did not explain missing authoritative content: %q", reconciled.ErrorText)
+	}
+	raw := jsontext.Value(`{"structuredContent":{"page_id":"page-1"},"content":[{"type":"text","text":"[{\"metadata\":\"sum-action:abc\"}]"}]}`)
+	if content, present := pageContentEvidence(raw); present || content != "" {
+		t.Fatalf("metadata array was treated as authoritative page content: %q present=%v", content, present)
+	}
+}
+
+func TestNotionExactActionMarkerRequiresTokenBoundary(t *testing.T) {
+	if !hasExactActionMarker("prefix\n<!-- sum-action:ac_exact -->", "ac_exact") {
+		t.Fatal("exact action marker in a bounded HTML marker was not recognized")
+	}
+	for _, content := range []string{
+		"xsum-action:ac_exact",
+		"sum-action:ac_exact-suffix",
+		"sum-action:ac_exactx",
+	} {
+		if hasExactActionMarker(content, "ac_exact") {
+			t.Fatalf("non-exact action marker matched in %q", content)
+		}
 	}
 }
