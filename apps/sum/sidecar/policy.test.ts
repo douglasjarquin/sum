@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { chmod, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { chmod, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,22 +26,102 @@ function testOAuthCredential(accountId: string, nonce = '', refresh = `${account
   return { type: 'oauth' as const, access: testJWT(accountId, nonce), refresh, expires: Date.now() + 60 * 60 * 1000, accountId };
 }
 
-async function provablyDeadPid(): Promise<number> {
-  const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
-  await once(child, 'exit');
-  if (child.pid === undefined) throw new Error('child process pid was unavailable');
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    try {
-      process.kill(child.pid, 0);
-    } catch (error) {
-      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ESRCH') return child.pid;
-      throw error;
+
+type LockChildExit = { code: number | null; signal: NodeJS.Signals | null };
+type LockChildHandle = {
+  child: ChildProcess;
+  exit: Promise<LockChildExit>;
+  stderr: () => string;
+  release: () => void;
+};
+type LockTestContext = { after: (fn: () => void) => void };
+
+function spawnProfileLockChild(t: LockTestContext, profile: string, id: string, events: string[]): LockChildHandle {
+  const policyURL = new URL('./policy.ts', import.meta.url).href;
+  const source = `import { withProfileAuthLock } from ${JSON.stringify(policyURL)};
+const profile = process.env.LOCK_TEST_PROFILE;
+const id = process.env.LOCK_TEST_ID;
+try {
+  await withProfileAuthLock(profile, async () => {
+    console.log(id + ':acquired');
+    await new Promise((resolve) => process.stdin.once('data', resolve));
+    console.log(id + ':released');
+  }, { timeoutMs: 5000 });
+  process.exitCode = 0;
+} catch (error) {
+  console.error(error instanceof Error ? error.stack || error.message : String(error));
+  process.exitCode = 1;
+}
+process.stdin.destroy();
+setTimeout(() => process.exit(process.exitCode ?? 0), 10);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
+    env: { ...process.env, LOCK_TEST_PROFILE: profile, LOCK_TEST_ID: id },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.stdin?.on('error', () => {});
+  let stdout = '';
+  child.stdout?.on('data', (chunk) => {
+    stdout += String(chunk);
+    let newline = stdout.indexOf('\n');
+    while (newline >= 0) {
+      const line = stdout.slice(0, newline).replace(/\r$/, '');
+      if (line.length > 0) events.push(line);
+      stdout = stdout.slice(newline + 1);
+      newline = stdout.indexOf('\n');
     }
-    await sleep(1);
-  }
-  throw new Error(`child process pid ${child.pid} did not become provably dead`);
+  });
+  let stderr = '';
+  child.stderr?.on('data', (chunk) => {
+    if (stderr.length < 4096) stderr += String(chunk).slice(0, 4096 - stderr.length);
+  });
+  let exited = false;
+  const exit = new Promise<LockChildExit>((resolve) => {
+    child.once('exit', (code, signal) => {
+      exited = true;
+      resolve({ code, signal });
+    });
+  });
+  t.after(() => {
+    if (!exited) {
+      try {
+        child.stdin?.end();
+      } catch {}
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+    }
+  });
+  return {
+    child,
+    exit,
+    stderr: () => stderr,
+    release: () => {
+      if (!child.stdin) throw new Error('profile lock child stdin is unavailable');
+      child.stdin.write('release\n');
+    },
+  };
 }
 
+async function waitForLockEvent(events: string[], expected: string | RegExp, timeoutMs = 3000): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const index = events.findIndex((line) => typeof expected === 'string' ? line === expected : expected.test(line));
+    if (index >= 0) return index;
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for lock event ${String(expected)}; events=${JSON.stringify(events)}`);
+    await sleep(2);
+  }
+}
+
+async function waitForLockChildExit(handle: LockChildHandle, timeoutMs = 3000): Promise<LockChildExit> {
+  const result = await Promise.race([handle.exit, sleep(timeoutMs).then(() => null)]);
+  if (result === null) {
+    try {
+      handle.child.kill('SIGKILL');
+    } catch {}
+    throw new Error(`profile lock child did not exit; stderr=${handle.stderr()}`);
+  }
+  return result;
+}
 
 test('approved engine boundary exposes only approved app tools and ignores project resources', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sum-pi-'));
@@ -473,6 +552,7 @@ test('bound credential store rejects deletion, foreign providers, and non-commit
   const credential = { type: 'oauth' as const, access: testJWT('acct-alpha'), refresh: 'refresh', expires: Date.now() + 60 * 60 * 1000, accountId: 'acct-alpha' };
   const root = await mkdtemp(join(tmpdir(), 'sum-pi-store-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'auth.json'), JSON.stringify({ 'openai-codex': credential }), { mode: 0o600 });
   const store = new BoundOAuthCredentialStore('openai-codex', credential, credentialBindingSHA256('acct-alpha'), root);
   assert.equal(await store.read('other-provider'), undefined);
   await assert.rejects(store.delete('openai-codex'), /cannot delete/);
@@ -489,53 +569,144 @@ test('bound credential store rejects deletion, foreign providers, and non-commit
   assert.deepEqual(await store.read('openai-codex'), credential, 'cross-account write was committed');
 });
 
-test('aged profile auth lock held by a live pid is never stolen', async () => {
+test('bound credential store adopts a shared same-account rotation before refresh', async () => {
+  const { BoundOAuthCredentialStore, credentialBindingSHA256 } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-adopt-rotation-'));
+  try {
+    const initial = testOAuthCredential('acct-alpha', 'initial', 'initial-refresh');
+    initial.expires = Date.now() - 1000;
+    const rotated = testOAuthCredential('acct-alpha', 'rotated', 'rotated-refresh');
+    const unrelated = { type: 'api_key', key: 'unrelated-provider-key' };
+    const authPath = join(root, 'auth.json');
+    await writeFile(authPath, JSON.stringify({ 'openai-codex': rotated, 'other-provider': unrelated }), { mode: 0o600 });
+    const store = new BoundOAuthCredentialStore('openai-codex', initial, credentialBindingSHA256('acct-alpha'), root);
+    let observedRefresh = '';
+    const adopted = await store.modify('openai-codex', async (current) => {
+      observedRefresh = current?.type === 'oauth' ? current.refresh : '';
+      return undefined;
+    });
+    assert.equal(observedRefresh, 'rotated-refresh', 'refresh callback received the superseded initial credential instead of the shared rotation');
+    assert.deepEqual(adopted, rotated);
+    assert.deepEqual(await store.read('openai-codex'), rotated, 'shared rotation was not committed to bound memory');
+    const persisted = JSON.parse(await readFile(authPath, 'utf8')) as { 'openai-codex': unknown; 'other-provider': unknown };
+    assert.deepEqual(persisted['openai-codex'], rotated, 'adopting the shared rotation rewrote auth.json');
+    assert.deepEqual(persisted['other-provider'], unrelated, 'unrelated provider entry was disturbed');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('profile auth lock contenders serialize without overlap', async () => {
+  const { withProfileAuthLock } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-kernel-lock-'));
+  try {
+    let active = 0;
+    let maxActive = 0;
+    await Promise.all(Array.from({ length: 3 }, () => withProfileAuthLock(root, async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await sleep(20);
+      active -= 1;
+    }, { timeoutMs: 5000 })));
+    assert.equal(maxActive, 1, 'concurrent withProfileAuthLock contenders overlapped');
+    const lockInfo = await stat(join(root, '.auth.json.lock'));
+    assert.equal(lockInfo.mode & 0o777, 0o600, 'stable kernel lock file is not private');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('profile auth lock child processes never overlap', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-kernel-children-'));
+  const events: string[] = [];
+  try {
+    const first = spawnProfileLockChild(t, root, 'first', events);
+    await waitForLockEvent(events, 'first:acquired');
+    const second = spawnProfileLockChild(t, root, 'second', events);
+    await sleep(100);
+    assert.equal(events.includes('second:acquired'), false, `second child entered while first held the lock: ${JSON.stringify(events)}`);
+    first.release();
+    const firstReleased = await waitForLockEvent(events, 'first:released');
+    const secondAcquired = await waitForLockEvent(events, 'second:acquired');
+    assert.ok(firstReleased < secondAcquired, `child lock events overlapped: ${JSON.stringify(events)}`);
+    second.release();
+    const firstExit = await waitForLockChildExit(first);
+    const secondExit = await waitForLockChildExit(second);
+    assert.equal(firstExit.code, 0, first.stderr());
+    assert.equal(secondExit.code, 0, second.stderr());
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('SIGKILLed profile auth lock holder releases the stable kernel lock without inode replacement', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-kernel-sigkill-'));
+  const events: string[] = [];
+  try {
+    const holder = spawnProfileLockChild(t, root, 'holder', events);
+    await waitForLockEvent(events, 'holder:acquired');
+    const lockPath = join(root, '.auth.json.lock');
+    const before = await stat(lockPath);
+    const alpha = spawnProfileLockChild(t, root, 'alpha', events);
+    const beta = spawnProfileLockChild(t, root, 'beta', events);
+    await sleep(100);
+    assert.equal(events.includes('alpha:acquired'), false, `alpha entered while the holder was live: ${JSON.stringify(events)}`);
+    assert.equal(events.includes('beta:acquired'), false, `beta entered while the holder was live: ${JSON.stringify(events)}`);
+
+    holder.child.kill('SIGKILL');
+    const holderExit = await waitForLockChildExit(holder);
+    assert.equal(holderExit.signal, 'SIGKILL');
+    const winnerIndex = await waitForLockEvent(events, /^(alpha|beta):acquired$/);
+    const winnerId = events[winnerIndex].split(':', 1)[0];
+    const winner = winnerId === 'alpha' ? alpha : beta;
+    const loser = winnerId === 'alpha' ? beta : alpha;
+    const loserId = winnerId === 'alpha' ? 'beta' : 'alpha';
+    await sleep(100);
+    assert.equal(events.includes(`${loserId}:acquired`), false, `racing contenders overlapped after SIGKILL: ${JSON.stringify(events)}`);
+
+    winner.release();
+    const winnerReleased = await waitForLockEvent(events, `${winnerId}:released`);
+    const loserAcquired = await waitForLockEvent(events, `${loserId}:acquired`);
+    assert.ok(winnerReleased < loserAcquired, `post-SIGKILL contenders overlapped: ${JSON.stringify(events)}`);
+    loser.release();
+    const winnerExit = await waitForLockChildExit(winner);
+    const loserExit = await waitForLockChildExit(loser);
+    assert.equal(winnerExit.code, 0, winner.stderr());
+    assert.equal(loserExit.code, 0, loser.stderr());
+    const after = await stat(lockPath);
+    assert.equal(after.dev, before.dev, 'kernel lock file device changed');
+    assert.equal(after.ino, before.ino, 'kernel lock file inode changed');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('profile auth lock held by a live process is never bypassed', async (t) => {
   const { ProfileAuthCredentialStore } = await import('./policy.ts');
   const root = await mkdtemp(join(tmpdir(), 'sum-pi-live-lock-'));
+  const events: string[] = [];
   try {
     const authPath = join(root, 'auth.json');
     const initial = testOAuthCredential('acct-alpha', 'initial', 'initial-refresh');
     await writeFile(authPath, JSON.stringify({ 'openai-codex': initial }), { mode: 0o600 });
-    const nonce = 'a'.repeat(32);
-    const lockPath = join(root, '.auth.json.refresh.lock');
-    const lockBody = `${JSON.stringify({ pid: process.pid, nonce })}\n`;
-    await writeFile(lockPath, lockBody, { mode: 0o600 });
-    const backdated = new Date(Date.now() - 60 * 60 * 1000);
-    await utimes(lockPath, backdated, backdated);
+    const holder = spawnProfileLockChild(t, root, 'holder', events);
+    await waitForLockEvent(events, 'holder:acquired');
+    const lockPath = join(root, '.auth.json.lock');
+    const beforeLock = await stat(lockPath);
     const before = await readFile(authPath, 'utf8');
-    const store = new ProfileAuthCredentialStore(root, { attempts: 4, backoffMs: 1 });
+    const store = new ProfileAuthCredentialStore(root, { timeoutMs: 150 });
 
     await assert.rejects(
       store.modify('openai-codex', async () => testOAuthCredential('acct-bravo', 'login', 'replacement-refresh')),
       /timed out waiting for the shared profile auth lock/,
     );
     assert.equal(await readFile(authPath, 'utf8'), before, 'live lock holder was bypassed and auth.json was rewritten');
-    assert.equal(await readFile(lockPath, 'utf8'), lockBody, 'live lock holder entry was replaced');
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test('profile auth lock held by a provably dead pid is cleanly reclaimed', async () => {
-  const { ProfileAuthCredentialStore } = await import('./policy.ts');
-  const root = await mkdtemp(join(tmpdir(), 'sum-pi-dead-lock-'));
-  try {
-    const deadPid = await provablyDeadPid();
-    const lockPath = join(root, '.auth.json.refresh.lock');
-    await writeFile(lockPath, `${JSON.stringify({ pid: deadPid, nonce: 'b'.repeat(32) })}\n`, { mode: 0o600 });
-    const store = new ProfileAuthCredentialStore(root, { attempts: 6, backoffMs: 1 });
-    const replacement = testOAuthCredential('acct-bravo', 'login', 'replacement-refresh');
-
-    const written = await store.modify('openai-codex', async (current) => {
-      assert.equal(current, undefined);
-      return replacement;
-    });
-    assert.deepEqual(written, replacement);
-    const authPath = join(root, 'auth.json');
-    const persisted = JSON.parse(await readFile(authPath, 'utf8')) as { 'openai-codex': unknown };
-    assert.deepEqual(persisted['openai-codex'], replacement);
-    assert.equal((await stat(authPath)).mode & 0o777, 0o600, 'created auth.json is not private');
-    await assert.rejects(stat(lockPath), { code: 'ENOENT' });
+    const afterLock = await stat(lockPath);
+    assert.equal(afterLock.dev, beforeLock.dev, 'live kernel lock file device changed');
+    assert.equal(afterLock.ino, beforeLock.ino, 'live kernel lock file inode changed');
+    holder.release();
+    const holderExit = await waitForLockChildExit(holder);
+    assert.equal(holderExit.code, 0, holder.stderr());
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -586,14 +757,14 @@ test('login commit and bound OAuth rotation cooperate through the shared profile
 
 test('runtime login commits through the shared profile auth lock without holding it interactively', async () => {
   const { ModelRuntime } = await import('@earendil-works/pi-coding-agent');
-  const { ProfileAuthCredentialStore } = await import('./policy.ts');
+  const { ProfileAuthCredentialStore, withProfileAuthLock } = await import('./policy.ts');
   const root = await mkdtemp(join(tmpdir(), 'sum-pi-runtime-login-'));
   try {
     const unrelated = { type: 'api_key', key: 'unrelated-provider-key' };
     const authPath = join(root, 'auth.json');
     await writeFile(authPath, JSON.stringify({ 'other-provider': unrelated }), { mode: 0o600 });
     const credential = testOAuthCredential('acct-bravo', 'login', 'replacement-refresh');
-    const lockPath = join(root, '.auth.json.refresh.lock');
+    const lockPath = join(root, '.auth.json.lock');
     const stream: Provider['stream'] = () => { throw new Error('fixture provider cannot stream'); };
     const streamSimple: Provider['streamSimple'] = () => { throw new Error('fixture provider cannot stream'); };
     const runtime = await ModelRuntime.create({
@@ -609,7 +780,7 @@ test('runtime login commits through the shared profile auth lock without holding
         oauth: {
           name: 'Fixture OAuth',
           login: async () => {
-            await assert.rejects(stat(lockPath), { code: 'ENOENT' }, 'interactive login ran under the shared profile auth lock');
+            await withProfileAuthLock(root, async () => {}, { timeoutMs: 100 });
             return credential;
           },
           refresh: async (current) => current,
@@ -627,7 +798,7 @@ test('runtime login commits through the shared profile auth lock without holding
     assert.deepEqual(persisted['fixture-login'], credential);
     assert.deepEqual(persisted['other-provider'], unrelated, 'login disturbed another provider entry');
     assert.equal((await stat(authPath)).mode & 0o777, 0o600, 'login did not write a private auth.json');
-    await assert.rejects(stat(lockPath), { code: 'ENOENT' });
+    assert.equal((await stat(lockPath)).mode & 0o777, 0o600, 'login did not leave a private stable kernel lock file');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

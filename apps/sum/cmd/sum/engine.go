@@ -1,15 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
@@ -50,6 +53,66 @@ func privateFile(path string) error {
 		return errors.New("engine file must be owned by the current user and private")
 	}
 	return nil
+}
+
+func engineAuthLock(profile string) error {
+	if err := privateDirectory(profile); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(profile, ".auth.json.lock")
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(fd), lockPath)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || stat.Uid != uint32(os.Getuid()) {
+		return errors.New("engine auth lock must be a regular file owned by the current user and private")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("acquire engine auth lock: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if _, err = fmt.Fprintln(os.Stdout, "LOCKED"); err != nil {
+		return err
+	}
+	stdinClosed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		close(stdinClosed)
+	}()
+	select {
+	case <-stdinClosed:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+func runEngineAuthLock(args []string) error {
+	if len(args) != 2 || args[0] != "--profile" || args[1] == "" {
+		return errors.New("usage: sum engine auth-lock --profile DIR")
+	}
+	return engineAuthLock(args[1])
 }
 
 type engineExecutionConfig struct {
@@ -218,9 +281,13 @@ func loginEngine(base, model string) error {
 	if err != nil {
 		return err
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
 	cmd := exec.Command(node, filepath.Join(sidecar, "login.ts"))
 	cmd.Dir = profile
-	cmd.Env = []string{"HOME=" + profile, "PATH=/usr/bin:/bin", "SUM_PI_PROFILE=" + profile}
+	cmd.Env = []string{"HOME=" + profile, "PATH=/usr/bin:/bin", "SUM_PI_PROFILE=" + profile, "SUM_AUTH_LOCK_BIN=" + executable}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

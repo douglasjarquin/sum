@@ -130,7 +130,8 @@ func engineUsage() string {
 
 usage:
   sum engine login [MODEL]
-  sum engine logout`
+  sum engine logout
+  sum engine auth-lock --profile DIR`
 }
 
 func engineSubcommandUsage(sub string) string {
@@ -139,6 +140,9 @@ func engineSubcommandUsage(sub string) string {
 	}
 	if sub == "logout" {
 		return "usage: sum engine logout\n\nRemove the isolated local Pi credential. This does not revoke the provider authorization."
+	}
+	if sub == "auth-lock" {
+		return "usage: sum engine auth-lock --profile DIR\n\nHold the kernel-managed isolated Pi credential lock until stdin closes. This is an internal sidecar helper command."
 	}
 	return engineUsage()
 }
@@ -231,7 +235,7 @@ func engineHelp(args []string) bool {
 		printCLIUsage(engineUsage())
 		return true
 	}
-	if len(args) >= 2 && (args[1] == "login" || args[1] == "logout") && helpRequested(args[2:]) {
+	if len(args) >= 2 && (args[1] == "login" || args[1] == "logout" || args[1] == "auth-lock") && helpRequested(args[2:]) {
 		printCLIUsage(engineSubcommandUsage(args[1]))
 		return true
 	}
@@ -324,6 +328,8 @@ func run(args []string) error {
 	}
 	if len(args) >= 2 && args[0] == "engine" {
 		switch args[1] {
+		case "auth-lock":
+			return runEngineAuthLock(args[2:])
 		case "login":
 			if len(args) > 3 {
 				return errors.New("usage: sum engine login [MODEL]")

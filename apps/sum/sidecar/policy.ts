@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
@@ -303,12 +304,6 @@ function sameCredentialFileSnapshot(a: CredentialFileSnapshot | null, b: Credent
   return a.kind === 'present' && b.kind === 'present' && a.sha256 === b.sha256;
 }
 
-type FileIdentity = { dev: number; ino: number };
-
-function sameFileIdentity(a: FileIdentity, b: FileIdentity): boolean {
-  return a.dev === b.dev && a.ino === b.ino;
-}
-
 function errorCode(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error ? String((error as { code?: unknown }).code) : undefined;
 }
@@ -337,164 +332,236 @@ function writeAllSync(fd: number, data: Buffer): void {
   }
 }
 
-const credentialLockFile = '.auth.json.refresh.lock';
-const credentialLockAttempts = 1200;
-const credentialLockBackoffMs = 25;
-const credentialLockOwnerLimit = 4096;
+const credentialLockFile = '.auth.json.lock';
+const credentialLockTimeoutMs = 30_000;
 
-export type ProfileAuthLock = { fd: number; path: string; nonce: string };
-export type ProfileAuthLockOptions = { attempts?: number; backoffMs?: number; signal?: AbortSignal };
+export type ProfileAuthLock = {
+  child: ChildProcess;
+  exited: boolean;
+  exit: Promise<void>;
+};
+export type ProfileAuthLockOptions = { timeoutMs?: number; signal?: AbortSignal };
 
-function ownedPrivateLockInfo(info: Stats): boolean {
-  if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o077) !== 0 || info.nlink !== 1) return false;
-  return typeof process.getuid !== 'function' || info.uid === process.getuid();
-}
+const pythonLockHelper = [
+  'import fcntl, os, stat, sys',
+  'if not hasattr(os, "O_NOFOLLOW"):',
+  '    sys.exit(2)',
+  'profile = sys.argv[1]',
+  `path = os.path.join(profile, ${JSON.stringify(credentialLockFile)})`,
+  'try:',
+  '    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)',
+  'except OSError:',
+  '    sys.exit(2)',
+  'st = os.fstat(fd)',
+  'if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0 or st.st_uid != os.getuid():',
+  '    os.close(fd)',
+  '    sys.exit(2)',
+  'fcntl.flock(fd, fcntl.LOCK_EX)',
+  'print("LOCKED", flush=True)',
+  'sys.stdin.buffer.read()',
+  'os.close(fd)',
+].join('\n');
 
-type CredentialLockMetadata =
-  | { state: 'missing' | 'invalid' }
-  | { state: 'present'; pid: number; nonce?: string; identity: FileIdentity };
+const perlLockHelper = [
+  'use strict;',
+  'use warnings;',
+  'use Fcntl qw(:flock O_RDWR O_CREAT O_NOFOLLOW);',
+  'my $profile = $ARGV[0];',
+  `my $path = $profile . "/" . ${JSON.stringify(credentialLockFile)};`,
+  'sysopen(my $fh, $path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600) or exit 2;',
+  'my @st = stat($fh) or exit 2;',
+  'exit 2 unless -f $fh;',
+  'exit 2 if ($st[2] & 077) != 0;',
+  'exit 2 if $st[4] != $<;',
+  'flock($fh, LOCK_EX) or exit 2;',
+  'select((select(STDOUT), $| = 1)[0]);',
+  'print "LOCKED\\n";',
+  'my $buf = "";',
+  'while (read(STDIN, $buf, 65536)) {}',
+  'close($fh);',
+].join('\n');
 
-function readCredentialLockMetadata(lockPath: string): CredentialLockMetadata {
-  const file = readPrivateRegularFile(lockPath, credentialLockOwnerLimit);
-  if (file === null) return { state: 'invalid' };
-  if (file.kind === 'missing') return { state: 'missing' };
-  if (!ownedPrivateLockInfo(file.stat)) return { state: 'invalid' };
-  let metadata: unknown;
-  try {
-    metadata = JSON.parse(file.body);
-  } catch {
-    return { state: 'invalid' };
+type KernelLockHelperCommand = { command: string; args: string[] };
+
+function kernelLockHelperCommands(profile: string): { commands: KernelLockHelperCommand[]; configured: boolean } {
+  const configured = process.env.SUM_AUTH_LOCK_BIN;
+  if (configured !== undefined && configured.length > 0) {
+    return { configured: true, commands: [{ command: configured, args: ['engine', 'auth-lock', '--profile', profile] }] };
   }
-  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return { state: 'invalid' };
-  const owner = metadata as Record<string, unknown>;
-  const pid = owner.pid;
-  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return { state: 'invalid' };
-  if ('nonce' in owner && (typeof owner.nonce !== 'string' || !/^[0-9a-f]{8,128}$/.test(owner.nonce))) return { state: 'invalid' };
-  return { state: 'present', pid, nonce: typeof owner.nonce === 'string' ? owner.nonce : undefined, identity: file.stat };
+  return {
+    configured: false,
+    commands: [
+      { command: 'python3', args: ['-c', pythonLockHelper, profile] },
+      { command: 'perl', args: ['-e', perlLockHelper, profile] },
+    ],
+  };
 }
 
-type CredentialLockOwner =
-  | { state: 'missing' | 'invalid' }
-  | { state: 'live' | 'dead'; identity: FileIdentity };
-
-function readCredentialLockOwner(lockPath: string): CredentialLockOwner {
-  const metadata = readCredentialLockMetadata(lockPath);
-  if (metadata.state !== 'present') return { state: metadata.state };
-  try {
-    process.kill(metadata.pid, 0);
-    return { state: 'live', identity: metadata.identity };
-  } catch (error) {
-    if (errorCode(error) === 'ESRCH') return { state: 'dead', identity: metadata.identity };
-    if (errorCode(error) === 'EPERM') return { state: 'live', identity: metadata.identity };
-    return { state: 'invalid' };
-  }
-}
-
-function reclaimDeadCredentialLock(lockPath: string): boolean {
-  const owner = readCredentialLockOwner(lockPath);
-  if (owner.state === 'missing') return true;
-  if (owner.state !== 'dead') return false;
-  try {
-    const current = lstatSync(lockPath);
-    if (!sameFileIdentity(owner.identity, current) || !ownedPrivateLockInfo(current)) return false;
-    unlinkSync(lockPath);
-    return true;
-  } catch (error) {
-    return errorCode(error) === 'ENOENT';
-  }
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal === undefined) return new Promise((resolve) => setTimeout(resolve, ms));
+function waitForChildSpawn(child: ChildProcess): Promise<void> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', abort);
-      resolve();
-    }, ms);
-    const abort = () => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
-      reject(signal.reason);
+    const cleanup = () => {
+      child.removeListener('spawn', spawned);
+      child.removeListener('error', failed);
     };
-    signal.addEventListener('abort', abort, { once: true });
-    if (signal.aborted) abort();
+    const spawned = () => {
+      cleanup();
+      resolve();
+    };
+    const failed = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    child.once('spawn', spawned);
+    child.once('error', failed);
   });
 }
 
-// The exclusive-create lock coordinates trusted same-user writer processes;
-// it is not a boundary against the user who owns the private profile. Age is
-// never enough to reclaim one: only a provably dead owner may be replaced.
-async function acquireProfileAuthLock(profile: string, options: ProfileAuthLockOptions = {}): Promise<ProfileAuthLock> {
-  if (constants.O_NOFOLLOW === undefined) throw new Error('engine credential writes require no-follow file opens');
-  verifyPrivateProfileDirectory(profile);
-  const lockPath = join(profile, credentialLockFile);
-  const attempts = Math.max(1, options.attempts ?? credentialLockAttempts);
-  const backoffMs = Math.max(0, options.backoffMs ?? credentialLockBackoffMs);
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    options.signal?.throwIfAborted();
-    let fd: number;
+async function spawnProfileAuthLockHelper(profile: string): Promise<ChildProcess> {
+  const { commands, configured } = kernelLockHelperCommands(profile);
+  for (const candidate of commands) {
+    const child = spawn(candidate.command, candidate.args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    child.on('error', () => {});
+    child.stdin?.on('error', () => {});
     try {
-      fd = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      await waitForChildSpawn(child);
+      return child;
     } catch (error) {
-      if (errorCode(error) !== 'EEXIST') throw error;
-      reclaimDeadCredentialLock(lockPath);
-      await sleep(backoffMs, options.signal);
-      continue;
-    }
-    try {
-      fchmodSync(fd, 0o600);
-      const nonce = randomBytes(16).toString('hex');
-      writeAllSync(fd, Buffer.from(`${JSON.stringify({ pid: process.pid, nonce })}\n`, 'utf8'));
-      fsyncSync(fd);
-      options.signal?.throwIfAborted();
-      return { fd, path: lockPath, nonce };
-    } catch (error) {
-      let opened: FileIdentity | null = null;
-      try {
-        opened = fstatSync(fd);
-      } catch {}
-      try {
-        closeSync(fd);
-      } catch {}
-      if (opened !== null) {
-        try {
-          if (sameFileIdentity(opened, lstatSync(lockPath))) unlinkSync(lockPath);
-        } catch {}
-      }
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (!configured && (errorCode(error) === 'ENOENT' || errorCode(error) === 'ENOTDIR')) continue;
       throw error;
     }
   }
-  throw new Error('timed out waiting for the shared profile auth lock');
+  throw new Error('no kernel profile auth lock provider is available');
 }
 
-function releaseProfileAuthLock(lock: ProfileAuthLock): void {
+function profileAuthLockProcess(child: ChildProcess): ProfileAuthLock {
+  const lock: ProfileAuthLock = { child, exited: false, exit: Promise.resolve() };
+  lock.exit = new Promise((resolve) => {
+    child.once('exit', () => {
+      lock.exited = true;
+      resolve();
+    });
+  });
+  return lock;
+}
+
+async function waitForLockHelperExit(lock: ProfileAuthLock, timeoutMs: number): Promise<boolean> {
+  if (lock.exited) return true;
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+  });
+  await Promise.race([lock.exit, timeout]);
+  clearTimeout(timer!);
+  return lock.exited;
+}
+
+async function terminateAcquiringLockHelper(lock: ProfileAuthLock): Promise<void> {
+  if (lock.exited) return;
   try {
-    const opened = fstatSync(lock.fd);
-    const current = lstatSync(lock.path);
-    const metadata = readCredentialLockMetadata(lock.path);
-    if (sameFileIdentity(opened, current) && metadata.state === 'present' && sameFileIdentity(opened, metadata.identity) && metadata.pid === process.pid && metadata.nonce === lock.nonce) {
-      unlinkSync(lock.path);
-    }
-  } catch {
-  } finally {
-    try {
-      closeSync(lock.fd);
-    } catch {}
+    lock.child.stdin?.end();
+  } catch {}
+  try {
+    lock.child.kill('SIGTERM');
+  } catch {}
+  if (await waitForLockHelperExit(lock, 100)) return;
+  try {
+    lock.child.kill('SIGKILL');
+  } catch {}
+  await waitForLockHelperExit(lock, 500);
+}
+
+async function releaseProfileAuthLock(lock: ProfileAuthLock): Promise<void> {
+  if (lock.exited) return;
+  try {
+    lock.child.stdin?.end();
+  } catch {}
+  if (await waitForLockHelperExit(lock, 250)) return;
+  try {
+    lock.child.kill('SIGTERM');
+  } catch {}
+  if (await waitForLockHelperExit(lock, 100)) return;
+  try {
+    lock.child.kill('SIGKILL');
+  } catch {}
+  await waitForLockHelperExit(lock, 500);
+}
+
+function abortError(reason: unknown): Error {
+  return reason instanceof Error ? reason : new Error('profile auth lock acquisition aborted');
+}
+
+async function waitForProfileAuthLocked(lock: ProfileAuthLock, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  const outcome = await new Promise<{ error: Error | null }>((resolve) => {
+    let stdout = '';
+    let complete = false;
+    const finish = (error: Error | null) => {
+      if (complete) return;
+      complete = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', aborted);
+      lock.child.stdout?.removeListener('data', stdoutData);
+      lock.child.stderr?.removeListener('data', stderrData);
+      lock.child.removeListener('exit', exited);
+      resolve({ error });
+    };
+    const timer = setTimeout(() => finish(new Error('timed out waiting for the shared profile auth lock')), timeoutMs);
+    const aborted = () => finish(abortError(signal?.reason));
+    const stdoutData = (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+      if (stdout === 'LOCKED\n') {
+        finish(null);
+      } else if (!'LOCKED\n'.startsWith(stdout)) {
+        finish(new Error('kernel profile auth lock helper wrote invalid output'));
+      }
+    };
+    let stderr = '';
+    const stderrData = (chunk: Buffer) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf8').slice(0, 4096 - stderr.length);
+    };
+    const exited = () => {
+      const detail = stderr.trim().split('\n')[0];
+      finish(new Error(`kernel profile auth lock helper exited before locking${detail ? `: ${detail}` : ''}`));
+    };
+    lock.child.stdout?.on('data', stdoutData);
+    lock.child.stderr?.on('data', stderrData);
+    lock.child.once('exit', exited);
+    if (signal?.aborted) aborted();
+    else signal?.addEventListener('abort', aborted, { once: true });
+  });
+  if (outcome.error !== null) throw outcome.error;
+}
+
+async function acquireProfileAuthLock(profile: string, options: ProfileAuthLockOptions = {}): Promise<ProfileAuthLock> {
+  verifyPrivateProfileDirectory(profile);
+  options.signal?.throwIfAborted();
+  const timeoutMs = Math.max(1, options.timeoutMs ?? credentialLockTimeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  const child = await spawnProfileAuthLockHelper(profile);
+  const lock = profileAuthLockProcess(child);
+  try {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('timed out waiting for the shared profile auth lock');
+    await waitForProfileAuthLocked(lock, remaining, options.signal);
+    options.signal?.throwIfAborted();
+    if (lock.exited) throw new Error('kernel profile auth lock helper exited before locking');
+    return lock;
+  } catch (error) {
+    await terminateAcquiringLockHelper(lock);
+    throw error;
   }
 }
 
 function verifyProfileAuthLockHeld(lock: ProfileAuthLock): void {
-  let opened: FileIdentity | null = null;
-  let current: Stats | null = null;
-  try {
-    opened = fstatSync(lock.fd);
-    current = lstatSync(lock.path);
-  } catch {
+  const pid = lock.child.pid;
+  if (lock.exited || pid === undefined || lock.child.exitCode !== null || lock.child.signalCode !== null) {
     throw new Error('the shared profile auth lock was lost while credentials were being written');
   }
-  const metadata = readCredentialLockMetadata(lock.path);
-  if (opened === null || current === null || !sameFileIdentity(opened, current) || !ownedPrivateLockInfo(current) ||
-    metadata.state !== 'present' || !sameFileIdentity(opened, metadata.identity) || metadata.pid !== process.pid || metadata.nonce !== lock.nonce) {
+  try {
+    process.kill(pid, 0);
+  } catch {
     throw new Error('the shared profile auth lock was lost while credentials were being written');
   }
 }
@@ -508,7 +575,7 @@ export async function withProfileAuthLock<T>(profile: string, operation: (lock: 
   try {
     return await operation(lock);
   } finally {
-    releaseProfileAuthLock(lock);
+    await releaseProfileAuthLock(lock);
   }
 }
 
@@ -550,34 +617,6 @@ function writeCredentialFileAtomically(profile: string, path: string, body: stri
 
 function sameOAuthRotationFields(a: VerifiedOAuthCredential, b: VerifiedOAuthCredential): boolean {
   return a.access === b.access && a.refresh === b.refresh && a.expires === b.expires;
-}
-
-async function persistRotatedOAuthCredential(profile: string, providerId: string, prior: VerifiedOAuthCredential, rotated: VerifiedOAuthCredential, bindingSHA256: string): Promise<void> {
-  await withProfileAuthLock(profile, async (lock) => {
-    verifyPrivateProfileDirectory(profile);
-    const authPath = join(profile, 'auth.json');
-    const snapshot = readCredentialFileSnapshot(authPath);
-    if (snapshot?.kind !== 'present') throw new Error('refusing to persist OAuth rotation because the engine credential file is not resolvable');
-    let document: unknown;
-    try {
-      document = JSON.parse(snapshot.body);
-    } catch {
-      throw new Error('refusing to persist OAuth rotation because the engine credential file is not valid JSON');
-    }
-    if (typeof document !== 'object' || document === null || Array.isArray(document)) {
-      throw new Error('refusing to persist OAuth rotation because the engine credential file is not a provider map');
-    }
-    const providers = document as Record<string, unknown>;
-    const current = validateOAuthCredential(providers[providerId]);
-    if (current === null || current.accountId !== rotated.accountId || credentialBindingSHA256(current.accountId) !== bindingSHA256) {
-      throw new Error('refusing to overwrite a replaced engine credential account');
-    }
-    if (sameOAuthRotationFields(current, rotated)) return;
-    if (!sameOAuthRotationFields(current, prior)) {
-      throw new Error('engine credential changed while its OAuth refresh was rotating');
-    }
-    writeCredentialFileAtomically(profile, authPath, JSON.stringify({ ...providers, [providerId]: { ...rotated } }), lock, snapshot);
-  });
 }
 
 export type ValidatedExecutionBinding = { error: string | null; credential: VerifiedOAuthCredential | null };
@@ -670,18 +709,42 @@ export class BoundOAuthCredentialStore implements CredentialStore {
   modify(providerId: string, fn: (current: Credential | undefined) => Promise<Credential | undefined>, options?: AuthOperationOptions): Promise<Credential | undefined> {
     if (providerId !== this.providerId) throw new Error('the bound runtime cannot modify an unbound provider credential');
     return this.enqueue(async () => {
-      const prior = this.snapshot();
-      const next = await fn({ ...prior });
-      if (next === undefined) return this.snapshot();
-      const verified = validateOAuthCredential(next);
-      if (verified === null || credentialBindingSHA256(verified.accountId) !== this.bindingSHA256) {
-        throw new Error('OAuth credential refresh left the admitted execution account');
-      }
-      if (!sameOAuthRotationFields(prior, verified)) {
-        await persistRotatedOAuthCredential(this.profile, this.providerId, prior, verified, this.bindingSHA256);
-      }
-      this.credential = verified;
-      return { ...verified };
+      return withProfileAuthLock(this.profile, async (lock) => {
+        verifyPrivateProfileDirectory(this.profile);
+        const authPath = join(this.profile, 'auth.json');
+        const snapshot = readCredentialFileSnapshot(authPath);
+        if (snapshot?.kind !== 'present') throw new Error('refusing to persist OAuth rotation because the engine credential file is not resolvable');
+        let document: unknown;
+        try {
+          document = JSON.parse(snapshot.body);
+        } catch {
+          throw new Error('refusing to persist OAuth rotation because the engine credential file is not valid JSON');
+        }
+        if (typeof document !== 'object' || document === null || Array.isArray(document)) {
+          throw new Error('refusing to persist OAuth rotation because the engine credential file is not a provider map');
+        }
+        const providers = document as Record<string, unknown>;
+        const shared = validateOAuthCredential(providers[this.providerId]);
+        if (shared === null || credentialBindingSHA256(shared.accountId) !== this.bindingSHA256) {
+          throw new Error('refusing to overwrite a replaced engine credential account');
+        }
+        const memory = this.snapshot();
+        const prior = sameOAuthRotationFields(shared, memory) ? memory : shared;
+        const next = await fn({ ...prior });
+        if (next === undefined) {
+          this.credential = prior;
+          return this.snapshot();
+        }
+        const verified = validateOAuthCredential(next);
+        if (verified === null || credentialBindingSHA256(verified.accountId) !== this.bindingSHA256) {
+          throw new Error('OAuth credential refresh left the admitted execution account');
+        }
+        if (!sameOAuthRotationFields(prior, verified)) {
+          writeCredentialFileAtomically(this.profile, authPath, JSON.stringify({ ...providers, [this.providerId]: { ...verified } }), lock, snapshot);
+        }
+        this.credential = verified;
+        return { ...verified };
+      }, { signal: options?.signal });
     }, options);
   }
 

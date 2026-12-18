@@ -90,9 +90,13 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 			return outcome, errors.New("Pi execution credential does not match the admitted binding")
 		}
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		return outcome, err
+	}
 	cmd := exec.Command(p.Node, p.Script)
 	cmd.Dir = p.Profile
-	cmd.Env = []string{"HOME=" + p.Profile, "PATH=/usr/bin:/bin", "SUM_PI_PROFILE=" + p.Profile, "SUM_PI_CWD=" + p.Profile, "SUM_PI_MODEL=" + p.Model}
+	cmd.Env = []string{"HOME=" + p.Profile, "PATH=/usr/bin:/bin", "SUM_PI_PROFILE=" + p.Profile, "SUM_PI_CWD=" + p.Profile, "SUM_PI_MODEL=" + p.Model, "SUM_AUTH_LOCK_BIN=" + executable}
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return outcome, err
