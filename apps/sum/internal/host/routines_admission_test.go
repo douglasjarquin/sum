@@ -770,3 +770,75 @@ func TestRoutineSynthesisStaleReceiptAfterRestartWaitsWithoutBackend(t *testing.
 		t.Fatalf("stale receipt reached backend or admission mutation: reserve=%d release=%d backend=%d", reserveCalls, releaseCalls, backendCalls.Load())
 	}
 }
+
+// TestRoutineSynthesisCredentialReplacementFailsClosedBeforeInference configures
+// a real Pi backend whose execution binding is tied to account A, replaces
+// auth.json with account B's credential, and proves the admitted synthesis
+// fails closed before the sidecar process is ever spawned, with the shared
+// admission released exactly once.
+func TestRoutineSynthesisCredentialReplacementFailsClosedBeforeInference(t *testing.T) {
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	ctx := context.Background()
+	routes := newSynthesisAdmissionRoutes()
+	h.SetRoutes(routes)
+	profile := t.TempDir()
+	if err := os.Chmod(profile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeAuth := func(accountID string) {
+		body := `{"grok":{"type":"oauth","access":"` + accountID + `-access","refresh":"` + accountID + `-refresh","expires":1734500000000,"accountId":"` + accountID + `"}}`
+		if err := os.WriteFile(filepath.Join(profile, "auth.json"), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAuth("acct-bravo")
+	marker := filepath.Join(t.TempDir(), "spawned")
+	node := filepath.Join(t.TempDir(), "fake-node")
+	if err := os.WriteFile(node, []byte("#!/bin/sh\ntouch \""+marker+"\"\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	identity := synthesisExecutionIdentity()
+	backend := &engine.Pi{
+		Node: node, Script: filepath.Join(profile, "sidecar.ts"), Profile: profile,
+		Model: identity.Model, Provider: identity.Provider, Account: identity.Account, Route: identity.Route, Template: identity.Template,
+		CredentialSHA256: engine.CredentialBindingSHA256("acct-alpha"),
+	}
+	if err := h.ConfigureBackend(backend); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeRoutineSynthesisPolicy(t, 1)
+	coordination := filepath.Join(t.TempDir(), "shared-admission")
+	task, err := h.store.CreateTask(ctx, "work", "credential-replacement-task", "credential replacement", "on-request", 1700000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = hostRoutineSynthesizer{host: h}.Synthesize(ctx, directSynthesisRequest(task.ID, t.TempDir(), policy, coordination))
+	if err == nil || !strings.Contains(err.Error(), "credential") {
+		t.Fatalf("replaced credential was not fail-closed: %v", err)
+	}
+	if _, statErr := os.Lstat(marker); !os.IsNotExist(statErr) {
+		t.Fatal("inference sidecar was spawned despite the replaced credential")
+	}
+	reserveCalls, releaseCalls := routes.counts()
+	if reserveCalls != 1 || releaseCalls != 1 || routes.liveCount() != 0 {
+		t.Fatalf("credential refusal did not release admission cleanly: reserve=%d release=%d live=%d", reserveCalls, releaseCalls, routes.liveCount())
+	}
+	// Positive control: restoring account A's credential satisfies the binding,
+	// so dispatch proceeds to the spawned sidecar instead of refusing closed.
+	writeAuth("acct-alpha")
+	task2, err := h.store.CreateTask(ctx, "work", "credential-restored-task", "credential restored", "on-request", 1700000000001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredRequest := directSynthesisRequest(task2.ID, t.TempDir(), policy, coordination)
+	restoredRequest.RunID = 2
+	_, err = hostRoutineSynthesizer{host: h}.Synthesize(ctx, restoredRequest)
+	if err != nil && strings.Contains(err.Error(), "credential") {
+		t.Fatalf("matching credential was refused: %v", err)
+	}
+	if _, statErr := os.Lstat(marker); statErr != nil {
+		t.Fatalf("matching credential did not reach the spawned sidecar: %v", statErr)
+	}
+}

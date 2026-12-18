@@ -101,7 +101,7 @@ func TestFirstSendRejectsIncompleteTrustScreen(t *testing.T) {
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		t.Fatalf("launch for incomplete first-send read: %v", err)
 	}

@@ -330,6 +330,12 @@ func (h *Host) serveClient(conn net.Conn) {
 			response.Error = "invalid request"
 		} else if req.Version != protocol.Version {
 			response.Error = "unsupported protocol version"
+		} else if req.DelegationID != "" {
+			// The delegation binding is private to the host's internal
+			// delegation path. A client must never assign delegation
+			// provenance to its own launches: reusing a visible key would
+			// hijack already_delegated replay recovery.
+			response.Error = "delegation binding is internal and not accepted from client requests"
 		} else {
 			switch req.Command {
 			case "status":

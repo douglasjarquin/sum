@@ -103,7 +103,7 @@ func TestApprovedLostRunReplyKeepsOriginalCoreAcrossHostReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd}
-	_, err = h.launchWorker(ctx, req, now)
+	_, err = h.launchWorker(ctx, req, now, "")
 	if err == nil {
 		t.Fatal("lost Run reply was accepted")
 	}
@@ -131,7 +131,7 @@ func TestApprovedLostRunReplyKeepsOriginalCoreAcrossHostReopen(t *testing.T) {
 	if len(task.Intents) != 1 || task.Intents[0].OriginalCoreID != "mock-core" || task.Intents[0].OriginalCoreGeneration != 1 || task.Intents[0].State != "ambiguous" {
 		t.Fatalf("lost reply not kept: %+v", task.Intents)
 	}
-	if _, err = h.launchWorker(ctx, req, now); err == nil {
+	if _, err = h.launchWorker(ctx, req, now, ""); err == nil {
 		t.Fatal("replacement launch was accepted")
 	}
 	select {

@@ -439,7 +439,7 @@ func TestApprovedSocketLaunchPublishesThroughRealGovernedReservation(t *testing.
 	req.Argv = []string{"grok"}
 	req.AccountEvidence = []string{"work-account"}
 	req.Parentage = "no_parent"
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		t.Fatalf("socket launch through governed reservation: %v", err)
 	}

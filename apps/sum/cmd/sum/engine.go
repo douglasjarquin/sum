@@ -1,9 +1,10 @@
 package main
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,10 +53,12 @@ func privateFile(path string) error {
 }
 
 type engineExecutionConfig struct {
-	Provider string `json:"provider"`
-	Account  string `json:"account"`
-	Route    string `json:"route"`
-	Template string `json:"template"`
+	Provider         string `json:"provider"`
+	Account          string `json:"account"`
+	Model            string `json:"model"`
+	Route            string `json:"route"`
+	Template         string `json:"template"`
+	CredentialSHA256 string `json:"credential_sha256"`
 }
 
 func validExecutionToken(value string, max int) bool {
@@ -70,8 +73,37 @@ func validExecutionToken(value string, max int) bool {
 	return true
 }
 
+// validExecutionAccount enforces the non-secret account evidence format. The
+// account is a stable routing-authority claim, never credential material, so
+// secret-shaped values — API key prefixes, bearer tokens, and JWT-shaped
+// three-segment values — are rejected alongside whitespace and controls.
+func validExecutionAccount(account string) bool {
+	if !validExecutionToken(account, 256) {
+		return false
+	}
+	if strings.HasPrefix(account, "sk-") || strings.HasPrefix(account, "ghp_") {
+		return false
+	}
+	if strings.Count(account, ".") == 2 {
+		return false
+	}
+	return true
+}
+
+func validExecutionCredentialSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func engineExecutionIdentity(profile string) (engineExecutionConfig, error) {
-	identity := engineExecutionConfig{Provider: "openai-codex"}
+	identity := engineExecutionConfig{}
 	path := filepath.Join(profile, "execution.json")
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return identity, nil
@@ -79,17 +111,32 @@ func engineExecutionIdentity(profile string) (engineExecutionConfig, error) {
 	if err := privateFile(path); err != nil {
 		return identity, err
 	}
-	body, err := os.ReadFile(path)
+	file, err := os.Open(path)
+	if err != nil {
+		return identity, err
+	}
+	defer file.Close()
+	// Verify the open descriptor itself so a swapped entry cannot substitute a
+	// different file between the link check and the bounded read.
+	info, err := file.Stat()
+	if err != nil {
+		return identity, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || stat.Uid != uint32(os.Getuid()) {
+		return identity, errors.New("engine execution identity must be a regular file owned by the current user and private")
+	}
+	body, err := io.ReadAll(io.LimitReader(file, 4097))
 	if err != nil {
 		return identity, err
 	}
 	if len(body) > 4096 {
 		return identity, errors.New("engine execution identity is too large")
 	}
-	if err = json.Unmarshal(body, &identity); err != nil {
+	if err = json.Unmarshal(body, &identity, json.RejectUnknownMembers(true)); err != nil {
 		return identity, errors.New("engine execution identity is not valid JSON")
 	}
-	if identity.Provider != "openai-codex" || !validExecutionToken(identity.Account, 256) || !validExecutionToken(identity.Route, 128) || !validExecutionToken(identity.Template, 256) {
+	if identity.Provider != "openai-codex" || !validExecutionAccount(identity.Account) || !validModel(identity.Model) || !validExecutionToken(identity.Route, 128) || !validExecutionToken(identity.Template, 256) || !validExecutionCredentialSHA256(identity.CredentialSHA256) {
 		return identity, errors.New("engine execution identity is incomplete or invalid")
 	}
 	return identity, nil
@@ -136,7 +183,10 @@ func configureEngine(h *host.Host, base string) error {
 	if err != nil {
 		return err
 	}
-	return h.ConfigureBackend(&engine.Pi{Node: node, Script: script, Profile: profile, Model: model, Provider: identity.Provider, Account: identity.Account, Route: identity.Route, Template: identity.Template})
+	if identity.Provider != "" && identity.Model != model {
+		return errors.New("engine execution identity model does not match the configured model")
+	}
+	return h.ConfigureBackend(&engine.Pi{Node: node, Script: script, Profile: profile, Model: model, Provider: identity.Provider, Account: identity.Account, Route: identity.Route, Template: identity.Template, CredentialSHA256: identity.CredentialSHA256})
 }
 func validModel(model string) bool {
 	if len(model) == 0 || len(model) > 128 {

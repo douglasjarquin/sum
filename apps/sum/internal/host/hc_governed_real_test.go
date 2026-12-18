@@ -114,7 +114,7 @@ func TestRealHCGovernedDispatchReadbackCommitAndSettlementSmoke(t *testing.T) {
 	req.Argv = argv
 	req.AccountEvidence = []string{"work-account"}
 	req.Parentage = "no_parent"
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		listed, _ := exec.Command("hc", "ls", "--all", "--json").CombinedOutput()
 		got, _ := exec.Command("hc", "get", "--json", "--", "t1").CombinedOutput()

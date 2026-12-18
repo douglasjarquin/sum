@@ -118,7 +118,7 @@ func TestStartedLaunchRecordCommitFailureContainsStartedWorker(t *testing.T) {
 			lockReady <- err
 		})
 	}
-	_, err := h.launchWorker(context.Background(), req, 1700000000000)
+	_, err := h.launchWorker(context.Background(), req, 1700000000000, "")
 	if lockErr := <-lockReady; lockErr != nil {
 		t.Fatalf("record commit lock injection: %v", lockErr)
 	}
@@ -136,7 +136,7 @@ func TestStartedLaunchPostRecordCancellationContainsStartedWorker(t *testing.T) 
 	core, h, req, task := containedSocketLaunchFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	h.afterLaunchRecordForTest = cancel
-	_, err := h.launchWorker(ctx, req, 1700000000000)
+	_, err := h.launchWorker(ctx, req, 1700000000000, "")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("post-record cancellation error: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestStartedLaunchPostRecordCancellationContainsStartedWorker(t *testing.T) 
 func launchWorkerAsHostClient(h *Host, req protocol.Request, now int64) (store.WorkTask, error) {
 	h.clients.Add(1)
 	defer h.clients.Done()
-	return h.launchWorker(h.requestContext(), req, now)
+	return h.launchWorker(h.requestContext(), req, now, "")
 }
 
 func TestHostCloseCancellationDoesNotPreventStartedWorkerContainment(t *testing.T) {

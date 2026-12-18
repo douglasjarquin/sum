@@ -183,3 +183,110 @@ func resetKnowledgeHandoffTree(t *testing.T, runtimeDir string) {
 		t.Fatal(err)
 	}
 }
+
+// TestKnowledgeHandoffCleanupRefusesReplacedAncestorSymlink reproduces the
+// Round 2 probe exactly: after preparing a handoff, the intent directory is
+// replaced with a symlink to an external directory containing a same-name
+// sentinel file. The cleanup must refuse the swap and the external sentinel
+// must survive untouched.
+func TestKnowledgeHandoffCleanupRefusesReplacedAncestorSymlink(t *testing.T) {
+	h, _ := startDomainTestHost(t)
+	ctx := context.Background()
+	taskID, intentID := setupKnowledgeWriteTarget(t, h)
+	handoff, err := h.prepareWorkerServedSources(ctx, "work", t.TempDir(), taskID, intentID)
+	if err != nil || handoff.Path == "" {
+		t.Fatalf("prepare handoff: %+v %v", handoff, err)
+	}
+	original, err := os.ReadFile(handoff.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	sentinel := filepath.Join(outside, filepath.Base(handoff.Path))
+	if err = os.WriteFile(sentinel, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the intent directory with a symlink into the external directory.
+	// Even though the sentinel content is byte-identical to the artifact, the
+	// swapped ancestor must refuse the entire cleanup.
+	intentDir := filepath.Dir(handoff.Path)
+	if err = os.RemoveAll(intentDir); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(outside, intentDir); err != nil {
+		t.Fatal(err)
+	}
+	removeKnowledgeHandoffArtifact(h.runtimeDir, handoff.Path)
+	body, readErr := os.ReadFile(sentinel)
+	if readErr != nil || !bytes.Equal(body, original) {
+		t.Fatalf("cleanup followed the replaced ancestor and destroyed the external sentinel: %q %v", body, readErr)
+	}
+	if entries, dirErr := os.ReadDir(outside); dirErr != nil || len(entries) != 1 {
+		t.Fatalf("external directory mutated: entries=%v err=%v", entries, dirErr)
+	}
+}
+
+// TestKnowledgeHandoffCleanupRemovesGenuineArtifact proves the normal nonstart
+// path still removes the artifact and prunes its empty private directories.
+func TestKnowledgeHandoffCleanupRemovesGenuineArtifact(t *testing.T) {
+	h, _ := startDomainTestHost(t)
+	ctx := context.Background()
+	taskID, intentID := setupKnowledgeWriteTarget(t, h)
+	handoff, err := h.prepareWorkerServedSources(ctx, "work", t.TempDir(), taskID, intentID)
+	if err != nil || handoff.Path == "" {
+		t.Fatalf("prepare handoff: %+v %v", handoff, err)
+	}
+	removeKnowledgeHandoffArtifact(h.runtimeDir, handoff.Path)
+	if _, statErr := os.Lstat(handoff.Path); !os.IsNotExist(statErr) {
+		t.Fatalf("genuine artifact was not removed: %v", statErr)
+	}
+	intentDir := filepath.Dir(handoff.Path)
+	if _, statErr := os.Lstat(intentDir); !os.IsNotExist(statErr) {
+		t.Fatalf("empty intent directory was not pruned: %v", statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Dir(intentDir)); !os.IsNotExist(statErr) {
+		t.Fatalf("empty task directory was not pruned: %v", statErr)
+	}
+	// The handoff root itself always survives pruning.
+	if info, statErr := os.Lstat(filepath.Join(h.runtimeDir, "knowledge-handoffs")); statErr != nil || !info.IsDir() {
+		t.Fatalf("handoff root was pruned: %v", statErr)
+	}
+}
+
+// TestKnowledgeHandoffCleanupRefusesSubstitutedContent proves a file whose
+// bytes no longer match its content-addressed name is never unlinked, even
+// inside an untouched directory chain.
+func TestKnowledgeHandoffCleanupRefusesSubstitutedContent(t *testing.T) {
+	h, _ := startDomainTestHost(t)
+	ctx := context.Background()
+	taskID, intentID := setupKnowledgeWriteTarget(t, h)
+	handoff, err := h.prepareWorkerServedSources(ctx, "work", t.TempDir(), taskID, intentID)
+	if err != nil || handoff.Path == "" {
+		t.Fatalf("prepare handoff: %+v %v", handoff, err)
+	}
+	original, err := os.ReadFile(handoff.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(handoff.Path, []byte("substituted content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	removeKnowledgeHandoffArtifact(h.runtimeDir, handoff.Path)
+	body, readErr := os.ReadFile(handoff.Path)
+	if readErr != nil || !bytes.Equal(body, []byte("substituted content")) {
+		t.Fatalf("substituted artifact was unlinked: %q %v", body, readErr)
+	}
+	// Restore the original bytes and add a hard-linked twin: the multi-link
+	// file is not the immutable single-link artifact and must survive as well.
+	if err = os.WriteFile(handoff.Path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	twin := filepath.Join(t.TempDir(), "twin.json")
+	if err = os.Link(handoff.Path, twin); err != nil {
+		t.Fatal(err)
+	}
+	removeKnowledgeHandoffArtifact(h.runtimeDir, handoff.Path)
+	if _, statErr := os.Lstat(handoff.Path); statErr != nil {
+		t.Fatalf("hard-linked artifact was unlinked: %v", statErr)
+	}
+}

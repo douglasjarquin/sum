@@ -73,7 +73,7 @@ func startWorktreeAcceptanceTask(t *testing.T, h *Host, title string) store.Work
 
 func launchUnselectedWorktree(t *testing.T, h *Host, task store.WorkTask, repo string) (store.WorkTask, error) {
 	t.Helper()
-	return h.launchWorker(context.Background(), protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: repo}, 1700000000000)
+	return h.launchWorker(context.Background(), protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: repo}, 1700000000000, "")
 }
 
 func TestIsolatedFallbackLaunchesOnlyInPreparedTaskWorktree(t *testing.T) {

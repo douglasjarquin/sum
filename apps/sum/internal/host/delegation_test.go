@@ -385,6 +385,52 @@ func TestDelegationRecoveryIgnoresUnrelatedManualLaunch(t *testing.T) {
 	}
 }
 
+// TestDelegationRecoveryIgnoresUnrelatedWriterAfterNonstart reproduces the
+// Round 2 probe exactly: the delegation intent is in nonstart while an
+// unrelated started manual writer is claimed on the same task. Recovery must
+// neither adopt the unrelated writer nor report already_delegated, so the
+// failed delegation may be retried.
+func TestDelegationRecoveryIgnoresUnrelatedWriterAfterNonstart(t *testing.T) {
+	input := delegateTaskToolInput{TaskID: 5, Prompt: "implement the bounded assignment", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy.json"}
+	key := delegationTaskRequestID(input)
+	h := &Host{}
+	mixed := store.WorkTask{ID: 5, Intents: []store.WorkIntent{
+		{ID: 11, Ordinal: 1, State: "nonstart", Outcome: "nonstart", DelegationID: key},
+		{ID: 12, Ordinal: 2, State: "started", DelegationID: ""},
+	}, Writer: &store.WorkWriter{IntentID: 12, Claimed: true}}
+	outcome, found, err := h.delegationLaunchRecovery(mixed, key)
+	if err != nil || found || outcome != (delegateTaskToolOutcome{}) {
+		t.Fatalf("nonstart delegation adopted the unrelated manual writer: %+v found=%t err=%v", outcome, found, err)
+	}
+	for _, state := range []string{"rejected", "reconciled_lost"} {
+		failed := store.WorkTask{ID: 5, Intents: []store.WorkIntent{
+			{ID: 11, Ordinal: 1, State: state, DelegationID: key},
+			{ID: 12, Ordinal: 2, State: "started", DelegationID: ""},
+		}, Writer: &store.WorkWriter{IntentID: 12, Claimed: true}}
+		outcome, found, err = h.delegationLaunchRecovery(failed, key)
+		if err != nil || found || outcome != (delegateTaskToolOutcome{}) {
+			t.Fatalf("%s delegation adopted the unrelated manual writer: %+v found=%t err=%v", state, outcome, found, err)
+		}
+	}
+	// A started writer claimed by the delegation intent itself still rebinds.
+	claimed := store.WorkTask{ID: 5, Intents: []store.WorkIntent{
+		{ID: 11, Ordinal: 1, State: "dispatching", DelegationID: key},
+		{ID: 12, Ordinal: 2, State: "started", DelegationID: ""},
+	}, Writer: &store.WorkWriter{IntentID: 11, Claimed: true}}
+	outcome, found, err = h.delegationLaunchRecovery(claimed, key)
+	if err != nil || !found || outcome.State != "already_delegated" || outcome.WorkIntentID != 11 {
+		t.Fatalf("recovery did not rebind the writer claimed by the delegation intent: %+v found=%t err=%v", outcome, found, err)
+	}
+	// An unrelated claimed writer must not silence genuine uncertainty either.
+	uncertain := store.WorkTask{ID: 5, Intents: []store.WorkIntent{
+		{ID: 11, Ordinal: 1, State: "ambiguous", DelegationID: key},
+		{ID: 12, Ordinal: 2, State: "started", DelegationID: ""},
+	}, Writer: &store.WorkWriter{IntentID: 12, Claimed: true}}
+	if outcome, found, err = h.delegationLaunchRecovery(uncertain, key); err == nil || found || outcome != (delegateTaskToolOutcome{}) {
+		t.Fatalf("ambiguous delegation did not surface its uncertainty: %+v found=%t err=%v", outcome, found, err)
+	}
+}
+
 func TestDelegationExplicitTargetsWithIdenticalInputsDoNotCollide(t *testing.T) {
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
@@ -443,5 +489,46 @@ func TestDelegationExplicitTargetsWithIdenticalInputsDoNotCollide(t *testing.T) 
 	replayed, err := h.delegateTask(context.Background(), attempt, engine.Event{}, firstInput)
 	if err != nil || replayed.State != "already_delegated" || replayed.WorkIntentID != firstOutcome.WorkIntentID {
 		t.Fatalf("exact delegation replay did not rebind the first worker: %+v %v", replayed, err)
+	}
+}
+
+// TestPublicSocketRejectsDelegationBinding proves a manual launch over the
+// public socket cannot assign itself delegation provenance: any non-empty
+// delegation_id is refused at ingress before command dispatch, so reusing a
+// prior visible key can never hijack already_delegated replay recovery.
+func TestPublicSocketRejectsDelegationBinding(t *testing.T) {
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	socket := filepath.Join(dir, "host.sock")
+	ctx := context.Background()
+	reusedKey := delegationTaskRequestID(delegateTaskToolInput{TaskID: 5, Prompt: "implement the bounded assignment", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy.json"})
+	for _, command := range []string{"launch-worker", "create-task", "inspect-task"} {
+		_, err := protocol.Call(ctx, socket, protocol.Request{Version: protocol.Version, Command: command, Space: "work", TaskID: 1, DelegationID: reusedKey})
+		rejection, ok := err.(*protocol.Rejection)
+		if !ok || !strings.Contains(rejection.Message, "delegation binding is internal") {
+			t.Fatalf("%s with a reused delegation key was not refused at ingress: %v", command, err)
+		}
+	}
+	// Positive control: the identical launch request without the binding is
+	// dispatched normally and fails only because the task does not exist,
+	// proving the rejection is specific to the delegation field.
+	_, err := protocol.Call(ctx, socket, protocol.Request{Version: protocol.Version, Command: "launch-worker", Space: "work", TaskID: 1})
+	if err == nil || strings.Contains(err.Error(), "delegation") {
+		t.Fatalf("manual launch without a delegation binding was not dispatched normally: %v", err)
+	}
+	// No intent carrying the reused key can exist after the refused probes.
+	board, err := protocol.Call(ctx, socket, protocol.Request{Version: protocol.Version, Command: "board", Space: "work"})
+	if err != nil || board.Error != "" {
+		t.Fatalf("board: %+v %v", board, err)
+	}
+	if board.Board != nil {
+		for _, task := range append(append([]store.WorkTask{}, board.Board.Working...), board.Board.Backlog...) {
+			for _, intent := range task.Intents {
+				if intent.DelegationID == reusedKey {
+					t.Fatalf("refused probe manufactured a delegation-bound intent: %+v", intent)
+				}
+			}
+		}
 	}
 }

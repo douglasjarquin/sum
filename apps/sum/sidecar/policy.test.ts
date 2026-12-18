@@ -69,3 +69,77 @@ test('approved engine boundary rejects an undeclared command tool', async () => 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('credential binding canonicalization matches the Go engine byte-for-byte', async () => {
+  const { credentialBindingSHA256, canonicalCredentialBinding } = await import('./policy.ts');
+  // The expected digests are pinned in the Go engine tests in
+  // internal/engine/credential_test.go; both sides must agree exactly.
+  const vectors: [string, string][] = [
+    ['acct-alpha', '49941ee8b4d51dea1852da3d0dd96e932b123b555c89162927761b9516c875c1'],
+    ['acct-bravo', 'bd60eab99db13975b605a493339acd767dab1bb831201a239035a878ae2762be'],
+    ['weird"quote\\backslash', '75d62ce918cb36f4e77d39ce6e25d781f891bab7ebf4aa5e79d36f472f1baf5a'],
+    ['ctrl\u0001\u001ftab\t nl\n ü😀', '75fbb008e4212aa33259ce164a95ea0e0c09716ce8fad1d56d419a4bb926993d'],
+    ['dots.within.value', '6a9e672ecb2a65c9fa1c70bedb5629a9d3b74fb80f9406b057324720625eab19'],
+  ];
+  for (const [account, digest] of vectors) {
+    assert.equal(credentialBindingSHA256(account), digest, `binding digest for ${account}`);
+  }
+  assert.equal(canonicalCredentialBinding('acct-alpha'), '{"accountId":"acct-alpha","type":"oauth"}');
+});
+
+test('execution binding verification fails closed on replaced, missing, and unresolved credentials', async () => {
+  const { executionBindingError, credentialBindingSHA256 } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-binding-'));
+  try {
+    const authPath = join(root, 'auth.json');
+    const writeAuth = (accountId: string) => writeFile(authPath, JSON.stringify({
+      'openai-codex': { type: 'oauth', access: `${accountId}-access`, refresh: `${accountId}-refresh`, expires: 1734500000000, accountId },
+    }), { mode: 0o600 });
+    const binding = { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: credentialBindingSHA256('acct-alpha') };
+
+    await writeAuth('acct-alpha');
+    assert.equal(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'matching credential must satisfy the binding');
+
+    // Token refresh rotates volatile material in place while the account claim stays constant.
+    await writeFile(authPath, JSON.stringify({
+      'openai-codex': { type: 'oauth', access: 'rotated-access', refresh: 'rotated-refresh', expires: 1799999999999, accountId: 'acct-alpha' },
+    }), { mode: 0o600 });
+    assert.equal(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'token refresh must survive the binding');
+
+    // Signing into account B replaces the account claim: the binding is broken.
+    await writeAuth('acct-bravo');
+    assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'replaced credential must refuse');
+
+    await rm(authPath);
+    assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'missing credential must refuse');
+
+    await writeFile(authPath, 'not json', { mode: 0o600 });
+    assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'malformed credential must refuse');
+
+    await writeFile(authPath, JSON.stringify({ 'openai-codex': { type: 'api_key', key: 'sk-test', env: {} } }), { mode: 0o600 });
+    assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'api-key credential has no account claim and must refuse');
+
+    await writeAuth('acct-alpha');
+    assert.notEqual(executionBindingError(root, binding, 'gpt-other'), null, 'model mismatch must refuse');
+    assert.notEqual(executionBindingError(root, { ...binding, provider: 'anthropic' }, 'gpt-6.1-terra'), null, 'foreign provider must refuse');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('execution binding shape validation is exact', async () => {
+  const { validExecutionBindingShape, credentialBindingSHA256 } = await import('./policy.ts');
+  const digest = credentialBindingSHA256('acct-alpha');
+  assert.equal(validExecutionBindingShape({ provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: digest }), true);
+  for (const bad of [
+    undefined, null, 'string', [],
+    { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra' },
+    { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: digest, extra: 1 },
+    { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: digest.toUpperCase() },
+    { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: digest.slice(0, 63) },
+    { provider: '', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: digest },
+    { provider: 'openai-codex', account: 'white space', model: 'gpt-6.1-terra', credential_sha256: digest },
+  ]) {
+    assert.equal(validExecutionBindingShape(bad), false, `shape accepted: ${JSON.stringify(bad)}`);
+  }
+});

@@ -243,7 +243,7 @@ func TestFixedCommandPostStartVerificationFailureContainsStartedWorker(t *testin
 	}
 	h.SetRoutes(routes)
 
-	_, err = h.launchWorker(context.Background(), req, 1700000000000)
+	_, err = h.launchWorker(context.Background(), req, 1700000000000, "")
 	if err == nil || !strings.Contains(err.Error(), "launch refused: argv does not match the verified launch") {
 		t.Fatalf("post-start fixed-command verification error: %v", err)
 	}
@@ -274,7 +274,7 @@ func TestFixedCommandPostStartVerificationFailureContainsStartedWorker(t *testin
 func TestLaunchPublicationOwnershipReloadFailureIsUncertainAndDoesNotKill(t *testing.T) {
 	core, h, req, _ := containedSocketLaunchFixture(t)
 	core.beforeRunResponse = func() { _ = h.store.Close() }
-	_, err := h.launchWorker(context.Background(), req, 1700000000000)
+	_, err := h.launchWorker(context.Background(), req, 1700000000000, "")
 	if err == nil || !strings.Contains(err.Error(), "verified containment was unavailable: writer ownership is uncertain") {
 		t.Fatalf("launch ownership reload failure error: %v", err)
 	}
@@ -426,7 +426,7 @@ func TestLaunchAndReconcilePublicationOverlapDoesNotKillWinner(t *testing.T) {
 
 	launchResults := make(chan error, 1)
 	go func() {
-		_, err := h.launchWorker(context.Background(), req, 1700000000000)
+		_, err := h.launchWorker(context.Background(), req, 1700000000000, "")
 		launchResults <- err
 	}()
 	select {

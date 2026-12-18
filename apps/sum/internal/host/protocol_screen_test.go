@@ -14,7 +14,7 @@ func TestReadWorkerWirePreservesEmptyScreenPresence(t *testing.T) {
 	core, h, req, task := containedSocketLaunchFixture(t)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	if _, err := h.launchWorker(ctx, req, now); err != nil {
+	if _, err := h.launchWorker(ctx, req, now, ""); err != nil {
 		t.Fatalf("launch for empty read wire evidence: %v", err)
 	}
 	done := make(chan error, 1)

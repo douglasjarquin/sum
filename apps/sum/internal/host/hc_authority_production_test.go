@@ -390,7 +390,7 @@ func TestProductionLaunchRefusesInvalidAccountMachineAndCoreBeforeRun(t *testing
 			core.mu.Unlock()
 			h := authorityTestHost(t, dir, core.socket, tc.configured)
 			req, task := prepareAuthorityLaunch(t, h, dir, tc.selection())
-			_, err = h.launchWorker(context.Background(), req, 1700000000000)
+			_, err = h.launchWorker(context.Background(), req, 1700000000000, "")
 			if err == nil {
 				t.Fatal("invalid authority launched")
 			}
@@ -453,7 +453,7 @@ func TestProductionLaunchAuthorityAccountChangeRefusesPublicationAfterRun(t *tes
 	if _, err = h.store.EditMemory(context.Background(), "work", "authority-memory", "notes", "knowledge prepared but not delivered", "space", "", 0, "tester", "test", 1700000000000); err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.launchWorker(context.Background(), req, 1700000000000)
+	_, err = h.launchWorker(context.Background(), req, 1700000000000, "")
 	if err == nil || !strings.Contains(err.Error(), "authority") {
 		t.Fatalf("mid-flight revocation error: %v", err)
 	}

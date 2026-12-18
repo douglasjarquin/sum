@@ -19,8 +19,12 @@ type Pi struct {
 	Node, Script, Profile, Model string
 	Provider, Account            string
 	Route, Template              string
-	mu                           sync.Mutex
-	running                      map[int64]*piProcess
+	// CredentialSHA256 is the non-secret binding digest of the one provider
+	// credential this backend may use for admitted synthesis, derived from the
+	// stable account claim in auth.json. It is never credential material.
+	CredentialSHA256 string
+	mu               sync.Mutex
+	running          map[int64]*piProcess
 }
 
 func (p *Pi) BackendExecutionIdentity() ExecutionIdentity {
@@ -67,6 +71,24 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 	owner, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.IsDir() || info.Mode().Perm() != 0700 || owner.Uid != uint32(os.Getuid()) {
 		return outcome, errors.New("Pi profile must be owned by the current user and private")
+	}
+	if attempt.Execution.Complete() {
+		// An admitted synthesis attempt must prove the exact credential it was
+		// bound to before any inference: the account evidence alone is a static
+		// declaration, while auth.json is reloaded by the sidecar at dispatch.
+		// Signing into another account replaces the stable account claim, so the
+		// digest comparison fails closed here and inside the sidecar. Ordinary
+		// thread turns carry no execution identity and are never bound.
+		if !validCredentialSHA256(p.CredentialSHA256) {
+			return outcome, errors.New("Pi backend has no resolvable execution credential binding")
+		}
+		digest, digestErr := CredentialBindingSHA256ForFile(filepath.Join(p.Profile, "auth.json"), attempt.Execution.Provider)
+		if digestErr != nil {
+			return outcome, errors.New("Pi execution credential binding is not resolvable")
+		}
+		if digest != p.CredentialSHA256 {
+			return outcome, errors.New("Pi execution credential does not match the admitted binding")
+		}
 	}
 	cmd := exec.Command(p.Node, p.Script)
 	cmd.Dir = p.Profile
@@ -140,7 +162,11 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 				return Outcome{BackendSession: sessionID, Status: "canceled"}, nil
 			}
 			started = true
-			if err = process.send(map[string]any{"type": "start", "text": attempt.Message, "history": attempt.History}); err != nil {
+			start := map[string]any{"type": "start", "text": attempt.Message, "history": attempt.History}
+			if attempt.Execution.Complete() {
+				start["execution"] = map[string]any{"provider": attempt.Execution.Provider, "account": attempt.Execution.Account, "model": attempt.Execution.Model, "credential_sha256": p.CredentialSHA256}
+			}
+			if err = process.send(start); err != nil {
 				return outcome, ErrUncertain
 			}
 		case "delta":
@@ -161,6 +187,11 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 			if err = process.send(map[string]string{"type": "tool_result", "callId": event.CallID, "text": text}); err != nil {
 				return outcome, ErrUncertain
 			}
+		case "refused":
+			if !ready || finished {
+				return outcome, ErrUncertain
+			}
+			return outcome, errors.New("Pi sidecar refused the admitted execution binding")
 		case "finished":
 			if !ready || finished || (event.Status != "completed" && event.Status != "canceled" && event.Status != "uncertain") {
 				return outcome, ErrUncertain

@@ -385,7 +385,7 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 		task, advice, err = h.judgeAdvice(ctx, req, now)
 		response.Advice = advice
 	case "launch-worker":
-		task, err = h.launchWorker(ctx, req, now)
+		task, err = h.launchWorker(ctx, req, now, "")
 	case "reconcile-worker":
 		task, err = h.reconcileWorker(ctx, req, now)
 	case "observe-worker":
@@ -418,7 +418,11 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	return response
 }
 
-func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
+// launchWorker executes one worker launch. The delegation binding is accepted
+// only through the internal delegationID parameter from the in-process
+// delegation path; client-supplied protocol values are rejected at socket
+// ingress and are never read here.
+func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64, delegationID string) (store.WorkTask, error) {
 	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	if err != nil {
 		return task, err
@@ -561,7 +565,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		h.scopeMu.Unlock()
 		return task, errors.New("launch refused: settle the uncertain reservation first")
 	}
-	spec := store.LaunchSpec{Profile: req.Profile, Harness: req.Harness, Argv: req.Argv, Parentage: req.Parentage, ParentAddress: req.ParentAddress, Cwd: cwd, DelegationID: req.DelegationID}
+	spec := store.LaunchSpec{Profile: req.Profile, Harness: req.Harness, Argv: req.Argv, Parentage: req.Parentage, ParentAddress: req.ParentAddress, Cwd: cwd, DelegationID: delegationID}
 	namedScalar := ""
 	namedExpected := []string(nil)
 	if task.Selection != nil && task.Selection.Template != "" {
@@ -711,7 +715,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 	handoffCleanup := knowledgeHandoff.Path != ""
 	defer func() {
 		if handoffCleanup {
-			removeKnowledgeHandoffArtifact(knowledgeHandoff.Path)
+			removeKnowledgeHandoffArtifact(h.runtimeDir, knowledgeHandoff.Path)
 		}
 	}()
 	h.markInFlight(intent.ID, true)

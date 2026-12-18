@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   createAgentSession,
@@ -128,6 +130,116 @@ function emptyResources() {
     extendResources: () => { throw new Error('resource discovery is disabled'); },
     reload: async () => {},
   };
+}
+
+// Credential binding for admitted synthesis execution. The binding is the
+// SHA-256 digest of the canonical serialization of the stable, non-secret
+// identity projection of the active provider credential in auth.json. Volatile
+// token material (access, refresh, expires) is deliberately excluded: pi-ai
+// rotates those fields in place on every OAuth token refresh, while the
+// ChatGPT account claim stays constant for one account and changes exactly
+// when the user signs into a different account. The projection carries no
+// secret material, so its digest is safe to store in execution.json and to
+// compare here against the credential loaded at dispatch time. This mirrors
+// the Go engine implementation byte-for-byte; any disagreement fails closed.
+
+// escapeJSONString emits the exact JSON.stringify escaping of value without
+// the surrounding quotes. Implemented explicitly so both sides of the engine
+// boundary agree on control characters byte-for-byte.
+export function escapeJSONString(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    const code = ch.codePointAt(0) as number;
+    if (ch === '"') out += '\\"';
+    else if (ch === '\\') out += '\\\\';
+    else if (ch === '\b') out += '\\b';
+    else if (ch === '\f') out += '\\f';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (code < 0x20) out += `\\u00${code.toString(16).padStart(2, '0')}`;
+    else out += ch;
+  }
+  return out;
+}
+
+// canonicalCredentialBinding serializes the credential identity projection
+// exactly as the Go engine does: keys in UTF-8 byte order, no whitespace, the
+// fixed two-member shape of one OAuth account claim.
+export function canonicalCredentialBinding(accountId: string): string {
+  return `{"accountId":"${escapeJSONString(accountId)}","type":"oauth"}`;
+}
+
+export function credentialBindingSHA256(accountId: string): string {
+  return createHash('sha256').update(canonicalCredentialBinding(accountId), 'utf8').digest('hex');
+}
+
+export type ExecutionBinding = { provider: string; account: string; model: string; credential_sha256: string };
+
+// validExecutionBindingShape checks the exact wire shape of the binding the Go
+// backend attaches to admitted synthesis turns.
+export function validExecutionBindingShape(binding: unknown): binding is ExecutionBinding {
+  if (typeof binding !== 'object' || binding === null || Array.isArray(binding)) return false;
+  const candidate = binding as Record<string, unknown>;
+  const keys = Object.keys(candidate).sort();
+  if (keys.join(',') !== 'account,credential_sha256,model,provider') return false;
+  const token = (value: unknown, max: number) => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\s\x00-\x20\x7f]/.test(value);
+  if (!token(candidate.provider, 128) || !token(candidate.account, 256) || !token(candidate.model, 128)) return false;
+  return typeof candidate.credential_sha256 === 'string' && /^[0-9a-f]{64}$/.test(candidate.credential_sha256);
+}
+
+const credentialFileLimit = 256 * 1024;
+
+// readCredentialFile reads at most credentialFileLimit bytes from a verified
+// regular file descriptor. The verification is synchronous so a start request
+// is always decided atomically: no second turn can interleave with the check.
+function readCredentialFile(path: string): string | null {
+  let fd: number;
+  try {
+    fd = openSync(path, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > credentialFileLimit) return null;
+    const body = readFileSync(fd, 'utf8');
+    if (body.length > credentialFileLimit) return null;
+    return body;
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// executionBindingError verifies the admitted execution binding against the
+// exact auth.json credential this sidecar will use for inference, at the
+// moment of dispatch. It returns null when the binding is satisfied and a
+// non-secret refusal reason otherwise. Every failure — missing, unreadable,
+// malformed, or replaced credential — refuses closed before any model call.
+export function executionBindingError(profile: string, binding: ExecutionBinding, modelId: string): string | null {
+  if (binding.provider !== 'openai-codex') return 'the admitted execution provider is not usable by this runtime';
+  if (binding.model !== modelId) return 'the admitted execution model does not match the pinned runtime model';
+  const body = readCredentialFile(join(profile, 'auth.json'));
+  if (body === null) return 'the engine credential file is not resolvable';
+  let document: unknown;
+  try {
+    document = JSON.parse(body);
+  } catch {
+    return 'the engine credential file is not valid JSON';
+  }
+  if (typeof document !== 'object' || document === null || Array.isArray(document)) return 'the engine credential file is not a provider map';
+  const entry = (document as Record<string, unknown>)[binding.provider];
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return 'the admitted provider credential is not resolvable';
+  const credential = entry as Record<string, unknown>;
+  if (credential.type !== 'oauth' || typeof credential.accountId !== 'string' || credential.accountId.length === 0) {
+    return 'the admitted provider credential does not carry its account claim';
+  }
+  if (credentialBindingSHA256(credential.accountId) !== binding.credential_sha256) {
+    return 'the engine credential does not match the admitted execution binding';
+  }
+  return null;
 }
 
 export async function createPolicySession({ profile, cwd, invoke, modelId }: PolicyOptions) {

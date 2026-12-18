@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
-import { createPolicySession, type Invoke } from './policy.ts';
+import { createPolicySession, executionBindingError, validExecutionBindingShape, type Invoke } from './policy.ts';
 import { restoreHistory } from './history.ts';
 import { outcome } from './outcome.ts';
 import { attachEvents, isToolResult } from './events.ts';
@@ -35,7 +35,7 @@ attachEvents(session, send, invoke, invoked);
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', (line) => {
   if (line.length > 1024 * 1024) { send({ type: 'error', message: 'request too large' }); return; }
-  let request: { type?: unknown; callId?: unknown; text?: unknown; history?: unknown };
+  let request: { type?: unknown; callId?: unknown; text?: unknown; history?: unknown; execution?: unknown };
   try { request = JSON.parse(line); } catch { send({ type: 'error', message: 'invalid request' }); return; }
   if (request?.type === 'tool_result') {
     if (!isToolResult(request)) { send({ type: 'error', message: 'invalid tool result' }); return; }
@@ -55,16 +55,31 @@ lines.on('line', (line) => {
     send({ type: 'error', message: 'invalid start request' });
     return;
   }
-  try { restoreHistory(session, request.history); } catch { send({ type: 'error', message: 'invalid thread history' }); return; }
+  if (request.execution !== undefined) {
+    // An admitted synthesis turn must prove the exact credential it was bound
+    // to before any inference. The digest comparison is synchronous and
+    // fail-closed: a missing, unreadable, unresolved, or replaced credential
+    // never reaches the model, and no second turn can interleave with the check.
+    if (!validExecutionBindingShape(request.execution) || executionBindingError(profile, request.execution, modelId) !== null) {
+      send({ type: 'refused' });
+      completed = true;
+      return;
+    }
+  }
+  startTurn(request.text, request.history);
+});
+
+function startTurn(text: string, history: unknown) {
+  try { restoreHistory(session, history); } catch { send({ type: 'error', message: 'invalid thread history' }); return; }
   if (cancelPending) { completed = true; send({ type: 'finished', status: 'canceled' }); return; }
   active = true;
   const priorCount = session.agent.state.messages.length;
-  void session.agent.prompt(request.text).then(() => {
+  void session.agent.prompt(text).then(() => {
     send({ type: 'finished', status: outcome(session.agent.state.messages, priorCount) });
   }, () => send({ type: 'finished', status: 'uncertain' })).finally(() => {
     active = false;
     completed = true;
   });
-});
+}
 lines.on('close', () => { session.agent.abort(); void session.agent.waitForIdle().finally(() => session.dispose()); });
 send({ type: 'ready', tools: session.getActiveToolNames(), sessionId: session.sessionManager.getSessionId() });

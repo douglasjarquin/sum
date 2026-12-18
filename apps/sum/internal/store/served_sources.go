@@ -228,23 +228,26 @@ func (s *Store) RetrieveWorkerServedSources(ctx context.Context, space string, t
 	}
 	rows.Close()
 	if len(result) != 0 {
+		// Validation failures return no rows at all: a caller must never
+		// consume snapshots that failed the handoff proof, the launched-state
+		// requirement, or the consistency check.
 		handoffRef := result[0].HandoffRef
 		if handoffRef == "" {
-			return result, errors.New("worker knowledge handoff has no immutable reference")
+			return nil, errors.New("worker knowledge handoff has no immutable reference")
 		}
 		for _, source := range result {
 			if source.HandoffRef != handoffRef {
-				return result, errors.New("worker knowledge handoff reference is inconsistent")
+				return nil, errors.New("worker knowledge handoff reference is inconsistent")
 			}
 		}
 		if intentState != "started" {
-			return result, errors.New("served-source retrieval requires a launched worker attempt")
+			return nil, errors.New("served-source retrieval requires a launched worker attempt")
 		}
 		if handoffProof == "" || handoffProof != handoffRef {
-			return result, errors.New("served-source retrieval does not prove the immutable handoff")
+			return nil, errors.New("served-source retrieval does not prove the immutable handoff")
 		}
 		if err = markWorkerServedDelivery(ctx, tx, taskID, workIntentID, handoffRef, int64(len(result)), retrievedAt); err != nil {
-			return result, err
+			return nil, err
 		}
 		for index := range result {
 			result[index].DeliveryState = ServedSourceDelivered
@@ -254,7 +257,7 @@ func (s *Store) RetrieveWorkerServedSources(ctx context.Context, space string, t
 		}
 	}
 	if err = tx.Commit(); err != nil {
-		return result, err
+		return nil, err
 	}
 	return result, nil
 }

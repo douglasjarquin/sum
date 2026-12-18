@@ -108,7 +108,13 @@ func (h *Host) delegationLaunchRecovery(task store.WorkTask, delegationID string
 		}
 		return delegateTaskToolOutcome{}, false, nil
 	}
-	if intent.State == "started" || (task.Writer != nil && task.Writer.Claimed) {
+	// Definitive failure states are retryable and must never adopt writer
+	// evidence: a nonstart, rejected, or reconciled-lost delegation leaves no
+	// worker behind, so a claimed writer belongs to some other launch.
+	if intent.State == "nonstart" || intent.State == "rejected" || intent.State == "reconciled_lost" {
+		return delegateTaskToolOutcome{}, false, nil
+	}
+	if intent.State == "started" || (task.Writer != nil && task.Writer.Claimed && task.Writer.IntentID == intent.ID) {
 		outcome := delegationOutcome("already_delegated", task, intent)
 		return outcome, true, nil
 	}
@@ -199,8 +205,8 @@ func (h *Host) delegateTask(ctx context.Context, attempt engine.Attempt, event e
 	if task.Selection.ReservationState == admission.Uncertain {
 		return delegateTaskToolOutcome{}, errors.New("delegation admission is uncertain and must be reconciled")
 	}
-	launchRequest := protocol.Request{Command: "launch-worker", Space: attempt.Space, TaskID: task.ID, Profile: "auto", Parentage: "no_parent", Cwd: input.Cwd, Text: input.Prompt, PolicyPath: input.PolicyPath, Coordination: input.Coordination, Repo: input.Repo, DelegationID: key}
-	task, err = h.launchWorker(ctx, launchRequest, now)
+	launchRequest := protocol.Request{Command: "launch-worker", Space: attempt.Space, TaskID: task.ID, Profile: "auto", Parentage: "no_parent", Cwd: input.Cwd, Text: input.Prompt, PolicyPath: input.PolicyPath, Coordination: input.Coordination, Repo: input.Repo}
+	task, err = h.launchWorker(ctx, launchRequest, now, key)
 	if err != nil {
 		return delegateTaskToolOutcome{}, fmt.Errorf("delegation launch failed: %w", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -330,19 +331,119 @@ func (h *Host) prepareWorkerServedSources(ctx context.Context, space, sourceRoot
 	return handoff, nil
 }
 
+// rootedPrivateAncestors verifies every component of dir inside root is a real
+// owner-only non-symlink directory. Any replaced ancestor — a symlink, a plain
+// file, or a group/world-accessible directory — refuses the cleanup so a swap
+// can never redirect removal outside the runtime tree.
+func rootedPrivateAncestors(root *os.Root, dir string) bool {
+	if dir == "" || dir == "." {
+		return true
+	}
+	current := ""
+	for _, part := range strings.Split(filepath.ToSlash(dir), "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		if current == "" {
+			current = part
+		} else {
+			current = current + "/" + part
+		}
+		info, err := root.Lstat(current)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// handoffContentMatchesName verifies the target still belongs to the launch
+// that wrote it: the artifact is content-addressed, so the hex digest encoded
+// in its file name must match the exact bytes on disk. A replaced, truncated,
+// or hard-linked file is not this launch's artifact and must survive.
+func handoffContentMatchesName(root *os.Root, rel, name string) bool {
+	if len(name) != len(".json")+64 || !strings.HasSuffix(name, ".json") {
+		return false
+	}
+	for _, r := range name[:64] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	file, err := root.Open(rel)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	if _, err = io.Copy(hasher, io.LimitReader(file, 512*1024*1024+1)); err != nil {
+		return false
+	}
+	return hex.EncodeToString(hasher.Sum(nil)) == name[:64]
+}
+
 // removeKnowledgeHandoffArtifact best-effort removes an ephemeral handoff
 // artifact whose launch never crossed HC, pruning its empty parent directories.
-// The path is host-constructed inside the runtime; removing a planted symlink
-// would only remove the link itself. The authoritative immutable snapshot is
-// always the SQLite row, so removal never loses provenance.
-func removeKnowledgeHandoffArtifact(path string) {
-	if path == "" {
+// Removal is rooted at the verified runtime directory with no-follow
+// traversal: every ancestor under knowledge-handoffs/ must still be a real
+// owner-only directory, the target must still be a regular single-link file
+// whose content digest matches its content-addressed name, and pruning never
+// rises above knowledge-handoffs/ itself. Any replaced ancestor or substituted
+// file refuses the cleanup and leaves the filesystem untouched. The
+// authoritative immutable snapshot is always the SQLite row, so removal never
+// loses provenance.
+func removeKnowledgeHandoffArtifact(runtimeDir, path string) {
+	if path == "" || runtimeDir == "" {
 		return
 	}
-	_ = os.Remove(path)
-	intentDir := filepath.Dir(path)
-	_ = os.Remove(intentDir)
-	_ = os.Remove(filepath.Dir(intentDir))
+	rel, err := filepath.Rel(runtimeDir, path)
+	if err != nil {
+		return
+	}
+	rel = filepath.Clean(rel)
+	if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) != 4 || parts[0] != "knowledge-handoffs" || !strings.HasPrefix(parts[1], "task-") || !strings.HasPrefix(parts[2], "intent-") {
+		return
+	}
+	root, err := openKnowledgeRoot(runtimeDir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	dir := filepath.Dir(rel)
+	if !rootedPrivateAncestors(root, dir) {
+		return
+	}
+	info, err := root.Lstat(rel)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+		return
+	}
+	if !handoffContentMatchesName(root, rel, filepath.Base(rel)) {
+		return
+	}
+	if err = root.Remove(rel); err != nil {
+		return
+	}
+	// Prune the intent and task directories when they are empty, verifying the
+	// chain again at every step and never touching knowledge-handoffs itself.
+	for depth := 0; depth < 2; depth++ {
+		if dir == "" || dir == "." || dir == "knowledge-handoffs" {
+			return
+		}
+		if !rootedPrivateAncestors(root, dir) {
+			return
+		}
+		if err = root.Remove(dir); err != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
 }
 
 func memoryContentHashForHost(content string) string {
