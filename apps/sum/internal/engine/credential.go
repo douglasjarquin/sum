@@ -3,11 +3,14 @@ package engine
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
+	"strings"
 	"syscall"
 )
 
@@ -92,10 +95,52 @@ func validCredentialSHA256(value string) bool {
 	return true
 }
 
-// credentialEntryBinding extracts the stable account claim from one parsed
-// auth.json credential entry. Only an OAuth credential with a nonempty string
-// accountId is resolvable; API-key credentials carry no non-secret account
-// identity, so they can never satisfy a synthesis binding.
+// openAICodexAccountID extracts the account claim exactly where pi-ai reads
+// it when constructing a Codex request: the base64url-decoded payload of the
+// OAuth access JWT, at payload["https://api.openai.com/auth"].chatgpt_account_id.
+// The stored auth.json accountId field is only corroborating evidence; the
+// token itself is authoritative because it is what reaches the provider.
+func openAICodexAccountID(token string) (string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", errors.New("OAuth access token is not a three-segment JWT")
+	}
+	encoded := parts[1]
+	var payloadBytes []byte
+	var err error
+	if strings.Contains(encoded, "=") {
+		payloadBytes, err = base64.URLEncoding.DecodeString(encoded)
+	} else {
+		payloadBytes, err = base64.RawURLEncoding.DecodeString(encoded)
+	}
+	if err != nil {
+		return "", errors.New("OAuth access token payload is not valid base64url")
+	}
+	var payload any
+	if err = json.Unmarshal(payloadBytes, &payload); err != nil {
+		return "", errors.New("OAuth access token payload is not valid JSON")
+	}
+	object, ok := payload.(map[string]any)
+	if !ok {
+		return "", errors.New("OAuth access token payload is not an object")
+	}
+	auth, ok := object["https://api.openai.com/auth"].(map[string]any)
+	if !ok {
+		return "", errors.New("OAuth access token does not carry the OpenAI auth claim")
+	}
+	account, ok := auth["chatgpt_account_id"].(string)
+	if !ok || account == "" {
+		return "", errors.New("OAuth access token does not carry its account claim")
+	}
+	return account, nil
+}
+
+// credentialEntryBinding validates the complete OAuth credential shape and
+// derives the stable account claim from the access JWT itself. A stored
+// accountId is accepted only as exact corroboration of that token claim, so a
+// stale field cannot admit a token belonging to another account. Volatile
+// access, refresh, and expires values stay outside the digest, but they are
+// required evidence of a usable OAuth credential.
 func credentialEntryBinding(entry any) (string, error) {
 	object, ok := entry.(map[string]any)
 	if !ok {
@@ -104,9 +149,27 @@ func credentialEntryBinding(entry any) (string, error) {
 	if object["type"] != "oauth" {
 		return "", errors.New("credential entry is not an OAuth credential")
 	}
-	account, ok := object["accountId"].(string)
-	if !ok || account == "" {
-		return "", errors.New("credential entry does not carry its account claim")
+	access, ok := object["access"].(string)
+	if !ok || access == "" {
+		return "", errors.New("credential entry has no OAuth access token")
+	}
+	refresh, ok := object["refresh"].(string)
+	if !ok || refresh == "" {
+		return "", errors.New("credential entry has no OAuth refresh token")
+	}
+	expires, ok := object["expires"].(float64)
+	if !ok || math.IsNaN(expires) || math.IsInf(expires, 0) {
+		return "", errors.New("credential entry has no finite OAuth expiry")
+	}
+	account, err := openAICodexAccountID(access)
+	if err != nil {
+		return "", err
+	}
+	if stored, present := object["accountId"]; present {
+		storedAccount, ok := stored.(string)
+		if !ok || storedAccount != account {
+			return "", errors.New("stored account claim does not match the OAuth access token")
+		}
 	}
 	return CredentialBindingSHA256(account), nil
 }
@@ -118,7 +181,12 @@ const credentialFileLimit = 256 * 1024
 // failure — missing, unreadable, oversized, malformed, or a credential without
 // a resolvable account claim — is an error so callers fail closed.
 func CredentialBindingSHA256ForFile(path, provider string) (string, error) {
-	info, err := os.Lstat(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return "", err
 	}
@@ -126,11 +194,6 @@ func CredentialBindingSHA256ForFile(path, provider string) (string, error) {
 	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || stat.Uid != uint32(os.Getuid()) {
 		return "", errors.New("engine credential file must be a regular file owned by the current user and private")
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
 	body, err := io.ReadAll(io.LimitReader(file, credentialFileLimit+1))
 	if err != nil {
 		return "", err

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -226,6 +227,43 @@ func TestKnowledgeHandoffCleanupRefusesReplacedAncestorSymlink(t *testing.T) {
 	}
 }
 
+// TestKnowledgeHandoffCleanupRefusesInternalAncestorSymlink covers the root-
+// contained symlink case os.Root itself would otherwise permit: containment
+// alone is not sufficient for cleanup. The swapped ancestor must still fail.
+func TestKnowledgeHandoffCleanupRefusesInternalAncestorSymlink(t *testing.T) {
+	h, _ := startDomainTestHost(t)
+	ctx := context.Background()
+	taskID, intentID := setupKnowledgeWriteTarget(t, h)
+	handoff, err := h.prepareWorkerServedSources(ctx, "work", t.TempDir(), taskID, intentID)
+	if err != nil || handoff.Path == "" {
+		t.Fatalf("prepare handoff: %+v %v", handoff, err)
+	}
+	original, err := os.ReadFile(handoff.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	internal := filepath.Join(h.runtimeDir, "knowledge-handoffs", "internal-target")
+	if err = os.MkdirAll(internal, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(internal, filepath.Base(handoff.Path))
+	if err = os.WriteFile(sentinel, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	intentDir := filepath.Dir(handoff.Path)
+	if err = os.RemoveAll(intentDir); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink("../internal-target", intentDir); err != nil {
+		t.Fatal(err)
+	}
+	removeKnowledgeHandoffArtifact(h.runtimeDir, handoff.Path)
+	body, readErr := os.ReadFile(sentinel)
+	if readErr != nil || !bytes.Equal(body, original) {
+		t.Fatalf("cleanup followed an internal ancestor symlink and mutated the sentinel: %q %v", body, readErr)
+	}
+}
+
 // TestKnowledgeHandoffCleanupRemovesGenuineArtifact proves the normal nonstart
 // path still removes the artifact and prunes its empty private directories.
 func TestKnowledgeHandoffCleanupRemovesGenuineArtifact(t *testing.T) {
@@ -288,5 +326,116 @@ func TestKnowledgeHandoffCleanupRefusesSubstitutedContent(t *testing.T) {
 	removeKnowledgeHandoffArtifact(h.runtimeDir, handoff.Path)
 	if _, statErr := os.Lstat(handoff.Path); statErr != nil {
 		t.Fatalf("hard-linked artifact was unlinked: %v", statErr)
+	}
+}
+
+// TestKnowledgeHandoffCleanupPreservesReplacementDuringHash reproduces the
+// Round 3 race precisely: the public artifact name is replaced while cleanup
+// is hashing the isolated staging descriptor. Cleanup may remove the verified
+// original bytes, but the racing replacement at the original name must survive
+// byte-for-byte and must never be hidden, truncated, or overwritten.
+func TestKnowledgeHandoffCleanupPreservesReplacementDuringHash(t *testing.T) {
+	h, _ := startDomainTestHost(t)
+	ctx := context.Background()
+	taskID, intentID := setupKnowledgeWriteTarget(t, h)
+	handoff, err := h.prepareWorkerServedSources(ctx, "work", t.TempDir(), taskID, intentID)
+	if err != nil || handoff.Path == "" {
+		t.Fatalf("prepare handoff: %+v %v", handoff, err)
+	}
+	replacement := []byte("replacement written during cleanup hashing")
+	var once sync.Once
+	replaced := make(chan struct{})
+	knowledgeHandoffHashTestHook.Lock()
+	knowledgeHandoffHashTestHook.fn = func() {
+		once.Do(func() {
+			if err := os.WriteFile(handoff.Path, replacement, 0600); err != nil {
+				t.Errorf("replace artifact during hashing: %v", err)
+			}
+			close(replaced)
+		})
+	}
+	knowledgeHandoffHashTestHook.Unlock()
+	t.Cleanup(func() {
+		knowledgeHandoffHashTestHook.Lock()
+		knowledgeHandoffHashTestHook.fn = nil
+		knowledgeHandoffHashTestHook.Unlock()
+	})
+	removeKnowledgeHandoffArtifact(h.runtimeDir, handoff.Path)
+	select {
+	case <-replaced:
+	default:
+		t.Fatal("cleanup did not exercise the synchronized replacement hook")
+	}
+	body, readErr := os.ReadFile(handoff.Path)
+	if readErr != nil || !bytes.Equal(body, replacement) {
+		t.Fatalf("replacement written during hashing was lost or mutated: %q %v", body, readErr)
+	}
+	entries, err := os.ReadDir(filepath.Dir(handoff.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".knowledge-cleanup-") {
+			t.Fatalf("verified genuine artifact was not removed from staging: %s", entry.Name())
+		}
+	}
+}
+
+// TestKnowledgeHandoffCleanupPreservesMismatchedStagedContent reproduces the
+// other half of the race: the preexisting artifact is byte-substituted, then a
+// replacement appears at its public name while the isolated substitute is
+// being hashed. Neither byte stream may be lost. The replacement remains at
+// the public name and the mismatched substitute remains hidden in staging
+// rather than clobbering it.
+func TestKnowledgeHandoffCleanupPreservesMismatchedStagedContent(t *testing.T) {
+	h, _ := startDomainTestHost(t)
+	ctx := context.Background()
+	taskID, intentID := setupKnowledgeWriteTarget(t, h)
+	handoff, err := h.prepareWorkerServedSources(ctx, "work", t.TempDir(), taskID, intentID)
+	if err != nil || handoff.Path == "" {
+		t.Fatalf("prepare handoff: %+v %v", handoff, err)
+	}
+	mismatched := []byte("preexisting substituted artifact")
+	if err = os.WriteFile(handoff.Path, mismatched, 0600); err != nil {
+		t.Fatal(err)
+	}
+	replacement := []byte("replacement written during mismatched hashing")
+	var once sync.Once
+	knowledgeHandoffHashTestHook.Lock()
+	knowledgeHandoffHashTestHook.fn = func() {
+		once.Do(func() {
+			if err := os.WriteFile(handoff.Path, replacement, 0600); err != nil {
+				t.Errorf("replace artifact during hashing: %v", err)
+			}
+		})
+	}
+	knowledgeHandoffHashTestHook.Unlock()
+	t.Cleanup(func() {
+		knowledgeHandoffHashTestHook.Lock()
+		knowledgeHandoffHashTestHook.fn = nil
+		knowledgeHandoffHashTestHook.Unlock()
+	})
+	removeKnowledgeHandoffArtifact(h.runtimeDir, handoff.Path)
+	body, readErr := os.ReadFile(handoff.Path)
+	if readErr != nil || !bytes.Equal(body, replacement) {
+		t.Fatalf("replacement written during mismatched hashing was lost or mutated: %q %v", body, readErr)
+	}
+	entries, err := os.ReadDir(filepath.Dir(handoff.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := 0
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".knowledge-cleanup-") {
+			continue
+		}
+		staged++
+		stagedBody, readErr := os.ReadFile(filepath.Join(filepath.Dir(handoff.Path), entry.Name()))
+		if readErr != nil || !bytes.Equal(stagedBody, mismatched) {
+			t.Fatalf("mismatched staged artifact was lost or mutated: %q %v", stagedBody, readErr)
+		}
+	}
+	if staged != 1 {
+		t.Fatalf("mismatched staged artifact preservation count = %d, want 1", staged)
 	}
 }

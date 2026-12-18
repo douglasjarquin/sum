@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -788,7 +789,13 @@ func TestRoutineSynthesisCredentialReplacementFailsClosedBeforeInference(t *test
 		t.Fatal(err)
 	}
 	writeAuth := func(accountID string) {
-		body := `{"grok":{"type":"oauth","access":"` + accountID + `-access","refresh":"` + accountID + `-refresh","expires":1734500000000,"accountId":"` + accountID + `"}}`
+		header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+		payloadBody, marshalErr := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]string{"chatgpt_account_id": accountID}})
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		access := header + "." + base64.RawURLEncoding.EncodeToString(payloadBody) + ".signature"
+		body := `{"grok":{"type":"oauth","access":"` + access + `","refresh":"` + accountID + `-refresh","expires":1734500000000,"accountId":"` + accountID + `"}}`
 		if err := os.WriteFile(filepath.Join(profile, "auth.json"), []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}

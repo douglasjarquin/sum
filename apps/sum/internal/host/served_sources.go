@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -101,7 +102,23 @@ func openKnowledgeRoot(runtimeDir string) (*os.Root, error) {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("knowledge handoff runtime is not a real directory")
 	}
-	return os.OpenRoot(runtimeDir)
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uint32(os.Getuid()) {
+		return nil, errors.New("knowledge handoff runtime is not owned by the current user")
+	}
+	root, err := os.OpenRoot(runtimeDir)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	if !ownedPrivateDirectoryInfo(opened) || !sameFileIdentity(info, opened) {
+		_ = root.Close()
+		return nil, errors.New("knowledge handoff runtime changed while it was being opened")
+	}
+	return root, nil
 }
 
 // mkdirPrivateRooted creates or verifies each ancestor component without
@@ -144,6 +161,9 @@ func mkdirPrivateRooted(root *os.Root, rel string) error {
 		}
 		if info.Mode().Perm()&0077 != 0 {
 			return errors.New("knowledge artifact directory is not owner-only")
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uint32(os.Getuid()) {
+			return errors.New("knowledge artifact directory is not owned by the current user")
 		}
 	}
 	return nil
@@ -331,37 +351,72 @@ func (h *Host) prepareWorkerServedSources(ctx context.Context, space, sourceRoot
 	return handoff, nil
 }
 
-// rootedPrivateAncestors verifies every component of dir inside root is a real
-// owner-only non-symlink directory. Any replaced ancestor — a symlink, a plain
-// file, or a group/world-accessible directory — refuses the cleanup so a swap
-// can never redirect removal outside the runtime tree.
-func rootedPrivateAncestors(root *os.Root, dir string) bool {
-	if dir == "" || dir == "." {
-		return true
+// ownedPrivateDirectoryInfo verifies the exact directory metadata used for
+// handoff cleanup traversal: real directory, owner-only permissions, and
+// current-user ownership.
+func ownedPrivateDirectoryInfo(info os.FileInfo) bool {
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+		return false
 	}
-	current := ""
-	for _, part := range strings.Split(filepath.ToSlash(dir), "/") {
-		if part == "" || part == "." || part == ".." {
-			return false
-		}
-		if current == "" {
-			current = part
-		} else {
-			current = current + "/" + part
-		}
-		info, err := root.Lstat(current)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
-			return false
-		}
-	}
-	return true
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Getuid())
 }
 
-// handoffContentMatchesName verifies the target still belongs to the launch
-// that wrote it: the artifact is content-addressed, so the hex digest encoded
-// in its file name must match the exact bytes on disk. A replaced, truncated,
-// or hard-linked file is not this launch's artifact and must survive.
-func handoffContentMatchesName(root *os.Root, rel, name string) bool {
+// openVerifiedPrivateDir resolves dir one path component at a time and returns
+// a pinned descriptor for the verified final directory. Each component is
+// checked and opened beneath the descriptor for its parent, so a replaced
+// ancestor cannot carry traversal outside the verified directory chain.
+func openVerifiedPrivateDir(root *os.Root, dir string) (*os.Root, error) {
+	current, err := root.OpenRoot(".")
+	if err != nil {
+		return nil, err
+	}
+	if dir == "" || dir == "." {
+		return current, nil
+	}
+	for _, part := range strings.Split(filepath.ToSlash(dir), "/") {
+		if part == "" || part == "." || part == ".." {
+			_ = current.Close()
+			return nil, errors.New("knowledge handoff path is not a clean relative path")
+		}
+		info, err := current.Lstat(part)
+		if err != nil {
+			_ = current.Close()
+			return nil, err
+		}
+		if !ownedPrivateDirectoryInfo(info) {
+			_ = current.Close()
+			return nil, errors.New("knowledge handoff ancestor is not a private current-user directory")
+		}
+		next, err := current.OpenRoot(part)
+		if err != nil {
+			_ = current.Close()
+			return nil, err
+		}
+		opened, err := next.Stat(".")
+		if err != nil {
+			_ = next.Close()
+			_ = current.Close()
+			return nil, err
+		}
+		if !ownedPrivateDirectoryInfo(opened) || !sameFileIdentity(info, opened) {
+			_ = next.Close()
+			_ = current.Close()
+			return nil, errors.New("knowledge handoff ancestor changed while it was being opened")
+		}
+		after, err := current.Lstat(part)
+		if err != nil || !ownedPrivateDirectoryInfo(after) || !sameFileIdentity(after, opened) {
+			_ = next.Close()
+			_ = current.Close()
+			return nil, errors.New("knowledge handoff ancestor changed while it was being opened")
+		}
+		_ = current.Close()
+		current = next
+	}
+	return current, nil
+}
+
+func validHandoffArtifactName(name string) bool {
 	if len(name) != len(".json")+64 || !strings.HasSuffix(name, ".json") {
 		return false
 	}
@@ -370,28 +425,157 @@ func handoffContentMatchesName(root *os.Root, rel, name string) bool {
 			return false
 		}
 	}
-	file, err := root.Open(rel)
-	if err != nil {
+	return true
+}
+
+// ownedSingleRegularFileInfo verifies the exact metadata required before an
+// artifact may be isolated or removed. Hard-linked artifacts are never deleted
+// because unlinking one name would not remove the user's other reference.
+func ownedSingleRegularFileInfo(info os.FileInfo) bool {
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 		return false
 	}
-	defer file.Close()
-	hasher := sha256.New()
-	if _, err = io.Copy(hasher, io.LimitReader(file, 512*1024*1024+1)); err != nil {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink == 1 && stat.Uid == uint32(os.Getuid())
+}
+
+func sameFileIdentity(a, b os.FileInfo) bool {
+	as, aok := a.Sys().(*syscall.Stat_t)
+	bs, bok := b.Sys().(*syscall.Stat_t)
+	return aok && bok && as.Dev == bs.Dev && as.Ino == bs.Ino
+}
+
+var knowledgeHandoffHashTestHook struct {
+	sync.Mutex
+	fn func()
+}
+
+func runKnowledgeHandoffHashTestHook() {
+	knowledgeHandoffHashTestHook.Lock()
+	fn := knowledgeHandoffHashTestHook.fn
+	knowledgeHandoffHashTestHook.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// hashStagedHandoff hashes the already-open staging descriptor. The file is
+// byte-limited, and the digest encoded in its content-addressed original name
+// must match the exact bytes read from that descriptor.
+func hashStagedHandoff(file *os.File, name string) bool {
+	if !validHandoffArtifactName(name) {
 		return false
+	}
+	hasher := sha256.New()
+	buffer := make([]byte, 32*1024)
+	var total int64
+	first := true
+	for {
+		n, readErr := file.Read(buffer)
+		if n > 0 {
+			total += int64(n)
+			if total > 512*1024*1024 {
+				return false
+			}
+			_, _ = hasher.Write(buffer[:n])
+			if first {
+				first = false
+				runKnowledgeHandoffHashTestHook()
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil || n == 0 {
+			return false
+		}
 	}
 	return hex.EncodeToString(hasher.Sum(nil)) == name[:64]
 }
 
+// validateAndHashStagedHandoff revalidates the isolated staging entry after
+// the rename, opens it without following links, and compares the opened
+// descriptor's identity with the revalidated entry before hashing it.
+func validateAndHashStagedHandoff(dirRoot *os.Root, staged, name string) bool {
+	info, err := dirRoot.Lstat(staged)
+	if err != nil || !ownedSingleRegularFileInfo(info) {
+		return false
+	}
+	file, err := dirRoot.OpenFile(staged, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !ownedSingleRegularFileInfo(opened) || !sameFileIdentity(info, opened) {
+		return false
+	}
+	return hashStagedHandoff(file, name)
+}
+
+// removeEmptyPinnedDir removes one empty directory by name beneath its pinned
+// verified parent descriptor. The final component is never re-resolved through
+// the mutable ancestor chain.
+func removeEmptyPinnedDir(root *os.Root, dir string) bool {
+	parent, err := openVerifiedPrivateDir(root, filepath.Dir(dir))
+	if err != nil {
+		return false
+	}
+	defer parent.Close()
+	name := filepath.Base(dir)
+	info, err := parent.Lstat(name)
+	if err != nil || !ownedPrivateDirectoryInfo(info) {
+		return false
+	}
+	return parent.Remove(name) == nil
+}
+
+func cleanupStagingName(dirRoot *os.Root) (string, error) {
+	for attempt := 0; attempt < 8; attempt++ {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return "", err
+		}
+		name := ".knowledge-cleanup-" + hex.EncodeToString(nonce[:]) + ".tmp"
+		_, err := dirRoot.Lstat(name)
+		if os.IsNotExist(err) {
+			return name, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("could not allocate knowledge handoff cleanup staging name")
+}
+
+// restoreStagedHandoff preserves a mismatched regular artifact at its original
+// content-addressed name. Link refuses to clobber a replacement, so a racing
+// substitute is never overwritten or hidden by cleanup.
+func restoreStagedHandoff(dirRoot *os.Root, staged, name string) {
+	info, err := dirRoot.Lstat(staged)
+	if err != nil || !ownedSingleRegularFileInfo(info) {
+		return
+	}
+	if _, err = dirRoot.Lstat(name); err == nil || !os.IsNotExist(err) {
+		return
+	}
+	if err = dirRoot.Link(staged, name); err != nil {
+		return
+	}
+	_ = dirRoot.Remove(staged)
+}
+
 // removeKnowledgeHandoffArtifact best-effort removes an ephemeral handoff
 // artifact whose launch never crossed HC, pruning its empty parent directories.
-// Removal is rooted at the verified runtime directory with no-follow
-// traversal: every ancestor under knowledge-handoffs/ must still be a real
-// owner-only directory, the target must still be a regular single-link file
-// whose content digest matches its content-addressed name, and pruning never
-// rises above knowledge-handoffs/ itself. Any replaced ancestor or substituted
-// file refuses the cleanup and leaves the filesystem untouched. The
-// authoritative immutable snapshot is always the SQLite row, so removal never
-// loses provenance.
+// Removal is rooted at the verified runtime directory and traverses through
+// pinned owner-only current-user directory descriptors. Before validating its
+// content, the candidate is renamed into a random hidden staging name in that
+// same verified directory; validation and deletion then act on the isolated
+// entry rather than on a public path that can be repeatedly resolved. A
+// mismatched regular artifact is restored with a no-clobber hard link, while a
+// racing replacement at the original name is always preserved. Pruning never
+// rises above knowledge-handoffs/ itself. The authoritative immutable snapshot
+// is always the SQLite row, so removal never loses provenance.
 func removeKnowledgeHandoffArtifact(runtimeDir, path string) {
 	if path == "" || runtimeDir == "" {
 		return
@@ -414,20 +598,31 @@ func removeKnowledgeHandoffArtifact(runtimeDir, path string) {
 	}
 	defer root.Close()
 	dir := filepath.Dir(rel)
-	if !rootedPrivateAncestors(root, dir) {
+	dirRoot, err := openVerifiedPrivateDir(root, dir)
+	if err != nil {
 		return
 	}
-	info, err := root.Lstat(rel)
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+	defer dirRoot.Close()
+	name := filepath.Base(rel)
+	if !validHandoffArtifactName(name) {
 		return
 	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+	info, err := dirRoot.Lstat(name)
+	if err != nil || !ownedSingleRegularFileInfo(info) {
 		return
 	}
-	if !handoffContentMatchesName(root, rel, filepath.Base(rel)) {
+	staged, err := cleanupStagingName(dirRoot)
+	if err != nil {
 		return
 	}
-	if err = root.Remove(rel); err != nil {
+	if err = dirRoot.Rename(name, staged); err != nil {
+		return
+	}
+	if !validateAndHashStagedHandoff(dirRoot, staged, name) {
+		restoreStagedHandoff(dirRoot, staged, name)
+		return
+	}
+	if err = dirRoot.Remove(staged); err != nil {
 		return
 	}
 	// Prune the intent and task directories when they are empty, verifying the
@@ -436,10 +631,7 @@ func removeKnowledgeHandoffArtifact(runtimeDir, path string) {
 		if dir == "" || dir == "." || dir == "knowledge-handoffs" {
 			return
 		}
-		if !rootedPrivateAncestors(root, dir) {
-			return
-		}
-		if err = root.Remove(dir); err != nil {
+		if !removeEmptyPinnedDir(root, dir) {
 			return
 		}
 		dir = filepath.Dir(dir)

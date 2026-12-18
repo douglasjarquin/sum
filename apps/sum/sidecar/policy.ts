@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   createAgentSession,
@@ -8,10 +8,19 @@ import {
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
+import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
 
 export type Invoke = (name: string, callId: string, params: unknown, signal?: AbortSignal) => Promise<string>;
-type PolicyOptions = { profile: string; cwd: string; invoke: Invoke; modelId?: string };
+export type VerifiedOAuthCredential = { type: 'oauth'; access: string; refresh: string; expires: number; accountId: string };
+type PolicyOptions = {
+  profile: string;
+  cwd: string;
+  invoke: Invoke;
+  modelId?: string;
+  sessionManager?: SessionManager;
+  boundCredential?: { provider: string; credential: VerifiedOAuthCredential; credentialSHA256: string };
+};
 
 export const allowedTools = ['lookup_memory', 'propose_memory', 'list_routine_connections', 'save_routine_draft', 'preview_routine', 'inspect_routine', 'enable_routine', 'resume_routine', 'pause_routine', 'list_views', 'save_custom_view', 'inspect_view', 'delegate_task'];
 const systemPrompt = 'Use only the provided application tools. For routines, first inspect the connection catalog, save a draft, and preview its fire times. Never invent connection IDs, account epochs, grants, targets, view columns, view actions, policy paths, checkout paths, or admission coordination paths. Delegate work only when the user explicitly asks and provides or confirms the routing policy and checkout context. Routine templates and inputs use {{steps.step-id.text}} placeholders with dot-free step ids. Enable, resume, or pause a routine only when the user explicitly asks.';
@@ -189,23 +198,77 @@ export function validExecutionBindingShape(binding: unknown): binding is Executi
 }
 
 const credentialFileLimit = 256 * 1024;
+const openAIAuthClaimPath = 'https://api.openai.com/auth';
 
-// readCredentialFile reads at most credentialFileLimit bytes from a verified
-// regular file descriptor. The verification is synchronous so a start request
-// is always decided atomically: no second turn can interleave with the check.
+// openAICodexAccountID mirrors pi-ai's request-time extraction for the Codex
+// transport: decode the payload segment of the OAuth access JWT as base64url
+// and read payload["https://api.openai.com/auth"].chatgpt_account_id. The
+// token is authoritative because pi-ai derives the provider request account
+// from the token itself, not from the stored accountId convenience field.
+export function openAICodexAccountID(access: string): string | null {
+  const parts = access.split('.');
+  if (parts.length !== 3 || parts.some((part) => part.length === 0)) return null;
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(parts[1])) return null;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null;
+  const auth = (payload as Record<string, unknown>)[openAIAuthClaimPath];
+  if (typeof auth !== 'object' || auth === null || Array.isArray(auth)) return null;
+  const account = (auth as Record<string, unknown>).chatgpt_account_id;
+  return typeof account === 'string' && account.length > 0 ? account : null;
+}
+
+// validateOAuthCredential requires the complete shape pi-ai needs for OAuth
+// resolution, then verifies the account carried by the access token itself.
+// A stored accountId may corroborate that claim, but it can never replace or
+// contradict it. The returned object is normalized so the pinned runtime never
+// depends on unvalidated extra fields or on the mutable parsed JSON object.
+export function validateOAuthCredential(entry: unknown): VerifiedOAuthCredential | null {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+  const credential = entry as Record<string, unknown>;
+  if (credential.type !== 'oauth') return null;
+  if (typeof credential.access !== 'string' || credential.access.length === 0) return null;
+  if (typeof credential.refresh !== 'string' || credential.refresh.length === 0) return null;
+  if (typeof credential.expires !== 'number' || !Number.isFinite(credential.expires)) return null;
+  const account = openAICodexAccountID(credential.access);
+  if (account === null) return null;
+  if ('accountId' in credential && credential.accountId !== account) return null;
+  return { type: 'oauth', access: credential.access, refresh: credential.refresh, expires: credential.expires, accountId: account };
+}
+
+// readCredentialFile opens auth.json without following a final symlink and
+// validates the opened descriptor, not a separately checked path. It reads at
+// most credentialFileLimit + 1 bytes: a growing file can never turn a size
+// snapshot into an unbounded read, and overflow is refused before parsing.
 function readCredentialFile(path: string): string | null {
+  if (constants.O_NOFOLLOW === undefined || constants.O_NONBLOCK === undefined) return null;
   let fd: number;
   try {
-    fd = openSync(path, 'r');
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
     return null;
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > credentialFileLimit) return null;
-    const body = readFileSync(fd, 'utf8');
-    if (body.length > credentialFileLimit) return null;
-    return body;
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0) return null;
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return null;
+    const chunks: Buffer[] = [];
+    const scratch = Buffer.alloc(Math.min(64 * 1024, credentialFileLimit + 1));
+    let total = 0;
+    while (total <= credentialFileLimit) {
+      const remaining = credentialFileLimit + 1 - total;
+      if (remaining === 0) return null;
+      const count = readSync(fd, scratch, 0, Math.min(scratch.length, remaining), null);
+      if (count === 0) break;
+      chunks.push(Buffer.from(scratch.subarray(0, count)));
+      total += count;
+    }
+    if (total > credentialFileLimit) return null;
+    return Buffer.concat(chunks, total).toString('utf8');
   } catch {
     return null;
   } finally {
@@ -213,42 +276,133 @@ function readCredentialFile(path: string): string | null {
   }
 }
 
-// executionBindingError verifies the admitted execution binding against the
-// exact auth.json credential this sidecar will use for inference, at the
-// moment of dispatch. It returns null when the binding is satisfied and a
-// non-secret refusal reason otherwise. Every failure — missing, unreadable,
-// malformed, or replaced credential — refuses closed before any model call.
-export function executionBindingError(profile: string, binding: ExecutionBinding, modelId: string): string | null {
-  if (binding.provider !== 'openai-codex') return 'the admitted execution provider is not usable by this runtime';
-  if (binding.model !== modelId) return 'the admitted execution model does not match the pinned runtime model';
+export type ValidatedExecutionBinding = { error: string | null; credential: VerifiedOAuthCredential | null };
+
+// validateExecutionBinding resolves the admitted execution binding against
+// the exact auth.json bytes at dispatch time and returns the validated,
+// normalized credential snapshot. The caller must supply that snapshot to the
+// bound runtime; returning only a boolean would invite a second, independent
+// credential lookup.
+export function validateExecutionBinding(profile: string, binding: ExecutionBinding, modelId: string): ValidatedExecutionBinding {
+  const fail = (error: string): ValidatedExecutionBinding => ({ error, credential: null });
+  if (binding.provider !== 'openai-codex') return fail('the admitted execution provider is not usable by this runtime');
+  if (binding.model !== modelId) return fail('the admitted execution model does not match the pinned runtime model');
   const body = readCredentialFile(join(profile, 'auth.json'));
-  if (body === null) return 'the engine credential file is not resolvable';
+  if (body === null) return fail('the engine credential file is not resolvable');
   let document: unknown;
   try {
     document = JSON.parse(body);
   } catch {
-    return 'the engine credential file is not valid JSON';
+    return fail('the engine credential file is not valid JSON');
   }
-  if (typeof document !== 'object' || document === null || Array.isArray(document)) return 'the engine credential file is not a provider map';
-  const entry = (document as Record<string, unknown>)[binding.provider];
-  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return 'the admitted provider credential is not resolvable';
-  const credential = entry as Record<string, unknown>;
-  if (credential.type !== 'oauth' || typeof credential.accountId !== 'string' || credential.accountId.length === 0) {
-    return 'the admitted provider credential does not carry its account claim';
-  }
+  if (typeof document !== 'object' || document === null || Array.isArray(document)) return fail('the engine credential file is not a provider map');
+  const credential = validateOAuthCredential((document as Record<string, unknown>)[binding.provider]);
+  if (credential === null) return fail('the admitted provider credential is not a resolvable OAuth credential');
   if (credentialBindingSHA256(credential.accountId) !== binding.credential_sha256) {
-    return 'the engine credential does not match the admitted execution binding';
+    return fail('the engine credential does not match the admitted execution binding');
   }
-  return null;
+  return { error: null, credential };
 }
 
-export async function createPolicySession({ profile, cwd, invoke, modelId }: PolicyOptions) {
-  const runtime = await ModelRuntime.create({
+// executionBindingError is the non-secret refusal view of
+// validateExecutionBinding. It remains exported for the narrow protocol tests
+// that exercise refusal reasons without constructing a runtime.
+export function executionBindingError(profile: string, binding: ExecutionBinding, modelId: string): string | null {
+  return validateExecutionBinding(profile, binding, modelId).error;
+}
+
+// BoundOAuthCredentialStore is the entire credential universe visible to a
+// bound runtime. It starts from the one validated snapshot, never rereads
+// auth.json, and revalidates every OAuth refresh before committing it. Because
+// the openai-codex entry is always present or the operation throws, pi-ai's
+// ambient environment fallback is never reached for the bound provider.
+export class BoundOAuthCredentialStore implements CredentialStore {
+  private readonly providerId: string;
+  private readonly bindingSHA256: string;
+  private credential: VerifiedOAuthCredential;
+  private chain: Promise<void> = Promise.resolve();
+
+  constructor(providerId: string, credential: VerifiedOAuthCredential, bindingSHA256: string) {
+    this.providerId = providerId;
+    this.bindingSHA256 = bindingSHA256;
+    const verified = validateOAuthCredential(credential);
+    if (verified === null || credentialBindingSHA256(verified.accountId) !== bindingSHA256) {
+      throw new Error('bound OAuth credential does not match the admitted execution binding');
+    }
+    this.credential = verified;
+  }
+
+  private snapshot(): VerifiedOAuthCredential {
+    return { ...this.credential };
+  }
+
+  private enqueue<T>(task: () => Promise<T>, options?: AuthOperationOptions): Promise<T> {
+    const previous = this.chain;
+    const operation = (async () => {
+      await previous.catch(() => {});
+      options?.signal?.throwIfAborted();
+      const result = await task();
+      options?.signal?.throwIfAborted();
+      return result;
+    })();
+    this.chain = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
+    options?.signal?.throwIfAborted();
+    if (providerId !== this.providerId) return undefined;
+    return this.snapshot();
+  }
+
+  async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
+    options?.signal?.throwIfAborted();
+    return [{ providerId: this.providerId, type: 'oauth' }];
+  }
+
+  modify(providerId: string, fn: (current: Credential | undefined) => Promise<Credential | undefined>, options?: AuthOperationOptions): Promise<Credential | undefined> {
+    if (providerId !== this.providerId) throw new Error('the bound runtime cannot modify an unbound provider credential');
+    return this.enqueue(async () => {
+      const next = await fn(this.snapshot());
+      if (next === undefined) return this.snapshot();
+      const verified = validateOAuthCredential(next);
+      if (verified === null || credentialBindingSHA256(verified.accountId) !== this.bindingSHA256) {
+        throw new Error('OAuth credential refresh left the admitted execution account');
+      }
+      this.credential = verified;
+      return { ...verified };
+    }, options);
+  }
+
+  async delete(providerId: string, _options?: AuthOperationOptions): Promise<void> {
+    throw new Error(`the bound runtime cannot delete the ${providerId} credential`);
+  }
+}
+
+export async function createPolicySession({ profile, cwd, invoke, modelId, sessionManager, boundCredential }: PolicyOptions) {
+  let runtimeOptions: Parameters<typeof ModelRuntime.create>[0] = {
     authPath: join(profile, 'auth.json'),
     modelsPath: null,
     allowModelNetwork: false,
     refreshOnCreate: false,
-  });
+  };
+  if (boundCredential) {
+    // Revalidate the snapshot at the runtime boundary before ModelRuntime is
+    // constructed at all. The store below is the only credential source the
+    // runtime can see: it never rereads auth.json and cannot fall through to
+    // OPENAI_API_KEY or another ambient provider credential.
+    const verified = validateOAuthCredential(boundCredential.credential);
+    if (verified === null || credentialBindingSHA256(verified.accountId) !== boundCredential.credentialSHA256) {
+      throw new Error('validated credential no longer matches the admitted execution binding');
+    }
+    runtimeOptions = {
+      credentials: new BoundOAuthCredentialStore(boundCredential.provider, verified, boundCredential.credentialSHA256),
+      modelsPath: null,
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    };
+  }
+  const runtime = await ModelRuntime.create(runtimeOptions);
   const model = modelId ? runtime.getModel('openai-codex', modelId) : undefined;
   if (modelId && !model) throw new Error('requested model is not in the pinned catalog');
   const routineID = Type.String({ minLength: 1, maxLength: 128 });
@@ -281,7 +435,7 @@ export async function createPolicySession({ profile, cwd, invoke, modelId }: Pol
     model,
     resourceLoader: emptyResources(),
     settingsManager: SettingsManager.inMemory({ cacheWarming: 'off', compaction: { enabled: false }, retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } }),
-    sessionManager: SessionManager.inMemory(cwd),
+    sessionManager: sessionManager ?? SessionManager.inMemory(cwd),
     tools: allowedTools,
     customTools: definitions,
   });

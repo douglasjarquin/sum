@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -7,6 +7,11 @@ import { createAssistantMessageEventStream, type AssistantMessage } from '@earen
 import type { AgentEvent } from '@earendil-works/pi-agent-core';
 import { createPolicySession } from './policy.ts';
 import { attachEvents } from './events.ts';
+
+function testJWT(accountId: string, nonce = ''): string {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${encode({ alg: 'none', typ: 'JWT' })}.${encode({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId }, nonce })}.signature`;
+}
 
 test('approved engine boundary exposes only approved app tools and ignores project resources', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sum-pi-'));
@@ -92,8 +97,8 @@ test('execution binding verification fails closed on replaced, missing, and unre
   const root = await mkdtemp(join(tmpdir(), 'sum-pi-binding-'));
   try {
     const authPath = join(root, 'auth.json');
-    const writeAuth = (accountId: string) => writeFile(authPath, JSON.stringify({
-      'openai-codex': { type: 'oauth', access: `${accountId}-access`, refresh: `${accountId}-refresh`, expires: 1734500000000, accountId },
+    const writeAuth = (accountId: string, nonce = '') => writeFile(authPath, JSON.stringify({
+      'openai-codex': { type: 'oauth', access: testJWT(accountId, nonce), refresh: `${accountId}-refresh`, expires: 1734500000000, accountId },
     }), { mode: 0o600 });
     const binding = { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: credentialBindingSHA256('acct-alpha') };
 
@@ -102,7 +107,7 @@ test('execution binding verification fails closed on replaced, missing, and unre
 
     // Token refresh rotates volatile material in place while the account claim stays constant.
     await writeFile(authPath, JSON.stringify({
-      'openai-codex': { type: 'oauth', access: 'rotated-access', refresh: 'rotated-refresh', expires: 1799999999999, accountId: 'acct-alpha' },
+      'openai-codex': { type: 'oauth', access: testJWT('acct-alpha', 'rotated'), refresh: 'rotated-refresh', expires: 1799999999999, accountId: 'acct-alpha' },
     }), { mode: 0o600 });
     assert.equal(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'token refresh must survive the binding');
 
@@ -142,4 +147,219 @@ test('execution binding shape validation is exact', async () => {
   ]) {
     assert.equal(validExecutionBindingShape(bad), false, `shape accepted: ${JSON.stringify(bad)}`);
   }
+});
+
+test('credential validation uses the access JWT account and rejects mixed or incomplete OAuth shapes', async () => {
+  const { executionBindingError, credentialBindingSHA256 } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-shape-'));
+  try {
+    const authPath = join(root, 'auth.json');
+    const binding = { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: credentialBindingSHA256('acct-alpha') };
+    const writeEntry = async (entry: Record<string, unknown>) => writeFile(authPath, JSON.stringify({ 'openai-codex': entry }), { mode: 0o600 });
+    const valid = () => ({ type: 'oauth', access: testJWT('acct-alpha'), refresh: 'refresh', expires: 1734500000000, accountId: 'acct-alpha' });
+
+    // The exact R3 mixed-identity probe: stored account A, access token account B.
+    await writeEntry({ ...valid(), access: testJWT('acct-bravo') });
+    assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'stored account must never override the access JWT account');
+
+    for (const mutate of [
+      (entry: Record<string, unknown>) => { delete entry.access; },
+      (entry: Record<string, unknown>) => { entry.access = 'not-a-jwt'; },
+      (entry: Record<string, unknown>) => { delete entry.refresh; },
+      (entry: Record<string, unknown>) => { entry.refresh = ''; },
+      (entry: Record<string, unknown>) => { delete entry.expires; },
+      (entry: Record<string, unknown>) => { entry.expires = '1734500000000'; },
+      (entry: Record<string, unknown>) => { entry.expires = Number.POSITIVE_INFINITY; },
+    ]) {
+      const entry = valid();
+      mutate(entry);
+      await writeEntry(entry);
+      assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, `invalid OAuth shape accepted: ${JSON.stringify(entry)}`);
+    }
+
+    // accountId itself is optional corroboration. The JWT claim is canonical.
+    const jwtOnly = valid() as Record<string, unknown>;
+    delete jwtOnly.accountId;
+    await writeEntry(jwtOnly);
+    assert.equal(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'a valid access-JWT account without stored corroboration must resolve');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('credential file validation refuses symlink, permissive, and oversized auth files', async () => {
+  const { executionBindingError, credentialBindingSHA256 } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-file-'));
+  try {
+    const binding = { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: credentialBindingSHA256('acct-alpha') };
+    const body = JSON.stringify({ 'openai-codex': { type: 'oauth', access: testJWT('acct-alpha'), refresh: 'refresh', expires: 1734500000000, accountId: 'acct-alpha' } });
+    const authPath = join(root, 'auth.json');
+
+    await writeFile(authPath, body, { mode: 0o600 });
+    assert.equal(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'private regular auth.json must resolve');
+    await chmod(authPath, 0o644);
+    assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'group/world-readable auth.json must refuse');
+
+    await rm(authPath);
+    await writeFile(authPath, ' '.repeat(256 * 1024 + 1), { mode: 0o600 });
+    assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'oversized auth.json must refuse');
+
+    await rm(authPath);
+    const target = join(root, 'target.json');
+    await writeFile(target, body, { mode: 0o600 });
+    await symlink(target, authPath);
+    assert.notEqual(executionBindingError(root, binding, 'gpt-6.1-terra'), null, 'symlinked auth.json must refuse');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function codexSSE(text: string): string {
+  const item = { type: 'message', id: 'msg-test', phase: 'final_answer', content: [{ type: 'output_text', text }] };
+  const response = {
+    id: 'resp-test', status: 'completed', output: [item],
+    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } },
+  };
+  return `data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item })}\n\ndata: ${JSON.stringify({ type: 'response.completed', response })}\n\n`;
+}
+
+function installFakeCodexTransport(refreshAccount?: string) {
+  const globals = globalThis as Record<string, unknown>;
+  const originalFetch = globals.fetch;
+  const originalWebSocket = globals.WebSocket;
+  const inferenceRequests: { url: string; authorization: string | null; account: string | null }[] = [];
+  let refreshRequests = 0;
+  globals.WebSocket = class {
+    constructor() { throw new Error('WebSocket disabled for deterministic SSE fake transport'); }
+  };
+  globals.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === 'https://auth.openai.com/oauth/token') {
+      refreshRequests += 1;
+      if (!refreshAccount) throw new Error('unexpected OAuth refresh');
+      return new Response(JSON.stringify({ access_token: testJWT(refreshAccount, 'refreshed'), refresh_token: 'rotated-refresh', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const headers = new Headers(init?.headers);
+    inferenceRequests.push({ url, authorization: headers.get('authorization'), account: headers.get('chatgpt-account-id') });
+    return new Response(codexSSE('pinned'), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  return {
+    inferenceRequests,
+    refreshRequests: () => refreshRequests,
+    restore() {
+      if (originalFetch === undefined) delete globals.fetch;
+      else globals.fetch = originalFetch;
+      if (originalWebSocket === undefined) delete globals.WebSocket;
+      else globals.WebSocket = originalWebSocket;
+    },
+  };
+}
+
+async function validatedAlphaBinding(profile: string, expires: number) {
+  const { credentialBindingSHA256, validateExecutionBinding } = await import('./policy.ts');
+  const access = testJWT('acct-alpha');
+  await writeFile(join(profile, 'auth.json'), JSON.stringify({
+    'openai-codex': { type: 'oauth', access, refresh: 'initial-refresh', expires, accountId: 'acct-alpha' },
+  }), { mode: 0o600 });
+  const binding = { provider: 'openai-codex', account: 'opaque:test-account', model: 'gpt-6.1-terra', credential_sha256: credentialBindingSHA256('acct-alpha') };
+  const validated = validateExecutionBinding(profile, binding, 'gpt-6.1-terra');
+  assert.equal(validated.error, null);
+  assert.ok(validated.credential);
+  return { binding, credential: validated.credential };
+}
+
+test('bound runtime uses only the validated pinned credential after auth.json replacement', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-pinned-'));
+  const transport = installFakeCodexTransport();
+  const originalKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'sk-ambient-must-not-be-used';
+  let session;
+  try {
+    const { binding, credential } = await validatedAlphaBinding(root, Date.now() + 60 * 60 * 1000);
+    // Replace the file after validation but before runtime construction. A
+    // file-backed or rereading runtime would resolve account B; the pinned
+    // runtime must still present the validated account-A access token.
+    await writeFile(join(root, 'auth.json'), JSON.stringify({
+      'openai-codex': { type: 'oauth', access: testJWT('acct-bravo'), refresh: 'replacement-refresh', expires: Date.now() + 60 * 60 * 1000, accountId: 'acct-bravo' },
+    }), { mode: 0o600 });
+    session = await createPolicySession({
+      profile: root, cwd: root, modelId: 'gpt-6.1-terra', invoke: async () => { throw new Error('no tool call expected'); },
+      boundCredential: { provider: binding.provider, credential, credentialSHA256: binding.credential_sha256 },
+    });
+    // Deletion after construction must be equally irrelevant: the validated
+    // in-memory snapshot is the runtime's only credential source.
+    await rm(join(root, 'auth.json'), { force: true });
+    await session.agent.prompt('Say pinned');
+    assert.equal(transport.inferenceRequests.length, 1, 'fake inference transport was not reached exactly once');
+    assert.equal(transport.inferenceRequests[0].authorization, `Bearer ${credential.access}`);
+    assert.equal(transport.inferenceRequests[0].account, 'acct-alpha');
+    assert.notEqual(transport.inferenceRequests[0].authorization, 'Bearer sk-ambient-must-not-be-used');
+  } finally {
+    session?.dispose();
+    if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = originalKey;
+    transport.restore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('bound runtime revalidates OAuth refresh and refuses a different account before inference', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-refresh-b-'));
+  const transport = installFakeCodexTransport('acct-bravo');
+  let session;
+  try {
+    const { binding, credential } = await validatedAlphaBinding(root, Date.now());
+    session = await createPolicySession({
+      profile: root, cwd: root, modelId: 'gpt-6.1-terra', invoke: async () => { throw new Error('no tool call expected'); },
+      boundCredential: { provider: binding.provider, credential, credentialSHA256: binding.credential_sha256 },
+    });
+    await session.agent.prompt('Say pinned');
+    assert.equal(transport.refreshRequests(), 1, 'expired credential did not exercise the OAuth refresh path');
+    assert.equal(transport.inferenceRequests.length, 0, 'inference proceeded after refresh returned another account');
+  } finally {
+    session?.dispose();
+    transport.restore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('bound runtime accepts a same-account OAuth refresh and uses the rotated token', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-refresh-a-'));
+  const transport = installFakeCodexTransport('acct-alpha');
+  let session;
+  try {
+    const { binding, credential } = await validatedAlphaBinding(root, Date.now());
+    session = await createPolicySession({
+      profile: root, cwd: root, modelId: 'gpt-6.1-terra', invoke: async () => { throw new Error('no tool call expected'); },
+      boundCredential: { provider: binding.provider, credential, credentialSHA256: binding.credential_sha256 },
+    });
+    await session.agent.prompt('Say pinned');
+    assert.equal(transport.refreshRequests(), 1, 'expired credential did not exercise the OAuth refresh path');
+    assert.equal(transport.inferenceRequests.length, 1, 'same-account refresh did not reach inference');
+    assert.equal(transport.inferenceRequests[0].authorization, `Bearer ${testJWT('acct-alpha', 'refreshed')}`);
+    assert.equal(transport.inferenceRequests[0].account, 'acct-alpha');
+  } finally {
+    session?.dispose();
+    transport.restore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('bound credential store rejects deletion, foreign providers, and non-committed cross-account writes', async () => {
+  const { BoundOAuthCredentialStore, credentialBindingSHA256 } = await import('./policy.ts');
+  const credential = { type: 'oauth' as const, access: testJWT('acct-alpha'), refresh: 'refresh', expires: Date.now() + 60 * 60 * 1000, accountId: 'acct-alpha' };
+  const store = new BoundOAuthCredentialStore('openai-codex', credential, credentialBindingSHA256('acct-alpha'));
+  assert.equal(await store.read('other-provider'), undefined);
+  await assert.rejects(store.delete('openai-codex'), /cannot delete/);
+  let foreignThrew = false;
+  try {
+    store.modify('other-provider', async () => undefined);
+  } catch {
+    foreignThrew = true;
+  }
+  assert.equal(foreignThrew, true, 'foreign-provider modification was not rejected');
+  const unchanged = await store.modify('openai-codex', async () => undefined);
+  assert.deepEqual(unchanged, credential);
+  await assert.rejects(store.modify('openai-codex', async () => ({ ...credential, access: testJWT('acct-bravo'), accountId: 'acct-bravo' })), /left the admitted execution account/);
+  assert.deepEqual(await store.read('openai-codex'), credential, 'cross-account write was committed');
 });

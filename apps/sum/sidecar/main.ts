@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
-import { createPolicySession, executionBindingError, validExecutionBindingShape, type Invoke } from './policy.ts';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { allowedTools, createPolicySession, validateExecutionBinding, validExecutionBindingShape, type Invoke, type VerifiedOAuthCredential } from './policy.ts';
 import { restoreHistory } from './history.ts';
 import { outcome } from './outcome.ts';
 import { attachEvents, isToolResult } from './events.ts';
@@ -18,6 +19,7 @@ const pending = new Map<string, (text: string) => void>();
 const canceledCalls = new Set<string>();
 const invoked = new Set<string>();
 let active = false;
+let starting = false;
 let completed = false;
 let cancelPending = false;
 const invoke: Invoke = (name, callId, params, signal) => new Promise((resolve, reject) => {
@@ -30,8 +32,34 @@ const invoke: Invoke = (name, callId, params, signal) => new Promise((resolve, r
   send({ type: 'tool_call', name, callId, params: params ?? null });
 });
 
-const session = await createPolicySession({ profile, cwd, modelId, invoke });
-attachEvents(session, send, invoke, invoked);
+type PolicySession = Awaited<ReturnType<typeof createPolicySession>>;
+type BoundCredential = { provider: string; credential: VerifiedOAuthCredential; credentialSHA256: string };
+const sessionManager = SessionManager.inMemory(cwd);
+let session: PolicySession | undefined;
+let sessionPromise: Promise<PolicySession> | undefined;
+let sessionBindingKey: string | null | undefined;
+
+function bindingKey(boundCredential?: BoundCredential): string | null {
+  return boundCredential ? `${boundCredential.provider}\0${boundCredential.credentialSHA256}` : null;
+}
+
+async function ensureSession(boundCredential?: BoundCredential): Promise<PolicySession> {
+  const requestedBinding = bindingKey(boundCredential);
+  if (sessionBindingKey !== undefined && sessionBindingKey !== requestedBinding) throw new Error('execution binding cannot change after runtime initialization');
+  if (session) return session;
+  if (!sessionPromise) {
+    sessionBindingKey = requestedBinding;
+    // This is the first ModelRuntime construction in the process. For an
+    // admitted synthesis turn the caller has already validated auth.json and
+    // passes only the resulting in-memory snapshot here; no file-backed auth
+    // storage is created on the bound path.
+    sessionPromise = createPolicySession({ profile: profile!, cwd: cwd!, modelId, invoke, sessionManager, boundCredential });
+  }
+  const created = await sessionPromise;
+  session = created;
+  return created;
+}
+
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', (line) => {
   if (line.length > 1024 * 1024) { send({ type: 'error', message: 'request too large' }); return; }
@@ -47,39 +75,70 @@ lines.on('line', (line) => {
     return;
   }
   if (request?.type === 'cancel') {
-    if (active) void session.agent.abort();
+    if (active) void session?.agent.abort();
     else if (!completed) cancelPending = true;
     return;
   }
-  if (request?.type !== 'start' || active || completed || typeof request.text !== 'string' || request.text.length === 0 || request.text.length > 65536) {
+  if (request?.type !== 'start' || active || starting || completed || typeof request.text !== 'string' || request.text.length === 0 || request.text.length > 65536) {
     send({ type: 'error', message: 'invalid start request' });
     return;
   }
+  let boundCredential: BoundCredential | undefined;
   if (request.execution !== undefined) {
     // An admitted synthesis turn must prove the exact credential it was bound
-    // to before any inference. The digest comparison is synchronous and
-    // fail-closed: a missing, unreadable, unresolved, or replaced credential
-    // never reaches the model, and no second turn can interleave with the check.
-    if (!validExecutionBindingShape(request.execution) || executionBindingError(profile, request.execution, modelId) !== null) {
+    // to before any inference and before ModelRuntime initialization. The
+    // digest comparison is synchronous and fail-closed: a missing, unreadable,
+    // unresolved, or replaced credential never reaches the model, and no
+    // second turn can interleave with the check.
+    if (!validExecutionBindingShape(request.execution)) {
       send({ type: 'refused' });
       completed = true;
       return;
     }
+    const validated = validateExecutionBinding(profile, request.execution, modelId);
+    if (validated.error !== null || validated.credential === null) {
+      send({ type: 'refused' });
+      completed = true;
+      return;
+    }
+    boundCredential = { provider: request.execution.provider, credential: validated.credential, credentialSHA256: request.execution.credential_sha256 };
   }
-  startTurn(request.text, request.history);
+  starting = true;
+  void startTurn(request.text, request.history, boundCredential);
 });
 
-function startTurn(text: string, history: unknown) {
-  try { restoreHistory(session, history); } catch { send({ type: 'error', message: 'invalid thread history' }); return; }
-  if (cancelPending) { completed = true; send({ type: 'finished', status: 'canceled' }); return; }
+async function startTurn(text: string, history: unknown, boundCredential?: BoundCredential) {
+  let created: PolicySession;
+  try {
+    created = await ensureSession(boundCredential);
+  } catch {
+    starting = false;
+    completed = true;
+    if (boundCredential) send({ type: 'refused' });
+    else send({ type: 'finished', status: 'uncertain' });
+    return;
+  }
+  attachEvents(created, send, invoke, invoked);
+  try { restoreHistory(created, history); } catch { starting = false; send({ type: 'error', message: 'invalid thread history' }); return; }
+  if (cancelPending) { starting = false; completed = true; send({ type: 'finished', status: 'canceled' }); return; }
+  starting = false;
   active = true;
-  const priorCount = session.agent.state.messages.length;
-  void session.agent.prompt(text).then(() => {
-    send({ type: 'finished', status: outcome(session.agent.state.messages, priorCount) });
+  const priorCount = created.agent.state.messages.length;
+  void created.agent.prompt(text).then(() => {
+    send({ type: 'finished', status: outcome(created.agent.state.messages, priorCount) });
   }, () => send({ type: 'finished', status: 'uncertain' })).finally(() => {
     active = false;
     completed = true;
   });
 }
-lines.on('close', () => { session.agent.abort(); void session.agent.waitForIdle().finally(() => session.dispose()); });
-send({ type: 'ready', tools: session.getActiveToolNames(), sessionId: session.sessionManager.getSessionId() });
+
+function disposeSession(created: PolicySession) {
+  created.agent.abort();
+  void created.agent.waitForIdle().finally(() => created.dispose());
+}
+
+lines.on('close', () => {
+  if (session) disposeSession(session);
+  else if (sessionPromise) void sessionPromise.then(disposeSession, () => {});
+});
+send({ type: 'ready', tools: allowedTools, sessionId: sessionManager.getSessionId() });
