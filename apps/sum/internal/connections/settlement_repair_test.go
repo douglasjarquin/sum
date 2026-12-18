@@ -1184,6 +1184,83 @@ func TestSettlementProofOrphanedByJournalFailureIsDeleted(t *testing.T) {
 	}
 }
 
+func TestSettlementProofEmptyReceiptRefBlocksReconciliationBeforeReadback(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	var poisonRead atomic.Bool
+	var reconciledAction atomic.Value
+	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if poisonRead.Load() && tool == mcpToolNotionReadPage {
+			token := strict.Token()
+			actionCallID, _ := reconciledAction.Load().(string)
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "parent_id": token, "content": "body <!-- sum-action:" + actionCallID + " -->"}}
+		}
+		return strict.Hook(tool, arguments)
+	}
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.append_brief"}, hook)
+	question := raiseWriteQuestion(t, fixture, "settle-empty-proof-ref")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "empty-proof-ref-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("settlement before empty-reference reconciliation probe: %+v %v", settled, err)
+	}
+	token := strict.Token()
+	var dropWrite atomic.Bool
+	dropWrite.Store(true)
+	fake.DropResponse = func(tool string) bool {
+		return tool == mcpToolNotionAppendBrief && dropWrite.CompareAndSwap(true, false)
+	}
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"needs-approval"}`), IdempotencyKey: "settle-empty-proof-ref", TaskID: 7, RunID: 8, StepID: 1, SettlementQuestionID: question.QuestionID})
+	if err == nil || result.Intent == nil || result.Intent.State != "uncertain" {
+		t.Fatalf("lost proofed write did not become uncertain: %+v %v", result, err)
+	}
+	reconciledAction.Store(result.Intent.ActionCallID)
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", fixture.storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE provider_questions SET settlement_receipt_ref='' WHERE question_id=?`, question.QuestionID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	poisonRead.Store(true)
+	readsBefore := fake.ToolCalls(mcpToolNotionReadPage)
+	blocked, blockedErr := fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID)
+	if blockedErr == nil {
+		t.Fatalf("reconciliation proceeded with a confirmed proof whose receipt reference was empty: %+v", blocked)
+	}
+	if strings.Contains(blockedErr.Error(), token) {
+		t.Fatalf("empty-reference reconciliation error leaked proof material: %v", blockedErr)
+	}
+	if blocked.State != "uncertain" || blocked.ReceiptJSON != "" {
+		t.Fatalf("empty-reference reconciliation did not stay uncertain without a receipt: %+v", blocked)
+	}
+	if got := fake.ToolCalls(mcpToolNotionReadPage); got != readsBefore {
+		t.Fatalf("empty proof reference still allowed a reconciliation readback: before=%d after=%d", readsBefore, got)
+	}
+	stored, inspectErr := fixture.store.InspectActionIntent(t.Context(), result.Intent.ActionCallID)
+	if inspectErr != nil {
+		t.Fatal(inspectErr)
+	}
+	if stored.State != "uncertain" || stored.ReceiptJSON != "" || strings.Contains(stored.ErrorText, token) {
+		t.Fatalf("empty-reference reconciliation persisted unsafe details: %+v", stored)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, readErr := os.ReadFile(fixture.storePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("raw SQLite bytes contain the proof after the empty-reference reconciliation probe")
+	}
+}
+
 func TestSettlementProofIsRedactedFromReconciliationReceipt(t *testing.T) {
 	strict := mcptest.NewStrictProvider()
 	var poisonRead atomic.Bool

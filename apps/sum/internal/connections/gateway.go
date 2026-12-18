@@ -374,7 +374,7 @@ func (g *Gateway) CredentialReady(ctx context.Context, connectionID string) (boo
 // readback is attempted; a missing, substituted, or wrong-role record fails
 // closed instead of letting raw provider evidence reach ReceiptJSON.
 func (g *Gateway) activeSettlementProofSecrets(ctx context.Context, connectionID, accountEpoch string) ([]string, error) {
-	rows, err := g.store.ListSettlementProofRefs(ctx, connectionID, accountEpoch)
+	rows, err := g.store.ListSettlementProofValidationRefs(ctx, connectionID, accountEpoch)
 	if err != nil {
 		return nil, err
 	}

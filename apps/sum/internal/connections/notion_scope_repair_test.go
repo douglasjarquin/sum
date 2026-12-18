@@ -2,6 +2,7 @@ package connections
 
 import (
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -212,6 +213,86 @@ func TestNotionParentAndDatabaseGrantScopeEnforcement(t *testing.T) {
 			t.Fatalf("unverified parent write dispatched %d times", got)
 		}
 	})
+}
+
+func TestNotionReconciliationReceiptUsesOnlyVerifiedRequestedScope(t *testing.T) {
+	cases := []struct {
+		name           string
+		scope          store.TargetScope
+		providerLabels map[string]any
+		forbidden      []string
+	}{
+		{
+			name:           "workspace requested parent unrequested",
+			scope:          store.TargetScope{PageID: "page-1", WorkspaceID: "ws-1"},
+			providerLabels: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "parent_id": "unverified-parent"},
+			forbidden:      []string{"unverified-parent"},
+		},
+		{
+			name:           "parent requested workspace unrequested",
+			scope:          store.TargetScope{PageID: "page-1", ParentID: "parent-1"},
+			providerLabels: map[string]any{"page_id": "page-1", "parent_id": "parent-1", "workspace_id": "unverified-workspace"},
+			forbidden:      []string{"unverified-workspace"},
+		},
+		{
+			name:           "neither parent nor workspace requested",
+			scope:          store.TargetScope{PageID: "page-1"},
+			providerLabels: map[string]any{"page_id": "page-1", "parent_id": "unverified-parent", "workspace_id": "unverified-workspace"},
+			forbidden:      []string{"unverified-parent", "unverified-workspace"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const actionCallID = "ac_receipt_scope"
+			fake := mcptest.NewNotion()
+			defer fake.Close()
+			fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+				if tool != mcpToolNotionReadPage {
+					return mcptest.ToolOutcome{}
+				}
+				structured := map[string]any{"content": "body sum-action:" + actionCallID}
+				for key, value := range tc.providerLabels {
+					structured[key] = value
+				}
+				return mcptest.ToolOutcome{Structured: structured}
+			}
+			adapter := newNotionMCPAdapter(fake.HTTPClient())
+			intent := store.ActionIntent{ActionCallID: actionCallID, ActionID: "notion.append_brief", TargetScope: tc.scope}
+			reconciliation, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
+			if err != nil {
+				t.Fatalf("requested-scope reconciliation: %v", err)
+			}
+			if reconciliation.State != ReconcileConfirmed {
+				t.Fatalf("requested-scope reconciliation state %+v", reconciliation)
+			}
+			var receipt map[string]string
+			if err = json.Unmarshal(reconciliation.Receipt, &receipt); err != nil {
+				t.Fatalf("reconciliation receipt did not decode: %s %v", reconciliation.Receipt.String(), err)
+			}
+			if receipt["page_id"] != tc.scope.PageID {
+				t.Fatalf("receipt page scope %+v", receipt)
+			}
+			if tc.scope.WorkspaceID == "" {
+				if _, present := receipt["workspace_id"]; present {
+					t.Fatalf("receipt copied an unrequested workspace label: %+v", receipt)
+				}
+			} else if receipt["workspace_id"] != tc.scope.WorkspaceID {
+				t.Fatalf("receipt omitted the requested verified workspace label: %+v", receipt)
+			}
+			if tc.scope.ParentID == "" {
+				if _, present := receipt["parent_id"]; present {
+					t.Fatalf("receipt copied an unrequested parent label: %+v", receipt)
+				}
+			} else if receipt["parent_id"] != tc.scope.ParentID {
+				t.Fatalf("receipt omitted the requested verified parent label: %+v", receipt)
+			}
+			for _, forbidden := range tc.forbidden {
+				if strings.Contains(reconciliation.Receipt.String(), forbidden) {
+					t.Fatalf("receipt copied unrequested provider label %q: %s", forbidden, reconciliation.Receipt.String())
+				}
+			}
+		})
+	}
 }
 
 func TestNotionReconciliationVerifiesParentScopeBeforeMarkerEvidence(t *testing.T) {

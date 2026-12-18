@@ -295,22 +295,22 @@ func hasExactActionMarker(content, actionCallID string) bool {
 }
 
 // exactMarkerReconciliationReceipt is an allowlisted public evidence record.
-// It carries the host-generated marker and verified destination labels needed to
-// understand the reconciliation decision, never the provider's raw readback body.
-func exactMarkerReconciliationReceipt(result jsontext.Value, actionCallID string, secrets ...string) jsontext.Value {
-	pageID, workspaceID, parentID, _ := mcpResultScope(result)
+// It carries the host-generated marker and the verified destination labels the
+// request itself constrained. Unrequested provider labels and the provider's
+// raw readback body never cross into durable action receipts.
+func exactMarkerReconciliationReceipt(scope store.TargetScope, actionCallID string, secrets ...string) jsontext.Value {
 	fields := map[string]string{
 		"evidence":      "exact_action_marker",
 		"action_marker": "sum-action:" + actionCallID,
 	}
-	if pageID != "" {
-		fields["page_id"] = pageID
+	if scope.PageID != "" {
+		fields["page_id"] = scope.PageID
 	}
-	if workspaceID != "" {
-		fields["workspace_id"] = workspaceID
+	if scope.WorkspaceID != "" {
+		fields["workspace_id"] = scope.WorkspaceID
 	}
-	if parentID != "" {
-		fields["parent_id"] = parentID
+	if scope.ParentID != "" {
+		fields["parent_id"] = scope.ParentID
 	}
 	body, err := json.Marshal(fields)
 	if err != nil {
@@ -345,7 +345,7 @@ func (a *notionMCPAdapter) Reconcile(ctx context.Context, connection store.Conne
 		return ReconciliationResult{State: ReconcileUncertain, Reason: "provider readback carried no authoritative page content"}, nil
 	}
 	if hasExactActionMarker(content, intent.ActionCallID) {
-		return ReconciliationResult{Receipt: exactMarkerReconciliationReceipt(result, intent.ActionCallID, redactionSecrets(credential, extraSecrets)...), State: ReconcileConfirmed}, nil
+		return ReconciliationResult{Receipt: exactMarkerReconciliationReceipt(intent.TargetScope, intent.ActionCallID, redactionSecrets(credential, extraSecrets)...), State: ReconcileConfirmed}, nil
 	}
 	return ReconciliationResult{State: ReconcileFailed, Reason: "provider readback verified page content without the exact action marker"}, nil
 }

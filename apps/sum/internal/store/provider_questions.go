@@ -715,7 +715,26 @@ func (s *Store) ListSettlementProofRefs(ctx context.Context, connectionID, accou
 	if connectionID == "" {
 		return nil, errors.New("settlement proof cleanup requires a connection")
 	}
+	return s.listSettlementProofRefs(ctx, connectionID, accountEpoch, false)
+}
+
+// ListSettlementProofValidationRefs returns every exact settlement identity
+// tuple that must be validated before provider evidence can be trusted. Unlike
+// custody cleanup, this includes terminally confirmed remote settlements whose
+// receipt reference is missing: that corrupt journal state is a fail-closed
+// validation error, not proof that no private proof exists.
+func (s *Store) ListSettlementProofValidationRefs(ctx context.Context, connectionID, accountEpoch string) ([]SettlementProofRefRow, error) {
+	if connectionID == "" {
+		return nil, errors.New("settlement proof validation requires a connection")
+	}
+	return s.listSettlementProofRefs(ctx, connectionID, accountEpoch, true)
+}
+
+func (s *Store) listSettlementProofRefs(ctx context.Context, connectionID, accountEpoch string, includeEmptyConfirmed bool) ([]SettlementProofRefRow, error) {
 	query := `SELECT connection_id,account_epoch,question_id,provider_request_id,provider_request_version,settlement_remote_key,settlement_receipt_ref FROM provider_questions WHERE connection_id=? AND settlement_receipt_ref!=''`
+	if includeEmptyConfirmed {
+		query = `SELECT connection_id,account_epoch,question_id,provider_request_id,provider_request_version,settlement_remote_key,settlement_receipt_ref FROM provider_questions WHERE connection_id=? AND (settlement_receipt_ref!='' OR (state IN ('allowed','declined') AND settlement_remote_key!=''))`
+	}
 	args := []any{connectionID}
 	if accountEpoch != "" {
 		query += ` AND account_epoch=?`
