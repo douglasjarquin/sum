@@ -20,6 +20,30 @@ type Attempt struct {
 	BackendRef string
 	Message    string
 	History    []Message
+	Execution  ExecutionIdentity
+}
+
+// ExecutionIdentity is the non-secret execution context admitted for one
+// inference attempt. Account is the redacted stable account evidence emitted
+// by the routing authority, never a credential.
+type ExecutionIdentity struct {
+	Provider string
+	Account  string
+	Model    string
+	Route    string
+	Template string
+}
+
+func (identity ExecutionIdentity) Complete() bool {
+	return identity.Provider != "" && identity.Account != "" && identity.Model != "" && identity.Route != "" && identity.Template != ""
+}
+
+// IdentityBackend declares the one execution identity a backend is allowed to
+// use for policy-admitted inference. Implementations must return the same
+// non-secret identity for the lifetime of the backend value.
+type IdentityBackend interface {
+	Backend
+	BackendExecutionIdentity() ExecutionIdentity
 }
 type Event struct {
 	Kind       string

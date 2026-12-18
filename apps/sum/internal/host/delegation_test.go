@@ -103,9 +103,45 @@ func (f *delegationRouteFake) Invoke(_ context.Context, _, _ string, _ time.Dura
 	}
 }
 
+// delegationMultiLauncher extends the scripted launcher strictness to the exact
+// task and ordinal named by each launch instead of assuming task 1, so tests
+// can drive workers on multiple tasks in sequence.
+type delegationMultiLauncher struct {
+	*scriptedLauncher
+}
+
+func (m *delegationMultiLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
+	m.scriptedLauncher.args = append([]string(nil), args...)
+	reader, err := store.Open(filepath.Join(m.dir, "state.sqlite"))
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	defer reader.Close()
+	_, taskID, ordinal := launchTestIdentity(args)
+	task, err := reader.InspectTask(ctx, "work", taskID, 1)
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	matched := false
+	for _, intent := range task.Intents {
+		if intent.Ordinal == ordinal && intent.State == "dispatching" {
+			matched = true
+		}
+	}
+	if !matched {
+		m.t.Fatalf("HC was called before the intent commit for task %d ordinal %d: %+v", taskID, ordinal, task.Intents)
+	}
+	return store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: cwdFromArgs(args)}, nil
+}
+
 func TestThreadDelegationLaunchesWorkerAndAcceptsAttemptBoundReports(t *testing.T) {
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
+	// Knowledge provenance is only handed off when knowledge exists: seed a
+	// space memory so the delegation launch carries its immutable reference.
+	if _, err := h.store.EditMemory(context.Background(), "work", "memory-delegation", "notes", "delegated knowledge", "space", "", 0, "tester", "test", 1000); err != nil {
+		t.Fatal(err)
+	}
 	checkout := t.TempDir()
 	coordination := t.TempDir()
 	policy := filepath.Join(t.TempDir(), "policy.json")
@@ -286,9 +322,8 @@ func TestThreadDelegationLaunchesWorkerAndAcceptsAttemptBoundReports(t *testing.
 }
 
 func TestDelegationIdentityIgnoresRoutingOnlyRetryChanges(t *testing.T) {
-	base := delegateTaskToolInput{TaskID: 7, Title: "Delegate", Prompt: "do the work", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy-a.json", Coordination: "/tmp/admission-a", Preference: "use-before-reset", Repo: "owner/repo", Operation: "implement", Require: []string{"capability-a"}}
+	base := delegateTaskToolInput{Title: "Delegate", Prompt: "do the work", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy-a.json", Coordination: "/tmp/admission-a", Preference: "use-before-reset", Repo: "owner/repo", Operation: "implement", Require: []string{"capability-a"}}
 	changed := base
-	changed.TaskID = 0
 	changed.PolicyPath = "/tmp/policy-b.json"
 	changed.Coordination = "/tmp/admission-b"
 	changed.Preference = "prefer-included"
@@ -299,5 +334,114 @@ func TestDelegationIdentityIgnoresRoutingOnlyRetryChanges(t *testing.T) {
 	changed.Prompt = "different instructions"
 	if delegationTaskRequestID(base) == delegationTaskRequestID(changed) {
 		t.Fatal("different instructions reused the delegation identity")
+	}
+}
+
+func TestDelegationIdentityScopesExplicitTargetsToTheirTask(t *testing.T) {
+	base := delegateTaskToolInput{TaskID: 7, Prompt: "do the work", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy-a.json"}
+	other := base
+	other.TaskID = 8
+	if delegationTaskRequestID(base) == delegationTaskRequestID(other) {
+		t.Fatal("distinct explicit target tasks collided on one delegation identity")
+	}
+	routingChanged := base
+	routingChanged.PolicyPath = "/tmp/policy-b.json"
+	routingChanged.Coordination = "/tmp/admission-b"
+	routingChanged.Preference = "prefer-included"
+	routingChanged.Require = []string{"capability-b"}
+	if delegationTaskRequestID(base) != delegationTaskRequestID(routingChanged) {
+		t.Fatal("routing-only retry changes manufactured a new explicit-target delegation identity")
+	}
+	untargeted := base
+	untargeted.TaskID = 0
+	if delegationTaskRequestID(base) == delegationTaskRequestID(untargeted) {
+		t.Fatal("an explicit target binding collided with the new-task delegation identity")
+	}
+}
+
+func TestDelegationRecoveryIgnoresUnrelatedManualLaunch(t *testing.T) {
+	input := delegateTaskToolInput{TaskID: 5, Prompt: "implement the bounded assignment", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy.json"}
+	key := delegationTaskRequestID(input)
+	h := &Host{}
+	manualOnly := store.WorkTask{ID: 5, Intents: []store.WorkIntent{{ID: 11, Ordinal: 1, State: "started", DelegationID: ""}}, Writer: &store.WorkWriter{IntentID: 11, Claimed: true}}
+	if outcome, found, err := h.delegationLaunchRecovery(manualOnly, key); err == nil || found || outcome != (delegateTaskToolOutcome{}) {
+		t.Fatalf("unrelated manual launch was adopted by delegation recovery: %+v found=%t err=%v", outcome, found, err)
+	}
+	finishedDelegationThenManual := store.WorkTask{ID: 5, Intents: []store.WorkIntent{
+		{ID: 11, Ordinal: 1, State: "started", Outcome: "finished", DelegationID: key},
+		{ID: 12, Ordinal: 2, State: "started", DelegationID: ""},
+	}, Writer: &store.WorkWriter{IntentID: 12, Claimed: true}}
+	outcome, found, err := h.delegationLaunchRecovery(finishedDelegationThenManual, key)
+	if err != nil || !found || outcome.State != "already_delegated" || outcome.WorkIntentID != 11 {
+		t.Fatalf("recovery did not rebind the finished delegation-bound intent across the unrelated manual launch: %+v found=%t err=%v", outcome, found, err)
+	}
+	activeDelegation := store.WorkTask{ID: 5, Intents: []store.WorkIntent{
+		{ID: 11, Ordinal: 1, State: "started", DelegationID: key},
+		{ID: 12, Ordinal: 2, State: "started", DelegationID: ""},
+	}, Writer: &store.WorkWriter{IntentID: 11, Claimed: true}}
+	outcome, found, err = h.delegationLaunchRecovery(activeDelegation, key)
+	if err != nil || !found || outcome.State != "already_delegated" || outcome.WorkIntentID != 11 {
+		t.Fatalf("recovery did not rebind the exact delegation-bound intent: %+v found=%t err=%v", outcome, found, err)
+	}
+}
+
+func TestDelegationExplicitTargetsWithIdenticalInputsDoNotCollide(t *testing.T) {
+	h, _, call, launcher := serveSelection(t)
+	defer h.Close()
+	checkout := t.TempDir()
+	coordination := t.TempDir()
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(policy, []byte(`{"templates":{"grok-4-7-high-worker":{}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	routes := &delegationRouteFake{}
+	h.SetRoutes(routes)
+	multi := &delegationMultiLauncher{scriptedLauncher: launcher}
+	h.SetLauncher(multi)
+	launcher.template = "grok-4-7-high-worker"
+	launcher.readback = []string{"grok"}
+	firstTask := startSelectionTask(t, call, "delegation-collision-first")
+	secondTask := startSelectionTask(t, call, "delegation-collision-second")
+	if firstTask == secondTask {
+		t.Fatal("test tasks are not distinct")
+	}
+	prompt := "identical instructions for both targets"
+	attempt := engine.Attempt{Space: "work"}
+	inputFor := func(taskID int64) delegateTaskToolInput {
+		return delegateTaskToolInput{TaskID: taskID, Prompt: prompt, Role: "worker", Cwd: checkout, PolicyPath: policy, Coordination: coordination}
+	}
+	firstInput := inputFor(firstTask)
+	secondInput := inputFor(secondTask)
+	if delegationTaskRequestID(firstInput) == delegationTaskRequestID(secondInput) {
+		t.Fatal("distinct explicit targets still collide on one delegation identity")
+	}
+	firstOutcome, err := h.delegateTask(context.Background(), attempt, engine.Event{}, firstInput)
+	if err != nil || firstOutcome.State != "delegated" || firstOutcome.TaskID != firstTask {
+		t.Fatalf("first explicit delegation: %+v %v", firstOutcome, err)
+	}
+	launcher.finished = true
+	observed := call(protocol.Request{Version: protocol.Version, Command: "observe-worker", Space: "work", TaskID: firstTask})
+	if observed.Error != "" {
+		t.Fatalf("first worker exit observation: %+v", observed)
+	}
+	launcher.finished = false
+	secondOutcome, err := h.delegateTask(context.Background(), attempt, engine.Event{}, secondInput)
+	if err != nil || secondOutcome.State != "delegated" || secondOutcome.TaskID != secondTask {
+		t.Fatalf("second explicit delegation collided with the first: %+v %v", secondOutcome, err)
+	}
+	if firstOutcome.WorkIntentID == secondOutcome.WorkIntentID {
+		t.Fatalf("delegations aliased one worker intent: %+v %+v", firstOutcome, secondOutcome)
+	}
+	inspectedFirst := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: firstTask})
+	inspectedSecond := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: secondTask})
+	if len(inspectedFirst.Task.Intents) != 1 || len(inspectedSecond.Task.Intents) != 1 {
+		t.Fatalf("unexpected intent counts: first=%+v second=%+v", inspectedFirst.Task.Intents, inspectedSecond.Task.Intents)
+	}
+	if inspectedFirst.Task.Intents[0].DelegationID != delegationTaskRequestID(firstInput) || inspectedSecond.Task.Intents[0].DelegationID != delegationTaskRequestID(secondInput) {
+		t.Fatalf("worker intents are not bound to their exact delegation identities: first=%q second=%q", inspectedFirst.Task.Intents[0].DelegationID, inspectedSecond.Task.Intents[0].DelegationID)
+	}
+	replayed, err := h.delegateTask(context.Background(), attempt, engine.Event{}, firstInput)
+	if err != nil || replayed.State != "already_delegated" || replayed.WorkIntentID != firstOutcome.WorkIntentID {
+		t.Fatalf("exact delegation replay did not rebind the first worker: %+v %v", replayed, err)
 	}
 }

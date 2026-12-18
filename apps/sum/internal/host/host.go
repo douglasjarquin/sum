@@ -479,7 +479,7 @@ func (h *Host) serveClient(conn net.Conn) {
 					response.ServedSources = sources
 				}
 			case "retrieve-served-sources":
-				sources, err := h.store.RetrieveWorkerServedSources(context.Background(), req.Space, req.TaskID, req.WorkIntentID, h.currentTime().UnixMilli())
+				sources, err := h.store.RetrieveWorkerServedSources(context.Background(), req.Space, req.TaskID, req.WorkIntentID, req.HandoffRef, h.currentTime().UnixMilli())
 				if err != nil {
 					response.Error = err.Error()
 				} else {
@@ -506,7 +506,18 @@ func (h *Host) serveClient(conn net.Conn) {
 				var result store.Result
 				var err error
 				if req.ResultInput != nil {
-					result, err = h.store.AddRichResult(context.Background(), req.Space, req.RequestID, *req.ResultInput)
+					// The host boundary fails closed on unbound worker reports
+					// before the store does: an empty evidence class normalizes
+					// to worker_report, so both spellings are enforced here.
+					class := req.ResultInput.EvidenceClass
+					if class == "" {
+						class = "worker_report"
+					}
+					if class == "worker_report" && (req.ResultInput.TaskID <= 0 || req.ResultInput.WorkIntentID <= 0) {
+						err = errors.New("worker_report results require a positive task_id and work_intent_id; independent evidence must use an explicit non-worker evidence class")
+					} else {
+						result, err = h.store.AddRichResult(context.Background(), req.Space, req.RequestID, *req.ResultInput)
+					}
 				} else {
 					result, err = h.store.AddResult(context.Background(), req.Space, req.RequestID, req.Kind, req.Text, req.Origin, req.ArtifactHost, req.ArtifactPath)
 				}

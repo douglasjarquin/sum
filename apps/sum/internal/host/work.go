@@ -561,7 +561,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		h.scopeMu.Unlock()
 		return task, errors.New("launch refused: settle the uncertain reservation first")
 	}
-	spec := store.LaunchSpec{Profile: req.Profile, Harness: req.Harness, Argv: req.Argv, Parentage: req.Parentage, ParentAddress: req.ParentAddress, Cwd: cwd}
+	spec := store.LaunchSpec{Profile: req.Profile, Harness: req.Harness, Argv: req.Argv, Parentage: req.Parentage, ParentAddress: req.ParentAddress, Cwd: cwd, DelegationID: req.DelegationID}
 	namedScalar := ""
 	namedExpected := []string(nil)
 	if task.Selection != nil && task.Selection.Template != "" {
@@ -703,6 +703,17 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		h.scopeMu.Unlock()
 		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", knowledgeErr)
 	}
+	// The ephemeral handoff artifact is evidence of a handoff that may have
+	// crossed HC. Until the spawn resolves, assume it never crossed: every
+	// pre-spawn refusal and every definitive nonstart removes the file, while
+	// started, rejected, and ambiguous outcomes retain it as honest evidence.
+	// The immutable snapshot in SQLite is the authoritative record either way.
+	handoffCleanup := knowledgeHandoff.Path != ""
+	defer func() {
+		if handoffCleanup {
+			removeKnowledgeHandoffArtifact(knowledgeHandoff.Path)
+		}
+	}()
 	h.markInFlight(intent.ID, true)
 	h.scopeMu.Unlock()
 	task.Intents = append(task.Intents, intent)
@@ -765,6 +776,16 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		record, err = launcher.boundLaunch(launchCtx, spec, intent, task.ID)
 	} else {
 		record, err = h.useLauncher().Launch(launchCtx, args)
+	}
+	handoffCrossed := true
+	if err != nil && (errors.Is(err, exec.ErrNotFound) || errors.Is(err, hcclient.ErrNotSubmitted)) {
+		handoffCrossed = false
+	}
+	if err == nil && record.Kind == "nonstart" {
+		handoffCrossed = false
+	}
+	if handoffCrossed {
+		handoffCleanup = false
 	}
 	if err != nil {
 		kind := "ambiguous"

@@ -73,7 +73,7 @@ func validKind(kind string) bool {
 
 func validEvidenceClass(class string) bool {
 	switch class {
-	case "worker_report", "checked_evidence", "published_change":
+	case "worker_report", "operator_report", "checked_evidence", "published_change":
 		return true
 	default:
 		return false
@@ -308,6 +308,14 @@ func (s *Store) addRichResult(ctx context.Context, space, requestID string, inpu
 	if !errors.Is(err, sql.ErrNoRows) {
 		return result, err
 	}
+	// A worker_report claims a worker attempt produced it. That claim is only
+	// verifiable when the result binds to the positive task and worker intent
+	// that produced it; unbound submissions must explicitly choose a
+	// non-worker evidence class. The replay check above runs first so exact
+	// retries keep returning their original immutable outcome.
+	if input.EvidenceClass == "worker_report" && (input.TaskID <= 0 || input.WorkIntentID <= 0) {
+		return result, errors.New("worker_report results require a positive task_id and work_intent_id; independent evidence must use an explicit non-worker evidence class")
+	}
 	if err = validateResultLinks(ctx, tx, spaceID, input); err != nil {
 		return result, err
 	}
@@ -332,7 +340,7 @@ func (s *Store) AddRichResult(ctx context.Context, space, requestID string, inpu
 }
 
 func (s *Store) AddResult(ctx context.Context, space, requestID, kind, content, origin, artifactHost, artifactPath string) (Result, error) {
-	return s.addRichResult(ctx, space, requestID, ResultInput{Kind: kind, Content: content, Origin: origin, ArtifactHost: artifactHost, ArtifactPath: artifactPath}, true)
+	return s.addRichResult(ctx, space, requestID, ResultInput{Kind: kind, Content: content, Origin: origin, ArtifactHost: artifactHost, ArtifactPath: artifactPath, EvidenceClass: "operator_report"}, true)
 }
 
 func resultProjectionBytes(result Result) int {

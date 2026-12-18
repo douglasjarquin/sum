@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -49,6 +50,51 @@ func privateFile(path string) error {
 	}
 	return nil
 }
+
+type engineExecutionConfig struct {
+	Provider string `json:"provider"`
+	Account  string `json:"account"`
+	Route    string `json:"route"`
+	Template string `json:"template"`
+}
+
+func validExecutionToken(value string, max int) bool {
+	if len(value) == 0 || len(value) > max {
+		return false
+	}
+	for _, r := range value {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func engineExecutionIdentity(profile string) (engineExecutionConfig, error) {
+	identity := engineExecutionConfig{Provider: "openai-codex"}
+	path := filepath.Join(profile, "execution.json")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return identity, nil
+	}
+	if err := privateFile(path); err != nil {
+		return identity, err
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return identity, err
+	}
+	if len(body) > 4096 {
+		return identity, errors.New("engine execution identity is too large")
+	}
+	if err = json.Unmarshal(body, &identity); err != nil {
+		return identity, errors.New("engine execution identity is not valid JSON")
+	}
+	if identity.Provider != "openai-codex" || !validExecutionToken(identity.Account, 256) || !validExecutionToken(identity.Route, 128) || !validExecutionToken(identity.Template, 256) {
+		return identity, errors.New("engine execution identity is incomplete or invalid")
+	}
+	return identity, nil
+}
+
 func configureEngine(h *host.Host, base string) error {
 	profile := filepath.Join(base, "sum", "engine")
 	auth := filepath.Join(profile, "auth.json")
@@ -86,7 +132,11 @@ func configureEngine(h *host.Host, base string) error {
 	if _, err = os.Stat(script); err != nil {
 		return errors.New("optional engine sidecar is missing; rebuild the app")
 	}
-	return h.ConfigureBackend(&engine.Pi{Node: node, Script: script, Profile: profile, Model: model})
+	identity, err := engineExecutionIdentity(profile)
+	if err != nil {
+		return err
+	}
+	return h.ConfigureBackend(&engine.Pi{Node: node, Script: script, Profile: profile, Model: model, Provider: identity.Provider, Account: identity.Account, Route: identity.Route, Template: identity.Template})
 }
 func validModel(model string) bool {
 	if len(model) == 0 || len(model) > 128 {

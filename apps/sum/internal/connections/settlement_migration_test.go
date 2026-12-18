@@ -91,6 +91,7 @@ func newLegacySettlementMigrationFixture(t *testing.T) legacyMigrationFixture {
 	for _, column := range []string{"delivery_state", "delivered_at", "handoff_ref"} {
 		execMigrationFixtureSQL(t, db, fmt.Sprintf(`ALTER TABLE attempt_served_sources DROP COLUMN %s`, column))
 	}
+	execMigrationFixtureSQL(t, db, `ALTER TABLE work_intents DROP COLUMN delegation_id`)
 	execMigrationFixtureSQL(t, db, `PRAGMA user_version=9`)
 	if err = db.Close(); err != nil {
 		t.Fatal(err)

@@ -84,6 +84,8 @@ type Request struct {
 	Admission           string   `json:"admission,omitempty"`
 	Evidence            string   `json:"evidence,omitempty"`
 	UseID               string   `json:"use_id,omitempty"`
+	DelegationID        string   `json:"delegation_id,omitempty"`
+	HandoffRef          string   `json:"handoff_ref,omitempty"`
 	Qualified           []string `json:"qualified,omitempty"`
 	Operation           string   `json:"operation,omitempty"`
 	Require             []string `json:"require,omitempty"`

@@ -445,6 +445,11 @@ func foreignKeyOnColumn(ctx context.Context, db *sql.DB, table, column, referenc
 // later migrations. Ownership must prove them when the database claims the
 // corresponding user_version; a version label alone is never sufficient.
 var versionedSumColumnExpectations = map[int64]map[string][]sumColumnExpectation{
+	12: {
+		"work_intents": {
+			{name: "delegation_id", declaredType: "TEXT", notNull: true},
+		},
+	},
 	11: {
 		"attempt_served_sources": {
 			{name: "delivery_state", declaredType: "TEXT", notNull: true},

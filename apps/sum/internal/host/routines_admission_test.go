@@ -67,6 +67,47 @@ func qualifiedAdmissionRefusal(diagnostic string) route.Envelope {
 	return route.Envelope{Schema: route.InvocationSchema, State: "failed", ExitCode: &code, Diagnostics: []string{diagnostic}}
 }
 
+func synthesisExecutionIdentity() engine.ExecutionIdentity {
+	return engine.ExecutionIdentity{Provider: "grok", Account: "opaque:test-account", Model: "grok-4.7", Route: "included-allowance", Template: "grok-4-7-high-worker"}
+}
+
+func synthesisDecisionEnvelope() route.Envelope {
+	envelope := decisionEnvelope("policy", "grok-4-7-high-worker", "")
+	var body map[string]any
+	if err := json.Unmarshal(envelope.Output, &body); err != nil {
+		panic(err)
+	}
+	body["launch"] = map[string]any{"harness": "grok", "executable": "grok", "command_argv": []string{"grok", "--model", "grok-4.7"}, "host": "local"}
+	candidates, ok := body["candidates"].([]any)
+	if !ok || len(candidates) == 0 {
+		panic("decision candidates missing")
+	}
+	selected, ok := candidates[0].(map[string]any)
+	if !ok {
+		panic("selected decision candidate missing")
+	}
+	selected["allowance"] = map[string]any{"provider": "grok", "status": "fresh", "value": "available", "account_binding": "verified", "account_identity": "opaque:test-account", "source_context": "test-source", "applicability": "exact"}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		panic(err)
+	}
+	envelope.Output = encoded
+	return envelope
+}
+
+type synthesisTestBackend struct {
+	scriptedBackend
+	identity engine.ExecutionIdentity
+}
+
+func (b synthesisTestBackend) BackendExecutionIdentity() engine.ExecutionIdentity {
+	return b.identity
+}
+
+func admittedSynthesisBackend(backend scriptedBackend) synthesisTestBackend {
+	return synthesisTestBackend{scriptedBackend: backend, identity: synthesisExecutionIdentity()}
+}
+
 func quotaExhaustedDecisionEnvelope() route.Envelope {
 	body := map[string]any{
 		"schema": "sum-route-decision-v1", "outcome": "no-eligible", "source": "policy",
@@ -127,7 +168,7 @@ func (r *synthesisAdmissionRoutes) Invoke(_ context.Context, _, _ string, _ time
 		if r.quotaExhausted {
 			return quotaExhaustedDecisionEnvelope(), nil
 		}
-		return decisionEnvelope("policy", "grok-4-7-high-worker", ""), nil
+		return synthesisDecisionEnvelope(), nil
 	case "reservations":
 		reservationID := synthesisAdmissionArg(args, "--reservation-id")
 		assignment := synthesisAdmissionArg(args, "--assignment-id")
@@ -172,6 +213,73 @@ func (r *synthesisAdmissionRoutes) Invoke(_ context.Context, _, _ string, _ time
 			r.uncertainReserveOnce = false
 			return route.Envelope{Schema: route.InvocationSchema, State: "uncertain", Diagnostics: []string{"reservation-effect-uncertain-reconcile-required"}}, nil
 		}
+		encoded, err := json.Marshal(receipt)
+		if err != nil {
+			return route.Envelope{}, err
+		}
+		return completedEnvelope(string(encoded)), nil
+	case "reconcile":
+		id := synthesisAdmissionArg(args, "--reservation-id")
+		receipt := r.receipts[id]
+		if receipt == nil {
+			return qualifiedAdmissionRefusal("reservation-identity-mismatch"), nil
+		}
+		for _, pair := range [][2]string{{"--expect-assignment-id", receipt.Assignment}, {"--expect-role", receipt.Role}, {"--expect-template", receipt.Template}, {"--expect-task-id", receipt.TaskID}} {
+			if expected := synthesisAdmissionArg(args, pair[0]); expected != "" && expected != pair[1] {
+				return qualifiedAdmissionRefusal("reservation-identity-mismatch"), nil
+			}
+		}
+		evidence := synthesisAdmissionArg(args, "--evidence")
+		claim := synthesisAdmissionArg(args, "--expect-dispatch-id")
+		switch evidence {
+		case "uncertain":
+			if receipt.State == admission.Uncertain && receipt.DispatchClaim == claim && claim != "" {
+				break
+			}
+			if receipt.State != admission.Reserved || claim == "" {
+				return qualifiedAdmissionRefusal("reservation-not-releasable"), nil
+			}
+			receipt.DispatchClaim = claim
+			receipt.State = admission.Uncertain
+		case "live", "settled", "failed":
+			if evidence == "settled" || evidence == "failed" {
+				r.releaseCalls++
+			}
+			if receipt.DispatchClaim != claim || claim == "" {
+				return qualifiedAdmissionRefusal("reservation-identity-mismatch"), nil
+			}
+			switch evidence {
+			case "live":
+				receipt.State = admission.Active
+			case "settled":
+				receipt.State = admission.Settled
+			case "failed":
+				receipt.State = admission.Failed
+			}
+		default:
+			return qualifiedAdmissionRefusal("unknown reconciliation evidence"), nil
+		}
+		encoded, err := json.Marshal(receipt)
+		if err != nil {
+			return route.Envelope{}, err
+		}
+		return completedEnvelope(string(encoded)), nil
+	case "commit":
+		id := synthesisAdmissionArg(args, "--reservation-id")
+		receipt := r.receipts[id]
+		if receipt == nil || (receipt.State != admission.Reserved && receipt.State != admission.Uncertain) {
+			return qualifiedAdmissionRefusal("reservation-not-committable"), nil
+		}
+		if claim := synthesisAdmissionArg(args, "--expect-dispatch-id"); claim != receipt.DispatchClaim {
+			return qualifiedAdmissionRefusal("reservation-identity-mismatch"), nil
+		}
+		if revision := synthesisAdmissionArg(args, "--policy-revision"); revision != receipt.PolicyRevision {
+			return qualifiedAdmissionRefusal("policy-revision-changed"), nil
+		}
+		if revision := synthesisAdmissionArg(args, "--template-revision"); revision != receipt.TemplateRevision {
+			return qualifiedAdmissionRefusal("template-revision-changed"), nil
+		}
+		receipt.State = admission.Active
 		encoded, err := json.Marshal(receipt)
 		if err != nil {
 			return route.Envelope{}, err
@@ -232,14 +340,14 @@ func runSynthesisRoutine(t *testing.T, socket string, spec *store.RoutineSpec, s
 	return *run.RoutineOccurrence
 }
 
-func countingSynthesisBackend(calls *atomic.Int32) scriptedBackend {
-	return scriptedBackend{run: func(_ context.Context, _ engine.Attempt, emit func(engine.Event) (string, error)) (engine.Outcome, error) {
+func countingSynthesisBackend(calls *atomic.Int32) synthesisTestBackend {
+	return admittedSynthesisBackend(scriptedBackend{run: func(_ context.Context, _ engine.Attempt, emit func(engine.Event) (string, error)) (engine.Outcome, error) {
 		calls.Add(1)
 		if _, err := emit(engine.Event{Kind: "delta", Text: "admitted synthesis"}); err != nil {
 			return engine.Outcome{}, err
 		}
 		return engine.Outcome{Status: "completed"}, nil
-	}}
+	}})
 }
 
 func TestRoutineSynthesisWaitsBehindWorkerAdmissionAcrossRestartAndReleases(t *testing.T) {
@@ -448,7 +556,7 @@ func TestRoutineSynthesisBackendErrorStillReleasesAdmission(t *testing.T) {
 		backendCalls.Add(1)
 		return engine.Outcome{}, errors.New("synthesis backend failed")
 	}}
-	if err := h.ConfigureBackend(backend); err != nil {
+	if err := h.ConfigureBackend(admittedSynthesisBackend(backend)); err != nil {
 		t.Fatal(err)
 	}
 	policy := writeRoutineSynthesisPolicy(t, 1)
@@ -475,9 +583,9 @@ func TestRoutineSynthesisPanicStillAttemptsAdmissionRelease(t *testing.T) {
 	ctx := context.Background()
 	routes := newSynthesisAdmissionRoutes()
 	h.SetRoutes(routes)
-	if err := h.ConfigureBackend(scriptedBackend{run: func(context.Context, engine.Attempt, func(engine.Event) (string, error)) (engine.Outcome, error) {
+	if err := h.ConfigureBackend(admittedSynthesisBackend(scriptedBackend{run: func(context.Context, engine.Attempt, func(engine.Event) (string, error)) (engine.Outcome, error) {
 		panic("synthesis backend panic")
-	}}); err != nil {
+	}})); err != nil {
 		t.Fatal(err)
 	}
 	policy := writeRoutineSynthesisPolicy(t, 1)
@@ -499,5 +607,166 @@ func TestRoutineSynthesisPanicStillAttemptsAdmissionRelease(t *testing.T) {
 	reserveCalls, releaseCalls := routes.counts()
 	if reserveCalls != 1 || releaseCalls != 1 || routes.liveCount() != 0 {
 		t.Fatalf("panic did not attempt balanced admission cleanup: reserve=%d release=%d live=%d", reserveCalls, releaseCalls, routes.liveCount())
+	}
+}
+
+func directSynthesisRequest(taskID int64, checkout, policy, coordination string) routineexec.SynthesisRequest {
+	return routineexec.SynthesisRequest{RunID: 1, StepIndex: 0, RoutineID: "rt-direct", Space: "work", TaskID: taskID, StepID: "synthesize", Prompt: "synthesize", MaxOutputBytes: 4096, Checkout: checkout, Project: "owner/repo", SpendPolicy: store.RoutineSpendPolicy{Route: "included-allowance", PaidFallback: "denied", MaxEngineSteps: 1, MaxOutputBytes: 4096, AdmissionRole: "worker", AdmissionPolicyPath: policy, AdmissionCoordination: coordination}}
+}
+
+func TestRoutineSynthesisBackendIdentityMismatchFailsClosedAndReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*engine.ExecutionIdentity)
+	}{
+		{name: "account", mutate: func(identity *engine.ExecutionIdentity) { identity.Account = "opaque:other-account" }},
+		{name: "model", mutate: func(identity *engine.ExecutionIdentity) { identity.Model = "grok-other" }},
+		{name: "route", mutate: func(identity *engine.ExecutionIdentity) { identity.Route = "paid" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := hostDir(t)
+			h, done := startTestHost(t, dir)
+			defer func() { stopTestHost(t, h, done) }()
+			ctx := context.Background()
+			routes := newSynthesisAdmissionRoutes()
+			h.SetRoutes(routes)
+			var backendCalls atomic.Int32
+			backend := countingSynthesisBackend(&backendCalls)
+			identity := backend.identity
+			tc.mutate(&identity)
+			backend.identity = identity
+			if err := h.ConfigureBackend(backend); err != nil {
+				t.Fatal(err)
+			}
+			policy := writeRoutineSynthesisPolicy(t, 1)
+			coordination := filepath.Join(t.TempDir(), "shared-admission")
+			task, err := h.store.CreateTask(ctx, "work", "identity-mismatch-task-"+tc.name, "identity mismatch", "on-request", 1700000000000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = hostRoutineSynthesizer{host: h}.Synthesize(ctx, directSynthesisRequest(task.ID, t.TempDir(), policy, coordination))
+			if err == nil || !strings.Contains(err.Error(), "execution identity") {
+				t.Fatalf("mismatched backend was not fail-closed: %v", err)
+			}
+			reserveCalls, releaseCalls := routes.counts()
+			if reserveCalls != 1 || releaseCalls != 1 || backendCalls.Load() != 0 || routes.liveCount() != 0 {
+				t.Fatalf("identity mismatch lifecycle: reserve=%d release=%d backend=%d live=%d", reserveCalls, releaseCalls, backendCalls.Load(), routes.liveCount())
+			}
+		})
+	}
+}
+
+func TestRoutineSynthesisPassesVerifiedExecutionIdentityToBackend(t *testing.T) {
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	ctx := context.Background()
+	routes := newSynthesisAdmissionRoutes()
+	h.SetRoutes(routes)
+	seen := make(chan engine.ExecutionIdentity, 1)
+	backend := admittedSynthesisBackend(scriptedBackend{run: func(_ context.Context, attempt engine.Attempt, emit func(engine.Event) (string, error)) (engine.Outcome, error) {
+		seen <- attempt.Execution
+		if _, err := emit(engine.Event{Kind: "delta", Text: "admitted synthesis"}); err != nil {
+			return engine.Outcome{}, err
+		}
+		return engine.Outcome{Status: "completed"}, nil
+	}})
+	if err := h.ConfigureBackend(backend); err != nil {
+		t.Fatal(err)
+	}
+	policy := writeRoutineSynthesisPolicy(t, 1)
+	coordination := filepath.Join(t.TempDir(), "shared-admission")
+	task, err := h.store.CreateTask(ctx, "work", "identity-passing-task", "identity passing", "on-request", 1700000000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := hostRoutineSynthesizer{host: h}.Synthesize(ctx, directSynthesisRequest(task.ID, t.TempDir(), policy, coordination))
+	if err != nil || text != "admitted synthesis" {
+		t.Fatalf("synthesis: %q %v", text, err)
+	}
+	if got := <-seen; got != synthesisExecutionIdentity() {
+		t.Fatalf("backend received execution %+v, want %+v", got, synthesisExecutionIdentity())
+	}
+	reserveCalls, releaseCalls := routes.counts()
+	if reserveCalls != 1 || releaseCalls != 1 || routes.liveCount() != 0 {
+		t.Fatalf("successful synthesis admission lifecycle: reserve=%d release=%d live=%d", reserveCalls, releaseCalls, routes.liveCount())
+	}
+}
+
+func TestRoutineSynthesisStaleReceiptAfterRestartWaitsWithoutBackend(t *testing.T) {
+	dir := hostDir(t)
+	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
+	h, err := openWithClock(dir, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	routes := newSynthesisAdmissionRoutes()
+	h.SetRoutes(routes)
+	policy := writeRoutineSynthesisPolicy(t, 1)
+	coordination := filepath.Join(t.TempDir(), "shared-admission")
+	checkout := t.TempDir()
+	spec := synthesisOnlyRoutineSpec(checkout, policy, coordination)
+	routine, revision, err := h.store.CreateRoutine(ctx, "work", "routine-create-stale-receipt", *spec, clock.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routine, err = h.store.EnableRoutine(ctx, "work", routine.RoutineID, revision.Revision, spec.Schedule.OnceAt, clock.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	planned, err := h.store.PlanManualOccurrence(ctx, "work", routine.RoutineID, "stale-manual", clock.Now().UnixMilli())
+	if err != nil || !planned.Created {
+		t.Fatalf("plan manual occurrence: %+v %v", planned, err)
+	}
+	run, admitted, err := h.store.AdmitRoutineOccurrence(ctx, planned.Occurrence.OccurrenceID, clock.Now().UnixMilli())
+	if err != nil || !admitted || run.TaskID == 0 {
+		t.Fatalf("admit manual occurrence: %+v admitted=%v %v", run, admitted, err)
+	}
+	request := directSynthesisRequest(run.TaskID, checkout, policy, coordination)
+	request.RunID = run.RunID
+	request.RoutineID = routine.RoutineID
+	if _, err = (hostRoutineSynthesizer{host: h}).acquireRoutineSynthesisAdmission(ctx, request); err != nil {
+		t.Fatalf("initial synthesis reservation: %v", err)
+	}
+	reserveCalls, releaseCalls := routes.counts()
+	if reserveCalls != 1 || releaseCalls != 0 || routes.liveCount() != 1 {
+		t.Fatalf("initial reservation lifecycle: reserve=%d release=%d live=%d", reserveCalls, releaseCalls, routes.liveCount())
+	}
+	if err = h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	routes.mu.Lock()
+	routes.receipts = map[string]*synthesisAdmissionReceipt{}
+	routes.quotaExhausted = true
+	routes.mu.Unlock()
+	h2, err := openWithClock(dir, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := h2.Close(); closeErr != nil {
+			t.Errorf("close restarted host: %v", closeErr)
+		}
+	}()
+	h2.SetRoutes(routes)
+	var backendCalls atomic.Int32
+	if err = h2.ConfigureBackend(countingSynthesisBackend(&backendCalls)); err != nil {
+		t.Fatal(err)
+	}
+	if !h2.routineService.StartRun(run.RunID) {
+		t.Fatal("recovered run did not start")
+	}
+	h2.routineService.Wait()
+	detail, err := h2.store.InspectRoutineRun(ctx, run.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Run.State != store.RoutineRunWaitingRecovery || detail.Run.RecoveryClass != store.RoutineRecoveryAdmissionWait || detail.Run.RetryAfterAt <= clock.Now().UnixMilli() || detail.Steps[0].State != store.RoutineStepPending {
+		t.Fatalf("stale receipt was not held in durable admission recovery: %+v steps=%+v", detail.Run, detail.Steps)
+	}
+	reserveCalls, releaseCalls = routes.counts()
+	if reserveCalls != 1 || releaseCalls != 0 || backendCalls.Load() != 0 {
+		t.Fatalf("stale receipt reached backend or admission mutation: reserve=%d release=%d backend=%d", reserveCalls, releaseCalls, backendCalls.Load())
 	}
 }

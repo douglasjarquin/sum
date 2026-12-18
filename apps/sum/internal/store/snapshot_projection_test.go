@@ -122,7 +122,7 @@ func TestListResultsProjectionCapIncludesStructuredEvidence(t *testing.T) {
 		refs[index].Path = filepath.Join("artifact", string(rune('a'+index%26))+string(rune('a'+index/26))) + strings.Repeat("x", 3500)
 	}
 	for index := 0; index < 5; index++ {
-		if _, err := s.AddRichResult(ctx, "work", "structured-cap-"+string(rune('a'+index)), ResultInput{Kind: "source_ref", Content: strings.Repeat("x", 300000), Origin: "test", SourceRefs: refs}); err != nil {
+		if _, err := s.AddRichResult(ctx, "work", "structured-cap-"+string(rune('a'+index)), ResultInput{Kind: "source_ref", Content: strings.Repeat("x", 300000), Origin: "test", EvidenceClass: "operator_report", SourceRefs: refs}); err != nil {
 			t.Fatal(err)
 		}
 	}

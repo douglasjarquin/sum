@@ -271,6 +271,10 @@ and origin. Supported kinds are text, markdown, diff, checks, source_ref, and fi
 Optional provenance fields include task_id, attempt_id, work_intent_id,
 evidence_class, checks, source_refs, produced_by, produced_at, candidate_sha,
 artifact_host, and artifact_path. Worker-attempt ownership is fail-closed.
+A worker_report (the default evidence class) must carry a positive task_id and
+work_intent_id belonging to a real worker attempt in the space; independent
+evidence must use an explicit non-worker class (operator_report,
+checked_evidence, or published_change).
 A reused --request-id returns the original immutable result.`
 }
 

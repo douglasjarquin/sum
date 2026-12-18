@@ -1,7 +1,9 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -74,33 +77,121 @@ type knowledgeHandoffPayload struct {
 	Sources      []store.ServedSource `json:"sources"`
 }
 
+// knowledgeHandoffPath locates the ephemeral runtime handoff evidence outside
+// the permanent backup-counted artifacts tree. The immutable content snapshot
+// is already durable inside the backed-up SQLite database; this file is
+// redundant local evidence and must never accumulate into the backup artifact
+// budget.
 func knowledgeHandoffPath(runtimeDir string, taskID, intentID int64, digest string) string {
-	return filepath.Join(runtimeDir, "artifacts", "knowledge", "task-"+strconv.FormatInt(taskID, 10), "intent-"+strconv.FormatInt(intentID, 10), digest+".json")
+	return filepath.Join(runtimeDir, "knowledge-handoffs", "task-"+strconv.FormatInt(taskID, 10), "intent-"+strconv.FormatInt(intentID, 10), digest+".json")
 }
 
-func writeImmutableFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+// openKnowledgeRoot opens the verified runtime directory as a containment
+// root. Every handoff write is resolved inside it, so no symlink component can
+// redirect artifact bytes outside the runtime.
+func openKnowledgeRoot(runtimeDir string) (*os.Root, error) {
+	if runtimeDir == "" || !filepath.IsAbs(runtimeDir) {
+		return nil, errors.New("knowledge handoff requires an absolute runtime directory")
 	}
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		if err == nil {
-			err = errors.New("knowledge artifact directory is not owner-only")
+	info, err := os.Lstat(runtimeDir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("knowledge handoff runtime is not a real directory")
+	}
+	return os.OpenRoot(runtimeDir)
+}
+
+// mkdirPrivateRooted creates or verifies each ancestor component without
+// following symlinks. Every component must be a real owner-only directory; a
+// symlink, non-directory, or group/world-accessible directory is refused.
+func mkdirPrivateRooted(root *os.Root, rel string) error {
+	if rel == "" || rel == "." {
+		return nil
+	}
+	if filepath.IsAbs(rel) || rel != filepath.Clean(rel) {
+		return errors.New("knowledge handoff path is not a clean relative path")
+	}
+	current := ""
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if part == "" || part == "." || part == ".." {
+			return errors.New("knowledge handoff path is not a clean relative path")
 		}
+		if current == "" {
+			current = part
+		} else {
+			current = current + "/" + part
+		}
+		info, err := root.Lstat(current)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			if mkErr := root.Mkdir(current, 0700); mkErr != nil {
+				// A concurrent creator may have won; re-verify rather than trust.
+				info, err = root.Lstat(current)
+				if err != nil {
+					return mkErr
+				}
+			} else {
+				continue
+			}
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("knowledge handoff ancestor is not a real directory")
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			return errors.New("knowledge artifact directory is not owner-only")
+		}
+	}
+	return nil
+}
+
+// writeImmutableFile writes data exactly once at rel inside root using
+// rooted no-follow traversal. A pre-existing destination is accepted only when
+// it is a regular single-link file with identical content; symlinks,
+// hard-linked files, directories, and conflicting content are all refused.
+func writeImmutableFile(root *os.Root, rel string, data []byte) error {
+	rel = filepath.Clean(rel)
+	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
+		return errors.New("knowledge handoff path escapes its runtime root")
+	}
+	dir := filepath.Dir(rel)
+	if err := mkdirPrivateRooted(root, dir); err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(dir, ".knowledge-*.tmp")
+	if info, err := root.Lstat(rel); err == nil {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("knowledge artifact destination is not a regular file")
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+			return errors.New("knowledge artifact destination is hard-linked")
+		}
+		existing, readErr := root.ReadFile(rel)
+		if readErr != nil {
+			return readErr
+		}
+		if bytes.Equal(existing, data) {
+			return nil
+		}
+		return errors.New("immutable knowledge artifact conflicts with existing content")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tempRel := filepath.Join(dir, ".knowledge-"+hex.EncodeToString(nonce[:])+".tmp")
+	temp, err := root.OpenFile(tempRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	tempName := temp.Name()
 	defer func() {
 		temp.Close()
-		_ = os.Remove(tempName)
+		_ = root.Remove(tempRel)
 	}()
-	if err = temp.Chmod(0600); err != nil {
-		return err
-	}
 	if _, err = temp.Write(data); err != nil {
 		return err
 	}
@@ -110,10 +201,20 @@ func writeImmutableFile(path string, data []byte) error {
 	if err = temp.Close(); err != nil {
 		return err
 	}
-	if err = os.Link(tempName, path); err != nil {
+	if err = root.Link(tempRel, rel); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			existing, readErr := os.ReadFile(path)
-			if readErr == nil && string(existing) == string(data) {
+			info, statErr := root.Lstat(rel)
+			if statErr != nil {
+				return statErr
+			}
+			if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+				return errors.New("knowledge artifact destination is not a regular file")
+			}
+			if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+				return errors.New("knowledge artifact destination is hard-linked")
+			}
+			existing, readErr := root.ReadFile(rel)
+			if readErr == nil && bytes.Equal(existing, data) {
 				return nil
 			}
 			if readErr != nil {
@@ -123,29 +224,11 @@ func writeImmutableFile(path string, data []byte) error {
 		}
 		return err
 	}
-	if directory, openErr := os.Open(dir); openErr == nil {
+	if directory, openErr := root.Open(dir); openErr == nil {
 		_ = directory.Sync()
 		_ = directory.Close()
 	}
 	return nil
-}
-
-func (h *Host) knowledgeHandoffArtifact(runtimeDir string, taskID, intentID int64, payload knowledgeHandoffPayload) (string, string, error) {
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return "", "", err
-	}
-	encoded = append(encoded, byte('\n'))
-	digestBytes := sha256.Sum256(encoded)
-	digest := hex.EncodeToString(digestBytes[:])
-	if runtimeDir == "" || !filepath.IsAbs(runtimeDir) {
-		return "", "", errors.New("knowledge handoff requires an absolute runtime directory")
-	}
-	path := knowledgeHandoffPath(runtimeDir, taskID, intentID, digest)
-	if err = writeImmutableFile(path, encoded); err != nil {
-		return "", "", err
-	}
-	return digest, path, nil
 }
 
 // prepareWorkerServedSources freezes the exact memory and skill content that
@@ -212,18 +295,54 @@ func (h *Host) prepareWorkerServedSources(ctx context.Context, space, sourceRoot
 	if len(sources) > 512 {
 		return handoff, errors.New("knowledge handoff exceeds the served-source safety bound")
 	}
+	if len(sources) == 0 {
+		// No knowledge crosses with this launch, so there is nothing to evidence:
+		// no artifact file, no handoff reference, and no sum_knowledge label.
+		return handoff, nil
+	}
 	payload := knowledgeHandoffPayload{Schema: "sum-knowledge-handoff-v1", Space: space, TaskID: taskID, WorkIntentID: intentID, PreparedAt: preparedAt, Sources: sources}
-	ref, path, err := h.knowledgeHandoffArtifact(h.runtimeDir, taskID, intentID, payload)
+	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return handoff, err
 	}
+	encoded = append(encoded, byte('\n'))
+	digestBytes := sha256.Sum256(encoded)
+	ref := hex.EncodeToString(digestBytes[:])
 	if err = h.store.RecordServedSnapshots(ctx, space, 0, taskID, intentID, sources, store.ServedSourceAvailable, ref, preparedAt); err != nil {
 		return handoff, fmt.Errorf("record immutable knowledge handoff: %w", err)
+	}
+	root, err := openKnowledgeRoot(h.runtimeDir)
+	if err != nil {
+		return handoff, err
+	}
+	defer root.Close()
+	path := knowledgeHandoffPath(h.runtimeDir, taskID, intentID, ref)
+	rel, err := filepath.Rel(h.runtimeDir, path)
+	if err != nil {
+		return handoff, err
+	}
+	if err = writeImmutableFile(root, rel, encoded); err != nil {
+		return handoff, err
 	}
 	handoff.Ref = ref
 	handoff.Path = path
 	handoff.Sources = sources
 	return handoff, nil
+}
+
+// removeKnowledgeHandoffArtifact best-effort removes an ephemeral handoff
+// artifact whose launch never crossed HC, pruning its empty parent directories.
+// The path is host-constructed inside the runtime; removing a planted symlink
+// would only remove the link itself. The authoritative immutable snapshot is
+// always the SQLite row, so removal never loses provenance.
+func removeKnowledgeHandoffArtifact(path string) {
+	if path == "" {
+		return
+	}
+	_ = os.Remove(path)
+	intentDir := filepath.Dir(path)
+	_ = os.Remove(intentDir)
+	_ = os.Remove(filepath.Dir(intentDir))
 }
 
 func memoryContentHashForHost(content string) string {

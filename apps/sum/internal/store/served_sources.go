@@ -179,11 +179,20 @@ const servedSourceColumns = `attempt_served_sources.source_type,attempt_served_s
 // RetrieveWorkerServedSources is the explicit worker retrieval boundary. It
 // returns the immutable snapshots and, when a nonempty handoff exists, proves
 // retrieval by marking exactly that prepared handoff delivered in the same
-// transaction. Passive inspection remains read-only.
-func (s *Store) RetrieveWorkerServedSources(ctx context.Context, space string, taskID, workIntentID, retrievedAt int64) ([]ServedSource, error) {
+// transaction. Passive inspection remains read-only. Retrieval is fail-closed:
+// the worker attempt must be in a proven launched state (never unstarted,
+// nonstart, rejected, or lost) and the caller must supply the exact handoff
+// reference that was passed to the launched worker, so a nonstarted or
+// unrelated caller cannot manufacture delivered provenance.
+func (s *Store) RetrieveWorkerServedSources(ctx context.Context, space string, taskID, workIntentID int64, handoffProof string, retrievedAt int64) ([]ServedSource, error) {
 	result := []ServedSource{}
-	if !validSpace(space) || taskID <= 0 || workIntentID <= 0 || retrievedAt <= 0 {
+	if !validSpace(space) || taskID <= 0 || workIntentID <= 0 || retrievedAt <= 0 || len(handoffProof) > 1024 {
 		return result, errors.New("invalid served-source retrieval")
+	}
+	for _, r := range handoffProof {
+		if r < 0x20 || r == 0x7f {
+			return result, errors.New("invalid served-source retrieval")
+		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -195,6 +204,10 @@ func (s *Store) RetrieveWorkerServedSources(ctx context.Context, space string, t
 		return result, err
 	}
 	if err = validateServedTarget(ctx, tx, spaceID, 0, taskID, workIntentID); err != nil {
+		return result, err
+	}
+	var intentState string
+	if err = tx.QueryRowContext(ctx, `SELECT state FROM work_intents WHERE id=?`, workIntentID).Scan(&intentState); err != nil {
 		return result, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+servedSourceColumns+` FROM attempt_served_sources WHERE task_id=? AND work_intent_id=? ORDER BY source_type,name,scope,project_root`, taskID, workIntentID)
@@ -223,6 +236,12 @@ func (s *Store) RetrieveWorkerServedSources(ctx context.Context, space string, t
 			if source.HandoffRef != handoffRef {
 				return result, errors.New("worker knowledge handoff reference is inconsistent")
 			}
+		}
+		if intentState != "started" {
+			return result, errors.New("served-source retrieval requires a launched worker attempt")
+		}
+		if handoffProof == "" || handoffProof != handoffRef {
+			return result, errors.New("served-source retrieval does not prove the immutable handoff")
 		}
 		if err = markWorkerServedDelivery(ctx, tx, taskID, workIntentID, handoffRef, int64(len(result)), retrievedAt); err != nil {
 			return result, err

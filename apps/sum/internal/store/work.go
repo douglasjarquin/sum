@@ -95,6 +95,7 @@ type WorkIntent struct {
 	ReservationID          string          `json:"reservation_id,omitempty"`
 	Limits                 json.RawMessage `json:"limits,omitempty"`
 	CommandDigest          string          `json:"-"`
+	DelegationID           string          `json:"delegation_id,omitempty"`
 }
 
 type WorkReport struct {
@@ -154,6 +155,9 @@ type LaunchSpec struct {
 	// KnowledgeHandoff is the immutable digest reference passed across HC for
 	// the worker's exact memory/skill snapshot. It carries no secret content.
 	KnowledgeHandoff string
+	// DelegationID is the logical Thread delegation identity that launched
+	// this worker. Empty means the launch is not delegation-bound.
+	DelegationID string
 }
 
 func (s *Store) CreateTask(ctx context.Context, space, requestID, title, policy string, now int64) (WorkTask, error) {
@@ -287,14 +291,48 @@ func (s *Store) SettleDecision(ctx context.Context, space string, id, decisionID
 	})
 }
 
+// LinkFactory is the one-time operator assertion of a task's authoritative
+// factory association. The link is set once transactionally: an empty link is
+// written with a revision advance, an identical replay returns the task
+// unchanged with no revision bump and no board noise, and a conflicting
+// replacement is refused fail-closed.
 func (s *Store) LinkFactory(ctx context.Context, space string, id, now int64, repo string, issue int64) (WorkTask, error) {
 	if repo == "" || issue <= 0 || strings.Contains(repo, " ") {
 		return WorkTask{}, errors.New("factory link requires a repository and issue")
 	}
-	return s.mutate(ctx, space, id, now, func(tx *sql.Tx, task *rowTask) error {
-		_, err := tx.ExecContext(ctx, `UPDATE work_tasks SET factory_repo=?, factory_issue=?, revision=revision+1 WHERE id=?`, repo, issue, id)
-		return err
-	})
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return WorkTask{}, err
+	}
+	defer tx.Rollback()
+	if _, err = lockTask(ctx, tx, space, id); err != nil {
+		return WorkTask{}, err
+	}
+	var currentRepo string
+	var currentIssue int64
+	if err = tx.QueryRowContext(ctx, `SELECT factory_repo, factory_issue FROM work_tasks WHERE id=?`, id).Scan(&currentRepo, &currentIssue); err != nil {
+		return WorkTask{}, err
+	}
+	linked := false
+	switch {
+	case currentRepo == "" && currentIssue == 0:
+		if _, err = tx.ExecContext(ctx, `UPDATE work_tasks SET factory_repo=?, factory_issue=?, revision=revision+1 WHERE id=?`, repo, issue, id); err != nil {
+			return WorkTask{}, err
+		}
+		linked = true
+	case currentRepo == repo && currentIssue == issue:
+	default:
+		return WorkTask{}, ErrConflict
+	}
+	if linked {
+		if err = noteBoard(ctx, tx, id); err != nil {
+			return WorkTask{}, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return WorkTask{}, err
+	}
+	return s.InspectTask(ctx, space, id, now)
 }
 
 func (s *Store) InterruptTask(ctx context.Context, space string, id, now int64) (WorkTask, error) {
@@ -402,7 +440,7 @@ func (s *Store) BeginLaunch(ctx context.Context, space string, id int64, spec La
 	if len(limits) == 0 {
 		limits = []byte("{}")
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO work_intents(task_id,ordinal,profile,harness,argv_json,parentage,parent_address,cwd,state,outcome,name,reservation_id,limits_json,command_digest,original_host,original_account,original_core_id,original_core_generation) VALUES(?,?,?,?,?,?,?,?,'dispatching','opened',?,?,?,?,?,?,?,?)`, id, ordinal, spec.Profile, spec.Harness, string(encoded), spec.Parentage, spec.ParentAddress, spec.Cwd, name, spec.ReservationID, string(limits), spec.CommandIdentity, spec.OriginalHost, spec.OriginalAccount, spec.OriginalCoreID, spec.OriginalCoreGeneration)
+	result, err := tx.ExecContext(ctx, `INSERT INTO work_intents(task_id,ordinal,profile,harness,argv_json,parentage,parent_address,cwd,state,outcome,name,reservation_id,limits_json,command_digest,original_host,original_account,original_core_id,original_core_generation,delegation_id) VALUES(?,?,?,?,?,?,?,?,'dispatching','opened',?,?,?,?,?,?,?,?,?)`, id, ordinal, spec.Profile, spec.Harness, string(encoded), spec.Parentage, spec.ParentAddress, spec.Cwd, name, spec.ReservationID, string(limits), spec.CommandIdentity, spec.OriginalHost, spec.OriginalAccount, spec.OriginalCoreID, spec.OriginalCoreGeneration, spec.DelegationID)
 	if err != nil {
 		return intent, err
 	}
@@ -416,7 +454,7 @@ func (s *Store) BeginLaunch(ctx context.Context, space string, id int64, spec La
 	if err = tx.Commit(); err != nil {
 		return intent, err
 	}
-	intent = WorkIntent{ID: intentID, Ordinal: ordinal, Profile: spec.Profile, Harness: spec.Harness, Argv: spec.Argv, Parentage: spec.Parentage, Parent: spec.ParentAddress, Cwd: spec.Cwd, OriginalHost: spec.OriginalHost, OriginalAccount: spec.OriginalAccount, OriginalCoreID: spec.OriginalCoreID, OriginalCoreGeneration: spec.OriginalCoreGeneration, State: "dispatching", Outcome: "opened", Name: name, ReservationID: spec.ReservationID, Limits: limits, CommandDigest: spec.CommandIdentity}
+	intent = WorkIntent{ID: intentID, Ordinal: ordinal, Profile: spec.Profile, Harness: spec.Harness, Argv: spec.Argv, Parentage: spec.Parentage, Parent: spec.ParentAddress, Cwd: spec.Cwd, OriginalHost: spec.OriginalHost, OriginalAccount: spec.OriginalAccount, OriginalCoreID: spec.OriginalCoreID, OriginalCoreGeneration: spec.OriginalCoreGeneration, State: "dispatching", Outcome: "opened", Name: name, ReservationID: spec.ReservationID, Limits: limits, CommandDigest: spec.CommandIdentity, DelegationID: spec.DelegationID}
 	return intent, nil
 }
 
@@ -1221,6 +1259,9 @@ func validateLaunch(spec LaunchSpec) error {
 	}
 	if spec.Profile == "" || spec.Cwd == "" || len(spec.Argv) == 0 {
 		return fmt.Errorf("%w: profile, cwd and argv are required", ErrLaunchRefused)
+	}
+	if !ValidDelegationID(spec.DelegationID) {
+		return fmt.Errorf("%w: invalid delegation binding", ErrLaunchRefused)
 	}
 	switch spec.Parentage {
 	case "no_parent":

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
@@ -513,7 +514,7 @@ func TestHostRoutineSynthesizerEnforcesOutputBoundDuringStreaming(t *testing.T) 
 		}
 		return engine.Outcome{Status: "completed"}, nil
 	}}
-	if err = h.ConfigureBackend(backend); err != nil {
+	if err = h.ConfigureBackend(admittedSynthesisBackend(backend)); err != nil {
 		t.Fatal(err)
 	}
 	admissionRoutes := newSynthesisAdmissionRoutes()
@@ -556,7 +557,7 @@ func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
 		}
 		return engine.Outcome{Status: "completed"}, nil
 	}}
-	if err := h.ConfigureBackend(backend); err != nil {
+	if err := h.ConfigureBackend(admittedSynthesisBackend(backend)); err != nil {
 		t.Fatal(err)
 	}
 	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "synthesis")
@@ -600,7 +601,7 @@ func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
 		t.Fatalf("synthesis admission was not reserved and released exactly once: reserve=%d release=%d live=%d", reserveCalls, releaseCalls, admissionRoutes.liveCount())
 	}
 	task, err := h.store.InspectTask(context.Background(), "work", occurrence.TaskID, 0)
-	if err != nil || task.Selection == nil || task.Selection.ReservationState != "released" {
+	if err != nil || task.Selection == nil || task.Selection.ReservationState != admission.Settled {
 		t.Fatalf("synthesis task admission state=%+v err=%v", task.Selection, err)
 	}
 }

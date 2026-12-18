@@ -848,7 +848,7 @@ func TestD2KeyboardResultInspectionAndExportShowLinksEvidenceAndArtifactBoundary
 	if err != nil {
 		t.Fatal(err)
 	}
-	remote, err := database.AddRichResult(ctx, "work", "result-remote-000000000001", store.ResultInput{Kind: "file", Origin: "worker:1", ArtifactHost: "remote-example", ArtifactPath: "/remote/report.txt"})
+	remote, err := database.AddRichResult(ctx, "work", "result-remote-000000000001", store.ResultInput{Kind: "file", Origin: "worker:1", TaskID: task.ID, WorkIntentID: intent.ID, ArtifactHost: "remote-example", ArtifactPath: "/remote/report.txt"})
 	if err != nil {
 		t.Fatal(err)
 	}

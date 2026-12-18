@@ -17,9 +17,16 @@ import (
 
 type Pi struct {
 	Node, Script, Profile, Model string
+	Provider, Account            string
+	Route, Template              string
 	mu                           sync.Mutex
 	running                      map[int64]*piProcess
 }
+
+func (p *Pi) BackendExecutionIdentity() ExecutionIdentity {
+	return ExecutionIdentity{Provider: p.Provider, Account: p.Account, Model: p.Model, Route: p.Route, Template: p.Template}
+}
+
 type piProcess struct {
 	mu    sync.Mutex
 	input io.WriteCloser
@@ -49,6 +56,9 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 	}
 	if !filepath.IsAbs(p.Node) || !filepath.IsAbs(p.Script) || !filepath.IsAbs(p.Profile) || p.Model == "" || attempt.ID <= 0 || attempt.Message == "" {
 		return outcome, errors.New("invalid Pi sidecar configuration")
+	}
+	if attempt.Execution.Complete() && attempt.Execution != p.BackendExecutionIdentity() {
+		return outcome, errors.New("Pi backend execution identity does not match the admitted attempt")
 	}
 	info, err := os.Lstat(p.Profile)
 	if err != nil {

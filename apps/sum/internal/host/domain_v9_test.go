@@ -194,7 +194,7 @@ func (n *nonstartKnowledgeLauncher) Launch(ctx context.Context, args []string) (
 	return store.LaunchRecord{Kind: "nonstart"}, nil
 }
 
-func TestWorkerKnowledgeNonstartStaysAvailableAndExplicitRetrievalDelivers(t *testing.T) {
+func TestWorkerKnowledgeNonstartStaysAvailableAndRetrievalFailsClosed(t *testing.T) {
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -240,16 +240,24 @@ func TestWorkerKnowledgeNonstartStaysAvailableAndExplicitRetrievalDelivers(t *te
 	if !strings.Contains(strings.Join(launcher.args, " "), "--label sum_knowledge="+served[0].HandoffRef) {
 		t.Fatalf("HC spawn attempt did not carry the artifact reference: %v", launcher.args)
 	}
-	retrieved, err := protocol.Call(ctx, socket, protocol.Request{Command: "retrieve-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: task.Intents[0].ID})
-	if err != nil || len(retrieved.ServedSources) != 1 {
-		t.Fatalf("explicit retrieval: %+v %v", retrieved, err)
+	// A worker that never started can never have retrieved its handoff. Even
+	// exact knowledge of the handoff reference must not manufacture delivered
+	// provenance for a nonstarted attempt.
+	if retrieval, retrieveErr := protocol.Call(ctx, socket, protocol.Request{Command: "retrieve-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: task.Intents[0].ID, HandoffRef: served[0].HandoffRef}); retrieveErr == nil {
+		t.Fatalf("nonstart retrieval with exact proof was not fail-closed: %+v", retrieval)
 	}
-	if retrieved.ServedSources[0].DeliveryState != store.ServedSourceDelivered || retrieved.ServedSources[0].DeliveredAt == 0 || retrieved.ServedSources[0].Content != "available but not delivered" {
-		t.Fatalf("explicit retrieval did not mark the exact immutable snapshot delivered: %+v", retrieved.ServedSources[0])
+	if retrieval, retrieveErr := protocol.Call(ctx, socket, protocol.Request{Command: "retrieve-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: task.Intents[0].ID}); retrieveErr == nil {
+		t.Fatalf("nonstart retrieval without proof was not fail-closed: %+v", retrieval)
 	}
 	passive, err := h.store.ServedSources(ctx, "work", 0, started.Task.ID, task.Intents[0].ID)
-	if err != nil || len(passive) != 1 || passive[0].DeliveryState != store.ServedSourceDelivered {
-		t.Fatalf("retrieval delivery was not durable: %+v %v", passive, err)
+	if err != nil || len(passive) != 1 || passive[0].DeliveryState != store.ServedSourceAvailable || passive[0].DeliveredAt != 0 {
+		t.Fatalf("nonstart retrieval manufactured delivered provenance: %+v %v", passive, err)
+	}
+	// The ephemeral handoff artifact is evidence of a handoff that crossed HC.
+	// A definitive nonstart never crossed, so the file must be gone while the
+	// immutable SQLite snapshot remains honestly available.
+	if _, statErr := os.Lstat(knowledgeHandoffPath(dir, started.Task.ID, task.Intents[0].ID, served[0].HandoffRef)); !os.IsNotExist(statErr) {
+		t.Fatalf("nonstart left ephemeral handoff artifact behind: %v", statErr)
 	}
 }
 
@@ -401,7 +409,7 @@ func TestApprovedRichResultInspectionAndDeterministicExport(t *testing.T) {
 	if again.ResultExport == nil || exported.ResultExport.Text != again.ResultExport.Text {
 		t.Fatalf("export is not deterministic: %+v %+v", exported.ResultExport, again.ResultExport)
 	}
-	remoteInput := &store.ResultInput{Kind: "file", Content: "", Origin: "worker:1", ArtifactHost: "remote-example", ArtifactPath: "/remote/report.txt"}
+	remoteInput := &store.ResultInput{Kind: "file", Content: "", Origin: "worker:1", TaskID: createdTask.Task.ID, WorkIntentID: intent.ID, ArtifactHost: "remote-example", ArtifactPath: "/remote/report.txt"}
 	remoteAdded := call(protocol.Request{Command: "add-result", Space: "work", RequestID: "result-2", ResultInput: remoteInput})
 	if remoteAdded.Error != "" {
 		t.Fatal(remoteAdded.Error)
@@ -410,7 +418,7 @@ func TestApprovedRichResultInspectionAndDeterministicExport(t *testing.T) {
 	if remote.ResultInspection == nil || remote.ResultInspection.ArtifactLocation != "remote_host" || !strings.Contains(remote.ResultInspection.ArtifactPreviewError, "not opened as a local path") {
 		t.Fatalf("remote artifact boundary: %+v", remote.ResultInspection)
 	}
-	maxInput := &store.ResultInput{Kind: "text", Content: strings.Repeat("x", 1024*1024), Origin: "worker:1"}
+	maxInput := &store.ResultInput{Kind: "text", Content: strings.Repeat("x", 1024*1024), Origin: "worker:1", TaskID: createdTask.Task.ID, WorkIntentID: intent.ID}
 	maxAdded := call(protocol.Request{Command: "add-result", Space: "work", RequestID: "result-max", ResultInput: maxInput})
 	if maxAdded.Error != "" || maxAdded.Result == nil || len(maxAdded.Result.Content) != 1024*1024 {
 		t.Fatalf("protocol rejected a maximum-size bounded result: %+v", maxAdded)
@@ -538,11 +546,11 @@ func TestApprovedSkillWritePreRenameDriftConflictPreservesExternalEdit(t *testin
 func TestApprovedResultInspectionAndExportRequireOwningSpace(t *testing.T) {
 	h, socket := startDomainTestHost(t)
 	ctx := context.Background()
-	result, err := h.store.AddRichResult(ctx, "alpha", "result-alpha", store.ResultInput{Kind: "markdown", Content: "secret brief", Origin: "test"})
+	result, err := h.store.AddRichResult(ctx, "alpha", "result-alpha", store.ResultInput{Kind: "markdown", Content: "secret brief", Origin: "test", EvidenceClass: "operator_report"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = h.store.AddRichResult(ctx, "beta", "result-beta", store.ResultInput{Kind: "markdown", Content: "beta brief", Origin: "test"}); err != nil {
+	if _, err = h.store.AddRichResult(ctx, "beta", "result-beta", store.ResultInput{Kind: "markdown", Content: "beta brief", Origin: "test", EvidenceClass: "operator_report"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, command := range []string{"inspect-result", "export-result"} {
@@ -600,5 +608,141 @@ func TestApprovedSkillEditRestoresHostWriteWhenStoreTransactionFails(t *testing.
 	sources, err := h.store.SkillSources(ctx, "work")
 	if err != nil || len(sources) != 1 || sources[0].Revision != 1 || sources[0].ContentHash != hashSkillContent([]byte("one")) {
 		t.Fatalf("host skill store state changed after store failure: %+v %v", sources, err)
+	}
+}
+
+func TestWorkerKnowledgeRetrievalRequiresLaunchedProof(t *testing.T) {
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	scripted := &scriptedLauncher{t: t, dir: dir, listOK: true}
+	h.SetLauncher(scripted)
+	socket := filepath.Join(dir, "host.sock")
+	ctx := context.Background()
+	root := t.TempDir()
+	call := func(req protocol.Request) protocol.Response {
+		t.Helper()
+		response, err := protocol.Call(ctx, socket, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	if response := call(protocol.Request{Command: "edit-memory", Space: "work", RequestID: "memory-proof", Name: "notes", Text: "launched knowledge", Scope: "space"}); response.Error != "" {
+		t.Fatal(response.Error)
+	}
+	created := call(protocol.Request{Command: "create-task", Space: "work", RequestID: "task-proof", Text: "Knowledge proof", Policy: "on-request"})
+	if created.Error != "" || created.Task == nil {
+		t.Fatalf("create: %+v", created)
+	}
+	started := call(protocol.Request{Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "start-proof", ExpectedRevision: created.Task.Revision})
+	if started.Error != "" || started.Task == nil {
+		t.Fatalf("start: %+v", started)
+	}
+	launched := call(protocol.Request{Command: "launch-worker", Space: "work", TaskID: started.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
+	if launched.Error != "" || launched.Task == nil || len(launched.Task.Intents) != 1 {
+		t.Fatalf("launch: %+v", launched)
+	}
+	intent := launched.Task.Intents[0]
+	served, err := h.store.ServedSources(ctx, "work", 0, started.Task.ID, intent.ID)
+	if err != nil || len(served) != 1 || served[0].HandoffRef == "" {
+		t.Fatalf("launched served rows: %+v %v", served, err)
+	}
+	ref := served[0].HandoffRef
+	if retrieval, retrieveErr := protocol.Call(ctx, socket, protocol.Request{Command: "retrieve-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: intent.ID}); retrieveErr == nil {
+		t.Fatalf("retrieval without proof was not fail-closed: %+v", retrieval)
+	}
+	if retrieval, retrieveErr := protocol.Call(ctx, socket, protocol.Request{Command: "retrieve-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: intent.ID, HandoffRef: ref + "forged"}); retrieveErr == nil {
+		t.Fatalf("retrieval with mismatched proof was not fail-closed: %+v", retrieval)
+	}
+	retrieved, err := protocol.Call(ctx, socket, protocol.Request{Command: "retrieve-served-sources", Space: "work", TaskID: started.Task.ID, WorkIntentID: intent.ID, HandoffRef: ref})
+	if err != nil || len(retrieved.ServedSources) != 1 || retrieved.ServedSources[0].Content != "launched knowledge" {
+		t.Fatalf("proof-bearing retrieval: %+v %v", retrieved, err)
+	}
+	if retrieved.ServedSources[0].DeliveryState != store.ServedSourceDelivered {
+		t.Fatalf("proof-bearing retrieval did not confirm delivered provenance: %+v", retrieved.ServedSources[0])
+	}
+	passive, err := h.store.ServedSources(ctx, "work", 0, started.Task.ID, intent.ID)
+	if err != nil || len(passive) != 1 {
+		t.Fatalf("passive inspection: %+v %v", passive, err)
+	}
+}
+
+func TestWorkerReportResultBindingFailsClosedAtHostBoundary(t *testing.T) {
+	h, socket := startDomainTestHost(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	created, err := h.store.CreateTask(ctx, "work", "create-host-binding", "Host binding", "on-request", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = startStoreTaskForTest(h.store, ctx, "work", created.ID, 1001); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := h.store.BeginLaunch(ctx, "work", created.ID, store.LaunchSpec{Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unbound := &store.ResultInput{Kind: "markdown", Content: "unbound claim", Origin: "worker:test", EvidenceClass: "worker_report"}
+	if _, err = protocol.Call(ctx, socket, protocol.Request{Command: "add-result", Space: "work", RequestID: "host-unbound", ResultInput: unbound}); err == nil {
+		t.Fatal("unbound worker_report was not refused at the host boundary")
+	}
+	partial := &store.ResultInput{Kind: "markdown", Content: "partial claim", Origin: "worker:test", EvidenceClass: "worker_report", TaskID: created.ID}
+	if _, err = protocol.Call(ctx, socket, protocol.Request{Command: "add-result", Space: "work", RequestID: "host-partial", ResultInput: partial}); err == nil {
+		t.Fatal("worker_report with task but no intent was not refused at the host boundary")
+	}
+	defaulted := &store.ResultInput{Kind: "markdown", Content: "defaulted claim", Origin: "worker:test"}
+	if _, err = protocol.Call(ctx, socket, protocol.Request{Command: "add-result", Space: "work", RequestID: "host-defaulted", ResultInput: defaulted}); err == nil {
+		t.Fatal("class-defaulted unbound result was not refused at the host boundary")
+	}
+	bound := &store.ResultInput{Kind: "markdown", Content: "honest claim", Origin: "worker:test", EvidenceClass: "worker_report", TaskID: created.ID, WorkIntentID: intent.ID}
+	response, err := protocol.Call(ctx, socket, protocol.Request{Command: "add-result", Space: "work", RequestID: "host-bound", ResultInput: bound})
+	if err != nil || response.Result == nil || response.Result.WorkIntentID != intent.ID {
+		t.Fatalf("positively bound worker_report was not accepted: %+v %v", response, err)
+	}
+	independent := &store.ResultInput{Kind: "markdown", Content: "independent note", Origin: "thread:1", EvidenceClass: "operator_report"}
+	response, err = protocol.Call(ctx, socket, protocol.Request{Command: "add-result", Space: "work", RequestID: "host-independent", ResultInput: independent})
+	if err != nil || response.Result == nil || response.Result.EvidenceClass != "operator_report" {
+		t.Fatalf("explicitly independent result was not accepted: %+v %v", response, err)
+	}
+	// The legacy operator path is independent evidence and keeps working.
+	response, err = protocol.Call(ctx, socket, protocol.Request{Command: "add-result", Space: "work", RequestID: "host-legacy", Kind: "markdown", Text: "operator note", Origin: "thread:1"})
+	if err != nil || response.Result == nil || response.Result.EvidenceClass != "operator_report" {
+		t.Fatalf("legacy operator result was not honestly classified: %+v %v", response, err)
+	}
+}
+
+func TestWorkerLaunchWithoutKnowledgeWritesNoHandoffEvidence(t *testing.T) {
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	scripted := &scriptedLauncher{t: t, dir: dir, listOK: true}
+	h.SetLauncher(scripted)
+	socket := filepath.Join(dir, "host.sock")
+	ctx := context.Background()
+	root := t.TempDir()
+	created, err := h.store.CreateTask(ctx, "work", "create-zero-knowledge", "Zero knowledge", "on-request", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = startStoreTaskForTest(h.store, ctx, "work", created.ID, 1001); err != nil {
+		t.Fatal(err)
+	}
+	launched, err := protocol.Call(ctx, socket, protocol.Request{Command: "launch-worker", Space: "work", TaskID: created.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
+	if err != nil || launched.Task == nil || len(launched.Task.Intents) != 1 {
+		t.Fatalf("zero-knowledge launch: %+v %v", launched, err)
+	}
+	intent := launched.Task.Intents[0]
+	for i, arg := range scripted.args {
+		if strings.Contains(arg, "sum_knowledge") {
+			t.Fatalf("zero-source launch carried a knowledge label at arg %d: %v", i, scripted.args)
+		}
+	}
+	served, err := h.store.ServedSources(ctx, "work", 0, created.ID, intent.ID)
+	if err != nil || len(served) != 0 {
+		t.Fatalf("zero-source launch recorded served rows: %+v %v", served, err)
+	}
+	if count := countFilesUnder(t, filepath.Join(dir, "knowledge-handoffs")); count != 0 {
+		t.Fatalf("zero-source launch wrote %d handoff files", count)
 	}
 }

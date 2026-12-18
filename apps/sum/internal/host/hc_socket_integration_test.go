@@ -409,6 +409,9 @@ func TestApprovedSocketLaunchPublishesThroughRealGovernedReservation(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = h.store.EditMemory(ctx, "work", "memory-governed-socket", "notes", "governed socket knowledge", "space", "", 0, "tester", "test", now); err != nil {
+		t.Fatal(err)
+	}
 	machine, err := localMachineIdentity()
 	if err != nil {
 		t.Fatal(err)

@@ -107,7 +107,7 @@ func requireEpochScopedProviderQuestionIndex(t *testing.T, db *sql.DB) {
 func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 11 {
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || int64(version) != SchemaVersion {
 		t.Fatalf("migrated version=%d err=%v", version, err)
 	}
 	requireTableColumn(t, db, "action_intents", "grant_id")
@@ -229,6 +229,7 @@ func TestTaskProvenanceMigrationSeparatesDeliveredAttemptsFromPreparedWorkers(t 
 		`ALTER TABLE attempt_served_sources DROP COLUMN delivery_state`,
 		`ALTER TABLE attempt_served_sources DROP COLUMN delivered_at`,
 		`ALTER TABLE attempt_served_sources DROP COLUMN handoff_ref`,
+		`ALTER TABLE work_intents DROP COLUMN delegation_id`,
 		`INSERT INTO spaces(id,name) VALUES(1,'work')`,
 		`INSERT INTO attempt_served_sources(space_id,attempt_id,task_id,work_intent_id,source_type,name,scope,project_root,location,revision,content_hash,content,served_at) VALUES(1,7,0,0,'memory','thread notes','space','','',3,'hash-thread','thread content',1234)`,
 		`INSERT INTO attempt_served_sources(space_id,attempt_id,task_id,work_intent_id,source_type,name,scope,project_root,location,revision,content_hash,content,served_at) VALUES(1,0,42,9,'memory','worker notes','space','','',4,'hash-worker','worker content',5678)`,
@@ -248,7 +249,7 @@ func TestTaskProvenanceMigrationSeparatesDeliveredAttemptsFromPreparedWorkers(t 
 	}
 	defer migrated.Close()
 	var version int
-	if err = migrated.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 11 {
+	if err = migrated.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || int64(version) != SchemaVersion {
 		t.Fatalf("migrated version=%d err=%v", version, err)
 	}
 	requireTableColumn(t, migrated.db, "work_mutation_requests", "response_json")

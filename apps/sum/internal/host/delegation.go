@@ -58,7 +58,6 @@ func validDelegationToolInput(input delegateTaskToolInput) bool {
 
 func delegationTaskRequestID(input delegateTaskToolInput) string {
 	normalized := input
-	normalized.TaskID = 0
 	normalized.Cwd = filepath.Clean(input.Cwd)
 	normalized.PolicyPath = ""
 	normalized.Coordination = ""
@@ -73,14 +72,13 @@ func delegationTaskRequestID(input delegateTaskToolInput) string {
 	return "thread-delegate-task:" + hex.EncodeToString(digest[:])
 }
 
-func delegationIntent(task store.WorkTask, prompt string) *store.WorkIntent {
-	if len(task.Intents) == 0 {
+func delegationIntent(task store.WorkTask, delegationID string) *store.WorkIntent {
+	if delegationID == "" {
 		return nil
 	}
-	latest := task.Intents[len(task.Intents)-1]
-	for _, arg := range latest.Argv {
-		if arg == prompt {
-			return &latest
+	for index := len(task.Intents) - 1; index >= 0; index-- {
+		if task.Intents[index].DelegationID == delegationID {
+			return &task.Intents[index]
 		}
 	}
 	return nil
@@ -102,12 +100,8 @@ func delegationOutcome(state string, task store.WorkTask, intent *store.WorkInte
 	return outcome
 }
 
-func (h *Host) delegationLaunchRecovery(task store.WorkTask, input delegateTaskToolInput, trusted bool) (delegateTaskToolOutcome, bool, error) {
-	intent := delegationIntent(task, input.Prompt)
-	if intent == nil && trusted && len(task.Intents) != 0 {
-		latest := task.Intents[len(task.Intents)-1]
-		intent = &latest
-	}
+func (h *Host) delegationLaunchRecovery(task store.WorkTask, delegationID string) (delegateTaskToolOutcome, bool, error) {
+	intent := delegationIntent(task, delegationID)
 	if intent == nil {
 		if len(task.Intents) != 0 {
 			return delegateTaskToolOutcome{}, false, errors.New("delegation refused: the task already has a worker attempt for different instructions")
@@ -161,31 +155,30 @@ func (h *Host) delegateTask(ctx context.Context, attempt engine.Attempt, event e
 	if input.Coordination == "" && enrolled == "" {
 		return delegateTaskToolOutcome{}, errors.New("delegation requires an explicit shared admission coordination directory")
 	}
+	fingerprintDigest := sha256.Sum256([]byte("thread-delegate-task\x00" + key))
+	fingerprint := hex.EncodeToString(fingerprintDigest[:])
 	var task store.WorkTask
 	var err error
 	if input.TaskID != 0 {
 		task, err = h.store.InspectTask(ctx, attempt.Space, input.TaskID, now)
+		if err != nil {
+			return delegateTaskToolOutcome{}, err
+		}
+		// A successful claim either newly binds a task with no worker history or
+		// proves that this exact delegation was already bound to it. That durable
+		// binding is what makes retries safe without persisting private launch argv.
+		if _, err = h.store.ClaimThreadDelegation(ctx, attempt.Space, key+":bind", task.ID, fingerprint); err != nil {
+			return delegateTaskToolOutcome{}, err
+		}
 	} else {
-		task, err = h.store.CreateTask(ctx, attempt.Space, key, strings.TrimSpace(input.Title), "on-request", now)
+		// Creation and binding commit in one SQLite transaction, so a conflicting
+		// bind can never leave an orphan task behind.
+		task, err = h.store.CreateTaskWithThreadDelegation(ctx, attempt.Space, key, strings.TrimSpace(input.Title), "on-request", key+":bind", fingerprint, now)
+		if err != nil {
+			return delegateTaskToolOutcome{}, err
+		}
 	}
-	if err != nil {
-		return delegateTaskToolOutcome{}, err
-	}
-	fingerprintPayload, fingerprintErr := json.Marshal(struct {
-		TaskID int64  `json:"task_id"`
-		Input  string `json:"input"`
-	}{task.ID, key})
-	if fingerprintErr != nil {
-		return delegateTaskToolOutcome{}, fingerprintErr
-	}
-	fingerprintDigest := sha256.Sum256(fingerprintPayload)
-	// A successful claim either newly binds a task with no worker history or
-	// proves that this exact delegation was already bound to it. That durable
-	// binding is what makes retries safe without persisting private launch argv.
-	if _, err = h.store.ClaimThreadDelegation(ctx, attempt.Space, key+":bind", task.ID, hex.EncodeToString(fingerprintDigest[:])); err != nil {
-		return delegateTaskToolOutcome{}, err
-	}
-	if outcome, found, recoveryErr := h.delegationLaunchRecovery(task, input, true); found || recoveryErr != nil {
+	if outcome, found, recoveryErr := h.delegationLaunchRecovery(task, key); found || recoveryErr != nil {
 		return outcome, recoveryErr
 	}
 	task, err = h.ensureDelegationTaskActive(ctx, attempt.Space, task, key, now)
@@ -206,15 +199,12 @@ func (h *Host) delegateTask(ctx context.Context, attempt engine.Attempt, event e
 	if task.Selection.ReservationState == admission.Uncertain {
 		return delegateTaskToolOutcome{}, errors.New("delegation admission is uncertain and must be reconciled")
 	}
-	launchRequest := protocol.Request{Command: "launch-worker", Space: attempt.Space, TaskID: task.ID, Profile: "auto", Parentage: "no_parent", Cwd: input.Cwd, Text: input.Prompt, PolicyPath: input.PolicyPath, Coordination: input.Coordination, Repo: input.Repo}
+	launchRequest := protocol.Request{Command: "launch-worker", Space: attempt.Space, TaskID: task.ID, Profile: "auto", Parentage: "no_parent", Cwd: input.Cwd, Text: input.Prompt, PolicyPath: input.PolicyPath, Coordination: input.Coordination, Repo: input.Repo, DelegationID: key}
 	task, err = h.launchWorker(ctx, launchRequest, now)
 	if err != nil {
 		return delegateTaskToolOutcome{}, fmt.Errorf("delegation launch failed: %w", err)
 	}
-	intent := delegationIntent(task, input.Prompt)
-	if intent == nil && len(task.Intents) > 0 {
-		intent = &task.Intents[len(task.Intents)-1]
-	}
+	intent := delegationIntent(task, key)
 	if intent == nil || task.Writer == nil || !task.Writer.Claimed {
 		return delegateTaskToolOutcome{}, errors.New("delegation launch did not publish a claimed writer")
 	}
