@@ -346,6 +346,21 @@ func TestNotionReconciliationMetadataArrayStaysUncertainWithoutPageContent(t *te
 	}
 }
 
+func TestNotionQueryOnlySearchResultsRejectConflictingDestinationAliases(t *testing.T) {
+	input := map[string]any{"query": "q"}
+	for name, resultJSON := range map[string]string{
+		"id aliases":     `{"structuredContent":{"results":[{"id":"a","page_id":"b"}]}}`,
+		"parent aliases": `{"structuredContent":{"results":[{"database_id":"a","parent_id":"b"}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := enforceMCPDestination("notion.search", input, jsontext.Value(resultJSON), false)
+			if err == nil || !strings.Contains(err.Message, "conflicting destination aliases") {
+				t.Fatalf("query-only search conflict was not fail-closed: %+v", err)
+			}
+		})
+	}
+}
+
 func TestNotionExactActionMarkerRequiresTokenBoundary(t *testing.T) {
 	if !hasExactActionMarker("prefix\n<!-- sum-action:ac_exact -->", "ac_exact") {
 		t.Fatal("exact action marker in a bounded HTML marker was not recognized")

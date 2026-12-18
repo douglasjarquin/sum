@@ -30,11 +30,14 @@ type ActionError struct {
 	// Data is machine-readable RPC error evidence used only inside the adapter
 	// boundary. It is never journaled or emitted as a receipt.
 	Data jsontext.Value
-	// PrivateBody is the bounded raw provider error response. It is available
-	// only for local protocol disambiguation and is never journaled verbatim.
+	// PrivateBody is the bounded provider error response. Raw bytes may exist
+	// only inside the adapter boundary for exact protocol disambiguation; they
+	// are redacted or cleared before an action error crosses that boundary and
+	// are never journaled verbatim.
 	PrivateBody jsontext.Value
-	// PreDispatch is true only when the failure is proven local: no bytes were
-	// ever transmitted to the provider, so no remote side effect is possible.
+	// PreDispatch is true only when the failure is proven to have happened before
+	// the requested mutating operation was transmitted, so that operation cannot
+	// have caused a remote side effect.
 	PreDispatch bool
 }
 
@@ -260,15 +263,17 @@ func copyPayload(object map[string]any, omit ...string) jsontext.Value {
 func redactValue(value any, secrets []string) any {
 	switch typed := value.(type) {
 	case map[string]any:
+		redacted := make(map[string]any, len(typed))
 		for key, item := range typed {
-			lower := strings.ToLower(key)
+			redactedKey := redactString(key, secrets...)
+			lower := strings.ToLower(redactedKey)
 			if strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "authorization") || strings.Contains(lower, "code_verifier") || lower == "code" {
-				typed[key] = "[redacted]"
+				redacted[redactedKey] = "[redacted]"
 			} else {
-				typed[key] = redactValue(item, secrets)
+				redacted[redactedKey] = redactValue(item, secrets)
 			}
 		}
-		return typed
+		return redacted
 	case []any:
 		for index, item := range typed {
 			typed[index] = redactValue(item, secrets)
@@ -446,12 +451,19 @@ func doProviderHTTPRaw(ctx context.Context, client *http.Client, method, endpoin
 		message = "provider write outcome is uncertain"
 	}
 	class, retryAfterMS := classifyProviderStatus(response, now)
-	return nil, &ActionError{Kind: kind, Message: message, Class: class, StatusCode: response.StatusCode, RetryAfterMS: retryAfterMS, PrivateBody: redactJSON(responseBody, secrets...)}
+	return nil, &ActionError{Kind: kind, Message: message, Class: class, StatusCode: response.StatusCode, RetryAfterMS: retryAfterMS, PrivateBody: jsontext.Value(responseBody).Clone()}
+}
+
+func redactActionErrorPrivateBody(actionErr *ActionError, secrets ...string) {
+	if actionErr != nil && len(actionErr.PrivateBody) != 0 {
+		actionErr.PrivateBody = redactJSON(actionErr.PrivateBody, secrets...)
+	}
 }
 
 func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time, extraSecrets ...string) (jsontext.Value, *ActionError) {
 	raw, actionErr := doProviderHTTPRaw(ctx, client, method, endpoint, payload, credential, mutating, headers, now, extraSecrets...)
 	if actionErr != nil {
+		redactActionErrorPrivateBody(actionErr, redactionSecrets(credential, extraSecrets)...)
 		return nil, actionErr
 	}
 	return redactJSON(raw, redactionSecrets(credential, extraSecrets)...), nil

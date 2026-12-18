@@ -742,14 +742,39 @@ func (m *Manager) discardEpochCustody(ctx context.Context, connectionID, account
 	}
 	artifactErr := m.discardAttemptArtifacts(ctx, attempts)
 	deleteErrs := []error{artifactErr}
-	for _, ref := range proofRefs {
-		deleteErrs = append(deleteErrs, m.custody.Delete(ctx, ref))
+	for _, row := range proofRefs {
+		if row.ConnectionID != connectionID || (proofEpoch != "" && row.AccountEpoch != proofEpoch) {
+			continue
+		}
+		deleteErrs = append(deleteErrs, m.deleteOwnedSettlementProof(ctx, row))
 	}
 	return errors.Join(append(deleteErrs,
 		m.custody.Delete(ctx, CredentialKey(connectionID, accountEpoch)),
 		m.custody.Delete(ctx, clientSecretKey(connectionID, accountEpoch)),
 		m.custody.Delete(ctx, relaySecretKey(connectionID, accountEpoch)),
 	)...)
+}
+
+// deleteOwnedSettlementProof deletes only a custody record whose journal tuple
+// derives exactly the stored reference and whose plaintext credential role is a
+// settlement proof. Substituted refs and wrong-role credentials are outside the
+// cleanup contract and are never deleted through a journaled pointer.
+func (m *Manager) deleteOwnedSettlementProof(ctx context.Context, row store.SettlementProofRefRow) error {
+	derivedRef := row.DerivedRef()
+	if row.SettlementReceiptRef != derivedRef {
+		return nil
+	}
+	if m.custody.State(ctx, derivedRef) == StateUnavailable {
+		return nil
+	}
+	record, err := m.custody.Get(ctx, derivedRef)
+	if err != nil {
+		return err
+	}
+	if record.Credential.TokenType != "settlement-proof" {
+		return nil
+	}
+	return m.custody.Delete(ctx, derivedRef)
 }
 
 func (m *Manager) DiscardEpoch(ctx context.Context, connectionID, accountEpoch string) error {

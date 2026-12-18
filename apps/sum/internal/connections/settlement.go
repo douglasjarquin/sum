@@ -2,8 +2,6 @@ package connections
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -205,14 +203,12 @@ func (g *Gateway) transmitSettlement(ctx context.Context, question store.Provide
 	outcome, actionErr := validation.settler.SettleQuestion(sendCtx, SettleQuestionRequest{Connection: validation.connection, Credential: credential, ProviderRequestID: question.ProviderRequestID, RequestVersion: question.ProviderRequestVersion, Operation: question.SettlementOperation, Choice: question.SettledChoice, ContinuationRef: question.ContinuationRef, IdempotencyKey: question.SettlementRemoteKey, Now: g.now(), ExpiresAt: question.ExpiresAt, Clock: g.now})
 	cancel()
 	if actionErr != nil {
-		if actionErr.Kind == settlementExpiredKind {
-			expired, expireErr := g.store.ExpireQuestionSettlement(ctx, question.QuestionID, question.SettlementRemoteKey, g.now().UnixMilli())
-			if expireErr != nil {
-				return question, expireErr
-			}
-			return expired, nil
-		}
 		if actionErr.PreDispatch {
+			if expired, due, expireErr := g.expireSettlementIfDue(ctx, question); expireErr != nil {
+				return question, expireErr
+			} else if due {
+				return expired, nil
+			}
 			return g.noteSettlementError(ctx, question, actionErr.Message)
 		}
 		if actionErr.Kind == "uncertain" {
@@ -230,8 +226,7 @@ func (g *Gateway) transmitSettlement(ctx context.Context, question store.Provide
 // the exact settlement identity without containing or revealing the provider
 // continuation token itself.
 func settlementProofRef(question store.ProviderQuestion) string {
-	sum := sha256.Sum256([]byte("settlement-proof\x00" + question.ConnectionID + "\x00" + question.AccountEpoch + "\x00" + question.QuestionID + "\x00" + question.ProviderRequestID + "\x00" + fmt.Sprint(question.ProviderRequestVersion) + "\x00" + question.SettlementRemoteKey))
-	return "settlement-proof/" + hex.EncodeToString(sum[:])
+	return store.SettlementProofRef(question)
 }
 
 func publicSettlementReceipt(question store.ProviderQuestion, choice, ref, evidenceKind string) (jsontext.Value, error) {

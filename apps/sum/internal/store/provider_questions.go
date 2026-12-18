@@ -707,31 +707,33 @@ func (s *Store) RevalidateProviderQuestions(ctx context.Context, now int64) erro
 	return tx.Commit()
 }
 
-// ListSettlementProofRefs returns the distinct opaque custody references
-// journaled for a connection. An empty epoch selects every epoch so connection
-// removal can also collect proofs left behind by earlier replacement cleanup.
-func (s *Store) ListSettlementProofRefs(ctx context.Context, connectionID, accountEpoch string) ([]string, error) {
+// ListSettlementProofRefs returns the exact settlement identity tuples behind
+// journaled opaque custody references. An empty epoch selects every epoch so
+// connection removal can also collect proofs left behind by earlier replacement
+// cleanup. Callers must recompute DerivedRef before using SettlementReceiptRef.
+func (s *Store) ListSettlementProofRefs(ctx context.Context, connectionID, accountEpoch string) ([]SettlementProofRefRow, error) {
 	if connectionID == "" {
 		return nil, errors.New("settlement proof cleanup requires a connection")
 	}
-	query := `SELECT DISTINCT settlement_receipt_ref FROM provider_questions WHERE connection_id=? AND settlement_receipt_ref!=''`
+	query := `SELECT connection_id,account_epoch,question_id,provider_request_id,provider_request_version,settlement_remote_key,settlement_receipt_ref FROM provider_questions WHERE connection_id=? AND settlement_receipt_ref!=''`
 	args := []any{connectionID}
 	if accountEpoch != "" {
 		query += ` AND account_epoch=?`
 		args = append(args, accountEpoch)
 	}
+	query += ` ORDER BY question_id`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	refs := make([]string, 0)
+	refs := make([]SettlementProofRefRow, 0)
 	for rows.Next() {
-		var ref string
-		if err := rows.Scan(&ref); err != nil {
+		var row SettlementProofRefRow
+		if err := rows.Scan(&row.ConnectionID, &row.AccountEpoch, &row.QuestionID, &row.ProviderRequestID, &row.ProviderRequestVersion, &row.SettlementRemoteKey, &row.SettlementReceiptRef); err != nil {
 			return nil, err
 		}
-		refs = append(refs, ref)
+		refs = append(refs, row)
 	}
 	return refs, rows.Err()
 }

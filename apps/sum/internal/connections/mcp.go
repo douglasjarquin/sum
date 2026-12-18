@@ -853,9 +853,11 @@ func (t *mcpTransport) callToolWithBoundary(ctx context.Context, connection stor
 func (t *mcpTransport) callToolAttempt(ctx context.Context, connection store.Connection, credential auth.Credential, tool string, arguments map[string]any, mutating bool, now time.Time, allowSessionRetry bool, boundary *mcpDispatchBoundary, extraSecrets []string) (jsontext.Value, *store.ProviderQuestionInput, *ActionError) {
 	session, actionErr := t.ensureSession(ctx, connection, credential, now, extraSecrets)
 	if actionErr != nil {
+		actionErr.PreDispatch = true
 		return nil, nil, actionErr
 	}
 	if actionErr = t.requireTool(session, tool); actionErr != nil {
+		actionErr.PreDispatch = true
 		return nil, nil, actionErr
 	}
 	if err := validateMCPToolArguments(tool, session.tools[tool], arguments); err != nil {
@@ -902,7 +904,14 @@ func (t *mcpTransport) callToolAttempt(ctx context.Context, connection store.Con
 			kind = "duplicate_settlement"
 		}
 		secrets := redactionSecrets(credential, extraSecrets)
-		return nil, nil, &ActionError{Kind: kind, Message: "mcp tool call was rejected: " + redactString(outcome.rpcError.Message, secrets...), Class: rpcErrorClass(outcome.rpcError), Data: redactOptionalJSON(outcome.rpcError.Data, secrets...)}
+		var publicData jsontext.Value
+		var privateBody jsontext.Value
+		if tool == mcpToolSettleQuestion {
+			privateBody = outcome.rpcError.Data.Clone()
+		} else {
+			publicData = redactOptionalJSON(outcome.rpcError.Data, secrets...)
+		}
+		return nil, nil, &ActionError{Kind: kind, Message: "mcp tool call was rejected: " + redactString(outcome.rpcError.Message, secrets...), Class: rpcErrorClass(outcome.rpcError), Data: publicData, PrivateBody: privateBody}
 	}
 	question := findProviderQuestion(outcome.result, nil, credential, now, extraSecrets...)
 	if question != nil {

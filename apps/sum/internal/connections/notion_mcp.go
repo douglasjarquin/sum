@@ -173,21 +173,26 @@ func enforceMCPDestination(actionID string, input map[string]any, result jsontex
 	if wantParent == "" {
 		wantParent = stringField(input, "database_id")
 	}
-	if wantPage == "" && wantWorkspace == "" && wantParent == "" {
-		return nil
-	}
 	if actionID == "notion.search" {
-		if wantWorkspace == "" && wantParent == "" {
-			return nil
-		}
+		scoped := wantWorkspace != "" || wantParent != ""
 		structured := toolResultStructured(result)
 		if structured == nil {
-			return destinationVerificationError(mutating, "mcp search result carried no verifiable structured scope")
+			if scoped {
+				return destinationVerificationError(mutating, "mcp search result carried no verifiable structured scope")
+			}
+			return nil
 		}
 		if _, _, _, conflict := scopeFromObject(structured); conflict {
 			return destinationVerificationError(mutating, "mcp search result carried conflicting destination aliases")
 		}
-		items, ok := structured["results"].([]any)
+		rawItems, hasResults := structured["results"]
+		if !hasResults {
+			if scoped {
+				return destinationVerificationError(mutating, "mcp search result carried no verifiable result list")
+			}
+			return nil
+		}
+		items, ok := rawItems.([]any)
 		if !ok {
 			return destinationVerificationError(mutating, "mcp search result carried no verifiable result list")
 		}
@@ -214,6 +219,9 @@ func enforceMCPDestination(actionID string, input map[string]any, result jsontex
 				}
 			}
 		}
+		return nil
+	}
+	if wantPage == "" && wantWorkspace == "" && wantParent == "" {
 		return nil
 	}
 	pageID, workspaceID, resultParent, conflict := mcpResultScope(result)
@@ -286,6 +294,31 @@ func hasExactActionMarker(content, actionCallID string) bool {
 	}
 }
 
+// exactMarkerReconciliationReceipt is an allowlisted public evidence record.
+// It carries the host-generated marker and verified destination labels needed to
+// understand the reconciliation decision, never the provider's raw readback body.
+func exactMarkerReconciliationReceipt(result jsontext.Value, actionCallID string, secrets ...string) jsontext.Value {
+	pageID, workspaceID, parentID, _ := mcpResultScope(result)
+	fields := map[string]string{
+		"evidence":      "exact_action_marker",
+		"action_marker": "sum-action:" + actionCallID,
+	}
+	if pageID != "" {
+		fields["page_id"] = pageID
+	}
+	if workspaceID != "" {
+		fields["workspace_id"] = workspaceID
+	}
+	if parentID != "" {
+		fields["parent_id"] = parentID
+	}
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return jsontext.Value(`{"redacted_receipt":true}`)
+	}
+	return redactJSON(body, secrets...)
+}
+
 func (a *notionMCPAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential, extraSecrets ...string) (ReconciliationResult, error) {
 	if intent.ActionID != "notion.update_page" && intent.ActionID != "notion.append_brief" {
 		return ReconciliationResult{}, errors.New("reconciliation is not implemented for this action")
@@ -307,13 +340,12 @@ func (a *notionMCPAdapter) Reconcile(ctx context.Context, connection store.Conne
 	if enforceErr := enforceMCPDestination("notion.read_page", arguments, result, false); enforceErr != nil {
 		return ReconciliationResult{}, errors.New(enforceErr.Message)
 	}
-	receipt := redactJSON([]byte(result.String()), redactionSecrets(credential, extraSecrets)...)
 	content, present := pageContentEvidence(result)
 	if !present {
 		return ReconciliationResult{State: ReconcileUncertain, Reason: "provider readback carried no authoritative page content"}, nil
 	}
 	if hasExactActionMarker(content, intent.ActionCallID) {
-		return ReconciliationResult{Receipt: receipt, State: ReconcileConfirmed}, nil
+		return ReconciliationResult{Receipt: exactMarkerReconciliationReceipt(result, intent.ActionCallID, redactionSecrets(credential, extraSecrets)...), State: ReconcileConfirmed}, nil
 	}
 	return ReconciliationResult{State: ReconcileFailed, Reason: "provider readback verified page content without the exact action marker"}, nil
 }
@@ -373,6 +405,22 @@ func exactMCPDuplicateSettlement(data jsontext.Value, requestID string, requestV
 	return ok && wire.RequestID == requestID && version == requestVersion
 }
 
+// sanitizeSettlementActionError removes provider-controlled RPC details before
+// settlement errors can be journaled. During a duplicate conflict the proof may
+// exist only at the provider, so exact-string redaction cannot yet know every
+// secret the provider could echo; the typed kind and local transport diagnosis
+// are the safe public evidence.
+func sanitizeSettlementActionError(actionErr *ActionError) {
+	if actionErr == nil {
+		return
+	}
+	actionErr.Data = nil
+	actionErr.PrivateBody = nil
+	if strings.HasPrefix(actionErr.Message, "mcp tool call was rejected:") {
+		actionErr.Message = "provider settlement operation was rejected"
+	}
+}
+
 func (a *notionMCPAdapter) SettleQuestion(ctx context.Context, request SettleQuestionRequest) (SettlementOutcome, *ActionError) {
 	var outcome SettlementOutcome
 	if endpointErr := validateSettlementEndpoint(request.Connection.ServerURL); endpointErr != nil {
@@ -392,11 +440,15 @@ func (a *notionMCPAdapter) SettleQuestion(ctx context.Context, request SettleQue
 	boundary := &mcpDispatchBoundary{expiresAt: request.ExpiresAt, clock: settlementRequestClock(request)}
 	result, _, actionErr := a.transport.callToolWithBoundary(ctx, request.Connection, request.Credential, mcpToolSettleQuestion, arguments, true, request.Now, boundary)
 	if actionErr != nil {
-		if actionErr.Kind == "duplicate_settlement" && !exactMCPDuplicateSettlement(actionErr.Data, request.ProviderRequestID, request.RequestVersion) {
-			if len(actionErr.Data) == 0 {
-				return outcome, &ActionError{Kind: "uncertain", Message: "mcp settlement conflict carried no duplicate evidence", Class: "transport"}
+		evidence := actionErr.PrivateBody.Clone()
+		sanitizeSettlementActionError(actionErr)
+		if actionErr.Kind == "duplicate_settlement" {
+			if !exactMCPDuplicateSettlement(evidence, request.ProviderRequestID, request.RequestVersion) {
+				if len(evidence) == 0 {
+					return outcome, &ActionError{Kind: "uncertain", Message: "mcp settlement conflict carried no duplicate evidence", Class: "transport"}
+				}
+				return outcome, &ActionError{Kind: "failed", Message: "mcp settlement conflict did not prove an exact duplicate"}
 			}
-			return outcome, &ActionError{Kind: "failed", Message: "mcp settlement conflict did not prove an exact duplicate", Data: actionErr.Data.Clone()}
 		}
 		return outcome, actionErr
 	}
@@ -432,6 +484,7 @@ func (a *notionMCPAdapter) InspectSettlement(ctx context.Context, connection sto
 	arguments := map[string]any{"request_id": providerRequestID, "version": requestVersion}
 	result, _, actionErr := a.transport.callTool(ctx, connection, credential, mcpToolQuestionStatus, arguments, false, now)
 	if actionErr != nil {
+		sanitizeSettlementActionError(actionErr)
 		return status, actionErr
 	}
 	raw := toolResultStructuredValue(result)

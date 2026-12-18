@@ -370,25 +370,30 @@ func (g *Gateway) CredentialReady(ctx context.Context, connectionID string) (boo
 
 // activeSettlementProofSecrets enumerates live settlement-proof material for
 // redaction only. A proof-carrying write can become uncertain after dispatch,
-// so readback receipts must be scrubbed with every ready proof in the exact
-// connection epoch before they are journaled or returned.
+// so every journaled proof in the exact connection epoch must be ready before
+// readback is attempted; a missing, substituted, or wrong-role record fails
+// closed instead of letting raw provider evidence reach ReceiptJSON.
 func (g *Gateway) activeSettlementProofSecrets(ctx context.Context, connectionID, accountEpoch string) ([]string, error) {
-	refs, err := g.store.ListSettlementProofRefs(ctx, connectionID, accountEpoch)
+	rows, err := g.store.ListSettlementProofRefs(ctx, connectionID, accountEpoch)
 	if err != nil {
 		return nil, err
 	}
-	secrets := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		if g.custody.State(ctx, ref) != auth.StateReady {
-			continue
+	secrets := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if row.ConnectionID != connectionID || row.AccountEpoch != accountEpoch || row.SettlementReceiptRef != row.DerivedRef() {
+			return nil, errors.New("settlement proof reference does not match the exact journaled settlement identity")
 		}
-		record, getErr := g.custody.Get(ctx, ref)
+		if g.custody.State(ctx, row.SettlementReceiptRef) != auth.StateReady {
+			return nil, errors.New("settlement proof custody needed for receipt redaction is unavailable")
+		}
+		record, getErr := g.custody.Get(ctx, row.SettlementReceiptRef)
 		if getErr != nil {
 			return nil, errors.New("settlement proof custody needed for receipt redaction is unreadable")
 		}
-		if record.Credential.TokenType == "settlement-proof" && record.Credential.AccessToken != "" {
-			secrets = append(secrets, record.Credential.AccessToken)
+		if record.Credential.TokenType != "settlement-proof" || record.Credential.AccessToken == "" {
+			return nil, errors.New("settlement proof custody record has the wrong credential role")
 		}
+		secrets = append(secrets, record.Credential.AccessToken)
 	}
 	return secrets, nil
 }

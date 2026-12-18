@@ -127,12 +127,14 @@ func settleQuestionREST(ctx context.Context, client *http.Client, request Settle
 	}
 	raw, actionErr := doProviderHTTPRaw(ctx, client, http.MethodPost, endpoint, jsontext.Value(body), request.Credential, true, nil, request.Now)
 	if actionErr != nil {
+		privateBody := actionErr.PrivateBody.Clone()
 		if actionErr.StatusCode == http.StatusConflict {
-			actionErr.Kind = classifySettlementConflict(actionErr.PrivateBody, request.ProviderRequestID, request.RequestVersion)
+			actionErr.Kind = classifySettlementConflict(privateBody, request.ProviderRequestID, request.RequestVersion)
 			if actionErr.Kind == "uncertain" {
 				actionErr.Message = "provider settlement conflict evidence was malformed"
 			}
 		}
+		actionErr.PrivateBody = nil
 		return outcome, actionErr
 	}
 	wire, decodeErr := decodeSettlementWire(raw, request.ProviderRequestID, request.RequestVersion)
@@ -171,6 +173,7 @@ func inspectSettlementREST(ctx context.Context, client *http.Client, connection 
 	}
 	raw, actionErr := doProviderHTTPRaw(ctx, client, http.MethodGet, endpoint, nil, credential, false, nil, now)
 	if actionErr != nil {
+		actionErr.PrivateBody = nil
 		return status, actionErr
 	}
 	wire, decodeErr := decodeSettlementWire(raw, providerRequestID, requestVersion)

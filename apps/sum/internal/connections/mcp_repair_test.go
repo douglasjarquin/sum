@@ -1,6 +1,7 @@
 package connections
 
 import (
+	"bytes"
 	"context"
 	stdjson "encoding/json"
 	"encoding/json/jsontext"
@@ -631,4 +632,34 @@ func TestMCPClosedToolSchemasFailClosed(t *testing.T) {
 			t.Fatalf("closed-schema invalid arguments dispatched %d writes", got)
 		}
 	})
+}
+
+func TestSettlementMCPPrecisionLosingDuplicateConflictDoesNotReadBack(t *testing.T) {
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.append_brief"}, nil)
+	var intercepted atomic.Int64
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+		if !bytes.Contains(raw, []byte(`"provider_settle_question"`)) {
+			return false
+		}
+		intercepted.Add(1)
+		id := mcpRequestID(t, raw)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32010,"message":"settlement already recorded","data":{"duplicate_settlement":true,"request_id":"rq-mcp-precision","version":1.00000000000000001}}}`, id)
+		return true
+	}
+	question := raiseDirectSettlementQuestion(t, fixture, "rq-mcp-precision", 1, 0)
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "mcp-precision-answer"))
+	if err == nil {
+		t.Fatalf("precision-losing MCP conflict unexpectedly succeeded: %+v", settled)
+	}
+	if settled.State != "settling" {
+		t.Fatalf("precision-losing MCP conflict state %q, want settling", settled.State)
+	}
+	if got := intercepted.Load(); got != 1 {
+		t.Fatalf("intercepted MCP settlement count %d, want exactly 1", got)
+	}
+	if got := fake.ToolCalls(mcpToolQuestionStatus); got != 0 {
+		t.Fatalf("precision-losing MCP conflict triggered %d unwarranted readbacks", got)
+	}
 }

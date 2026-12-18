@@ -37,3 +37,15 @@ func TestGoogleDriveExecuteRejectsUnsafeFolderID(t *testing.T) {
 		t.Fatalf("unsafe folder ids reached the provider %d times", calls.Load())
 	}
 }
+
+func TestRedactJSONScrubsSecretBearingObjectKeysRecursively(t *testing.T) {
+	const secret = "test-only-redaction-key-secret"
+	raw := jsontext.Value(`{"outer":{"` + secret + `":"echo"},"items":[{"` + secret + `":"echo"}],"text":"prefix ` + secret + ` suffix"}`)
+	redacted := redactJSON(raw, secret)
+	if strings.Contains(redacted.String(), secret) {
+		t.Fatalf("redacted JSON still carries the secret-bearing key or value: %s", redacted.String())
+	}
+	if !strings.Contains(redacted.String(), "[redacted]") {
+		t.Fatalf("redacted JSON did not preserve redaction evidence: %s", redacted.String())
+	}
+}

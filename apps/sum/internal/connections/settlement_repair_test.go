@@ -494,6 +494,7 @@ func TestSettlementConflictClassificationRequiresExactDuplicateEvidence(t *testi
 		{name: "definitive non duplicate", body: `{"duplicate_settlement":false,"request_id":"rq-conflict","version":1}`, want: "failed"},
 		{name: "wrong request identity", body: `{"duplicate_settlement":true,"request_id":"rq-other","version":1}`, want: "failed"},
 		{name: "wrong version", body: `{"duplicate_settlement":true,"request_id":"rq-conflict","version":2}`, want: "failed"},
+		{name: "precision-losing version", body: `{"duplicate_settlement":true,"request_id":"rq-conflict","version":1.00000000000000001}`, want: "failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -680,7 +681,7 @@ func TestSettlementMCPProofIsRedactedFromRPCErrorAndSQLite(t *testing.T) {
 	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
 		if echoErrors.Load() && tool == mcpToolNotionAppendBrief {
 			token := strict.Token()
-			return mcptest.ToolOutcome{RPCCode: -32000, RPCMessage: "rejected echoed proof " + token, RPCData: map[string]any{"document": token}}
+			return mcptest.ToolOutcome{RPCCode: -32000, RPCMessage: "rejected echoed proof " + token, RPCData: map[string]any{"document": token, "nested": map[string]any{token: "echo"}, token: "echo"}}
 		}
 		return strict.Hook(tool, arguments)
 	}
@@ -898,6 +899,7 @@ func TestSettlementRESTRestartedMutationForwardsUnredactedProof(t *testing.T) {
 	const token = "test-only-rest-mutation-proof"
 	var mu sync.Mutex
 	var proofHeader string
+	mutationPosts := 0
 	fixture := newGatewayFixture(t, "google", []string{"google.drive.search"}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -906,8 +908,15 @@ func TestSettlementRESTRestartedMutationForwardsUnredactedProof(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/mutate":
 			mu.Lock()
 			proofHeader = r.Header.Get("X-Sum-Settlement-Proof")
+			mutationPosts++
+			posts := mutationPosts
 			mu.Unlock()
-			_, _ = io.WriteString(w, `{"document":"`+token+`"}`)
+			if posts == 1 {
+				_, _ = io.WriteString(w, `{"document":"`+token+`","`+token+`":"echo"}`)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"provider rejected the proofed mutation","`+token+`":"echo"},"`+token+`":"echo"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -941,6 +950,14 @@ func TestSettlementRESTRestartedMutationForwardsUnredactedProof(t *testing.T) {
 	if result.Intent == nil || result.Intent.State != "confirmed" || strings.Contains(result.Intent.ReceiptJSON, token) {
 		t.Fatalf("restarted REST mutation journaled leaked proof: %+v", result.Intent)
 	}
+
+	failedResult, failedErr := restarted.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "google.drive.search", Input: jsontext.Value(`{"query":"restart mutation error"}`), IdempotencyKey: "rest-restart-mutation-error", SettlementQuestionID: question.QuestionID})
+	if failedErr == nil {
+		t.Fatalf("provider mutation rejection unexpectedly succeeded: %+v", failedResult)
+	}
+	if strings.Contains(failedErr.Error(), token) || (failedResult.Intent != nil && strings.Contains(failedResult.Intent.ErrorText, token)) {
+		t.Fatalf("restarted REST mutation error leaked echoed proof: err=%v intent=%+v", failedErr, failedResult.Intent)
+	}
 	if err = fixture.store.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
@@ -959,7 +976,7 @@ func TestSettlementMCPProofIsRedactedFromFollowUpQuestion(t *testing.T) {
 	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
 		if followup.Load() && tool == mcpToolNotionAppendBrief {
 			token := strict.Token()
-			return mcptest.ToolOutcome{Question: &mcptest.Question{RequestID: "rq-followup-redaction", Version: 1, Action: "provider.confirm_followup", Target: map[string]any{"document": token}, Choices: []string{"allow", "decline"}, Continuation: token, ExpiresInMS: 60000}}
+			return mcptest.ToolOutcome{Question: &mcptest.Question{RequestID: "rq-followup-redaction", Version: 1, Action: "provider.confirm_followup", Target: map[string]any{"document": token, "nested": map[string]any{token: "echo"}, token: "echo"}, Choices: []string{"allow", "decline"}, Continuation: token, ExpiresInMS: 60000}}
 		}
 		return strict.Hook(tool, arguments)
 	}
@@ -1003,7 +1020,7 @@ func TestSettlementMCPProofIsRedactedFromPreflightQuestionAndError(t *testing.T)
 	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
 		if poisonPreflight.Load() && tool == mcpToolNotionReadPage {
 			token := strict.Token()
-			return mcptest.ToolOutcome{RPCCode: -32000, RPCMessage: "preflight echoed proof " + token, RPCData: map[string]any{"document": token}}
+			return mcptest.ToolOutcome{RPCCode: -32000, RPCMessage: "preflight echoed proof " + token, RPCData: map[string]any{"document": token, "nested": map[string]any{token: "echo"}, token: "echo"}}
 		}
 		return strict.Hook(tool, arguments)
 	}
@@ -1041,6 +1058,47 @@ func TestSettlementMCPProofIsRedactedFromPreflightQuestionAndError(t *testing.T)
 	}
 }
 
+func TestSettlementMCPProofIsRedactedFromSuccessReceiptKeys(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	var poisonSuccess atomic.Bool
+	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		outcome := strict.Hook(tool, arguments)
+		if poisonSuccess.Load() && tool == mcpToolNotionAppendBrief {
+			token := strict.Token()
+			outcome.Structured = map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "parent_id": "parent-1", "document": token, "nested": map[string]any{token: "echo"}, token: "echo"}
+		}
+		return outcome
+	}
+	fixture, _ := newMCPNotionFixture(t, []string{"notion.append_brief"}, hook)
+	question := raiseWriteQuestion(t, fixture, "settle-success-key-redaction")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "success-key-redaction-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("settlement before success-key redaction probe: %+v %v", settled, err)
+	}
+	token := strict.Token()
+	poisonSuccess.Store(true)
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"needs-approval"}`), IdempotencyKey: "settle-success-key-redaction", TaskID: 7, RunID: 8, StepID: 1, SettlementQuestionID: question.QuestionID})
+	if err != nil {
+		t.Fatalf("proofed write after settlement: %+v %v", result, err)
+	}
+	if strings.Contains(result.Receipt.String(), token) {
+		t.Fatalf("success receipt leaked the proof through a key: %s", result.Receipt.String())
+	}
+	if result.Intent == nil || strings.Contains(result.Intent.ReceiptJSON, token) {
+		t.Fatalf("journaled success receipt leaked the proof through a key: %+v", result.Intent)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, readErr := os.ReadFile(fixture.storePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("raw SQLite bytes contain the proof echoed as a success receipt key")
+	}
+}
+
 type scriptedSettlementClock struct {
 	calls atomic.Int64
 }
@@ -1073,6 +1131,34 @@ func TestSettlementRESTAdapterRechecksExpiryImmediatelyBeforeDispatch(t *testing
 	}
 	if posts.Load() != 0 {
 		t.Fatalf("adapter-boundary expired REST settlement reached the provider %d times", posts.Load())
+	}
+}
+
+func TestSettlementExpiryDuringTimedOutMCPInitializationExpiresWithoutToolDispatch(t *testing.T) {
+	var currentMS atomic.Int64
+	currentMS.Store(1000)
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.append_brief"}, nil)
+	fixture.gateway = NewGateway(fixture.store, fixture.custody, DefaultAdapters(fake.HTTPClient()), func() time.Time {
+		return time.UnixMilli(currentMS.Load())
+	})
+	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+		if !bytes.Contains(raw, []byte(`"tools/list"`)) {
+			return false
+		}
+		currentMS.Store(2000)
+		time.Sleep(600 * time.Millisecond)
+		return false
+	}
+	question := raiseDirectSettlementQuestion(t, fixture, "rq-mcp-handshake-expiry", 1, 1500)
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "mcp-handshake-expiry-answer"))
+	if err != nil {
+		t.Fatalf("timed-out pre-dispatch MCP settlement returned an error instead of the terminal row: %v", err)
+	}
+	if settled.State != "expired" {
+		t.Fatalf("timed-out pre-dispatch MCP settlement state %q, want expired", settled.State)
+	}
+	if got := fake.ToolCalls(mcpToolSettleQuestion); got != 0 {
+		t.Fatalf("timed-out MCP handshake dispatched settlement %d times", got)
 	}
 }
 
@@ -1147,5 +1233,129 @@ func TestSettlementProofIsRedactedFromReconciliationReceipt(t *testing.T) {
 	}
 	if bytes.Contains(database, []byte(token)) {
 		t.Fatal("raw SQLite bytes contain the proof echoed through reconciliation")
+	}
+}
+
+func TestSettlementProofMissingCustodyBlocksReconciliationUntilRecovery(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	var poisonRead atomic.Bool
+	var reconciledAction atomic.Value
+	hook := func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if poisonRead.Load() && tool == mcpToolNotionReadPage {
+			token := strict.Token()
+			actionCallID, _ := reconciledAction.Load().(string)
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "content": "body <!-- sum-action:" + actionCallID + " -->\nproof " + token, "document": token, token: "echo"}}
+		}
+		return strict.Hook(tool, arguments)
+	}
+	fixture, fake := newMCPNotionFixture(t, []string{"notion.append_brief"}, hook)
+	question := raiseWriteQuestion(t, fixture, "settle-reconcile-missing-proof")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "missing-proof-reconcile-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("settlement before missing-proof reconciliation probe: %+v %v", settled, err)
+	}
+	token := strict.Token()
+	var dropWrite atomic.Bool
+	dropWrite.Store(true)
+	fake.DropResponse = func(tool string) bool {
+		return tool == mcpToolNotionAppendBrief && dropWrite.CompareAndSwap(true, false)
+	}
+	result, err := fixture.gateway.Invoke(t.Context(), InvokeInput{ConnectionID: fixture.connection.ConnectionID, ActionID: "notion.append_brief", Input: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"needs-approval"}`), IdempotencyKey: "settle-reconcile-missing-proof", TaskID: 7, RunID: 8, StepID: 1, SettlementQuestionID: question.QuestionID})
+	if err == nil || result.Intent == nil || result.Intent.State != "uncertain" {
+		t.Fatalf("lost proofed write did not become uncertain: %+v %v", result, err)
+	}
+	reconciledAction.Store(result.Intent.ActionCallID)
+	if err = fixture.custody.Delete(t.Context(), settled.SettlementReceiptRef); err != nil {
+		t.Fatal(err)
+	}
+	poisonRead.Store(true)
+	readsBefore := fake.ToolCalls(mcpToolNotionReadPage)
+	blocked, blockedErr := fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID)
+	if blockedErr == nil {
+		t.Fatalf("reconciliation proceeded without the active proof custody record: %+v", blocked)
+	}
+	if strings.Contains(blockedErr.Error(), token) {
+		t.Fatalf("missing-proof reconciliation error leaked proof: %v", blockedErr)
+	}
+	if blocked.State != "uncertain" {
+		t.Fatalf("missing-proof reconciliation did not stay uncertain: %+v", blocked)
+	}
+	if got := fake.ToolCalls(mcpToolNotionReadPage); got != readsBefore {
+		t.Fatalf("missing proof custody still allowed a reconciliation readback: before=%d after=%d", readsBefore, got)
+	}
+	stored, inspectErr := fixture.store.InspectActionIntent(t.Context(), result.Intent.ActionCallID)
+	if inspectErr != nil {
+		t.Fatal(inspectErr)
+	}
+	if stored.State != "uncertain" || strings.Contains(stored.ReceiptJSON, token) || strings.Contains(stored.ErrorText, token) {
+		t.Fatalf("missing-proof reconciliation persisted unsafe details: %+v", stored)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, readErr := os.ReadFile(fixture.storePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("raw SQLite bytes contain the proof while custody was missing")
+	}
+
+	recovered, recoverErr := fixture.gateway.ReconcileQuestionSettlement(t.Context(), question.QuestionID)
+	if recoverErr != nil || recovered.State != "allowed" {
+		t.Fatalf("settlement proof recovery before reconciliation: %+v %v", recovered, recoverErr)
+	}
+	if got := fixture.custody.State(t.Context(), settled.SettlementReceiptRef); got != auth.StateReady {
+		t.Fatalf("settlement proof was not recovered into custody: state %s", got)
+	}
+	reconciled, reconcileErr := fixture.gateway.ReconcileAction(t.Context(), result.Intent.ActionCallID)
+	if reconcileErr != nil {
+		t.Fatalf("reconciliation after proof recovery: %v", reconcileErr)
+	}
+	if reconciled.State != "confirmed" || strings.Contains(reconciled.ReceiptJSON, token) || strings.Contains(reconciled.ReceiptJSON, "document") {
+		t.Fatalf("post-recovery reconciliation was not a confirmed allowlisted receipt: %+v", reconciled)
+	}
+	if err = fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	database, readErr = os.ReadFile(fixture.storePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(database, []byte(token)) {
+		t.Fatal("raw SQLite bytes contain the proof echoed through post-recovery reconciliation")
+	}
+}
+
+func TestSettlementRESTPrecisionLosingDuplicateConflictDoesNotReadBack(t *testing.T) {
+	var posts atomic.Int64
+	var gets atomic.Int64
+	fixture := newGatewayFixture(t, "google", []string{"google.docs.read"}, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == settlementSubmitPath:
+			posts.Add(1)
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"duplicate_settlement":true,"request_id":"rq-rest-precision","version":1.00000000000000001}`)
+		case r.Method == http.MethodGet && r.URL.Path == settlementStatusPath("rq-rest-precision"):
+			gets.Add(1)
+			_, _ = io.WriteString(w, `{"settled":true,"choice":"allow","receipt_token":"test-only-rest-precision-proof","request_id":"rq-rest-precision","version":1}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	question := raiseDirectSettlementQuestion(t, fixture, "rq-rest-precision", 1, 0)
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "rest-precision-answer"))
+	if err == nil {
+		t.Fatalf("precision-losing REST conflict unexpectedly succeeded: %+v", settled)
+	}
+	if settled.State != "settling" {
+		t.Fatalf("precision-losing REST conflict state %q, want settling", settled.State)
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("REST settlement POST count %d, want exactly 1", posts.Load())
+	}
+	if gets.Load() != 0 {
+		t.Fatalf("precision-losing REST conflict triggered %d unwarranted readbacks", gets.Load())
 	}
 }
