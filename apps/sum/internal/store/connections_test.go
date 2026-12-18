@@ -394,6 +394,15 @@ func TestProviderQuestionActionCompletionIsAtomicAndReopensOnlyAfterAllow(t *tes
 	if _, execute, err = s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1005}); !errors.Is(err, ErrActionTerminal) || execute {
 		t.Fatalf("unconfirmed settlement reopened execute=%v err=%v", execute, err)
 	}
+	if _, err = s.db.ExecContext(ctx, `UPDATE provider_questions SET state='allowed',settlement_receipt_ref='' WHERE question_id=?`, question.QuestionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, execute, err = s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1005}); !errors.Is(err, ErrActionTerminal) || execute {
+		t.Fatalf("unproven legacy allowance reopened execute=%v err=%v", execute, err)
+	}
+	if _, err = s.db.ExecContext(ctx, `UPDATE provider_questions SET state='settling' WHERE question_id=?`, question.QuestionID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = s.ConfirmQuestionSettlement(ctx, question.QuestionID, "remote-settle-write", jsontext.Value(`{"settled":true}`), "token-write", 1005); err != nil {
 		t.Fatal(err)
 	}

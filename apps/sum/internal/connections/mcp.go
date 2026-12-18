@@ -81,12 +81,31 @@ type mcpRPCError struct {
 	Data    jsontext.Value `json:"data,omitempty"`
 }
 
+func (e *mcpRPCError) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Code    *int64         `json:"code"`
+		Message *string        `json:"message"`
+		Data    jsontext.Value `json:"data,omitempty"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.Code == nil || wire.Message == nil || strings.TrimSpace(*wire.Message) == "" {
+		return errors.New("json-rpc error requires code and message")
+	}
+	e.Code = *wire.Code
+	e.Message = *wire.Message
+	e.Data = wire.Data.Clone()
+	return nil
+}
+
 type mcpEnvelope struct {
-	JSONRPC string         `json:"jsonrpc"`
-	ID      jsontext.Value `json:"id,omitempty"`
-	Method  string         `json:"method,omitempty"`
-	Result  jsontext.Value `json:"result,omitempty"`
-	Error   *mcpRPCError   `json:"error,omitempty"`
+	JSONRPC  string         `json:"jsonrpc"`
+	ID       jsontext.Value `json:"id,omitempty"`
+	Method   string         `json:"method,omitempty"`
+	Result   jsontext.Value `json:"result,omitempty"`
+	Error    jsontext.Value `json:"error,omitempty"`
+	RPCError *mcpRPCError   `json:"-"`
 }
 
 type mcpToolResult struct {
@@ -130,7 +149,7 @@ func mcpEnvelopeRequestID(raw jsontext.Value) (int64, bool) {
 	return id, float64(id) == numeric
 }
 
-func validateMCPEnvelope(envelope mcpEnvelope, wantID int64) error {
+func validateMCPEnvelope(envelope *mcpEnvelope, wantID int64) error {
 	if envelope.JSONRPC != "2.0" {
 		return errors.New("mcp response did not carry jsonrpc version 2.0")
 	}
@@ -141,9 +160,30 @@ func validateMCPEnvelope(envelope mcpEnvelope, wantID int64) error {
 	if id != wantID {
 		return errors.New("mcp response id does not match the request id")
 	}
-	if len(envelope.Result) != 0 && envelope.Error != nil {
+	hasResult := len(envelope.Result) != 0
+	hasError := len(envelope.Error) != 0
+	if hasResult && hasError {
 		return errors.New("mcp response ambiguously carried both result and error")
 	}
+	if !hasResult && !hasError {
+		return errors.New("mcp response carried neither result nor error")
+	}
+	if hasResult {
+		result := bytes.TrimSpace(envelope.Result)
+		if len(result) == 0 || result[0] != '{' {
+			return errors.New("mcp response result was not an object")
+		}
+		return nil
+	}
+	errorBody := bytes.TrimSpace(envelope.Error)
+	if len(errorBody) == 0 || errorBody[0] != '{' {
+		return errors.New("mcp response error was not an object")
+	}
+	var rpcError mcpRPCError
+	if err := json.Unmarshal(errorBody, &rpcError); err != nil {
+		return errors.New("mcp response error was not valid json-rpc")
+	}
+	envelope.RPCError = &rpcError
 	return nil
 }
 
@@ -158,7 +198,7 @@ func parseMCPEnvelopeStream(contentType string, body []byte, wantID int64) (mcpE
 		if err := json.Unmarshal(trimmed, &envelope); err != nil {
 			return envelope, errors.New("mcp response was not valid json-rpc")
 		}
-		if err := validateMCPEnvelope(envelope, wantID); err != nil {
+		if err := validateMCPEnvelope(&envelope, wantID); err != nil {
 			return envelope, err
 		}
 		return envelope, nil
@@ -169,7 +209,7 @@ func parseMCPEnvelopeStream(contentType string, body []byte, wantID int64) (mcpE
 	if err := json.Unmarshal(trimmed, &envelope); err != nil {
 		return envelope, errors.New("mcp response was not valid json-rpc")
 	}
-	if err := validateMCPEnvelope(envelope, wantID); err != nil {
+	if err := validateMCPEnvelope(&envelope, wantID); err != nil {
 		return envelope, err
 	}
 	return envelope, nil
@@ -196,7 +236,7 @@ func parseMCPEventStream(body []byte, wantID int64) (mcpEnvelope, error) {
 			return envelope, false, nil
 		}
 		if strconv.FormatInt(id, 10) == want {
-			if err := validateMCPEnvelope(candidate, wantID); err != nil {
+			if err := validateMCPEnvelope(&candidate, wantID); err != nil {
 				return envelope, true, err
 			}
 			return candidate, true, nil
@@ -467,8 +507,8 @@ func (t *mcpTransport) rpc(ctx context.Context, connection store.Connection, ses
 		}
 		return outcome, &ActionError{Kind: kind, Message: err.Error(), Class: "transport", StatusCode: response.StatusCode}
 	}
-	if envelope.Error != nil {
-		outcome.rpcError = envelope.Error
+	if envelope.RPCError != nil {
+		outcome.rpcError = envelope.RPCError
 		return outcome, nil
 	}
 	if len(envelope.Result) == 0 {
@@ -576,6 +616,8 @@ func (t *mcpTransport) ensureSession(ctx context.Context, connection store.Conne
 	if session.ready {
 		return session, nil
 	}
+	session.sessionID = ""
+	session.tools = make(map[string]bool)
 	initializeParams := map[string]any{
 		"protocolVersion": mcpProtocolVersion,
 		"capabilities":    map[string]any{},

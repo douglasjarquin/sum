@@ -239,14 +239,25 @@ func enforceMCPDestination(actionID string, input map[string]any, result jsontex
 	return nil
 }
 
-func pageContentEvidence(result jsontext.Value) string {
+func pageContentEvidence(result jsontext.Value) (string, bool) {
 	structured := toolResultStructured(result)
 	if structured != nil {
 		if content, ok := structured["content"].(string); ok {
-			return content
+			return content, true
 		}
 	}
-	return toolResultText(result)
+	text := toolResultText(result)
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var object map[string]any
+		if json.Unmarshal(jsontext.Value(trimmed), &object) == nil {
+			return "", false
+		}
+	}
+	return text, true
 }
 
 func (a *notionMCPAdapter) Reconcile(ctx context.Context, connection store.Connection, intent store.ActionIntent, credential auth.Credential) (jsontext.Value, bool, error) {
@@ -271,7 +282,11 @@ func (a *notionMCPAdapter) Reconcile(ctx context.Context, connection store.Conne
 		return nil, false, errors.New(enforceErr.Message)
 	}
 	receipt := redactJSON([]byte(result.String()), credential.AccessToken, credential.RefreshToken)
-	if strings.Contains(pageContentEvidence(result), "sum-action:"+intent.ActionCallID) {
+	content, present := pageContentEvidence(result)
+	if !present {
+		return nil, false, errors.New("provider readback carried no verifiable page content")
+	}
+	if strings.Contains(content, "sum-action:"+intent.ActionCallID) {
 		return receipt, true, nil
 	}
 	return receipt, false, nil

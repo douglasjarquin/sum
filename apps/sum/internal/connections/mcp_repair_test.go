@@ -149,6 +149,43 @@ func TestMCPSessionExpiryRecovery(t *testing.T) {
 		}
 	})
 
+	t.Run("renegotiation omits the stale session header", func(t *testing.T) {
+		fake := mcptest.NewNotion()
+		fake.RequireSession = true
+		defer fake.Close()
+		fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "parent_id": "parent-1"}}
+		}
+		var mu sync.Mutex
+		initializeSessionHeaders := []string{}
+		fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+			if strings.Contains(string(raw), `"method":"initialize"`) {
+				mu.Lock()
+				initializeSessionHeaders = append(initializeSessionHeaders, r.Header.Get("Mcp-Session-Id"))
+				mu.Unlock()
+			}
+			return false
+		}
+		adapter := newNotionMCPAdapter(fake.HTTPClient())
+		if actionErr := executeTestMCPRead(adapter, fake.URL()); actionErr != nil {
+			t.Fatalf("initial session read: %+v", actionErr)
+		}
+		fake.ExpireSessions()
+		if actionErr := executeTestMCPRead(adapter, fake.URL()); actionErr != nil {
+			t.Fatalf("safe read did not recover from an expired session: %+v", actionErr)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(initializeSessionHeaders) != 2 {
+			t.Fatalf("initialize header capture count %d", len(initializeSessionHeaders))
+		}
+		for index, header := range initializeSessionHeaders {
+			if header != "" {
+				t.Fatalf("initialize %d carried stale session header %q", index, header)
+			}
+		}
+	})
+
 	t.Run("http 404 safe call reinitializes", func(t *testing.T) {
 		fake := mcptest.NewNotion()
 		defer fake.Close()
@@ -278,6 +315,34 @@ func TestMCPHandshakeRejectsInvalidProtocolAndToolSchema(t *testing.T) {
 			t.Fatalf("tool call dispatched after schema rejection: %+v", fake.Calls())
 		}
 	})
+}
+
+func TestMCPEnvelopeRequiresExactlyOneObjectOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{name: "neither outcome", payload: `{"jsonrpc":"2.0","id":7}`, want: "neither result nor error"},
+		{name: "null result", payload: `{"jsonrpc":"2.0","id":7,"result":null}`, want: "not an object"},
+		{name: "null error", payload: `{"jsonrpc":"2.0","id":7,"error":null}`, want: "not an object"},
+		{name: "null result plus error", payload: `{"jsonrpc":"2.0","id":7,"result":null,"error":{"code":-32000,"message":"broken"}}`, want: "both result and error"},
+		{name: "scalar result", payload: `{"jsonrpc":"2.0","id":7,"result":true}`, want: "not an object"},
+		{name: "error missing message", payload: `{"jsonrpc":"2.0","id":7,"error":{"code":-32000}}`, want: "not valid json-rpc"},
+		{name: "error missing code", payload: `{"jsonrpc":"2.0","id":7,"error":{"message":"broken"}}`, want: "not valid json-rpc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseMCPEnvelopeStream("application/json", []byte(tc.payload), 7); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("malformed outcome validation err=%v want %q", err, tc.want)
+			}
+		})
+	}
+	if _, err := parseMCPEnvelopeStream("application/json", []byte(`{"jsonrpc":"2.0","id":7,"result":{}}`), 7); err != nil {
+		t.Fatalf("object result rejected: %v", err)
+	}
+	if _, err := parseMCPEnvelopeStream("application/json", []byte(`{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"broken"}}`), 7); err != nil {
+		t.Fatalf("well-formed error outcome rejected: %v", err)
+	}
 }
 
 func TestMCPSSEStopsAtMatchingEventWithoutEOF(t *testing.T) {

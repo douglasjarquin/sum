@@ -75,7 +75,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if userVersion == SchemaVersion {
+	if userVersion != 0 {
 		if err = validateSumSchemaOwnership(context.Background(), db, int64(userVersion)); err != nil {
 			db.Close()
 			return nil, err

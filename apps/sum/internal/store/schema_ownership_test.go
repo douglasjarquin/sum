@@ -145,6 +145,14 @@ func TestApprovedInspectRejectsPartialForeignSchemaClaimingSumVersions(t *testin
 			if err == nil || !strings.Contains(err.Error(), "recognized sum runtime schema") {
 				t.Fatalf("partial foreign schema inspection: %+v %v", info, err)
 			}
+			opened, openErr := Open(path)
+			if openErr == nil {
+				_ = opened.Close()
+				t.Fatal("partial foreign schema opened successfully")
+			}
+			if !strings.Contains(openErr.Error(), "recognized sum runtime schema") {
+				t.Fatalf("partial foreign schema open error: %v", openErr)
+			}
 		})
 	}
 }

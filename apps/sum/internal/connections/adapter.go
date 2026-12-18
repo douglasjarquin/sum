@@ -250,7 +250,7 @@ func redactString(value string, secrets ...string) string {
 			value = strings.ReplaceAll(value, secret, "[redacted]")
 		}
 	}
-	return value
+	return redact.String(value)
 }
 
 func redactJSON(body []byte, secrets ...string) jsontext.Value {

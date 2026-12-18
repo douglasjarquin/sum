@@ -176,9 +176,9 @@ func (s *Store) BeginActionIntent(ctx context.Context, input ActionIntentInput) 
 			return existing, false, ErrActionInProgress
 		case "failed":
 			if existing.ProviderQuestionID != "" && input.RunID > 0 {
-				var questionState string
-				questionErr := tx.QueryRowContext(ctx, `SELECT state FROM provider_questions WHERE question_id=? AND connection_id=? AND account_epoch=? AND originating_run_id=? AND originating_step_id=?`, existing.ProviderQuestionID, existing.ConnectionID, existing.AccountEpoch, input.RunID, input.StepID).Scan(&questionState)
-				if questionErr == nil && questionState == "allowed" {
+				var questionState, receiptRef string
+				questionErr := tx.QueryRowContext(ctx, `SELECT state,settlement_receipt_ref FROM provider_questions WHERE question_id=? AND connection_id=? AND account_epoch=? AND originating_run_id=? AND originating_step_id=?`, existing.ProviderQuestionID, existing.ConnectionID, existing.AccountEpoch, input.RunID, input.StepID).Scan(&questionState, &receiptRef)
+				if questionErr == nil && questionState == "allowed" && receiptRef != "" {
 					reopened, reopenErr := tx.ExecContext(ctx, `UPDATE action_intents SET state='pending',receipt_json='',error_text='',updated_at=?,confirmed_at=0 WHERE action_call_id=? AND connection_id=? AND account_epoch=? AND state='failed' AND provider_question_id=?`, input.Now, existing.ActionCallID, existing.ConnectionID, existing.AccountEpoch, existing.ProviderQuestionID)
 					if reopenErr != nil {
 						return existing, false, reopenErr

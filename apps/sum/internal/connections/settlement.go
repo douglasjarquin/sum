@@ -404,10 +404,13 @@ func (g *Gateway) verifiedSettlementProof(ctx context.Context, input InvokeInput
 	if question.ConnectionID != connection.ConnectionID || question.AccountEpoch != connection.AccountEpoch {
 		return nil, errors.New("settlement question does not belong to the exact resumed connection identity")
 	}
-	if input.RunID != 0 && question.OriginatingRunID != input.RunID {
+	if question.OriginatingTaskID != input.TaskID {
+		return nil, errors.New("settlement question does not belong to the exact resumed task")
+	}
+	if question.OriginatingRunID != input.RunID {
 		return nil, errors.New("settlement question does not belong to the exact resumed run")
 	}
-	if input.StepID != 0 && question.OriginatingStepID != input.StepID {
+	if question.OriginatingStepID != input.StepID {
 		return nil, errors.New("settlement question does not belong to the exact resumed step")
 	}
 	return g.settlementProofFor(ctx, question)

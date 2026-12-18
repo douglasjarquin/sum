@@ -107,6 +107,38 @@ func TestSettlementRESTUsesUnredactedProofOnRestartedResume(t *testing.T) {
 	}
 }
 
+func TestSettlementProofRequiresExactRunAndStepIdentity(t *testing.T) {
+	strict := mcptest.NewStrictProvider()
+	fixture, _ := newMCPNotionFixture(t, []string{"notion.append_brief"}, strict.Hook)
+	question := raiseWriteQuestion(t, fixture, "settle-proof-binding")
+	settled, err := fixture.gateway.SettleProviderQuestion(t.Context(), settlementInput(question, "allow", "allow", "proof-binding-answer"))
+	if err != nil || settled.State != "allowed" {
+		t.Fatalf("proof binding settlement: %+v %v", settled, err)
+	}
+	if question.OriginatingRunID == 0 || question.OriginatingStepID == 0 {
+		t.Fatalf("test question lacks run/step provenance: %+v", question)
+	}
+	for _, tc := range []struct {
+		name  string
+		input InvokeInput
+	}{
+		{name: "omitted provenance", input: InvokeInput{SettlementQuestionID: question.QuestionID}},
+		{name: "wrong task", input: InvokeInput{SettlementQuestionID: question.QuestionID, TaskID: question.OriginatingTaskID + 1, RunID: question.OriginatingRunID, StepID: question.OriginatingStepID}},
+		{name: "wrong run", input: InvokeInput{SettlementQuestionID: question.QuestionID, TaskID: question.OriginatingTaskID, RunID: question.OriginatingRunID + 1, StepID: question.OriginatingStepID}},
+		{name: "wrong step", input: InvokeInput{SettlementQuestionID: question.QuestionID, TaskID: question.OriginatingTaskID, RunID: question.OriginatingRunID, StepID: question.OriginatingStepID + 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if proof, proofErr := fixture.gateway.verifiedSettlementProof(t.Context(), tc.input, fixture.connection); proofErr == nil || proof != nil {
+				t.Fatalf("settlement proof escaped exact run/step binding: %+v %v", proof, proofErr)
+			}
+		})
+	}
+	proof, err := fixture.gateway.verifiedSettlementProof(t.Context(), InvokeInput{SettlementQuestionID: question.QuestionID, TaskID: question.OriginatingTaskID, RunID: question.OriginatingRunID, StepID: question.OriginatingStepID}, fixture.connection)
+	if err != nil || proof == nil || proof.Token == "" {
+		t.Fatalf("exact run/step proof was rejected: %+v %v", proof, err)
+	}
+}
+
 func TestSettlementRejectsContradictoryReservedPairBeforeDispatch(t *testing.T) {
 	strict := mcptest.NewStrictProvider()
 	fixture, _ := newMCPNotionFixture(t, []string{"notion.append_brief"}, strict.Hook)

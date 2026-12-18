@@ -140,6 +140,26 @@ func TestNotionReconciliationIgnoresEnvelopeMarkerSpoof(t *testing.T) {
 	}
 }
 
+func TestNotionReconciliationRejectsSerializedEnvelopeAsPageContent(t *testing.T) {
+	fake := mcptest.NewNotion()
+	defer fake.Close()
+	fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		return mcptest.ToolOutcome{
+			Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"},
+			Text:       `{"page_id":"page-1","workspace_id":"ws-1","note":"metadata sum-action:ac_envelope_text"}`,
+		}
+	}
+	adapter := newNotionMCPAdapter(fake.HTTPClient())
+	intent := store.ActionIntent{ActionCallID: "ac_envelope_text", ActionID: "notion.update_page", TargetScope: store.TargetScope{PageID: "page-1", WorkspaceID: "ws-1"}}
+	_, applied, err := adapter.Reconcile(t.Context(), mcpConnection(fake.URL()), intent, mcpCredential())
+	if err == nil || !strings.Contains(err.Error(), "no verifiable page content") {
+		t.Fatalf("serialized envelope readback did not remain unverifiable: %v", err)
+	}
+	if applied {
+		t.Fatal("serialized envelope metadata marker confirmed the write")
+	}
+}
+
 func TestNotionParentAndDatabaseGrantScopeEnforcement(t *testing.T) {
 	t.Run("conflicting aliases rejected", func(t *testing.T) {
 		adapter := newNotionMCPAdapter(nil)
