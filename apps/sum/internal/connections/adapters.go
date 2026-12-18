@@ -39,11 +39,11 @@ func validateTypedActionInput(provider, actionID string, input jsontext.Value) (
 	var target store.TargetScope
 	switch actionID {
 	case "notion.search":
-		fields = map[string]fieldSpec{"query": {kind: "string"}, "workspace_id": {kind: "string"}}
+		fields = map[string]fieldSpec{"query": {kind: "string"}, "workspace_id": {kind: "string"}, "parent_id": {kind: "string"}, "database_id": {kind: "string"}}
 	case "notion.read_page":
-		fields = map[string]fieldSpec{"page_id": {kind: "string", required: true}, "workspace_id": {kind: "string"}}
+		fields = map[string]fieldSpec{"page_id": {kind: "string", required: true}, "workspace_id": {kind: "string"}, "parent_id": {kind: "string"}, "database_id": {kind: "string"}}
 	case "notion.update_page", "notion.append_brief":
-		fields = map[string]fieldSpec{"page_id": {kind: "string", required: true}, "workspace_id": {kind: "string"}, "content": {kind: "string", required: true}}
+		fields = map[string]fieldSpec{"page_id": {kind: "string", required: true}, "workspace_id": {kind: "string"}, "parent_id": {kind: "string"}, "database_id": {kind: "string"}, "content": {kind: "string", required: true}}
 	case "google.drive.search":
 		fields = map[string]fieldSpec{"query": {kind: "string", required: true}, "folder_id": {kind: "string"}}
 	case "google.docs.read":
@@ -85,6 +85,13 @@ func validateTypedActionInput(provider, actionID string, input jsontext.Value) (
 	case "notion":
 		target.WorkspaceID = stringField(object, "workspace_id")
 		target.PageID = stringField(object, "page_id")
+		target.ParentID = stringField(object, "parent_id")
+		if databaseID := stringField(object, "database_id"); databaseID != "" {
+			if target.ParentID != "" && target.ParentID != databaseID {
+				return nil, target, errors.New("notion parent_id and database_id aliases conflict")
+			}
+			target.ParentID = databaseID
+		}
 	case "google":
 		target.DocumentID = stringField(object, "document_id")
 		if docID := stringField(object, "doc_id"); docID != "" {

@@ -54,7 +54,7 @@ func TestSettlementAllowTransmitsExactlyOnceAndJournalsReceipt(t *testing.T) {
 	if transmission["idempotency_key"] != SettlementRemoteKey(question.QuestionID, 1, "allow") {
 		t.Fatalf("transmission idempotency key was not the deterministic remote key: %+v", transmission)
 	}
-	if settled.SettlementReceiptToken == "" || len(settled.SettlementReceipt) == 0 {
+	if settled.SettlementReceiptRef == "" || len(settled.SettlementReceipt) == 0 {
 		t.Fatalf("confirmation was not journaled: %+v", settled)
 	}
 	if settled.SettledChoice != "allow" || settled.SettlementOperation != "allow" {
@@ -62,7 +62,7 @@ func TestSettlementAllowTransmitsExactlyOnceAndJournalsReceipt(t *testing.T) {
 	}
 	// The journaled receipt is durable: a fresh read exposes the same proof.
 	stored, err := fixture.store.InspectProviderQuestion(t.Context(), question.QuestionID)
-	if err != nil || stored.SettlementReceiptToken != settled.SettlementReceiptToken || stored.State != "allowed" {
+	if err != nil || stored.SettlementReceiptRef != settled.SettlementReceiptRef || stored.State != "allowed" {
 		t.Fatalf("durable settlement journal: %+v %v", stored, err)
 	}
 	_ = fake
@@ -162,7 +162,7 @@ func TestSettlementLostResponseBecomesUncertainAndReconciles(t *testing.T) {
 	if strict.Posts() != postsBefore {
 		t.Fatalf("reconciliation blindly replayed the settlement: posts %d -> %d", postsBefore, strict.Posts())
 	}
-	if reconciled.SettlementReceiptToken == "" {
+	if reconciled.SettlementReceiptRef == "" {
 		t.Fatal("reconciled settlement carried no continuation token")
 	}
 }

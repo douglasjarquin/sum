@@ -75,6 +75,12 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if userVersion == SchemaVersion {
+		if err = validateSumSchemaOwnership(context.Background(), db, int64(userVersion)); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	if err = migrate(db, initialSchema); err != nil {
 		db.Close()
 		return nil, err
@@ -208,7 +214,7 @@ func migrate(db *sql.DB, schema string) error {
 		version = 9
 	}
 	if version == 9 {
-		if _, err = tx.Exec(settlementSchema); err != nil {
+		if err = migrateSettlementV9ToV10(tx); err != nil {
 			tx.Rollback()
 			return err
 		}

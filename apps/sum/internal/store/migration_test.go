@@ -131,6 +131,10 @@ func requireConnectionRepairSchema(t *testing.T, db *sql.DB) {
 	for _, table := range []string{"routine_event_cursors", "routine_event_screenings"} {
 		requireTableColumn(t, db, table, "created_at")
 	}
+	for _, column := range []string{"settlement_operation", "settlement_remote_key", "settlement_receipt_json", "settlement_receipt_ref", "settlement_error"} {
+		requireTableColumn(t, db, "provider_questions", column)
+	}
+	requireTableColumn(t, db, "routine_steps", "settlement_question_id")
 }
 
 func insertProviderQuestionRow(t *testing.T, db *sql.DB, questionID, accountEpoch string) error {

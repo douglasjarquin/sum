@@ -97,6 +97,15 @@ func (f *Server) URL() string { return f.server.URL }
 
 func (f *Server) Close() { f.server.Close() }
 
+// ExpireSessions erases every negotiated server-side session. The next
+// tools/call carrying a stale session id is rejected, letting tests verify
+// client-side invalidation and safe reinitialization.
+func (f *Server) ExpireSessions() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sessions = map[string]bool{}
+}
+
 // HTTPClient returns the underlying test client so adapters share its exact
 // transport behavior.
 func (f *Server) HTTPClient() *http.Client { return f.server.Client() }
@@ -186,13 +195,44 @@ func (f *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		tools := make([]map[string]any, 0, len(f.Tools))
 		for _, name := range f.Tools {
-			tools = append(tools, map[string]any{"name": name, "inputSchema": map[string]any{"type": "object"}})
+			tools = append(tools, map[string]any{"name": name, "inputSchema": toolInputSchema(name)})
 		}
 		f.writeResult(w, r, message.ID, f.SSEHandshake, map[string]any{"tools": tools})
 	case "tools/call":
 		f.serveToolCall(w, r, message)
 	default:
 		f.writeError(w, r, message.ID, -32601, "method not found", nil)
+	}
+}
+
+func toolInputSchema(name string) map[string]any {
+	properties := func(fields ...string) map[string]any {
+		items := make(map[string]any, len(fields))
+		for _, field := range fields {
+			fieldType := "string"
+			if field == "version" {
+				fieldType = "integer"
+			}
+			items[field] = map[string]any{"type": fieldType}
+		}
+		return items
+	}
+	schema := func(required []string, properties map[string]any) map[string]any {
+		return map[string]any{"type": "object", "properties": properties, "required": required}
+	}
+	switch name {
+	case "notion_read_page":
+		return schema([]string{"page_id"}, properties("page_id", "workspace_id", "parent_id", "database_id"))
+	case "notion_update_page", "notion_append_brief":
+		return schema([]string{"page_id", "content"}, properties("page_id", "workspace_id", "parent_id", "database_id", "content"))
+	case "provider_settle_question":
+		return schema([]string{"request_id", "version", "choice"}, properties("request_id", "version", "choice", "operation", "continuation_ref", "idempotency_key"))
+	case "provider_question_status":
+		return schema([]string{"request_id", "version"}, properties("request_id", "version"))
+	case "notion_search":
+		return schema(nil, properties("query", "workspace_id", "parent_id", "database_id"))
+	default:
+		return schema(nil, map[string]any{})
 	}
 }
 
@@ -338,6 +378,8 @@ type StrictProvider struct {
 	PageID string
 	// WorkspaceID is the concrete workspace identity results carry.
 	WorkspaceID string
+	// ParentID is the concrete parent/database identity results carry.
+	ParentID string
 
 	settledChoice string
 	settledToken  string
@@ -345,7 +387,7 @@ type StrictProvider struct {
 
 // NewStrictProvider returns a strict provider with default question identity.
 func NewStrictProvider() *StrictProvider {
-	return &StrictProvider{QuestionRequestID: "rq-1", QuestionVersion: 1, PageID: "page-1", WorkspaceID: "ws-1", QuestionExpiresInMS: 60000}
+	return &StrictProvider{QuestionRequestID: "rq-1", QuestionVersion: 1, PageID: "page-1", WorkspaceID: "ws-1", ParentID: "parent-1", QuestionExpiresInMS: 60000}
 }
 
 func (p *StrictProvider) question(arguments map[string]any) *Question {
@@ -375,25 +417,25 @@ func (p *StrictProvider) Hook(tool string, arguments map[string]any) ToolOutcome
 		version, _ := arguments["version"].(float64)
 		choice, _ := arguments["choice"].(string)
 		if requestID != p.QuestionRequestID || int64(version) != p.QuestionVersion {
-			return ToolOutcome{RPCCode: -32011, RPCMessage: "settlement request identity mismatch", RPCData: map[string]any{"duplicate_settlement": false}}
+			return ToolOutcome{RPCCode: -32011, RPCMessage: "settlement request identity mismatch", RPCData: map[string]any{"duplicate_settlement": false, "request_id": requestID, "version": int64(version)}}
 		}
 		if p.settledChoice != "" {
-			return ToolOutcome{RPCCode: -32010, RPCMessage: "settlement already recorded for this request", RPCData: map[string]any{"duplicate_settlement": true}}
+			return ToolOutcome{RPCCode: -32010, RPCMessage: "settlement already recorded for this request", RPCData: map[string]any{"duplicate_settlement": true, "request_id": requestID, "version": int64(version)}}
 		}
 		p.settledChoice = choice
 		p.settledToken = fmt.Sprintf("settlement-token-%s-%s", requestID, choice)
 		p.Settlements = append(p.Settlements, map[string]any{"request_id": requestID, "version": int64(version), "choice": choice, "idempotency_key": arguments["idempotency_key"]})
-		return ToolOutcome{Structured: map[string]any{"settled": true, "choice": choice, "receipt_token": p.settledToken}}
+		return ToolOutcome{Structured: map[string]any{"settled": true, "choice": choice, "receipt_token": p.settledToken, "request_id": requestID, "version": int64(version)}}
 	case "provider_question_status":
 		requestID, _ := arguments["request_id"].(string)
 		version, _ := arguments["version"].(float64)
 		if requestID != p.QuestionRequestID || int64(version) != p.QuestionVersion {
-			return ToolOutcome{Structured: map[string]any{"settled": false}}
+			return ToolOutcome{Structured: map[string]any{"settled": false, "request_id": requestID, "version": int64(version)}}
 		}
 		if p.settledChoice == "" {
-			return ToolOutcome{Structured: map[string]any{"settled": false}}
+			return ToolOutcome{Structured: map[string]any{"settled": false, "request_id": requestID, "version": int64(version)}}
 		}
-		return ToolOutcome{Structured: map[string]any{"settled": true, "choice": p.settledChoice, "receipt_token": p.settledToken}}
+		return ToolOutcome{Structured: map[string]any{"settled": true, "choice": p.settledChoice, "receipt_token": p.settledToken, "request_id": requestID, "version": int64(version)}}
 	case "notion_read_page":
 		return ToolOutcome{Structured: p.pageIdentity()}
 	case "notion_search":
@@ -417,7 +459,7 @@ func (p *StrictProvider) Hook(tool string, arguments map[string]any) ToolOutcome
 }
 
 func (p *StrictProvider) pageIdentity() map[string]any {
-	return map[string]any{"page_id": p.PageID, "workspace_id": p.WorkspaceID, "id": p.PageID}
+	return map[string]any{"page_id": p.PageID, "workspace_id": p.WorkspaceID, "parent_id": p.ParentID, "id": p.PageID}
 }
 
 // Choice returns the provider-side settled choice for test assertions.
@@ -479,12 +521,13 @@ type Ledger struct {
 	writeCalls   int
 	Settlements  []map[string]any
 	WorkspaceID  string
+	ParentID     string
 	SettleTokens map[string]string
 }
 
 // NewLedger returns an empty ledger fake for workspace ws-1.
 func NewLedger() *Ledger {
-	return &Ledger{contents: map[string][]string{}, WorkspaceID: "ws-1", SettleTokens: map[string]string{}}
+	return &Ledger{contents: map[string][]string{}, WorkspaceID: "ws-1", ParentID: "parent-1", SettleTokens: map[string]string{}}
 }
 
 // Hook implements the mcptest hook contract.
@@ -500,10 +543,10 @@ func (l *Ledger) Hook(tool string, arguments map[string]any) ToolOutcome {
 		l.writeCalls++
 		content, _ := arguments["content"].(string)
 		l.contents[pageID] = append(l.contents[pageID], content)
-		return ToolOutcome{Structured: map[string]any{"page_id": pageID, "workspace_id": l.WorkspaceID, "id": pageID}}
+		return ToolOutcome{Structured: map[string]any{"page_id": pageID, "workspace_id": l.WorkspaceID, "parent_id": l.ParentID, "id": pageID}}
 	case "notion_read_page":
 		body := strings.Join(l.contents[pageID], "\n")
-		structured := map[string]any{"page_id": pageID, "workspace_id": l.WorkspaceID, "id": pageID, "content": body}
+		structured := map[string]any{"page_id": pageID, "workspace_id": l.WorkspaceID, "parent_id": l.ParentID, "id": pageID, "content": body}
 		return ToolOutcome{Structured: structured, Text: body}
 	case "notion_search":
 		return ToolOutcome{Structured: map[string]any{"results": []any{}, "workspace_id": l.WorkspaceID}}
@@ -513,22 +556,22 @@ func (l *Ledger) Hook(tool string, arguments map[string]any) ToolOutcome {
 		version, _ := arguments["version"].(float64)
 		key := fmt.Sprintf("%s@%d", requestID, int64(version))
 		if _, exists := l.SettleTokens[key]; exists {
-			return ToolOutcome{RPCCode: -32009, RPCMessage: "settlement already recorded", RPCData: map[string]any{"duplicate_settlement": true}}
+			return ToolOutcome{RPCCode: -32009, RPCMessage: "settlement already recorded", RPCData: map[string]any{"duplicate_settlement": true, "request_id": requestID, "version": int64(version)}}
 		}
 		token := "ledger-token-" + key + "-" + choice
 		l.SettleTokens[key] = choice + ":" + token
 		l.Settlements = append(l.Settlements, map[string]any{"request_id": requestID, "version": int64(version), "choice": choice, "idempotency_key": arguments["idempotency_key"]})
-		return ToolOutcome{Structured: map[string]any{"settled": true, "choice": choice, "receipt_token": token}}
+		return ToolOutcome{Structured: map[string]any{"settled": true, "choice": choice, "receipt_token": token, "request_id": requestID, "version": int64(version)}}
 	case "provider_question_status":
 		requestID, _ := arguments["request_id"].(string)
 		version, _ := arguments["version"].(float64)
 		key := fmt.Sprintf("%s@%d", requestID, int64(version))
 		record, exists := l.SettleTokens[key]
 		if !exists {
-			return ToolOutcome{Structured: map[string]any{"settled": false}}
+			return ToolOutcome{Structured: map[string]any{"settled": false, "request_id": requestID, "version": int64(version)}}
 		}
 		parts := strings.SplitN(record, ":", 2)
-		return ToolOutcome{Structured: map[string]any{"settled": true, "choice": parts[0], "receipt_token": parts[1]}}
+		return ToolOutcome{Structured: map[string]any{"settled": true, "choice": parts[0], "receipt_token": parts[1], "request_id": requestID, "version": int64(version)}}
 	}
 	return ToolOutcome{}
 }

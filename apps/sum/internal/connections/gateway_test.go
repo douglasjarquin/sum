@@ -21,7 +21,9 @@ import (
 
 type gatewayFixture struct {
 	store      *store.Store
+	storePath  string
 	custody    *auth.FileCustody
+	custodyDir string
 	gateway    *Gateway
 	server     *httptest.Server
 	connection store.Connection
@@ -31,12 +33,14 @@ func newGatewayFixture(t *testing.T, provider string, actions []string, handler 
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	storePath := filepath.Join(t.TempDir(), "state.sqlite")
+	st, err := store.Open(storePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	custody, err := auth.OpenFileCustody(filepath.Join(t.TempDir(), "custody"))
+	custodyDir := filepath.Join(t.TempDir(), "custody")
+	custody, err := auth.OpenFileCustody(custodyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +56,7 @@ func newGatewayFixture(t *testing.T, provider string, actions []string, handler 
 		t.Fatal(err)
 	}
 	gateway := NewGateway(st, custody, DefaultAdapters(server.Client()), nil)
-	return gatewayFixture{store: st, custody: custody, gateway: gateway, server: server, connection: connection}
+	return gatewayFixture{store: st, storePath: storePath, custody: custody, custodyDir: custodyDir, gateway: gateway, server: server, connection: connection}
 }
 
 // newMCPNotionFixture builds a gateway fixture whose Notion provider is a
@@ -63,12 +67,14 @@ func newMCPNotionFixture(t *testing.T, actions []string, hook func(tool string, 
 	fake.RequireSession = true
 	fake.Hook = hook
 	t.Cleanup(fake.Close)
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	storePath := filepath.Join(t.TempDir(), "state.sqlite")
+	st, err := store.Open(storePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	custody, err := auth.OpenFileCustody(filepath.Join(t.TempDir(), "custody"))
+	custodyDir := filepath.Join(t.TempDir(), "custody")
+	custody, err := auth.OpenFileCustody(custodyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +86,7 @@ func newMCPNotionFixture(t *testing.T, actions []string, hook func(tool string, 
 		t.Fatal(err)
 	}
 	gateway := NewGateway(st, custody, DefaultAdapters(fake.HTTPClient()), nil)
-	return gatewayFixture{store: st, custody: custody, gateway: gateway, connection: connection}, fake
+	return gatewayFixture{store: st, storePath: storePath, custody: custody, custodyDir: custodyDir, gateway: gateway, connection: connection}, fake
 }
 
 func grant(t *testing.T, fixture gatewayFixture, action string, scope store.TargetScope, kind string, taskID, attemptID int64) store.ConnectionGrant {
@@ -529,10 +535,13 @@ func TestNotionMutationsUseMCPWireShapes(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := fake.Calls()
-	if len(calls) != 2 {
-		t.Fatalf("captured mutation count %d", len(calls))
+	if len(calls) != 4 {
+		t.Fatalf("captured membership-check plus mutation count %d", len(calls))
 	}
-	update := calls[0]
+	if calls[0].Tool != "notion_read_page" || calls[2].Tool != "notion_read_page" {
+		t.Fatalf("workspace-scoped writes did not perform pre-dispatch membership reads: %+v", calls)
+	}
+	update := calls[1]
 	if update.Tool != "notion_update_page" {
 		t.Fatalf("update tool %q", update.Tool)
 	}
@@ -543,7 +552,7 @@ func TestNotionMutationsUseMCPWireShapes(t *testing.T) {
 	if !strings.Contains(content, "brief") || !strings.Contains(content, "sum-action:") {
 		t.Fatalf("update content lost the brief or the reconciliation marker: %q", content)
 	}
-	appendCall := calls[1]
+	appendCall := calls[3]
 	if appendCall.Tool != "notion_append_brief" {
 		t.Fatalf("append tool %q", appendCall.Tool)
 	}
@@ -611,8 +620,12 @@ func TestProviderQuestionPersistenceFailureIsExplicit(t *testing.T) {
 }
 
 func TestTruncatedReconciliationReadbackLeavesIntentUncertain(t *testing.T) {
+	readCount := atomic.Int64{}
 	fixture, fake := newMCPNotionFixture(t, []string{"notion.update_page"}, func(tool string, arguments map[string]any) mcptest.ToolOutcome {
 		if tool == "notion_read_page" {
+			if readCount.Add(1) == 1 {
+				return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}
+			}
 			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}, Text: strings.Repeat("x", 256*1024)}
 		}
 		return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1"}}

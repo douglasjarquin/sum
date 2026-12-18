@@ -103,8 +103,7 @@ func (a *fakeAdapter) SettleQuestion(_ context.Context, request connections.Sett
 	token := "fake-token-" + request.ProviderRequestID + "-" + request.Choice
 	a.settlements[key] = request.Choice + ":" + token
 	a.settlementLog = append(a.settlementLog, request.Choice)
-	receipt, _ := json.Marshal(map[string]any{"settled": true, "choice": request.Choice, "receipt_token": token})
-	return connections.SettlementOutcome{Receipt: jsontext.Value(receipt), Token: token, Choice: request.Choice}, nil
+	return connections.SettlementOutcome{Token: token, Choice: request.Choice, RequestID: request.ProviderRequestID, Version: request.RequestVersion}, nil
 }
 
 func (a *fakeAdapter) InspectSettlement(_ context.Context, _ store.Connection, providerRequestID string, requestVersion int64, _ auth.Credential, _ time.Time) (connections.SettlementStatus, *connections.ActionError) {
@@ -116,10 +115,10 @@ func (a *fakeAdapter) InspectSettlement(_ context.Context, _ store.Connection, p
 	key := providerRequestID + "@" + strconv.FormatInt(requestVersion, 10)
 	record, exists := a.settlements[key]
 	if !exists {
-		return connections.SettlementStatus{Settled: false}, nil
+		return connections.SettlementStatus{Settled: false, RequestID: providerRequestID, Version: requestVersion}, nil
 	}
 	parts := strings.SplitN(record, ":", 2)
-	return connections.SettlementStatus{Settled: true, Choice: parts[0], Token: parts[1]}, nil
+	return connections.SettlementStatus{Settled: true, Choice: parts[0], Token: parts[1], RequestID: providerRequestID, Version: requestVersion}, nil
 }
 
 func (a *fakeAdapter) Provider() string { return a.provider }

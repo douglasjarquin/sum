@@ -172,7 +172,7 @@ func TestStrictSettlementAllowResumesAcrossRestartWithoutReplayingConfirmedWrite
 	if err != nil {
 		t.Fatalf("strict allow settlement: %v", err)
 	}
-	if settled.State != "allowed" || settled.SettlementReceiptToken == "" {
+	if settled.State != "allowed" || settled.SettlementReceiptRef == "" {
 		t.Fatalf("allow was not remotely confirmed and journaled: %+v", settled)
 	}
 	if len(fixture.strict.Settlements) != 1 {
@@ -208,7 +208,7 @@ func TestStrictSettlementAllowResumesAcrossRestartWithoutReplayingConfirmedWrite
 		t.Fatalf("write replay across restart: confirmed=%d gated=%d all=%v", confirmedCount, gatedCount, writes)
 	}
 	settlementProof, ok := fixture.strict.Writes[len(fixture.strict.Writes)-1]["settlement"].(map[string]any)
-	if !ok || settlementProof["token"] != settled.SettlementReceiptToken || settlementProof["choice"] != "allow" {
+	if !ok || settlementProof["token"] != fixture.strict.Token() || settlementProof["choice"] != "allow" {
 		t.Fatalf("resumed write did not carry the journaled settlement proof: %+v", fixture.strict.Writes[len(fixture.strict.Writes)-1])
 	}
 	if len(fixture.strict.Settlements) != 1 {

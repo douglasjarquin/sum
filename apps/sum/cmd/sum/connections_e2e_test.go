@@ -486,3 +486,63 @@ func assertRuntimeFreeOfSecrets(t *testing.T, runtimeDir string, secrets []strin
 		t.Fatal(err)
 	}
 }
+
+func TestOAuthStartConsumesClientAndRelaySecretsFromOnePipe(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "sum-dual-secret-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("SUM_STATE_DIR", root)
+	runtimeDir := filepath.Join(root, "sum", "runtime")
+	if err = os.MkdirAll(runtimeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	h, err := host.Open(runtimeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.Serve() }()
+	defer func() {
+		_ = h.Close()
+		<-done
+	}()
+	oauthProvider := newOAuthProviderFake(t)
+	cli := newCLIHarness(t)
+	added := cli.runJSON("connections", "add", "--provider", "google", "--server-url", oauthProvider.endpoint(""), "--account-id", "google-acct", "--account-label", "Google Research")
+	connectionID, _ := added["connection_id"].(string)
+	if connectionID == "" {
+		t.Fatalf("connection registration: %+v", added)
+	}
+	cli.in.WriteString("client-secret-dual-test\nrelay-secret-dual-test\n")
+	started := cli.runJSON("connections", "oauth", "start", connectionID,
+		"--client-id", "google-client",
+		"--auth-endpoint", oauthProvider.endpoint("/authorize"),
+		"--token-endpoint", oauthProvider.endpoint("/token"),
+		"--identity-endpoint", oauthProvider.endpoint("/identity-google"),
+		"--redirect-uri", "http://127.0.0.1:"+freeLoopbackPort(t)+"/callback",
+		"--client-secret-stdin",
+		"--relay-secret-stdin")
+	if started["attempt_id"] == "" || started["authorization_url"] == "" {
+		t.Fatalf("oauth start with dual stdin secrets failed: %+v\noutput:\n%s", started, cli.out.String())
+	}
+	if strings.Contains(cli.out.String(), "client-secret-dual-test") || strings.Contains(cli.out.String(), "relay-secret-dual-test") {
+		t.Fatalf("oauth start output leaked a stdin secret:\n%s", cli.out.String())
+	}
+	assertRuntimeFreeOfSecrets(t, runtimeDir, []string{"client-secret-dual-test", "relay-secret-dual-test"})
+
+	notionAdd := cli.runJSON("connections", "add", "--provider", "notion", "--server-url", oauthProvider.endpoint(""), "--account-id", "notion-acct", "--account-label", "Notion Workspace", "--workspace-id", "ws-1")
+	notionID, _ := notionAdd["connection_id"].(string)
+	if notionID == "" {
+		t.Fatalf("notion registration: %+v", notionAdd)
+	}
+	grant := cli.runJSON("connections", "grant", "add", notionID, "--action", "notion.update_page", "--database-id", "parent-1")
+	scope, _ := grant["target_scope"].(map[string]any)
+	if scope["parent_id"] != "parent-1" {
+		t.Fatalf("database-id CLI grant did not map to parent scope: %+v", grant)
+	}
+	if err = run([]string{"connections", "grant", "add", notionID, "--action", "notion.update_page", "--parent-id", "parent-1", "--database-id", "parent-2"}); err == nil || !strings.Contains(err.Error(), "aliases conflict") {
+		t.Fatalf("conflicting parent/database CLI aliases: %v", err)
+	}
+}

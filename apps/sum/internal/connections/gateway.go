@@ -204,6 +204,8 @@ func (g *Gateway) Invoke(ctx context.Context, input InvokeInput) (InvokeResult, 
 		runID = claims.RunID
 		stepID = claims.StepID
 	}
+	input.RunID = runID
+	input.StepID = stepID
 	authorization := store.ActionAuthorization{ConnectionID: input.ConnectionID, ActionID: input.ActionID, TargetScope: target, GrantID: grantID, TaskID: taskID, AttemptID: attemptID, Now: now}
 	connection, grant, err := g.store.AuthorizeConnectionAction(ctx, authorization)
 	if err != nil {

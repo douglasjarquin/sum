@@ -10,14 +10,14 @@ import (
 
 var (
 	bearerPattern    = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	credentialAssign = regexp.MustCompile(`(?i)\b(access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization[_-]?code|oauth[_-]?code|api[_-]?key|relay[_-]?secret|typesafe[_-]?api[_-]?key|code|token)("?\s*[:=]\s*"?)([^\s",}]+)`)
+	credentialAssign = regexp.MustCompile(`(?i)\b(access[_-]?token|refresh[_-]?token|receipt[_-]?token|client[_-]?secret|authorization[_-]?code|oauth[_-]?code|api[_-]?key|relay[_-]?secret|typesafe[_-]?api[_-]?key|code|token)("?\s*[:=]\s*"?)([^\s",}]+)`)
 	tokenShape       = regexp.MustCompile(`\b(ya29\.[A-Za-z0-9._~-]{8,}|1//[A-Za-z0-9._~-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}|sk-[A-Za-z0-9_-]{8,}|tsafe_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|ntn_[A-Za-z0-9_]{8,}|secret_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})`)
 )
 
 func sensitiveKey(key string) bool {
 	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "", ".", "").Replace(key))
 	switch normalized {
-	case "accesstoken", "refreshtoken", "clientsecret", "authorizationcode", "oauthcode", "authcode", "apikey", "typesafeapikey", "relaysecret", "bearertoken", "token":
+	case "accesstoken", "refreshtoken", "receipttoken", "continuationtoken", "clientsecret", "authorizationcode", "oauthcode", "authcode", "apikey", "typesafeapikey", "relaysecret", "bearertoken", "token":
 		return true
 	default:
 		return false
@@ -66,6 +66,16 @@ func Value(value any) any {
 	default:
 		if value == nil {
 			return nil
+		}
+		reflected := reflect.ValueOf(value)
+		for reflected.IsValid() && (reflected.Kind() == reflect.Pointer || reflected.Kind() == reflect.Interface) {
+			if reflected.IsNil() {
+				return nil
+			}
+			reflected = reflected.Elem()
+		}
+		if reflected.IsValid() && reflected.CanInterface() {
+			value = reflected.Interface()
 		}
 		kind := reflect.TypeOf(value).Kind()
 		if kind != reflect.Struct && kind != reflect.Slice && kind != reflect.Array && kind != reflect.Map {

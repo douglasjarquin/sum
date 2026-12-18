@@ -244,7 +244,10 @@ func TargetScopeCovers(provider string, grantScope, requestScope TargetScope) bo
 	}
 	switch provider {
 	case "notion":
-		return grantScope.WorkspaceID != "" && grantScope.PageID == "" && grantScope.ParentID == "" && grantScope.WorkspaceID == requestScope.WorkspaceID
+		if grantScope.WorkspaceID != "" && grantScope.PageID == "" && grantScope.ParentID == "" && grantScope.WorkspaceID == requestScope.WorkspaceID {
+			return true
+		}
+		return grantScope.ParentID != "" && grantScope.WorkspaceID == "" && grantScope.PageID == "" && grantScope.ParentID == requestScope.ParentID
 	case "google":
 		return grantScope.FolderID != "" && grantScope.DocumentID == "" && grantScope.FolderID == requestScope.FolderID && requestScope.DocumentID == ""
 	default:

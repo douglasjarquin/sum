@@ -137,12 +137,18 @@ func TestMCPMutatingServerErrorIsUncertain(t *testing.T) {
 	fake := mcptest.NewNotion()
 	defer fake.Close()
 	fake.Intercept = func(w http.ResponseWriter, r *http.Request, raw []byte) bool {
-		if strings.Contains(string(raw), "tools/call") {
+		if strings.Contains(string(raw), "tools/call") && strings.Contains(string(raw), "notion_update_page") {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`{"error":"upstream"}`))
 			return true
 		}
 		return false
+	}
+	fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
+		if tool == "notion_read_page" {
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "parent_id": "parent-1"}}
+		}
+		return mcptest.ToolOutcome{}
 	}
 	adapter := newNotionMCPAdapter(fake.HTTPClient())
 	connection := mcpConnection(fake.URL())
@@ -203,7 +209,10 @@ func TestMCPDestinationEnforcementOnResultIdentity(t *testing.T) {
 		fake := mcptest.NewNotion()
 		defer fake.Close()
 		fake.Hook = func(tool string, arguments map[string]any) mcptest.ToolOutcome {
-			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-2", "workspace_id": "ws-1"}}
+			if tool == "notion_read_page" {
+				return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-1", "workspace_id": "ws-1", "parent_id": "parent-1"}}
+			}
+			return mcptest.ToolOutcome{Structured: map[string]any{"page_id": "page-2", "workspace_id": "ws-1", "parent_id": "parent-1"}}
 		}
 		adapter := newNotionMCPAdapter(fake.HTTPClient())
 		_, actionErr := adapter.Execute(t.Context(), ExecuteRequest{Connection: mcpConnection(fake.URL()), ActionID: "notion.update_page", Payload: jsontext.Value(`{"workspace_id":"ws-1","page_id":"page-1","content":"x"}`), Credential: mcpCredential(), IntentID: "ac-1", Now: time.Now()})

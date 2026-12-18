@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/redact"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -130,15 +132,48 @@ func printError(err error) error {
 	return nil
 }
 
-func readSecretLine(reader io.Reader) (string, error) {
-	scanner := bufio.NewScanner(reader)
-	if !scanner.Scan() {
-		if err := scanner.Err(); err != nil {
+// secretLineReader shares one buffered stdin reader across every secret in a
+// single CLI invocation. Reusing it is essential: a bufio reader may prefetch
+// both piped lines, and discarding that reader would lose the second secret.
+type secretLineReader struct {
+	reader      *bufio.Reader
+	file        *os.File
+	interactive bool
+}
+
+func newSecretLineReader(source io.Reader) *secretLineReader {
+	shared := &secretLineReader{reader: bufio.NewReader(source)}
+	if file, ok := source.(*os.File); ok && term.IsTerminal(file.Fd()) {
+		shared.file = file
+		shared.interactive = true
+	}
+	return shared
+}
+
+func (reader *secretLineReader) readLine() (string, error) {
+	if reader.interactive {
+		// ReadPassword disables terminal echo while the operator types. It is
+		// used only for a real terminal; pipes and test readers use the shared
+		// buffered reader below.
+		secret, err := term.ReadPassword(reader.file.Fd())
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
 			return "", err
 		}
-		return "", errors.New("no secret available on stdin")
+		return strings.TrimSpace(string(secret)), nil
 	}
-	return strings.TrimSpace(scanner.Text()), nil
+	line, err := reader.reader.ReadString('\n')
+	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
+		if errors.Is(err, io.EOF) {
+			return "", errors.New("no secret available on stdin")
+		}
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
+func readSecretLine(reader io.Reader) (string, error) {
+	return newSecretLineReader(reader).readLine()
 }
 
 // parseInterspersed parses flags and positional arguments in any order. The
@@ -399,9 +434,20 @@ func inspectConnection(ctx context.Context, client cliConn, connectionID string)
 	return *response.Connection, nil
 }
 
+func connectionsOAuthUsage() string {
+	return `usage:
+  sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags]
+  sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE)
+  sum connections oauth refresh CONNECTION`
+}
+
 func connectionsOAuth(ctx context.Context, client cliConn, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: sum connections oauth start|complete|refresh CONNECTION [flags]")
+		return errors.New(connectionsOAuthUsage())
+	}
+	if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		fmt.Fprintln(cliStdout, connectionsOAuthUsage())
+		return nil
 	}
 	switch args[0] {
 	case "start":
@@ -447,16 +493,17 @@ func connectionsOAuthStart(ctx context.Context, client cliConn, args []string) e
 		return err
 	}
 	var clientSecret, relaySecret string
+	secrets := newSecretLineReader(cliStdin)
 	if *clientSecretStdin {
 		fmt.Fprintln(os.Stderr, "enter the client secret (input is not echoed to logs or artifacts):")
-		clientSecret, err = readSecretLine(cliStdin)
+		clientSecret, err = secrets.readLine()
 		if err != nil {
 			return err
 		}
 	}
 	if *relaySecretStdin {
 		fmt.Fprintln(os.Stderr, "enter the relay secret (input is not echoed to logs or artifacts):")
-		relaySecret, err = readSecretLine(cliStdin)
+		relaySecret, err = secrets.readLine()
 		if err != nil {
 			return err
 		}
@@ -615,9 +662,20 @@ func connectionsReplace(ctx context.Context, client cliConn, args []string, comm
 	return nil
 }
 
+func connectionsGrantUsage() string {
+	return `usage:
+  sum connections grant add CONNECTION --action ACTION [scope flags] [--json]
+  sum connections grant list CONNECTION [--json]
+  sum connections grant revoke GRANT [--json]`
+}
+
 func connectionsGrant(ctx context.Context, client cliConn, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: sum connections grant add|list|revoke ...")
+		return errors.New(connectionsGrantUsage())
+	}
+	if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		fmt.Fprintln(cliStdout, connectionsGrantUsage())
+		return nil
 	}
 	switch args[0] {
 	case "add":
@@ -662,6 +720,9 @@ func connectionsGrantAdd(ctx context.Context, client cliConn, args []string) err
 	connection, err := inspectConnection(ctx, client, connectionID)
 	if err != nil {
 		return err
+	}
+	if *parentID != "" && *databaseID != "" && *parentID != *databaseID {
+		return errors.New("--parent-id and --database-id aliases conflict")
 	}
 	parent := *parentID
 	if parent == "" {

@@ -1308,3 +1308,46 @@ func TestApprovedRestoreTransitionLockPreventsHostStartupDuringSwap(t *testing.T
 		t.Fatalf("completed restore booted or retained empty state: %+v %v", info, err)
 	}
 }
+
+func TestApprovedRestoreRejectsIncompleteVersionTenSettlementSchemaBeforeMutation(t *testing.T) {
+	backupDir := validRepairBackup(t)
+	parent := t.TempDir()
+	target := filepath.Join(parent, "runtime")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	databasePath := filepath.Join(target, "state.sqlite")
+	current, err := store.Open(databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = current.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"settlement_operation", "settlement_remote_key", "settlement_receipt_json", "settlement_receipt_ref", "settlement_error"} {
+		if _, err = db.Exec(`ALTER TABLE provider_questions DROP COLUMN ` + column); err != nil {
+			db.Close()
+			t.Fatalf("drop provider_questions.%s: %v", column, err)
+		}
+	}
+	if _, err = db.Exec(`ALTER TABLE routine_steps DROP COLUMN settlement_question_id`); err != nil {
+		db.Close()
+		t.Fatalf("drop routine_steps.settlement_question_id: %v", err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	beforeSHA := fileSHA(t, databasePath)
+	beforeTarget := inventoryTree(t, target)
+	if _, err = Restore(context.Background(), backupDir, target); err == nil || !strings.Contains(err.Error(), "missing migration column") {
+		t.Fatalf("incomplete v10 target restore error: %v", err)
+	}
+	if got := fileSHA(t, databasePath); got != beforeSHA {
+		t.Fatalf("incomplete v10 target bytes changed during rejected restore: %s != %s", got, beforeSHA)
+	}
+	assertSameInventory(t, beforeTarget, inventoryTree(t, target), "target inventory")
+}

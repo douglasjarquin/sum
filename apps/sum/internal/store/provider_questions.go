@@ -34,7 +34,7 @@ type ProviderQuestion struct {
 	SettlementOperation        string         `json:"settlement_operation,omitempty"`
 	SettlementRemoteKey        string         `json:"settlement_remote_key,omitempty"`
 	SettlementReceipt          jsontext.Value `json:"settlement_receipt,omitempty"`
-	SettlementReceiptToken     string         `json:"settlement_receipt_token,omitempty"`
+	SettlementReceiptRef       string         `json:"settlement_receipt_ref,omitempty"`
 	SettlementError            string         `json:"settlement_error,omitempty"`
 	ExpiresAt                  int64          `json:"expires_at,omitempty"`
 	PriorCompletedStepReceipts jsontext.Value `json:"prior_completed_step_receipts"`
@@ -70,7 +70,7 @@ func validQuestionState(state string) bool {
 func scanQuestion(row interface{ Scan(...any) error }) (ProviderQuestion, error) {
 	var q ProviderQuestion
 	var target, choices, receipts, settlementReceipt string
-	err := row.Scan(&q.QuestionID, &q.ConnectionID, &q.AccountEpoch, &q.Provider, &q.ProviderRequestID, &q.ProviderRequestVersion, &q.ProviderAction, &target, &choices, &q.OriginatingTaskID, &q.OriginatingRunID, &q.OriginatingStepID, &q.State, &q.SettledChoice, &q.SettledBy, &q.SettledAt, &q.SettlementIdempotencyKey, &q.ExpiresAt, &receipts, &q.ContinuationRef, &q.CreatedAt, &q.UpdatedAt, &q.SettlementOperation, &q.SettlementRemoteKey, &settlementReceipt, &q.SettlementReceiptToken, &q.SettlementError)
+	err := row.Scan(&q.QuestionID, &q.ConnectionID, &q.AccountEpoch, &q.Provider, &q.ProviderRequestID, &q.ProviderRequestVersion, &q.ProviderAction, &target, &choices, &q.OriginatingTaskID, &q.OriginatingRunID, &q.OriginatingStepID, &q.State, &q.SettledChoice, &q.SettledBy, &q.SettledAt, &q.SettlementIdempotencyKey, &q.ExpiresAt, &receipts, &q.ContinuationRef, &q.CreatedAt, &q.UpdatedAt, &q.SettlementOperation, &q.SettlementRemoteKey, &settlementReceipt, &q.SettlementReceiptRef, &q.SettlementError)
 	if err != nil {
 		return q, err
 	}
@@ -87,7 +87,7 @@ func scanQuestion(row interface{ Scan(...any) error }) (ProviderQuestion, error)
 	return q, nil
 }
 
-const questionColumns = `question_id,connection_id,account_epoch,provider,provider_request_id,provider_request_version,provider_action,target_json,choices_json,originating_task_id,originating_run_id,originating_step_id,state,settled_choice,settled_by,settled_at,settlement_idempotency_key,expires_at,prior_completed_step_receipts_json,continuation_ref,created_at,updated_at,settlement_operation,settlement_remote_key,settlement_receipt_json,settlement_receipt_token,settlement_error`
+const questionColumns = `question_id,connection_id,account_epoch,provider,provider_request_id,provider_request_version,provider_action,target_json,choices_json,originating_task_id,originating_run_id,originating_step_id,state,settled_choice,settled_by,settled_at,settlement_idempotency_key,expires_at,prior_completed_step_receipts_json,continuation_ref,created_at,updated_at,settlement_operation,settlement_remote_key,settlement_receipt_json,settlement_receipt_ref,settlement_error`
 
 func validateQuestionInput(input ProviderQuestionInput) error {
 	if input.ConnectionID == "" || input.ProviderRequestID == "" || input.ProviderRequestVersion <= 0 || input.ProviderAction == "" {
@@ -317,6 +317,14 @@ func settlementTargetState(operation string) string {
 }
 
 func validateSettlementChoice(q ProviderQuestion, operation, choice string) error {
+	// The reserved choices have fixed meanings and can never cross operations:
+	// an allow submission cannot carry decline, and a decline submission cannot
+	// carry allow. Non-reserved choices are provider-defined opaque options;
+	// the operation remains the local disposition while the exact selected
+	// option is transmitted and must later be confirmed verbatim.
+	if operation == "allow" && choice == "decline" {
+		return errors.New("allow settlement cannot carry the decline choice")
+	}
 	if operation == "decline" && choice == "allow" {
 		return errors.New("decline settlement cannot reuse the allow choice")
 	}
@@ -327,6 +335,9 @@ func validateSettlementChoice(q ProviderQuestion, operation, choice string) erro
 			break
 		}
 	}
+	// A provider that offered only the reserved allow choice still needs a
+	// negative path. In that one case decline is a synthetic local negative;
+	// custom choice lists never acquire implicit options.
 	if operation == "decline" && choice == "decline" && len(q.Choices) == 1 && q.Choices[0] == "allow" {
 		choiceValid = true
 	}
@@ -420,13 +431,13 @@ func (s *Store) BeginQuestionSettlement(ctx context.Context, questionID, provide
 }
 
 // ConfirmQuestionSettlement journals the provider's verified settlement
-// confirmation receipt and continuation token, then moves the question into
+// confirmation receipt and private continuation-token custody reference, then moves the question into
 // its final remotely-settled state. The transition is exact-identity: it only
 // applies to the in-flight settlement carrying the same remote key, and it is
 // idempotent when the same confirmation is journaled again.
-func (s *Store) ConfirmQuestionSettlement(ctx context.Context, questionID, remoteKey string, receiptJSON jsontext.Value, receiptToken string, now int64) (ProviderQuestion, error) {
-	if questionID == "" || remoteKey == "" || len(receiptJSON) == 0 || !receiptJSON.IsValid() || receiptToken == "" || now <= 0 {
-		return ProviderQuestion{}, errors.New("settlement confirmation requires exact question, remote key, valid receipt, continuation token, and time")
+func (s *Store) ConfirmQuestionSettlement(ctx context.Context, questionID, remoteKey string, receiptJSON jsontext.Value, receiptRef string, now int64) (ProviderQuestion, error) {
+	if questionID == "" || remoteKey == "" || len(receiptJSON) == 0 || !receiptJSON.IsValid() || receiptRef == "" || now <= 0 {
+		return ProviderQuestion{}, errors.New("settlement confirmation requires exact question, remote key, valid receipt, continuation-token custody reference, and time")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -445,15 +456,15 @@ func (s *Store) ConfirmQuestionSettlement(ctx context.Context, questionID, remot
 	}
 	target := settlementTargetState(q.SettlementOperation)
 	if q.State == target {
-		if q.SettlementReceiptToken == receiptToken {
+		if q.SettlementReceiptRef == receiptRef {
 			return q, tx.Commit()
 		}
-		return q, errors.New("provider question is already remotely settled with a different receipt token")
+		return q, errors.New("provider question is already remotely settled with a different receipt reference")
 	}
 	if q.State != "settling" && q.State != "uncertain" {
 		return q, errors.New("provider question is " + q.State)
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE provider_questions SET state=?,settlement_receipt_json=?,settlement_receipt_token=?,settlement_error='',updated_at=? WHERE question_id=? AND settlement_remote_key=? AND state IN ('settling','uncertain')`, target, receiptJSON.String(), receiptToken, now, questionID, remoteKey)
+	result, err := tx.ExecContext(ctx, `UPDATE provider_questions SET state=?,settlement_receipt_json=?,settlement_receipt_ref=?,settlement_error='',updated_at=? WHERE question_id=? AND settlement_remote_key=? AND state IN ('settling','uncertain')`, target, receiptJSON.String(), receiptRef, now, questionID, remoteKey)
 	if err != nil {
 		return q, err
 	}
@@ -538,6 +549,111 @@ func (s *Store) NoteQuestionSettlementError(ctx context.Context, questionID, rem
 	return nil
 }
 
+// RecoverLegacyQuestionSettlement explicitly reopens a pre-upgrade terminal
+// local decision as an uncertain remote settlement. It preserves the exact
+// operator choice and idempotency key, derives the missing operation from the
+// terminal state, and is never part of automatic recovery: the caller must
+// invoke reconciliation deliberately after upgrade.
+func (s *Store) RecoverLegacyQuestionSettlement(ctx context.Context, questionID, operation, remoteKey string, now int64) (ProviderQuestion, error) {
+	if questionID == "" || remoteKey == "" || now <= 0 || (operation != "allow" && operation != "decline") {
+		return ProviderQuestion{}, errors.New("legacy settlement recovery requires exact question, operation, remote key, and time")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ProviderQuestion{}, err
+	}
+	defer tx.Rollback()
+	q, err := scanQuestion(tx.QueryRowContext(ctx, `SELECT `+questionColumns+` FROM provider_questions WHERE question_id=?`, questionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return q, errors.New("provider question not found")
+	}
+	if err != nil {
+		return q, err
+	}
+	if q.State != "allowed" && q.State != "declined" {
+		return q, errors.New("provider question is not a terminal pre-upgrade local decision")
+	}
+	if settlementTargetState(operation) != q.State {
+		return q, errors.New("legacy settlement operation does not match the terminal local decision")
+	}
+	if q.SettlementRemoteKey != "" || q.SettlementReceiptRef != "" || len(q.SettlementReceipt) != 0 {
+		return q, errors.New("provider question already carries remote settlement evidence")
+	}
+	if q.SettledChoice == "" || q.SettlementIdempotencyKey == "" || q.SettledBy == "" {
+		return q, errors.New("pre-upgrade local decision lacks the exact choice, settler, or idempotency key required for recovery")
+	}
+	if err = validateSettlementChoice(q, operation, q.SettledChoice); err != nil {
+		return q, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE provider_questions SET state='uncertain',settlement_operation=?,settlement_remote_key=?,settlement_error='pre-upgrade local decision awaiting explicit provider reconciliation',updated_at=? WHERE question_id=? AND state=? AND settlement_remote_key='' AND settlement_receipt_ref=''`, operation, remoteKey, now, questionID, q.State)
+	if err != nil {
+		return q, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return q, err
+	}
+	if affected != 1 {
+		return q, errors.New("legacy settlement recovery was superseded")
+	}
+	q, err = scanQuestion(tx.QueryRowContext(ctx, `SELECT `+questionColumns+` FROM provider_questions WHERE question_id=?`, questionID))
+	if err != nil {
+		return q, err
+	}
+	if err = appendGlobalUpdate(ctx, tx, "provider_question"); err != nil {
+		return q, err
+	}
+	if err = tx.Commit(); err != nil {
+		return q, err
+	}
+	return q, nil
+}
+
+// ExpireQuestionSettlement closes an unresolved settlement once its provider
+// deadline has passed. The exact remote-key guard prevents a stale recovery
+// drive from expiring a newer decision for the same question.
+func (s *Store) ExpireQuestionSettlement(ctx context.Context, questionID, remoteKey string, now int64) (ProviderQuestion, error) {
+	if questionID == "" || now <= 0 {
+		return ProviderQuestion{}, errors.New("settlement expiration requires exact question and time")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ProviderQuestion{}, err
+	}
+	defer tx.Rollback()
+	clause := `question_id=? AND state IN ('settling','uncertain') AND expires_at!=0 AND expires_at<=?`
+	args := []any{now, questionID, now}
+	if remoteKey != "" {
+		clause += ` AND settlement_remote_key=?`
+		args = append(args, remoteKey)
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE provider_questions SET state='expired',updated_at=? WHERE `+clause, args...)
+	if err != nil {
+		return ProviderQuestion{}, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return ProviderQuestion{}, err
+	}
+	q, scanErr := scanQuestion(tx.QueryRowContext(ctx, `SELECT `+questionColumns+` FROM provider_questions WHERE question_id=?`, questionID))
+	if scanErr != nil {
+		return q, scanErr
+	}
+	if affected != 1 {
+		if q.State == "expired" {
+			return q, tx.Commit()
+		}
+		return q, errors.New("settlement could not expire from its current state")
+	}
+	if err = appendGlobalUpdate(ctx, tx, "provider_question"); err != nil {
+		return q, err
+	}
+	if err = tx.Commit(); err != nil {
+		return q, err
+	}
+	return q, nil
+}
+
 // ListSettlementDrives returns the questions whose operator decision still
 // owes the provider a confirmed remote settlement, so recovery can reconcile
 // them after restart.
@@ -567,7 +683,7 @@ func (s *Store) RevalidateProviderQuestions(ctx context.Context, now int64) erro
 		return err
 	}
 	defer tx.Rollback()
-	expiredRows, err := tx.ExecContext(ctx, `UPDATE provider_questions SET state='expired',updated_at=? WHERE state='pending' AND expires_at!=0 AND expires_at<=?`, now, now)
+	expiredRows, err := tx.ExecContext(ctx, `UPDATE provider_questions SET state='expired',updated_at=? WHERE state IN ('pending','settling','uncertain') AND expires_at!=0 AND expires_at<=?`, now, now)
 	if err != nil {
 		return err
 	}

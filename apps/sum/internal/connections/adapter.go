@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/redact"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
@@ -26,6 +27,12 @@ type ActionError struct {
 	Class        string
 	StatusCode   int
 	RetryAfterMS int64
+	// Data is machine-readable RPC error evidence used only inside the adapter
+	// boundary. It is never journaled or emitted as a receipt.
+	Data jsontext.Value
+	// PrivateBody is the bounded raw provider error response. It is available
+	// only for local protocol disambiguation and is never journaled verbatim.
+	PrivateBody jsontext.Value
 	// PreDispatch is true only when the failure is proven local: no bytes were
 	// ever transmitted to the provider, so no remote side effect is possible.
 	PreDispatch bool
@@ -110,22 +117,25 @@ type SettleQuestionRequest struct {
 	Now               time.Time
 }
 
-// SettlementOutcome is the confirmed remote settlement. Receipt is the
-// redacted provider response journal; Token is the provider-issued
-// continuation or receipt token later passed into the resumed action.
+// SettlementOutcome is the confirmed remote settlement. Token is the
+// provider-issued continuation or receipt token later passed into the resumed
+// action. It is private custody material and is never a public receipt field.
 type SettlementOutcome struct {
-	Receipt jsontext.Value
-	Token   string
-	Choice  string
+	Token     string
+	Choice    string
+	RequestID string
+	Version   int64
 }
 
 // SettlementStatus is the provider-side truth about one request's
 // settlement, used to resolve an uncertain local settlement without blind
 // replay.
 type SettlementStatus struct {
-	Settled bool
-	Choice  string
-	Token   string
+	Settled   bool
+	Choice    string
+	Token     string
+	RequestID string
+	Version   int64
 }
 
 // SettlementAdapter is implemented by providers with a remote
@@ -228,7 +238,7 @@ func redactValue(value any, secrets []string) any {
 				typed = strings.ReplaceAll(typed, secret, "[redacted]")
 			}
 		}
-		return typed
+		return redact.String(typed)
 	default:
 		return typed
 	}
@@ -285,7 +295,7 @@ func endpointURL(base, path string, query url.Values) (string, error) {
 	return parsed.String(), nil
 }
 
-func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time) (jsontext.Value, *ActionError) {
+func doProviderHTTPRaw(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time) (jsontext.Value, *ActionError) {
 	var body io.Reader
 	if len(payload) != 0 {
 		body = bytes.NewReader(payload)
@@ -363,7 +373,7 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 		return nil, &ActionError{Kind: "provider_question", Message: "provider requires an exact user decision before this action", Question: &store.ProviderQuestionInput{ProviderRequestID: redactString(question.RequestID, credential.AccessToken, credential.RefreshToken), ProviderRequestVersion: question.Version, ProviderAction: redactString(question.Action, credential.AccessToken, credential.RefreshToken), Target: redactJSON(question.Target, credential.AccessToken, credential.RefreshToken), Choices: choices, ContinuationRef: redactString(question.Continuation, credential.AccessToken, credential.RefreshToken), ExpiresAt: expiresAt, PriorCompletedStepReceipts: priorSteps}}
 	}
 	if response.StatusCode >= 200 && response.StatusCode <= 299 {
-		return redactJSON(responseBody, credential.AccessToken, credential.RefreshToken), nil
+		return jsontext.Value(responseBody).Clone(), nil
 	}
 	kind := "failed"
 	message := fmt.Sprintf("provider rejected the action with status %d", response.StatusCode)
@@ -372,7 +382,15 @@ func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint s
 		message = "provider write outcome is uncertain"
 	}
 	class, retryAfterMS := classifyProviderStatus(response, now)
-	return nil, &ActionError{Kind: kind, Message: message, Class: class, StatusCode: response.StatusCode, RetryAfterMS: retryAfterMS}
+	return nil, &ActionError{Kind: kind, Message: message, Class: class, StatusCode: response.StatusCode, RetryAfterMS: retryAfterMS, PrivateBody: jsontext.Value(responseBody).Clone()}
+}
+
+func doProviderHTTP(ctx context.Context, client *http.Client, method, endpoint string, payload jsontext.Value, credential auth.Credential, mutating bool, headers map[string]string, now time.Time) (jsontext.Value, *ActionError) {
+	raw, actionErr := doProviderHTTPRaw(ctx, client, method, endpoint, payload, credential, mutating, headers, now)
+	if actionErr != nil {
+		return nil, actionErr
+	}
+	return redactJSON(raw, credential.AccessToken, credential.RefreshToken), nil
 }
 
 // classifyProviderStatus maps definitive provider responses onto typed bounded
