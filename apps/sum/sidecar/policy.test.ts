@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmod, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { createAssistantMessageEventStream, type AssistantMessage, type Provider } from '@earendil-works/pi-ai';
 import type { AgentEvent } from '@earendil-works/pi-agent-core';
@@ -121,6 +121,18 @@ async function waitForLockChildExit(handle: LockChildHandle, timeoutMs = 3000): 
     throw new Error(`profile lock child did not exit; stderr=${handle.stderr()}`);
   }
   return result;
+}
+
+function executableOnPath(name: string): string | null {
+  for (const directory of (process.env.PATH ?? '').split(delimiter)) {
+    if (directory.length === 0) continue;
+    const candidate = join(directory, name);
+    try {
+      mutableFs.accessSync(candidate, mutableFs.constants.X_OK);
+      return candidate;
+    } catch {}
+  }
+  return null;
 }
 
 test('approved engine boundary exposes only approved app tools and ignores project resources', async () => {
@@ -593,6 +605,51 @@ test('bound credential store adopts a shared same-account rotation before refres
     assert.deepEqual(persisted['other-provider'], unrelated, 'unrelated provider entry was disturbed');
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('profile auth lock rejects an executable existing lock without replacing it', async (t) => {
+  const { withProfileAuthLock } = await import('./policy.ts');
+  for (const helper of ['python3', 'perl']) {
+    await t.test(helper, async (helperTest) => {
+      const executable = executableOnPath(helper);
+      if (executable === null) {
+        helperTest.skip(`${helper} is not installed`);
+        return;
+      }
+      const shim = await mkdtemp(join(tmpdir(), `sum-pi-only-${helper}-`));
+      const originalPath = process.env.PATH;
+      try {
+        await symlink(executable, join(shim, helper));
+        process.env.PATH = shim;
+        const root = await mkdtemp(join(tmpdir(), `sum-pi-lock-mode-${helper}-`));
+        try {
+          await chmod(root, 0o700);
+          const lockPath = join(root, '.auth.json.lock');
+          await writeFile(lockPath, '', { mode: 0o600 });
+          await chmod(lockPath, 0o700);
+          const before = await lstat(lockPath);
+          let ran = false;
+          await assert.rejects(
+            withProfileAuthLock(root, async () => {
+              ran = true;
+            }, { timeoutMs: 1000 }),
+            /kernel profile auth lock helper exited before locking/,
+          );
+          assert.equal(ran, false, 'lock operation ran after the invalid lock mode was rejected');
+          const after = await lstat(lockPath);
+          assert.equal(after.dev, before.dev, 'rejected lock file device changed');
+          assert.equal(after.ino, before.ino, 'rejected lock file inode changed');
+          assert.equal(after.mode & 0o777, 0o700, 'rejected lock file mode changed');
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      } finally {
+        if (originalPath === undefined) delete process.env.PATH;
+        else process.env.PATH = originalPath;
+        await rm(shim, { recursive: true, force: true });
+      }
+    });
   }
 });
 

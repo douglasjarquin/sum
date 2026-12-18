@@ -3,11 +3,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -384,5 +387,410 @@ func TestEngineAuthLockRefusesSymlinkedLockFile(t *testing.T) {
 	output, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("symlinked kernel lock file was accepted: %s", output)
+	}
+}
+
+func TestEngineAuthLockRejectsExecutableLockFileWithoutReplacingIt(t *testing.T) {
+	binary := buildCLIForHelpTest(t)
+	profile := t.TempDir()
+	if err := os.Chmod(profile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(profile, ".auth.json.lock")
+	if err := os.WriteFile(lockPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binary, "engine", "auth-lock", "--profile", profile)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("executable kernel lock file was accepted: %s", output)
+	}
+	after, statErr := os.Lstat(lockPath)
+	if statErr != nil {
+		t.Fatalf("rejected kernel lock file was removed: %v", statErr)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("rejected kernel lock file inode was replaced")
+	}
+	if after.Mode().Perm() != 0700 {
+		t.Fatalf("rejected kernel lock file mode changed to %o", after.Mode().Perm())
+	}
+}
+
+type lockedTestBuffer struct {
+	mu   sync.Mutex
+	body bytes.Buffer
+}
+
+func (b *lockedTestBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.body.Write(p)
+}
+
+func (b *lockedTestBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.body.String()
+}
+
+func writeEngineLogoutTestCredential(t *testing.T, profile, account string) {
+	t.Helper()
+	encode := func(value any) string {
+		body, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.RawURLEncoding.EncodeToString(body)
+	}
+	access := encode(map[string]any{"alg": "none", "typ": "JWT"}) + "." + encode(map[string]any{
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": account},
+	}) + ".signature"
+	document, err := json.Marshal(map[string]any{
+		"openai-codex": map[string]any{
+			"type":      "oauth",
+			"access":    access,
+			"refresh":   "initial-refresh",
+			"expires":   time.Now().Add(time.Hour).UnixMilli(),
+			"accountId": account,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(profile, "auth.json"), document, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const credentialRefreshHarnessSource = `import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const profile = process.env.SUM_TEST_PROFILE;
+const policyPath = process.env.SUM_TEST_POLICY_PATH;
+if (!profile || !policyPath) throw new Error('missing credential refresh harness environment');
+const { BoundOAuthCredentialStore, credentialBindingSHA256 } = await import(pathToFileURL(policyPath).href);
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const rotatedAccess = encode({ alg: 'none', typ: 'JWT' }) + '.' + encode({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-alpha' }, nonce: 'rotated' }) + '.signature';
+const initial = JSON.parse(readFileSync(join(profile, 'auth.json'), 'utf8'))['openai-codex'];
+const store = new BoundOAuthCredentialStore('openai-codex', initial, credentialBindingSHA256(initial.accountId), profile);
+let resumePause = null;
+let refreshActive = false;
+async function refresh() {
+  if (refreshActive) return;
+  refreshActive = true;
+  try {
+    await store.modify('openai-codex', async (current) => {
+      if (!current || current.type !== 'oauth') throw new Error('missing bound OAuth snapshot');
+      const resumed = new Promise((resolve) => { resumePause = resolve; });
+      console.log('PAUSED');
+      await resumed;
+      return { ...current, access: rotatedAccess, refresh: 'rotated-refresh', expires: Date.now() + 60 * 60 * 1000 };
+    });
+    console.log('REFRESH_DONE');
+  } catch (error) {
+    console.log('REFRESH_FAILED');
+    console.error(error instanceof Error ? error.message : String(error));
+  } finally {
+    refreshActive = false;
+  }
+}
+createInterface({ input: process.stdin }).on('line', (line) => {
+  if (line === 'refresh') {
+    void refresh();
+    return;
+  }
+  if (line === 'release' && resumePause !== null) {
+    const resume = resumePause;
+    resumePause = null;
+    resume();
+  }
+});
+process.stdin.on('end', () => {
+  if (resumePause !== null) {
+    const resume = resumePause;
+    resumePause = null;
+    resume();
+  }
+});
+console.log('READY');
+`
+
+type credentialRefreshHarness struct {
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	lines    chan string
+	done     chan error
+	stderr   *lockedTestBuffer
+	finished atomic.Bool
+	waitMu   sync.Once
+	waiter   error
+}
+
+func startCredentialRefreshHarness(t *testing.T, node, policyPath, profile, lockBinary, state string) *credentialRefreshHarness {
+	t.Helper()
+	cmd := exec.Command(node, "--input-type=module", "-e", credentialRefreshHarnessSource)
+	cmd.Env = []string{
+		"HOME=" + os.Getenv("HOME"),
+		"PATH=" + os.Getenv("PATH"),
+		"SUM_STATE_DIR=" + state,
+		"SUM_TEST_PROFILE=" + profile,
+		"SUM_TEST_POLICY_PATH=" + policyPath,
+		"SUM_AUTH_LOCK_BIN=" + lockBinary,
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := &lockedTestBuffer{}
+	cmd.Stderr = stderr
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	harness := &credentialRefreshHarness{
+		cmd:    cmd,
+		stdin:  stdin,
+		lines:  make(chan string, 16),
+		done:   make(chan error, 1),
+		stderr: stderr,
+	}
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			harness.lines <- scanner.Text()
+		}
+		close(harness.lines)
+	}()
+	go func() {
+		err := cmd.Wait()
+		harness.finished.Store(true)
+		harness.done <- err
+	}()
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		deadline := time.Now().Add(250 * time.Millisecond)
+		for !harness.finished.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !harness.finished.Load() {
+			_ = cmd.Process.Kill()
+		}
+		waited := make(chan error, 1)
+		go func() {
+			waited <- harness.wait()
+		}()
+		select {
+		case <-waited:
+		case <-time.After(2 * time.Second):
+			t.Errorf("credential refresh harness did not exit during cleanup")
+		}
+	})
+	return harness
+}
+
+func (h *credentialRefreshHarness) wait() error {
+	h.waitMu.Do(func() {
+		h.waiter = <-h.done
+	})
+	return h.waiter
+}
+
+func (h *credentialRefreshHarness) send(command string) error {
+	_, err := io.WriteString(h.stdin, command+"\n")
+	return err
+}
+
+func (h *credentialRefreshHarness) waitEvent(want string, timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case line, ok := <-h.lines:
+			if !ok {
+				return fmt.Errorf("credential refresh harness exited while waiting for %s: stderr=%s", want, h.stderr.String())
+			}
+			if line == want {
+				return nil
+			}
+			return fmt.Errorf("credential refresh harness wrote %q while waiting for %s: stderr=%s", line, want, h.stderr.String())
+		case <-deadline.C:
+			return fmt.Errorf("timed out waiting for credential refresh harness event %s: stderr=%s", want, h.stderr.String())
+		}
+	}
+}
+
+func TestEngineLogoutSerializesWithPausedCredentialRefresh(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not available")
+	}
+	node, err = filepath.Abs(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyPath, err := filepath.Abs(filepath.Join("..", "..", "sidecar", "policy.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(filepath.Dir(policyPath), "node_modules")); err != nil {
+		t.Skip("sidecar dependencies are not installed")
+	}
+	binary := buildCLIForHelpTest(t)
+	state := t.TempDir()
+	profile := filepath.Join(state, "sum", "engine")
+	if err = os.MkdirAll(profile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(profile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeEngineLogoutTestCredential(t, profile, "acct-alpha")
+	authPath := filepath.Join(profile, "auth.json")
+	harness := startCredentialRefreshHarness(t, node, policyPath, profile, binary, state)
+	if err = harness.waitEvent("READY", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err = harness.send("refresh"); err != nil {
+		t.Fatal(err)
+	}
+	if err = harness.waitEvent("PAUSED", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(profile, ".auth.json.lock")
+	lockBefore, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logout := exec.Command(binary, "engine", "logout")
+	logout.Env = []string{
+		"HOME=" + os.Getenv("HOME"),
+		"PATH=" + os.Getenv("PATH"),
+		"SUM_STATE_DIR=" + state,
+	}
+	logoutStdout := &lockedTestBuffer{}
+	logoutStderr := &lockedTestBuffer{}
+	logout.Stdout = logoutStdout
+	logout.Stderr = logoutStderr
+	if err = logout.Start(); err != nil {
+		t.Fatal(err)
+	}
+	logoutFinished := make(chan struct{})
+	logoutDone := make(chan error, 1)
+	go func() {
+		logoutDone <- logout.Wait()
+		close(logoutFinished)
+	}()
+	defer func() {
+		_ = harness.send("release")
+		select {
+		case <-logoutFinished:
+		case <-time.After(2 * time.Second):
+			_ = logout.Process.Kill()
+			select {
+			case <-logoutFinished:
+			case <-time.After(2 * time.Second):
+				t.Errorf("logout process did not exit during cleanup")
+			}
+		}
+	}()
+
+	select {
+	case <-logoutFinished:
+		err = <-logoutDone
+		t.Fatalf("logout completed while the paused refresh held the shared lock: err=%v stdout=%q stderr=%q", err, logoutStdout.String(), logoutStderr.String())
+	case <-time.After(200 * time.Millisecond):
+	}
+	if _, err = os.Lstat(authPath); err != nil {
+		t.Fatalf("logout removed auth.json while the paused refresh held the shared lock: %v", err)
+	}
+
+	if err = harness.send("release"); err != nil {
+		t.Fatal(err)
+	}
+	if err = harness.waitEvent("REFRESH_DONE", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-logoutFinished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("logout did not finish after the paused refresh released the shared lock")
+	}
+	if err = <-logoutDone; err != nil {
+		t.Fatalf("logout failed after the refresh released the shared lock: %v stderr=%q", err, logoutStderr.String())
+	}
+	if logoutStdout.String() != "isolated local credential removed\n" {
+		t.Fatalf("unexpected logout output %q", logoutStdout.String())
+	}
+	if _, err = os.Lstat(authPath); !os.IsNotExist(err) {
+		t.Fatalf("auth.json exists after logout completed: %v", err)
+	}
+	lockAfterLogout, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(lockBefore, lockAfterLogout) {
+		t.Fatal("logout replaced or removed the shared lock inode")
+	}
+	if lockAfterLogout.Mode().Perm() != 0600 {
+		t.Fatalf("shared lock mode after logout is %o, want 0600", lockAfterLogout.Mode().Perm())
+	}
+
+	if err = harness.send("refresh"); err != nil {
+		t.Fatal(err)
+	}
+	if err = harness.waitEvent("REFRESH_FAILED", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for !strings.Contains(harness.stderr.String(), "engine credential file is not resolvable") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(harness.stderr.String(), "engine credential file is not resolvable") {
+		t.Fatalf("post-logout refresh did not fail closed on the missing credential: stderr=%q", harness.stderr.String())
+	}
+	if _, err = os.Lstat(authPath); !os.IsNotExist(err) {
+		t.Fatalf("post-logout refresh recreated auth.json: %v", err)
+	}
+	lockAfterFailure, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(lockBefore, lockAfterFailure) {
+		t.Fatal("post-logout refresh replaced or removed the shared lock inode")
+	}
+}
+
+func TestEngineLogoutMissingProfileSucceedsWithoutCreatingState(t *testing.T) {
+	binary := buildCLIForHelpTest(t)
+	state := t.TempDir()
+	cmd := exec.Command(binary, "engine", "logout")
+	cmd.Env = []string{
+		"HOME=" + os.Getenv("HOME"),
+		"PATH=" + os.Getenv("PATH"),
+		"SUM_STATE_DIR=" + state,
+	}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("logout with a missing profile failed: %v\n%s", err, output)
+	}
+	if string(output) != "isolated local credential removed\n" {
+		t.Fatalf("unexpected logout output %q", output)
+	}
+	if _, err = os.Lstat(filepath.Join(state, "sum", "engine")); !os.IsNotExist(err) {
+		t.Fatalf("missing-profile logout created the engine profile: %v", err)
 	}
 }

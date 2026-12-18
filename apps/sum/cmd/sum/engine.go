@@ -55,44 +55,58 @@ func privateFile(path string) error {
 	return nil
 }
 
-func engineAuthLock(profile string) error {
+func acquireProfileAuthLock(ctx context.Context, profile string) (*os.File, error) {
 	if err := privateDirectory(profile); err != nil {
-		return err
+		return nil, err
 	}
 	lockPath := filepath.Join(profile, ".auth.json.lock")
 	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	file := os.NewFile(uintptr(fd), lockPath)
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		file.Close()
+		return nil, err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || stat.Uid != uint32(os.Getuid()) {
-		return errors.New("engine auth lock must be a regular file owned by the current user and private")
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || stat.Uid != uint32(os.Getuid()) {
+		file.Close()
+		return nil, errors.New("engine auth lock must be a regular file owned by the current user with mode 0600")
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	for {
 		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			break
+			return file, nil
 		}
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-			return fmt.Errorf("acquire engine auth lock: %w", err)
+			file.Close()
+			return nil, fmt.Errorf("acquire engine auth lock: %w", err)
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			file.Close()
+			return nil, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+func engineAuthLock(profile string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	file, err := acquireProfileAuthLock(ctx, profile)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
 	if _, err = fmt.Fprintln(os.Stdout, "LOCKED"); err != nil {
 		return err
 	}
@@ -299,6 +313,27 @@ func loginEngine(base, model string) error {
 	}
 	return writeModel(profile, model)
 }
+func logoutEngine(base string) error {
+	profile := filepath.Join(base, "sum", "engine")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	lock, err := acquireProfileAuthLock(ctx, profile)
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Println("isolated local credential removed")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	err = os.Remove(filepath.Join(profile, "auth.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	fmt.Println("isolated local credential removed")
+	return nil
+}
+
 func writeModel(profile, model string) error {
 	file, err := os.CreateTemp(profile, ".model-")
 	if err != nil {

@@ -343,19 +343,7 @@ func run(args []string) error {
 			if len(args) != 2 {
 				return errors.New("usage: sum engine logout")
 			}
-			profile := filepath.Join(base, "sum", "engine")
-			if err := privateDirectory(profile); errors.Is(err, os.ErrNotExist) {
-				fmt.Println("isolated local credential removed")
-				return nil
-			} else if err != nil {
-				return err
-			}
-			err := os.Remove(filepath.Join(profile, "auth.json"))
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			fmt.Println("isolated local credential removed")
-			return nil
+			return logoutEngine(base)
 		}
 		return errors.New("usage: sum engine login [MODEL] | logout")
 	}
