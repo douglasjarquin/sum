@@ -63,7 +63,14 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	}
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
-	defer func() { stopTestHost(t, h, done) }()
+	stopped := false
+	stop := func() {
+		if !stopped {
+			stopped = true
+			stopTestHost(t, h, done)
+		}
+	}
+	defer stop()
 	launcher := &scaleLauncher{scriptedLauncher: scriptedLauncher{t: t, dir: dir, listOK: true}}
 	h.SetLauncher(launcher)
 	h.SetScreenTiming(time.Millisecond, 300*time.Millisecond)
@@ -198,4 +205,35 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 		t.Fatalf("restored delivered rows=%d, want %d: immutable snapshots were not preserved forever", delivered, knowledgeableSuccessful)
 	}
 	t.Logf("restored served-source rows: %d total, %d delivered", total, delivered)
+	if err = database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The documented operator workflow restores in place onto the stopped
+	// runtime. That runtime holds the accumulated ephemeral knowledge-handoffs
+	// tree, which must be a recognized runtime entry rather than blocking the
+	// restore as unrecognized data.
+	stop()
+	inPlace, err := backup.Restore(ctx, backupDir, dir)
+	if err != nil {
+		t.Fatalf("in-place restore onto the handoff-accumulating runtime: %v", err)
+	}
+	if inPlace.ArtifactCount != 1 {
+		t.Fatalf("in-place restore artifact count=%d, want 1", inPlace.ArtifactCount)
+	}
+	restoredInPlace, err := os.ReadFile(filepath.Join(dir, "artifacts", "reports", "result.txt"))
+	if err != nil || string(restoredInPlace) != "host-local evidence\n" {
+		t.Fatalf("in-place restore lost the real user artifact: %q %v", restoredInPlace, err)
+	}
+	inPlaceDB, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inPlaceDB.Close()
+	var inPlaceDelivered int
+	if err = inPlaceDB.QueryRow(`SELECT COUNT(*) FROM attempt_served_sources WHERE delivery_state='delivered'`).Scan(&inPlaceDelivered); err != nil {
+		t.Fatal(err)
+	}
+	if inPlaceDelivered != knowledgeableSuccessful {
+		t.Fatalf("in-place restored delivered rows=%d, want %d", inPlaceDelivered, knowledgeableSuccessful)
+	}
 }
