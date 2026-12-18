@@ -240,40 +240,67 @@ export function validateOAuthCredential(entry: unknown): VerifiedOAuthCredential
   return { type: 'oauth', access: credential.access, refresh: credential.refresh, expires: credential.expires, accountId: account };
 }
 
-// readCredentialFile opens auth.json without following a final symlink and
-// validates the opened descriptor, not a separately checked path. It reads at
-// most credentialFileLimit + 1 bytes: a growing file can never turn a size
-// snapshot into an unbounded read, and overflow is refused before parsing.
-function readCredentialFile(path: string): string | null {
+type PrivateFileRead =
+  | { kind: 'missing' }
+  | { kind: 'present'; body: string; sha256: string; stat: Stats };
+
+// readPrivateRegularFile opens a credential-related file without following a
+// final symlink and validates the opened descriptor, not a separately checked
+// path. It reads at most limit + 1 bytes: a growing file can never turn a
+// size snapshot into an unbounded read, and overflow is refused before
+// parsing.
+function readPrivateRegularFile(path: string, limit: number): PrivateFileRead | null {
   if (constants.O_NOFOLLOW === undefined || constants.O_NONBLOCK === undefined) return null;
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return null;
+  } catch (error) {
+    return errorCode(error) === 'ENOENT' ? { kind: 'missing' } : null;
   }
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0) return null;
-    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return null;
+    const before = fstatSync(fd);
+    if (!before.isFile() || (before.mode & 0o077) !== 0) return null;
+    if (typeof process.getuid === 'function' && before.uid !== process.getuid()) return null;
     const chunks: Buffer[] = [];
-    const scratch = Buffer.alloc(Math.min(64 * 1024, credentialFileLimit + 1));
+    const scratch = Buffer.alloc(Math.min(64 * 1024, limit + 1));
     let total = 0;
-    while (total <= credentialFileLimit) {
-      const remaining = credentialFileLimit + 1 - total;
+    while (total <= limit) {
+      const remaining = limit + 1 - total;
       if (remaining === 0) return null;
       const count = readSync(fd, scratch, 0, Math.min(scratch.length, remaining), null);
       if (count === 0) break;
       chunks.push(Buffer.from(scratch.subarray(0, count)));
       total += count;
     }
-    if (total > credentialFileLimit) return null;
-    return Buffer.concat(chunks, total).toString('utf8');
+    if (total > limit) return null;
+    const after = fstatSync(fd);
+    if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) return null;
+    const bytes = Buffer.concat(chunks, total);
+    return { kind: 'present', body: bytes.toString('utf8'), sha256: createHash('sha256').update(bytes).digest('hex'), stat: after };
   } catch {
     return null;
   } finally {
     closeSync(fd);
   }
+}
+
+type CredentialFileSnapshot =
+  | { kind: 'missing' }
+  | { kind: 'present'; body: string; sha256: string; stat: Stats };
+
+function readCredentialFileSnapshot(path: string): CredentialFileSnapshot | null {
+  return readPrivateRegularFile(path, credentialFileLimit);
+}
+
+function readCredentialFile(path: string): string | null {
+  const snapshot = readCredentialFileSnapshot(path);
+  return snapshot?.kind === 'present' ? snapshot.body : null;
+}
+
+function sameCredentialFileSnapshot(a: CredentialFileSnapshot | null, b: CredentialFileSnapshot | null): boolean {
+  if (a === null || b === null || a.kind !== b.kind) return false;
+  if (a.kind === 'missing' && b.kind === 'missing') return true;
+  return a.kind === 'present' && b.kind === 'present' && a.sha256 === b.sha256;
 }
 
 type FileIdentity = { dev: number; ino: number };
@@ -311,24 +338,65 @@ function writeAllSync(fd: number, data: Buffer): void {
 }
 
 const credentialLockFile = '.auth.json.refresh.lock';
-const credentialLockStaleMs = 30_000;
-const credentialLockAttempts = 200;
+const credentialLockAttempts = 1200;
 const credentialLockBackoffMs = 25;
+const credentialLockOwnerLimit = 4096;
+
+export type ProfileAuthLock = { fd: number; path: string; nonce: string };
+export type ProfileAuthLockOptions = { attempts?: number; backoffMs?: number; signal?: AbortSignal };
 
 function ownedPrivateLockInfo(info: Stats): boolean {
   if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o077) !== 0 || info.nlink !== 1) return false;
   return typeof process.getuid !== 'function' || info.uid === process.getuid();
 }
 
-function removeStaleCredentialLock(lockPath: string): boolean {
-  let info;
+type CredentialLockMetadata =
+  | { state: 'missing' | 'invalid' }
+  | { state: 'present'; pid: number; nonce?: string; identity: FileIdentity };
+
+function readCredentialLockMetadata(lockPath: string): CredentialLockMetadata {
+  const file = readPrivateRegularFile(lockPath, credentialLockOwnerLimit);
+  if (file === null) return { state: 'invalid' };
+  if (file.kind === 'missing') return { state: 'missing' };
+  if (!ownedPrivateLockInfo(file.stat)) return { state: 'invalid' };
+  let metadata: unknown;
   try {
-    info = lstatSync(lockPath);
-  } catch (error) {
-    return errorCode(error) === 'ENOENT';
+    metadata = JSON.parse(file.body);
+  } catch {
+    return { state: 'invalid' };
   }
-  if (!ownedPrivateLockInfo(info) || Date.now() - info.mtimeMs < credentialLockStaleMs) return false;
+  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return { state: 'invalid' };
+  const owner = metadata as Record<string, unknown>;
+  const pid = owner.pid;
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return { state: 'invalid' };
+  if ('nonce' in owner && (typeof owner.nonce !== 'string' || !/^[0-9a-f]{8,128}$/.test(owner.nonce))) return { state: 'invalid' };
+  return { state: 'present', pid, nonce: typeof owner.nonce === 'string' ? owner.nonce : undefined, identity: file.stat };
+}
+
+type CredentialLockOwner =
+  | { state: 'missing' | 'invalid' }
+  | { state: 'live' | 'dead'; identity: FileIdentity };
+
+function readCredentialLockOwner(lockPath: string): CredentialLockOwner {
+  const metadata = readCredentialLockMetadata(lockPath);
+  if (metadata.state !== 'present') return { state: metadata.state };
   try {
+    process.kill(metadata.pid, 0);
+    return { state: 'live', identity: metadata.identity };
+  } catch (error) {
+    if (errorCode(error) === 'ESRCH') return { state: 'dead', identity: metadata.identity };
+    if (errorCode(error) === 'EPERM') return { state: 'live', identity: metadata.identity };
+    return { state: 'invalid' };
+  }
+}
+
+function reclaimDeadCredentialLock(lockPath: string): boolean {
+  const owner = readCredentialLockOwner(lockPath);
+  if (owner.state === 'missing') return true;
+  if (owner.state !== 'dead') return false;
+  try {
+    const current = lstatSync(lockPath);
+    if (!sameFileIdentity(owner.identity, current) || !ownedPrivateLockInfo(current)) return false;
     unlinkSync(lockPath);
     return true;
   } catch (error) {
@@ -336,32 +404,50 @@ function removeStaleCredentialLock(lockPath: string): boolean {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    const abort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  });
 }
 
-type CredentialLock = { fd: number; path: string };
-
 // The exclusive-create lock coordinates trusted same-user writer processes;
-// it is not a boundary against the user who owns the private profile.
-async function acquireCredentialLock(profile: string): Promise<CredentialLock> {
-  if (constants.O_NOFOLLOW === undefined) throw new Error('engine credential rotation requires no-follow file opens');
+// it is not a boundary against the user who owns the private profile. Age is
+// never enough to reclaim one: only a provably dead owner may be replaced.
+async function acquireProfileAuthLock(profile: string, options: ProfileAuthLockOptions = {}): Promise<ProfileAuthLock> {
+  if (constants.O_NOFOLLOW === undefined) throw new Error('engine credential writes require no-follow file opens');
   verifyPrivateProfileDirectory(profile);
   const lockPath = join(profile, credentialLockFile);
-  for (let attempt = 0; attempt < credentialLockAttempts; attempt += 1) {
+  const attempts = Math.max(1, options.attempts ?? credentialLockAttempts);
+  const backoffMs = Math.max(0, options.backoffMs ?? credentialLockBackoffMs);
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    options.signal?.throwIfAborted();
     let fd: number;
     try {
       fd = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     } catch (error) {
       if (errorCode(error) !== 'EEXIST') throw error;
-      removeStaleCredentialLock(lockPath);
-      await sleep(credentialLockBackoffMs);
+      reclaimDeadCredentialLock(lockPath);
+      await sleep(backoffMs, options.signal);
       continue;
     }
     try {
-      writeAllSync(fd, Buffer.from(`${JSON.stringify({ pid: process.pid, created_at: Date.now() })}\n`, 'utf8'));
+      fchmodSync(fd, 0o600);
+      const nonce = randomBytes(16).toString('hex');
+      writeAllSync(fd, Buffer.from(`${JSON.stringify({ pid: process.pid, nonce })}\n`, 'utf8'));
       fsyncSync(fd);
-      return { fd, path: lockPath };
+      options.signal?.throwIfAborted();
+      return { fd, path: lockPath, nonce };
     } catch (error) {
       let opened: FileIdentity | null = null;
       try {
@@ -378,14 +464,17 @@ async function acquireCredentialLock(profile: string): Promise<CredentialLock> {
       throw error;
     }
   }
-  throw new Error('timed out waiting for the engine credential rotation lock');
+  throw new Error('timed out waiting for the shared profile auth lock');
 }
 
-function releaseCredentialLock(lock: CredentialLock): void {
+function releaseProfileAuthLock(lock: ProfileAuthLock): void {
   try {
     const opened = fstatSync(lock.fd);
     const current = lstatSync(lock.path);
-    if (sameFileIdentity(opened, current) && ownedPrivateLockInfo(current)) unlinkSync(lock.path);
+    const metadata = readCredentialLockMetadata(lock.path);
+    if (sameFileIdentity(opened, current) && metadata.state === 'present' && sameFileIdentity(opened, metadata.identity) && metadata.pid === process.pid && metadata.nonce === lock.nonce) {
+      unlinkSync(lock.path);
+    }
   } catch {
   } finally {
     try {
@@ -394,8 +483,37 @@ function releaseCredentialLock(lock: CredentialLock): void {
   }
 }
 
-function writeCredentialFileAtomically(profile: string, path: string, body: string): void {
-  if (constants.O_NOFOLLOW === undefined) throw new Error('engine credential rotation requires no-follow file writes');
+function verifyProfileAuthLockHeld(lock: ProfileAuthLock): void {
+  let opened: FileIdentity | null = null;
+  let current: Stats | null = null;
+  try {
+    opened = fstatSync(lock.fd);
+    current = lstatSync(lock.path);
+  } catch {
+    throw new Error('the shared profile auth lock was lost while credentials were being written');
+  }
+  const metadata = readCredentialLockMetadata(lock.path);
+  if (opened === null || current === null || !sameFileIdentity(opened, current) || !ownedPrivateLockInfo(current) ||
+    metadata.state !== 'present' || !sameFileIdentity(opened, metadata.identity) || metadata.pid !== process.pid || metadata.nonce !== lock.nonce) {
+    throw new Error('the shared profile auth lock was lost while credentials were being written');
+  }
+}
+
+// withProfileAuthLock serializes every sidecar-managed read-modify-write of a
+// profile's auth.json. The operation may perform asynchronous credential
+// work, but callers that interact with users must begin that interaction
+// before entering this lock.
+export async function withProfileAuthLock<T>(profile: string, operation: (lock: ProfileAuthLock) => Promise<T>, options: ProfileAuthLockOptions = {}): Promise<T> {
+  const lock = await acquireProfileAuthLock(profile, options);
+  try {
+    return await operation(lock);
+  } finally {
+    releaseProfileAuthLock(lock);
+  }
+}
+
+function writeCredentialFileAtomically(profile: string, path: string, body: string, lock: ProfileAuthLock, expected: CredentialFileSnapshot): void {
+  if (constants.O_NOFOLLOW === undefined) throw new Error('engine credential writes require no-follow file writes');
   verifyPrivateProfileDirectory(profile);
   const data = Buffer.from(body, 'utf8');
   if (data.length > credentialFileLimit) throw new Error('engine credential document exceeds the bounded size');
@@ -410,6 +528,10 @@ function writeCredentialFileAtomically(profile: string, path: string, body: stri
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
+    verifyProfileAuthLockHeld(lock);
+    if (!sameCredentialFileSnapshot(expected, readCredentialFileSnapshot(path))) {
+      throw new Error('engine credential file changed while the shared profile auth lock was held');
+    }
     renameSync(temporary, path);
   } catch (error) {
     if (fd !== undefined) {
@@ -431,15 +553,14 @@ function sameOAuthRotationFields(a: VerifiedOAuthCredential, b: VerifiedOAuthCre
 }
 
 async function persistRotatedOAuthCredential(profile: string, providerId: string, prior: VerifiedOAuthCredential, rotated: VerifiedOAuthCredential, bindingSHA256: string): Promise<void> {
-  const lock = await acquireCredentialLock(profile);
-  try {
+  await withProfileAuthLock(profile, async (lock) => {
     verifyPrivateProfileDirectory(profile);
     const authPath = join(profile, 'auth.json');
-    const body = readCredentialFile(authPath);
-    if (body === null) throw new Error('refusing to persist OAuth rotation because the engine credential file is not resolvable');
+    const snapshot = readCredentialFileSnapshot(authPath);
+    if (snapshot?.kind !== 'present') throw new Error('refusing to persist OAuth rotation because the engine credential file is not resolvable');
     let document: unknown;
     try {
-      document = JSON.parse(body);
+      document = JSON.parse(snapshot.body);
     } catch {
       throw new Error('refusing to persist OAuth rotation because the engine credential file is not valid JSON');
     }
@@ -455,10 +576,8 @@ async function persistRotatedOAuthCredential(profile: string, providerId: string
     if (!sameOAuthRotationFields(current, prior)) {
       throw new Error('engine credential changed while its OAuth refresh was rotating');
     }
-    writeCredentialFileAtomically(profile, authPath, JSON.stringify({ ...providers, [providerId]: { ...rotated } }));
-  } finally {
-    releaseCredentialLock(lock);
-  }
+    writeCredentialFileAtomically(profile, authPath, JSON.stringify({ ...providers, [providerId]: { ...rotated } }), lock, snapshot);
+  });
 }
 
 export type ValidatedExecutionBinding = { error: string | null; credential: VerifiedOAuthCredential | null };
@@ -571,9 +690,129 @@ export class BoundOAuthCredentialStore implements CredentialStore {
   }
 }
 
+function validStoredCredentialShape(entry: unknown): entry is Credential {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return false;
+  const credential = entry as Record<string, unknown>;
+  if (credential.type === 'api_key') {
+    const validKey = credential.key === undefined || typeof credential.key === 'string';
+    const validEnv = credential.env === undefined ||
+      (typeof credential.env === 'object' &&
+        credential.env !== null &&
+        !Array.isArray(credential.env) &&
+        Object.values(credential.env).every((value) => typeof value === 'string'));
+    return validKey && validEnv;
+  }
+  if (credential.type === 'oauth') {
+    return typeof credential.access === 'string' && credential.access.length > 0 &&
+      typeof credential.refresh === 'string' && credential.refresh.length > 0 &&
+      typeof credential.expires === 'number' && Number.isFinite(credential.expires);
+  }
+  return false;
+}
+
+function parseProfileCredentialDocument(body: string | null): Record<string, Credential> {
+  if (body === null) return {};
+  let document: unknown;
+  try {
+    document = JSON.parse(body);
+  } catch {
+    throw new Error('engine credential file is not valid JSON');
+  }
+  if (typeof document !== 'object' || document === null || Array.isArray(document)) {
+    throw new Error('engine credential file is not a provider map');
+  }
+  for (const [providerId, credential] of Object.entries(document)) {
+    if (!validStoredCredentialShape(credential)) throw new Error(`engine credential file contains an invalid credential for ${providerId}`);
+  }
+  return document as Record<string, Credential>;
+}
+
+function readProfileCredentialDocument(authPath: string): { snapshot: CredentialFileSnapshot; document: Record<string, Credential> } {
+  const snapshot = readCredentialFileSnapshot(authPath);
+  if (snapshot === null) throw new Error('engine credential file is not resolvable');
+  return { snapshot, document: parseProfileCredentialDocument(snapshot.kind === 'missing' ? null : snapshot.body) };
+}
+
+function cloneStoredCredential<T extends Credential | undefined>(credential: T): T {
+  return credential === undefined ? credential : (structuredClone(credential) as T);
+}
+
+// ProfileAuthCredentialStore is the file-backed credential store used by
+// sidecar login and unbound runtimes. Unlike pi's default auth storage, every
+// mutation is serialized through the same profile auth lock as bound OAuth
+// rotation persistence, and the write is a verified private atomic rename.
+export class ProfileAuthCredentialStore implements CredentialStore {
+  private readonly profile: string;
+  private readonly authPath: string;
+  private readonly lockOptions: ProfileAuthLockOptions;
+  private chain: Promise<void> = Promise.resolve();
+
+  constructor(profile: string, lockOptions: ProfileAuthLockOptions = {}) {
+    this.profile = profile;
+    this.authPath = join(profile, 'auth.json');
+    this.lockOptions = { ...lockOptions };
+  }
+
+  private enqueue<T>(task: () => Promise<T>, options?: AuthOperationOptions): Promise<T> {
+    const previous = this.chain;
+    const operation = (async () => {
+      await previous.catch(() => {});
+      options?.signal?.throwIfAborted();
+      const result = await task();
+      options?.signal?.throwIfAborted();
+      return result;
+    })();
+    this.chain = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  private readDocument(): { snapshot: CredentialFileSnapshot; document: Record<string, Credential> } {
+    verifyPrivateProfileDirectory(this.profile);
+    return readProfileCredentialDocument(this.authPath);
+  }
+
+  async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
+    options?.signal?.throwIfAborted();
+    const credential = cloneStoredCredential(this.readDocument().document[providerId]);
+    options?.signal?.throwIfAborted();
+    return credential;
+  }
+
+  async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
+    options?.signal?.throwIfAborted();
+    const entries = Object.entries(this.readDocument().document).map(([providerId, credential]) => ({ providerId, type: credential.type }));
+    options?.signal?.throwIfAborted();
+    return entries;
+  }
+
+  modify(providerId: string, fn: (current: Credential | undefined) => Promise<Credential | undefined>, options?: AuthOperationOptions): Promise<Credential | undefined> {
+    return this.enqueue(async () => {
+      return withProfileAuthLock(this.profile, async (lock) => {
+        const { snapshot, document } = this.readDocument();
+        const current = cloneStoredCredential(document[providerId]);
+        const next = await fn(cloneStoredCredential(current));
+        if (next === undefined) return current;
+        if (!validStoredCredentialShape(next)) throw new Error('refusing to write an invalid credential shape');
+        writeCredentialFileAtomically(this.profile, this.authPath, JSON.stringify({ ...document, [providerId]: next }, null, 2), lock, snapshot);
+        return cloneStoredCredential(next);
+      }, { ...this.lockOptions, signal: options?.signal });
+    }, options);
+  }
+
+  async delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
+    await this.enqueue(async () => {
+      await withProfileAuthLock(this.profile, async (lock) => {
+        const { snapshot, document } = this.readDocument();
+        delete document[providerId];
+        writeCredentialFileAtomically(this.profile, this.authPath, JSON.stringify(document, null, 2), lock, snapshot);
+      }, { ...this.lockOptions, signal: options?.signal });
+    }, options);
+  }
+}
+
 export async function createPolicySession({ profile, cwd, invoke, modelId, sessionManager, boundCredential }: PolicyOptions) {
   let runtimeOptions: Parameters<typeof ModelRuntime.create>[0] = {
-    authPath: join(profile, 'auth.json'),
+    credentials: new ProfileAuthCredentialStore(profile),
     modelsPath: null,
     allowModelNetwork: false,
     refreshOnCreate: false,

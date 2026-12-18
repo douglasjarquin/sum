@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { chmod, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, type AssistantMessage, type Provider } from '@earendil-works/pi-ai';
 import type { AgentEvent } from '@earendil-works/pi-agent-core';
 import { createPolicySession } from './policy.ts';
 import { attachEvents } from './events.ts';
@@ -12,6 +15,34 @@ function testJWT(accountId: string, nonce = ''): string {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
   return `${encode({ alg: 'none', typ: 'JWT' })}.${encode({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId }, nonce })}.signature`;
 }
+
+const nodeRequire = createRequire(import.meta.url);
+const mutableFs = nodeRequire('node:fs') as typeof import('node:fs');
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function testOAuthCredential(accountId: string, nonce = '', refresh = `${accountId}-refresh`) {
+  return { type: 'oauth' as const, access: testJWT(accountId, nonce), refresh, expires: Date.now() + 60 * 60 * 1000, accountId };
+}
+
+async function provablyDeadPid(): Promise<number> {
+  const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  await once(child, 'exit');
+  if (child.pid === undefined) throw new Error('child process pid was unavailable');
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      process.kill(child.pid, 0);
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ESRCH') return child.pid;
+      throw error;
+    }
+    await sleep(1);
+  }
+  throw new Error(`child process pid ${child.pid} did not become provably dead`);
+}
+
 
 test('approved engine boundary exposes only approved app tools and ignores project resources', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sum-pi-'));
@@ -456,4 +487,207 @@ test('bound credential store rejects deletion, foreign providers, and non-commit
   assert.deepEqual(unchanged, credential);
   await assert.rejects(store.modify('openai-codex', async () => ({ ...credential, access: testJWT('acct-bravo'), accountId: 'acct-bravo' })), /left the admitted execution account/);
   assert.deepEqual(await store.read('openai-codex'), credential, 'cross-account write was committed');
+});
+
+test('aged profile auth lock held by a live pid is never stolen', async () => {
+  const { ProfileAuthCredentialStore } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-live-lock-'));
+  try {
+    const authPath = join(root, 'auth.json');
+    const initial = testOAuthCredential('acct-alpha', 'initial', 'initial-refresh');
+    await writeFile(authPath, JSON.stringify({ 'openai-codex': initial }), { mode: 0o600 });
+    const nonce = 'a'.repeat(32);
+    const lockPath = join(root, '.auth.json.refresh.lock');
+    const lockBody = `${JSON.stringify({ pid: process.pid, nonce })}\n`;
+    await writeFile(lockPath, lockBody, { mode: 0o600 });
+    const backdated = new Date(Date.now() - 60 * 60 * 1000);
+    await utimes(lockPath, backdated, backdated);
+    const before = await readFile(authPath, 'utf8');
+    const store = new ProfileAuthCredentialStore(root, { attempts: 4, backoffMs: 1 });
+
+    await assert.rejects(
+      store.modify('openai-codex', async () => testOAuthCredential('acct-bravo', 'login', 'replacement-refresh')),
+      /timed out waiting for the shared profile auth lock/,
+    );
+    assert.equal(await readFile(authPath, 'utf8'), before, 'live lock holder was bypassed and auth.json was rewritten');
+    assert.equal(await readFile(lockPath, 'utf8'), lockBody, 'live lock holder entry was replaced');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('profile auth lock held by a provably dead pid is cleanly reclaimed', async () => {
+  const { ProfileAuthCredentialStore } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-dead-lock-'));
+  try {
+    const deadPid = await provablyDeadPid();
+    const lockPath = join(root, '.auth.json.refresh.lock');
+    await writeFile(lockPath, `${JSON.stringify({ pid: deadPid, nonce: 'b'.repeat(32) })}\n`, { mode: 0o600 });
+    const store = new ProfileAuthCredentialStore(root, { attempts: 6, backoffMs: 1 });
+    const replacement = testOAuthCredential('acct-bravo', 'login', 'replacement-refresh');
+
+    const written = await store.modify('openai-codex', async (current) => {
+      assert.equal(current, undefined);
+      return replacement;
+    });
+    assert.deepEqual(written, replacement);
+    const authPath = join(root, 'auth.json');
+    const persisted = JSON.parse(await readFile(authPath, 'utf8')) as { 'openai-codex': unknown };
+    assert.deepEqual(persisted['openai-codex'], replacement);
+    assert.equal((await stat(authPath)).mode & 0o777, 0o600, 'created auth.json is not private');
+    await assert.rejects(stat(lockPath), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('login commit and bound OAuth rotation cooperate through the shared profile auth lock', async () => {
+  const { BoundOAuthCredentialStore, ProfileAuthCredentialStore, credentialBindingSHA256 } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-cooperating-'));
+  try {
+    const initial = testOAuthCredential('acct-alpha', 'initial', 'initial-refresh');
+    const rotated = testOAuthCredential('acct-alpha', 'rotated', 'rotated-refresh');
+    const replacement = testOAuthCredential('acct-bravo', 'login', 'replacement-refresh');
+    const unrelated = { type: 'api_key', key: 'unrelated-provider-key' };
+    const authPath = join(root, 'auth.json');
+    await writeFile(authPath, JSON.stringify({ 'openai-codex': initial, 'other-provider': unrelated }), { mode: 0o600 });
+    const loginStore = new ProfileAuthCredentialStore(root);
+    const boundStore = new BoundOAuthCredentialStore('openai-codex', initial, credentialBindingSHA256('acct-alpha'), root);
+    let markLoginStarted!: () => void;
+    let allowLoginCommit!: () => void;
+    const loginStarted = new Promise<void>((resolve) => { markLoginStarted = resolve; });
+    const loginCommitAllowed = new Promise<void>((resolve) => { allowLoginCommit = resolve; });
+    const loginWrite = loginStore.modify('openai-codex', async (current) => {
+      assert.equal(current?.type, 'oauth');
+      markLoginStarted();
+      await loginCommitAllowed;
+      return replacement;
+    });
+    await loginStarted;
+
+    const rotation = boundStore.modify('openai-codex', async () => rotated);
+    let rotationSettled = false;
+    void rotation.then(() => { rotationSettled = true; }, () => { rotationSettled = true; });
+    await sleep(25);
+    assert.equal(rotationSettled, false, 'bound rotation did not wait for the in-progress login commit');
+    allowLoginCommit();
+    await loginWrite;
+    await assert.rejects(rotation, /replaced engine credential account/);
+
+    const persisted = JSON.parse(await readFile(authPath, 'utf8')) as { 'openai-codex': { accountId: string; refresh: string }; 'other-provider': unknown };
+    assert.equal(persisted['openai-codex'].accountId, 'acct-bravo', 'login account was overwritten by the older rotation');
+    assert.equal(persisted['openai-codex'].refresh, 'replacement-refresh', 'login credential material was overwritten');
+    assert.deepEqual(persisted['other-provider'], unrelated, 'unrelated provider entry was disturbed');
+    assert.deepEqual(await boundStore.read('openai-codex'), initial, 'failed rotation was committed to bound memory');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime login commits through the shared profile auth lock without holding it interactively', async () => {
+  const { ModelRuntime } = await import('@earendil-works/pi-coding-agent');
+  const { ProfileAuthCredentialStore } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-runtime-login-'));
+  try {
+    const unrelated = { type: 'api_key', key: 'unrelated-provider-key' };
+    const authPath = join(root, 'auth.json');
+    await writeFile(authPath, JSON.stringify({ 'other-provider': unrelated }), { mode: 0o600 });
+    const credential = testOAuthCredential('acct-bravo', 'login', 'replacement-refresh');
+    const lockPath = join(root, '.auth.json.refresh.lock');
+    const stream: Provider['stream'] = () => { throw new Error('fixture provider cannot stream'); };
+    const streamSimple: Provider['streamSimple'] = () => { throw new Error('fixture provider cannot stream'); };
+    const runtime = await ModelRuntime.create({
+      credentials: new ProfileAuthCredentialStore(root),
+      modelsPath: null,
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    runtime.registerNativeProvider({
+      id: 'fixture-login',
+      name: 'Fixture Login',
+      auth: {
+        oauth: {
+          name: 'Fixture OAuth',
+          login: async () => {
+            await assert.rejects(stat(lockPath), { code: 'ENOENT' }, 'interactive login ran under the shared profile auth lock');
+            return credential;
+          },
+          refresh: async (current) => current,
+          toAuth: async (current) => ({ apiKey: current.access }),
+        },
+      },
+      getModels: () => [],
+      stream,
+      streamSimple,
+    });
+
+    const written = await runtime.login('fixture-login', 'oauth', { prompt: async () => '', notify: () => {} });
+    assert.deepEqual(written, credential);
+    const persisted = JSON.parse(await readFile(authPath, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(persisted['fixture-login'], credential);
+    assert.deepEqual(persisted['other-provider'], unrelated, 'login disturbed another provider entry');
+    assert.equal((await stat(authPath)).mode & 0o777, 0o600, 'login did not write a private auth.json');
+    await assert.rejects(stat(lockPath), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pre-rename verification refuses a late auth replacement without clobbering account or provider entries', async () => {
+  const { BoundOAuthCredentialStore, credentialBindingSHA256 } = await import('./policy.ts');
+  const root = await mkdtemp(join(tmpdir(), 'sum-pi-late-rename-'));
+  try {
+    const initial = testOAuthCredential('acct-alpha', 'initial', 'initial-refresh');
+    const rotated = testOAuthCredential('acct-alpha', 'rotated', 'rotated-refresh');
+    const unrelatedBefore = { type: 'api_key', key: 'before-provider-key' };
+    const replacementDocument = {
+      'openai-codex': testOAuthCredential('acct-bravo', 'login', 'replacement-refresh'),
+      'other-provider': { type: 'api_key', key: 'after-provider-key' },
+    };
+    const authPath = join(root, 'auth.json');
+    await writeFile(authPath, JSON.stringify({ 'openai-codex': initial, 'other-provider': unrelatedBefore }), { mode: 0o600 });
+    const replacementPath = join(root, 'replacement-auth.json');
+    await writeFile(replacementPath, JSON.stringify(replacementDocument), { mode: 0o600 });
+    const store = new BoundOAuthCredentialStore('openai-codex', initial, credentialBindingSHA256('acct-alpha'), root);
+
+    const originalFsyncSync = mutableFs.fsyncSync;
+    const originalCloseSync = mutableFs.closeSync;
+    const originalFstatSync = mutableFs.fstatSync;
+    const originalRenameSync = mutableFs.renameSync;
+    let credentialTempFd: number | undefined;
+    let injected = false;
+    mutableFs.fsyncSync = ((fd: number) => {
+      originalFsyncSync(fd);
+      if (!injected && credentialTempFd === undefined) {
+        try {
+          if (originalFstatSync(fd).size > 128) credentialTempFd = fd;
+        } catch {}
+      }
+    }) as typeof mutableFs.fsyncSync;
+    mutableFs.closeSync = ((fd: number) => {
+      if (!injected && fd === credentialTempFd) {
+        injected = true;
+        originalRenameSync(replacementPath, authPath);
+      }
+      originalCloseSync(fd);
+    }) as typeof mutableFs.closeSync;
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        store.modify('openai-codex', async () => rotated),
+        /changed while the shared profile auth lock/,
+      );
+      assert.equal(injected, true, 'test did not inject the late auth.json replacement');
+    } finally {
+      mutableFs.closeSync = originalCloseSync;
+      mutableFs.fsyncSync = originalFsyncSync;
+      syncBuiltinESMExports();
+    }
+
+    const persisted = JSON.parse(await readFile(authPath, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(persisted, replacementDocument, 'late account and provider updates were clobbered');
+    assert.deepEqual(await store.read('openai-codex'), initial, 'failed rotation was committed to bound memory');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
