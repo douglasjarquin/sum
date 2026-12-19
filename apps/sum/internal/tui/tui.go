@@ -81,6 +81,7 @@ func (target replyTarget) String() string {
 }
 
 type model struct {
+	development, reload     bool
 	socket, space           string
 	outbox                  string
 	input                   textarea.Model
@@ -204,19 +205,32 @@ func (m *model) sizeComposer() {
 	m.input.SetHeight(composerHeight(height))
 }
 
+var ErrReload = errors.New("reload development TUI")
+
 func Run(socket, space string) error {
+	return run(socket, space, false)
+}
+
+func RunDevelopment(socket, space string) error {
+	return run(socket, space, true)
+}
+
+func run(socket, space string, development bool) error {
 	input := newComposer()
 	outbox := filepath.Join(filepath.Dir(socket), "outbox")
 	pending, err := loadPending(outbox, space)
 	if err != nil {
 		return err
 	}
-	m := model{socket: socket, space: space, outbox: outbox, input: input, width: 80, height: 24, pending: pending, surface: "Thread", replyTarget: threadReplyTarget(), taskGroup: store.GroupWaiting}
+	m := model{development: development, socket: socket, space: space, outbox: outbox, input: input, width: 80, height: 24, pending: pending, surface: "Thread", replyTarget: threadReplyTarget(), taskGroup: store.GroupWaiting}
 	if pending != nil {
 		m.notice = lostSendNotice
 	}
 	m.sizeComposer()
-	_, err = tea.NewProgram(m).Run()
+	final, err := tea.NewProgram(m).Run()
+	if err == nil && final.(model).reload {
+		return ErrReload
+	}
 	return err
 }
 
@@ -629,6 +643,14 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 		return m.handlePaletteKey(msg)
 	}
 	key := msg.String()
+	if key == "f5" && m.development {
+		if m.input.Value() != "" {
+			m.notice = "Send or clear your draft before reloading"
+			return m, nil
+		}
+		m.reload = true
+		return m, tea.Quit
+	}
 	if key == "ctrl+c" {
 		return m, tea.Quit
 	}
