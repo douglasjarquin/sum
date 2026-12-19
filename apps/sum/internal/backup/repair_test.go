@@ -1178,8 +1178,13 @@ func TestApprovedRestoreDetectsPostValidationConcurrentSourceTamper(t *testing.T
 		t.Fatal(err)
 	}
 	artifact := filepath.Join(backupDir, "payload", "artifacts", "reports", "result.txt")
-	writeDone := make(chan error, 1)
-	go func() {
+	mutated := false
+	var probeErr error
+	restorePayloadCopyProbeForTest = func() {
+		if mutated {
+			return
+		}
+		mutated = true
 		file, err := os.OpenFile(artifact, os.O_RDWR, 0600)
 		if err == nil {
 			_, err = file.WriteAt([]byte("X"), 0)
@@ -1187,12 +1192,16 @@ func TestApprovedRestoreDetectsPostValidationConcurrentSourceTamper(t *testing.T
 				err = closeErr
 			}
 		}
-		writeDone <- err
-	}()
+		probeErr = err
+	}
+	defer func() { restorePayloadCopyProbeForTest = nil }()
 	stage := filepath.Join(t.TempDir(), "stage")
 	copyErr := restorePayloadFiles(validated, stage)
-	if err := <-writeDone; err != nil {
-		t.Fatal(err)
+	if !mutated {
+		t.Fatal("payload copy probe did not run")
+	}
+	if probeErr != nil {
+		t.Fatal(probeErr)
 	}
 	if copyErr == nil || !strings.Contains(copyErr.Error(), "approved checksum") {
 		t.Fatalf("post-validation tamper staging error: %v", copyErr)
