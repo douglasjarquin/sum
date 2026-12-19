@@ -1018,6 +1018,7 @@ func TestAttachWorkerReadbackTimeoutAndCloseCancellation(t *testing.T) {
 	core.mu.Lock()
 	core.hangGet = true
 	core.mu.Unlock()
+	getsBeforeDirectAttach := core.methodCount("terminal.get")
 	started := time.Now()
 	response := h.handleTask(protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})
 	if response.Error == "" || response.Attach != "" || response.AttachSocket != "" {
@@ -1026,9 +1027,9 @@ func TestAttachWorkerReadbackTimeoutAndCloseCancellation(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("hung attach readback did not time out promptly: %s", elapsed)
 	}
-	for deadline := time.Now().Add(time.Second); core.methodCount("terminal.get") == 0; {
+	for deadline := time.Now().Add(time.Second); core.methodCount("terminal.get") <= getsBeforeDirectAttach; {
 		if !time.Now().Before(deadline) {
-			t.Fatal("hung core did not receive the first terminal.get")
+			t.Fatal("hung core did not receive the direct attach terminal.get")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -1040,11 +1041,12 @@ func TestAttachWorkerReadbackTimeoutAndCloseCancellation(t *testing.T) {
 		err      error
 	}
 	resultCh := make(chan callResult, 1)
+	getsBeforeServedAttach := core.methodCount("terminal.get")
 	go func() {
 		response, callErr := protocol.Call(context.Background(), filepath.Join(dir, "runtime", "host.sock"), protocol.Request{Version: protocol.Version, Command: "attach-worker", Space: "work", TaskID: task.ID})
 		resultCh <- callResult{response: response, err: callErr}
 	}()
-	for deadline := time.Now().Add(time.Second); core.methodCount("terminal.get") < 2; {
+	for deadline := time.Now().Add(time.Second); core.methodCount("terminal.get") <= getsBeforeServedAttach; {
 		if !time.Now().Before(deadline) {
 			t.Fatal("hung core did not receive the shutdown terminal.get")
 		}

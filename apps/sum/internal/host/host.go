@@ -72,7 +72,7 @@ type Host struct {
 	now                      func() time.Time
 	gateway                  *connections.Gateway
 	routineService           *routineexec.Service
-	routineOnce              sync.Once
+	routineStarted           bool
 	oauth                    *auth.Manager
 	custody                  *auth.FileCustody
 	screenPause              time.Duration

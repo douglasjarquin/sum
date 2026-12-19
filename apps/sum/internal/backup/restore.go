@@ -720,6 +720,9 @@ func copyApprovedPayloadFile(root *os.Root, artifactPath, destination string, ar
 	if err != nil {
 		return err
 	}
+	if probe := restorePayloadCopyProbeForTest; probe != nil {
+		probe()
+	}
 	hash := sha256.New()
 	size, copyErr := io.Copy(output, io.TeeReader(input, hash))
 	closeErr := output.Close()
@@ -760,6 +763,7 @@ func restorePayloadFiles(validated validatedBackup, stage string) error {
 	return nil
 }
 
+var restorePayloadCopyProbeForTest func()
 var restoreSwapProbeForTest func()
 var restoreCustodyCopyProbeForTest func()
 
