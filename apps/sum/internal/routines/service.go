@@ -29,19 +29,20 @@ type Synthesizer interface {
 }
 
 type Service struct {
-	store       *store.Store
-	gateway     *connections.Gateway
-	synthesizer Synthesizer
-	screener    EventScreener
-	now         func() time.Time
-	ctx         context.Context
-	wake        chan struct{}
-	mu          sync.Mutex
-	active      map[int64]bool
-	runErrors   map[int64]string
-	activePolls map[string]bool
-	pollErrors  map[string]string
-	wg          sync.WaitGroup
+	store         *store.Store
+	gateway       *connections.Gateway
+	synthesizer   Synthesizer
+	screener      EventScreener
+	now           func() time.Time
+	ctx           context.Context
+	wake          chan struct{}
+	mu            sync.Mutex
+	active        map[int64]bool
+	runErrors     map[int64]string
+	activePolls   map[string]bool
+	pollErrors    map[string]string
+	activeWorkers int
+	idle          *sync.Cond
 }
 
 func NewService(ctx context.Context, st *store.Store, gateway *connections.Gateway, synthesizer Synthesizer, now func() time.Time, screener ...EventScreener) *Service {
@@ -55,7 +56,9 @@ func NewService(ctx context.Context, st *store.Store, gateway *connections.Gatew
 	if len(screener) != 0 {
 		eventScreener = screener[0]
 	}
-	return &Service{store: st, gateway: gateway, synthesizer: synthesizer, screener: eventScreener, now: now, ctx: ctx, wake: make(chan struct{}, 1), active: make(map[int64]bool), runErrors: make(map[int64]string), activePolls: make(map[string]bool), pollErrors: make(map[string]string)}
+	service := &Service{store: st, gateway: gateway, synthesizer: synthesizer, screener: eventScreener, now: now, ctx: ctx, wake: make(chan struct{}, 1), active: make(map[int64]bool), runErrors: make(map[int64]string), activePolls: make(map[string]bool), pollErrors: make(map[string]string)}
+	service.idle = sync.NewCond(&service.mu)
+	return service
 }
 
 func (s *Service) Signals() <-chan struct{} { return s.wake }
@@ -67,7 +70,23 @@ func (s *Service) Notify() {
 	}
 }
 
-func (s *Service) Wait() { s.wg.Wait() }
+func (s *Service) Wait() {
+	s.mu.Lock()
+	for s.activeWorkers != 0 {
+		s.idle.Wait()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) finishWorker() {
+	s.mu.Lock()
+	s.activeWorkers--
+	if s.activeWorkers == 0 {
+		s.idle.Broadcast()
+	}
+	s.mu.Unlock()
+	s.Notify()
+}
 
 func (s *Service) RunError(runID int64) string {
 	s.mu.Lock()
@@ -170,7 +189,7 @@ func (s *Service) StartRun(runID int64) bool {
 		return false
 	}
 	s.active[runID] = true
-	s.wg.Add(1)
+	s.activeWorkers++
 	s.mu.Unlock()
 	go s.runWorker(runID)
 	return true
@@ -181,8 +200,7 @@ func (s *Service) runWorker(runID int64) {
 		s.mu.Lock()
 		delete(s.active, runID)
 		s.mu.Unlock()
-		s.wg.Done()
-		s.Notify()
+		s.finishWorker()
 	}()
 	if err := s.executeRun(s.ctx, runID); err != nil {
 		s.setRunError(runID, err)

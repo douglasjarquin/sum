@@ -150,6 +150,12 @@ func TestStartedLaunchPostRecordCancellationContainsStartedWorker(t *testing.T) 
 	}
 }
 
+func launchWorkerAsHostClient(h *Host, req protocol.Request, now int64) (store.WorkTask, error) {
+	h.clients.Add(1)
+	defer h.clients.Done()
+	return h.launchWorker(h.requestContext(), req, now)
+}
+
 func TestHostCloseCancellationDoesNotPreventStartedWorkerContainment(t *testing.T) {
 	core, h, req, _ := containedSocketLaunchFixture(t)
 	shutdownCanceled := make(chan struct{})
@@ -160,7 +166,7 @@ func TestHostCloseCancellationDoesNotPreventStartedWorkerContainment(t *testing.
 	core.delayGet = shutdownCanceled
 	closed := make(chan error, 1)
 	core.afterRunClose = func() { go func() { closed <- h.Close() }() }
-	_, err := h.launchWorker(h.requestContext(), req, 1700000000000)
+	_, err := launchWorkerAsHostClient(h, req, 1700000000000)
 	assertCleanContainmentKill(t, core, err)
 	select {
 	case closeErr := <-closed:

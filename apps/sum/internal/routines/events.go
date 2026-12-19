@@ -85,7 +85,7 @@ func (s *Service) StartEventPoll(routineID string) bool {
 		return false
 	}
 	s.activePolls[routineID] = true
-	s.wg.Add(1)
+	s.activeWorkers++
 	s.mu.Unlock()
 	go s.pollWorker(routineID)
 	return true
@@ -96,8 +96,7 @@ func (s *Service) pollWorker(routineID string) {
 		s.mu.Lock()
 		delete(s.activePolls, routineID)
 		s.mu.Unlock()
-		s.wg.Done()
-		s.Notify()
+		s.finishWorker()
 	}()
 	if err := s.executeEventPoll(s.ctx, routineID); err != nil {
 		s.mu.Lock()
