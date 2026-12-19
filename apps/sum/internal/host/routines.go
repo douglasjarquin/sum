@@ -125,14 +125,17 @@ func (h *Host) configureRoutineService() {
 	h.routineService = routineexec.NewService(h.shutdownCtx, h.store, h.gateway, synthesizer, now, hostEventScreener{host: h})
 }
 
+// startRoutineService registers the scheduler loop under the same admission
+// lock Close uses, so the loop either joins Close's worker wait or never starts.
 func (h *Host) startRoutineService() {
-	h.routineOnce.Do(func() {
-		if h.routineService == nil {
-			return
-		}
-		h.worker.Add(1)
-		go h.routineLoop()
-	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closing || h.routineStarted || h.routineService == nil {
+		return
+	}
+	h.routineStarted = true
+	h.worker.Add(1)
+	go h.routineLoop()
 }
 
 func (h *Host) routineLoop() {
