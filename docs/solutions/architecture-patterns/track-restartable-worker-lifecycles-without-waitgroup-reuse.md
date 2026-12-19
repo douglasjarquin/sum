@@ -1,6 +1,7 @@
 ---
 title: Restartable worker lifecycles must not reuse sync.WaitGroup across overlapping wait generations
 date: 2026-12-18
+last_updated: 2026-12-19
 category: architecture-patterns
 module: sum-routines
 problem_type: logic_error
@@ -9,10 +10,11 @@ symptoms:
   - "TestRealJudgeEventScreeningThroughHost panicked with sync: WaitGroup is reused before previous Wait has returned"
   - "The panic moved between subtests and appeared only under particular scheduler interleavings"
   - "A single-processor sweep could still hit the race when a worker completion notified the scheduler before Wait returned"
+  - "TestAttachWorkerReadbackTimeoutAndCloseCancellation raced Host.Close under -race on Linux and printed sum: routine scheduler: sql: database is closed"
 root_cause: concurrency
 resolution_type: code_fix
 severity: high
-tags: [waitgroup, concurrency, worker-lifecycle, routines, shutdown, scheduler]
+tags: [waitgroup, concurrency, worker-lifecycle, routines, shutdown, scheduler, admission]
 ---
 
 # Restartable worker lifecycles must not reuse sync.WaitGroup across overlapping wait generations
@@ -77,6 +79,28 @@ The dedup maps still answer whether the same run or routine may start; the count
 - Use a mutex/condition lifecycle counter, or structure supervision so no new unit can be added until every prior waiter has returned.
 - When reviewing shutdown and quiescence logic, trace notification-driven restarts as well as direct call sites; the violating `Add` may occur in a scheduler woken by completion rather than in the code that originally started the worker.
 - Stress lifecycle repairs with repeated multi-core and `-race` runs, and include at least one constrained-processor run because notification ordering is not the same as ordinary parallelism.
+
+## Registration must also be ordered with shutdown
+
+A second failure in the same family sat in the host rather than the routines service.
+`Serve` started the routine scheduler loop through a `sync.Once` that called `h.worker.Add(1)` without looking at `Close`.
+`Close` sets `closing` under `h.mu`, cancels shutdown, waits for clients, then calls `h.worker.Wait()` and closes the store.
+Production allows that order, because a signal can trigger `Close` before `Serve` has run.
+When `Close` won, the late `Add` either raced `Wait` at zero, which the race detector reported and which sometimes panicked with the same reuse message, or started the loop after teardown so it ticked against the closed store.
+On Linux under `-race` the reproducer failed in its fourth iteration; macOS passed 50 of 50 runs before the fix, so a clean local loop was not evidence.
+
+`sync.Once` only removes duplicate starts; it does not order a start against shutdown.
+The pending repair replaces it with a `routineStarted` flag guarded by `h.mu`, and `startRoutineService` refuses to register once `closing` is set, which is the same gate client admission uses.
+Either the registration happens before `Close` takes the lock, so `Close` joins the loop before closing the store, or the loop never starts.
+Making the loop prefer cancellation over a pending tick was considered and not needed: once every loop is joined before store teardown, a tick that wins the select only sees a canceled context against an open store.
+
+The test that exposed it waited for an absolute `terminal.get` count that launch and the first attach had already reached, so it called `Close` before `Serve` had registered anything.
+It now waits for a count above a snapshot taken just before each call.
+`TestCloseBeforeServeStartsNoRoutineScheduler` guards the product ordering, and failed every run with the closed-database diagnostic when the `closing` check was removed.
+
+- Register every background loop or worker counted by a shutdown wait under the same lock and `closing` check that `Close` flips, never from an unordered lazy start.
+- `ConfigureBackend` still adds to `h.worker` without that check, and is safe only because callers configure the backend before serving and before installing the signal handler.
+- In tests that wait for a side effect, compare against a count captured just before the triggering call, not against an absolute threshold that earlier setup may already satisfy.
 
 ## Related Issues
 
