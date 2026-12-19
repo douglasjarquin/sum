@@ -276,16 +276,29 @@ func (m model) renderHeader(width, height int) []string {
 	return []string{first, second, third}
 }
 
+// escHint names what Esc does outside the palette: the ordinary TUI detaches
+// and its host keeps running, while the development TUI exits and its
+// private host stops with it, interrupting running work.
+func (m model) escHint() string {
+	if m.development {
+		return "Esc exit and stop host"
+	}
+	return "Esc detach"
+}
+
 func (m model) renderFooter(width int) []string {
 	notice := m.fitNoticeRow()
 	send := "Enter send"
 	if m.paletteEnterHeld {
 		send = "Ctrl+S send (Enter after another key)"
 	}
-	keys := send + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · PgUp/PgDn history · /help · Esc detach"
+	keys := send + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · PgUp/PgDn history · /help · " + m.escHint()
 	shortcut := m.ctrlRShortcut()
 	if shortcut != "" && width >= 50 {
-		keys = send + " · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · Esc detach"
+		keys = send + " · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · " + m.escHint()
+	}
+	if m.development {
+		keys = "F5 reload · " + keys
 	}
 	// The typed reads a loss dropped are named on a row of their own, so
 	// the notice row keeps whatever an answer, a change's failure, or a
@@ -372,7 +385,7 @@ func (m model) renderThread(width int) []string {
 		for _, line := range []string{
 			"Keys: Enter submit · Ctrl+J or Alt+Enter newline · Ctrl+S submit · Ctrl+E editor · Ctrl+P or : palette",
 			m.attemptsHelp(),
-			"Focus: Tab composer/body · Ctrl+O next surface · j/k or arrows select · PgUp/PgDn scroll · Esc detach",
+			"Focus: Tab composer/body · Ctrl+O next surface · j/k or arrows select · PgUp/PgDn scroll · " + m.escHint(),
 			"Tasks: h/l group · q queue · s start · p park · u resume · x cancel · a attach · c close draft · t reply · d answer",
 			"Results: Enter inspect · e export · Memory/Skills: Enter inspect/read · e external edit",
 			"Views: h/l select view · Enter evaluate · j/k row · [/] action · v invoke",

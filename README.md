@@ -22,6 +22,24 @@ The optional `sum-route` helper likewise has a checkout-scoped compatibility con
 Read [native prerequisites and qualification limits](docs/native-hc.md) before delegation.
 The currently inspected local artifacts are documented, but authenticated native acceptance remains unrun; do not read their version strings as a support guarantee.
 
+## Try the development TUI
+
+Run `./tui` from this checkout with mise installed.
+It builds the app and opens the `dev` space with a private host in the same terminal.
+Outside the command palette, press F5 to rebuild and reconnect after edits, or Esc to exit the TUI and its host.
+F5 only shows a notice instead while the composer holds a draft, a host request is in flight, or a typed read is pending.
+With the palette open, F5 does nothing and Esc only closes the palette.
+Ctrl+C always exits the TUI and its host, even with the palette open or a draft in the composer.
+Exiting does not keep a draft, and reloading or exiting stops the development host, so finish active work first.
+The reopened TUI starts like a fresh launch: it reads a new snapshot and forgets the open saved view and the connection you were inspecting.
+
+Development state lives under `~/.sum/tui-dev`, or under `SUM_TUI_STATE_DIR` when it is set.
+The `sum dev` command chooses that directory itself, not from `SUM_STATE_DIR`.
+With symlinks resolved, it refuses a directory that is, contains or lies inside the regular state directory other `sum` commands would use, before it creates anything and before `./tui` checks or signs in to it.
+Links placed inside the development directory are not followed by that check.
+Use `./tui login` once for AI replies.
+It installs the pinned engine dependencies, signs in to the development state and opens the TUI.
+
 ## Operate or maintain
 
 An operator uses Sum's native HC workflow, for example: “Use Sum to coordinate the login fix in my application.”

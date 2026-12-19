@@ -20,6 +20,9 @@ import (
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if err == tui.ErrReload {
+			os.Exit(75)
+		}
 		fmt.Fprintln(os.Stderr, redact.String(err.Error()))
 		os.Exit(1)
 	}
@@ -85,6 +88,7 @@ usage:
   sum restore [--json] [--runtime DIR] BACKUP
   sum engine login [MODEL] | sum engine logout
   sum tui [--space NAME]
+  sum dev SPACE | sum dev --state-dir
   sum doctor [--json] [--export PATH]
   sum diagnostics [--json] [--export PATH]
   sum version
@@ -243,6 +247,9 @@ func engineHelp(args []string) bool {
 }
 
 func run(args []string) error {
+	if len(args) >= 1 && args[0] == "dev" {
+		return runDev(args[1:])
+	}
 	base, err := service.StateDir()
 	if err != nil {
 		return err
