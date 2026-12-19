@@ -20,6 +20,9 @@ import (
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if err == tui.ErrReload {
+			os.Exit(75)
+		}
 		fmt.Fprintln(os.Stderr, redact.String(err.Error()))
 		os.Exit(1)
 	}
@@ -78,6 +81,26 @@ func run(args []string) error {
 		return err
 	}
 	dir := filepath.Join(base, "sum", "runtime")
+	if len(args) == 2 && args[0] == "dev" {
+		h, err := host.Open(dir)
+		if err != nil {
+			return err
+		}
+		if err = configureEngine(h, base); err != nil {
+			return errors.Join(err, h.Close())
+		}
+		done := make(chan error, 1)
+		go func() { done <- h.Serve() }()
+		socket := filepath.Join(dir, "host.sock")
+		err = waitForHost(socket, 5*time.Second)
+		if err == nil {
+			err = tui.RunDevelopment(socket, args[1])
+		}
+		if shutdown := errors.Join(h.Close(), <-done); shutdown != nil {
+			return errors.Join(err, shutdown)
+		}
+		return err
+	}
 	if len(args) == 1 && args[0] == "version" {
 		fmt.Println(buildinfo.String())
 		return nil

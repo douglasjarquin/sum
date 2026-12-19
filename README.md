@@ -22,6 +22,18 @@ The optional `sum-route` helper likewise has a checkout-scoped compatibility con
 Read [native prerequisites and qualification limits](docs/native-hc.md) before delegation.
 The currently inspected local artifacts are documented, but authenticated native acceptance remains unrun; do not read their version strings as a support guarantee.
 
+## Try the development TUI
+
+Run `./tui` from this checkout with mise installed.
+It builds the app and opens the `dev` space with a private host in the same terminal.
+Press F5 with an empty composer to rebuild and reconnect after edits.
+Esc or Ctrl+C exits both.
+Reloading or exiting stops the development host, so finish active work first.
+
+Development data persists under `~/.sum/tui-dev`, separate from your regular host and login.
+Use `./tui login` once for AI replies.
+It installs the pinned engine dependencies, starts sign-in and opens the TUI.
+
 ## Operate or maintain
 
 An operator uses Sum's native HC workflow, for example: “Use Sum to coordinate the login fix in my application.”

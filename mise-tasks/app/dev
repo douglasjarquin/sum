@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+#MISE description="Run the development host and TUI together"
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export SUM_STATE_DIR="${SUM_TUI_STATE_DIR:-$HOME/.sum/tui-dev}"
+if ! mise which go >/dev/null 2>&1; then mise install go; fi
+export PATH="$(dirname "$(mise which go)"):$PATH"
+unset GOROOT
+mkdir -p .artifacts
+bundle="$(mktemp -d "$PWD/.artifacts/tui.XXXXXX")"
+trap 'rm -rf "$bundle"' EXIT
+ln -s "$PWD/apps/sum/sidecar" "$bundle/sidecar"
+while true; do
+  if [[ "${1:-}" == login || -f "$SUM_STATE_DIR/sum/engine/auth.json" ]]; then
+    if ! mise which node >/dev/null 2>&1; then mise install node; fi
+    ln -sf "$(mise which node)" "$bundle/node"
+    stamp=apps/sum/sidecar/node_modules/.sum-deps
+    digest="$(shasum -a 256 apps/sum/sidecar/package{,-lock}.json mise-tasks/app/deps)"
+    if [[ ! -f "$stamp" || "$(cat "$stamp")" != "$digest" || ! -x apps/sum/sidecar/node_modules/.bin/tsc ]]; then
+      mise run app:deps
+      printf '%s\n' "$digest" > "$stamp"
+    fi
+  fi
+  (cd apps/sum && CGO_ENABLED=0 go build -o "$bundle/sum" ./cmd/sum)
+  if [[ "${1:-}" == login ]]; then
+    shift
+    "$bundle/sum" engine login "$@"
+    set --
+  fi
+  status=0
+  "$bundle/sum" dev "${1:-dev}" || status=$?
+  if [[ $status != 75 ]]; then exit "$status"; fi
+done

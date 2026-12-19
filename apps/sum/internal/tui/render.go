@@ -270,6 +270,9 @@ func (m model) renderFooter(width int) []string {
 	if shortcut != "" && width >= 50 {
 		keys = "Enter send · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · Esc detach"
 	}
+	if m.development {
+		keys = "F5 reload · " + keys
+	}
 	return []string{notice, keys}
 }
 
