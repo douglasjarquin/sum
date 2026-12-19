@@ -71,7 +71,7 @@ func acquireProfileAuthLock(ctx context.Context, profile string) (*os.File, erro
 		return nil, err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || stat.Uid != uint32(os.Getuid()) {
+	if !ok || !info.Mode().IsRegular() || stat.Mode&07777 != 0600 || stat.Uid != uint32(os.Getuid()) {
 		file.Close()
 		return nil, errors.New("engine auth lock must be a regular file owned by the current user with mode 0600")
 	}

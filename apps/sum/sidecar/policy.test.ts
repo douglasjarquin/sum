@@ -617,37 +617,41 @@ test('profile auth lock rejects an executable existing lock without replacing it
         helperTest.skip(`${helper} is not installed`);
         return;
       }
-      const shim = await mkdtemp(join(tmpdir(), `sum-pi-only-${helper}-`));
-      const originalPath = process.env.PATH;
-      try {
-        await symlink(executable, join(shim, helper));
-        process.env.PATH = shim;
-        const root = await mkdtemp(join(tmpdir(), `sum-pi-lock-mode-${helper}-`));
-        try {
-          await chmod(root, 0o700);
-          const lockPath = join(root, '.auth.json.lock');
-          await writeFile(lockPath, '', { mode: 0o600 });
-          await chmod(lockPath, 0o700);
-          const before = await lstat(lockPath);
-          let ran = false;
-          await assert.rejects(
-            withProfileAuthLock(root, async () => {
-              ran = true;
-            }, { timeoutMs: 1000 }),
-            /kernel profile auth lock helper exited before locking/,
-          );
-          assert.equal(ran, false, 'lock operation ran after the invalid lock mode was rejected');
-          const after = await lstat(lockPath);
-          assert.equal(after.dev, before.dev, 'rejected lock file device changed');
-          assert.equal(after.ino, before.ino, 'rejected lock file inode changed');
-          assert.equal(after.mode & 0o777, 0o700, 'rejected lock file mode changed');
-        } finally {
-          await rm(root, { recursive: true, force: true });
-        }
-      } finally {
-        if (originalPath === undefined) delete process.env.PATH;
-        else process.env.PATH = originalPath;
-        await rm(shim, { recursive: true, force: true });
+      for (const mode of [0o700, 0o4600]) {
+        await helperTest.test(`mode ${mode.toString(8).padStart(4, '0')}`, async () => {
+          const shim = await mkdtemp(join(tmpdir(), `sum-pi-only-${helper}-`));
+          const originalPath = process.env.PATH;
+          try {
+            await symlink(executable, join(shim, helper));
+            process.env.PATH = shim;
+            const root = await mkdtemp(join(tmpdir(), `sum-pi-lock-mode-${helper}-`));
+            try {
+              await chmod(root, 0o700);
+              const lockPath = join(root, '.auth.json.lock');
+              await writeFile(lockPath, '', { mode: 0o600 });
+              await chmod(lockPath, mode);
+              const before = await lstat(lockPath);
+              let ran = false;
+              await assert.rejects(
+                withProfileAuthLock(root, async () => {
+                  ran = true;
+                }, { timeoutMs: 1000 }),
+                /kernel profile auth lock helper exited before locking/,
+              );
+              assert.equal(ran, false, 'lock operation ran after the invalid lock mode was rejected');
+              const after = await lstat(lockPath);
+              assert.equal(after.dev, before.dev, 'rejected lock file device changed');
+              assert.equal(after.ino, before.ino, 'rejected lock file inode changed');
+              assert.equal(after.mode & 0o7777, mode, 'rejected lock file mode changed');
+            } finally {
+              await rm(root, { recursive: true, force: true });
+            }
+          } finally {
+            if (originalPath === undefined) delete process.env.PATH;
+            else process.env.PATH = originalPath;
+            await rm(shim, { recursive: true, force: true });
+          }
+        });
       }
     });
   }

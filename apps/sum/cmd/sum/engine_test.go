@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -392,35 +393,47 @@ func TestEngineAuthLockRefusesSymlinkedLockFile(t *testing.T) {
 
 func TestEngineAuthLockRejectsExecutableLockFileWithoutReplacingIt(t *testing.T) {
 	binary := buildCLIForHelpTest(t)
-	profile := t.TempDir()
-	if err := os.Chmod(profile, 0700); err != nil {
-		t.Fatal(err)
-	}
-	lockPath := filepath.Join(profile, ".auth.json.lock")
-	if err := os.WriteFile(lockPath, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(lockPath, 0700); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.Lstat(lockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(binary, "engine", "auth-lock", "--profile", profile)
-	output, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("executable kernel lock file was accepted: %s", output)
-	}
-	after, statErr := os.Lstat(lockPath)
-	if statErr != nil {
-		t.Fatalf("rejected kernel lock file was removed: %v", statErr)
-	}
-	if !os.SameFile(before, after) {
-		t.Fatal("rejected kernel lock file inode was replaced")
-	}
-	if after.Mode().Perm() != 0700 {
-		t.Fatalf("rejected kernel lock file mode changed to %o", after.Mode().Perm())
+	for _, mode := range []uint32{0700, 04600} {
+		t.Run(fmt.Sprintf("mode_%04o", mode), func(t *testing.T) {
+			profile := t.TempDir()
+			if err := os.Chmod(profile, 0700); err != nil {
+				t.Fatal(err)
+			}
+			lockPath := filepath.Join(profile, ".auth.json.lock")
+			if err := os.WriteFile(lockPath, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Chmod(lockPath, mode); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeStat, ok := before.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatal("kernel lock file stat is not a syscall stat")
+			}
+			cmd := exec.Command(binary, "engine", "auth-lock", "--profile", profile)
+			output, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("kernel lock file with mode %04o was accepted: %s", mode, output)
+			}
+			after, statErr := os.Lstat(lockPath)
+			if statErr != nil {
+				t.Fatalf("rejected kernel lock file was removed: %v", statErr)
+			}
+			afterStat, ok := after.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatal("kernel lock file stat is not a syscall stat")
+			}
+			if beforeStat.Dev != afterStat.Dev || beforeStat.Ino != afterStat.Ino {
+				t.Fatal("rejected kernel lock file device or inode was replaced")
+			}
+			if got := uint32(afterStat.Mode & 07777); got != mode {
+				t.Fatalf("rejected kernel lock file mode changed to %04o", got)
+			}
+		})
 	}
 }
 
