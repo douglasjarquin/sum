@@ -236,6 +236,8 @@ func openWithClock(dir string, clock func() time.Time) (*Host, error) {
 	host.configureRoutineService()
 	host.worker.Add(1)
 	go host.credentialRenewalLoop()
+	host.worker.Add(1)
+	go host.settlementRecoveryLoop()
 	host.SetHelper(os.Getenv("SUM_HELPER_CHECKOUT"), os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"))
 	host.SetJudgmentGrants(os.Getenv("SUM_JUDGMENT_GRANTS"))
 	host.SetAccountEvidence(os.Getenv("SUM_ACCOUNT_EVIDENCE"))

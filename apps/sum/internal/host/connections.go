@@ -14,7 +14,7 @@ import (
 
 func connectionCommand(command string) bool {
 	switch command {
-	case "register-connection", "list-connections", "inspect-connection", "connection-health", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "list-connection-grants", "start-connection-auth", "complete-connection-auth", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "list-provider-questions", "inspect-provider-question", "settle-provider-question":
+	case "register-connection", "list-connections", "inspect-connection", "connection-health", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "list-connection-grants", "start-connection-auth", "complete-connection-auth", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "list-provider-questions", "inspect-provider-question", "settle-provider-question", "reconcile-provider-question":
 		return true
 	default:
 		return false
@@ -81,7 +81,7 @@ func (h *Host) removeConnection(ctx context.Context, connectionID string, now in
 		return connection, err
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	cleanupErr := h.oauth.DiscardEpoch(cleanupCtx, connectionID, prior.AccountEpoch)
+	cleanupErr := h.oauth.DiscardConnection(cleanupCtx, connectionID, prior.AccountEpoch)
 	cancel()
 	if cleanupErr != nil {
 		return connection, errors.New("connection removed, but credential custody cleanup failed")
@@ -240,12 +240,23 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 			settledBy = "local-user"
 		}
 		var question store.ProviderQuestion
-		question, err = h.store.SettleProviderQuestion(ctx, req.QuestionID, req.ProviderRequestID, req.ProviderRequestVersion, req.QuestionOperation, req.Choice, settledBy, req.RequestID, now)
-		if err == nil {
+		question, err = h.gateway.SettleProviderQuestion(ctx, connections.QuestionSettlementInput{QuestionID: req.QuestionID, ProviderRequestID: req.ProviderRequestID, RequestVersion: req.ProviderRequestVersion, Operation: req.QuestionOperation, Choice: req.Choice, SettledBy: settledBy, IdempotencyKey: req.RequestID})
+		if question.QuestionID != "" {
 			response.ProviderQuestion = &question
+		}
+		if err == nil || question.State == "allowed" || question.State == "declined" {
 			if question.OriginatingRunID != 0 {
 				h.notifyRoutineService()
 			}
+		}
+	case "reconcile-provider-question":
+		var question store.ProviderQuestion
+		question, err = h.gateway.ReconcileQuestionSettlement(ctx, req.QuestionID)
+		if question.QuestionID != "" {
+			response.ProviderQuestion = &question
+		}
+		if question.State == "allowed" && question.OriginatingRunID != 0 {
+			h.notifyRoutineService()
 		}
 	default:
 		err = errors.New("unknown connection command")
@@ -298,6 +309,45 @@ func (h *Host) credentialRenewalLoop() {
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(h.shutdownCtx, 30*time.Second)
 			_ = h.oauth.RenewExpired(ctx)
+			cancel()
+		}
+	}
+}
+
+// settlementRecoveryLoop reconciles provider-question settlements that were
+// journaled but never remotely confirmed before a restart or a lost response.
+// Reconciliation always reads the provider's own settlement state first, so
+// recovery never replays a settlement blindly. Runs unblocked by a confirmed
+// settlement are woken through the routine service.
+func (h *Host) settlementRecoveryLoop() {
+	defer h.worker.Done()
+	if h == nil || h.gateway == nil {
+		return
+	}
+	recover := func(ctx context.Context) {
+		settled, err := h.gateway.RecoverQuestionSettlements(ctx)
+		if err != nil {
+			return
+		}
+		for _, question := range settled {
+			if question.State == "allowed" && question.OriginatingRunID != 0 {
+				h.notifyRoutineService()
+				return
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(h.shutdownCtx, 30*time.Second)
+	recover(ctx)
+	cancel()
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.shutdownCtx.Done():
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(h.shutdownCtx, 30*time.Second)
+			recover(ctx)
 			cancel()
 		}
 	}

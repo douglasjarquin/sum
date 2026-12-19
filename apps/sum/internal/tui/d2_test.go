@@ -14,6 +14,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -514,7 +516,11 @@ func TestD2StaleProviderQuestionAnswerIsRefusedWithoutDoubleApply(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	ctx := context.Background()
-	spec := store.ConnectionSpec{Provider: "notion", AccountID: "acct-1", AccountLabel: "Research", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: "http://127.0.0.1", SupportedActions: []string{"notion.update_page"}, EventCapabilities: []string{}}
+	ledger := mcptest.NewLedger()
+	fake := mcptest.NewNotion()
+	fake.Hook = ledger.Hook
+	t.Cleanup(fake.Close)
+	spec := store.ConnectionSpec{Provider: "notion", AccountID: "acct-1", AccountLabel: "Research", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: fake.URL(), SupportedActions: []string{"notion.update_page"}, EventCapabilities: []string{}}
 	databasePath := filepath.Join(dir, "state.sqlite")
 	databaseFile, err := os.OpenFile(databasePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
@@ -545,6 +551,7 @@ func TestD2StaleProviderQuestionAnswerIsRefusedWithoutDoubleApply(t *testing.T) 
 	done := make(chan error, 1)
 	go func() { done <- h.Serve() }()
 	defer func() { stopD2Host(t, h, done) }()
+	seedD2Credential(t, dir, connection)
 	socket := filepath.Join(dir, "host.sock")
 	inspectedConnection, err := protocol.Call(ctx, socket, protocol.Request{Command: "inspect-connection", Space: "work", ConnectionID: connection.ConnectionID})
 	if err != nil || inspectedConnection.Connection == nil || inspectedConnection.CredentialState == "" {
@@ -1349,5 +1356,18 @@ func TestD2EveryOutboxEligibleMutationRoundTripsWithExactRequestID(t *testing.T)
 				t.Fatalf("pending round trip mismatch: %+v", loaded)
 			}
 		})
+	}
+}
+
+// seedD2Credential writes a ready credential for the connection into the
+// host's file custody so remote settlement transmission is credentialed.
+func seedD2Credential(t *testing.T, dir string, connection store.Connection) {
+	t.Helper()
+	custody, err := auth.OpenFileCustody(filepath.Join(dir, "custody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.Put(context.Background(), auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch), auth.Credential{AccessToken: "d2-secret-token", RefreshToken: "d2-secret-refresh", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
+		t.Fatal(err)
 	}
 }

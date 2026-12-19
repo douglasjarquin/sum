@@ -37,7 +37,7 @@ func TestApprovedUnsupportedDatabaseVersionFailsClosedWithoutMutation(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Open(path); err == nil || !strings.Contains(err.Error(), "unsupported database version 99") || !strings.Contains(err.Error(), "supports at most schema version 9") || !strings.Contains(err.Error(), "upgrade sum") {
+	if _, err = Open(path); err == nil || !strings.Contains(err.Error(), "unsupported database version 99") || !strings.Contains(err.Error(), "supports at most schema version 10") || !strings.Contains(err.Error(), "upgrade sum") {
 		t.Fatalf("unsupported open error: %v", err)
 	}
 	after, err := os.ReadFile(path)

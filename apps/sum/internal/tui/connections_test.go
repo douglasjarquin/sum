@@ -124,3 +124,80 @@ func TestRenderedProviderQuestionContainsExactAnswerCommandIdentity(t *testing.T
 		t.Fatalf("answer command derived from render did not parse cleanly: %+v %v command=%q", parsed, ok, command)
 	}
 }
+
+func TestConnectionOnboardingCommandsParse(t *testing.T) {
+	projected := []store.Connection{{ConnectionID: "cn_1", AccountEpoch: "ae_1", Provider: "notion", AccountID: "acct-1", AccountLabel: "Research", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: "https://mcp.notion.com/mcp", SupportedActions: []string{"notion.append_brief"}, EventCapabilities: []string{}}}
+
+	add, ok := connectionRequest(`/connection-add {"provider":"notion","account_id":"acct-1","account_label":"Research","server_url":"https://mcp.notion.com/mcp","supported_actions":["notion.append_brief"],"event_capabilities":[]}`, "req-add", projected)
+	if !ok || add.Command != "register-connection" || add.ConnectionSpec == nil || add.ConnectionSpec.Provider != "notion" || len(add.ConnectionSpec.SupportedActions) != 1 {
+		t.Fatalf("connection-add parse: %+v %v", add, ok)
+	}
+	if _, ok = connectionRequest(`/connection-add {"provider":"notion","unknown_field":true}`, "req-add-bad", projected); ok {
+		t.Fatal("connection-add with unknown field parsed")
+	}
+
+	start, ok := connectionRequest(`/connection-oauth-start cn_1 {"client_id":"client","auth_endpoint":"https://provider.example/auth","token_endpoint":"https://provider.example/token","redirect_uri":"http://127.0.0.1:8765/callback","scopes":["read"],"client_secret":"sensitive-secret"}`, "req-start", projected)
+	if !ok || start.Command != "start-connection-auth" || start.OAuthConfig == nil || start.OAuthConfig.AccountEpoch != "ae_1" || start.OAuthConfig.Provider != "notion" || start.OAuthConfig.Mode != "loopback" || start.ClientSecret != "sensitive-secret" {
+		t.Fatalf("oauth-start parse: %+v %v", start, ok)
+	}
+	if _, ok = connectionRequest(`/connection-oauth-start cn_unknown {"client_id":"client","auth_endpoint":"https://provider.example/auth","token_endpoint":"https://provider.example/token","redirect_uri":"http://127.0.0.1:8765/callback"}`, "req-start-unknown", projected); ok {
+		t.Fatal("oauth-start for an unknown connection parsed")
+	}
+
+	complete, ok := connectionRequest("/connection-oauth-complete cn_1 oa_1 https://localhost:8765/callback?code=private-code&state=state-1", "req-complete", projected)
+	if !ok || complete.Command != "complete-connection-auth" || complete.OAuthAttemptID != "oa_1" || complete.OAuthCode != "private-code" || complete.OAuthState != "state-1" {
+		t.Fatalf("oauth-complete parse: %+v %v", complete, ok)
+	}
+	if _, ok = connectionRequest("/connection-oauth-complete cn_1 oa_1 https://localhost/callback?state=only-state", "req-complete-bad", projected); ok {
+		t.Fatal("oauth-complete without exactly one code parsed")
+	}
+
+	refresh, ok := connectionRequest("/connection-oauth-refresh cn_1", "req-refresh", projected)
+	if !ok || refresh.Command != "refresh-connection-auth" || refresh.ConnectionID != "cn_1" {
+		t.Fatalf("oauth-refresh parse: %+v %v", refresh, ok)
+	}
+
+	reconnect, ok := connectionRequest("/connection-reconnect cn_1", "req-reconnect", projected)
+	if !ok || reconnect.Command != "reconnect-connection" || reconnect.ConnectionSpec == nil || reconnect.ConnectionSpec.AccountID != "acct-1" || reconnect.ConnectionSpec.ServerURL != "https://mcp.notion.com/mcp" {
+		t.Fatalf("reconnect parse: %+v %v", reconnect, ok)
+	}
+
+	replace, ok := connectionRequest(`/connection-replace cn_1 {"provider":"notion","account_id":"acct-2","account_label":"New","server_url":"https://mcp.notion.com/mcp","supported_actions":["notion.append_brief"],"event_capabilities":[]}`, "req-replace", projected)
+	if !ok || replace.Command != "replace-connection-account" || replace.ConnectionSpec.AccountID != "acct-2" {
+		t.Fatalf("replace parse: %+v %v", replace, ok)
+	}
+
+	remove, ok := connectionRequest("/connection-remove cn_1", "req-remove", projected)
+	if !ok || remove.Command != "remove-connection" || remove.ConnectionID != "cn_1" {
+		t.Fatalf("remove parse: %+v %v", remove, ok)
+	}
+
+	grant, ok := connectionRequest(`/connection-grant cn_1 {"action_id":"notion.append_brief","target_scope":{"page_id":"page-1","workspace_id":"ws-1"},"grant_kind":"standing"}`, "req-grant", projected)
+	if !ok || grant.Command != "grant-connection" || grant.GrantSpec == nil || grant.GrantSpec.AccountEpoch != "ae_1" || grant.GrantSpec.TargetScope.PageID != "page-1" {
+		t.Fatalf("grant parse: %+v %v", grant, ok)
+	}
+	if _, ok = connectionRequest(`/connection-grant cn_1 {"target_scope":{"page_id":"page-1"}}`, "req-grant-bad", projected); ok {
+		t.Fatal("grant without an action parsed")
+	}
+
+	grants, ok := connectionRequest("/connection-grants cn_1", "req-grants", projected)
+	if !ok || grants.Command != "list-connection-grants" {
+		t.Fatalf("grants parse: %+v %v", grants, ok)
+	}
+	revoke, ok := connectionRequest("/connection-grant-revoke cg_1", "req-revoke", projected)
+	if !ok || revoke.Command != "revoke-connection-grant" || revoke.GrantID != "cg_1" {
+		t.Fatalf("revoke parse: %+v %v", revoke, ok)
+	}
+	reconcile, ok := connectionRequest("/question-reconcile pq_1", "req-reconcile", projected)
+	if !ok || reconcile.Command != "reconcile-provider-question" || reconcile.QuestionID != "pq_1" {
+		t.Fatalf("question reconcile parse: %+v %v", reconcile, ok)
+	}
+}
+
+func TestConnectionSecretBearingCommandsAreNotOutboxEligible(t *testing.T) {
+	for _, command := range []string{"start-connection-auth", "complete-connection-auth", "refresh-connection-auth"} {
+		if validPendingCommand(command) {
+			t.Fatalf("secret-bearing command %s must never persist to the outbox", command)
+		}
+	}
+}

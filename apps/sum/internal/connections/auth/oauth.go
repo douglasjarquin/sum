@@ -722,21 +722,71 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
 	return m.writeCredentialAndActivate(ctx, input.ConnectionID, attempt.AccountEpoch, credential, "oauth credential available")
 }
 
-func (m *Manager) DiscardEpoch(ctx context.Context, connectionID, accountEpoch string) error {
+func (m *Manager) discardEpochCustody(ctx context.Context, connectionID, accountEpoch string, allProofs bool) error {
 	if connectionID == "" || accountEpoch == "" {
 		return errors.New("connection and account epoch are required for credential cleanup")
 	}
-	attempts, err := m.store.ListOAuthAttempts(ctx, connectionID, accountEpoch)
+	attemptEpoch := accountEpoch
+	proofEpoch := accountEpoch
+	if allProofs {
+		attemptEpoch = ""
+		proofEpoch = ""
+	}
+	attempts, err := m.store.ListOAuthAttempts(ctx, connectionID, attemptEpoch)
+	if err != nil {
+		return err
+	}
+	proofRefs, err := m.store.ListSettlementProofRefs(ctx, connectionID, proofEpoch)
 	if err != nil {
 		return err
 	}
 	artifactErr := m.discardAttemptArtifacts(ctx, attempts)
-	return errors.Join(
-		artifactErr,
+	deleteErrs := []error{artifactErr}
+	for _, row := range proofRefs {
+		if row.ConnectionID != connectionID || (proofEpoch != "" && row.AccountEpoch != proofEpoch) {
+			continue
+		}
+		deleteErrs = append(deleteErrs, m.deleteOwnedSettlementProof(ctx, row))
+	}
+	return errors.Join(append(deleteErrs,
 		m.custody.Delete(ctx, CredentialKey(connectionID, accountEpoch)),
 		m.custody.Delete(ctx, clientSecretKey(connectionID, accountEpoch)),
 		m.custody.Delete(ctx, relaySecretKey(connectionID, accountEpoch)),
-	)
+	)...)
+}
+
+// deleteOwnedSettlementProof deletes only a custody record whose journal tuple
+// derives exactly the stored reference and whose plaintext credential role is a
+// settlement proof. Substituted refs and wrong-role credentials are outside the
+// cleanup contract and are never deleted through a journaled pointer.
+func (m *Manager) deleteOwnedSettlementProof(ctx context.Context, row store.SettlementProofRefRow) error {
+	derivedRef := row.DerivedRef()
+	if row.SettlementReceiptRef != derivedRef {
+		return nil
+	}
+	if m.custody.State(ctx, derivedRef) == StateUnavailable {
+		return nil
+	}
+	record, err := m.custody.Get(ctx, derivedRef)
+	if err != nil {
+		return err
+	}
+	if record.Credential.TokenType != "settlement-proof" {
+		return nil
+	}
+	return m.custody.Delete(ctx, derivedRef)
+}
+
+func (m *Manager) DiscardEpoch(ctx context.Context, connectionID, accountEpoch string) error {
+	return m.discardEpochCustody(ctx, connectionID, accountEpoch, false)
+}
+
+// DiscardConnection removes every settlement-proof custody record still
+// referenced by the connection across all historical epochs, then performs the
+// ordinary credential cleanup for its final active epoch. Connection removal is
+// terminal, so no proof can still be needed for a live retry.
+func (m *Manager) DiscardConnection(ctx context.Context, connectionID, accountEpoch string) error {
+	return m.discardEpochCustody(ctx, connectionID, accountEpoch, true)
 }
 
 func (m *Manager) CredentialState(ctx context.Context, connectionID string) string {

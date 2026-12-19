@@ -170,7 +170,7 @@ func TestExpiredProviderQuestionSettlementCommitsExpiration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired", 1005)
+	_, _, err = s.BeginQuestionSettlement(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired", "remote-expired", 1005)
 	if err == nil || err.Error() != "provider question expired" {
 		t.Fatalf("expired settlement error: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestExpiredProviderQuestionSettlementCommitsExpiration(t *testing.T) {
 	if err != nil || question.State != "expired" {
 		t.Fatalf("expired settlement did not commit expiration: %+v %v", question, err)
 	}
-	_, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired-again", 1006)
+	_, _, err = s.BeginQuestionSettlement(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "test", "settle-expired-again", "remote-expired", 1006)
 	if err == nil || err.Error() != "provider question is expired" {
 		t.Fatalf("already expired settlement error: %v", err)
 	}
@@ -387,7 +387,23 @@ func TestProviderQuestionActionCompletionIsAtomicAndReopensOnlyAfterAllow(t *tes
 	if _, execute, err = s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1004}); !errors.Is(err, ErrActionTerminal) || execute {
 		t.Fatalf("pending question reopened execute=%v err=%v", execute, err)
 	}
-	if _, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "settle-write", 1005); err != nil {
+	if _, drive, err := s.BeginQuestionSettlement(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "allow", "allow", "owner", "settle-write", "remote-settle-write", 1005); err != nil || drive != SettlementTransmit {
+		t.Fatalf("begin settlement drive=%v err=%v", drive, err)
+	}
+	// A journaled but unconfirmed settlement must never reopen the write.
+	if _, execute, err = s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1005}); !errors.Is(err, ErrActionTerminal) || execute {
+		t.Fatalf("unconfirmed settlement reopened execute=%v err=%v", execute, err)
+	}
+	if _, err = s.db.ExecContext(ctx, `UPDATE provider_questions SET state='allowed',settlement_receipt_ref='' WHERE question_id=?`, question.QuestionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, execute, err = s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1005}); !errors.Is(err, ErrActionTerminal) || execute {
+		t.Fatalf("unproven legacy allowance reopened execute=%v err=%v", execute, err)
+	}
+	if _, err = s.db.ExecContext(ctx, `UPDATE provider_questions SET state='settling' WHERE question_id=?`, question.QuestionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ConfirmQuestionSettlement(ctx, question.QuestionID, "remote-settle-write", jsontext.Value(`{"settled":true}`), "token-write", 1005); err != nil {
 		t.Fatal(err)
 	}
 	reopened, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "routine-write-question", RequestDigest: digest, RunID: 44, StepID: 1, Now: 1006})
@@ -457,5 +473,47 @@ func TestProviderQuestionActionCompletionRequiresExactOriginatingStep(t *testing
 	questions, listErr := s.ListProviderQuestions(ctx, "")
 	if listErr != nil || len(questions) != 0 {
 		t.Fatalf("mismatched completion persisted questions: %+v err=%v", questions, listErr)
+	}
+}
+
+func TestActionIntentRevalidationPreservesSettlementProofHolds(t *testing.T) {
+	ctx := t.Context()
+	s := openConnectionStore(t)
+	connection, err := s.RegisterConnection(ctx, notionSpec("http://127.0.0.1"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := TargetScope{WorkspaceID: "ws-1", PageID: "page-1"}
+	if _, err = s.GrantConnection(ctx, GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: "notion.update_page", TargetScope: scope, GrantKind: "standing", GrantedBy: "owner", OriginatingAuthority: "test"}, 1001); err != nil {
+		t.Fatal(err)
+	}
+	held, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "proof-hold", RequestDigest: strings.Repeat("a", 64), Now: 1002})
+	if err != nil || !execute {
+		t.Fatalf("begin proof hold intent: %+v execute=%v err=%v", held, execute, err)
+	}
+	ordinary, execute, err := s.BeginActionIntent(ctx, ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: "notion.update_page", TargetScope: scope, IdempotencyKey: "ordinary-pending", RequestDigest: strings.Repeat("b", 64), Now: 1002})
+	if err != nil || !execute {
+		t.Fatalf("begin ordinary intent: %+v execute=%v err=%v", ordinary, execute, err)
+	}
+	held, err = s.MarkActionIntentSettlementProofHold(ctx, held.ActionCallID, held.ConnectionID, held.AccountEpoch, "settlement proof custody is missing after restore", 1003)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RevalidateActionIntents(ctx, 1004); err != nil {
+		t.Fatal(err)
+	}
+	held, err = s.InspectActionIntent(ctx, held.ActionCallID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held.State != "pending" || !strings.HasPrefix(held.ErrorText, ActionIntentSettlementProofHoldPrefix) {
+		t.Fatalf("settlement-proof hold was restarted as an uncertain write: %+v", held)
+	}
+	ordinary, err = s.InspectActionIntent(ctx, ordinary.ActionCallID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ordinary.State != "uncertain" {
+		t.Fatalf("ordinary pending write was not conservatively marked uncertain: %+v", ordinary)
 	}
 }

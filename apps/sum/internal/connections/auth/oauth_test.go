@@ -44,6 +44,7 @@ func (c *mutableClock) Add(duration time.Duration) {
 
 type oauthFixture struct {
 	store      *store.Store
+	storePath  string
 	custody    *FileCustody
 	manager    *Manager
 	server     *httptest.Server
@@ -135,7 +136,7 @@ func newOAuthFixtureProvider(t *testing.T, provider string) oauthFixture {
 	}
 	manager := NewManager(st, custody, server.Client(), clock.Now)
 	t.Cleanup(func() { _ = manager.Close() })
-	return oauthFixture{store: st, custody: custody, manager: manager, server: server, connection: connection, clock: clock, verifier: verifier, tokenCalls: &tokenCalls, invalid: &invalid, tokenHook: tokenHook, identity: identity}
+	return oauthFixture{store: st, storePath: filepath.Join(root, "state.sqlite"), custody: custody, manager: manager, server: server, connection: connection, clock: clock, verifier: verifier, tokenCalls: &tokenCalls, invalid: &invalid, tokenHook: tokenHook, identity: identity}
 }
 
 func loopbackRedirectURI(t *testing.T) string {
@@ -1023,4 +1024,131 @@ func TestOAuthCompletionActivatesExactReauthenticationEpoch(t *testing.T) {
 	if err != nil || connection.Status != store.ConnectionActive || connection.HealthState != StateReady || connection.AccountEpoch != fixture.connection.AccountEpoch {
 		t.Fatalf("reauthentication epoch did not activate exactly: %+v %v", connection, err)
 	}
+}
+
+func putSettlementProofReference(t *testing.T, fixture oauthFixture, requestID string, version int64) (store.ProviderQuestion, string) {
+	t.Helper()
+	question, created, err := fixture.store.RaiseProviderQuestion(t.Context(), store.ProviderQuestionInput{ConnectionID: fixture.connection.ConnectionID, ProviderRequestID: requestID, ProviderRequestVersion: version, ProviderAction: "provider.confirm", Target: []byte(`{}`), Choices: []string{"allow", "decline"}, PriorCompletedStepReceipts: []byte(`[]`)}, 1000)
+	if err != nil || !created {
+		t.Fatalf("raise settlement proof cleanup question: %+v created=%v err=%v", question, created, err)
+	}
+	remoteKey := "remote-" + requestID
+	ref := store.SettlementProofRefParts(question.ConnectionID, question.AccountEpoch, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, remoteKey)
+	setStoredSettlementProofRef(t, fixture, question.QuestionID, remoteKey, ref)
+	if err = fixture.custody.Put(t.Context(), ref, Credential{AccessToken: "test-only-proof-" + requestID, TokenType: "settlement-proof"}); err != nil {
+		t.Fatal(err)
+	}
+	return question, ref
+}
+
+func setStoredSettlementProofRef(t *testing.T, fixture oauthFixture, questionID, remoteKey, ref string) {
+	t.Helper()
+	if err := fixture.store.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", fixture.storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, execErr := db.Exec(`UPDATE provider_questions SET state='allowed',settlement_remote_key=?,settlement_receipt_ref=?,settlement_receipt_json='{}' WHERE question_id=?`, remoteKey, ref, questionID)
+	closeErr := db.Close()
+	if execErr != nil {
+		t.Fatal(execErr)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+}
+
+func TestSettlementProofCustodyDeletedOnEpochReplacementAndRemoval(t *testing.T) {
+	t.Run("epoch replacement deletes obsolete proof and preserves active epoch proof", func(t *testing.T) {
+		fixture := newOAuthFixture(t, "loopback")
+		_, oldRef := putSettlementProofReference(t, fixture, "rq-old-epoch", 1)
+		spec := store.ConnectionSpec{Provider: "google", AccountID: "acct", AccountLabel: "Account", ServerURL: fixture.server.URL, SupportedActions: []string{"google.docs.read"}, EventCapabilities: []string{}}
+		replaced, err := fixture.store.ReplaceConnectionAccount(t.Context(), fixture.connection.ConnectionID, spec, 1500)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = fixture.manager.DiscardEpoch(t.Context(), fixture.connection.ConnectionID, fixture.connection.AccountEpoch); err != nil {
+			t.Fatal(err)
+		}
+		if got := fixture.custody.State(t.Context(), oldRef); got != StateUnavailable {
+			t.Fatalf("obsolete epoch proof state %s", got)
+		}
+
+		if err = fixture.store.ActivateConnectionForEpoch(t.Context(), fixture.connection.ConnectionID, replaced.AccountEpoch, "test activation", 1600); err != nil {
+			t.Fatal(err)
+		}
+		_, activeRef := putSettlementProofReference(t, fixture, "rq-active-epoch", 1)
+		if err = fixture.manager.DiscardEpoch(t.Context(), fixture.connection.ConnectionID, fixture.connection.AccountEpoch); err != nil {
+			t.Fatal(err)
+		}
+		if got := fixture.custody.State(t.Context(), activeRef); got != StateReady {
+			t.Fatalf("active epoch proof was not preserved: state %s", got)
+		}
+	})
+
+	t.Run("connection removal deletes every historical proof", func(t *testing.T) {
+		fixture := newOAuthFixture(t, "loopback")
+		_, oldRef := putSettlementProofReference(t, fixture, "rq-removal-old", 1)
+		spec := store.ConnectionSpec{Provider: "google", AccountID: "acct", AccountLabel: "Account", ServerURL: fixture.server.URL, SupportedActions: []string{"google.docs.read"}, EventCapabilities: []string{}}
+		replaced, err := fixture.store.ReplaceConnectionAccount(t.Context(), fixture.connection.ConnectionID, spec, 1400)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = fixture.store.ActivateConnectionForEpoch(t.Context(), fixture.connection.ConnectionID, replaced.AccountEpoch, "test activation", 1450); err != nil {
+			t.Fatal(err)
+		}
+		_, activeRef := putSettlementProofReference(t, fixture, "rq-removal-active", 1)
+		if _, err := fixture.store.RemoveConnection(t.Context(), fixture.connection.ConnectionID, 1500); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.manager.DiscardConnection(t.Context(), fixture.connection.ConnectionID, replaced.AccountEpoch); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range []string{oldRef, activeRef} {
+			if got := fixture.custody.State(t.Context(), ref); got != StateUnavailable {
+				t.Fatalf("removed connection historical proof %s state %s", ref, got)
+			}
+		}
+	})
+
+	t.Run("stale substituted old-epoch ref cannot delete active proof", func(t *testing.T) {
+		fixture := newOAuthFixture(t, "loopback")
+		_, genuineOldRef := putSettlementProofReference(t, fixture, "rq-old-genuine", 1)
+		staleQuestion, _ := putSettlementProofReference(t, fixture, "rq-old-stale", 1)
+		spec := store.ConnectionSpec{Provider: "google", AccountID: "acct", AccountLabel: "Account", ServerURL: fixture.server.URL, SupportedActions: []string{"google.docs.read"}, EventCapabilities: []string{}}
+		replaced, err := fixture.store.ReplaceConnectionAccount(t.Context(), fixture.connection.ConnectionID, spec, 1500)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = fixture.store.ActivateConnectionForEpoch(t.Context(), fixture.connection.ConnectionID, replaced.AccountEpoch, "test activation", 1600); err != nil {
+			t.Fatal(err)
+		}
+		_, activeRef := putSettlementProofReference(t, fixture, "rq-active-epoch", 1)
+		setStoredSettlementProofRef(t, fixture, staleQuestion.QuestionID, "remote-rq-old-stale", activeRef)
+		if err = fixture.manager.DiscardEpoch(t.Context(), fixture.connection.ConnectionID, fixture.connection.AccountEpoch); err != nil {
+			t.Fatal(err)
+		}
+		if got := fixture.custody.State(t.Context(), genuineOldRef); got != StateUnavailable {
+			t.Fatalf("genuine obsolete epoch proof state %s", got)
+		}
+		if got := fixture.custody.State(t.Context(), activeRef); got != StateReady {
+			t.Fatalf("substituted old-epoch ref deleted the active proof: state %s", got)
+		}
+	})
+
+	t.Run("wrong-role custody at derived proof ref is never deleted as a proof", func(t *testing.T) {
+		fixture := newOAuthFixture(t, "loopback")
+		_, proofRef := putSettlementProofReference(t, fixture, "rq-wrong-role", 1)
+		if err := fixture.custody.Put(t.Context(), proofRef, Credential{AccessToken: "test-only-oauth-credential", TokenType: "Bearer"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.manager.DiscardEpoch(t.Context(), fixture.connection.ConnectionID, fixture.connection.AccountEpoch); err != nil {
+			t.Fatal(err)
+		}
+		if got := fixture.custody.State(t.Context(), proofRef); got != StateReady {
+			t.Fatalf("wrong-role credential was deleted through a settlement proof ref: state %s", got)
+		}
+	})
 }

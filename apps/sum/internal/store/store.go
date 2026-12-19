@@ -18,7 +18,7 @@ import (
 var ErrConflict = errors.New("request ID already used with different content")
 
 // SchemaVersion is the newest durable SQLite layout this binary can open or migrate to.
-const SchemaVersion = 9
+const SchemaVersion = 10
 
 type Store struct {
 	db             *sql.DB
@@ -74,6 +74,12 @@ func Open(path string) (*Store, error) {
 	if _, err = db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if userVersion != 0 {
+		if err = validateSumSchemaOwnership(context.Background(), db, int64(userVersion)); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if err = migrate(db, initialSchema); err != nil {
 		db.Close()
@@ -206,6 +212,13 @@ func migrate(db *sql.DB, schema string) error {
 			return err
 		}
 		version = 9
+	}
+	if version == 9 {
+		if err = migrateSettlementV9ToV10(tx); err != nil {
+			tx.Rollback()
+			return err
+		}
+		version = 10
 	}
 	if err = ensureIntentBinding(tx); err != nil {
 		tx.Rollback()

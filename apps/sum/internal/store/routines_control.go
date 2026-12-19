@@ -344,7 +344,7 @@ func validateRoutineBindingsTx(ctx context.Context, tx *sql.Tx, revision Routine
 			return fmt.Errorf("%w: connection %s account epoch changed", ErrRoutineBindingInvalid, binding.ConnectionID)
 		}
 		if connection.Status != ConnectionActive {
-			return fmt.Errorf("%w: connection %s is %s", ErrRoutineBindingInvalid, binding.ConnectionID, connection.Status)
+			return fmt.Errorf("%w: %w: connection %s is %s", ErrRoutineBindingInvalid, ErrRoutineBindingAuthUnavailable, binding.ConnectionID, connection.Status)
 		}
 		if !slices.Contains(connection.SupportedActions, binding.ActionID) {
 			return fmt.Errorf("%w: action %s is outside the connection catalog", ErrRoutineBindingInvalid, binding.ActionID)

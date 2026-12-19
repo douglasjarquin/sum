@@ -145,6 +145,14 @@ func TestApprovedInspectRejectsPartialForeignSchemaClaimingSumVersions(t *testin
 			if err == nil || !strings.Contains(err.Error(), "recognized sum runtime schema") {
 				t.Fatalf("partial foreign schema inspection: %+v %v", info, err)
 			}
+			opened, openErr := Open(path)
+			if openErr == nil {
+				_ = opened.Close()
+				t.Fatal("partial foreign schema opened successfully")
+			}
+			if !strings.Contains(openErr.Error(), "recognized sum runtime schema") {
+				t.Fatalf("partial foreign schema open error: %v", openErr)
+			}
 		})
 	}
 }
@@ -207,4 +215,45 @@ func TestApprovedInspectAcceptsHistoricalSumSchemas(t *testing.T) {
 			t.Fatalf("current schema inspection: %+v %v", info, err)
 		}
 	})
+}
+
+func TestVersionTenOwnershipRequiresSettlementColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	current, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = current.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"settlement_operation", "settlement_remote_key", "settlement_receipt_json", "settlement_receipt_ref", "settlement_error"} {
+		if _, err = db.Exec(`ALTER TABLE provider_questions DROP COLUMN ` + column); err != nil {
+			db.Close()
+			t.Fatalf("drop provider_questions.%s: %v", column, err)
+		}
+	}
+	if _, err = db.Exec(`ALTER TABLE routine_steps DROP COLUMN settlement_question_id`); err != nil {
+		db.Close()
+		t.Fatalf("drop routine_steps.settlement_question_id: %v", err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	info, inspectErr := Inspect(context.Background(), path)
+	if inspectErr == nil || !strings.Contains(inspectErr.Error(), "missing migration column settlement_operation") {
+		t.Fatalf("incomplete v10 inspection was accepted: %+v %v", info, inspectErr)
+	}
+	reopened, openErr := Open(path)
+	if openErr == nil {
+		_ = reopened.Close()
+		t.Fatal("incomplete v10 database opened successfully")
+	}
+	if !strings.Contains(openErr.Error(), "missing migration column settlement_operation") {
+		t.Fatalf("incomplete v10 open error: %v", openErr)
+	}
 }

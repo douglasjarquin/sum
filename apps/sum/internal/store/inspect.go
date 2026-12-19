@@ -434,6 +434,63 @@ func foreignKeyOnColumn(ctx context.Context, db *sql.DB, table, column, referenc
 	return false, nil
 }
 
+// versionedSumColumnExpectations are additive schema invariants introduced by
+// later migrations. Ownership must prove them when the database claims the
+// corresponding user_version; a version label alone is never sufficient.
+var versionedSumColumnExpectations = map[int64]map[string][]sumColumnExpectation{
+	10: {
+		"provider_questions": {
+			{name: "settlement_operation", declaredType: "TEXT", notNull: true},
+			{name: "settlement_remote_key", declaredType: "TEXT", notNull: true},
+			{name: "settlement_receipt_json", declaredType: "TEXT", notNull: true},
+			{name: "settlement_receipt_ref", declaredType: "TEXT", notNull: true},
+			{name: "settlement_error", declaredType: "TEXT", notNull: true},
+		},
+		"routine_steps": {
+			{name: "settlement_question_id", declaredType: "TEXT", notNull: true},
+		},
+	},
+}
+
+func validateVersionedTableShape(ctx context.Context, db *sql.DB, version int64) error {
+	claimVersions := make([]int64, 0, len(versionedSumColumnExpectations))
+	for claimVersion := range versionedSumColumnExpectations {
+		claimVersions = append(claimVersions, claimVersion)
+	}
+	sort.Slice(claimVersions, func(i, j int) bool { return claimVersions[i] < claimVersions[j] })
+	for _, claimVersion := range claimVersions {
+		if version < claimVersion {
+			continue
+		}
+		tables := versionedSumColumnExpectations[claimVersion]
+		tableNames := make([]string, 0, len(tables))
+		for table := range tables {
+			tableNames = append(tableNames, table)
+		}
+		sort.Strings(tableNames)
+		for _, table := range tableNames {
+			expectations := tables[table]
+			columns, err := tableColumnInfo(ctx, db, table)
+			if err != nil {
+				return err
+			}
+			for _, expected := range expectations {
+				actual, present := columns[expected.name]
+				if !present {
+					return fmt.Errorf("version %d table %s is missing migration column %s", claimVersion, table, expected.name)
+				}
+				if normalizeSQLiteType(actual.declaredType) != expected.declaredType {
+					return fmt.Errorf("version %d table %s column %s has type %q instead of %s", claimVersion, table, expected.name, actual.declaredType, expected.declaredType)
+				}
+				if expected.notNull && actual.notNull == 0 {
+					return fmt.Errorf("version %d table %s column %s is nullable", claimVersion, table, expected.name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func validateCoreTableShape(ctx context.Context, db *sql.DB) error {
 	for _, table := range []string{"spaces", "threads", "messages"} {
 		columns, err := tableColumnInfo(ctx, db, table)
@@ -583,6 +640,9 @@ func validateSumSchemaOwnership(ctx context.Context, db *sql.DB, version int64) 
 		return err
 	}
 	if err = validateCoreTableShape(ctx, db); err != nil {
+		return sumSchemaOwnershipError(err.Error())
+	}
+	if err = validateVersionedTableShape(ctx, db, version); err != nil {
 		return sumSchemaOwnershipError(err.Error())
 	}
 	return nil

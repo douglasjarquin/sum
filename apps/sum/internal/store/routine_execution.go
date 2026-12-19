@@ -529,7 +529,7 @@ func (s *Store) AdmitRoutineOccurrence(ctx context.Context, occurrenceID string,
 		if len(idempotencyKey) > 256 {
 			return run, false, errors.New("routine step idempotency key exceeds the action boundary")
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO routine_steps(`+routineStepColumns+`) VALUES(?,?,?,?,'pending','',?,'{}','{}','',0,?,?)`, runID, index, stepSpec.StepID, stepSpec.Kind, idempotencyKey, now, now); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO routine_steps(`+routineStepColumns+`) VALUES(?,?,?,?,'pending','',?,'{}','{}','',0,?,?,'')`, runID, index, stepSpec.StepID, stepSpec.Kind, idempotencyKey, now, now); err != nil {
 			return run, false, err
 		}
 	}
@@ -643,7 +643,7 @@ func (s *Store) ListRunnableRoutineRuns(ctx context.Context, now, limit int64) (
 	if limit <= 0 || limit > 500 {
 		return runs, errors.New("runnable routine scan requires a bounded limit")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+routineRunColumns+` FROM routine_runs WHERE state='running' OR (state='waiting_question' AND pending_question_id!='' AND EXISTS (SELECT 1 FROM provider_questions WHERE provider_questions.question_id=routine_runs.pending_question_id AND provider_questions.state='allowed')) OR (state='waiting_recovery' AND recovery_class='' AND EXISTS (SELECT 1 FROM routine_steps JOIN action_intents ON action_intents.action_call_id=routine_steps.action_call_id WHERE routine_steps.run_id=routine_runs.run_id AND routine_steps.state='uncertain' AND action_intents.state IN ('confirmed','failed'))) OR (state='waiting_recovery' AND recovery_class IN ('transport','rate_limit','quota_wait','auth_failure') AND retry_after_at>0 AND retry_after_at<=?) ORDER BY run_id LIMIT ?`, now, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+routineRunColumns+` FROM routine_runs WHERE state='running' OR (state='waiting_question' AND pending_question_id!='' AND EXISTS (SELECT 1 FROM provider_questions WHERE provider_questions.question_id=routine_runs.pending_question_id AND provider_questions.state='allowed' AND provider_questions.settlement_receipt_ref!='')) OR (state='waiting_recovery' AND recovery_class='' AND EXISTS (SELECT 1 FROM routine_steps JOIN action_intents ON action_intents.action_call_id=routine_steps.action_call_id WHERE routine_steps.run_id=routine_runs.run_id AND routine_steps.state='uncertain' AND action_intents.state IN ('confirmed','failed'))) OR ((state='waiting_recovery' AND recovery_class IN ('transport','rate_limit','quota_wait','auth_failure') AND retry_after_at>0 AND retry_after_at<=?) OR (state='waiting_recovery' AND recovery_class='settlement_proof')) ORDER BY run_id LIMIT ?`, now, limit)
 	if err != nil {
 		return runs, err
 	}
@@ -776,7 +776,7 @@ func (s *Store) SetRoutineStepWaitingQuestion(ctx context.Context, runID, stepIn
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE routine_steps SET state='waiting_question',action_call_id=?,updated_at=? WHERE run_id=? AND step_index=? AND state='pending'`, actionCallID, now, runID, stepIndex)
+	result, err := tx.ExecContext(ctx, `UPDATE routine_steps SET state='waiting_question',action_call_id=?,settlement_question_id=?,updated_at=? WHERE run_id=? AND step_index=? AND state='pending'`, actionCallID, questionID, now, runID, stepIndex)
 	if err != nil {
 		return err
 	}
@@ -820,12 +820,15 @@ func (s *Store) ResumeRoutineStepAfterQuestion(ctx context.Context, runID, stepI
 		return err
 	}
 	defer tx.Rollback()
-	var state string
-	if err = tx.QueryRowContext(ctx, `SELECT state FROM provider_questions WHERE question_id=?`, questionID).Scan(&state); err != nil {
+	var state, receiptRef string
+	if err = tx.QueryRowContext(ctx, `SELECT state,settlement_receipt_ref FROM provider_questions WHERE question_id=?`, questionID).Scan(&state, &receiptRef); err != nil {
 		return err
 	}
 	if state != "allowed" {
 		return errors.New("provider question is not allowed")
+	}
+	if receiptRef == "" {
+		return errors.New("provider question is an unproven pre-upgrade local decision; explicitly reconcile it before resuming")
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE routine_steps SET state='pending',updated_at=? WHERE run_id=? AND step_index=? AND state='waiting_question'`, now, runID, stepIndex)
 	if err != nil {
@@ -1155,7 +1158,7 @@ func (s *Store) CancelRoutineRun(ctx context.Context, runID, now int64) (Routine
 	}
 	questionInvalidations := int64(0)
 	if run.PendingQuestionID != "" {
-		questionResult, questionErr := tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE question_id=? AND state='pending'`, now, run.PendingQuestionID)
+		questionResult, questionErr := tx.ExecContext(ctx, `UPDATE provider_questions SET state='invalidated',updated_at=? WHERE question_id=? AND state IN ('pending','settling','uncertain')`, now, run.PendingQuestionID)
 		if questionErr != nil {
 			return run, questionErr
 		}

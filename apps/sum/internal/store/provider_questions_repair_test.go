@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"strings"
 	"testing"
@@ -18,10 +19,10 @@ func TestProviderQuestionDeclineNeverRecordsAllowChoice(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("raise provider question: %+v created=%t err=%v", question, created, err)
 	}
-	if _, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "decline", "allow", "owner", "decline-allow", time.Now().UnixMilli()); err == nil {
+	if _, _, err = s.BeginQuestionSettlement(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "decline", "allow", "owner", "decline-allow", "remote-1", time.Now().UnixMilli()); err == nil {
 		t.Fatal("decline settlement reused the allow choice")
 	}
-	settled, err := s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "decline", "decline", "owner", "decline-honest", time.Now().UnixMilli())
+	settled, err := settleQuestionThroughConfirmation(t, s, question, "decline", "decline", "decline-honest")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,14 +42,37 @@ func TestProviderQuestionSyntheticDeclineDoesNotReplaceCustomChoices(t *testing.
 	if err != nil || !created {
 		t.Fatalf("raise custom-choice question: %+v created=%t err=%v", question, created, err)
 	}
-	if _, err = s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "decline", "decline", "owner", "synthetic-custom", time.Now().UnixMilli()); err == nil || !strings.Contains(err.Error(), "exact choices") {
+	if _, _, err = s.BeginQuestionSettlement(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "decline", "decline", "owner", "synthetic-custom", "remote-2", time.Now().UnixMilli()); err == nil || !strings.Contains(err.Error(), "exact choices") {
 		t.Fatalf("synthetic decline replaced custom provider choices: %v", err)
 	}
-	settled, err := s.SettleProviderQuestion(ctx, question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, "decline", "always", "owner", "decline-custom", time.Now().UnixMilli())
+	settled, err := settleQuestionThroughConfirmation(t, s, question, "decline", "always", "decline-custom")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if settled.State != "declined" || settled.SettledChoice != "always" {
 		t.Fatalf("exact custom decline choice did not persist: %+v", settled)
 	}
+}
+
+// settleQuestionThroughConfirmation drives the store-level settlement state
+// machine the way the gateway does after a verified provider confirmation:
+// the exact decision is journaled first, then the provider confirmation
+// receipt and continuation token finish the remote settlement.
+func settleQuestionThroughConfirmation(t *testing.T, s *Store, question ProviderQuestion, operation, choice, key string) (ProviderQuestion, error) {
+	t.Helper()
+	now := time.Now().UnixMilli()
+	remoteKey := "remote-" + key
+	begun, drive, err := s.BeginQuestionSettlement(ctx2(t), question.QuestionID, question.ProviderRequestID, question.ProviderRequestVersion, operation, choice, "owner", key, remoteKey, now)
+	if err != nil {
+		return begun, err
+	}
+	if drive != SettlementTransmit {
+		return begun, nil
+	}
+	return s.ConfirmQuestionSettlement(ctx2(t), question.QuestionID, remoteKey, jsontext.Value(`{"settled":true}`), "token-"+key, now+1)
+}
+
+func ctx2(t *testing.T) context.Context {
+	t.Helper()
+	return t.Context()
 }

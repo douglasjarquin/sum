@@ -1093,6 +1093,11 @@ func (m model) renderConnections(width int) []string {
 	for _, grant := range m.connectionGrants {
 		lines = append(lines, fmt.Sprintf("Grant %s · %s · kind %s · revoked %t", safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind), grant.RevokedAt != 0))
 	}
+	if m.pendingAuthorization.url != "" {
+		lines = append(lines, "Authorization in progress · attempt "+safeText(m.pendingAuthorization.attemptID))
+		lines = appendWrapped(lines, "Open in browser: "+safeText(m.pendingAuthorization.url), width)
+		lines = append(lines, "Complete with /connection-oauth-complete CONNECTION "+safeText(m.pendingAuthorization.attemptID)+" REDIRECT_URL")
+	}
 	if len(m.questions) == 0 {
 		lines = append(lines, "No provider questions")
 	}
