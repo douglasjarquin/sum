@@ -52,11 +52,11 @@ func TestSettlementRESTUsesUnredactedProofOnRestartedResume(t *testing.T) {
 				return
 			}
 			_, _ = io.WriteString(w, `{"settled":true,"choice":"allow","receipt_token":"`+token+`","request_id":"rq-rest","version":1}`)
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/docs/v1/documents/"):
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/documents/doc-1":
 			mu.Lock()
 			proofHeader = r.Header.Get("X-Sum-Settlement-Proof")
 			mu.Unlock()
-			_, _ = io.WriteString(w, `{"document":"`+token+`"}`)
+			_, _ = io.WriteString(w, `{"documentId":"doc-1","title":"`+token+`","tabs":[{"documentTab":{"body":{"content":[{"paragraph":{"elements":[{"textRun":{"content":"echo `+token+`\n"}}]}}]}}}]}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/mutate":
 			mu.Lock()
 			mutationProofHeader = r.Header.Get("X-Sum-Settlement-Proof")
@@ -101,7 +101,7 @@ func TestSettlementRESTUsesUnredactedProofOnRestartedResume(t *testing.T) {
 	if actionErr != nil {
 		t.Fatalf("proofed restarted resume: %+v", actionErr)
 	}
-	if strings.Contains(readResult.String(), token) {
+	if strings.Contains(readResult.String(), token) || !strings.Contains(readResult.String(), `"text":"echo [redacted]\n"`) {
 		t.Fatalf("restarted REST response leaked echoed proof: %s", readResult.String())
 	}
 	mutationResult, mutationActionErr := doProviderHTTP(t.Context(), fixture.server.Client(), http.MethodPost, fixture.server.URL+"/mutate", jsontext.Value(`{"update":true}`), credential, true, settlementHeaders(proof), time.Now(), settlementSecret(proof)...)

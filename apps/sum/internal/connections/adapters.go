@@ -151,6 +151,8 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	if err := json.Unmarshal(request.Payload, &input); err != nil {
 		return nil, &ActionError{Kind: "failed", Message: "typed action input is invalid"}
 	}
+	serverURL := request.Connection.ServerURL
+	documentID := ""
 	path := ""
 	method := http.MethodGet
 	payload := jsontext.Value(nil)
@@ -169,11 +171,13 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 			query.Set("q", fmt.Sprintf("'%s' in parents and fullText contains '%s'", folder, searchText))
 		}
 	case "google.docs.read":
-		documentID := stringField(input, "document_id")
+		documentID = stringField(input, "document_id")
 		if documentID == "" {
 			documentID = stringField(input, "doc_id")
 		}
-		path = "/docs/v1/documents/" + url.PathEscape(documentID)
+		serverURL = googleDocsBaseURL(serverURL)
+		path = "/v1/documents/" + url.PathEscape(documentID)
+		query = googleDocsReadQuery()
 	case "github.repo.read":
 		path = "/repos/" + url.PathEscape(stringField(input, "owner")) + "/" + url.PathEscape(stringField(input, "repo"))
 	case "github.ci.list_runs":
@@ -205,11 +209,15 @@ func (a *routedHTTPAdapter) Execute(ctx context.Context, request ExecuteRequest)
 	default:
 		return nil, &ActionError{Kind: "failed", Message: "unknown typed action"}
 	}
-	endpoint, err := endpointURL(request.Connection.ServerURL, path, query)
+	endpoint, err := endpointURL(serverURL, path, query)
 	if err != nil {
 		return nil, &ActionError{Kind: "failed", Message: err.Error()}
 	}
-	return doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, settlementHeaders(request.Settlement), request.Now, settlementSecret(request.Settlement)...)
+	result, actionErr := doProviderHTTP(ctx, a.client, method, endpoint, payload, request.Credential, mutating, settlementHeaders(request.Settlement), request.Now, settlementSecret(request.Settlement)...)
+	if actionErr != nil || request.ActionID != "google.docs.read" {
+		return result, actionErr
+	}
+	return normalizeGoogleDocument(result, documentID, redactionSecrets(request.Credential, settlementSecret(request.Settlement))...)
 }
 
 // settlementHeaders carries the verified remote settlement proof as request

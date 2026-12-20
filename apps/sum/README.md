@@ -90,6 +90,9 @@ sum connections add --provider notion \
   --json
 ```
 
+The Google connection's default server is Google's API root `https://www.googleapis.com`, which serves Drive search and the OAuth userinfo identity check.
+`google.docs.read` sends its requests to the Docs API's published service endpoint `https://docs.googleapis.com` instead.
+
 Start OAuth with the provider application's exact endpoints and redirect URI.
 The endpoint values below are the normal Google and Notion values, but the registered provider application remains authoritative.
 Add `--client-secret-stdin` only when the registered client is confidential, and type or pipe the secret privately rather than placing it in argv:
@@ -203,10 +206,19 @@ Copy the exact account epoch and grant IDs from that output into a routine spec 
     "route": "none",
     "paid_fallback": "denied",
     "max_engine_steps": 0,
-    "max_output_bytes": 4096
+    "max_output_bytes": 65536
   }
 }
 ```
+
+`google.docs.read` returns a typed output with `document_id`, `title`, `revision_id`, and `text`, so the format step refers to `{{steps.read_source.text}}`.
+The text is every text run in the document as it reads with pending suggestions rejected: each tab followed by its child tabs, including tables and tables of contents.
+People, dates, rich links, and images are not text runs and are left out.
+`revision_id` is empty when Google omits it, which its reference says happens for a reader without edit access.
+`max_output_bytes` bounds each step's output, including the read's JSON-encoded text and the formatted brief.
+The 65536-byte bound above, the host default, holds roughly 60,000 characters of plain document text; raise it up to 262144 for longer sources.
+A document whose text exceeds the bound fails the read step before anything is written to Notion, and a Docs response larger than 256 KiB is refused whatever the bound.
+Live qualification against Google is still open: the endpoint, query, field mask, and response shape follow Google's published Docs API reference, not a recorded live response.
 
 Create, preview, enable, manually run, and inspect that exact immutable routine revision:
 
@@ -458,6 +470,7 @@ Relay-mode OAuth callbacks require an HMAC-SHA256 signature over the exact attem
 Mutating provider writes use durable idempotent action intents, preserve uncertain outcomes across restart or identity replacement, and require explicit reconciliation instead of blind replay.
 Provider-required questions are provider operations rather than Sum permission grants, and reconnecting clients restore their exact pending or settled state from the host snapshot.
 The typed catalog is deliberately narrow: Notion search, page read, page update, and brief append; Google Drive search and Docs read; and GitHub repository, CI-run, and pull-request reads.
+Docs read returns the bounded typed document output described in the routine walkthrough rather than the raw Docs resource.
 Only GitHub declares the CI-failure event capability (`github.ci.failure`); connected read/write actions or MCP tool availability never imply a durable provider event stream, and no other provider event source is qualified.
 Routines are durable host-owned schedules over those typed connection actions.
 An event routine carries a typed trigger bound to the exact connection, account epoch, grant, repository, and optional workflow or branch filter, and the host owns the bounded polling cadence independently of any attached client.

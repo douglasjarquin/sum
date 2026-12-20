@@ -237,7 +237,7 @@ func newServiceFixture(t *testing.T) *serviceFixture {
 	custody := newMemoryCustody()
 	clock := &mutableClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	google := newFakeAdapter("google", func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
-		return jsontext.Value(`{"text":"source content"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"source content"}`), nil
 	})
 	notion := newFakeAdapter("notion", func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
 		return jsontext.Value(`{"applied":true}`), nil
@@ -716,7 +716,7 @@ func TestOverlapCapCoalescedPendingDrainsAfterActiveRun(t *testing.T) {
 	fixture.google.execute = func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
 		once.Do(func() { close(started) })
 		<-release
-		return jsontext.Value(`{"text":"source content"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"source content"}`), nil
 	}
 	routine, revision, _, _ := createGoogleNotionRoutine(t, fixture, fixture.custody, briefSteps(), "create-routine-overlap")
 	routine, err := fixture.store.EnableRoutine(context.Background(), "work", routine.RoutineID, revision.Revision, fixture.clock.Now().Add(time.Hour).UnixMilli(), fixture.clock.Now().UnixMilli())
@@ -828,7 +828,7 @@ func TestProviderOutageRoutineDoesNotBlockUnrelatedRoutine(t *testing.T) {
 			<-release
 			return nil, &connections.ActionError{Kind: "failed", Message: "provider outage"}
 		}
-		return jsontext.Value(`{"text":"source content"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"source content"}`), nil
 	}
 	independentWrite := make(chan struct{})
 	var writeOnce sync.Once
@@ -903,7 +903,7 @@ func TestRevokedGrantFailsClosedBeforeNotionWrite(t *testing.T) {
 			_, err := fixture.store.RevokeConnectionGrant(context.Background(), notionGrantID, fixture.clock.Now().UnixMilli())
 			revokeErr <- err
 		}
-		return jsontext.Value(`{"text":"source content"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"source content"}`), nil
 	}
 	routine, err = fixture.store.EnableRoutine(context.Background(), "work", routine.RoutineID, revision.Revision, fixture.clock.Now().Add(time.Hour).UnixMilli(), fixture.clock.Now().UnixMilli())
 	if err != nil {

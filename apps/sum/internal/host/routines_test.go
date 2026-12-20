@@ -15,6 +15,7 @@ import (
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/googletest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -56,12 +57,11 @@ func newRoutineProviderServer(t *testing.T) *routineProviderServer {
 	provider.google = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		provider.mu.Lock()
 		defer provider.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		if strings.HasPrefix(r.URL.Path, "/docs/v1/documents/") {
+		if googletest.ServeDocument(w, r) {
 			provider.googleReads++
-			_, _ = io.WriteString(w, `{"text":"scheduled source"}`)
 			return
 		}
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"error":"not found"}`)
 	}))
