@@ -218,7 +218,10 @@ People, dates, rich links, and images are not text runs and are left out.
 `max_output_bytes` bounds each step's output, including the read's JSON-encoded text and the formatted brief.
 The 65536-byte bound above, the host default, holds roughly 60,000 characters of plain document text; raise it up to 262144 for longer sources.
 A document whose text exceeds the bound fails the read step before anything is written to Notion, and a Docs response larger than 256 KiB is refused whatever the bound.
-A response for another document, with no tabs, or with a missing or malformed tab, body, paragraph, table, or table of contents anywhere in the tree also fails the read step, so the routine never writes an empty or partial brief.
+A response for another document, with no tabs, or with a missing or malformed tab, body, paragraph, table, or table of contents anywhere in the tree also fails the read step before anything is written to Notion.
+So does an element carrying two kinds that Google's Docs reference marks as mutually exclusive, such as a section break and a paragraph.
+Element kinds the reference does not list are ignored, so any text a future kind carries would be left out until the read learns it.
+A well-formed document with no text runs is a successful read with empty `text`, and the routine above then writes a brief holding only its `# Operations brief` heading.
 Live qualification against Google is still open: the endpoint, query, field mask, and response shape follow Google's published Docs API reference, not a recorded live response.
 
 Create, preview, enable, manually run, and inspect that exact immutable routine revision:

@@ -202,7 +202,7 @@ const googleTestTab = `{"documentTab":{"body":{"content":[{},{"paragraph":{"elem
 // Every container on the path to a text run must be present and well formed.
 // A malformed tab, body, element, table, or table of contents anywhere in the
 // tree fails the whole read, even beside valid text, so a routine never
-// writes an empty or partial brief.
+// writes a brief built from a response the read detected as malformed.
 func TestGoogleDocsReadRejectsMalformedTabStructure(t *testing.T) {
 	element := func(element string) string {
 		return `{"documentTab":{"body":{"content":[{"paragraph":{"elements":[{"textRun":{"content":"kept\n"}}]}},` + element + `]}}}`
@@ -256,4 +256,122 @@ func TestGoogleDocsReadRejectsMalformedTabStructure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Google's Document reference marks these members of StructuralElement and
+// ParagraphElement as mutually exclusive ("At most one of the fields will be
+// set in a response"). They are stated here from the reference, independently
+// of the implementation, with a minimal valid value for each, so a member the
+// walk forgets fails this test. Tab's union has one member, documentTab.
+// https://developers.google.com/workspace/docs/api/reference/rest/v1/documents#StructuralElement
+// https://developers.google.com/workspace/docs/api/reference/rest/v1/documents#ParagraphElement
+var (
+	referenceStructuralElementMembers = map[string]struct{ value, text string }{
+		"paragraph":       {`{"elements":[{"textRun":{"content":"p\n"}}]}`, "p\n"},
+		"sectionBreak":    {`{"sectionStyle":{"sectionType":"CONTINUOUS"}}`, ""},
+		"table":           {`{"tableRows":[{"tableCells":[{"content":[{"paragraph":{"elements":[{"textRun":{"content":"t\n"}}]}}]}]}]}`, "t\n"},
+		"tableOfContents": {`{"content":[{"paragraph":{"elements":[{"textRun":{"content":"c\n"}}]}}]}`, "c\n"},
+	}
+	referenceParagraphElementMembers = map[string]struct{ value, text string }{
+		"textRun":             {`{"content":"r"}`, "r"},
+		"autoText":            {`{}`, ""},
+		"pageBreak":           {`{}`, ""},
+		"columnBreak":         {`{}`, ""},
+		"footnoteReference":   {`{}`, ""},
+		"horizontalRule":      {`{}`, ""},
+		"equation":            {`{}`, ""},
+		"inlineObjectElement": {`{}`, ""},
+		"person":              {`{}`, ""},
+		"richLink":            {`{}`, ""},
+		"dateElement":         {`{}`, ""},
+		"dropdown":            {`{}`, ""},
+	}
+)
+
+// googleUnionPlacements put one structural element where Google returns it
+// masked (the root body) and where the request selects it whole (a child tab,
+// a table cell, and a table of contents), with the text the rest of the
+// document contributes before it.
+var googleUnionPlacements = []struct{ name, prefix, before, after string }{
+	{"root body", "", `[{"documentTab":{"body":{"content":[`, `]}}}]`},
+	{"child tab", "kept\n", `[` + googleTestTab[:len(googleTestTab)-1] + `,"childTabs":[{"tabProperties":{"tabId":"t.1"},"documentTab":{"body":{"content":[{"startIndex":0,"endIndex":1,"sectionBreak":{}},`, `]}}}]}]`},
+	{"table cell", "", `[{"documentTab":{"body":{"content":[{"table":{"tableRows":[{"tableCells":[{"content":[`, `]}]}]}}]}}}]`},
+	{"table of contents", "", `[{"documentTab":{"body":{"content":[{"tableOfContents":{"content":[`, `]}}]}}}]`},
+}
+
+func normalizeGoogleUnionCase(t *testing.T, tabs string) (string, *ActionError) {
+	t.Helper()
+	body := `{"documentId":"doc-1","title":"Union","tabs":` + tabs + `}`
+	if !jsontext.Value(body).IsValid() {
+		t.Fatalf("test body is not valid JSON: %s", body)
+	}
+	output, actionErr := normalizeGoogleDocument(jsontext.Value(body), "doc-1")
+	if actionErr != nil {
+		if output != nil {
+			t.Fatalf("failed read returned output %s", output)
+		}
+		return "", actionErr
+	}
+	var decoded googleDocsReadOutput
+	if err := json.Unmarshal(output, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	return decoded.Text, nil
+}
+
+// Each union member the reference lists is accepted alone with its text, and
+// rejected when null, not an object, or beside another member of the same
+// union, wherever the element sits. A member the reference does not list is
+// ignored, as the root field mask would drop it anyway, so the walk treats an
+// element the same at every depth. A tab without its only member,
+// documentTab, still fails, because skipping it would drop a whole tab.
+func TestGoogleDocsReadEnforcesReferenceUnionMembership(t *testing.T) {
+	wantMalformed := func(t *testing.T, tabs string) {
+		t.Helper()
+		text, actionErr := normalizeGoogleUnionCase(t, tabs)
+		if actionErr == nil || actionErr.Kind != "failed" || actionErr.Class != "" || !strings.Contains(actionErr.Message, "malformed") {
+			t.Errorf("read succeeded with text %q or failed wrongly %+v for tabs %s", text, actionErr, tabs)
+		}
+	}
+	wantText := func(t *testing.T, tabs, want string) {
+		t.Helper()
+		text, actionErr := normalizeGoogleUnionCase(t, tabs)
+		if actionErr != nil || text != want {
+			t.Errorf("text %q error %+v, want %q for tabs %s", text, actionErr, want, tabs)
+		}
+	}
+	paragraphOf := func(element string) string { return `{"paragraph":{"elements":[` + element + `]}}` }
+	for _, placement := range googleUnionPlacements {
+		place := func(element string) string { return placement.before + element + placement.after }
+		t.Run(placement.name, func(t *testing.T) {
+			for member, valid := range referenceStructuralElementMembers {
+				wantText(t, place(`{"startIndex":1,"endIndex":2,"`+member+`":`+valid.value+`}`), placement.prefix+valid.text)
+				wantMalformed(t, place(`{"`+member+`":null}`))
+				wantMalformed(t, place(`{"`+member+`":"`+member+`"}`))
+				for other, otherValid := range referenceStructuralElementMembers {
+					if other != member {
+						wantMalformed(t, place(`{"`+member+`":`+valid.value+`,"`+other+`":`+otherValid.value+`}`))
+					}
+				}
+			}
+			for member, valid := range referenceParagraphElementMembers {
+				wantText(t, place(paragraphOf(`{"startIndex":1,"endIndex":2,"`+member+`":`+valid.value+`}`)), placement.prefix+valid.text)
+				wantMalformed(t, place(paragraphOf(`{"`+member+`":null}`)))
+				wantMalformed(t, place(paragraphOf(`{"`+member+`":[]}`)))
+				for other, otherValid := range referenceParagraphElementMembers {
+					if other != member {
+						wantMalformed(t, place(paragraphOf(`{"`+member+`":`+valid.value+`,"`+other+`":`+otherValid.value+`}`)))
+					}
+				}
+			}
+			// Elements with no known member: the masked {} and an unknown member.
+			wantText(t, place(`{}`), placement.prefix)
+			wantText(t, place(`{"startIndex":1,"endIndex":2,"futureElement":{"content":"x\n"}}`), placement.prefix)
+			wantText(t, place(`{"futureElement":{},"paragraph":{"elements":[{"futureRun":{"content":"x"}},{"textRun":{"content":"p\n"},"futureRun":{}}]}}`), placement.prefix+"p\n")
+		})
+	}
+	t.Run("tab without documentTab", func(t *testing.T) {
+		wantMalformed(t, `[{"tabProperties":{"tabId":"t.0"},"futureTab":{"body":{"content":[]}}}]`)
+		wantMalformed(t, `[`+googleTestTab[:len(googleTestTab)-1]+`,"childTabs":[{"tabProperties":{"tabId":"t.1"}}]}]`)
+	})
 }

@@ -59,10 +59,35 @@ type googleDocsReadOutput struct {
 	Text       string `json:"text"`
 }
 
+// Google's Document reference lists these members of the StructuralElement
+// and ParagraphElement unions as mutually exclusive: "At most one of the
+// fields will be set in a response"
+// (https://developers.google.com/workspace/docs/api/reference/rest/v1/documents#StructuralElement,
+// #ParagraphElement). Tab's union has a single member, documentTab.
+//
+// A present member must be an object, and an element carrying two members is
+// malformed. An element with none of them contributes no text: that is the {}
+// the field mask leaves at the root for a section break or a non-text
+// paragraph element, and Google's "at most one" allows it. A member that is
+// not listed here, such as a kind Google adds later, is ignored the same way.
+// The root field mask drops unlisted members before the response is sent, so
+// rejecting them only where tables, tables of contents, and child tabs are
+// selected whole would make the outcome depend on where the element sits.
+// A tab without documentTab still fails, because skipping it would silently
+// drop a whole tab.
+var (
+	googleStructuralElementKinds = []string{"paragraph", "sectionBreak", "table", "tableOfContents"}
+	googleParagraphElementKinds  = []string{
+		"textRun", "autoText", "pageBreak", "columnBreak", "footnoteReference", "horizontalRule",
+		"equation", "inlineObjectElement", "person", "richLink", "dateElement", "dropdown",
+	}
+)
+
 // normalizeGoogleDocument turns a documents.get response into the typed
 // output. It fails closed when the response does not describe the requested
 // document, carries no tabs, or has a malformed container anywhere on the
-// path to a text run, rather than returning an empty or partial brief.
+// path to a text run, rather than returning text that silently omits part of
+// the document. A well-formed document without text runs yields empty text.
 // Secrets are redacted from the joined text as well as from each field,
 // because adjacent text runs can reassemble a secret no single run carried.
 func normalizeGoogleDocument(raw jsontext.Value, requestedID string, secrets ...string) (jsontext.Value, *ActionError) {
@@ -113,9 +138,12 @@ func googleDocsMalformed(err error) *ActionError {
 }
 
 // writeGoogleTabText validates one tab and appends its text, then its child
-// tabs' text. Every tab has a documentTab whose body has a content list: the
-// Docs reference says the body "always begins with a section break", so a
-// missing container is malformed, not empty. Child tabs are optional.
+// tabs' text. documentTab is the only member of the tab's union, and the
+// walk requires it: a tab without it is malformed or of a kind this read
+// cannot extract, and skipping it would drop the whole tab. Its body has a
+// content list: the Docs reference says the body "always begins with a
+// section break", so a missing container is malformed, not empty. Child tabs
+// are optional.
 func writeGoogleTabText(text *strings.Builder, value any, path string) error {
 	tab, err := googleDocsObject(value, path)
 	if err != nil {
@@ -152,9 +180,8 @@ func writeGoogleTabText(text *strings.Builder, value any, path string) error {
 }
 
 // writeGoogleElementsText validates a list of structural elements and appends
-// their text runs in order. An element with none of the requested kinds is the
-// empty object the field mask leaves for a section break, so it is valid and
-// contributes nothing. The reference allows at most one kind per element.
+// their text runs in order. A section break, or an element with no listed
+// kind, contributes nothing.
 func writeGoogleElementsText(text *strings.Builder, elements []any, path string) error {
 	for index, value := range elements {
 		elementPath := fmt.Sprintf("%s[%d]", path, index)
@@ -162,39 +189,23 @@ func writeGoogleElementsText(text *strings.Builder, elements []any, path string)
 		if err != nil {
 			return err
 		}
-		paragraph, hasParagraph, err := googleDocsMember(element, "paragraph", elementPath, false)
+		kind, member, err := googleDocsUnionMember(element, googleStructuralElementKinds, elementPath)
 		if err != nil {
 			return err
 		}
-		table, hasTable, err := googleDocsMember(element, "table", elementPath, false)
-		if err != nil {
-			return err
-		}
-		contents, hasContents, err := googleDocsMember(element, "tableOfContents", elementPath, false)
-		if err != nil {
-			return err
-		}
-		kinds := 0
-		for _, has := range []bool{hasParagraph, hasTable, hasContents} {
-			if has {
-				kinds++
-			}
-		}
-		if kinds > 1 {
-			return fmt.Errorf("%s has more than one structural kind", elementPath)
-		}
-		switch {
-		case hasParagraph:
-			err = writeGoogleParagraphText(text, paragraph, elementPath+".paragraph")
-		case hasTable:
-			err = writeGoogleTableText(text, table, elementPath+".table")
-		case hasContents:
+		memberPath := elementPath + "." + kind
+		switch kind {
+		case "paragraph":
+			err = writeGoogleParagraphText(text, member, memberPath)
+		case "table":
+			err = writeGoogleTableText(text, member, memberPath)
+		case "tableOfContents":
 			// The reference does not promise a table of contents has entries,
 			// so an absent content list is an empty one.
 			var entries []any
-			entries, _, err = googleDocsArray(contents, "content", elementPath+".tableOfContents")
+			entries, _, err = googleDocsArray(member, "content", memberPath)
 			if err == nil {
-				err = writeGoogleElementsText(text, entries, elementPath+".tableOfContents.content")
+				err = writeGoogleElementsText(text, entries, memberPath+".content")
 			}
 		}
 		if err != nil {
@@ -205,9 +216,9 @@ func writeGoogleElementsText(text *strings.Builder, elements []any, path string)
 }
 
 // writeGoogleParagraphText appends a paragraph's text runs. A paragraph is
-// "terminated with a newline character", so it always has elements; an
-// element without a text run is the empty object the mask leaves for a
-// person, date, rich link, or other non-text element.
+// "terminated with a newline character", so it always has elements. Only a
+// text run contributes text; a person, date, rich link, or other listed kind,
+// or the {} the mask leaves for one, contributes nothing.
 func writeGoogleParagraphText(text *strings.Builder, paragraph map[string]any, path string) error {
 	elements, _, err := googleDocsArray(paragraph, "elements", path)
 	if err != nil {
@@ -222,11 +233,11 @@ func writeGoogleParagraphText(text *strings.Builder, paragraph map[string]any, p
 		if err != nil {
 			return err
 		}
-		run, present, err := googleDocsMember(element, "textRun", elementPath, false)
+		kind, run, err := googleDocsUnionMember(element, googleParagraphElementKinds, elementPath)
 		if err != nil {
 			return err
 		}
-		if !present {
+		if kind != "textRun" {
 			continue
 		}
 		content, contentPresent := run["content"].(string)
@@ -316,6 +327,28 @@ func googleDocsMember(object map[string]any, key, path string, required bool) (m
 	}
 	member, err := googleDocsObject(value, path+"."+key)
 	return member, err == nil, err
+}
+
+// googleDocsUnionMember returns the one member of a union that the object
+// carries, or "" when it carries none. Every present member must be an
+// object, and more than one present member is malformed.
+func googleDocsUnionMember(object map[string]any, kinds []string, path string) (string, map[string]any, error) {
+	var found string
+	var member map[string]any
+	for _, kind := range kinds {
+		value, present, err := googleDocsMember(object, kind, path, false)
+		if err != nil {
+			return "", nil, err
+		}
+		if !present {
+			continue
+		}
+		if found != "" {
+			return "", nil, fmt.Errorf("%s carries both %s and %s", path, found, kind)
+		}
+		found, member = kind, value
+	}
+	return found, member, nil
 }
 
 // googleDocsArray reads an optional array member. A present member must be a
