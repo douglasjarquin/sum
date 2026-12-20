@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -39,6 +40,11 @@ func (m model) paletteActions() []paletteAction {
 			return m.openComposerEditor()
 		}},
 	)
+	if id := m.continuableAttempt(); id != 0 {
+		actions = append(actions, paletteAction{id: "attempt.continue", title: fmt.Sprintf("Continue uncertain attempt #%d", id), detail: "asks to confirm; may repeat external effects", run: func(m model) (model, tea.Cmd) {
+			return m.confirmContinuation()
+		}})
+	}
 	for _, project := range m.projects {
 		root := project.Root
 		name := project.Name

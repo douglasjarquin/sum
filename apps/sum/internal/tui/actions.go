@@ -620,6 +620,10 @@ func (m model) prepareCloseTask() (model, tea.Cmd) {
 		m.notice = "No task is focused"
 		return m, nil
 	}
+	if m.input.Value() != "" {
+		m.notice = "The composer holds a draft; send or clear it before preparing /task-close"
+		return m, nil
+	}
 	command := fmt.Sprintf("/task-close %d local-user ", task.ID)
 	m.input.SetValue(command)
 	m.bodyFocus = false

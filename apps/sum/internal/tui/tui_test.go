@@ -126,9 +126,9 @@ func TestIdleRetryStaysVisibleBesideBlockedActions(t *testing.T) {
 	if !strings.Contains(rendered, "unknown outcome") || !strings.Contains(rendered, "Continuing may repeat external effects") || strings.Count(rendered, "Ctrl+R retries the same request") != 1 {
 		t.Fatalf("uncertain view hid the retry: %q", rendered)
 	}
-	next, cmd := uncertain.Update(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
-	if cmd != nil || next.(model).pending.RequestID != id {
-		t.Fatal("Ctrl+E ran while a pending request blocked it")
+	next, cmd := uncertain.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+	if cmd != nil || next.(model).pending.RequestID != id || next.(model).continueConfirm != 0 {
+		t.Fatal("Ctrl+G offered continuation while a pending request blocked it")
 	}
 	decision := model{space: "work", width: 80, height: 24, pending: pending, decisions: []store.Decision{{ID: 1, Revision: 1, Name: "notes", Content: "Keep the review note"}}}
 	rendered = strings.Join(strings.Fields(decision.View().Content), " ")

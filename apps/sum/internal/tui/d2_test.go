@@ -963,8 +963,13 @@ func TestD2PrepareCloseCreatesOneParseableCommandRatherThanAppendingToDraft(t *t
 	m := model{input: newComposer(), board: d2Board(), selectedTaskID: 1}
 	m.input.SetValue("unfinished thread draft")
 	next, _ := m.prepareCloseTask()
+	if text := next.input.Value(); text != "unfinished thread draft" {
+		t.Fatalf("close preparation appended to or replaced the draft: %q", text)
+	}
+	m.input.SetValue("")
+	next, _ = m.prepareCloseTask()
 	text := next.input.Value()
-	if !strings.HasPrefix(text, "/task-close 1 local-user ") || strings.Contains(text, "unfinished thread draft") {
+	if text != "/task-close 1 local-user " {
 		t.Fatalf("close preparation is not a single parseable command: %q", text)
 	}
 	if req, ok := taskRequest("work", text+"evidence from inspection", "id"); !ok || req.Command != "close-task" || req.TaskID != 1 || req.Authority != "local-user" {

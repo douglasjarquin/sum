@@ -334,15 +334,19 @@ func (m model) renderSurface(width int) []string {
 func (m model) renderThread(width int) []string {
 	lines := []string{}
 	if m.help {
-		return append(lines,
+		for _, line := range []string{
 			"Keys: Enter submit · Ctrl+J or Alt+Enter newline · Ctrl+S submit · Ctrl+E editor · Ctrl+P or : palette",
+			"Attempts: Ctrl+G continue uncertain attempt (asks y to confirm) · Ctrl+X cancel pending attempt",
 			"Focus: Tab composer/body · Ctrl+O next surface · j/k or arrows select · PgUp/PgDn scroll · Esc detach",
 			"Tasks: h/l group · q queue · s start · p park · u resume · x cancel · a attach · c close draft · t reply · d answer",
 			"Results: Enter inspect · e export · Memory/Skills: Enter inspect/read · e external edit",
 			"Views: h/l select view · Enter evaluate · j/k row · [/] action · v invoke",
 			"Connections: p pause · u resume · y allow question · n decline · t targeted reply · [/] select question",
 			"Routines: Enter inspect · r run · p pause · u resume · Decisions: Ctrl+Y accept · Ctrl+N reject",
-		)
+		} {
+			lines = appendWrapped(lines, line, width)
+		}
+		return lines
 	}
 	lines = append(lines, m.renderLegacyProjections(width)...)
 	if decision := m.currentMemoryDecision(); decision != nil {
@@ -377,12 +381,14 @@ func (m model) renderThread(width int) []string {
 	}
 	if id := m.continuableAttempt(); id != 0 {
 		lines = append(lines, fmt.Sprintf("Attempt #%d outcome uncertain: unknown outcome", id))
-		if m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width {
-			lines = append(lines, "Continuing may repeat external effects.")
+		lines = append(lines, "Continuing may repeat external effects.")
+		switch {
+		case m.compactContinuation():
 			lines = append(lines, "Resize the terminal to continue explicitly.")
-		} else {
-			lines = append(lines, "Continuing may repeat external effects.")
-			lines = append(lines, "Ctrl+E continues; uncertainty is not canceled away")
+		case m.continueConfirm == id:
+			lines = appendWrapped(lines, fmt.Sprintf("Continue attempt #%d? y confirms · any other key keeps it uncertain", id), width)
+		default:
+			lines = appendWrapped(lines, "Ctrl+G continues after confirmation; uncertainty is not canceled away", width)
 		}
 	}
 	if len(m.messages) == 0 {

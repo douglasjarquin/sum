@@ -123,6 +123,7 @@ type model struct {
 	pending                 *protocol.Request
 	busy                    bool
 	busyCommand             string
+	continueConfirm         int64
 	notice                  string
 	width                   int
 	height                  int
@@ -651,6 +652,9 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	if key == "ctrl+c" {
 		return m, tea.Quit
 	}
+	if m.continueConfirm != 0 {
+		return m.answerContinuation(key)
+	}
 	if key == "esc" {
 		return m, tea.Quit
 	}
@@ -707,10 +711,9 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	case "ctrl+x":
 		return m.cancelActiveAttempt()
 	case "ctrl+e":
-		if id := m.continuableAttempt(); id != 0 {
-			return m.continueAttempt(id)
-		}
 		return m.openComposerEditor()
+	case "ctrl+g":
+		return m.confirmContinuation()
 	case "ctrl+y", "ctrl+n":
 		return m.answerSelectedMemoryDecision(key == "ctrl+y")
 	case "ctrl+s":
@@ -751,11 +754,58 @@ func (m model) cancelActiveAttempt() (model, tea.Cmd) {
 		return m, nil
 	}
 	req := protocol.Request{Command: "cancel-attempt", Space: m.space, RequestID: requestID, AttemptID: id}
-	return m.submitRequest(req, true)
+	return m.submitRequest(req, false)
 }
 
-func (m model) continueAttempt(id int64) (model, tea.Cmd) {
-	if m.busy || m.pending != nil || len(m.decisions) > 0 || m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width {
+// continuationRefusal explains why an uncertain attempt cannot be continued now, or returns "" when it can.
+func (m model) continuationRefusal() string {
+	switch {
+	case m.busy || m.pending != nil:
+		return "A host request is still unacknowledged; Ctrl+R retries it"
+	case len(m.decisions) > 0:
+		return "Answer the waiting Memory decision before continuing an attempt"
+	case m.compactContinuation():
+		return "Resize the terminal to continue explicitly"
+	}
+	return ""
+}
+
+func (m model) compactContinuation() bool {
+	return m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width
+}
+
+// confirmContinuation asks before continuing; continuing may repeat external effects, so one key never starts it.
+func (m model) confirmContinuation() (model, tea.Cmd) {
+	id := m.continuableAttempt()
+	if id == 0 {
+		m.notice = "No uncertain attempt is waiting for continuation"
+		return m, nil
+	}
+	if refusal := m.continuationRefusal(); refusal != "" {
+		m.notice = refusal
+		return m, nil
+	}
+	m.continueConfirm = id
+	m.surface = "Thread"
+	m.scroll = 0
+	m.notice = fmt.Sprintf("Continue attempt #%d? y confirms · any other key keeps it uncertain", id)
+	return m, nil
+}
+
+// answerContinuation consumes the key that answers the confirmation, so an unrelated key neither continues nor edits the draft.
+func (m model) answerContinuation(key string) (model, tea.Cmd) {
+	id := m.continueConfirm
+	m.continueConfirm = 0
+	if key != "y" {
+		m.notice = fmt.Sprintf("Continuation not requested; attempt #%d stays uncertain", id)
+		return m, nil
+	}
+	if m.continuableAttempt() != id {
+		m.notice = fmt.Sprintf("Attempt #%d is no longer awaiting continuation; nothing was requested", id)
+		return m, nil
+	}
+	if refusal := m.continuationRefusal(); refusal != "" {
+		m.notice = refusal
 		return m, nil
 	}
 	requestID, err := newRequestID()
@@ -764,7 +814,7 @@ func (m model) continueAttempt(id int64) (model, tea.Cmd) {
 		return m, nil
 	}
 	req := protocol.Request{Command: "continue-attempt", Space: m.space, RequestID: requestID, AttemptID: id}
-	return m.submitRequest(req, true)
+	return m.submitRequest(req, false)
 }
 
 func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, tea.Cmd) {
