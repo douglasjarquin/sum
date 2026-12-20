@@ -183,7 +183,8 @@ type recordedRequest struct {
 	attemptID int64
 }
 
-// requestRecorder runs the real model inside a real tea.Program and records each host request instead of sending it.
+// requestRecorder runs the real model inside a real tea.Program and records each submission that makes the model busy instead of sending it.
+// Commands that do not make the model busy, such as incidental reads, pass through to the program unrecorded.
 type requestRecorder struct {
 	model
 	requests []recordedRequest
@@ -307,7 +308,9 @@ func paletteProgramModel(t *testing.T, surface, draft string) model {
 }
 
 // TestHeldPaletteEnterNeverSubmitsTheComposer selects every palette action on every surface through the real program,
-// with the Enter that selects it held down, and requires that only the action itself acted: the composer is never submitted.
+// with the Enter that selects it held down, and requires that the composer is never submitted and nothing is continued:
+// the only busy submission is the one the action makes by itself, and the draft is what the action alone leaves.
+// Incidental reads the action or a later key triggers are allowed and not recorded.
 func TestHeldPaletteEnterNeverSubmitsTheComposer(t *testing.T) {
 	t.Setenv("VISUAL", "")
 	t.Setenv("EDITOR", "")
@@ -342,7 +345,7 @@ func TestHeldPaletteEnterNeverSubmitsTheComposer(t *testing.T) {
 						t.Fatalf("the palette stayed open; %q never ran", action.id)
 					}
 					if len(final.requests) != len(want) || (len(want) == 1 && final.requests[0] != want[0]) {
-						t.Fatalf("held Enter after %q sent %+v, want only the action's own %+v", action.id, final.requests, want)
+						t.Fatalf("held Enter after %q sent %+v, want only the action's own busy submission %+v", action.id, final.requests, want)
 					}
 					if final.input.Value() != expected.input.Value() {
 						t.Fatalf("held Enter after %q left draft %q, want %q", action.id, final.input.Value(), expected.input.Value())
@@ -390,10 +393,10 @@ func TestUnknownVerbsInReservedNamespacesAreRefusedAndKept(t *testing.T) {
 		{typed: "/attempt-cont 7", notice: continuationUsage},
 		{typed: "/attempt-cancel 7", notice: continuationUsage},
 		{typed: "/attempt-", notice: continuationUsage},
-		{typed: "/view-opne review", notice: "Unknown /view- command; /help lists the commands"},
-		{typed: "/skill-raed review", notice: "Unknown /skill- command; /help lists the commands"},
-		{typed: "/project-ad {}", notice: "Unknown /project- command; /help lists the commands"},
-		{typed: "/project-add", notice: "Unknown /project- command; /help lists the commands"},
+		{typed: "/view-opne review", notice: "Unknown /view- command; nothing was sent"},
+		{typed: "/skill-raed review", notice: "Unknown /skill- command; nothing was sent"},
+		{typed: "/project-ad {}", notice: "Unknown /project- command; nothing was sent"},
+		{typed: "/project-add", notice: "Unknown /project- command; nothing was sent"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.typed, func(t *testing.T) {

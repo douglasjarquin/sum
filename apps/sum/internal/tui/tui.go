@@ -1031,7 +1031,7 @@ func (m model) parseSlashCommand(text, requestID string) (protocol.Request, bool
 		// Hyphenated command namespaces are reserved: a mistyped verb is refused and kept, never sent as a message.
 		for _, namespace := range []string{"/view-", "/skill-", "/project-"} {
 			if strings.HasPrefix(parts[0], namespace) {
-				return protocol.Request{}, false, "Unknown " + namespace + " command; /help lists the commands"
+				return protocol.Request{}, false, "Unknown " + namespace + " command; nothing was sent"
 			}
 		}
 	}
