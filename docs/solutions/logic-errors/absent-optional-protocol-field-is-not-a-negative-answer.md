@@ -53,7 +53,8 @@ RouteInterpreter *RouteInterpreter `json:"route_interpreter,omitempty"`
 
 `apps/sum/internal/diagnostics/probes.go` then has three distinct outcomes:
 
-- No report means `unknown`, "the running host did not report its route resolver interpreter", with an action to restart the host on the current binary. Doctor makes no claim about its helper checkout.
+- No report means `unknown`, "the running host did not report its route resolver interpreter", with an action to restart the host on the current binary.
+  Doctor makes no claim about its helper checkout.
 - `HelperCheckout: false` means `unknown`, "the running host has no SUM_HELPER_CHECKOUT, so it runs no route resolver".
 - `HelperCheckout: true` means doctor qualifies `Path`, or reports `Error`.
 
