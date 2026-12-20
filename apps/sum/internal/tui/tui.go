@@ -17,6 +17,7 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -33,6 +34,9 @@ type response struct {
 	command     string
 }
 type pollTick struct{}
+
+// continuationShown arrives after the frame that asks continuation question ask was handed to the renderer.
+type continuationShown struct{ ask uint64 }
 type pollResponse struct {
 	updates *store.Updates
 	err     error
@@ -124,6 +128,8 @@ type model struct {
 	busy                    bool
 	busyCommand             string
 	continueConfirm         int64
+	continueAsk             uint64
+	continueShown           bool
 	notice                  string
 	width                   int
 	height                  int
@@ -599,7 +605,44 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.ensureComposer()
+	if m.continueConfirm != 0 {
+		return m.updateWhileAskingToContinue(msg)
+	}
+	return m.update(msg)
+}
+
+// updateWhileAskingToContinue keeps one invariant: the continuation question is answerable only while it and its warning are on screen,
+// and only a fresh y typed after the frame showing them continues. Anything else closes the question before it is handled normally.
+func (m model) updateWhileAskingToContinue(msg tea.Msg) (model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.KeyPressMsg:
+		if msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+		return m.answerContinuation(msg)
+	case continuationShown:
+		if msg.ask == m.continueAsk {
+			m.continueShown = true
+		}
+		return m.keepContinuationAnswerable(), nil
+	case pollTick, response:
+		next, cmd := m.update(msg)
+		return next.keepContinuationAnswerable(), cmd
+	case pollResponse:
+		if msg.err == nil {
+			next, cmd := m.update(msg)
+			return next.keepContinuationAnswerable(), cmd
+		}
+	}
+	m = m.closeContinuation(fmt.Sprintf("Continuation question interrupted; attempt #%d stays uncertain", m.continueConfirm))
+	return m.update(msg)
+}
+
+func (m model) update(msg tea.Msg) (model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case continuationShown:
+		// The question this frame showed was already answered or closed.
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -651,9 +694,6 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	key := msg.String()
 	if key == "ctrl+c" {
 		return m, tea.Quit
-	}
-	if m.continueConfirm != 0 {
-		return m.answerContinuation(key)
 	}
 	if key == "esc" {
 		return m, tea.Quit
@@ -774,7 +814,15 @@ func (m model) compactContinuation() bool {
 	return m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width
 }
 
+// continuationPrompt is the question an open continuation shows; the Thread body and notice row both carry it.
+func continuationPrompt(id int64) string {
+	return fmt.Sprintf("Continue attempt #%d? y confirms · any other key keeps it uncertain", id)
+}
+
+const continuationWarning = "Continuing may repeat external effects."
+
 // confirmContinuation asks before continuing; continuing may repeat external effects, so one key never starts it.
+// The question becomes answerable only when continuationShown reports the frame that shows it, so input typed ahead of that frame cannot confirm.
 func (m model) confirmContinuation() (model, tea.Cmd) {
 	id := m.continuableAttempt()
 	if id == 0 {
@@ -785,21 +833,58 @@ func (m model) confirmContinuation() (model, tea.Cmd) {
 		m.notice = refusal
 		return m, nil
 	}
+	m.continueAsk++
 	m.continueConfirm = id
+	m.continueShown = false
 	m.surface = "Thread"
 	m.scroll = 0
-	m.notice = fmt.Sprintf("Continue attempt #%d? y confirms · any other key keeps it uncertain", id)
-	return m, nil
+	m.notice = continuationPrompt(id)
+	if m = m.keepContinuationAnswerable(); m.continueConfirm == 0 {
+		return m, nil
+	}
+	ask := m.continueAsk
+	return m, func() tea.Msg { return continuationShown{ask: ask} }
+}
+
+// keepContinuationAnswerable closes an open question whose attempt, gates, or on-screen question and warning no longer hold.
+func (m model) keepContinuationAnswerable() model {
+	id := m.continueConfirm
+	if id == 0 {
+		return m
+	}
+	if m.continuableAttempt() != id {
+		return m.closeContinuation(fmt.Sprintf("Attempt #%d is no longer awaiting continuation; nothing was requested", id))
+	}
+	if refusal := m.continuationRefusal(); refusal != "" {
+		return m.closeContinuation(refusal)
+	}
+	rendered := strings.Join(strings.Fields(ansi.Strip(m.View().Content)), " ")
+	if !strings.Contains(rendered, continuationPrompt(id)) || !strings.Contains(rendered, continuationWarning) {
+		return m.closeContinuation(fmt.Sprintf("Continuation question for attempt #%d could not stay on screen; nothing was requested", id))
+	}
+	return m
+}
+
+func (m model) closeContinuation(notice string) model {
+	m.continueConfirm = 0
+	m.continueShown = false
+	m.notice = notice
+	return m
 }
 
 // answerContinuation consumes the key that answers the confirmation, so an unrelated key neither continues nor edits the draft.
-func (m model) answerContinuation(key string) (model, tea.Cmd) {
+func (m model) answerContinuation(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	id := m.continueConfirm
-	m.continueConfirm = 0
-	if key != "y" {
-		m.notice = fmt.Sprintf("Continuation not requested; attempt #%d stays uncertain", id)
-		return m, nil
+	shown := m.continueShown
+	switch {
+	case msg.String() != "y":
+		return m.closeContinuation(fmt.Sprintf("Continuation not requested; attempt #%d stays uncertain", id)), nil
+	case !shown:
+		return m.closeContinuation(fmt.Sprintf("Continuation canceled: y arrived before the question was shown; attempt #%d stays uncertain", id)), nil
+	case msg.IsRepeat:
+		return m.closeContinuation(fmt.Sprintf("Continuation canceled: a held key cannot confirm; attempt #%d stays uncertain", id)), nil
 	}
+	m = m.closeContinuation("")
 	if m.continuableAttempt() != id {
 		m.notice = fmt.Sprintf("Attempt #%d is no longer awaiting continuation; nothing was requested", id)
 		return m, nil

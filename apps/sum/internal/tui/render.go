@@ -278,7 +278,11 @@ func (m model) visibleBody(width, count int) []string {
 		return []string{}
 	}
 	lines := m.renderSurface(width)
-	if m.paletteOpen {
+	asking := m.continueConfirm != 0
+	if asking {
+		// An open continuation question owns the body so its question and warning stay at the visible end.
+		lines = m.renderThread(width)
+	} else if m.paletteOpen {
 		lines = m.renderPalette(width, count)
 	}
 	if m.offlineBannerNeeded() {
@@ -290,6 +294,9 @@ func (m model) visibleBody(width, count int) []string {
 		}
 	}
 	effectiveScroll := min(m.scroll, max(0, len(lines)-count))
+	if asking {
+		effectiveScroll = 0
+	}
 	end := len(lines) - effectiveScroll
 	if end < 0 {
 		end = 0
@@ -333,7 +340,7 @@ func (m model) renderSurface(width int) []string {
 
 func (m model) renderThread(width int) []string {
 	lines := []string{}
-	if m.help {
+	if m.help && m.continueConfirm == 0 {
 		for _, line := range []string{
 			"Keys: Enter submit · Ctrl+J or Alt+Enter newline · Ctrl+S submit · Ctrl+E editor · Ctrl+P or : palette",
 			"Attempts: Ctrl+G continue uncertain attempt (asks y to confirm) · Ctrl+X cancel pending attempt",
@@ -381,12 +388,12 @@ func (m model) renderThread(width int) []string {
 	}
 	if id := m.continuableAttempt(); id != 0 {
 		lines = append(lines, fmt.Sprintf("Attempt #%d outcome uncertain: unknown outcome", id))
-		lines = append(lines, "Continuing may repeat external effects.")
+		lines = append(lines, continuationWarning)
 		switch {
 		case m.compactContinuation():
 			lines = append(lines, "Resize the terminal to continue explicitly.")
 		case m.continueConfirm == id:
-			lines = appendWrapped(lines, fmt.Sprintf("Continue attempt #%d? y confirms · any other key keeps it uncertain", id), width)
+			lines = appendWrapped(lines, continuationPrompt(id), width)
 		default:
 			lines = appendWrapped(lines, "Ctrl+G continues after confirmation; uncertainty is not canceled away", width)
 		}

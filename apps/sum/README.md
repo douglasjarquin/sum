@@ -399,11 +399,16 @@ With body focus, `j`/Down and `k`/Up move the durable selection for the current 
 In the composer, Enter or `Ctrl+S` submits to the exact reply target shown in the header.
 `Ctrl+J` or Alt+Enter inserts a newline without submitting.
 Bracketed paste inserts multiline and Unicode text into the draft without submitting partial lines.
-`Ctrl+E` always writes the draft to an owner-only temporary file and opens `$VISUAL` or `$EDITOR` through Bubble Tea's `ExecProcess` handoff.
+`Ctrl+E` writes the draft to an owner-only temporary file and opens `$VISUAL` or `$EDITOR` through Bubble Tea's `ExecProcess` handoff from either focus; it never continues an attempt.
+While the palette is open `Ctrl+E` does nothing, and while a continuation question is open it declines that question like any other key except `y`.
 The editor command is parsed as command arguments without a shell, so flags and quoted binary paths are supported.
 A successful exit loads UTF-8 editor content back into the draft; a missing binary, nonzero exit, cancellation, unreadable result, or unchanged file preserves the prior draft and host connection.
 Continuing an unresolved uncertain Thread attempt starts a new attempt that can repeat external effects, so it is a separate confirmed action.
-`Ctrl+G`, or the palette's continue action, switches to Thread and asks `Continue attempt #N?`; only `y` sends the continuation request, and any other key declines it and leaves the attempt uncertain.
+`Ctrl+G`, or the palette's continue action, switches to Thread and asks `Continue attempt #N?` beside the repeat-effects warning; while the question is open the body shows Thread with both at its visible end, even when `/help` is on or the body was scrolled.
+Only a fresh `y` typed after the frame showing the question sends the continuation request.
+A `y` that arrives before that frame, a held-key repeat that the terminal reports as one, and any other key close the question without continuing and leave the attempt uncertain.
+Losing or regaining terminal focus, a paste, an editor or attach return, a resize, and a host disconnect also close the question before they are handled; the paste still goes to the draft.
+The question also closes when the attempt resolves, a decision or unacknowledged host request appears, or the question and warning can no longer be shown.
 Confirmation rechecks the attempt, so an attempt that resolved while the prompt was open is not continued.
 Continuation is refused while a decision or an unacknowledged host request is waiting, or when the terminal is too narrow to show the warning; uncertainty is never canceled away or hidden.
 `Ctrl+X` can cancel a pending or dispatching attempt only when no decision, unresolved uncertainty, or still-unacknowledged host request blocks that action.

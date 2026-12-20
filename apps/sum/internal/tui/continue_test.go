@@ -37,9 +37,11 @@ func TestApprovedContinuationRequiresExplicitControl(t *testing.T) {
 	}
 	next, cmd := m.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
 	m = next.(model)
-	if cmd != nil || m.pending != nil {
+	if m.pending != nil {
 		t.Fatal("the continuation key continued without confirmation")
 	}
+	onlyShowsQuestion(t, cmd)
+	m = deliver(t, m, cmd)
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	m = next.(model)
 	if cmd == nil || m.pending == nil || m.pending.Command != "continue-attempt" || m.pending.AttemptID != sent.Receipt.AttemptID {

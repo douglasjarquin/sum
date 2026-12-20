@@ -75,9 +75,11 @@ func TestContinuationIsAConfirmedActionThatKeepsTheDraft(t *testing.T) {
 
 	next, cmd := m.Update(ctrlKey('g'))
 	m = next.(model)
-	if cmd != nil || m.pending != nil {
+	if m.pending != nil {
 		t.Fatal("the continuation key acted without confirmation")
 	}
+	onlyShowsQuestion(t, cmd)
+	m = deliver(t, m, cmd)
 	rendered := flatView(m)
 	if m.surface != "Thread" || !strings.Contains(rendered, "Continue attempt #") || !strings.Contains(rendered, "y confirms") || !strings.Contains(rendered, "Continuing may repeat external effects") {
 		t.Fatalf("confirmation prompt not shown in Thread: surface=%s view=%q", m.surface, rendered)
@@ -92,16 +94,14 @@ func TestContinuationIsAConfirmedActionThatKeepsTheDraft(t *testing.T) {
 		t.Fatalf("declining hid the uncertainty or kept the prompt: %q", rendered)
 	}
 
-	next, _ = m.Update(ctrlKey('g'))
-	m = next.(model)
+	m = askToContinue(t, m)
 	next, cmd = m.Update(runeKey('h'))
 	m = next.(model)
 	if cmd != nil || m.pending != nil || m.input.Value() != "half-written reply" || strings.Contains(flatView(m), "y confirms") {
 		t.Fatalf("an unrelated key confirmed, typed into the draft, or left the prompt: draft=%q", m.input.Value())
 	}
 
-	next, _ = m.Update(ctrlKey('g'))
-	m = next.(model)
+	m = askToContinue(t, m)
 	next, cmd = m.Update(runeKey('y'))
 	m = next.(model)
 	if cmd == nil || m.pending == nil || m.pending.Command != "continue-attempt" || m.pending.AttemptID != id {
@@ -118,9 +118,7 @@ func TestContinuationIsAConfirmedActionThatKeepsTheDraft(t *testing.T) {
 }
 
 func TestContinuationConfirmationRechecksTheAttempt(t *testing.T) {
-	m := uncertainDraftModel(t, "draft")
-	next, _ := m.Update(ctrlKey('g'))
-	m = next.(model)
+	m := askToContinue(t, uncertainDraftModel(t, "draft"))
 	m.attempts = []store.Attempt{{ID: 7, MessageID: 1, State: "uncertain"}, {ID: 8, MessageID: 1, ParentAttemptID: 7, State: "completed"}}
 	next, cmd := m.Update(runeKey('y'))
 	m = next.(model)
@@ -163,9 +161,10 @@ func TestPaletteOffersConfirmedContinuationOnlyForAnUncertainAttempt(t *testing.
 		t.Fatal("palette does not offer continuation of the uncertain attempt")
 	}
 	next, cmd := found.run(m)
-	if cmd != nil || next.pending != nil || !strings.Contains(flatView(next), "y confirms") {
+	if next.pending != nil || !strings.Contains(flatView(next), "y confirms") {
 		t.Fatal("palette continuation skipped confirmation")
 	}
+	onlyShowsQuestion(t, cmd)
 	editor := false
 	for _, action := range m.paletteActions() {
 		editor = editor || action.id == "editor"
