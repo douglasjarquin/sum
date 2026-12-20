@@ -60,7 +60,10 @@
                             "content": "Status\n",
                             "textStyle": {
                               "link": {
-                                "headingId": "h.status"
+                                "heading": {
+                                  "id": "h.status",
+                                  "tabId": "t.0"
+                                }
                               }
                             }
                           }

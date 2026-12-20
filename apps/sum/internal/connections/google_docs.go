@@ -3,6 +3,7 @@ package connections
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
 	"net/url"
 	"strings"
 )
@@ -58,66 +59,47 @@ type googleDocsReadOutput struct {
 	Text       string `json:"text"`
 }
 
-type googleDocument struct {
-	DocumentID string      `json:"documentId"`
-	Title      string      `json:"title"`
-	RevisionID string      `json:"revisionId"`
-	Tabs       []googleTab `json:"tabs"`
-}
-
-type googleTab struct {
-	ChildTabs   []googleTab `json:"childTabs"`
-	DocumentTab *struct {
-		Body struct {
-			Content []googleStructuralElement `json:"content"`
-		} `json:"body"`
-	} `json:"documentTab"`
-}
-
-type googleStructuralElement struct {
-	Paragraph *struct {
-		Elements []struct {
-			TextRun *struct {
-				Content string `json:"content"`
-			} `json:"textRun"`
-		} `json:"elements"`
-	} `json:"paragraph"`
-	Table *struct {
-		TableRows []struct {
-			TableCells []struct {
-				Content []googleStructuralElement `json:"content"`
-			} `json:"tableCells"`
-		} `json:"tableRows"`
-	} `json:"table"`
-	TableOfContents *struct {
-		Content []googleStructuralElement `json:"content"`
-	} `json:"tableOfContents"`
-}
-
 // normalizeGoogleDocument turns a documents.get response into the typed
 // output. It fails closed when the response does not describe the requested
-// document or carries no tab content, rather than returning an empty brief.
+// document, carries no tabs, or has a malformed container anywhere on the
+// path to a text run, rather than returning an empty or partial brief.
 // Secrets are redacted from the joined text as well as from each field,
 // because adjacent text runs can reassemble a secret no single run carried.
 func normalizeGoogleDocument(raw jsontext.Value, requestedID string, secrets ...string) (jsontext.Value, *ActionError) {
-	var document googleDocument
-	if err := json.Unmarshal(raw, &document); err != nil {
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return nil, &ActionError{Kind: "failed", Message: "google docs response is not a document resource"}
 	}
-	if document.DocumentID == "" || document.DocumentID != requestedID {
+	document, ok := decoded.(map[string]any)
+	if !ok {
+		return nil, &ActionError{Kind: "failed", Message: "google docs response is not a document resource"}
+	}
+	documentID, idErr := googleDocsString(document, "documentId")
+	title, titleErr := googleDocsString(document, "title")
+	revisionID, revisionErr := googleDocsString(document, "revisionId")
+	if idErr != nil || titleErr != nil || revisionErr != nil {
+		return nil, &ActionError{Kind: "failed", Message: "google docs response is not a document resource"}
+	}
+	if documentID == "" || documentID != requestedID {
 		return nil, &ActionError{Kind: "failed", Message: "google docs response does not describe the requested document"}
 	}
-	if len(document.Tabs) == 0 {
+	tabs, present, err := googleDocsArray(document, "tabs", "document")
+	if err != nil {
+		return nil, googleDocsMalformed(err)
+	}
+	if !present || len(tabs) == 0 {
 		return nil, &ActionError{Kind: "failed", Message: "google docs response carries no tab content"}
 	}
 	var text strings.Builder
-	for _, tab := range document.Tabs {
-		writeGoogleTabText(&text, tab)
+	for index, tab := range tabs {
+		if err := writeGoogleTabText(&text, tab, fmt.Sprintf("tabs[%d]", index)); err != nil {
+			return nil, googleDocsMalformed(err)
+		}
 	}
 	output, err := json.Marshal(googleDocsReadOutput{
-		DocumentID: document.DocumentID,
-		Title:      redactString(document.Title, secrets...),
-		RevisionID: redactString(document.RevisionID, secrets...),
+		DocumentID: documentID,
+		Title:      redactString(title, secrets...),
+		RevisionID: redactString(revisionID, secrets...),
 		Text:       redactString(text.String(), secrets...),
 	})
 	if err != nil {
@@ -126,32 +108,230 @@ func normalizeGoogleDocument(raw jsontext.Value, requestedID string, secrets ...
 	return jsontext.Value(output), nil
 }
 
-func writeGoogleTabText(text *strings.Builder, tab googleTab) {
-	if tab.DocumentTab != nil {
-		writeGoogleElementsText(text, tab.DocumentTab.Body.Content)
-	}
-	for _, child := range tab.ChildTabs {
-		writeGoogleTabText(text, child)
-	}
+func googleDocsMalformed(err error) *ActionError {
+	return &ActionError{Kind: "failed", Message: "google docs response is malformed: " + err.Error()}
 }
 
-func writeGoogleElementsText(text *strings.Builder, elements []googleStructuralElement) {
-	for _, element := range elements {
-		switch {
-		case element.Paragraph != nil:
-			for _, item := range element.Paragraph.Elements {
-				if item.TextRun != nil {
-					text.WriteString(item.TextRun.Content)
-				}
-			}
-		case element.Table != nil:
-			for _, row := range element.Table.TableRows {
-				for _, cell := range row.TableCells {
-					writeGoogleElementsText(text, cell.Content)
-				}
-			}
-		case element.TableOfContents != nil:
-			writeGoogleElementsText(text, element.TableOfContents.Content)
+// writeGoogleTabText validates one tab and appends its text, then its child
+// tabs' text. Every tab has a documentTab whose body has a content list: the
+// Docs reference says the body "always begins with a section break", so a
+// missing container is malformed, not empty. Child tabs are optional.
+func writeGoogleTabText(text *strings.Builder, value any, path string) error {
+	tab, err := googleDocsObject(value, path)
+	if err != nil {
+		return err
+	}
+	documentTab, _, err := googleDocsMember(tab, "documentTab", path, true)
+	if err != nil {
+		return err
+	}
+	body, _, err := googleDocsMember(documentTab, "body", path+".documentTab", true)
+	if err != nil {
+		return err
+	}
+	content, _, err := googleDocsArray(body, "content", path+".documentTab.body")
+	if err != nil {
+		return err
+	}
+	if content == nil {
+		return fmt.Errorf("%s.documentTab.body.content is missing", path)
+	}
+	if err := writeGoogleElementsText(text, content, path+".documentTab.body.content"); err != nil {
+		return err
+	}
+	children, _, err := googleDocsArray(tab, "childTabs", path)
+	if err != nil {
+		return err
+	}
+	for index, child := range children {
+		if err := writeGoogleTabText(text, child, fmt.Sprintf("%s.childTabs[%d]", path, index)); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// writeGoogleElementsText validates a list of structural elements and appends
+// their text runs in order. An element with none of the requested kinds is the
+// empty object the field mask leaves for a section break, so it is valid and
+// contributes nothing. The reference allows at most one kind per element.
+func writeGoogleElementsText(text *strings.Builder, elements []any, path string) error {
+	for index, value := range elements {
+		elementPath := fmt.Sprintf("%s[%d]", path, index)
+		element, err := googleDocsObject(value, elementPath)
+		if err != nil {
+			return err
+		}
+		paragraph, hasParagraph, err := googleDocsMember(element, "paragraph", elementPath, false)
+		if err != nil {
+			return err
+		}
+		table, hasTable, err := googleDocsMember(element, "table", elementPath, false)
+		if err != nil {
+			return err
+		}
+		contents, hasContents, err := googleDocsMember(element, "tableOfContents", elementPath, false)
+		if err != nil {
+			return err
+		}
+		kinds := 0
+		for _, has := range []bool{hasParagraph, hasTable, hasContents} {
+			if has {
+				kinds++
+			}
+		}
+		if kinds > 1 {
+			return fmt.Errorf("%s has more than one structural kind", elementPath)
+		}
+		switch {
+		case hasParagraph:
+			err = writeGoogleParagraphText(text, paragraph, elementPath+".paragraph")
+		case hasTable:
+			err = writeGoogleTableText(text, table, elementPath+".table")
+		case hasContents:
+			// The reference does not promise a table of contents has entries,
+			// so an absent content list is an empty one.
+			var entries []any
+			entries, _, err = googleDocsArray(contents, "content", elementPath+".tableOfContents")
+			if err == nil {
+				err = writeGoogleElementsText(text, entries, elementPath+".tableOfContents.content")
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeGoogleParagraphText appends a paragraph's text runs. A paragraph is
+// "terminated with a newline character", so it always has elements; an
+// element without a text run is the empty object the mask leaves for a
+// person, date, rich link, or other non-text element.
+func writeGoogleParagraphText(text *strings.Builder, paragraph map[string]any, path string) error {
+	elements, _, err := googleDocsArray(paragraph, "elements", path)
+	if err != nil {
+		return err
+	}
+	if elements == nil {
+		return fmt.Errorf("%s.elements is missing", path)
+	}
+	for index, value := range elements {
+		elementPath := fmt.Sprintf("%s.elements[%d]", path, index)
+		element, err := googleDocsObject(value, elementPath)
+		if err != nil {
+			return err
+		}
+		run, present, err := googleDocsMember(element, "textRun", elementPath, false)
+		if err != nil {
+			return err
+		}
+		if !present {
+			continue
+		}
+		content, contentPresent := run["content"].(string)
+		if !contentPresent {
+			return fmt.Errorf("%s.textRun.content is missing or not a string", elementPath)
+		}
+		text.WriteString(content)
+	}
+	return nil
+}
+
+// writeGoogleTableText appends every cell's content in row order. Tables are
+// requested whole; a table has rows of cells, and each cell holds content.
+func writeGoogleTableText(text *strings.Builder, table map[string]any, path string) error {
+	rows, _, err := googleDocsArray(table, "tableRows", path)
+	if err != nil {
+		return err
+	}
+	if rows == nil {
+		return fmt.Errorf("%s.tableRows is missing", path)
+	}
+	for rowIndex, rowValue := range rows {
+		rowPath := fmt.Sprintf("%s.tableRows[%d]", path, rowIndex)
+		row, err := googleDocsObject(rowValue, rowPath)
+		if err != nil {
+			return err
+		}
+		cells, _, err := googleDocsArray(row, "tableCells", rowPath)
+		if err != nil {
+			return err
+		}
+		if cells == nil {
+			return fmt.Errorf("%s.tableCells is missing", rowPath)
+		}
+		for cellIndex, cellValue := range cells {
+			cellPath := fmt.Sprintf("%s.tableCells[%d]", rowPath, cellIndex)
+			cell, err := googleDocsObject(cellValue, cellPath)
+			if err != nil {
+				return err
+			}
+			content, _, err := googleDocsArray(cell, "content", cellPath)
+			if err != nil {
+				return err
+			}
+			if content == nil {
+				return fmt.Errorf("%s.content is missing", cellPath)
+			}
+			if err := writeGoogleElementsText(text, content, cellPath+".content"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// googleDocsString reads an optional string member; a member that is present
+// must be a string.
+func googleDocsString(object map[string]any, key string) (string, error) {
+	value, present := object[key]
+	if !present {
+		return "", nil
+	}
+	text, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("%s is not a string", key)
+	}
+	return text, nil
+}
+
+func googleDocsObject(value any, path string) (map[string]any, error) {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s is not an object", path)
+	}
+	return object, nil
+}
+
+// googleDocsMember reads an object member. A present member must be a
+// non-null object; an absent one is an error only when required.
+func googleDocsMember(object map[string]any, key, path string, required bool) (map[string]any, bool, error) {
+	value, present := object[key]
+	if !present {
+		if required {
+			return nil, false, fmt.Errorf("%s.%s is missing", path, key)
+		}
+		return nil, false, nil
+	}
+	member, err := googleDocsObject(value, path+"."+key)
+	return member, err == nil, err
+}
+
+// googleDocsArray reads an optional array member. A present member must be a
+// non-null array; an empty array is returned as a non-nil slice, so callers
+// can tell an empty list from an absent one.
+func googleDocsArray(object map[string]any, key, path string) ([]any, bool, error) {
+	value, present := object[key]
+	if !present {
+		return nil, false, nil
+	}
+	items, ok := value.([]any)
+	if !ok {
+		return nil, false, fmt.Errorf("%s.%s is not an array", path, key)
+	}
+	if items == nil {
+		items = []any{}
+	}
+	return items, true, nil
 }

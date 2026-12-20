@@ -27,6 +27,11 @@ func executeGoogleDocsRead(t *testing.T, client *http.Client, serverURL, input s
 	return adapter.Execute(t.Context(), ExecuteRequest{Connection: connection, ActionID: "google.docs.read", Payload: jsontext.Value(input), Credential: credential})
 }
 
+// wantGoogleDocsReadFields is the documents.get field mask google.docs.read
+// must send, written out here rather than taken from the implementation so
+// that dropping or renaming a selection fails this test.
+const wantGoogleDocsReadFields = "documentId,title,revisionId,tabs(childTabs,documentTab.body.content(paragraph.elements.textRun.content,table,tableOfContents))"
+
 func TestGoogleDocsReadNormalizesPublishedDocumentShape(t *testing.T) {
 	var mu sync.Mutex
 	var requests []*http.Request
@@ -57,7 +62,7 @@ func TestGoogleDocsReadNormalizesPublishedDocumentShape(t *testing.T) {
 	}
 	for _, request := range requests {
 		query := request.URL.Query()
-		if request.Method != http.MethodGet || request.URL.Path != googletest.DocumentPath || query.Get("includeTabsContent") != "true" || query.Get("suggestionsViewMode") != "PREVIEW_WITHOUT_SUGGESTIONS" || query.Get("fields") != googleDocsReadFields || len(query) != 3 {
+		if request.Method != http.MethodGet || request.URL.Path != googletest.DocumentPath || query.Get("includeTabsContent") != "true" || query.Get("suggestionsViewMode") != "PREVIEW_WITHOUT_SUGGESTIONS" || query.Get("fields") != wantGoogleDocsReadFields || len(query) != 3 {
 			t.Fatalf("docs read request %s %s", request.Method, request.URL.RequestURI())
 		}
 		if request.Header.Get("Authorization") != "Bearer access-token" {
@@ -78,7 +83,11 @@ func TestGoogleConnectionDefaultRootRoutesDocsToPublishedServiceEndpoint(t *test
 		mu.Unlock()
 		body := []byte(`{"files":[]}`)
 		if strings.HasPrefix(request.URL.Path, "/v1/documents/") {
-			body = googletest.Document()
+			projected, err := googletest.ProjectDocument(request.URL.Query().Get("fields"))
+			if err != nil {
+				return nil, err
+			}
+			body = projected
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(body)), Request: request}, nil
 	})}
@@ -133,6 +142,28 @@ func TestGoogleDocsReadNormalizationEdgeCases(t *testing.T) {
 			t.Fatalf("nested output %s", output)
 		}
 	})
+	for _, valid := range []struct {
+		name, body, want string
+	}{
+		{
+			"masked empty elements and absent revision",
+			`{"documentId":"doc-1","title":"Masked","tabs":[{"documentTab":{"body":{"content":[{},{"paragraph":{"elements":[{"textRun":{"content":"Owner: "}},{},{"textRun":{"content":"\n"}}]}}]}},"childTabs":[{"documentTab":{"body":{"content":[{},{"tableOfContents":{}}]}}}]}]}`,
+			`{"document_id":"doc-1","title":"Masked","revision_id":"","text":"Owner: \n"}`,
+		},
+		{
+			"valid empty content",
+			`{"documentId":"doc-1","title":"Empty","revisionId":"rev-1","tabs":[{"documentTab":{"body":{"content":[]}}},{"documentTab":{"body":{"content":[{}]}}}]}`,
+			`{"document_id":"doc-1","title":"Empty","revision_id":"rev-1","text":""}`,
+		},
+	} {
+		t.Run(valid.name, func(t *testing.T) {
+			server := serve(t, valid.body)
+			output, actionErr := executeGoogleDocsRead(t, server.Client(), server.URL, `{"document_id":"doc-1"}`, auth.Credential{AccessToken: "access-token"})
+			if actionErr != nil || string(output) != valid.want {
+				t.Fatalf("%s: output %s error %+v", valid.name, output, actionErr)
+			}
+		})
+	}
 	t.Run("text runs that reassemble a credential are redacted", func(t *testing.T) {
 		body := `{"documentId":"doc-1","title":"Leak","tabs":[{"documentTab":{"body":{"content":[{"paragraph":{"elements":[{"textRun":{"content":"token secret-acc"}},{"textRun":{"content":"ess-token end\n"}}]}}]}}}]}`
 		server := serve(t, body)
@@ -151,12 +182,77 @@ func TestGoogleDocsReadNormalizationEdgeCases(t *testing.T) {
 		{"different document", `{"documentId":"doc-2","title":"Other","tabs":[{"documentTab":{"body":{"content":[]}}}]}`, "does not describe the requested document"},
 		{"legacy body without tabs", `{"documentId":"doc-1","title":"Legacy","body":{"content":[{"paragraph":{"elements":[{"textRun":{"content":"x\n"}}]}}]}}`, "carries no tab content"},
 		{"not an object", `[]`, "is not a document resource"},
+		{"null tabs", `{"documentId":"doc-1","tabs":null}`, "malformed"},
+		{"tabs not an array", `{"documentId":"doc-1","tabs":{}}`, "malformed"},
+		{"title not a string", `{"documentId":"doc-1","title":7,"tabs":[` + googleTestTab + `]}`, "not a document resource"},
 	} {
 		t.Run(failure.name, func(t *testing.T) {
 			server := serve(t, failure.body)
 			output, actionErr := executeGoogleDocsRead(t, server.Client(), server.URL, `{"document_id":"doc-1"}`, auth.Credential{AccessToken: "access-token"})
 			if actionErr == nil || actionErr.Kind != "failed" || actionErr.Class != "" || !strings.Contains(actionErr.Message, failure.message) || output != nil {
 				t.Fatalf("%s: output %s error %+v", failure.name, output, actionErr)
+			}
+		})
+	}
+}
+
+// googleTestTab is a well-formed masked tab whose body holds one paragraph.
+const googleTestTab = `{"documentTab":{"body":{"content":[{},{"paragraph":{"elements":[{"textRun":{"content":"kept\n"}}]}}]}}}`
+
+// Every container on the path to a text run must be present and well formed.
+// A malformed tab, body, element, table, or table of contents anywhere in the
+// tree fails the whole read, even beside valid text, so a routine never
+// writes an empty or partial brief.
+func TestGoogleDocsReadRejectsMalformedTabStructure(t *testing.T) {
+	element := func(element string) string {
+		return `{"documentTab":{"body":{"content":[{"paragraph":{"elements":[{"textRun":{"content":"kept\n"}}]}},` + element + `]}}}`
+	}
+	paragraph := func(elements string) string { return element(`{"paragraph":{"elements":[` + elements + `]}}`) }
+	for _, malformed := range []struct{ name, tabs string }{
+		{"null root tab", `[null]`},
+		{"empty root tab", `[{}]`},
+		{"root tab not an object", `["tab"]`},
+		{"null document tab", `[{"documentTab":null}]`},
+		{"document tab without body", `[{"documentTab":{}}]`},
+		{"null body", `[{"documentTab":{"body":null}}]`},
+		{"body without content", `[{"documentTab":{"body":{}}}]`},
+		{"null content", `[{"documentTab":{"body":{"content":null}}}]`},
+		{"content not an array", `[{"documentTab":{"body":{"content":{}}}}]`},
+		{"malformed root tab after valid text", `[` + googleTestTab + `,{"documentTab":{}}]`},
+		{"null child tab beside valid text", `[` + googleTestTab[:len(googleTestTab)-1] + `,"childTabs":[null]}]`},
+		{"empty child tab beside valid text", `[` + googleTestTab[:len(googleTestTab)-1] + `,"childTabs":[{}]}]`},
+		{"null child tabs", `[` + googleTestTab[:len(googleTestTab)-1] + `,"childTabs":null}]`},
+		{"grandchild without body", `[` + googleTestTab[:len(googleTestTab)-1] + `,"childTabs":[` + googleTestTab[:len(googleTestTab)-1] + `,"childTabs":[{"documentTab":{}}]}]}]`},
+		{"null structural element", `[` + element(`null`) + `]`},
+		{"null paragraph", `[` + element(`{"paragraph":null}`) + `]`},
+		{"paragraph without elements", `[` + element(`{"paragraph":{}}`) + `]`},
+		{"null paragraph element", `[` + paragraph(`null`) + `]`},
+		{"null text run", `[` + paragraph(`{"textRun":null}`) + `]`},
+		{"text run without content", `[` + paragraph(`{"textRun":{}}`) + `]`},
+		{"two structural kinds", `[` + element(`{"paragraph":{"elements":[]},"table":{"tableRows":[]}}`) + `]`},
+		{"null table", `[` + element(`{"table":null}`) + `]`},
+		{"table without rows", `[` + element(`{"table":{}}`) + `]`},
+		{"null table row", `[` + element(`{"table":{"tableRows":[null]}}`) + `]`},
+		{"row without cells", `[` + element(`{"table":{"tableRows":[{}]}}`) + `]`},
+		{"null table cell", `[` + element(`{"table":{"tableRows":[{"tableCells":[null]}]}}`) + `]`},
+		{"cell without content", `[` + element(`{"table":{"tableRows":[{"tableCells":[{}]}]}}`) + `]`},
+		{"malformed nested table cell", `[` + element(`{"table":{"tableRows":[{"tableCells":[{"content":[{"table":{"tableRows":[{"tableCells":[{"content":[null]}]}]}}]}]}]}}`) + `]`},
+		{"null table of contents", `[` + element(`{"tableOfContents":null}`) + `]`},
+		{"malformed table of contents entry", `[` + element(`{"tableOfContents":{"content":[{"paragraph":{}}]}}`) + `]`},
+	} {
+		t.Run(malformed.name, func(t *testing.T) {
+			body := `{"documentId":"doc-1","title":"Malformed","tabs":` + malformed.tabs + `}`
+			if !jsontext.Value(body).IsValid() {
+				t.Fatalf("test body is not valid JSON: %s", body)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+			output, actionErr := executeGoogleDocsRead(t, server.Client(), server.URL, `{"document_id":"doc-1"}`, auth.Credential{AccessToken: "access-token"})
+			if actionErr == nil || actionErr.Kind != "failed" || actionErr.Class != "" || !strings.Contains(actionErr.Message, "malformed") || output != nil {
+				t.Fatalf("%s: output %s error %+v", malformed.name, output, actionErr)
 			}
 		})
 	}
