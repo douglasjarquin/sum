@@ -755,7 +755,7 @@ func (m model) cancelActiveAttempt() (model, tea.Cmd) {
 }
 
 // continuationUsage is the refusal for a malformed /attempt-continue.
-const continuationUsage = "Usage: /attempt-continue ATTEMPT_ID continues that uncertain attempt; it may repeat external effects"
+const continuationUsage = "Usage: /attempt-continue ATTEMPT_ID (continuing may repeat external effects)"
 
 // continuationRequest parses /attempt-continue ID. Continuing starts a new attempt that may repeat external effects,
 // so it runs only when a submitted composer command names the attempt that is awaiting continuation at submit time.
@@ -774,6 +774,7 @@ func (m model) continuationRequest(parts []string, requestID string) (protocol.R
 }
 
 // continuationRefusal explains why attempt id cannot be continued now, or returns "" when it can.
+// Each refusal fits the 80-column notice row so the attempt numbers stay visible.
 // submitComposer has already refused while a host request is unacknowledged.
 func (m model) continuationRefusal(id int64) string {
 	current := m.continuableAttempt()
@@ -781,7 +782,7 @@ func (m model) continuationRefusal(id int64) string {
 	case current == 0:
 		return fmt.Sprintf("No uncertain attempt is awaiting continuation; attempt #%d was not continued", id)
 	case id != current:
-		return fmt.Sprintf("Attempt #%d is not the uncertain attempt awaiting continuation; that is attempt #%d", id, current)
+		return fmt.Sprintf("Attempt #%d is not awaiting continuation; attempt #%d is", id, current)
 	case len(m.decisions) > 0:
 		return "Answer the waiting Memory decision before continuing an attempt"
 	case m.compactContinuation():

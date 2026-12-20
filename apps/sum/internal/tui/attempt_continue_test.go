@@ -32,7 +32,7 @@ func TestAttemptContinueRefusalsKeepTheTypedCommand(t *testing.T) {
 		{name: "not a number", typed: "/attempt-continue seven", notice: "Usage: /attempt-continue ATTEMPT_ID"},
 		{name: "zero", typed: "/attempt-continue 0", notice: "Usage: /attempt-continue ATTEMPT_ID"},
 		{name: "two numbers", typed: "/attempt-continue 7 8", notice: "Usage: /attempt-continue ATTEMPT_ID"},
-		{name: "another attempt", typed: "/attempt-continue 8", notice: "Attempt #8 is not the uncertain attempt awaiting continuation; that is attempt #7"},
+		{name: "another attempt", typed: "/attempt-continue 8", notice: "Attempt #8 is not awaiting continuation; attempt #7 is"},
 		{name: "no uncertain attempt", typed: "/attempt-continue 7", notice: "No uncertain attempt is awaiting continuation; attempt #7 was not continued",
 			setup: func(m *model) { m.attempts = []store.Attempt{{ID: 7, MessageID: 1, State: "completed"}} }},
 		{name: "already continued", typed: "/attempt-continue 7", notice: "No uncertain attempt is awaiting continuation; attempt #7 was not continued",
@@ -67,6 +67,9 @@ func TestAttemptContinueRefusalsKeepTheTypedCommand(t *testing.T) {
 			if !strings.Contains(m.notice, tc.notice) {
 				t.Fatalf("notice=%q want %q", m.notice, tc.notice)
 			}
+			if row := m.fitNoticeRow(); row != m.notice {
+				t.Fatalf("the 80-column notice row clipped the refusal: %q", row)
+			}
 		})
 	}
 }
@@ -81,7 +84,7 @@ func TestAttemptContinueNamesTheAttemptCurrentAtSubmit(t *testing.T) {
 	m = next.(model)
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(model)
-	if cmd != nil || m.pending != nil || m.input.Value() != "/attempt-continue 7" || !strings.Contains(m.notice, "that is attempt #9") {
+	if cmd != nil || m.pending != nil || m.input.Value() != "/attempt-continue 7" || !strings.Contains(m.notice, "attempt #9 is") {
 		t.Fatalf("stale command acted or lost its text: pending=%+v draft=%q notice=%q", m.pending, m.input.Value(), m.notice)
 	}
 
@@ -282,7 +285,7 @@ func TestTypedAheadCommandContinuesOnlyTheAttemptItNames(t *testing.T) {
 		t.Fatalf("typed-ahead command: requests=%+v draft=%q notice=%q", final.requests, final.input.Value(), final.notice)
 	}
 	final = runInput(t, uncertainDraftModel(t, ""), "/attempt-continue 8\r\r"+ctrlC)
-	if len(final.requests) != 0 || final.input.Value() != "/attempt-continue 8" || !strings.Contains(final.notice, "that is attempt #7") {
+	if len(final.requests) != 0 || final.input.Value() != "/attempt-continue 8" || !strings.Contains(final.notice, "attempt #7 is") {
 		t.Fatalf("typed-ahead wrong attempt: requests=%+v draft=%q notice=%q", final.requests, final.input.Value(), final.notice)
 	}
 	// A pasted command with a trailing newline is inserted, never submitted.
