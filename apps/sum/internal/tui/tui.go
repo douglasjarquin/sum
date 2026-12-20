@@ -688,12 +688,13 @@ func (m model) update(msg tea.Msg) (model, tea.Cmd) {
 }
 
 func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
-	if m.paletteOpen {
-		return m.handlePaletteKey(msg)
-	}
 	key := msg.String()
+	// Ctrl+C always detaches the client, including while the palette is open.
 	if key == "ctrl+c" {
 		return m, tea.Quit
+	}
+	if m.paletteOpen {
+		return m.handlePaletteKey(msg)
 	}
 	if key == "esc" {
 		return m, tea.Quit
