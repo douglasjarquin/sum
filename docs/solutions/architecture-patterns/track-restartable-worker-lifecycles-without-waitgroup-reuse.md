@@ -99,7 +99,9 @@ It now waits for a count above a snapshot taken just before each call.
 `TestCloseBeforeServeStartsNoRoutineScheduler` guards the product ordering, and failed every run with the closed-database diagnostic when the `closing` check was removed.
 
 - Register every background loop or worker counted by a shutdown wait under the same lock and `closing` check that `Close` flips, never from an unordered lazy start.
-- `ConfigureBackend` still adds to `h.worker` without that check, and is safe only because callers configure the backend before serving and before installing the signal handler.
+- `ConfigureBackend` still assigns `h.workerCancel` and calls `h.worker.Add(1)` without `h.mu` or the `closing` check, so it is safe only when configuration returns before anything can call `Close`.
+  Production meets that by configuring before `Serve` and before installing the signal handler, and the other tests that call it also configure before `Serve`.
+  `TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools` configures after `startTestHost` has launched `Serve`, and stays safe only because nothing connects to the socket before configuration returns and its deferred `Close` runs afterward.
 - In tests that wait for a side effect, compare against a count captured just before the triggering call, not against an absolute threshold that earlier setup may already satisfy.
 
 ## Related Issues
