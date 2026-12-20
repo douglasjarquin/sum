@@ -72,6 +72,7 @@ type Options struct {
 	NodePath       string
 	SidecarDir     string
 	HelperCheckout string
+	RemainderBin   string
 	Now            func() time.Time
 	RunCommand     CommandRunner
 }
@@ -116,6 +117,9 @@ func Run(ctx context.Context, options Options) (Report, error) {
 	if options.HelperCheckout == "" {
 		options.HelperCheckout = os.Getenv("SUM_HELPER_CHECKOUT")
 	}
+	if options.RemainderBin == "" {
+		options.RemainderBin = strings.TrimSpace(os.Getenv("SUM_REMAINDER_BIN"))
+	}
 	socket := filepath.Join(options.RuntimeDir, "host.sock")
 	probe := probeHost(ctx, socket)
 	storeInfo, storeErr := store.Inspect(ctx, filepath.Join(options.RuntimeDir, "state.sqlite"))
@@ -141,6 +145,7 @@ func Run(ctx context.Context, options Options) (Report, error) {
 		checkEngine(ctx, options),
 		checkConnections(options.RuntimeDir, storeInfo, storeErr),
 		checkRemainder(ctx, options),
+		checkRemainderSelection(options),
 	}
 	for index := range report.Checks {
 		redactCheck(&report.Checks[index])

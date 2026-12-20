@@ -21,14 +21,14 @@ func definition(executable string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	environment := []string{state, os.Getenv("SUM_HELPER_CHECKOUT"), "", os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"), os.Getenv("SUM_JUDGMENT_GRANTS"), os.Getenv("SUM_ACCOUNT_EVIDENCE")}
+	environment := []string{state, os.Getenv("SUM_HELPER_CHECKOUT"), "", os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"), os.Getenv("SUM_JUDGMENT_GRANTS"), os.Getenv("SUM_ACCOUNT_EVIDENCE"), os.Getenv("SUM_REMAINDER_BIN")}
 	if err = validateServiceEnvironment(environment...); err != nil {
 		return nil, err
 	}
 	if environment[2], err = routeInterpreter(environment[1]); err != nil {
 		return nil, err
 	}
-	return []byte(linuxUnit(executable, environment[0], environment[1], environment[2], environment[3], environment[4], environment[5], environment[6])), nil
+	return []byte(linuxUnit(executable, environment[0], environment[1], environment[2], environment[3], environment[4], environment[5], environment[6], environment[7])), nil
 }
 func unitPath() (string, error) {
 	dir, err := os.UserConfigDir()

@@ -105,6 +105,12 @@ func (h *Host) SetJudgmentGrants(path string) {
 	h.judgmentGrants = path
 }
 
+// SetRemainder configures the Remainder executable that host selection asks
+// sum-route to run for bounded live usage evidence. Empty disables collection.
+func (h *Host) SetRemainder(executable string) {
+	h.remainderBin = strings.TrimSpace(executable)
+}
+
 func splitHooks(value string) []string {
 	if value == "" {
 		return nil

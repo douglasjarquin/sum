@@ -100,7 +100,7 @@ func (d DiscoverInvoker) Invoke(ctx context.Context, checkout, target string, ti
 	cmd := exec.CommandContext(runCtx, python, args...)
 	configureHelperProcess(cmd)
 	cmd.WaitDelay = 200 * time.Millisecond
-	cmd.Env = helperEnv()
+	cmd.Env = helperEnv(helperArgs)
 	stdout := &limitedBuffer{limit: maxOutputBytes}
 	stderr := &limitedBuffer{limit: maxOutputBytes}
 	cmd.Stdout = stdout
@@ -160,12 +160,25 @@ func (b *limitedBuffer) Bytes() []byte { return b.buf.Bytes() }
 
 func (b *limitedBuffer) String() string { return b.buf.String() }
 
-func helperEnv() []string {
+// helperEnv keeps the resolver environment minimal. An explicit live
+// Remainder request also carries HOME and XDG_DATA_HOME so Remainder can
+// resolve the ambient default credential context itself; credential values
+// and provider selectors are never forwarded.
+func helperEnv(args []string) []string {
 	path := os.Getenv("PATH")
 	if path == "" {
 		path = "/usr/bin:/bin"
 	}
-	return []string{"PATH=" + path}
+	env := []string{"PATH=" + path}
+	if flagValue(args, "--remainder-live") == "" {
+		return env
+	}
+	for _, key := range []string{"HOME", "XDG_DATA_HOME"} {
+		if value := os.Getenv(key); value != "" {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
 }
 
 func admissionCommand(args []string) bool {

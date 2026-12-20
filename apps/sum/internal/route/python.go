@@ -56,7 +56,7 @@ func QualifyPython(ctx context.Context, python string) (Interpreter, error) {
 	cmd := exec.CommandContext(probeCtx, python, "-I", "-c", "import sys; print(sys.executable); print('%d.%d.%d' % sys.version_info[:3])")
 	configureHelperProcess(cmd)
 	cmd.WaitDelay = 200 * time.Millisecond
-	cmd.Env = helperEnv()
+	cmd.Env = helperEnv(nil)
 	stdout := &limitedBuffer{limit: 4096}
 	stderr := &limitedBuffer{limit: 4096}
 	cmd.Stdout = stdout

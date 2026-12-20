@@ -126,6 +126,11 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 		}
 		args = append(args, "--remainder-file", file)
 	}
+	live, timeout, err := h.remainderLive()
+	if err != nil {
+		return store.WorkTask{}, err
+	}
+	args = append(args, live...)
 	templates, err := installedTemplatesDir()
 	if err != nil {
 		return store.WorkTask{}, err
@@ -148,7 +153,7 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 			args = append(args, "--facts", facts)
 		}
 	}
-	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, cwd, 5*time.Second, args)
+	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, cwd, timeout, args)
 	if err != nil {
 		return store.WorkTask{}, err
 	}
@@ -225,6 +230,39 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 		return store.WorkTask{}, err
 	}
 	return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+}
+
+// remainderProviders are the providers sum-route can collect live. The helper
+// collects only frozen pre-quota-approved launch contexts whose harness
+// matches, so naming every supported provider never collects for a harness
+// that is not an eligible candidate.
+var remainderProviders = []string{"codex", "grok", "devin"}
+
+const (
+	selectTimeout = 5 * time.Second
+	// liveSelectTimeout is the resolver's documented live default: approved
+	// contexts are collected sequentially and each Remainder child has its
+	// own ten-second deadline inside this budget.
+	liveSelectTimeout = 60 * time.Second
+)
+
+// remainderLive returns the select arguments and budget for host-configured
+// live usage evidence. An unset executable collects nothing, so usage stays
+// unknown; a relative path is a configuration error and is never resolved
+// through PATH. A missing or failing executable is left to the helper, which
+// records missing evidence rather than exhaustion.
+func (h *Host) remainderLive() ([]string, time.Duration, error) {
+	if h.remainderBin == "" {
+		return nil, selectTimeout, nil
+	}
+	if !filepath.IsAbs(h.remainderBin) {
+		return nil, 0, errors.New("SUM_REMAINDER_BIN must be an absolute path to the Remainder executable")
+	}
+	args := make([]string, 0, 2*len(remainderProviders)+2)
+	for _, provider := range remainderProviders {
+		args = append(args, "--remainder-live", provider)
+	}
+	return append(args, "--remainder-bin", h.remainderBin), liveSelectTimeout, nil
 }
 
 func (h *Host) admitWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
@@ -1701,7 +1739,12 @@ func (h *Host) bindFixedArgv(ctx context.Context, req *protocol.Request, selecti
 				selectArgs = append(selectArgs, "--require", capability)
 			}
 		}
-		envelope, invokeErr := h.routesOf().Invoke(ctx, h.helperCheckout, req.Cwd, 5*time.Second, selectArgs)
+		live, timeout, liveErr := h.remainderLive()
+		if liveErr != nil {
+			return liveErr
+		}
+		selectArgs = append(selectArgs, live...)
+		envelope, invokeErr := h.routesOf().Invoke(ctx, h.helperCheckout, req.Cwd, timeout, selectArgs)
 		if invokeErr != nil || envelope.State != "completed" || !decisionDigestMatches(envelope.Output, stored.Digest, stored.Executable) || !currentLaunchFactsMatch(envelope.Output, selection) {
 			return errors.New("launch refused: argv does not match the verified launch")
 		}
