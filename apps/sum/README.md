@@ -260,7 +260,7 @@ When those prerequisites are intentionally configured, `sum tui --space work` ex
 
 Do not invent those paths or the harness name.
 Use the approved policy, template, checkout, coordination directory, and account evidence for the local installation.
-Selection records usage evidence only when the host has a Remainder executable configured; see [Usage evidence for automatic selection](#usage-evidence-for-automatic-selection).
+Selection records usage evidence only when the host collects it live through a configured Remainder executable or an operator supplies captured evidence with `/task-select ... remainder FILE`; see [Usage evidence for automatic selection](#usage-evidence-for-automatic-selection).
 A worker or operator can submit immutable evidence with the standalone CLI once the real task and worker-intent IDs are known:
 
 ```sh
@@ -355,16 +355,21 @@ Without linger, log in again and start the user manager before using `sum host s
 
 Worker selection consumes usage (Remainder) evidence only through the qualified `sum-route` helper, and the host collects it only when the operator opts in.
 Set `SUM_REMAINDER_BIN` to the absolute path of an installed Remainder executable that supports the JSON-v2 contract before `sum host run` or `sum host setup`.
-With it set, every host selection asks the helper for bounded one-shot live collection: CLI and TUI `select-worker`, Thread `delegate_task` delegation, routine synthesis admission, and the fixed-helper pre-launch recheck.
+With it set, every host selection asks the helper for bounded one-shot live collection: the TUI `/task-select` command (the protocol's `select-worker` request; the `sum` CLI has no select subcommand), Thread `delegate_task` delegation, routine synthesis admission, and the fixed-helper pre-launch recheck.
 The helper collects only for approved launch contexts whose harness is a candidate for that selection (Codex, Grok, or Devin), as described in [template routing](../../docs/routing.md#allowance-evidence-and-capacity-facts).
-Each Remainder child has a ten-second deadline, and the whole selection has the resolver's 60-second live budget instead of the usual five seconds.
+Contexts are collected one after another, and each Remainder child has a ten-second deadline.
+A host selection has one 40-second deadline covering its preparation, the helper, and saving the outcome; it is derived from the 45 seconds that a protocol client such as the TUI waits for the answer.
+The helper gets what remains of that deadline after 3 seconds are kept back to save the outcome, so a live selection gives it at most 37 seconds instead of the usual five.
+The routing contract allows a helper deadline shorter than the sum of the per-context deadlines, and when it is reached the whole selection ends as `timed-out` with no worker chosen, not as missing evidence for some contexts.
+That budget fits at most three contexts that each reach the ten-second meter deadline; more slow contexts, or a slow preparation, end the selection as `timed-out`, so retry once the meter recovers or unset `SUM_REMAINDER_BIN`.
+A selection that misses the host deadline after the helper answers saves nothing and returns a `selection_timed_out` error, so the task never shows a decision that the client was told had failed.
 Remainder may refresh its own cache and query the provider's usage meter under its own contract; selection never invokes a model.
 The host forwards only `PATH`, `HOME`, and `XDG_DATA_HOME` to that helper so Remainder can resolve the default credential context itself; Sum never reads or forwards credential values.
 A template whose launch wrapper binds its own credential context is collected with that bound context instead.
 Account-bound grants still need fresh, verified, same-context live evidence, which only this live collection can supply.
-Without `SUM_REMAINDER_BIN`, selection collects nothing and the task and Usage surfaces show `unknown (no remainder evidence)`.
+Without `SUM_REMAINDER_BIN`, selection collects nothing live; with no operator-supplied evidence either, the task and Usage surfaces show `unknown (no remainder evidence)`.
 A relative path refuses selection instead of searching `PATH`.
-A missing, failing, slow, or malformed Remainder is missing evidence: the usage shows unknown, never zero or unlimited, and the policy's `unknown_quota` rule decides eligibility.
+A missing, failing, or malformed Remainder, or one that reaches its ten-second deadline, is missing evidence: the usage shows unknown, never zero or unlimited, and the policy's `unknown_quota` rule decides eligibility.
 Operator-captured evidence passed with `/task-select ... remainder FILE` is still accepted and merged with live evidence, but captured files cannot satisfy account-bound grants.
 `sum doctor` reports this setting in its `remainder_selection` row and runs its cache-only JSON-v2 probe against the configured executable.
 Like `SUM_HELPER_CHECKOUT`, doctor reads the setting from its own environment, so run it with the same environment used for `sum host run` or `sum host setup`.
@@ -501,7 +506,7 @@ A custom choice alone defaults to an allow operation outside view-started replie
 A bare `decline` uses the declared `decline` choice or the sole-allow synthetic refusal; otherwise use `decline CHOICE`.
 Routines keys are Enter inspect, `r` run, `p` pause, and `u` resume.
 Usage has no mutation keys and labels remainder evidence as active, exhausted, or unknown; unknown capacity is never rendered as zero or unlimited.
-Evidence appears there only when the host collects it; see [Usage evidence for automatic selection](#usage-evidence-for-automatic-selection).
+Evidence appears there only when the host collects it live or an operator supplied it; see [Usage evidence for automatic selection](#usage-evidence-for-automatic-selection).
 
 A disconnected transport shows an explicit `OFFLINE` banner and never presents a detached mutation as host-committed.
 Eligible mutations are written to the private outbox before the host call, remain unacknowledged after a transport failure or restart, and are retried with the exact same request ID by `Ctrl+R`.
