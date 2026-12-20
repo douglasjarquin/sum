@@ -243,7 +243,7 @@ func runInput(t *testing.T, m model, input string) requestRecorder {
 func TestNoKeyOrPaletteActionContinuesThroughTheProgram(t *testing.T) {
 	t.Setenv("VISUAL", "")
 	t.Setenv("EDITOR", "")
-	const ctrlG, ctrlP, ctrlC = "\x07", "\x10", "\x03"
+	const ctrlG, ctrlC = "\x07", "\x03"
 	warningDraft := func() model {
 		m := uncertainDraftModel(t, continuationWarning)
 		m.width, m.height = 70, 6
@@ -260,8 +260,6 @@ func TestNoKeyOrPaletteActionContinuesThroughTheProgram(t *testing.T) {
 		{name: "former Ctrl+G binding then y", model: func() model { return uncertainDraftModel(t, "draft") }, input: ctrlG + "y" + ctrlC, draft: "drafty"},
 		{name: "held Ctrl+G and y", model: func() model { return uncertainDraftModel(t, "draft") }, input: ctrlG + ctrlG + ctrlG + "yyy" + ctrlC, draft: "draftyyy"},
 		{name: "body focus Ctrl+G then y", model: bodyFocus, input: ctrlG + "y" + ctrlC, draft: "draft"},
-		{name: "palette continue then held Enter", model: func() model { return uncertainDraftModel(t, "") }, input: ctrlP + "continue\r\r\r" + ctrlC, draft: ""},
-		{name: "palette attempt then held Enter", model: func() model { return uncertainDraftModel(t, "") }, input: ctrlP + "attempt\r\r\r" + ctrlC, draft: ""},
 		{name: "warning text in the draft at 70x6", model: warningDraft, input: ctrlG + "y" + ctrlC, draft: continuationWarning + "y"},
 	}
 	for _, tc := range cases {
@@ -294,5 +292,127 @@ func TestTypedAheadCommandContinuesOnlyTheAttemptItNames(t *testing.T) {
 	m = next.(model)
 	if cmd != nil || m.pending != nil || m.input.Value() != "/attempt-continue 7\n" {
 		t.Fatalf("pasted command acted: pending=%+v draft=%q", m.pending, m.input.Value())
+	}
+}
+
+// paletteProgramModel is an uncertain Thread model with focused records on every surface, so palette actions find their targets.
+func paletteProgramModel(t *testing.T, surface, draft string) model {
+	m := uncertainDraftModel(t, draft)
+	m.surface = surface
+	m.board = d2Board()
+	m.selectedTaskID = 1
+	m.taskGroup = store.GroupWaiting
+	m.projects = []store.Project{{Name: "sum", Root: "/repo", Revision: 1}}
+	return m.reconcileSelections()
+}
+
+// TestHeldPaletteEnterNeverSubmitsTheComposer selects every palette action on every surface through the real program,
+// with the Enter that selects it held down, and requires that only the action itself acted: the composer is never submitted.
+func TestHeldPaletteEnterNeverSubmitsTheComposer(t *testing.T) {
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "")
+	const ctrlP, ctrlC = "\x10", "\x03"
+	for _, surface := range surfaceOrder() {
+		for _, action := range paletteProgramModel(t, surface, "").paletteActions() {
+			for _, draft := range []string{"/attempt-continue 7", "half-written reply", ""} {
+				t.Run(surface+"/"+action.id+"/"+draft, func(t *testing.T) {
+					m := paletteProgramModel(t, surface, draft)
+					// What selecting the action does by itself, without the held Enter.
+					expected, _ := action.run(m)
+					var want []recordedRequest
+					if expected.busy {
+						want = append(want, recordedRequest{command: expected.busyCommand})
+						if expected.pending != nil {
+							want[0].attemptID = expected.pending.AttemptID
+						}
+					}
+					matches := filteredPaletteActions(m.paletteActions(), action.title)
+					index := -1
+					for i, candidate := range matches {
+						if candidate.id == action.id {
+							index = i
+						}
+					}
+					if index < 0 {
+						t.Fatalf("filtering by %q does not offer %q", action.title, action.id)
+					}
+					input := ctrlP + action.title + strings.Repeat("\n", index) + "\r\r\r" + ctrlC
+					final := runInput(t, m, input)
+					if final.paletteOpen {
+						t.Fatalf("the palette stayed open; %q never ran", action.id)
+					}
+					if len(final.requests) != len(want) || (len(want) == 1 && final.requests[0] != want[0]) {
+						t.Fatalf("held Enter after %q sent %+v, want only the action's own %+v", action.id, final.requests, want)
+					}
+					if final.input.Value() != expected.input.Value() {
+						t.Fatalf("held Enter after %q left draft %q, want %q", action.id, final.input.Value(), expected.input.Value())
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDeliberateSubmitAfterPaletteSelection(t *testing.T) {
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "")
+	const ctrlP, ctrlS, ctrlC = "\x10", "\x13", "\x03"
+	// The editor is unavailable, so the action refuses and leaves the draft and composer focus in place.
+	selectEditor := ctrlP + "Edit draft in external editor\r"
+	cases := []struct {
+		name, input string
+		requests    []recordedRequest
+		draft       string
+	}{
+		{name: "held Enter only", input: selectEditor + "\r\r\r" + ctrlC, draft: "/attempt-continue 7"},
+		{name: "Ctrl+S submits", input: selectEditor + "\r" + ctrlS + ctrlC, requests: []recordedRequest{{command: "continue-attempt", attemptID: 7}}},
+		{name: "a typed key, then Enter submits", input: selectEditor + "\r\r \r" + ctrlC, requests: []recordedRequest{{command: "continue-attempt", attemptID: 7}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			final := runInput(t, uncertainDraftModel(t, "/attempt-continue 7"), tc.input)
+			if len(final.requests) != len(tc.requests) || (len(tc.requests) == 1 && final.requests[0] != tc.requests[0]) || final.input.Value() != tc.draft {
+				t.Fatalf("input %q: requests=%+v draft=%q notice=%q", tc.input, final.requests, final.input.Value(), final.notice)
+			}
+		})
+	}
+	m := uncertainDraftModel(t, "draft")
+	m.paletteEnterHeld = true
+	if keys := m.renderFooter(80)[1]; !strings.HasPrefix(keys, "Ctrl+S send") {
+		t.Fatalf("footer does not say how to send after a palette selection: %q", keys)
+	}
+}
+
+// TestUnknownVerbsInReservedNamespacesAreRefusedAndKept proves a mistyped command in a reserved namespace is never sent as a message.
+func TestUnknownVerbsInReservedNamespacesAreRefusedAndKept(t *testing.T) {
+	const ctrlC = "\x03"
+	cases := []struct{ typed, notice string }{
+		{typed: "/attempt-cont 7", notice: continuationUsage},
+		{typed: "/attempt-cancel 7", notice: continuationUsage},
+		{typed: "/attempt-", notice: continuationUsage},
+		{typed: "/view-opne review", notice: "Unknown /view- command; /help lists the commands"},
+		{typed: "/skill-raed review", notice: "Unknown /skill- command; /help lists the commands"},
+		{typed: "/project-ad {}", notice: "Unknown /project- command; /help lists the commands"},
+		{typed: "/project-add", notice: "Unknown /project- command; /help lists the commands"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.typed, func(t *testing.T) {
+			final := runInput(t, uncertainDraftModel(t, ""), tc.typed+"\r\r"+ctrlC)
+			if len(final.requests) != 0 || final.input.Value() != tc.typed || final.notice != tc.notice {
+				t.Fatalf("typed %q: requests=%+v draft=%q notice=%q", tc.typed, final.requests, final.input.Value(), final.notice)
+			}
+			if row := final.fitNoticeRow(); row != final.notice {
+				t.Fatalf("the 80-column notice row clipped the refusal: %q", row)
+			}
+		})
+	}
+}
+
+func TestHelpFromAnotherSurfaceShowsTheContinuationCommand(t *testing.T) {
+	m := typeText(t, paletteProgramModel(t, "Tasks", ""), "/help")
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(model)
+	if rendered := flatView(m); m.surface != "Thread" || !strings.Contains(rendered, "Attempts: send /attempt-continue 7 to continue uncertain attempt #7") {
+		t.Fatalf("/help on Tasks: surface=%q view=%q", m.surface, rendered)
 	}
 }

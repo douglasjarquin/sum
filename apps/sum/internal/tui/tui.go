@@ -153,6 +153,9 @@ type model struct {
 		expiresAt int64
 	}
 	credentialStates map[string]string
+	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
+	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
+	paletteEnterHeld bool
 }
 
 func newComposer() textarea.Model {
@@ -654,6 +657,17 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	if m.paletteOpen {
 		return m.handlePaletteKey(msg)
 	}
+	// The Enter that selected a palette action, and every repeat of it, must not submit whatever the composer holds,
+	// whichever action ran and whether it succeeded or refused. Any other key ends that; Ctrl+S is such a key.
+	if m.paletteEnterHeld {
+		if key == "enter" {
+			if !m.bodyFocus {
+				return m, nil
+			}
+		} else {
+			m.paletteEnterHeld = false
+		}
+	}
 	if key == "esc" {
 		return m, tea.Quit
 	}
@@ -844,6 +858,10 @@ func (m model) submitComposer() (model, tea.Cmd) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "/help" {
 		m.help = !m.help
+		if m.help {
+			// Help renders in Thread, so showing it from another surface switches there.
+			m.surface = "Thread"
+		}
 		m.scroll = 0
 		m.input.SetValue("")
 		return m, nil
@@ -909,7 +927,10 @@ func (m model) parseSlashCommand(text, requestID string) (protocol.Request, bool
 		req.Space = m.space
 		return req, ok, connectionUsage()
 	}
-	if len(parts) > 0 && parts[0] == "/attempt-continue" {
+	if len(parts) > 0 && strings.HasPrefix(parts[0], "/attempt-") {
+		if parts[0] != "/attempt-continue" {
+			return protocol.Request{}, false, continuationUsage
+		}
 		return m.continuationRequest(parts, requestID)
 	}
 	if len(parts) > 0 && (parts[0] == "/routines" || strings.HasPrefix(parts[0], "/routine-")) {
@@ -1005,6 +1026,14 @@ func (m model) parseSlashCommand(text, requestID string) (protocol.Request, bool
 			return protocol.Request{}, false, domainUsage()
 		}
 		req = parsed
+	}
+	if req.Command == "send" {
+		// Hyphenated command namespaces are reserved: a mistyped verb is refused and kept, never sent as a message.
+		for _, namespace := range []string{"/view-", "/skill-", "/project-"} {
+			if strings.HasPrefix(parts[0], namespace) {
+				return protocol.Request{}, false, "Unknown " + namespace + " command; /help lists the commands"
+			}
+		}
 	}
 	return req, true, ""
 }

@@ -265,10 +265,14 @@ func (m model) renderHeader(width, height int) []string {
 
 func (m model) renderFooter(width int) []string {
 	notice := m.fitNoticeRow()
-	keys := "Enter send · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · PgUp/PgDn history · /help · Esc detach"
+	send := "Enter send"
+	if m.paletteEnterHeld {
+		send = "Ctrl+S send (Enter after another key)"
+	}
+	keys := send + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · PgUp/PgDn history · /help · Esc detach"
 	shortcut := m.ctrlRShortcut()
 	if shortcut != "" && width >= 50 {
-		keys = "Enter send · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · Esc detach"
+		keys = send + " · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · Esc detach"
 	}
 	return []string{notice, keys}
 }

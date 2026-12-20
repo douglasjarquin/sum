@@ -154,6 +154,7 @@ func (m model) handlePaletteKey(msg tea.KeyPressMsg) (model, tea.Cmd) {
 		}
 		action := actions[min(m.paletteIndex, len(actions)-1)]
 		m.paletteOpen = false
+		m.paletteEnterHeld = true
 		m.paletteQuery = ""
 		m.paletteIndex = 0
 		return action.run(m)
