@@ -123,6 +123,38 @@ func TestApprovedDarwinSetupStartAndStatusUseOwnerOnlyLaunchAgent(t *testing.T) 
 	}
 }
 
+// Setup qualifies the route interpreter before it writes or loads anything, so an unreadable version leaves no LaunchAgent behind.
+func TestDarwinSetupWritesNothingForAMalformedInterpreterVersion(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(root, "launchctl.log")
+	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+log+"'\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	python := filepath.Join(root, "python3")
+	if err := os.WriteFile(python, []byte("#!/bin/sh\necho /opt/python/bin/python3\necho 3.11.garbage\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+	t.Setenv("HOME", root)
+	t.Setenv("SUM_STATE_DIR", filepath.Join(root, "state"))
+	t.Setenv("SUM_SERVICE_LABEL", "org.sum.test-malformed-python")
+	t.Setenv("SUM_HELPER_CHECKOUT", filepath.Join(root, "helper"))
+	t.Setenv("SUM_ROUTE_PYTHON", python)
+	if err := Setup(); err == nil || !strings.Contains(err.Error(), "unreadable version") {
+		t.Fatalf("setup accepted a malformed interpreter version: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "Library", "LaunchAgents")); !os.IsNotExist(err) {
+		t.Fatalf("setup created the LaunchAgents directory: %v", err)
+	}
+	if _, err := os.Lstat(log); !os.IsNotExist(err) {
+		t.Fatalf("setup called launchctl: %v", err)
+	}
+}
+
 func TestApprovedDarwinUninstallBootsOutAndRemovesOwnerOnlyDefinition(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)

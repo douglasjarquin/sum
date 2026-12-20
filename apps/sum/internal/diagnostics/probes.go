@@ -185,14 +185,19 @@ func checkRouteInterpreter(ctx context.Context, helper string, probe probeRespon
 	switch {
 	case probe.reachable:
 		details["source"] = "running host"
-		if probe.response.RouteInterpreterError != "" {
-			details["detail"] = probe.response.RouteInterpreterError
+		report := probe.response.RouteInterpreter
+		if report == nil {
+			// Older hosts speak the same protocol version without this report, so its absence says nothing about the helper checkout.
+			return Check{Name: "route_interpreter", Status: StatusUnknown, Summary: "the running host did not report its route resolver interpreter", Action: "restart the host so it runs this sum binary, then rerun sum doctor", Details: details}
+		}
+		if !report.HelperCheckout {
+			return Check{Name: "route_interpreter", Status: StatusUnknown, Summary: "the running host has no SUM_HELPER_CHECKOUT, so it runs no route resolver", Details: details}
+		}
+		if report.Error != "" {
+			details["detail"] = report.Error
 			return Check{Name: "route_interpreter", Status: StatusUnavailable, Summary: "the running host cannot resolve a route resolver interpreter", Action: recordAction, Details: details}
 		}
-		if probe.response.RouteInterpreter == "" {
-			return Check{Name: "route_interpreter", Status: StatusUnknown, Summary: "the running host reports no route resolver interpreter; it has no SUM_HELPER_CHECKOUT", Details: details}
-		}
-		python = probe.response.RouteInterpreter
+		python = report.Path
 	case helper == "":
 		details["source"] = "this environment"
 		return Check{Name: "route_interpreter", Status: StatusUnknown, Summary: "SUM_HELPER_CHECKOUT is not configured, so no route resolver interpreter is used", Details: details}

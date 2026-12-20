@@ -78,6 +78,12 @@ func TestSetupRecordsTheQualifiedRouteInterpreter(t *testing.T) {
 			t.Fatalf("setup refusal is missing %q: %v", want, err)
 		}
 	}
+	if err = os.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\necho /opt/python/bin/python3\necho 3.11.garbage\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = definition(filepath.Join(root, "sum")); err == nil || !strings.Contains(err.Error(), `unreadable version "3.11.garbage"`) {
+		t.Fatalf("setup recorded an interpreter with a malformed version: %v", err)
+	}
 	t.Setenv("PATH", t.TempDir())
 	if _, err = definition(filepath.Join(root, "sum")); err == nil || !strings.Contains(err.Error(), "python3 is not on PATH") {
 		t.Fatalf("setup without an interpreter: %v", err)

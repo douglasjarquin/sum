@@ -304,9 +304,11 @@ Worker route selection runs the helper checkout's `tools/route/discover.py`, whi
 A foreground host runs it with `SUM_ROUTE_PYTHON` when that is set to an absolute interpreter path, otherwise with the `python3` found on its `PATH`.
 When `SUM_HELPER_CHECKOUT` is set, `sum host setup` resolves the interpreter the same way, runs it once, and records the absolute executable path that interpreter reports as `SUM_ROUTE_PYTHON` in the service definition.
 A version-manager shim is therefore recorded as the interpreter it selected, and the service never falls back to its own default `PATH`, where macOS finds Python 3.9.
-Setup refuses to write a definition when that interpreter is missing or older than 3.11; set `SUM_ROUTE_PYTHON` to an absolute Python 3.11+ interpreter, such as the output of `mise which python3`, and run setup again.
-If the recorded interpreter is later removed or replaced, `sum doctor` reports it; remove the definition and run setup again to record a new one.
-When the resolver exits without output, the selection reasons include its last stderr line, redacted and capped at 240 bytes, after `resolver stderr:`.
+Setup refuses to write a definition when that interpreter is missing, older than 3.11, or reports anything other than an exact `major.minor.micro` version of decimal digits; set `SUM_ROUTE_PYTHON` to an absolute Python 3.11+ interpreter, such as the output of `mise which python3`, and run setup again.
+`sum doctor` runs the interpreter the host currently uses and reports its path and version, so it shows a removed interpreter or one now older than 3.11.
+It keeps no record of the interpreter setup chose, so a replacement at the same path that still qualifies is not flagged.
+To record a different interpreter, remove the definition and run setup again.
+When the resolver exits without output, the selection reasons include its last stderr line, redacted and capped at 240 bytes, including the trailing `…` when it is cut, after `resolver stderr:`.
 If that definition already exists, setup refuses to replace it.
 Stop the service, remove the definition, and run setup again so the current helper settings are copied.
 Selection passes the installed template directory from `XDG_CONFIG_HOME` or the home directory as `--templates-dir` and does not forward credentials to the helper.
@@ -342,6 +344,7 @@ The report covers host and supervisor state, protocol compatibility, store integ
 Statuses are `ok`, `degraded`, `unavailable`, `locked`, `reauth_required`, `unknown`, or `incompatible`, with an actionable summary for operator repair.
 The `route_interpreter` check names the interpreter that route selection runs with and the version it reports, and it is `incompatible` below Python 3.11.
 When a host is reachable, the check qualifies the interpreter that host reports, because a supervised host does not share the doctor shell's environment; otherwise it resolves `SUM_ROUTE_PYTHON` or `python3` from the doctor's own environment and says so.
+A reachable host that sends no interpreter report, such as one still running an older binary, is `unknown` with an action to restart it; doctor does not guess whether that host has a helper checkout.
 Qualification runs the interpreter once with `-I` to print its executable and version; it does not run the resolver.
 A newer unsupported SQLite `user_version` is reported as `incompatible` without opening the database for migration or otherwise mutating it.
 HC socket probing is attempted only when `HC_SOCKET` explicitly names an intended isolated socket; diagnostics never attach to or mutate the shared default HC session.

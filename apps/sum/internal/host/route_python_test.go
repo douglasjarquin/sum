@@ -29,13 +29,18 @@ func TestSelectionUsesTheRecordedInterpreterAndShowsItsRefusal(t *testing.T) {
 	t.Setenv(route.PythonEnv, interpreter)
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
-	if status := call(protocol.Request{Version: protocol.Version, Command: "status"}); status.RouteInterpreter != "" || status.RouteInterpreterError != "" {
-		t.Fatalf("a host without route selection reported an interpreter: %+v", status)
+	if status := call(protocol.Request{Version: protocol.Version, Command: "status"}); status.RouteInterpreter == nil || *status.RouteInterpreter != (protocol.RouteInterpreter{}) {
+		t.Fatalf("a host without route selection did not say so explicitly: %+v", status.RouteInterpreter)
 	}
 	h.SetHelper(checkout, "", "")
-	if status := call(protocol.Request{Version: protocol.Version, Command: "status"}); status.RouteInterpreter != interpreter {
-		t.Fatalf("host status did not report the recorded interpreter for doctor: %+v", status)
+	if status := call(protocol.Request{Version: protocol.Version, Command: "status"}); status.RouteInterpreter == nil || *status.RouteInterpreter != (protocol.RouteInterpreter{HelperCheckout: true, Path: interpreter}) {
+		t.Fatalf("host status did not report the recorded interpreter for doctor: %+v", status.RouteInterpreter)
 	}
+	t.Setenv(route.PythonEnv, "relative/python3")
+	if status := call(protocol.Request{Version: protocol.Version, Command: "status"}); status.RouteInterpreter == nil || !status.RouteInterpreter.HelperCheckout || !strings.Contains(status.RouteInterpreter.Error, route.PythonEnv) {
+		t.Fatalf("host status did not report its interpreter error: %+v", status.RouteInterpreter)
+	}
+	t.Setenv(route.PythonEnv, interpreter)
 	task := startSelectionTask(t, call, "recorded-python")
 	selected := call(protocol.Request{Version: protocol.Version, Command: "select-worker", Space: "work", TaskID: task, Role: "worker", Cwd: t.TempDir()})
 	if selected.Error != "" || selected.Task == nil || selected.Task.Selection == nil {

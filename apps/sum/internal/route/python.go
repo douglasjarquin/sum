@@ -21,7 +21,9 @@ const PythonEnv = "SUM_ROUTE_PYTHON"
 
 const (
 	qualifyTimeout = 2 * time.Second
+	// maxReasonBytes bounds the whole reason, including the truncation marker.
 	maxReasonBytes = 240
+	truncated      = "…"
 )
 
 // Interpreter is a route resolver interpreter that reported its own executable and version.
@@ -73,13 +75,8 @@ func QualifyPython(ctx context.Context, python string) (Interpreter, error) {
 		return Interpreter{}, fmt.Errorf("%s is not a Python interpreter", python)
 	}
 	found := Interpreter{Path: strings.TrimSpace(lines[0]), Version: strings.TrimSpace(lines[1])}
-	parts := strings.Split(found.Version, ".")
-	if len(parts) != 3 {
-		return Interpreter{}, fmt.Errorf("%s reported an unreadable version %q", python, found.Version)
-	}
-	major, majorErr := strconv.Atoi(parts[0])
-	minor, minorErr := strconv.Atoi(parts[1])
-	if majorErr != nil || minorErr != nil {
+	major, minor, ok := parseVersion(found.Version)
+	if !ok {
 		return Interpreter{}, fmt.Errorf("%s reported an unreadable version %q", python, found.Version)
 	}
 	if !filepath.IsAbs(found.Path) || strings.ContainsAny(found.Path, "\x00\r\n") {
@@ -91,17 +88,37 @@ func QualifyPython(ctx context.Context, python string) (Interpreter, error) {
 	return found, nil
 }
 
+// parseVersion accepts exactly the major.minor.micro triple of decimal digits that the probe prints.
+func parseVersion(version string) (major, minor int, ok bool) {
+	parts := strings.Split(version, ".")
+	if len(parts) != 3 {
+		return 0, 0, false
+	}
+	numbers := [3]int{}
+	for i, part := range parts {
+		if part == "" || strings.Trim(part, "0123456789") != "" {
+			return 0, 0, false
+		}
+		number, err := strconv.Atoi(part)
+		if err != nil {
+			return 0, 0, false
+		}
+		numbers[i] = number
+	}
+	return numbers[0], numbers[1], true
+}
+
 // stderrReason keeps the resolver's last stderr line, redacted and bounded, as an operator-facing reason.
 func stderrReason(stderr string) string {
 	lines := strings.Split(strings.TrimSpace(stderr), "\n")
 	reason := strings.TrimSpace(lines[len(lines)-1])
 	reason = redact.String(reason)
 	if len(reason) > maxReasonBytes {
-		cut := maxReasonBytes
+		cut := maxReasonBytes - len(truncated)
 		for cut > 0 && !utf8.RuneStart(reason[cut]) {
 			cut--
 		}
-		reason = reason[:cut] + "…"
+		reason = reason[:cut] + truncated
 	}
 	return reason
 }

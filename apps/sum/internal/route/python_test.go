@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func fakeInterpreter(t *testing.T, dir, name, body string) string {
@@ -67,6 +68,13 @@ func TestQualifyPythonRequires311AndRecordsTheRealExecutable(t *testing.T) {
 			t.Fatalf("%s was qualified", name)
 		}
 	}
+	// The probe prints exactly three decimal components, so anything else is not the probe's output.
+	for _, version := range []string{"3.11.garbage", "3.11.", "3.11.0rc1", "3.+11.0", "3.11.-1", "3..11", "3.11.0.1", "3.11"} {
+		found, err = QualifyPython(context.Background(), fakeInterpreter(t, dir, "malformed", "echo /usr/bin/python3\necho '"+version+"'\n"))
+		if err == nil || found.Version != "" || !strings.Contains(err.Error(), "unreadable version") {
+			t.Fatalf("version %q was qualified: %+v %v", version, found, err)
+		}
+	}
 	if _, err = QualifyPython(context.Background(), fakeInterpreter(t, dir, "python2-reason", "echo 'Unknown option: -I' >&2\nexit 2\n")); err == nil || !strings.Contains(err.Error(), "Unknown option: -I") {
 		t.Fatalf("interpreter stderr reason was lost: %v", err)
 	}
@@ -112,8 +120,21 @@ func TestResolverRefusalReasonReachesTheOperator(t *testing.T) {
 		t.Fatal(err)
 	}
 	reason := got.Diagnostics[len(got.Diagnostics)-1]
-	if strings.Contains(reason, "sk-abcdefghijklmnop") || len(reason) > len("resolver stderr: ")+maxReasonBytes+len("…") || !strings.HasSuffix(reason, "…") {
+	if strings.Contains(reason, "sk-abcdefghijklmnop") || len(reason) > len("resolver stderr: ")+maxReasonBytes || !strings.HasSuffix(reason, "…") {
 		t.Fatalf("stderr reason was not redacted and bounded: %q", reason)
+	}
+}
+
+func TestStderrReasonStaysWithinItsByteBudget(t *testing.T) {
+	exact := strings.Repeat("x", maxReasonBytes)
+	if got := stderrReason(exact); got != exact {
+		t.Fatalf("a reason at the budget was truncated: %d bytes", len(got))
+	}
+	for _, long := range []string{strings.Repeat("x", maxReasonBytes+1), strings.Repeat("é", maxReasonBytes), "x" + strings.Repeat("€", maxReasonBytes)} {
+		got := stderrReason(long)
+		if len(got) > maxReasonBytes || !strings.HasSuffix(got, "…") || !utf8.ValidString(got) {
+			t.Fatalf("reason is %d bytes (budget %d), valid=%v: %q", len(got), maxReasonBytes, utf8.ValidString(got), got)
+		}
 	}
 }
 

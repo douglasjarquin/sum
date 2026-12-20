@@ -339,13 +339,15 @@ func (h *Host) serveClient(conn net.Conn) {
 		} else {
 			switch req.Command {
 			case "status":
-				if h.helperCheckout != "" {
+				report := &protocol.RouteInterpreter{HelperCheckout: h.helperCheckout != ""}
+				if report.HelperCheckout {
 					if python, err := route.ResolvePython(); err != nil {
-						response.RouteInterpreterError = err.Error()
+						report.Error = err.Error()
 					} else {
-						response.RouteInterpreter = python
+						report.Path = python
 					}
 				}
+				response.RouteInterpreter = report
 			case "list-spaces":
 				spaces, err := h.store.Spaces(context.Background())
 				if err != nil {

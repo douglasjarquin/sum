@@ -614,7 +614,7 @@ func TestRouteInterpreterReportsTheHostInterpreterAndVersion(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv(route.PythonEnv, fakePython(t, "/opt/shell/python3.13", "3.13.5"))
 	stock := fakePython(t, "/usr/bin/python3", "3.9.6")
-	host := probeResponse{reachable: true, response: protocol.Response{RouteInterpreter: stock}}
+	host := probeResponse{reachable: true, response: protocol.Response{RouteInterpreter: &protocol.RouteInterpreter{HelperCheckout: true, Path: stock}}}
 	check := checkRouteInterpreter(ctx, "/helper", host)
 	if check.Status != StatusIncompatible || check.Details["source"] != "running host" || check.Details["version"] != "3.9.6" || check.Details["executable"] != "/usr/bin/python3" {
 		t.Fatalf("host interpreter was not authoritative: %+v", check)
@@ -627,17 +627,17 @@ func TestRouteInterpreterReportsTheHostInterpreterAndVersion(t *testing.T) {
 		t.Fatalf("text doctor output hides the interpreter: %s", text)
 	}
 
-	host.response.RouteInterpreter = fakePython(t, "/opt/python/3.13.5/bin/python3.13", "3.13.5")
+	host.response.RouteInterpreter = &protocol.RouteInterpreter{HelperCheckout: true, Path: fakePython(t, "/opt/python/3.13.5/bin/python3.13", "3.13.5")}
 	if check = checkRouteInterpreter(ctx, "", host); check.Status != StatusOK || check.Details["version"] != "3.13.5" || !strings.Contains(check.Summary, "/opt/python/3.13.5/bin/python3.13 is Python 3.13.5 (running host)") {
 		t.Fatalf("qualified host interpreter: %+v", check)
 	}
-	host.response = protocol.Response{RouteInterpreterError: "python3 is not on PATH and SUM_ROUTE_PYTHON is not set"}
+	host.response = protocol.Response{RouteInterpreter: &protocol.RouteInterpreter{HelperCheckout: true, Error: "python3 is not on PATH and SUM_ROUTE_PYTHON is not set"}}
 	if check = checkRouteInterpreter(ctx, "/helper", host); check.Status != StatusUnavailable || !strings.Contains(check.Details["detail"].(string), "python3 is not on PATH") {
 		t.Fatalf("host resolution failure: %+v", check)
 	}
-	host.response = protocol.Response{}
-	if check = checkRouteInterpreter(ctx, "/helper", host); check.Status != StatusUnknown || !strings.Contains(check.Summary, "no SUM_HELPER_CHECKOUT") {
-		t.Fatalf("host without route selection: %+v", check)
+	host.response = protocol.Response{RouteInterpreter: &protocol.RouteInterpreter{HelperCheckout: false}}
+	if check = checkRouteInterpreter(ctx, "/helper", host); check.Status != StatusUnknown || !strings.Contains(check.Summary, "has no SUM_HELPER_CHECKOUT") || check.Action != "" {
+		t.Fatalf("host that reports no route selection: %+v", check)
 	}
 
 	offline := probeResponse{}
@@ -651,5 +651,26 @@ func TestRouteInterpreterReportsTheHostInterpreterAndVersion(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	if check = checkRouteInterpreter(ctx, "/helper", offline); check.Status != StatusUnavailable || !strings.Contains(check.Action, "SUM_ROUTE_PYTHON") {
 		t.Fatalf("missing environment interpreter: %+v", check)
+	}
+}
+
+// A host that predates interpreter reporting speaks the same protocol version but sends no report.
+// Doctor must say only that the host supplied nothing, never that it has no helper checkout.
+func TestRouteInterpreterDoesNotInferAHelperFromAMissingReport(t *testing.T) {
+	var older protocol.Response
+	if err := json.Unmarshal([]byte(`{"ok":true,"spaces":[]}`), &older); err != nil {
+		t.Fatal(err)
+	}
+	if older.RouteInterpreter != nil {
+		t.Fatalf("a reply without the report decoded as a report: %+v", older.RouteInterpreter)
+	}
+	for _, helper := range []string{"/helper", ""} {
+		check := checkRouteInterpreter(context.Background(), helper, probeResponse{reachable: true, response: older})
+		if check.Status != StatusUnknown || check.Details["source"] != "running host" {
+			t.Fatalf("older host: %+v", check)
+		}
+		if strings.Contains(check.Summary, "SUM_HELPER_CHECKOUT") || !strings.Contains(check.Summary, "did not report its route resolver interpreter") || !strings.Contains(check.Action, "restart the host") {
+			t.Fatalf("doctor stated an inference about the older host as fact: %+v", check)
+		}
 	}
 }
