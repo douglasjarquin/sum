@@ -278,11 +278,7 @@ func (m model) visibleBody(width, count int) []string {
 		return []string{}
 	}
 	lines := m.renderSurface(width)
-	asking := m.continueConfirm != 0
-	if asking {
-		// An open continuation question owns the body so its question and warning stay at the visible end.
-		lines = m.renderThread(width)
-	} else if m.paletteOpen {
+	if m.paletteOpen {
 		lines = m.renderPalette(width, count)
 	}
 	if m.offlineBannerNeeded() {
@@ -294,9 +290,6 @@ func (m model) visibleBody(width, count int) []string {
 		}
 	}
 	effectiveScroll := min(m.scroll, max(0, len(lines)-count))
-	if asking {
-		effectiveScroll = 0
-	}
 	end := len(lines) - effectiveScroll
 	if end < 0 {
 		end = 0
@@ -338,12 +331,21 @@ func (m model) renderSurface(width int) []string {
 	}
 }
 
+// attemptsHelp names the continuation command with the real attempt number when one is awaiting continuation.
+func (m model) attemptsHelp() string {
+	command := "send /attempt-continue N to continue uncertain attempt N"
+	if id := m.continuableAttempt(); id != 0 {
+		command = fmt.Sprintf("send /attempt-continue %d to continue uncertain attempt #%d", id, id)
+	}
+	return "Attempts: " + command + " (may repeat external effects) · Ctrl+X cancel pending attempt"
+}
+
 func (m model) renderThread(width int) []string {
 	lines := []string{}
-	if m.help && m.continueConfirm == 0 {
+	if m.help {
 		for _, line := range []string{
 			"Keys: Enter submit · Ctrl+J or Alt+Enter newline · Ctrl+S submit · Ctrl+E editor · Ctrl+P or : palette",
-			"Attempts: Ctrl+G continue uncertain attempt (asks y to confirm) · Ctrl+X cancel pending attempt",
+			m.attemptsHelp(),
 			"Focus: Tab composer/body · Ctrl+O next surface · j/k or arrows select · PgUp/PgDn scroll · Esc detach",
 			"Tasks: h/l group · q queue · s start · p park · u resume · x cancel · a attach · c close draft · t reply · d answer",
 			"Results: Enter inspect · e export · Memory/Skills: Enter inspect/read · e external edit",
@@ -389,13 +391,10 @@ func (m model) renderThread(width int) []string {
 	if id := m.continuableAttempt(); id != 0 {
 		lines = append(lines, fmt.Sprintf("Attempt #%d outcome uncertain: unknown outcome", id))
 		lines = append(lines, continuationWarning)
-		switch {
-		case m.compactContinuation():
+		if m.compactContinuation() {
 			lines = append(lines, "Resize the terminal to continue explicitly.")
-		case m.continueConfirm == id:
-			lines = appendWrapped(lines, continuationPrompt(id), width)
-		default:
-			lines = appendWrapped(lines, "Ctrl+G continues after confirmation; uncertainty is not canceled away", width)
+		} else {
+			lines = appendWrapped(lines, continuationHint(id), width)
 		}
 	}
 	if len(m.messages) == 0 {

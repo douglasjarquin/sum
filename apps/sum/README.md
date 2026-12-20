@@ -390,29 +390,28 @@ The surface order is Thread, Tasks, Routines, Connections, Usage, Results, Memor
 `Ctrl+O` moves to the next surface.
 `Ctrl+P` opens or closes the command palette, and typing `:` while the body is focused also opens it.
 In the palette, type to filter, use Up/Down or `Ctrl+K`/`Ctrl+J` to move, Enter to run, and Escape or `Ctrl+P` to close.
-The palette can open surfaces, refresh the host projection, select a configured project, open the draft in an external editor, ask to continue an unresolved uncertain Thread attempt, and run the same keyboard actions available on the current surface.
+The palette can open surfaces, refresh the host projection, select a configured project, open the draft in an external editor, and run the same keyboard actions available on the current surface.
 `Tab` or `Shift+Tab` switches focus between the composer and the body.
 With body focus, `j`/Down and `k`/Up move the durable selection for the current surface, and `PgUp`/`PgDn` scroll the body.
 `Ctrl+R` retries the same saved unacknowledged host request when one exists and otherwise refreshes the snapshot and current surface.
-`Ctrl+C` detaches the client, Escape closes the palette or declines a pending continuation confirmation when one is open and otherwise detaches the client, and neither key stops the host or a worker.
+`Ctrl+C` detaches the client, including while the palette is open, Escape closes the palette when it is open and otherwise detaches the client, and neither key stops the host or a worker.
 
 In the composer, Enter or `Ctrl+S` submits to the exact reply target shown in the header.
 `Ctrl+J` or Alt+Enter inserts a newline without submitting.
 Bracketed paste inserts multiline and Unicode text into the draft without submitting partial lines.
 `Ctrl+E` writes the draft to an owner-only temporary file and opens `$VISUAL` or `$EDITOR` through Bubble Tea's `ExecProcess` handoff from either focus; it never continues an attempt.
-While the palette is open `Ctrl+E` does nothing, and while a continuation question is open it declines that question like any other key except `y`.
+While the palette is open `Ctrl+E` does nothing.
 The editor command is parsed as command arguments without a shell, so flags and quoted binary paths are supported.
 A successful exit loads UTF-8 editor content back into the draft; a missing binary, nonzero exit, cancellation, unreadable result, or unchanged file preserves the prior draft and host connection.
-Continuing an unresolved uncertain Thread attempt starts a new attempt that can repeat external effects, so it is a separate confirmed action.
-`Ctrl+G`, or the palette's continue action, switches to Thread and asks `Continue attempt #N?` beside the repeat-effects warning; while the question is open the body shows Thread with both at its visible end, even when `/help` is on or the body was scrolled.
-Only a fresh `y` typed after the frame showing the question sends the continuation request.
-A `y` that arrives before that frame, a held-key repeat that the terminal reports as one, and any other key close the question without continuing and leave the attempt uncertain.
-Losing or regaining terminal focus, a paste, an editor or attach return, a resize, and a host disconnect also close the question before they are handled; the paste still goes to the draft.
-The question also closes when the attempt resolves, a decision or unacknowledged host request appears, or the question and warning can no longer be shown.
-Confirmation rechecks the attempt, so an attempt that resolved while the prompt was open is not continued.
-Continuation is refused while a decision or an unacknowledged host request is waiting, or when the terminal is too narrow to show the warning; uncertainty is never canceled away or hidden.
+Continuing an unresolved uncertain Thread attempt starts a new attempt that can repeat external effects, so it runs only from the composer command `/attempt-continue N`, submitted with Enter or `Ctrl+S` like the other slash commands.
+Thread shows the uncertain attempt with the repeat-effects warning and the exact command, for example `Send /attempt-continue 7 to continue it`, and `/help` names the same command with the real attempt number.
+No key, key repeat, or palette action sends a continuation by itself; typing the command and the attempt number is the deliberate act.
+On submit, `N` must name the attempt awaiting continuation at that moment.
+A malformed command, another attempt number, an attempt that has already been continued or resolved, a waiting Memory decision, an unacknowledged host request, or a terminal too small to show the warning refuses with a specific notice and leaves the typed command in the composer.
+A successful submit clears the composer like any submitted command and switches to Thread; uncertainty is never canceled away or hidden.
+A command typed ahead with its Enter is checked against the state at the moment that Enter is handled, and a pasted command is inserted without being submitted.
 `Ctrl+X` can cancel a pending or dispatching attempt only when no decision, unresolved uncertainty, or still-unacknowledged host request blocks that action.
-Only submitting the composer clears the draft and only a successful editor exit replaces it; continuation, cancellation, and other keyboard or palette actions leave it untouched, and the Tasks `c` close preparation refuses to replace a nonempty draft.
+Only submitting the composer clears the draft and only a successful editor exit replaces it; cancellation and other keyboard or palette actions leave it untouched, and the Tasks `c` close preparation refuses to replace a nonempty draft.
 Memory and Skill external edits use the recorded expected revision and, for skills, content version; revision and content conflicts are shown as host refusals and are not overwritten.
 Pending Memory decisions use `Ctrl+Y` to accept and `Ctrl+N` to reject, or `d` in Thread to set an explicit decision reply target before typing an answer.
 

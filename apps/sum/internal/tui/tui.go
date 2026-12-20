@@ -17,7 +17,6 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -34,9 +33,6 @@ type response struct {
 	command     string
 }
 type pollTick struct{}
-
-// continuationShown arrives after the frame that asks continuation question ask was handed to the renderer.
-type continuationShown struct{ ask uint64 }
 type pollResponse struct {
 	updates *store.Updates
 	err     error
@@ -127,9 +123,6 @@ type model struct {
 	pending                 *protocol.Request
 	busy                    bool
 	busyCommand             string
-	continueConfirm         int64
-	continueAsk             uint64
-	continueShown           bool
 	notice                  string
 	width                   int
 	height                  int
@@ -280,6 +273,8 @@ func (m model) Init() tea.Cmd {
 
 func surfaceForCommand(command string) string {
 	switch command {
+	case "continue-attempt":
+		return "Thread"
 	case "board", "inspect-task", "read-worker":
 		return "Tasks"
 	case "routine-list", "routine-inspect", "routine-history", "routine-preview", "routine-run-inspect":
@@ -605,44 +600,7 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.ensureComposer()
-	if m.continueConfirm != 0 {
-		return m.updateWhileAskingToContinue(msg)
-	}
-	return m.update(msg)
-}
-
-// updateWhileAskingToContinue keeps one invariant: the continuation question is answerable only while it and its warning are on screen,
-// and only a fresh y typed after the frame showing them continues. Anything else closes the question before it is handled normally.
-func (m model) updateWhileAskingToContinue(msg tea.Msg) (model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.KeyPressMsg:
-		if msg.String() == "ctrl+c" {
-			return m, tea.Quit
-		}
-		return m.answerContinuation(msg)
-	case continuationShown:
-		if msg.ask == m.continueAsk {
-			m.continueShown = true
-		}
-		return m.keepContinuationAnswerable(), nil
-	case pollTick, response:
-		next, cmd := m.update(msg)
-		return next.keepContinuationAnswerable(), cmd
-	case pollResponse:
-		if msg.err == nil {
-			next, cmd := m.update(msg)
-			return next.keepContinuationAnswerable(), cmd
-		}
-	}
-	m = m.closeContinuation(fmt.Sprintf("Continuation question interrupted; attempt #%d stays uncertain", m.continueConfirm))
-	return m.update(msg)
-}
-
-func (m model) update(msg tea.Msg) (model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case continuationShown:
-		// The question this frame showed was already answered or closed.
-		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -753,8 +711,6 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 		return m.cancelActiveAttempt()
 	case "ctrl+e":
 		return m.openComposerEditor()
-	case "ctrl+g":
-		return m.confirmContinuation()
 	case "ctrl+y", "ctrl+n":
 		return m.answerSelectedMemoryDecision(key == "ctrl+y")
 	case "ctrl+s":
@@ -798,11 +754,34 @@ func (m model) cancelActiveAttempt() (model, tea.Cmd) {
 	return m.submitRequest(req, false)
 }
 
-// continuationRefusal explains why an uncertain attempt cannot be continued now, or returns "" when it can.
-func (m model) continuationRefusal() string {
+// continuationUsage is the refusal for a malformed /attempt-continue.
+const continuationUsage = "Usage: /attempt-continue ATTEMPT_ID continues that uncertain attempt; it may repeat external effects"
+
+// continuationRequest parses /attempt-continue ID. Continuing starts a new attempt that may repeat external effects,
+// so it runs only when a submitted composer command names the attempt that is awaiting continuation at submit time.
+func (m model) continuationRequest(parts []string, requestID string) (protocol.Request, bool, string) {
+	if len(parts) != 2 {
+		return protocol.Request{}, false, continuationUsage
+	}
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || id <= 0 {
+		return protocol.Request{}, false, continuationUsage
+	}
+	if refusal := m.continuationRefusal(id); refusal != "" {
+		return protocol.Request{}, false, refusal
+	}
+	return protocol.Request{Command: "continue-attempt", Space: m.space, RequestID: requestID, AttemptID: id}, true, ""
+}
+
+// continuationRefusal explains why attempt id cannot be continued now, or returns "" when it can.
+// submitComposer has already refused while a host request is unacknowledged.
+func (m model) continuationRefusal(id int64) string {
+	current := m.continuableAttempt()
 	switch {
-	case m.busy || m.pending != nil:
-		return "A host request is still unacknowledged; Ctrl+R retries it"
+	case current == 0:
+		return fmt.Sprintf("No uncertain attempt is awaiting continuation; attempt #%d was not continued", id)
+	case id != current:
+		return fmt.Sprintf("Attempt #%d is not the uncertain attempt awaiting continuation; that is attempt #%d", id, current)
 	case len(m.decisions) > 0:
 		return "Answer the waiting Memory decision before continuing an attempt"
 	case m.compactContinuation():
@@ -815,92 +794,11 @@ func (m model) compactContinuation() bool {
 	return m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width
 }
 
-// continuationPrompt is the question an open continuation shows; the Thread body and notice row both carry it.
-func continuationPrompt(id int64) string {
-	return fmt.Sprintf("Continue attempt #%d? y confirms · any other key keeps it uncertain", id)
-}
-
 const continuationWarning = "Continuing may repeat external effects."
 
-// confirmContinuation asks before continuing; continuing may repeat external effects, so one key never starts it.
-// The question becomes answerable only when continuationShown reports the frame that shows it, so input typed ahead of that frame cannot confirm.
-func (m model) confirmContinuation() (model, tea.Cmd) {
-	id := m.continuableAttempt()
-	if id == 0 {
-		m.notice = "No uncertain attempt is waiting for continuation"
-		return m, nil
-	}
-	if refusal := m.continuationRefusal(); refusal != "" {
-		m.notice = refusal
-		return m, nil
-	}
-	m.continueAsk++
-	m.continueConfirm = id
-	m.continueShown = false
-	m.surface = "Thread"
-	m.scroll = 0
-	m.notice = continuationPrompt(id)
-	if m = m.keepContinuationAnswerable(); m.continueConfirm == 0 {
-		return m, nil
-	}
-	ask := m.continueAsk
-	return m, func() tea.Msg { return continuationShown{ask: ask} }
-}
-
-// keepContinuationAnswerable closes an open question whose attempt, gates, or on-screen question and warning no longer hold.
-func (m model) keepContinuationAnswerable() model {
-	id := m.continueConfirm
-	if id == 0 {
-		return m
-	}
-	if m.continuableAttempt() != id {
-		return m.closeContinuation(fmt.Sprintf("Attempt #%d is no longer awaiting continuation; nothing was requested", id))
-	}
-	if refusal := m.continuationRefusal(); refusal != "" {
-		return m.closeContinuation(refusal)
-	}
-	rendered := strings.Join(strings.Fields(ansi.Strip(m.View().Content)), " ")
-	if !strings.Contains(rendered, continuationPrompt(id)) || !strings.Contains(rendered, continuationWarning) {
-		return m.closeContinuation(fmt.Sprintf("Continuation question for attempt #%d could not stay on screen; nothing was requested", id))
-	}
-	return m
-}
-
-func (m model) closeContinuation(notice string) model {
-	m.continueConfirm = 0
-	m.continueShown = false
-	m.notice = notice
-	return m
-}
-
-// answerContinuation consumes the key that answers the confirmation, so an unrelated key neither continues nor edits the draft.
-func (m model) answerContinuation(msg tea.KeyPressMsg) (model, tea.Cmd) {
-	id := m.continueConfirm
-	shown := m.continueShown
-	switch {
-	case msg.String() != "y":
-		return m.closeContinuation(fmt.Sprintf("Continuation not requested; attempt #%d stays uncertain", id)), nil
-	case !shown:
-		return m.closeContinuation(fmt.Sprintf("Continuation canceled: y arrived before the question was shown; attempt #%d stays uncertain", id)), nil
-	case msg.IsRepeat:
-		return m.closeContinuation(fmt.Sprintf("Continuation canceled: a held key cannot confirm; attempt #%d stays uncertain", id)), nil
-	}
-	m = m.closeContinuation("")
-	if m.continuableAttempt() != id {
-		m.notice = fmt.Sprintf("Attempt #%d is no longer awaiting continuation; nothing was requested", id)
-		return m, nil
-	}
-	if refusal := m.continuationRefusal(); refusal != "" {
-		m.notice = refusal
-		return m, nil
-	}
-	requestID, err := newRequestID()
-	if err != nil {
-		m.notice = err.Error()
-		return m, nil
-	}
-	req := protocol.Request{Command: "continue-attempt", Space: m.space, RequestID: requestID, AttemptID: id}
-	return m.submitRequest(req, false)
+// continuationHint names the exact command that continues attempt id.
+func continuationHint(id int64) string {
+	return fmt.Sprintf("Send /attempt-continue %d to continue it; uncertainty is not canceled away", id)
 }
 
 func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, tea.Cmd) {
@@ -1009,6 +907,9 @@ func (m model) parseSlashCommand(text, requestID string) (protocol.Request, bool
 		req, ok := connectionRequest(trimmed, requestID, m.connections)
 		req.Space = m.space
 		return req, ok, connectionUsage()
+	}
+	if len(parts) > 0 && parts[0] == "/attempt-continue" {
+		return m.continuationRequest(parts, requestID)
 	}
 	if len(parts) > 0 && (parts[0] == "/routines" || strings.HasPrefix(parts[0], "/routine-")) {
 		req, ok := routineRequest(m.space, trimmed, requestID)
