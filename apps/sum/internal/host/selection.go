@@ -153,7 +153,7 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 			args = append(args, "--facts", facts)
 		}
 	}
-	envelope, err := h.routesOf().Invoke(ctx, h.helperCheckout, cwd, timeout, args)
+	envelope, err := h.selectRoutes(len(live) > 0).Invoke(ctx, h.helperCheckout, cwd, timeout, args)
 	if err != nil {
 		return store.WorkTask{}, err
 	}
@@ -263,6 +263,19 @@ func (h *Host) remainderLive() ([]string, time.Duration, error) {
 		args = append(args, "--remainder-live", provider)
 	}
 	return append(args, "--remainder-bin", h.remainderBin), liveSelectTimeout, nil
+}
+
+// selectRoutes returns the invoker for one select. Whether it collects live
+// usage evidence is host-owned state, so the default resolver forwards the
+// variables Remainder needs only then, never because an option value happens
+// to look like a live-collection flag.
+func (h *Host) selectRoutes(live bool) route.Invoker {
+	invoker := h.routesOf()
+	if discover, ok := invoker.(route.DiscoverInvoker); ok {
+		discover.LiveRemainder = live
+		return discover
+	}
+	return invoker
 }
 
 func (h *Host) admitWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
@@ -1744,7 +1757,7 @@ func (h *Host) bindFixedArgv(ctx context.Context, req *protocol.Request, selecti
 			return liveErr
 		}
 		selectArgs = append(selectArgs, live...)
-		envelope, invokeErr := h.routesOf().Invoke(ctx, h.helperCheckout, req.Cwd, timeout, selectArgs)
+		envelope, invokeErr := h.selectRoutes(len(live) > 0).Invoke(ctx, h.helperCheckout, req.Cwd, timeout, selectArgs)
 		if invokeErr != nil || envelope.State != "completed" || !decisionDigestMatches(envelope.Output, stored.Digest, stored.Executable) || !currentLaunchFactsMatch(envelope.Output, selection) {
 			return errors.New("launch refused: argv does not match the verified launch")
 		}
