@@ -565,6 +565,7 @@ func TestDistinctEventFailuresQueueAndDrainInOrder(t *testing.T) {
 	routine := fixture.createEnabled(t, func(spec *store.RoutineSpec) {
 		spec.Steps = []store.RoutineStepSpec{{StepID: "summarize", Kind: store.RoutineStepEngineSynthesize, Template: "summarize the CI failure"}}
 		spec.SpendPolicy.MaxEngineSteps = 1
+		allowTestSynthesisAdmission(t, spec)
 	})
 	ctx := context.Background()
 	if err := fixture.service.executeEventPoll(ctx, routine.RoutineID); err != nil {

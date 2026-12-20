@@ -246,7 +246,7 @@ func TestApprovedHostLaunchKeepsOneWriterAcrossRestart(t *testing.T) {
 	if created.Error != "" || created.Task == nil || created.Task.Group != "backlog" {
 		t.Fatalf("create: %+v", created)
 	}
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" || started.Task.Lifecycle != "active" || started.Task.Group != "queued" {
 		t.Fatalf("start: %+v", started)
 	}
@@ -345,7 +345,7 @@ func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) 
 		return out
 	}
 	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Lost launch", Policy: "on-request"})
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatal(started.Error)
 	}
@@ -359,7 +359,7 @@ func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) 
 		t.Fatal("ambiguous launch allowed a second writer")
 	}
 	other := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "other", Text: "Missing binary", Policy: "on-request"})
-	started = call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: other.Task.ID})
+	started = call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: other.Task.ID, RequestID: "test-start-other-task", ExpectedRevision: other.Task.Revision})
 	if started.Error != "" {
 		t.Fatal(started.Error)
 	}
@@ -412,7 +412,7 @@ func TestApprovedSendFollowsStatusAndConfirmsOnlyDirectoryTrust(t *testing.T) {
 		return out
 	}
 	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Send", Policy: "on-request"})
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatal(started.Error)
 	}
@@ -508,7 +508,7 @@ func TestApprovedUnreportedLiveStatusWaitsBeforeSend(t *testing.T) {
 		return out
 	}
 	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Wait", Policy: "on-request"})
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatal(started.Error)
 	}
@@ -581,7 +581,7 @@ func TestApprovedTrustPromptKeysAndSettlingSend(t *testing.T) {
 		return out
 	}
 	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Settle", Policy: "on-request"})
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatal(started.Error)
 	}
@@ -639,7 +639,7 @@ func TestApprovedPreStatusTrustDialogIsReadWithoutAStatusWait(t *testing.T) {
 		return out
 	}
 	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Trust", Policy: "on-request"})
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatal(started.Error)
 	}
@@ -703,7 +703,7 @@ func TestApprovedUndeliveredSendStaysUnsent(t *testing.T) {
 		return out
 	}
 	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Settle", Policy: "on-request"})
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatal(started.Error)
 	}
@@ -754,7 +754,7 @@ func TestApprovedDoneDuringSettleStillSends(t *testing.T) {
 		return out
 	}
 	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: "create", Text: "Done", Policy: "on-request"})
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatal(started.Error)
 	}
@@ -960,7 +960,7 @@ func TestManualGitLaunchUsesATaskWorktree(t *testing.T) {
 	if created.Error != "" || created.Task == nil {
 		t.Fatalf("create: %+v", created)
 	}
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: "test-start-task", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatalf("start: %+v", started)
 	}

@@ -153,7 +153,7 @@ func TestApprovedLostRunKeepsSharedClaimAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestApprovedLostRunKeepsSharedClaimAcrossReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: checkout}
-	_, err = h.launchWorker(ctx, req, now)
+	_, err = h.launchWorker(ctx, req, now, "")
 	if err == nil {
 		t.Fatal("lost Run reply accepted")
 	}
@@ -215,12 +215,12 @@ func TestApprovedLostRunKeepsSharedClaimAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err = h.store.StartTask(ctx, "work", other.ID, now)
+	other, err = startStoreTaskForTest(h.store, ctx, "work", other.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.TaskID = other.ID
-	if _, err = h.launchWorker(ctx, req, now); err == nil || !strings.Contains(err.Error(), "settle the claimed writer first") {
+	if _, err = h.launchWorker(ctx, req, now, ""); err == nil || !strings.Contains(err.Error(), "settle the claimed writer first") {
 		t.Fatalf("Thread contender did not hit the saved writer hold: %v", err)
 	}
 	t.Logf("Thread contender: %s", err)

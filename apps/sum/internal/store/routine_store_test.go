@@ -404,6 +404,33 @@ func TestBurstTicksBeforeAdmissionUseOneQueuedOccurrenceAndThenCoalesce(t *testi
 	}
 }
 
+func TestRoutineSynthesisAdmissionSpecSurvivesImmutableRevisionStorage(t *testing.T) {
+	s := openRoutineStore(t)
+	connection, grant := routineConnectionFixture(t, s)
+	spec := routineSpecFixture(connection, grant)
+	spec.Steps = []RoutineStepSpec{{StepID: "synthesize", Kind: RoutineStepEngineSynthesize, Template: "Summarize the source"}}
+	spec.PermittedConnections = []RoutineConnectionBinding{}
+	spec.Cwd = t.TempDir()
+	spec.SpendPolicy = RoutineSpendPolicy{Route: "included-allowance", PaidFallback: "denied", MaxEngineSteps: 1, MaxOutputBytes: 4096, AdmissionRole: "worker", AdmissionPolicyPath: filepath.Join(t.TempDir(), "policy.json"), AdmissionCoordination: filepath.Join(t.TempDir(), "admission"), AdmissionPreference: "balance-included-capacity", AdmissionRequire: []string{"code"}}
+	routine, revision, err := s.CreateRoutine(context.Background(), "work", "create-synthesis-admission", spec, 1002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revision.SpendPolicy.AdmissionRole != "worker" || revision.SpendPolicy.AdmissionPolicyPath != spec.SpendPolicy.AdmissionPolicyPath || revision.SpendPolicy.AdmissionCoordination != spec.SpendPolicy.AdmissionCoordination || len(revision.SpendPolicy.AdmissionRequire) != 1 || revision.SpendPolicy.AdmissionRequire[0] != "code" {
+		t.Fatalf("admission policy did not survive immutable storage: %+v", revision.SpendPolicy)
+	}
+	if revision.Cwd != spec.Cwd {
+		t.Fatalf("execution checkout did not survive immutable storage: %+v", revision)
+	}
+	_, inspected, err := s.InspectRoutine(context.Background(), "work", routine.RoutineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inspected.SpendPolicy.AdmissionRole != "worker" || inspected.SpendPolicy.AdmissionPreference != "balance-included-capacity" {
+		t.Fatalf("inspection lost admission policy: %+v", inspected.SpendPolicy)
+	}
+}
+
 func TestRoutineSpecValidationRejectsUnsafeDrafts(t *testing.T) {
 	s := openRoutineStore(t)
 	connection, grant := routineConnectionFixture(t, s)
@@ -426,11 +453,23 @@ func TestRoutineSpecValidationRejectsUnsafeDrafts(t *testing.T) {
 		},
 		"engine steps exceed spend boundary": func(spec *RoutineSpec) {
 			spec.Steps = append(spec.Steps, RoutineStepSpec{StepID: "synthesize", Kind: RoutineStepEngineSynthesize, Template: "Summarize"})
+			spec.Cwd = "/tmp"
 			spec.SpendPolicy.Route = "included-allowance"
 			spec.SpendPolicy.MaxEngineSteps = 0
+			spec.SpendPolicy.AdmissionRole = "worker"
+			spec.SpendPolicy.AdmissionPolicyPath = "/tmp/policy.json"
 		},
 		"engine synthesis requires included allowance": func(spec *RoutineSpec) {
 			spec.Steps = append(spec.Steps, RoutineStepSpec{StepID: "synthesize", Kind: RoutineStepEngineSynthesize, Template: "Summarize"})
+			spec.Cwd = "/tmp"
+			spec.SpendPolicy.MaxEngineSteps = 1
+			spec.SpendPolicy.AdmissionRole = "worker"
+			spec.SpendPolicy.AdmissionPolicyPath = "/tmp/policy.json"
+		},
+		"engine synthesis requires admission authority": func(spec *RoutineSpec) {
+			spec.Steps = append(spec.Steps, RoutineStepSpec{StepID: "synthesize", Kind: RoutineStepEngineSynthesize, Template: "Summarize"})
+			spec.Cwd = "/tmp"
+			spec.SpendPolicy.Route = "included-allowance"
 			spec.SpendPolicy.MaxEngineSteps = 1
 		},
 	}

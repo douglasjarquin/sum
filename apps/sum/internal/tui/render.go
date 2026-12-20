@@ -561,7 +561,7 @@ func (m model) renderLegacyProjections(width int) []string {
 		lines = appendWrapped(lines, safeText(m.resultExport.Text), width)
 	}
 	for _, source := range m.servedSources {
-		lines = append(lines, fmt.Sprintf("Served %s %s · scope %s · revision %d · hash %s", safeText(source.SourceType), safeText(source.Name), safeText(source.Scope), source.Revision, safeText(source.ContentHash)))
+		lines = append(lines, fmt.Sprintf("Served %s %s · scope %s · revision %d · hash %s · delivery %s · delivered_at %d · handoff %s", safeText(source.SourceType), safeText(source.Name), safeText(source.Scope), source.Revision, safeText(source.ContentHash), safeText(source.DeliveryState), source.DeliveredAt, safeText(source.HandoffRef)))
 	}
 	return lines
 }
@@ -989,7 +989,7 @@ func (m model) renderMemory(width int) []string {
 	if len(m.servedSources) > 0 {
 		lines = append(lines, "Served source revisions")
 		for _, served := range m.servedSources {
-			lines = append(lines, fmt.Sprintf("%s · %s · rev %d · hash %s", safeText(served.SourceType), safeText(served.Name), served.Revision, safeText(served.ContentHash)))
+			lines = append(lines, fmt.Sprintf("%s · %s · rev %d · hash %s · delivery %s · delivered_at %d · handoff %s", safeText(served.SourceType), safeText(served.Name), served.Revision, safeText(served.ContentHash), safeText(served.DeliveryState), served.DeliveredAt, safeText(served.HandoffRef)))
 		}
 	}
 	return lines

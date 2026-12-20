@@ -73,7 +73,7 @@ func TestApprovedSuccessfulLaunchDoesNotReconcileConfirmedActiveReceipt(t *testi
 	defer h.Close()
 	invoker := &countLiveReconcile{delegate: route.DiscoverInvoker{Root: repo}}
 	h.SetRoutes(invoker)
-	result, err := h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: checkout, Coordination: namespace}, now)
+	result, err := h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: checkout, Coordination: namespace}, now, "")
 	if err != nil {
 		seen, inspectErr := h.store.InspectTask(ctx, "work", task.ID, now)
 		t.Fatalf("launch failed: %v; persisted task: %+v; inspect: %v", err, seen, inspectErr)

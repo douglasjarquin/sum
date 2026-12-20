@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 )
 
-type Rejection struct{ Message string }
+type Rejection struct {
+	Message string
+	Kind    string
+}
 
 func (r *Rejection) Error() string { return r.Message }
 
@@ -33,7 +36,7 @@ func Call(ctx context.Context, socket string, req Request) (Response, error) {
 		return result, errors.New("unsupported host protocol version")
 	}
 	if result.Error != "" {
-		return result, &Rejection{Message: result.Error}
+		return result, &Rejection{Message: result.Error, Kind: result.ErrorKind}
 	}
 	if req.Command == "attach-worker" && (result.Attach == "" || !filepath.IsAbs(result.AttachSocket)) {
 		return result, errors.New("host did not return a verified absolute HC attach socket")

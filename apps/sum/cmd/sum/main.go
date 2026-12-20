@@ -72,20 +72,209 @@ func probeExistingHost(socket string) (bool, error) {
 	return false, fmt.Errorf("cannot safely determine existing host state before service operation: %w", err)
 }
 
+func rootUsage() string {
+	return `sum - operate the optional Sum Thread application
+
+usage:
+  sum host setup|start|run|status|stop|uninstall
+  sum connections ...
+  sum routines ...
+  sum tasks ...
+  sum results ...
+  sum backup [--json] [--runtime DIR] DEST
+  sum restore [--json] [--runtime DIR] BACKUP
+  sum engine login [MODEL] | sum engine logout
+  sum tui [--space NAME]
+  sum doctor [--json] [--export PATH]
+  sum diagnostics [--json] [--export PATH]
+  sum version
+
+Use "sum COMMAND --help", "sum COMMAND -h", or "sum COMMAND help" for
+command-specific usage. There is no separate "sum service" supervisor command;
+use the sum host service commands shown by "sum service --help".`
+}
+
+func hostUsage() string {
+	return `sum host - run and supervise the local host
+
+usage:
+  sum host setup      install and start the user-service definition
+  sum host start      start the configured user service
+  sum host run        run the host in the foreground
+  sum host status     print supervisor and host socket status
+  sum host stop       stop the supervised service or close foreground admission
+  sum host uninstall  remove the user-service definition and retain state`
+}
+
+func hostSubcommandUsage(sub string) string {
+	switch sub {
+	case "setup":
+		return "usage: sum host setup\n\nInstall and start the user-service definition. Stop a running compatible host before setup."
+	case "start":
+		return "usage: sum host start\n\nStart the configured user service. This is a no-op when a compatible host is already reachable."
+	case "run":
+		return "usage: sum host run\n\nRun the host in the foreground using the configured state directory."
+	case "status":
+		return "usage: sum host status\n\nPrint supervisor configuration, runtime state, session prerequisite, and host socket reachability."
+	case "stop":
+		return "usage: sum host stop\n\nStop a configured supervised service and close admission on a reachable foreground host."
+	case "uninstall":
+		return "usage: sum host uninstall\n\nRemove the user-service definition after stopping it. Application state is retained."
+	default:
+		return hostUsage()
+	}
+}
+
+func engineUsage() string {
+	return `sum engine - manage the isolated Pi engine credential
+
+usage:
+  sum engine login [MODEL]
+  sum engine logout
+  sum engine auth-lock --profile DIR`
+}
+
+func engineSubcommandUsage(sub string) string {
+	if sub == "login" {
+		return "usage: sum engine login [MODEL]\n\nStart the interactive isolated Pi sign-in. The default model is the application default when MODEL is omitted."
+	}
+	if sub == "logout" {
+		return "usage: sum engine logout\n\nRemove the isolated local Pi credential. This does not revoke the provider authorization."
+	}
+	if sub == "auth-lock" {
+		return "usage: sum engine auth-lock --profile DIR\n\nHold the kernel-managed isolated Pi credential lock until stdin closes. This is an internal sidecar helper command."
+	}
+	return engineUsage()
+}
+
+func tuiUsage() string {
+	return `usage: sum tui [--space NAME]
+
+Open the operator terminal UI. Without --space, sum tui first prompts for a space.
+If no host is reachable, the TUI starts a configured supervised host when one exists.`
+}
+
+func serviceUsage() string {
+	return `sum service - compatibility guidance
+
+There is no separate "sum service" command in this distribution.
+Use these host service commands instead:
+  sum host setup      install and start the user-service definition
+  sum host start      start the configured user service
+  sum host stop       stop the supervised service or close foreground admission
+  sum host status     print supervisor and host socket status
+  sum host uninstall  remove the user-service definition and retain state`
+}
+
+func versionUsage() string {
+	return "usage: sum version\n\nPrint the linked application version and commit metadata."
+}
+
+func doctorUsage() string {
+	return "usage: sum doctor [--json] [--export PATH]\n       sum diagnostics [--json] [--export PATH]\n\nRun local health probes and optionally write a redacted diagnostic export."
+}
+
+func backupUsage() string {
+	return "usage: sum backup [--json] [--runtime DIR] DEST\n\nWrite a verified backup of the host runtime to DEST."
+}
+
+func restoreUsage() string {
+	return "usage: sum restore [--json] [--runtime DIR] BACKUP\n\nRestore a verified backup into the host runtime. Review reconciliation before starting the host."
+}
+
+func helpToken(arg string) bool {
+	return arg == "--help" || arg == "-h" || arg == "help"
+}
+
+func helpFlagPresent(args []string) bool {
+	for _, arg := range args {
+		if arg == "--help" || arg == "-h" {
+			return true
+		}
+	}
+	return false
+}
+
+func helpRequested(args []string) bool {
+	return len(args) != 0 && args[0] == "help" || helpFlagPresent(args)
+}
+
+func printCLIUsage(text string) {
+	fmt.Fprintln(cliStdout, text)
+}
+
+func validHostSubcommand(sub string) bool {
+	switch sub {
+	case "setup", "start", "run", "status", "stop", "uninstall":
+		return true
+	default:
+		return false
+	}
+}
+
+func hostHelp(args []string) bool {
+	if len(args) < 2 || args[0] != "host" {
+		return false
+	}
+	if helpToken(args[1]) {
+		printCLIUsage(hostUsage())
+		return true
+	}
+	if validHostSubcommand(args[1]) && helpRequested(args[2:]) {
+		printCLIUsage(hostSubcommandUsage(args[1]))
+		return true
+	}
+	return false
+}
+
+func engineHelp(args []string) bool {
+	if len(args) == 0 || args[0] != "engine" {
+		return false
+	}
+	if len(args) >= 2 && helpToken(args[1]) {
+		printCLIUsage(engineUsage())
+		return true
+	}
+	if len(args) >= 2 && (args[1] == "login" || args[1] == "logout" || args[1] == "auth-lock") && helpRequested(args[2:]) {
+		printCLIUsage(engineSubcommandUsage(args[1]))
+		return true
+	}
+	return false
+}
+
 func run(args []string) error {
 	base, err := service.StateDir()
 	if err != nil {
 		return err
 	}
 	dir := filepath.Join(base, "sum", "runtime")
-	if len(args) == 1 && args[0] == "version" {
-		fmt.Println(buildinfo.String())
+	if len(args) != 0 && helpToken(args[0]) {
+		printCLIUsage(rootUsage())
 		return nil
 	}
+	if len(args) >= 1 && args[0] == "version" {
+		if helpRequested(args[1:]) {
+			printCLIUsage(versionUsage())
+			return nil
+		}
+		if len(args) == 1 {
+			fmt.Println(buildinfo.String())
+			return nil
+		}
+		return errors.New(versionUsage())
+	}
 	if len(args) >= 1 && (args[0] == "doctor" || args[0] == "diagnostics") {
+		if helpRequested(args[1:]) {
+			printCLIUsage(doctorUsage())
+			return nil
+		}
 		return runDoctor(base, args[1:])
 	}
 	if len(args) >= 1 && args[0] == "backup" {
+		if helpRequested(args[1:]) {
+			printCLIUsage(backupUsage())
+			return nil
+		}
 		return runBackup(dir, args[1:])
 	}
 	if len(args) >= 1 && args[0] == "connections" {
@@ -102,11 +291,45 @@ func run(args []string) error {
 		}
 		return err
 	}
+	if len(args) >= 1 && args[0] == "tasks" {
+		err := runTasks(dir, args[1:])
+		if errors.Is(err, errHelpRequested) {
+			return nil
+		}
+		return err
+	}
+	if len(args) >= 1 && args[0] == "results" {
+		err := runResults(dir, args[1:])
+		if errors.Is(err, errHelpRequested) {
+			return nil
+		}
+		return err
+	}
 	if len(args) >= 1 && args[0] == "restore" {
+		if helpRequested(args[1:]) {
+			printCLIUsage(restoreUsage())
+			return nil
+		}
 		return runRestore(dir, args[1:])
+	}
+	if len(args) >= 1 && args[0] == "service" {
+		if len(args) == 1 || helpRequested(args[1:]) {
+			printCLIUsage(serviceUsage())
+			return nil
+		}
+		return errors.New(serviceUsage())
+	}
+	if len(args) >= 1 && args[0] == "tui" && helpRequested(args[1:]) {
+		printCLIUsage(tuiUsage())
+		return nil
+	}
+	if hostHelp(args) || engineHelp(args) {
+		return nil
 	}
 	if len(args) >= 2 && args[0] == "engine" {
 		switch args[1] {
+		case "auth-lock":
+			return runEngineAuthLock(args[2:])
 		case "login":
 			if len(args) > 3 {
 				return errors.New("usage: sum engine login [MODEL]")
@@ -120,19 +343,7 @@ func run(args []string) error {
 			if len(args) != 2 {
 				return errors.New("usage: sum engine logout")
 			}
-			profile := filepath.Join(base, "sum", "engine")
-			if err := privateDirectory(profile); errors.Is(err, os.ErrNotExist) {
-				fmt.Println("isolated local credential removed")
-				return nil
-			} else if err != nil {
-				return err
-			}
-			err := os.Remove(filepath.Join(profile, "auth.json"))
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			fmt.Println("isolated local credential removed")
-			return nil
+			return logoutEngine(base)
 		}
 		return errors.New("usage: sum engine login [MODEL] | logout")
 	}
@@ -174,7 +385,7 @@ func run(args []string) error {
 		return tui.Run(socket, space)
 	}
 	if len(args) != 2 || args[0] != "host" {
-		return errors.New("usage: sum host setup|start|run|status|stop|uninstall | sum connections ... | sum routines ... | sum backup [--json] [--runtime DIR] DEST | sum restore [--json] [--runtime DIR] BACKUP | sum engine login [MODEL]|logout | sum tui [--space NAME] | sum doctor [--json] [--export PATH] | sum version")
+		return errors.New(rootUsage())
 	}
 	switch args[1] {
 	case "setup":
@@ -264,6 +475,6 @@ func run(args []string) error {
 		}
 		return serviceErr
 	default:
-		return errors.New("usage: sum host setup|start|run|status|stop|uninstall")
+		return errors.New(hostUsage())
 	}
 }

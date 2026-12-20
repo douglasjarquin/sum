@@ -217,7 +217,7 @@ func TestVerifiedControlPathsUseOriginalCoreForSendKeysReadAndInterrupt(t *testi
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		t.Fatalf("launch for verified control path: %v", err)
 	}
@@ -291,7 +291,7 @@ func TestVerifiedControlSendRetriesUnsettledOutputThroughSendWorker(t *testing.T
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		t.Fatalf("launch for unsettled send retry: %v", err)
 	}
@@ -431,7 +431,7 @@ func TestPostDispatchReadbackTimeoutRecordsAmbiguousAndClearsInFlight(t *testing
 	core.hangGet = true
 	core.mu.Unlock()
 	started := time.Now()
-	_, err = h.launchWorker(context.Background(), req, 1700000000000)
+	_, err = h.launchWorker(context.Background(), req, 1700000000000, "")
 	if err == nil || !strings.Contains(err.Error(), "hc readback is not readable") {
 		t.Fatalf("hung post-dispatch readback error: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestVerifiedControlOperationsHaveServerSideDeadlines(t *testing.T) {
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		t.Fatalf("launch for control deadline: %v", err)
 	}
@@ -618,7 +618,7 @@ func TestPublishPendingCustodyRejectionContainsStartedTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -745,7 +745,7 @@ func TestRejectedStartedLaunchContainment(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(core)
 			}
-			_, err = h.launchWorker(context.Background(), req, 1700000000000)
+			_, err = h.launchWorker(context.Background(), req, 1700000000000, "")
 			if err == nil || !strings.Contains(err.Error(), "launch refused: HC readback does not match the verified launch") {
 				t.Fatalf("containment launch error: %v", err)
 			}
@@ -804,7 +804,7 @@ func TestReadWorkerReturnsPlainScreenTextForLiveAndFinishedTerminals(t *testing.
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	if _, err = h.launchWorker(ctx, req, now); err != nil {
+	if _, err = h.launchWorker(ctx, req, now, ""); err != nil {
 		t.Fatalf("launch for plain read evidence: %v", err)
 	}
 	core.mu.Lock()
@@ -870,7 +870,7 @@ func TestAttachWorkerReturnsVerifiedSocketAndRefusesUnverifiedTargets(t *testing
 			req, task := prepareAuthorityLaunch(t, h, dir, nil)
 			ctx := context.Background()
 			const now int64 = 1700000000000
-			task, err = h.launchWorker(ctx, req, now)
+			task, err = h.launchWorker(ctx, req, now, "")
 			if err != nil {
 				t.Fatalf("launch for attach verification: %v", err)
 			}
@@ -926,7 +926,7 @@ func TestAttachWorkerReturnsCanonicalSocketForRelativeHCOverride(t *testing.T) {
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		t.Fatalf("launch for relative attach socket: %v", err)
 	}
@@ -958,7 +958,7 @@ func TestAttachWorkerKeepsTheVerifiedSocketWhenResolutionChanges(t *testing.T) {
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		t.Fatalf("launch for attach resolution change: %v", err)
 	}
@@ -1011,7 +1011,7 @@ func TestAttachWorkerReadbackTimeoutAndCloseCancellation(t *testing.T) {
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
 	ctx := context.Background()
 	const now int64 = 1700000000000
-	task, err = h.launchWorker(ctx, req, now)
+	task, err = h.launchWorker(ctx, req, now, "")
 	if err != nil {
 		t.Fatalf("launch for hung attach readback: %v", err)
 	}

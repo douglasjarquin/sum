@@ -132,7 +132,7 @@ func TestRealHCProductionLaunchReadbackAndObservationSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestRealHCProductionLaunchReadbackAndObservationSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv := []string{worker}
-	task, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: argv, Parentage: "no_parent", Cwd: checkout}, now)
+	task, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: argv, Parentage: "no_parent", Cwd: checkout}, now, "")
 	if err != nil {
 		t.Fatalf("real HC production launch: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestRealHCRejectedStartedLaunchIsContained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestRealHCRejectedStartedLaunchIsContained(t *testing.T) {
 	if err = os.WriteFile(worker, []byte("#!/bin/sh\nprintf 'sum-containment-marker\n'\nwhile :; do sleep 1; done\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: []string{worker}, Parentage: "no_parent", Cwd: checkout}, now)
+	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: []string{worker}, Parentage: "no_parent", Cwd: checkout}, now, "")
 	if err == nil || !strings.Contains(err.Error(), "current machine or account authority is unavailable") {
 		t.Fatalf("authority-mismatched real launch error: %v", err)
 	}
@@ -313,7 +313,7 @@ func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv := []string{worker}
-	task, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: argv, Parentage: "no_parent", Cwd: checkout}, now)
+	task, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: argv, Parentage: "no_parent", Cwd: checkout}, now, "")
 	if err != nil {
 		t.Fatalf("real HC restart launch: %v", err)
 	}

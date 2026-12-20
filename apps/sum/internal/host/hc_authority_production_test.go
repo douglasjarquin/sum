@@ -325,7 +325,7 @@ func prepareAuthorityLaunch(t *testing.T, h *Host, dir string, selection *store.
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +390,7 @@ func TestProductionLaunchRefusesInvalidAccountMachineAndCoreBeforeRun(t *testing
 			core.mu.Unlock()
 			h := authorityTestHost(t, dir, core.socket, tc.configured)
 			req, task := prepareAuthorityLaunch(t, h, dir, tc.selection())
-			_, err = h.launchWorker(context.Background(), req, 1700000000000)
+			_, err = h.launchWorker(context.Background(), req, 1700000000000, "")
 			if err == nil {
 				t.Fatal("invalid authority launched")
 			}
@@ -450,7 +450,10 @@ func TestProductionLaunchAuthorityAccountChangeRefusesPublicationAfterRun(t *tes
 	revoking := &revokingLaunchAuthority{inner: productionLaunchAuthority{host: h}, host: h}
 	h.launchAuthority = revoking
 	req, task := prepareAuthorityLaunch(t, h, dir, nil)
-	_, err = h.launchWorker(context.Background(), req, 1700000000000)
+	if _, err = h.store.EditMemory(context.Background(), "work", "authority-memory", "notes", "knowledge prepared but not delivered", "space", "", 0, "tester", "test", 1700000000000); err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.launchWorker(context.Background(), req, 1700000000000, "")
 	if err == nil || !strings.Contains(err.Error(), "authority") {
 		t.Fatalf("mid-flight revocation error: %v", err)
 	}
@@ -466,6 +469,10 @@ func TestProductionLaunchAuthorityAccountChangeRefusesPublicationAfterRun(t *tes
 	}
 	if len(seen.Intents) != 1 || seen.Intents[0].State != "ambiguous" || seen.Intents[0].Address != "t1" {
 		t.Fatalf("revoked launch was not kept unresolved: %+v", seen.Intents)
+	}
+	served, servedErr := h.store.ServedSources(context.Background(), "work", 0, task.ID, seen.Intents[0].ID)
+	if servedErr != nil || len(served) != 1 || served[0].DeliveryState != store.ServedSourceAvailable || served[0].DeliveredAt != 0 {
+		t.Fatalf("revoked authority claimed delivered knowledge provenance: %+v %v", served, servedErr)
 	}
 	runs, _, _ := core.counts()
 	if runs != 1 {

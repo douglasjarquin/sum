@@ -107,7 +107,7 @@ func populateRepresentativeRuntime(t *testing.T, runtimeDir string) representati
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = database.StartTask(ctx, "ops", task.ID, now+1); err != nil {
+	if _, err = database.StartTaskGuarded(ctx, "ops", task.ID, now+1, store.TaskMutationGuard{RequestID: "representative-start-task", ExpectedRevision: task.Revision}); err != nil {
 		t.Fatal(err)
 	}
 	launch, err := database.BeginLaunch(ctx, "ops", task.ID, store.LaunchSpec{Profile: "grok-4-7-high-worker", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: runtimeDir})
@@ -160,7 +160,9 @@ func populateRepresentativeRuntime(t *testing.T, runtimeDir string) representati
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = database.RecordServedSources(ctx, "ops", 0, task.ID, launch.ID, []store.Memory{memory}, []store.SkillSource{skill}, now+8); err != nil {
+	memorySnapshot := store.ServedSource{SourceType: "memory", Name: memory.Name, Scope: memory.Scope, Location: memory.Location, Revision: memory.Revision, ContentHash: memory.ContentHash, Content: memory.Content, ServedAt: now + 8}
+	skillSnapshot := store.ServedSource{SourceType: "skill", Name: skill.Name, Scope: skill.Scope, ProjectRoot: skill.Root, Location: skill.Location, Revision: skill.Revision, ContentHash: skill.ContentHash, ServedAt: now + 8}
+	if err = database.RecordServedSnapshots(ctx, "ops", 0, task.ID, launch.ID, []store.ServedSource{memorySnapshot, skillSnapshot}, store.ServedSourceAvailable, "fixture-handoff", now+8); err != nil {
 		t.Fatal(err)
 	}
 	artifactPath := filepath.Join(runtimeDir, "artifacts", "evidence", "representative.diff")

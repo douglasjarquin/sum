@@ -28,7 +28,7 @@ func TestApprovedCanceledHelloSettlesExactSharedClaim(t *testing.T) {
 
 	h, task, runtimeDir, now := sharedNonstartHost(t, ctx, repo, dir, checkout, namespace, receipt.ID, mockLaunchAuthority{})
 	req := protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: checkout}
-	_, err = h.launchWorker(ctx, req, now)
+	_, err = h.launchWorker(ctx, req, now, "")
 	if err == nil {
 		t.Fatal("canceled hello accepted")
 	}
@@ -72,7 +72,7 @@ func TestApprovedPostClaimAuthorityRefusalSettlesExactClaim(t *testing.T) {
 
 	h, task, runtimeDir, now := sharedNonstartHost(t, ctx, repo, dir, checkout, namespace, receipt.ID, &refuseAfterClaimAuthority{})
 	req := protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: checkout}
-	_, err = h.launchWorker(ctx, req, now)
+	_, err = h.launchWorker(ctx, req, now, "")
 	if err == nil {
 		t.Fatal("canceled hello accepted")
 	}
@@ -141,7 +141,7 @@ func TestApprovedLostNonstartSettlementReplyIsNotRepeated(t *testing.T) {
 	dropped := &dropNonstartReply{delegate: h.routesOf()}
 	h.SetRoutes(dropped)
 	req := protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: checkout}
-	_, err = h.launchWorker(ctx, req, now)
+	_, err = h.launchWorker(ctx, req, now, "")
 	if err == nil {
 		t.Fatal("canceled hello accepted")
 	}
@@ -217,7 +217,7 @@ func TestApprovedUnreadableRecoveryPreservesExactEffect(t *testing.T) {
 	dropped := &dropNonstartReply{delegate: h.routesOf()}
 	h.SetRoutes(dropped)
 	req := protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: checkout}
-	_, err = h.launchWorker(ctx, req, now)
+	_, err = h.launchWorker(ctx, req, now, "")
 	if err == nil {
 		t.Fatal("canceled hello accepted")
 	}
@@ -440,7 +440,7 @@ func sharedNonstartHost(t *testing.T, ctx context.Context, repo, dir, checkout, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}

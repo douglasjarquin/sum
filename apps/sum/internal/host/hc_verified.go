@@ -439,7 +439,11 @@ func (r realLauncher) boundLaunch(ctx context.Context, spec store.LaunchSpec, in
 		return store.LaunchRecord{}, fmt.Errorf("%w: %v", hcclient.ErrNotSubmitted, err)
 	}
 	defer conn.Close()
-	params := map[string]any{"argv": spec.Argv, "cwd": spec.Cwd, "name": intent.Name, "no_notify": true, "labels": map[string]string{"sum_task": strconv.FormatInt(taskID, 10), "sum_attempt": strconv.FormatInt(intent.Ordinal, 10)}}
+	labels := map[string]string{"sum_task": strconv.FormatInt(taskID, 10), "sum_attempt": strconv.FormatInt(intent.Ordinal, 10)}
+	if spec.KnowledgeHandoff != "" {
+		labels["sum_knowledge"] = spec.KnowledgeHandoff
+	}
+	params := map[string]any{"argv": spec.Argv, "cwd": spec.Cwd, "name": intent.Name, "no_notify": true, "labels": labels}
 	switch spec.Parentage {
 	case "no_parent":
 		params["no_parent"] = true

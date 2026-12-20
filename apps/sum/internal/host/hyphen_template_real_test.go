@@ -117,7 +117,7 @@ func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			task, err = h.store.StartTask(ctx, "work", task.ID, now)
+			task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -180,7 +180,7 @@ func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	unverifiedTask, err = h.store.StartTask(context.Background(), "work", unverifiedTask.ID, 1700000000000)
+	unverifiedTask, err = startStoreTaskForTest(h.store, context.Background(), "work", unverifiedTask.ID, 1700000000000)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -87,7 +87,7 @@ func newReadbackAuthorityFixtureWithStart(t *testing.T, recordStart bool) readba
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestAuthorityChangeBeforeDispatchRefusesBeforeTerminalRun(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			task, err = h.store.StartTask(ctx, "work", task.ID, now)
+			task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -309,7 +309,7 @@ func TestAuthorityChangeBeforeDispatchRefusesBeforeTerminalRun(t *testing.T) {
 			if err = os.Mkdir(checkout, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: profile, Harness: "grok", Argv: []string{"grok"}, AccountEvidence: []string{"mock-account"}, Parentage: "no_parent", Cwd: checkout}, now)
+			_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: profile, Harness: "grok", Argv: []string{"grok"}, AccountEvidence: []string{"mock-account"}, Parentage: "no_parent", Cwd: checkout}, now, "")
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("authority change error=%v want substring %q", err, tc.want)
 			}

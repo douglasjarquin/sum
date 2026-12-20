@@ -254,6 +254,10 @@ var sumDomainTables = []string{
 	"attempt_served_sources",
 }
 
+var sumTaskMutationTables = []string{
+	"work_mutation_requests",
+}
+
 func sumSchemaTablesForVersion(version int64) ([]string, bool) {
 	if version < 1 || version > SchemaVersion {
 		return nil, false
@@ -279,6 +283,9 @@ func sumSchemaTablesForVersion(version int64) ([]string, bool) {
 	}
 	if version >= 9 {
 		tables = append(tables, sumDomainTables...)
+	}
+	if version >= 11 {
+		tables = append(tables, sumTaskMutationTables...)
 	}
 	return tables, true
 }
@@ -438,6 +445,27 @@ func foreignKeyOnColumn(ctx context.Context, db *sql.DB, table, column, referenc
 // later migrations. Ownership must prove them when the database claims the
 // corresponding user_version; a version label alone is never sufficient.
 var versionedSumColumnExpectations = map[int64]map[string][]sumColumnExpectation{
+	12: {
+		"work_intents": {
+			{name: "delegation_id", declaredType: "TEXT", notNull: true},
+		},
+	},
+	11: {
+		"attempt_served_sources": {
+			{name: "delivery_state", declaredType: "TEXT", notNull: true},
+			{name: "delivered_at", declaredType: "INTEGER", notNull: true},
+			{name: "handoff_ref", declaredType: "TEXT", notNull: true},
+		},
+		"work_mutation_requests": {
+			{name: "space_id", declaredType: "INTEGER", notNull: true, primaryKey: true},
+			{name: "request_id", declaredType: "TEXT", notNull: true, primaryKey: true},
+			{name: "mutation", declaredType: "TEXT", notNull: true},
+			{name: "task_id", declaredType: "INTEGER", notNull: true},
+			{name: "fingerprint", declaredType: "TEXT", notNull: true},
+			{name: "response_json", declaredType: "TEXT", notNull: true},
+			{name: "created_at", declaredType: "INTEGER", notNull: true},
+		},
+	},
 	10: {
 		"provider_questions": {
 			{name: "settlement_operation", declaredType: "TEXT", notNull: true},
@@ -484,6 +512,12 @@ func validateVersionedTableShape(ctx context.Context, db *sql.DB, version int64)
 				}
 				if expected.notNull && actual.notNull == 0 {
 					return fmt.Errorf("version %d table %s column %s is nullable", claimVersion, table, expected.name)
+				}
+				if expected.primaryKey && actual.primaryKey == 0 {
+					return fmt.Errorf("version %d table %s column %s is missing primary-key placement", claimVersion, table, expected.name)
+				}
+				if !expected.primaryKey && actual.primaryKey != 0 {
+					return fmt.Errorf("version %d table %s column %s has unexpected primary-key placement", claimVersion, table, expected.name)
 				}
 			}
 		}

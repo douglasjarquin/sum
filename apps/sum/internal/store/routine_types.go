@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -63,6 +64,7 @@ const (
 	RoutineRecoveryTransport       = "transport"
 	RoutineRecoveryRateLimit       = "rate_limit"
 	RoutineRecoveryQuotaWait       = "quota_wait"
+	RoutineRecoveryAdmissionWait   = "admission_wait"
 	RoutineRecoveryAuthFailure     = "auth_failure"
 	RoutineRecoverySettlementProof = "settlement_proof"
 
@@ -137,10 +139,15 @@ type RoutineConnectionBinding struct {
 }
 
 type RoutineSpendPolicy struct {
-	Route          string `json:"route"`
-	PaidFallback   string `json:"paid_fallback"`
-	MaxEngineSteps int64  `json:"max_engine_steps"`
-	MaxOutputBytes int64  `json:"max_output_bytes"`
+	Route                 string   `json:"route"`
+	PaidFallback          string   `json:"paid_fallback"`
+	MaxEngineSteps        int64    `json:"max_engine_steps"`
+	MaxOutputBytes        int64    `json:"max_output_bytes"`
+	AdmissionRole         string   `json:"admission_role,omitempty"`
+	AdmissionPolicyPath   string   `json:"admission_policy_path,omitempty"`
+	AdmissionCoordination string   `json:"admission_coordination,omitempty"`
+	AdmissionPreference   string   `json:"admission_preference,omitempty"`
+	AdmissionRequire      []string `json:"admission_require,omitempty"`
 }
 
 type RoutineSpec struct {
@@ -335,6 +342,7 @@ func normalizeRoutineSpec(spec RoutineSpec, now int64) RoutineSpec {
 	if spec.SpendPolicy.MaxOutputBytes == 0 {
 		spec.SpendPolicy.MaxOutputBytes = 64 * 1024
 	}
+	spec.SpendPolicy.AdmissionRequire = append([]string{}, spec.SpendPolicy.AdmissionRequire...)
 	return spec
 }
 
@@ -560,6 +568,34 @@ func validateRoutineSpec(spec RoutineSpec) error {
 	if engineSteps > 0 && spec.SpendPolicy.Route != "included-allowance" {
 		return errors.New("engine synthesis requires the included-allowance route")
 	}
+	admissionConfigured := spec.SpendPolicy.AdmissionRole != "" || spec.SpendPolicy.AdmissionPolicyPath != "" || spec.SpendPolicy.AdmissionCoordination != "" || spec.SpendPolicy.AdmissionPreference != "" || len(spec.SpendPolicy.AdmissionRequire) != 0
+	if engineSteps == 0 && admissionConfigured {
+		return errors.New("routine synthesis admission requires an engine synthesis step")
+	}
+	if engineSteps > 0 {
+		if spec.SpendPolicy.AdmissionRole == "" || len(spec.SpendPolicy.AdmissionRole) > 128 || strings.ContainsAny(spec.SpendPolicy.AdmissionRole, "\x00\r\n\t ") {
+			return errors.New("engine synthesis requires a bounded admission role")
+		}
+		if spec.SpendPolicy.AdmissionPolicyPath == "" || len(spec.SpendPolicy.AdmissionPolicyPath) > 4096 || !filepath.IsAbs(spec.SpendPolicy.AdmissionPolicyPath) || strings.ContainsAny(spec.SpendPolicy.AdmissionPolicyPath, "\x00\r\n") {
+			return errors.New("engine synthesis requires an absolute admission policy path")
+		}
+		if spec.SpendPolicy.AdmissionCoordination != "" && (len(spec.SpendPolicy.AdmissionCoordination) > 4096 || !filepath.IsAbs(spec.SpendPolicy.AdmissionCoordination) || strings.ContainsAny(spec.SpendPolicy.AdmissionCoordination, "\x00\r\n")) {
+			return errors.New("routine synthesis admission coordination must be an absolute private directory")
+		}
+		switch spec.SpendPolicy.AdmissionPreference {
+		case "", "preserve-preferred-capacity", "balance-included-capacity", "use-before-reset":
+		default:
+			return errors.New("routine synthesis admission preference is unknown")
+		}
+		for _, capability := range spec.SpendPolicy.AdmissionRequire {
+			if capability == "" || len(capability) > 128 || strings.ContainsAny(capability, "\x00\r\n\t ") {
+				return errors.New("routine synthesis admission capabilities must be bounded single-line tokens")
+			}
+		}
+		if spec.Cwd == "" || len(spec.Cwd) > 4096 || !filepath.IsAbs(spec.Cwd) || strings.ContainsAny(spec.Cwd, "\x00\r\n") {
+			return errors.New("engine synthesis requires an absolute execution checkout")
+		}
+	}
 	if spec.SpendPolicy.MaxOutputBytes <= 0 || spec.SpendPolicy.MaxOutputBytes > 256*1024 {
 		return errors.New("routine spend policy requires a bounded positive output limit")
 	}
@@ -608,6 +644,7 @@ func scanRoutineRevision(row interface{ Scan(...any) error }) (RoutineRevision, 
 	revision.Schedule.Weekdays = append([]string{}, revision.Schedule.Weekdays...)
 	revision.Steps = append([]RoutineStepSpec{}, revision.Steps...)
 	revision.PermittedConnections = append([]RoutineConnectionBinding{}, revision.PermittedConnections...)
+	revision.SpendPolicy.AdmissionRequire = append([]string{}, revision.SpendPolicy.AdmissionRequire...)
 	return revision, nil
 }
 

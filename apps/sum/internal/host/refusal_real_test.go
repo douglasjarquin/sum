@@ -80,7 +80,7 @@ func (fixture refusalFixture) task(t *testing.T, title string) store.WorkTask {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = fixture.host.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(fixture.host.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}

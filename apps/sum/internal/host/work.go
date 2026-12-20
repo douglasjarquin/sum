@@ -310,6 +310,10 @@ func (h *Host) taskNow() int64 {
 	return time.Now().UnixMilli()
 }
 
+func taskMutationGuard(req protocol.Request) store.TaskMutationGuard {
+	return store.TaskMutationGuard{RequestID: req.RequestID, ExpectedRevision: req.ExpectedRevision}
+}
+
 func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	response := emptyProtocolResponse(false)
 	now := h.taskNow()
@@ -320,20 +324,20 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	case "create-task":
 		task, err = h.store.CreateTask(ctx, req.Space, req.RequestID, req.Text, req.Policy, now)
 	case "queue-task":
-		task, err = h.store.QueueTask(ctx, req.Space, req.TaskID, now)
+		task, err = h.store.QueueTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 	case "start-task":
-		task, err = h.store.StartTask(ctx, req.Space, req.TaskID, now)
+		task, err = h.store.StartTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 	case "park-task":
-		task, err = h.store.ParkTask(ctx, req.Space, req.TaskID, now)
+		task, err = h.store.ParkTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 	case "resume-task":
-		task, err = h.store.ResumeTask(ctx, req.Space, req.TaskID, now)
+		task, err = h.store.ResumeTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 	case "close-task":
 		h.scopeMu.Lock()
 		task, err = h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 		if err == nil && h.reservationUnsettled(ctx, task) {
 			err = errors.New("close refused: settle the live or uncertain reservation first")
 		} else if err == nil {
-			task, err = h.store.CloseTask(ctx, req.Space, req.TaskID, now, req.Text, req.Authority)
+			task, err = h.store.CloseTaskGuarded(ctx, req.Space, req.TaskID, now, req.Text, req.Authority, taskMutationGuard(req))
 		}
 		h.scopeMu.Unlock()
 	case "inspect-task":
@@ -381,7 +385,7 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 		task, advice, err = h.judgeAdvice(ctx, req, now)
 		response.Advice = advice
 	case "launch-worker":
-		task, err = h.launchWorker(ctx, req, now)
+		task, err = h.launchWorker(ctx, req, now, "")
 	case "reconcile-worker":
 		task, err = h.reconcileWorker(ctx, req, now)
 	case "observe-worker":
@@ -405,13 +409,20 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 	}
 	if err != nil {
 		response.Error = err.Error()
+		if errors.Is(err, store.ErrStaleTaskRevision) {
+			response.ErrorKind = "stale_task_revision"
+		}
 		return response
 	}
 	response.Task = &task
 	return response
 }
 
-func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
+// launchWorker executes one worker launch. The delegation binding is accepted
+// only through the internal delegationID parameter from the in-process
+// delegation path; client-supplied protocol values are rejected at socket
+// ingress and are never read here.
+func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64, delegationID string) (store.WorkTask, error) {
 	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
 	if err != nil {
 		return task, err
@@ -554,7 +565,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		h.scopeMu.Unlock()
 		return task, errors.New("launch refused: settle the uncertain reservation first")
 	}
-	spec := store.LaunchSpec{Profile: req.Profile, Harness: req.Harness, Argv: req.Argv, Parentage: req.Parentage, ParentAddress: req.ParentAddress, Cwd: cwd}
+	spec := store.LaunchSpec{Profile: req.Profile, Harness: req.Harness, Argv: req.Argv, Parentage: req.Parentage, ParentAddress: req.ParentAddress, Cwd: cwd, DelegationID: delegationID}
 	namedScalar := ""
 	namedExpected := []string(nil)
 	if task.Selection != nil && task.Selection.Template != "" {
@@ -691,10 +702,22 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		}
 		return store.WorkTask{}, err
 	}
-	if err = h.recordWorkerServedSources(ctx, req.Space, servingRoot, req.TaskID, intent.ID); err != nil {
+	knowledgeHandoff, knowledgeErr := h.prepareWorkerServedSources(ctx, req.Space, servingRoot, req.TaskID, intent.ID)
+	if knowledgeErr != nil {
 		h.scopeMu.Unlock()
-		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", err)
+		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", knowledgeErr)
 	}
+	// The ephemeral handoff artifact is evidence of a handoff that may have
+	// crossed HC. Until the spawn resolves, assume it never crossed: every
+	// pre-spawn refusal and every definitive nonstart removes the file, while
+	// started, rejected, and ambiguous outcomes retain it as honest evidence.
+	// The immutable snapshot in SQLite is the authoritative record either way.
+	handoffCleanup := knowledgeHandoff.Path != ""
+	defer func() {
+		if handoffCleanup {
+			removeKnowledgeHandoffArtifact(h.runtimeDir, knowledgeHandoff.Path)
+		}
+	}()
 	h.markInFlight(intent.ID, true)
 	h.scopeMu.Unlock()
 	task.Intents = append(task.Intents, intent)
@@ -702,6 +725,7 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		h.markInFlight(intent.ID, false)
 		return store.WorkTask{}, h.recordLaunchFailure(ctx, req, task, &intent, "nonstart", err)
 	}
+	spec.KnowledgeHandoff = knowledgeHandoff.Ref
 	args, err := hcclient.Command(spec, intent.Name, req.TaskID, intent.Ordinal)
 	if err != nil {
 		h.markInFlight(intent.ID, false)
@@ -756,6 +780,16 @@ func (h *Host) launchWorker(ctx context.Context, req protocol.Request, now int64
 		record, err = launcher.boundLaunch(launchCtx, spec, intent, task.ID)
 	} else {
 		record, err = h.useLauncher().Launch(launchCtx, args)
+	}
+	handoffCrossed := true
+	if err != nil && (errors.Is(err, exec.ErrNotFound) || errors.Is(err, hcclient.ErrNotSubmitted)) {
+		handoffCrossed = false
+	}
+	if err == nil && record.Kind == "nonstart" {
+		handoffCrossed = false
+	}
+	if handoffCrossed {
+		handoffCleanup = false
 	}
 	if err != nil {
 		kind := "ambiguous"
@@ -3110,7 +3144,7 @@ func (h *Host) cancelWorker(ctx context.Context, req protocol.Request, now int64
 	if h.reservationUnsettled(ctx, task) {
 		return task, errors.New("cancel refused: settle the live or uncertain reservation first")
 	}
-	return h.store.DropTask(ctx, req.Space, req.TaskID, now)
+	return h.store.DropTaskGuarded(ctx, req.Space, req.TaskID, now, taskMutationGuard(req))
 }
 
 func taskCommand(command string) bool {

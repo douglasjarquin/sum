@@ -564,7 +564,11 @@ func (m model) mutateSelectedTask(command string) (model, tea.Cmd) {
 		m.notice = err.Error()
 		return m, nil
 	}
-	req := protocol.Request{Command: command, Space: m.space, RequestID: requestID, TaskID: task.ID}
+	if revisionGuardedTaskCommand(command) && task.Revision <= 0 {
+		m.notice = fmt.Sprintf("Task #%d is missing the displayed positive task revision", task.ID)
+		return m, nil
+	}
+	req := protocol.Request{Command: command, Space: m.space, RequestID: requestID, TaskID: task.ID, ExpectedRevision: task.Revision}
 	return m.beginMutation(req)
 }
 

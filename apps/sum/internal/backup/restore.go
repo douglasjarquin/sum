@@ -813,7 +813,7 @@ func runtimeEntryKind(name string) string {
 		return "regular"
 	case "host.sock":
 		return "socket"
-	case "artifacts", "custody", "outbox", "logs":
+	case "artifacts", "custody", "outbox", "logs", "knowledge-handoffs":
 		return "directory"
 	default:
 		return ""

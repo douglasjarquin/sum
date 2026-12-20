@@ -26,14 +26,14 @@ func TestApprovedTaskOperationsKeepFactsSeparate(t *testing.T) {
 	if backlog.Group != GroupBacklog {
 		t.Fatalf("backlog group: %s", backlog.Group)
 	}
-	if _, err = s.QueueTask(ctx, "work", queued.ID, now); err != ErrAlreadyQueued {
+	if _, err = queueStoreTaskForTest(s, ctx, "work", queued.ID, now); err != ErrAlreadyQueued {
 		t.Fatalf("queue of queued task: %v", err)
 	}
-	moved, err := s.QueueTask(ctx, "work", backlog.ID, now)
+	moved, err := queueStoreTaskForTest(s, ctx, "work", backlog.ID, now)
 	if err != nil || moved.StartPolicy != "when-ready" || moved.Group != GroupQueued {
 		t.Fatalf("queue: %+v %v", moved, err)
 	}
-	startedQueued, err := s.StartTask(ctx, "work", moved.ID, now)
+	startedQueued, err := startStoreTaskForTest(s, ctx, "work", moved.ID, now)
 	if err != nil || startedQueued.Lifecycle != "active" || startedQueued.Activity != "starting" {
 		t.Fatalf("start of queued task: %+v %v", startedQueued, err)
 	}
@@ -45,7 +45,7 @@ func TestApprovedTaskOperationsKeepFactsSeparate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.StartTask(ctx, "work", held.ID, now); err != ErrHeld {
+	if _, err = startStoreTaskForTest(s, ctx, "work", held.ID, now); err != ErrHeld {
 		t.Fatalf("held start: %v", err)
 	}
 	if held.Group != GroupBacklog || held.Lifecycle != "open" {
@@ -58,14 +58,14 @@ func TestApprovedTaskOperationsKeepFactsSeparate(t *testing.T) {
 	if _, err = s.AddDependency(ctx, "work", blocked.ID, queued.ID, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.StartTask(ctx, "work", blocked.ID, now); err != ErrBlocked {
+	if _, err = startStoreTaskForTest(s, ctx, "work", blocked.ID, now); err != ErrBlocked {
 		t.Fatalf("blocked start: %v", err)
 	}
 	fresh, err := s.CreateTask(ctx, "work", "create-5", "Start me", "on-request", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	started, err := s.StartTask(ctx, "work", fresh.ID, now+1)
+	started, err := startStoreTaskForTest(s, ctx, "work", fresh.ID, now+1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,27 +90,27 @@ func TestApprovedTaskOperationsKeepFactsSeparate(t *testing.T) {
 	if len(reported.Reports) != 1 || reported.Reports[0].Content != "turn finished" {
 		t.Fatalf("report provenance: %+v", reported.Reports)
 	}
-	if _, err = s.CloseTask(ctx, "work", started.ID, now+3, "report accepted", "lead"); err != ErrWriterClaimed {
+	if _, err = closeStoreTaskForTest(s, ctx, "work", started.ID, now+3, "report accepted", "lead"); err != ErrWriterClaimed {
 		t.Fatalf("close with a live writer: %v", err)
 	}
 	if err = s.ApplyStatus(ctx, intent.ID, true, "idle", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.CloseTask(ctx, "work", started.ID, now+3, "", "lead"); err != ErrCloseEvidence {
+	if _, err = closeStoreTaskForTest(s, ctx, "work", started.ID, now+3, "", "lead"); err != ErrCloseEvidence {
 		t.Fatalf("empty close: %v", err)
 	}
-	closed, err := s.CloseTask(ctx, "work", started.ID, now+3, "report accepted", "lead")
+	closed, err := closeStoreTaskForTest(s, ctx, "work", started.ID, now+3, "report accepted", "lead")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if closed.Lifecycle != "done" || closed.Group != GroupDone || closed.ClosureEvidence != "report accepted" {
 		t.Fatalf("close: %+v", closed)
 	}
-	again, err := s.CloseTask(ctx, "work", started.ID, now+4, "report accepted", "lead")
+	again, err := closeStoreTaskForTest(s, ctx, "work", started.ID, now+4, "report accepted", "lead")
 	if err != nil || again.ClosedAt != closed.ClosedAt {
 		t.Fatalf("repeat close: %+v %v", again, err)
 	}
-	if _, err = s.CloseTask(ctx, "work", started.ID, now+5, "other evidence", "lead"); err != ErrConflict {
+	if _, err = closeStoreTaskForTest(s, ctx, "work", started.ID, now+5, "other evidence", "lead"); err != ErrConflict {
 		t.Fatalf("conflicting close: %v", err)
 	}
 	linked, err := s.LinkFactory(ctx, "work", queued.ID, now, "owner/name", 432)
@@ -134,15 +134,15 @@ func TestApprovedParkResumeAndDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	parked, err := s.ParkTask(ctx, "work", task.ID, now+1)
+	parked, err := parkStoreTaskForTest(s, ctx, "work", task.ID, now+1)
 	if err != nil || !parked.Parked || parked.Group != GroupBacklog || parked.Lifecycle != "active" {
 		t.Fatalf("park: %+v %v", parked, err)
 	}
-	resumed, err := s.ResumeTask(ctx, "work", task.ID, now+2)
+	resumed, err := resumeStoreTaskForTest(s, ctx, "work", task.ID, now+2)
 	if err != nil || resumed.Parked || resumed.Activity != "starting" {
 		t.Fatalf("resume: %+v %v", resumed, err)
 	}
@@ -178,7 +178,7 @@ func TestApprovedCancelDropsAnOpenTaskAndRejectsACycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	active, err := s.StartTask(ctx, "work", third.ID, now)
+	active, err := startStoreTaskForTest(s, ctx, "work", third.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,13 +186,13 @@ func TestApprovedCancelDropsAnOpenTaskAndRejectsACycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.DropTask(ctx, "work", active.ID, now); !errors.Is(err, ErrUnresolvedLaunch) {
+	if _, err = dropStoreTaskForTest(s, ctx, "work", active.ID, now); !errors.Is(err, ErrUnresolvedLaunch) {
 		t.Fatalf("drop during dispatch: %v", err)
 	}
 	if err = s.RecordLaunch(ctx, intent.ID, LaunchRecord{Kind: "nonstart"}); err != nil {
 		t.Fatal(err)
 	}
-	dropped, err := s.DropTask(ctx, "work", first.ID, now)
+	dropped, err := dropStoreTaskForTest(s, ctx, "work", first.ID, now)
 	if err != nil || dropped.Lifecycle != "dropped" || dropped.Group != GroupHistory {
 		t.Fatalf("drop: %+v %v", dropped, err)
 	}
@@ -206,7 +206,7 @@ func TestApprovedCancelLeavesTheTaskOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestApprovedVersion1DatabaseGainsWorkTables(t *testing.T) {
 	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 10 {
+	if int64(version) != SchemaVersion {
 		t.Fatalf("version %d", version)
 	}
 	var selections int

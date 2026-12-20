@@ -831,7 +831,7 @@ func TestD2KeyboardResultInspectionAndExportShowLinksEvidenceAndArtifactBoundary
 	if err != nil {
 		t.Fatal(err)
 	}
-	if task, err = database.StartTask(ctx, "work", task.ID, 1001); err != nil {
+	if task, err = database.StartTaskGuarded(ctx, "work", task.ID, 1001, store.TaskMutationGuard{RequestID: "d2-start-task-1", ExpectedRevision: task.Revision}); err != nil {
 		t.Fatal(err)
 	}
 	intent, err := database.BeginLaunch(ctx, "work", task.ID, store.LaunchSpec{Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: root})
@@ -848,7 +848,7 @@ func TestD2KeyboardResultInspectionAndExportShowLinksEvidenceAndArtifactBoundary
 	if err != nil {
 		t.Fatal(err)
 	}
-	remote, err := database.AddRichResult(ctx, "work", "result-remote-000000000001", store.ResultInput{Kind: "file", Origin: "worker:1", ArtifactHost: "remote-example", ArtifactPath: "/remote/report.txt"})
+	remote, err := database.AddRichResult(ctx, "work", "result-remote-000000000001", store.ResultInput{Kind: "file", Origin: "worker:1", TaskID: task.ID, WorkIntentID: intent.ID, ArtifactHost: "remote-example", ArtifactPath: "/remote/report.txt"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1228,14 +1228,14 @@ func TestD2ServedMemoryRevisionCanBeInspectedForSubsequentWorkerAttempts(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if firstTask, err = database.StartTask(ctx, "work", firstTask.ID, 1002); err != nil {
+	if firstTask, err = database.StartTaskGuarded(ctx, "work", firstTask.ID, 1002, store.TaskMutationGuard{RequestID: "d2-served-start-first", ExpectedRevision: firstTask.Revision}); err != nil {
 		t.Fatal(err)
 	}
 	firstIntent, err := database.BeginLaunch(ctx, "work", firstTask.ID, launch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = database.RecordServedSources(ctx, "work", 0, firstTask.ID, firstIntent.ID, []store.Memory{memory}, nil, 1003); err != nil {
+	if err = database.RecordServedSnapshots(ctx, "work", 0, firstTask.ID, firstIntent.ID, []store.ServedSource{{SourceType: "memory", Name: memory.Name, Scope: memory.Scope, Location: memory.Location, Revision: memory.Revision, ContentHash: memory.ContentHash, Content: memory.Content, ServedAt: 1003}}, store.ServedSourceAvailable, "fixture-handoff-first", 1003); err != nil {
 		t.Fatal(err)
 	}
 	memory, err = database.EditMemory(ctx, "work", "served-memory-update-00000001", "preferences", "second revision", "space", "", 1, "test", "test", 1004)
@@ -1246,14 +1246,14 @@ func TestD2ServedMemoryRevisionCanBeInspectedForSubsequentWorkerAttempts(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if secondTask, err = database.StartTask(ctx, "work", secondTask.ID, 1006); err != nil {
+	if secondTask, err = database.StartTaskGuarded(ctx, "work", secondTask.ID, 1006, store.TaskMutationGuard{RequestID: "d2-served-start-second", ExpectedRevision: secondTask.Revision}); err != nil {
 		t.Fatal(err)
 	}
 	secondIntent, err := database.BeginLaunch(ctx, "work", secondTask.ID, launch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = database.RecordServedSources(ctx, "work", 0, secondTask.ID, secondIntent.ID, []store.Memory{memory}, nil, 1007); err != nil {
+	if err = database.RecordServedSnapshots(ctx, "work", 0, secondTask.ID, secondIntent.ID, []store.ServedSource{{SourceType: "memory", Name: memory.Name, Scope: memory.Scope, Location: memory.Location, Revision: memory.Revision, ContentHash: memory.ContentHash, Content: memory.Content, ServedAt: 1007}}, store.ServedSourceAvailable, "fixture-handoff-second", 1007); err != nil {
 		t.Fatal(err)
 	}
 	if err = database.Close(); err != nil {

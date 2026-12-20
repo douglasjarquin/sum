@@ -175,6 +175,9 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 		}
 	}
 	scope := map[string]string{"operation": "select", "task": taskKey(store.WorkTask{ID: req.TaskID}), "role": req.Role, "project": req.Repo, "boundary": req.Operation, "capability": strings.Join(req.Require, ","), "context": req.Space, "account": strings.Join(req.AccountEvidence, ","), "technical_boundary": req.TechnicalBoundary, "host": selectedHost(record.Launch, envelope.Output), "grant": accepted.Grant, "source": accepted.Source}
+	for key, value := range synthesisDecisionEvidenceFields(envelope.Output, accepted.Template) {
+		scope[key] = value
+	}
 	if root, rootErr := comparableCheckout(cwd); rootErr != nil {
 		if req.Coordination != "" {
 			return store.WorkTask{}, rootErr
@@ -184,6 +187,14 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 	}
 	if req.Coordination != "" {
 		scope["namespace"] = req.Coordination
+	}
+	if req.Operation == "routine-synthesize" && record.Template != "" {
+		execution, executionErr := synthesisExecutionEvidence(ctx, h, req, &record, scope)
+		if executionErr != nil {
+			return store.WorkTask{}, executionErr
+		}
+		scope[executionModelKey] = execution.Model
+		scope[executionTemplateKey] = execution.Template
 	}
 	if encoded, encodeErr := json.Marshal(scope); encodeErr == nil {
 		record.AdmissionAttempt = string(encoded)
@@ -1700,7 +1711,7 @@ func (h *Host) bindFixedArgv(ctx context.Context, req *protocol.Request, selecti
 }
 
 func withFrozenScope(attempt map[string]string, previous string) map[string]string {
-	for _, key := range []string{"context", "account", "capability", "boundary", "technical_boundary", "host", "grant", "source", "pending_effect", "terminal_conflict"} {
+	for _, key := range append([]string{"context", "account", "capability", "boundary", "technical_boundary", "host", "grant", "source", "pending_effect", "terminal_conflict"}, executionIdentityKeys()...) {
 		if attempt[key] == "" {
 			if value := attemptField(previous, key); value != "" {
 				attempt[key] = value

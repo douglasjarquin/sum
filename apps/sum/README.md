@@ -46,6 +46,243 @@ It installs the private runtime under `PREFIX/lib/sum` and links `PREFIX/bin/sum
 Stop the host before replacing or removing an installation.
 `PREFIX/lib/sum/uninstall.sh` removes only that installation and link; it retains service definitions, application state, credentials, and diagnostic exports.
 
+## Clean-install operator walkthrough
+
+This walkthrough starts from an installed release archive and empty application state.
+Replace every uppercase placeholder before running a command.
+The provider examples use already-registered OAuth applications and redirect URIs; Sum does not create those provider applications, write credentials into shell history, or claim live provider access until OAuth and the typed actions succeed.
+Google uses the shipped typed Google API connection, while Notion uses the hosted MCP endpoint selected by default.
+Keep the exact connection IDs, account epochs, grant IDs, task IDs, intent IDs, routine IDs, and run IDs printed by each command for the next command.
+
+Install the verified archive, start the supervised host, and confirm its state:
+
+```sh
+tar -xzf sum-VERSION-OS-ARCH.tar.gz -C /tmp
+sh /tmp/sum-VERSION-OS-ARCH/install.sh "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+sum version
+sum host setup
+sum host status
+```
+
+Use `sum host run` in a dedicated terminal instead of `sum host setup` when foreground operation is preferred.
+If assistant responses or automatic worker launches are needed, run `sum engine login` in an interactive terminal and restart the host after the isolated sign-in completes.
+
+Register the Google and Notion connections before OAuth so the later browser identity is checked against the intended account:
+
+```sh
+sum connections add --provider google \
+  --account-id GOOGLE_ACCOUNT_EMAIL_OR_SUBJECT \
+  --account-label "Operations Google" \
+  --action google.drive.search \
+  --action google.docs.read \
+  --json
+
+sum connections add --provider notion \
+  --account-id NOTION_WORKSPACE_ID \
+  --account-label "Operations Notion" \
+  --workspace-id NOTION_WORKSPACE_ID \
+  --workspace-label "Operations" \
+  --action notion.search \
+  --action notion.read_page \
+  --action notion.update_page \
+  --action notion.append_brief \
+  --json
+```
+
+Start OAuth with the provider application's exact endpoints and redirect URI.
+The endpoint values below are the normal Google and Notion values, but the registered provider application remains authoritative.
+Add `--client-secret-stdin` only when the registered client is confidential, and type or pipe the secret privately rather than placing it in argv:
+
+```sh
+sum connections oauth start GOOGLE_CONNECTION_ID \
+  --client-id GOOGLE_OAUTH_CLIENT_ID \
+  --auth-endpoint https://accounts.google.com/o/oauth2/v2/auth \
+  --token-endpoint https://oauth2.googleapis.com/token \
+  --redirect-uri http://127.0.0.1:8765/callback \
+  --scope openid \
+  --scope email \
+  --scope https://www.googleapis.com/auth/documents.readonly \
+  --scope https://www.googleapis.com/auth/drive.readonly \
+  --json
+
+sum connections oauth start NOTION_CONNECTION_ID \
+  --client-id NOTION_OAUTH_CLIENT_ID \
+  --auth-endpoint https://api.notion.com/v1/oauth/authorize \
+  --token-endpoint https://api.notion.com/v1/oauth/token \
+  --identity-endpoint https://api.notion.com/v1/users/me \
+  --redirect-uri http://127.0.0.1:8766/callback \
+  --client-secret-stdin \
+  --json
+```
+
+Open each printed authorization URL in the correct browser account, copy the full redirect URL after approval, and paste it at the private prompt while completing the exact attempt without putting the code in shell arguments:
+
+```sh
+sum connections oauth complete GOOGLE_CONNECTION_ID --attempt-id GOOGLE_ATTEMPT_ID --redirect-url-stdin --json
+sum connections oauth complete NOTION_CONNECTION_ID --attempt-id NOTION_ATTEMPT_ID --redirect-url-stdin --json
+
+sum connections list --json
+sum connections inspect GOOGLE_CONNECTION_ID --json
+sum connections inspect NOTION_CONNECTION_ID --json
+```
+
+Grant only the document and page scopes the first routine needs:
+
+```sh
+sum connections grant add GOOGLE_CONNECTION_ID \
+  --action google.docs.read \
+  --doc-id GOOGLE_DOC_ID \
+  --json
+
+sum connections grant add NOTION_CONNECTION_ID \
+  --action notion.append_brief \
+  --page-id NOTION_PAGE_ID \
+  --json
+
+sum connections grant list GOOGLE_CONNECTION_ID --json
+sum connections grant list NOTION_CONNECTION_ID --json
+```
+
+Copy the exact account epoch and grant IDs from that output into a routine spec such as `/tmp/operations-routine.json`:
+
+```json
+{
+  "name": "operations-brief-clean-install",
+  "schedule_kind": "interval",
+  "schedule": {
+    "timezone": "UTC",
+    "weekdays": [],
+    "hour": 0,
+    "minute": 0,
+    "interval_seconds": 3600,
+    "once_at": 0,
+    "anchor_at": 0
+  },
+  "originating_authority": "thread:clean-install",
+  "created_by": "operator",
+  "prompt": "Write the operations brief.",
+  "steps": [
+    {
+      "step_id": "read_source",
+      "kind": "gateway_call",
+      "connection_id": "GOOGLE_CONNECTION_ID",
+      "action_id": "google.docs.read",
+      "input": {"doc_id": "GOOGLE_DOC_ID"}
+    },
+    {
+      "step_id": "format_brief",
+      "kind": "format",
+      "template": "# Operations brief\n\n{{steps.read_source.text}}"
+    },
+    {
+      "step_id": "append_brief",
+      "kind": "gateway_call",
+      "connection_id": "NOTION_CONNECTION_ID",
+      "action_id": "notion.append_brief",
+      "input": {"page_id": "NOTION_PAGE_ID", "content": "{{steps.format_brief.text}}"}
+    }
+  ],
+  "permitted_connections": [
+    {
+      "connection_id": "GOOGLE_CONNECTION_ID",
+      "account_epoch": "GOOGLE_ACCOUNT_EPOCH",
+      "action_id": "google.docs.read",
+      "target_scope": {"document_id": "GOOGLE_DOC_ID"},
+      "grant_id": "GOOGLE_GRANT_ID"
+    },
+    {
+      "connection_id": "NOTION_CONNECTION_ID",
+      "account_epoch": "NOTION_ACCOUNT_EPOCH",
+      "action_id": "notion.append_brief",
+      "target_scope": {"page_id": "NOTION_PAGE_ID"},
+      "grant_id": "NOTION_GRANT_ID"
+    }
+  ],
+  "spend_policy": {
+    "route": "none",
+    "paid_fallback": "denied",
+    "max_engine_steps": 0,
+    "max_output_bytes": 4096
+  }
+}
+```
+
+Create, preview, enable, manually run, and inspect that exact immutable routine revision:
+
+```sh
+sum routines create --spec-file /tmp/operations-routine.json --request-id clean-install-routine-create-1 --json
+sum routines preview ROUTINE_ID 3 --json
+sum routines enable ROUTINE_ID 1 --json
+sum routines run ROUTINE_ID --request-id clean-install-routine-run-1 --json
+sum routines run-inspect RUN_ID --json
+sum routines inspect ROUTINE_ID --json
+```
+
+The manual run is optional and does not change the next scheduled fire.
+A provider-required question, unavailable credential, rate limit, or shared-admission wait is preserved as an explicit run state rather than retried as a hidden duplicate.
+
+Create and inspect operator-visible work from the CLI:
+
+```sh
+sum tasks create --policy on-request --request-id clean-install-task-create-1 "Review the operations brief" --json
+sum tasks board --json
+sum tasks inspect TASK_ID --json
+```
+
+Actual worker delegation requires a qualified routing policy, shared-admission coordination directory, non-secret account evidence, a local HC socket, and an approved worker template.
+When those prerequisites are intentionally configured, `sum tui --space work` exposes the exact guarded sequence as slash commands:
+
+```text
+/task-start TASK_ID
+/task-select TASK_ID worker /absolute/checkout /absolute/admission-policy.json coordination /absolute/admission operation review
+/task-admit TASK_ID reserve /absolute/checkout /absolute/admission
+/task-launch TASK_ID auto HARNESS no_parent /absolute/checkout
+/task-observe TASK_ID
+/task-inspect TASK_ID
+```
+
+Do not invent those paths or the harness name.
+Use the approved policy, template, checkout, coordination directory, and account evidence for the local installation.
+A worker or operator can submit immutable evidence with the standalone CLI once the real task and worker-intent IDs are known:
+
+```sh
+cat <<'JSON' | sum results add --input-stdin --request-id clean-install-result-1 --json
+{
+  "kind": "markdown",
+  "content": "# Clean-install check\nThe delegated review completed.",
+  "origin": "worker:clean-install",
+  "evidence_class": "worker_report",
+  "task_id": 1,
+  "work_intent_id": 1,
+  "checks": [],
+  "source_refs": []
+}
+JSON
+
+sum results list --json
+sum results inspect RESULT_ID --json
+sum results export RESULT_ID --json
+```
+
+Replace the example task and intent IDs with the authoritative values because worker-attempt ownership is fail-closed.
+Verify local health, create a portable backup, restore it while the host is stopped, and restart:
+
+```sh
+sum doctor --json
+sum host stop
+sum backup "$HOME/sum-clean-install-backup"
+sum restore "$HOME/sum-clean-install-backup"
+sum host start
+sum host status
+sum doctor
+```
+
+The backup destination must not already exist.
+Restore does not export provider credential custody or the engine `auth.json`; a fresh host or profile can require provider reauthentication and `sum engine login`.
+Review the restore summary before relying on provider writes or interrupted workers.
+When using foreground operation, start `sum host run` in its dedicated terminal instead of `sum host start`.
+
 ## Host lifecycle, supervisors, logout, and reboot
 
 Run `.artifacts/sum/sum host run` in the foreground for direct operation, or opt into the user service with `sum host setup`; setup installs and starts the service.

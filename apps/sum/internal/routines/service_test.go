@@ -249,6 +249,14 @@ func newServiceFixture(t *testing.T) *serviceFixture {
 	return fixture
 }
 
+func allowTestSynthesisAdmission(t *testing.T, spec *store.RoutineSpec) {
+	t.Helper()
+	spec.Cwd = t.TempDir()
+	spec.SpendPolicy.AdmissionRole = "worker"
+	spec.SpendPolicy.AdmissionPolicyPath = filepath.Join(t.TempDir(), "admission-policy.json")
+	spec.SpendPolicy.AdmissionCoordination = filepath.Join(t.TempDir(), "admission")
+}
+
 func createGoogleNotionRoutine(t *testing.T, fixture *serviceFixture, custody *memoryCustody, steps []store.RoutineStepSpec, requestID string, mutations ...func(*store.RoutineSpec)) (store.Routine, store.RoutineRevision, store.Connection, store.Connection) {
 	t.Helper()
 	googleConnection := registerRoutineConnection(t, fixture.store, "google", "google-acct", []string{"google.docs.read", "google.drive.search"})
@@ -1112,6 +1120,7 @@ func TestEngineOutputExceedsSpendBoundBeforeNotionWrite(t *testing.T) {
 		spec.SpendPolicy.Route = "included-allowance"
 		spec.SpendPolicy.MaxEngineSteps = 1
 		spec.SpendPolicy.MaxOutputBytes = 20
+		allowTestSynthesisAdmission(t, spec)
 	})
 	routine, err := fixture.store.EnableRoutine(context.Background(), "work", routine.RoutineID, revision.Revision, fixture.clock.Now().Add(time.Hour).UnixMilli(), fixture.clock.Now().UnixMilli())
 	if err != nil {

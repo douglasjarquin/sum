@@ -48,36 +48,41 @@ func scanSkillSource(row interface{ Scan(...any) error }) (SkillSource, error) {
 	return source, err
 }
 
-func hashSkillFile(rootPath, relative string) (string, error) {
+func readSkillFileSnapshot(rootPath, relative string) (string, string, error) {
 	root, err := os.OpenRoot(rootPath)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer root.Close()
 	file, err := root.OpenFile(relative, os.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !info.Mode().IsRegular() {
-		return "", errors.New("skill source is not a regular file")
+		return "", "", errors.New("skill source is not a regular file")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, 256*1024+1))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if len(data) > 256*1024 {
-		return "", errors.New("skill source exceeds 256 KiB")
+		return "", "", errors.New("skill source exceeds 256 KiB")
 	}
 	if !utf8.Valid(data) {
-		return "", errors.New("skill source is not UTF-8")
+		return "", "", errors.New("skill source is not UTF-8")
 	}
 	digest := sha256.Sum256(data)
-	return hex.EncodeToString(digest[:]), nil
+	return hex.EncodeToString(digest[:]), string(data), nil
+}
+
+func hashSkillFile(rootPath, relative string) (string, error) {
+	hash, _, err := readSkillFileSnapshot(rootPath, relative)
+	return hash, err
 }
 
 func provenanceDefaults(updatedBy, origin string, updatedAt int64) (string, string, int64) {

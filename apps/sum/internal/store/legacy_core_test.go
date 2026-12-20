@@ -17,7 +17,7 @@ func TestApprovedLegacyClaimDoesNotAdoptLaterCore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.StartTask(ctx, "work", task.ID, 1)
+	task, err = startStoreTaskForTest(s, ctx, "work", task.ID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

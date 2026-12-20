@@ -52,7 +52,7 @@ func TestApprovedSecondDialFailureRecordsNonstart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestApprovedSecondDialFailureRecordsNonstart(t *testing.T) {
 	if err = os.Mkdir(cwd, 0700); err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd}, now)
+	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd}, now, "")
 	if err == nil {
 		t.Fatal("unavailable core accepted launch")
 	}
@@ -124,7 +124,7 @@ func TestApprovedCanceledSecondHelloRecordsNonstart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestApprovedCanceledSecondHelloRecordsNonstart(t *testing.T) {
 	if err = os.Mkdir(cwd, 0700); err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd}, now)
+	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd}, now, "")
 	if err == nil {
 		t.Fatal("unavailable core accepted launch")
 	}
@@ -204,7 +204,7 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = h.store.StartTask(ctx, "work", task.ID, now)
+	task, err = startStoreTaskForTest(h.store, ctx, "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	if err = os.Mkdir(cwd, 0700); err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd}, now)
+	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd}, now, "")
 	if err == nil {
 		t.Fatal("unavailable core accepted launch")
 	}

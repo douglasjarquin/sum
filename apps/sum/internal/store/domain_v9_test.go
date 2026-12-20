@@ -112,7 +112,7 @@ func TestDomainMigrationFromVersionEightPreservesScopedSourcesAndViews(t *testin
 	}
 	defer s.Close()
 	var version int
-	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || int64(version) != SchemaVersion {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 	var servedContentColumn int
@@ -620,7 +620,7 @@ func TestDomainMigrationFromVersionEightMarksUnreadableSkillHash(t *testing.T) {
 		t.Fatalf("migration bricked a database with an unreadable skill file: %v", err)
 	}
 	var version int
-	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 10 {
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || int64(version) != SchemaVersion {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 	sources, err := s.SkillSources(context.Background(), "work")

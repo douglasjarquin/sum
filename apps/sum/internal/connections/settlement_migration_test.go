@@ -50,8 +50,9 @@ func newLegacySettlementMigrationFixture(t *testing.T) legacyMigrationFixture {
 	}
 
 	// Populate a complete v9-shaped waiting write and waiting read, then remove
-	// the v10 settlement columns and reset user_version. Reopening the store is
-	// therefore a real v9 -> v10 migration rather than a fixture that starts life
+	// the v10 settlement columns and v11 provenance additions, then reset
+	// user_version. Reopening the store is therefore a real v9 -> v11 migration
+	// rather than a fixture that starts life
 	// with the new journal columns already present.
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -86,6 +87,11 @@ func newLegacySettlementMigrationFixture(t *testing.T) legacyMigrationFixture {
 		execMigrationFixtureSQL(t, db, fmt.Sprintf(`ALTER TABLE provider_questions DROP COLUMN %s`, column))
 	}
 	execMigrationFixtureSQL(t, db, `ALTER TABLE routine_steps DROP COLUMN settlement_question_id`)
+	execMigrationFixtureSQL(t, db, `DROP TABLE work_mutation_requests`)
+	for _, column := range []string{"delivery_state", "delivered_at", "handoff_ref"} {
+		execMigrationFixtureSQL(t, db, fmt.Sprintf(`ALTER TABLE attempt_served_sources DROP COLUMN %s`, column))
+	}
+	execMigrationFixtureSQL(t, db, `ALTER TABLE work_intents DROP COLUMN delegation_id`)
 	execMigrationFixtureSQL(t, db, `PRAGMA user_version=9`)
 	if err = db.Close(); err != nil {
 		t.Fatal(err)

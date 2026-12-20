@@ -453,13 +453,22 @@ func serveSelection(t *testing.T) (*Host, string, func(protocol.Request) protoco
 	}, launcher
 }
 
+func currentTaskRevision(t *testing.T, call func(protocol.Request) protocol.Response, task int64) int64 {
+	t.Helper()
+	inspected := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: task})
+	if inspected.Error != "" || inspected.Task == nil {
+		t.Fatalf("inspect revision: %+v", inspected)
+	}
+	return inspected.Task.Revision
+}
+
 func startSelectionTask(t *testing.T, call func(protocol.Request) protocol.Response, requestID string) int64 {
 	t.Helper()
 	created := call(protocol.Request{Version: protocol.Version, Command: "create-task", Space: "work", RequestID: requestID, Text: "Select a worker", Policy: "on-request"})
 	if created.Error != "" || created.Task == nil {
 		t.Fatalf("create: %+v", created)
 	}
-	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID})
+	started := call(protocol.Request{Version: protocol.Version, Command: "start-task", Space: "work", TaskID: created.Task.ID, RequestID: requestID + "-start", ExpectedRevision: created.Task.Revision})
 	if started.Error != "" {
 		t.Fatalf("start: %+v", started)
 	}
@@ -2165,17 +2174,17 @@ func TestCloseAndCancelRefuseTheSameSharedHold(t *testing.T) {
 	assignment := saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Released, "shared hold")
 	held := sharedReceiptJSON(task, assignment, root, namespace, "active", "")
 	h.SetRoutes(&scriptedRoutes{envelopes: []route.Envelope{completedEnvelope(held), completedEnvelope(held)}})
-	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner"})
+	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner", RequestID: "same-hold-close", ExpectedRevision: 2})
 	if !strings.Contains(closed.Error, "settle the live or uncertain reservation first") {
 		t.Fatalf("close accepted a held shared receipt: %s", closed.Error)
 	}
-	cancelled := call(protocol.Request{Version: protocol.Version, Command: "cancel-task", Space: "work", TaskID: task})
+	cancelled := call(protocol.Request{Version: protocol.Version, Command: "cancel-task", Space: "work", TaskID: task, RequestID: "same-hold-cancel", ExpectedRevision: 2})
 	if !strings.Contains(cancelled.Error, "settle the live or uncertain reservation first") {
 		t.Fatalf("cancel accepted a held shared receipt: %s", cancelled.Error)
 	}
 	released := sharedReceiptJSON(task, assignment, root, namespace, "released", "")
 	h.SetRoutes(&scriptedRoutes{envelopes: []route.Envelope{completedEnvelope(released)}})
-	closed = call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner"})
+	closed = call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner", RequestID: "same-hold-close-final", ExpectedRevision: 2})
 	if closed.Error != "" || closed.Task.Lifecycle != "done" {
 		t.Fatalf("a terminal shared receipt blocked close: %s %+v", closed.Error, closed.Task.Lifecycle)
 	}
@@ -2213,11 +2222,11 @@ func TestExplicitReleaseFailureStaysUnresolved(t *testing.T) {
 	if !invoked {
 		t.Fatal("an unresolved release did not reach the resolver")
 	}
-	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner"})
+	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner", RequestID: "release-unresolved-close", ExpectedRevision: currentTaskRevision(t, call, task)})
 	if !strings.Contains(closed.Error, "settle the live or uncertain reservation first") {
 		t.Fatalf("close accepted an unresolved release: %s", closed.Error)
 	}
-	cancelled := call(protocol.Request{Version: protocol.Version, Command: "cancel-task", Space: "work", TaskID: task})
+	cancelled := call(protocol.Request{Version: protocol.Version, Command: "cancel-task", Space: "work", TaskID: task, RequestID: "release-unresolved-cancel", ExpectedRevision: currentTaskRevision(t, call, task)})
 	if !strings.Contains(cancelled.Error, "settle the live or uncertain reservation first") {
 		t.Fatalf("cancel accepted an unresolved release: %s", cancelled.Error)
 	}
@@ -2353,7 +2362,7 @@ func TestConfirmedFinishDoesNotReread(t *testing.T) {
 	if err != nil || len(seen.Intents) == 0 || seen.Intents[0].Outcome != "finished" {
 		t.Fatalf("a confirmed finish was reopened: %+v %v", seen.Intents, err)
 	}
-	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner"})
+	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner", RequestID: "confirmed-finish-close", ExpectedRevision: currentTaskRevision(t, call, task)})
 	if closed.Error != "" || len(routes.args) != 0 {
 		t.Fatalf("a confirmed finish was blocked by an absent helper: %s", closed.Error)
 	}
@@ -2404,7 +2413,7 @@ func TestTimedOutReleaseStaysPending(t *testing.T) {
 		t.Fatalf("a launch bypassed the pending operation: %+v", launch)
 	}
 	h.SetRoutes(&scriptedRoutes{})
-	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner"})
+	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner", RequestID: "pending-release-close", ExpectedRevision: currentTaskRevision(t, call, task)})
 	if !strings.Contains(closed.Error, "settle the live or uncertain reservation first") {
 		t.Fatalf("close accepted a pending release: %s", closed.Error)
 	}
@@ -2422,7 +2431,7 @@ func TestClosedTaskRefusesAdmission(t *testing.T) {
 	}
 	saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Released, "closed admit")
 	h.SetRoutes(&scriptedRoutes{envelopes: []route.Envelope{completedEnvelope(sharedReceiptJSON(task, fmt.Sprintf("task-%d-selection", task), root, namespace, "released", ""))}})
-	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner"})
+	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner", RequestID: "closed-admit-close", ExpectedRevision: currentTaskRevision(t, call, task)})
 	if closed.Error != "" {
 		t.Fatalf("close was not readable: %s", closed.Error)
 	}
@@ -2470,7 +2479,7 @@ func TestClosedLaunchDoesNotReserve(t *testing.T) {
 		return routes
 	}
 	task := startSelectionTask(t, call, "closed-launch")
-	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner"})
+	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner", RequestID: "closed-launch-close", ExpectedRevision: currentTaskRevision(t, call, task)})
 	if closed.Error != "" {
 		t.Fatalf("close was not readable: %s", closed.Error)
 	}
@@ -2480,7 +2489,7 @@ func TestClosedLaunchDoesNotReserve(t *testing.T) {
 		}
 	}
 	dropped := startSelectionTask(t, call, "dropped-launch")
-	cancelled := call(protocol.Request{Version: protocol.Version, Command: "cancel-task", Space: "work", TaskID: dropped})
+	cancelled := call(protocol.Request{Version: protocol.Version, Command: "cancel-task", Space: "work", TaskID: dropped, RequestID: "dropped-launch-cancel", ExpectedRevision: currentTaskRevision(t, call, dropped)})
 	if cancelled.Error != "" {
 		t.Fatalf("cancel was not readable: %s", cancelled.Error)
 	}
@@ -2511,11 +2520,11 @@ func TestNonstartDoesNotConfirmTheHold(t *testing.T) {
 	if _, err = db.Exec(`UPDATE work_intents SET state='nonstart', outcome='nonstart' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
 	}
-	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner"})
+	closed := call(protocol.Request{Version: protocol.Version, Command: "close-task", Space: "work", TaskID: task, Text: "done", Authority: "owner", RequestID: "nonstart-hold-close", ExpectedRevision: currentTaskRevision(t, call, task)})
 	if !strings.Contains(closed.Error, "settle the live or uncertain reservation first") {
 		t.Fatalf("a local nonstart confirmed the hold: %s", closed.Error)
 	}
-	if _, err = h.store.CloseTask(context.Background(), "work", task, 1, "done", "owner"); err == nil {
+	if _, err = closeStoreTaskForTest(h.store, context.Background(), "work", task, 1, "done", "owner"); err == nil {
 		t.Fatal("store treated a local nonstart as confirmed")
 	}
 }
@@ -2913,7 +2922,7 @@ func TestReopenedHostRejectsOtherStoreWorker(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			otherTask, err = other.StartTask(context.Background(), "work", otherTask.ID, 1)
+			otherTask, err = startStoreTaskForTest(other, context.Background(), "work", otherTask.ID, 1)
 			if err != nil {
 				t.Fatal(err)
 			}

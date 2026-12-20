@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
@@ -498,16 +499,39 @@ func TestRoutinePauseAllResumeAndDeleteControls(t *testing.T) {
 }
 
 func TestHostRoutineSynthesizerEnforcesOutputBoundDuringStreaming(t *testing.T) {
+	h, err := Open(hostDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
 	backend := scriptedBackend{run: func(_ context.Context, _ engine.Attempt, emit func(engine.Event) (string, error)) (engine.Outcome, error) {
 		if _, err := emit(engine.Event{Kind: "delta", Text: "123456"}); err != nil {
 			return engine.Outcome{}, err
 		}
 		return engine.Outcome{Status: "completed"}, nil
 	}}
-	synthesizer := hostRoutineSynthesizer{host: &Host{backend: backend}}
-	_, err := synthesizer.Synthesize(context.Background(), routineexec.SynthesisRequest{RunID: 1, StepIndex: 0, RoutineID: "rt_bound", StepID: "synthesize", Prompt: "summarize", MaxOutputBytes: 5})
+	if err = h.ConfigureBackend(admittedSynthesisBackend(backend)); err != nil {
+		t.Fatal(err)
+	}
+	admissionRoutes := newSynthesisAdmissionRoutes()
+	h.SetRoutes(admissionRoutes)
+	task, err := h.store.CreateTask(context.Background(), "work", "create-synthesis-output-bound", "synthesis output bound", "on-request", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout := t.TempDir()
+	synthesizer := hostRoutineSynthesizer{host: h}
+	_, err = synthesizer.Synthesize(context.Background(), routineexec.SynthesisRequest{RunID: 1, StepIndex: 0, RoutineID: "rt_bound", Space: "work", TaskID: task.ID, StepID: "synthesize", Prompt: "summarize", MaxOutputBytes: 5, Project: "owner/repo", Checkout: checkout, SpendPolicy: store.RoutineSpendPolicy{AdmissionRole: "worker", AdmissionPolicyPath: writeRoutineSynthesisPolicy(t, 1), AdmissionCoordination: filepath.Join(t.TempDir(), "admission")}})
 	if err == nil || !strings.Contains(err.Error(), "output bound") {
 		t.Fatalf("streaming output bound err=%v", err)
+	}
+	reserveCalls, releaseCalls := admissionRoutes.counts()
+	if reserveCalls != 1 || releaseCalls != 1 || admissionRoutes.liveCount() != 0 {
+		t.Fatalf("output-bound failure did not release admission: reserve=%d release=%d live=%d", reserveCalls, releaseCalls, admissionRoutes.liveCount())
 	}
 }
 
@@ -533,7 +557,7 @@ func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
 		}
 		return engine.Outcome{Status: "completed"}, nil
 	}}
-	if err := h.ConfigureBackend(backend); err != nil {
+	if err := h.ConfigureBackend(admittedSynthesisBackend(backend)); err != nil {
 		t.Fatal(err)
 	}
 	googleConnection, notionConnection, googleGrant, notionGrant := setupHostRoutineConnections(t, h, socket, provider, "synthesis")
@@ -543,7 +567,11 @@ func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
 		{StepID: "append_brief", Kind: store.RoutineStepGatewayCall, ConnectionID: notionConnection.ConnectionID, ActionID: "notion.append_brief", Input: jsontext.Value(`{"page_id":"page-1","content":"{{steps.synthesize_brief.text}}"}`)},
 	}
 	spec := hostRoutineSpec("synthesis", store.RoutineScheduleOnce, store.RoutineScheduleSpec{Timezone: "UTC", Weekdays: []string{}, OnceAt: clock.Now().Add(time.Hour).UnixMilli()}, steps, googleGrant, notionGrant, googleConnection, notionConnection)
-	spec.SpendPolicy = store.RoutineSpendPolicy{Route: "included-allowance", PaidFallback: "denied", MaxEngineSteps: 1, MaxOutputBytes: 4096}
+	admissionRoutes := newSynthesisAdmissionRoutes()
+	h.SetRoutes(admissionRoutes)
+	spec.Cwd = t.TempDir()
+	spec.SourceProject = "owner/repo"
+	spec.SpendPolicy = store.RoutineSpendPolicy{Route: "included-allowance", PaidFallback: "denied", MaxEngineSteps: 1, MaxOutputBytes: 4096, AdmissionRole: "worker", AdmissionPolicyPath: writeRoutineSynthesisPolicy(t, 1), AdmissionCoordination: filepath.Join(t.TempDir(), "admission")}
 	routine, revision := createHostRoutine(t, socket, spec, "routine-create-synthesis")
 	enableHostRoutine(t, socket, routine, revision.Revision)
 	runResponse, err := protocol.Call(context.Background(), socket, protocol.Request{Command: "routine-run", Space: "work", RoutineID: routine.RoutineID, RequestID: "manual-synthesis"})
@@ -567,6 +595,14 @@ func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
 	_, notionWrites, _, _ := provider.counts()
 	if notionWrites != 1 {
 		t.Fatalf("synthesis writes=%d", notionWrites)
+	}
+	reserveCalls, releaseCalls := admissionRoutes.counts()
+	if reserveCalls != 1 || releaseCalls != 1 || admissionRoutes.liveCount() != 0 {
+		t.Fatalf("synthesis admission was not reserved and released exactly once: reserve=%d release=%d live=%d", reserveCalls, releaseCalls, admissionRoutes.liveCount())
+	}
+	task, err := h.store.InspectTask(context.Background(), "work", occurrence.TaskID, 0)
+	if err != nil || task.Selection == nil || task.Selection.ReservationState != admission.Settled {
+		t.Fatalf("synthesis task admission state=%+v err=%v", task.Selection, err)
 	}
 }
 
