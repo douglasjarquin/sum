@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -75,7 +76,22 @@ func (h *Host) lockPublication(id int64) func() {
 	}
 }
 
+// selectWorker runs one host select under a single deadline that covers
+// preparation, the resolver, and persistence, so every caller, including a
+// protocol client waiting LongRequestTimeout, receives the outcome that was
+// saved. A select that misses the deadline saves no decision.
 func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
+	timing := h.selectTiming()
+	ctx, cancel := context.WithTimeout(ctx, timing.deadline)
+	defer cancel()
+	task, err := h.decideWorker(ctx, req, now, timing.reserve)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, errSelectionTimedOut) {
+		return store.WorkTask{}, selectDeadlineError(err)
+	}
+	return task, err
+}
+
+func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64, reserve time.Duration) (store.WorkTask, error) {
 	if req.Role == "" || req.Cwd == "" {
 		return store.WorkTask{}, errors.New("role and launch directory are required")
 	}
@@ -126,7 +142,7 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 		}
 		args = append(args, "--remainder-file", file)
 	}
-	live, timeout, err := h.remainderLive()
+	live, err := h.remainderLive()
 	if err != nil {
 		return store.WorkTask{}, err
 	}
@@ -152,6 +168,10 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 			defer os.Remove(facts)
 			args = append(args, "--facts", facts)
 		}
+	}
+	timeout := resolverBudget(ctx, len(live) > 0, reserve)
+	if timeout <= 0 {
+		return store.WorkTask{}, selectDeadlineError(context.DeadlineExceeded)
 	}
 	envelope, err := h.selectRoutes(len(live) > 0).Invoke(ctx, h.helperCheckout, cwd, timeout, args)
 	if err != nil {
@@ -209,6 +229,12 @@ func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64
 	}
 	decisionErr := err
 	h.scopeMu.Lock()
+	if err = ctx.Err(); err != nil {
+		// The caller may already have been told the select failed; never
+		// save an outcome it will not receive.
+		h.scopeMu.Unlock()
+		return store.WorkTask{}, err
+	}
 	if err = h.guardCustody(ctx, cwd, req.Coordination, false); err != nil {
 		h.scopeMu.Unlock()
 		return store.WorkTask{}, err
@@ -240,29 +266,58 @@ var remainderProviders = []string{"codex", "grok", "devin"}
 
 const (
 	selectTimeout = 5 * time.Second
-	// liveSelectTimeout is the resolver's documented live default: approved
-	// contexts are collected sequentially and each Remainder child has its
-	// own ten-second deadline inside this budget.
-	liveSelectTimeout = 60 * time.Second
+	// liveSelectCeiling is the resolver's live maximum. A select always has
+	// a shorter shared deadline, so this applies only to a context without one.
+	liveSelectCeiling = 60 * time.Second
+	// selectResponseMargin separates the host's select deadline from the
+	// client's request deadline, for writing and reading the answer.
+	selectResponseMargin = 5 * time.Second
+	// selectPersistReserve is kept back from the resolver so the outcome can
+	// be saved and inspected before the select deadline.
+	selectPersistReserve = 3 * time.Second
 )
 
-// remainderLive returns the select arguments and budget for host-configured
-// live usage evidence. An unset executable collects nothing, so usage stays
-// unknown; a relative path is a configuration error and is never resolved
-// through PATH. A missing or failing executable is left to the helper, which
-// records missing evidence rather than exhaustion.
-func (h *Host) remainderLive() ([]string, time.Duration, error) {
-	if h.remainderBin == "" {
-		return nil, selectTimeout, nil
+// selectTiming bounds one host select. deadline covers preparation, the
+// resolver, and persistence; reserve is kept back from the resolver so a
+// decision can be saved and answered before the deadline.
+type selectTiming struct {
+	deadline time.Duration
+	reserve  time.Duration
+}
+
+// selectTiming derives the select deadline from the client's existing
+// request deadline instead of extending it. Live collection is sequential
+// with a ten-second deadline per Remainder child, so when slow meters
+// together outlast the resolver budget the whole select ends as the
+// resolver's typed timed-out outcome, never as a later decision.
+func (h *Host) selectTiming() selectTiming {
+	if h.selectBounds.deadline > 0 {
+		return h.selectBounds
 	}
-	if !filepath.IsAbs(h.remainderBin) {
-		return nil, 0, errors.New("SUM_REMAINDER_BIN must be an absolute path to the Remainder executable")
+	return selectTiming{deadline: protocol.LongRequestTimeout - selectResponseMargin, reserve: selectPersistReserve}
+}
+
+// errSelectionTimedOut marks a select that missed its host deadline before
+// any outcome was saved.
+var errSelectionTimedOut = errors.New("selection did not finish within its host deadline; no decision was saved")
+
+func selectDeadlineError(err error) error {
+	return fmt.Errorf("%w: %v", errSelectionTimedOut, err)
+}
+
+// resolverBudget is the resolver deadline for one select. A file-only select
+// keeps the five-second default. Live collection gets what remains of ctx's
+// shared select deadline after the persistence reserve; zero or less means
+// the deadline is already spent and the resolver must not start.
+func resolverBudget(ctx context.Context, live bool, reserve time.Duration) time.Duration {
+	if !live {
+		return selectTimeout
 	}
-	args := make([]string, 0, 2*len(remainderProviders)+2)
-	for _, provider := range remainderProviders {
-		args = append(args, "--remainder-live", provider)
+	budget := liveSelectCeiling
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-reserve)
 	}
-	return append(args, "--remainder-bin", h.remainderBin), liveSelectTimeout, nil
+	return budget
 }
 
 // selectRoutes returns the invoker for one select. Whether it collects live
@@ -276,6 +331,26 @@ func (h *Host) selectRoutes(live bool) route.Invoker {
 		return discover
 	}
 	return invoker
+}
+
+// remainderLive returns the select arguments for host-configured live usage
+// evidence. An unset executable collects nothing, so usage stays unknown
+// unless the operator supplied captured evidence; a relative path is a
+// configuration error and is never resolved through PATH. A missing or
+// failing executable is left to the helper, which records missing evidence
+// rather than exhaustion.
+func (h *Host) remainderLive() ([]string, error) {
+	if h.remainderBin == "" {
+		return nil, nil
+	}
+	if !filepath.IsAbs(h.remainderBin) {
+		return nil, errors.New("SUM_REMAINDER_BIN must be an absolute path to the Remainder executable")
+	}
+	args := make([]string, 0, 2*len(remainderProviders)+2)
+	for _, provider := range remainderProviders {
+		args = append(args, "--remainder-live", provider)
+	}
+	return append(args, "--remainder-bin", h.remainderBin), nil
 }
 
 func (h *Host) admitWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
@@ -1752,12 +1827,25 @@ func (h *Host) bindFixedArgv(ctx context.Context, req *protocol.Request, selecti
 				selectArgs = append(selectArgs, "--require", capability)
 			}
 		}
-		live, timeout, liveErr := h.remainderLive()
+		live, liveErr := h.remainderLive()
 		if liveErr != nil {
 			return liveErr
 		}
 		selectArgs = append(selectArgs, live...)
-		envelope, invokeErr := h.selectRoutes(len(live) > 0).Invoke(ctx, h.helperCheckout, req.Cwd, timeout, selectArgs)
+		timing := h.selectTiming()
+		recheckCtx := ctx
+		if _, bounded := ctx.Deadline(); !bounded && len(live) > 0 {
+			// A live recheck is a select: it shares the caller's select
+			// deadline when there is one and otherwise gets its own.
+			var cancel context.CancelFunc
+			recheckCtx, cancel = context.WithTimeout(ctx, timing.deadline)
+			defer cancel()
+		}
+		timeout := resolverBudget(recheckCtx, len(live) > 0, timing.reserve)
+		if timeout <= 0 {
+			return selectDeadlineError(context.DeadlineExceeded)
+		}
+		envelope, invokeErr := h.selectRoutes(len(live) > 0).Invoke(recheckCtx, h.helperCheckout, req.Cwd, timeout, selectArgs)
 		if invokeErr != nil || envelope.State != "completed" || !decisionDigestMatches(envelope.Output, stored.Digest, stored.Executable) || !currentLaunchFactsMatch(envelope.Output, selection) {
 			return errors.New("launch refused: argv does not match the verified launch")
 		}

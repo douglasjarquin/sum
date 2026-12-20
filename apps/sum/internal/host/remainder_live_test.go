@@ -54,8 +54,9 @@ func wantLiveRemainderSelect(t *testing.T, selects []recordedSelect, bin string)
 		if !strings.Contains(strings.Join(call.args, " "), want) {
 			t.Fatalf("select did not request host-configured live usage evidence: %v", call.args)
 		}
-		if call.timeout != liveSelectTimeout {
-			t.Fatalf("live select budget = %v, want the resolver's live default %v", call.timeout, liveSelectTimeout)
+		timing := (&Host{}).selectTiming()
+		if call.timeout <= selectTimeout || call.timeout > timing.deadline-timing.reserve {
+			t.Fatalf("live select budget = %v, want more than the file-only %v and within the %v select deadline less its %v persistence reserve", call.timeout, selectTimeout, timing.deadline, timing.reserve)
 		}
 	}
 }

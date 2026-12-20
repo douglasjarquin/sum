@@ -67,6 +67,7 @@ type Host struct {
 	judgmentGrants           string
 	accountEvidence          []string
 	remainderBin             string
+	selectBounds             selectTiming
 	launchAuthority          launchAuthorityVerifier
 	inflight                 map[int64]struct{}
 	nowMu                    sync.RWMutex

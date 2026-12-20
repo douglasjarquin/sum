@@ -4,11 +4,17 @@ package protocol
 import (
 	"encoding/json"
 	"encoding/json/jsontext"
+	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
 const Version = 5
+
+// LongRequestTimeout is how long a client waits for a request that can run a
+// helper, a launch, or an HC operation. Host work that answers such a request,
+// including persisting its result, must finish inside it.
+const LongRequestTimeout = 45 * time.Second
 
 // RouteInterpreter is a host's own account of the interpreter its route resolver runs with.
 type RouteInterpreter struct {

@@ -418,6 +418,9 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 		if errors.Is(err, store.ErrStaleTaskRevision) {
 			response.ErrorKind = "stale_task_revision"
 		}
+		if errors.Is(err, errSelectionTimedOut) {
+			response.ErrorKind = "selection_timed_out"
+		}
 		return response
 	}
 	response.Task = &task
