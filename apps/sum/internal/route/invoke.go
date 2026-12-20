@@ -36,6 +36,7 @@ type Invoker interface {
 }
 
 // DiscoverInvoker runs the checkout resolver. It does not search PATH for sum-route or Cargo.
+// An empty Python uses ResolvePython: SUM_ROUTE_PYTHON, then python3 on PATH.
 type DiscoverInvoker struct {
 	Root   string
 	Python string
@@ -68,7 +69,9 @@ func (d DiscoverInvoker) Invoke(ctx context.Context, checkout, target string, ti
 	}
 	python := d.Python
 	if python == "" {
-		python = "python3"
+		if python, err = ResolvePython(); err != nil {
+			return absent("route interpreter: " + err.Error()), nil
+		}
 	}
 	if base := filepath.Base(python); base == "cargo" || base == "rustc" {
 		return envelope, errors.New("route invocation refused: cargo is not an app startup tool")
@@ -117,6 +120,9 @@ func (d DiscoverInvoker) Invoke(ctx context.Context, checkout, target string, ti
 	if stdout.Len() == 0 {
 		if err != nil {
 			envelope = Envelope{Schema: InvocationSchema, State: "failed", ExitCode: exitCode, Diagnostics: []string{"resolver output is missing"}}
+			if reason := stderrReason(stderr.String()); reason != "" {
+				envelope.Diagnostics = append(envelope.Diagnostics, "resolver stderr: "+reason)
+			}
 			if admissionCommand(helperArgs) {
 				envelope.Diagnostics = append(envelope.Diagnostics, "reservation-effect-uncertain-reconcile-required")
 			}

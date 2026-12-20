@@ -300,6 +300,13 @@ A foreground start reads the file from the process environment.
 A supervised service does not inherit a shell.
 `sum host setup` copies `SUM_HELPER_CHECKOUT`, `SUM_JUDGE_PIN`, `SUM_JUDGE_HOOKS`, `SUM_JUDGMENT_GRANTS`, and `SUM_ACCOUNT_EVIDENCE` from the environment that runs setup into a new service definition.
 `SUM_ACCOUNT_EVIDENCE` is a comma-separated list of account names, not a key.
+Worker route selection runs the helper checkout's `tools/route/discover.py`, which requires Python 3.11 or newer.
+A foreground host runs it with `SUM_ROUTE_PYTHON` when that is set to an absolute interpreter path, otherwise with the `python3` found on its `PATH`.
+When `SUM_HELPER_CHECKOUT` is set, `sum host setup` resolves the interpreter the same way, runs it once, and records the absolute executable path that interpreter reports as `SUM_ROUTE_PYTHON` in the service definition.
+A version-manager shim is therefore recorded as the interpreter it selected, and the service never falls back to its own default `PATH`, where macOS finds Python 3.9.
+Setup refuses to write a definition when that interpreter is missing or older than 3.11; set `SUM_ROUTE_PYTHON` to an absolute Python 3.11+ interpreter, such as the output of `mise which python3`, and run setup again.
+If the recorded interpreter is later removed or replaced, `sum doctor` reports it; remove the definition and run setup again to record a new one.
+When the resolver exits without output, the selection reasons include its last stderr line, redacted and capped at 240 bytes, after `resolver stderr:`.
 If that definition already exists, setup refuses to replace it.
 Stop the service, remove the definition, and run setup again so the current helper settings are copied.
 Selection passes the installed template directory from `XDG_CONFIG_HOME` or the home directory as `--templates-dir` and does not forward credentials to the helper.
@@ -331,8 +338,11 @@ Without linger, log in again and start the user manager before using `sum host s
 Use `sum doctor --json` for structured output and `sum doctor --export PATH` to write an owner-only `0600` JSON export.
 The probe is strictly model-free: it never invokes Pi, an LLM, a paid provider, Google, Notion, GitHub, TypeSafe, or any external network API.
 It uses only local executable probes, local Unix sockets, owner-only file metadata, and read-only SQLite inspection.
-The report covers host and supervisor state, protocol compatibility, store integrity and schema version, HC, configured executables, the structured-engine bundle and login state, connection credential custody, provider questions, uncertain actions, recovery runs, continuity gaps, and the Remainder JSON-v2 contract.
+The report covers host and supervisor state, protocol compatibility, store integrity and schema version, HC, configured executables, the route resolver interpreter, the structured-engine bundle and login state, connection credential custody, provider questions, uncertain actions, recovery runs, continuity gaps, and the Remainder JSON-v2 contract.
 Statuses are `ok`, `degraded`, `unavailable`, `locked`, `reauth_required`, `unknown`, or `incompatible`, with an actionable summary for operator repair.
+The `route_interpreter` check names the interpreter that route selection runs with and the version it reports, and it is `incompatible` below Python 3.11.
+When a host is reachable, the check qualifies the interpreter that host reports, because a supervised host does not share the doctor shell's environment; otherwise it resolves `SUM_ROUTE_PYTHON` or `python3` from the doctor's own environment and says so.
+Qualification runs the interpreter once with `-I` to print its executable and version; it does not run the resolver.
 A newer unsupported SQLite `user_version` is reported as `incompatible` without opening the database for migration or otherwise mutating it.
 HC socket probing is attempted only when `HC_SOCKET` explicitly names an intended isolated socket; diagnostics never attach to or mutate the shared default HC session.
 Correlation IDs for spaces, connections, account epochs, tasks, attempts, worker intents, action intents, action idempotency keys, provider questions, provider request IDs, routines, runs, and HC core identity are retained, while bearer tokens, OAuth codes, client secrets, access tokens, refresh tokens, relay secrets, TypeSafe keys, custody contents, and `auth.json` contents are never emitted.

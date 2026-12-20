@@ -31,6 +31,7 @@ func TestMissingHelperIsAbsentAndCargoIsRefused(t *testing.T) {
 
 func TestQualifiedAdapterKeepsAPreMutationRefusal(t *testing.T) {
 	source := filepath.Clean(filepath.Join("..", "..", "..", "..", "tools", "route", "discover.py"))
+	python := qualifiedPython(t)
 	for _, item := range []struct {
 		stderr string
 		exit   string
@@ -40,8 +41,8 @@ func TestQualifiedAdapterKeepsAPreMutationRefusal(t *testing.T) {
 		{stderr: "sum-route: reservation-not-releasable\n", exit: "1", keep: false},
 		{stderr: "sum-route: reservation-not-releasable: connection reset\n", exit: "2", keep: false},
 	} {
-		checkout := qualifiedRouteCheckout(t, source, item.stderr, item.exit)
-		cmd := exec.Command("python3", filepath.Join(checkout, "tools", "route", "discover.py"), "--target", checkout, "--sum-checkout", checkout, "--sum-skill", filepath.Join(checkout, "skills", "sum-work", "SKILL.md"), "--timeout-ms", "5000", "--invoke", "release")
+		checkout := qualifiedRouteCheckout(t, source, python, item.stderr, item.exit)
+		cmd := exec.Command(python, filepath.Join(checkout, "tools", "route", "discover.py"), "--target", checkout, "--sum-checkout", checkout, "--sum-skill", filepath.Join(checkout, "skills", "sum-work", "SKILL.md"), "--timeout-ms", "5000", "--invoke", "release")
 		out, _ := cmd.Output()
 		var native Envelope
 		if err := json.Unmarshal(out, &native); err != nil {
@@ -51,7 +52,7 @@ func TestQualifiedAdapterKeepsAPreMutationRefusal(t *testing.T) {
 		if nativeUncertain == item.keep {
 			t.Fatalf("native refusal uncertainty disagreed: %+v", native)
 		}
-		got, err := (DiscoverInvoker{Root: checkout}).Invoke(context.Background(), checkout, checkout, 5*time.Second, []string{"release"})
+		got, err := (DiscoverInvoker{Root: checkout, Python: python}).Invoke(context.Background(), checkout, checkout, 5*time.Second, []string{"release"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,7 +98,22 @@ func TestAdapterDoesNotInventHelperExitStatus(t *testing.T) {
 	}
 }
 
-func qualifiedRouteCheckout(t *testing.T, source, stderr, exit string) string {
+// qualifiedPython is the explicit interpreter for tests that run the real resolver.
+// It follows the production contract and fails with the fix instead of letting an older ambient python3 fail opaquely.
+func qualifiedPython(t *testing.T) string {
+	t.Helper()
+	python, err := ResolvePython()
+	if err == nil {
+		var found Interpreter
+		if found, err = QualifyPython(context.Background(), python); err == nil {
+			return found.Path
+		}
+	}
+	t.Fatalf("real-resolver tests need Python 3.11 or newer: %v; set %s to an absolute Python 3.11+ interpreter, for example $(mise which python3)", err, PythonEnv)
+	return ""
+}
+
+func qualifiedRouteCheckout(t *testing.T, source, python, stderr, exit string) string {
 	t.Helper()
 	checkout := t.TempDir()
 	route := filepath.Join(checkout, "tools", "route")
@@ -137,7 +153,7 @@ func qualifiedRouteCheckout(t *testing.T, source, stderr, exit string) string {
 	if err = os.WriteFile(filepath.Join(route, "exit.txt"), []byte(exit), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stub := `#!/usr/bin/env python3
+	stub := "#!" + python + `
 import json, sys
 from pathlib import Path
 checkout = Path(__file__).resolve().parents[4]

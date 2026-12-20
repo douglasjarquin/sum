@@ -16,6 +16,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/redact"
+	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
@@ -173,6 +174,52 @@ func checkExecutables(ctx context.Context, options Options, info store.Info) Che
 		action = "install the missing executable or correct the recorded helper/worker configuration, then rerun sum doctor"
 	}
 	return Check{Name: "executables", Status: worst, Summary: summary, Action: action, Details: map[string]any{"entries": entries}}
+}
+
+// checkRouteInterpreter reports the interpreter the route resolver runs with and qualifies its version.
+// A reachable host is authoritative because a supervised host does not share this shell's environment.
+func checkRouteInterpreter(ctx context.Context, helper string, probe probeResponse) Check {
+	details := map[string]any{"required_for": "worker route selection", "minimum_version": "3.11"}
+	recordAction := "run sum host uninstall, then rerun sum host setup with " + route.PythonEnv + " set to an absolute Python 3.11+ interpreter; the setup shell's PATH is not inherited by the service"
+	python := ""
+	switch {
+	case probe.reachable:
+		details["source"] = "running host"
+		if probe.response.RouteInterpreterError != "" {
+			details["detail"] = probe.response.RouteInterpreterError
+			return Check{Name: "route_interpreter", Status: StatusUnavailable, Summary: "the running host cannot resolve a route resolver interpreter", Action: recordAction, Details: details}
+		}
+		if probe.response.RouteInterpreter == "" {
+			return Check{Name: "route_interpreter", Status: StatusUnknown, Summary: "the running host reports no route resolver interpreter; it has no SUM_HELPER_CHECKOUT", Details: details}
+		}
+		python = probe.response.RouteInterpreter
+	case helper == "":
+		details["source"] = "this environment"
+		return Check{Name: "route_interpreter", Status: StatusUnknown, Summary: "SUM_HELPER_CHECKOUT is not configured, so no route resolver interpreter is used", Details: details}
+	default:
+		details["source"] = "this environment"
+		recordAction = "set " + route.PythonEnv + " to an absolute Python 3.11+ interpreter or put one first on PATH; a supervised service uses the interpreter recorded by sum host setup"
+		resolved, err := route.ResolvePython()
+		if err != nil {
+			details["detail"] = err.Error()
+			return Check{Name: "route_interpreter", Status: StatusUnavailable, Summary: "no route resolver interpreter is available", Action: recordAction, Details: details}
+		}
+		python = resolved
+	}
+	details["configured"] = python
+	found, err := route.QualifyPython(ctx, python)
+	if found.Version != "" {
+		details["executable"] = found.Path
+		details["version"] = found.Version
+	}
+	if err != nil {
+		details["detail"] = err.Error()
+		if found.Version != "" {
+			return Check{Name: "route_interpreter", Status: StatusIncompatible, Summary: fmt.Sprintf("route resolver interpreter %s is Python %s; 3.11 or newer is required", found.Path, found.Version), Action: recordAction, Details: details}
+		}
+		return Check{Name: "route_interpreter", Status: StatusUnavailable, Summary: fmt.Sprintf("route resolver interpreter %s did not report a usable version", python), Action: recordAction, Details: details}
+	}
+	return Check{Name: "route_interpreter", Status: StatusOK, Summary: fmt.Sprintf("route resolver interpreter %s is Python %s (%s)", found.Path, found.Version, details["source"]), Details: details}
 }
 
 func ownedByCurrentUser(info os.FileInfo) bool {

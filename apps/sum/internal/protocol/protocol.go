@@ -169,6 +169,10 @@ type Response struct {
 	AttachSocket     string                `json:"attach_socket,omitempty"`
 	Advice           json.RawMessage       `json:"advice,omitempty"`
 
+	// RouteInterpreter is the absolute interpreter a host with a helper checkout runs the route resolver with.
+	RouteInterpreter      string `json:"route_interpreter,omitempty"`
+	RouteInterpreterError string `json:"route_interpreter_error,omitempty"`
+
 	Connections       []store.Connection       `json:"connections"`
 	Connection        *store.Connection        `json:"connection,omitempty"`
 	ConnectionGrants  []store.ConnectionGrant  `json:"connection_grants"`

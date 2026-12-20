@@ -39,6 +39,8 @@ exit 1
 	t.Setenv("SUM_STATE_DIR", filepath.Join(root, "state"))
 	t.Setenv("SUM_SERVICE_LABEL", "sum.test-linux")
 	t.Setenv("SUM_HELPER_CHECKOUT", filepath.Join(root, "helper checkout"))
+	writeLinuxFakeCommand(t, bin, "python3", "echo /opt/python/3.13.5/bin/python3.13\necho 3.13.5\n")
+	t.Setenv("SUM_ROUTE_PYTHON", "")
 	t.Setenv("SUM_JUDGE_PIN", "sha256:test")
 	t.Setenv("SUM_JUDGE_HOOKS", "review,routine")
 	t.Setenv("SUM_JUDGMENT_GRANTS", filepath.Join(root, "grants", "$HOME", "100%sure.json"))
@@ -72,6 +74,7 @@ exit 1
 		"WantedBy=default.target",
 		`Environment="SUM_STATE_DIR=` + filepath.Join(root, "state") + `"`,
 		`Environment="SUM_ACCOUNT_EVIDENCE=work-account"`,
+		`Environment="SUM_ROUTE_PYTHON=/opt/python/3.13.5/bin/python3.13"`,
 		`Environment="SUM_JUDGMENT_GRANTS=` + filepath.Join(root, "grants", "$HOME", "100%%sure.json") + `"`,
 	} {
 		if !strings.Contains(text, want) {

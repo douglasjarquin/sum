@@ -10,6 +10,7 @@ import (
 )
 
 func TestApprovedServiceDefinitionUsesForegroundHost(t *testing.T) {
+	t.Setenv("SUM_HELPER_CHECKOUT", "")
 	executable := "/Applications/Sum Tools/sum"
 	data, err := definition(executable)
 	if err != nil {
@@ -39,6 +40,7 @@ func TestApprovedServiceDefinitionUsesForegroundHost(t *testing.T) {
 }
 
 func TestGrantFilenameIsNotRewritten(t *testing.T) {
+	t.Setenv("SUM_HELPER_CHECKOUT", "")
 	path := "/var/grants/$HOME/judgment-grants.json"
 	t.Setenv("SUM_JUDGMENT_GRANTS", path)
 	t.Setenv("SUM_ACCOUNT_EVIDENCE", "work-account")
@@ -53,7 +55,7 @@ func TestGrantFilenameIsNotRewritten(t *testing.T) {
 	if line != "Environment=\"SUM_JUDGMENT_GRANTS="+path+"\"" {
 		t.Fatalf("linux grant filename was rewritten: %s", line)
 	}
-	unit := linuxUnit("/usr/local/bin/sum", "/state", "", "", "", "/var/grants/%h/$HOME/judgment-grants.json", "work-account")
+	unit := linuxUnit("/usr/local/bin/sum", "/state", "", "", "", "", "/var/grants/%h/$HOME/judgment-grants.json", "work-account")
 	if !strings.Contains(unit, `Environment="SUM_JUDGMENT_GRANTS=/var/grants/%%h/$HOME/judgment-grants.json"`) || strings.Contains(unit, `$$HOME`) {
 		t.Fatalf("linux unit rewrote the grant filename: %s", unit)
 	}
@@ -63,6 +65,7 @@ func TestGrantFilenameIsNotRewritten(t *testing.T) {
 }
 
 func TestApprovedDarwinSetupStartAndStatusUseOwnerOnlyLaunchAgent(t *testing.T) {
+	t.Setenv("SUM_HELPER_CHECKOUT", "")
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	if err := os.Mkdir(bin, 0700); err != nil {

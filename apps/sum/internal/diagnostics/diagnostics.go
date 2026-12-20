@@ -137,6 +137,7 @@ func Run(ctx context.Context, options Options) (Report, error) {
 		checkStore(storeInfo, storeErr),
 		checkHC(ctx, options),
 		checkExecutables(ctx, options, storeInfo),
+		checkRouteInterpreter(ctx, options.HelperCheckout, probe),
 		checkEngine(ctx, options),
 		checkConnections(options.RuntimeDir, storeInfo, storeErr),
 		checkRemainder(ctx, options),

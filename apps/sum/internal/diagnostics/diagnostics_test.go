@@ -17,6 +17,7 @@ import (
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 	_ "modernc.org/sqlite"
 )
@@ -217,7 +218,7 @@ func TestApprovedDoctorCollectsCorrelatedStatusesWithoutSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"host_supervisor", "protocol", "store", "hc", "executables", "structured_engine", "connections", "remainder"} {
+	for _, name := range []string{"host_supervisor", "protocol", "store", "hc", "executables", "route_interpreter", "structured_engine", "connections", "remainder"} {
 		if checkByName(report, name).Status == "missing" {
 			t.Fatalf("missing check %s in %+v", name, report.Checks)
 		}
@@ -597,5 +598,58 @@ func TestApprovedDoctorRedactsBearerAndCredentialPatternsDeterministically(t *te
 	}
 	if strings.Count(once, "[redacted]") < 5 {
 		t.Fatalf("expected at least five redactions in %q", once)
+	}
+}
+
+func fakePython(t *testing.T, executable, version string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "python3")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho "+executable+"\necho "+version+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestRouteInterpreterReportsTheHostInterpreterAndVersion(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(route.PythonEnv, fakePython(t, "/opt/shell/python3.13", "3.13.5"))
+	stock := fakePython(t, "/usr/bin/python3", "3.9.6")
+	host := probeResponse{reachable: true, response: protocol.Response{RouteInterpreter: stock}}
+	check := checkRouteInterpreter(ctx, "/helper", host)
+	if check.Status != StatusIncompatible || check.Details["source"] != "running host" || check.Details["version"] != "3.9.6" || check.Details["executable"] != "/usr/bin/python3" {
+		t.Fatalf("host interpreter was not authoritative: %+v", check)
+	}
+	if !strings.Contains(check.Summary, "/usr/bin/python3 is Python 3.9.6") || !strings.Contains(check.Action, "sum host setup with SUM_ROUTE_PYTHON") {
+		t.Fatalf("old host interpreter is not actionable: %+v", check)
+	}
+	text := Text(Report{Checks: []Check{check}})
+	if !strings.Contains(text, "[incompatible] route_interpreter: route resolver interpreter /usr/bin/python3 is Python 3.9.6") {
+		t.Fatalf("text doctor output hides the interpreter: %s", text)
+	}
+
+	host.response.RouteInterpreter = fakePython(t, "/opt/python/3.13.5/bin/python3.13", "3.13.5")
+	if check = checkRouteInterpreter(ctx, "", host); check.Status != StatusOK || check.Details["version"] != "3.13.5" || !strings.Contains(check.Summary, "/opt/python/3.13.5/bin/python3.13 is Python 3.13.5 (running host)") {
+		t.Fatalf("qualified host interpreter: %+v", check)
+	}
+	host.response = protocol.Response{RouteInterpreterError: "python3 is not on PATH and SUM_ROUTE_PYTHON is not set"}
+	if check = checkRouteInterpreter(ctx, "/helper", host); check.Status != StatusUnavailable || !strings.Contains(check.Details["detail"].(string), "python3 is not on PATH") {
+		t.Fatalf("host resolution failure: %+v", check)
+	}
+	host.response = protocol.Response{}
+	if check = checkRouteInterpreter(ctx, "/helper", host); check.Status != StatusUnknown || !strings.Contains(check.Summary, "no SUM_HELPER_CHECKOUT") {
+		t.Fatalf("host without route selection: %+v", check)
+	}
+
+	offline := probeResponse{}
+	if check = checkRouteInterpreter(ctx, "", offline); check.Status != StatusUnknown || check.Details["source"] != "this environment" {
+		t.Fatalf("unconfigured helper: %+v", check)
+	}
+	if check = checkRouteInterpreter(ctx, "/helper", offline); check.Status != StatusOK || check.Details["executable"] != "/opt/shell/python3.13" {
+		t.Fatalf("environment interpreter: %+v", check)
+	}
+	t.Setenv(route.PythonEnv, "")
+	t.Setenv("PATH", t.TempDir())
+	if check = checkRouteInterpreter(ctx, "/helper", offline); check.Status != StatusUnavailable || !strings.Contains(check.Action, "SUM_ROUTE_PYTHON") {
+		t.Fatalf("missing environment interpreter: %+v", check)
 	}
 }
