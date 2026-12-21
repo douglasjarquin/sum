@@ -816,7 +816,7 @@ func describeReturnedIdentity(connection store.Connection, identity store.Connec
   member user id: %s
   workspace id:   %s
   workspace name: %s
-Confirming binds this connection to exactly that member user id and workspace id; every later sign-in and refresh must match them.
+Confirming binds this connection to exactly that member user id and workspace id. Every later sign-in must return both ids, and they must match; a refresh checks only the ids it returns.
 The workspace name only helps you recognize the workspace: two workspaces, or two members, can share a name.
 If you need certainty, decline, and give this connection the ids you checked yourself with --account-id and --workspace-id (sum connections replace %s); a sign-in must then match them before anything is stored.
 Nothing is stored until you confirm. The host holds this sign-in in memory for five minutes: if that passes or the host restarts, run sum connections oauth start again.

@@ -549,6 +549,10 @@ func TestHostedMCPIdentityComesFromTheTokenResponse(t *testing.T) {
 	}{
 		{"no identity", map[string]any{}, "carried no user and workspace identity"},
 		{"no workspace", map[string]any{"user_id": "user-1"}, "carried no user and workspace identity"},
+		{"empty user id", map[string]any{"user_id": "", "workspace_id": "ws-1"}, "carried no user and workspace identity"},
+		{"empty workspace id", map[string]any{"user_id": "user-1", "workspace_id": ""}, "carried no user and workspace identity"},
+		{"null user id", map[string]any{"user_id": nil, "workspace_id": "ws-1"}, "carried no user and workspace identity"},
+		{"null workspace id", map[string]any{"user_id": "user-1", "workspace_id": nil}, "carried no user and workspace identity"},
 		{"other user", map[string]any{"user_id": "user-2", "workspace_id": "ws-1"}, "browser account does not match"},
 		{"other workspace", map[string]any{"user_id": "user-1", "workspace_id": "ws-2"}, "workspace does not match"},
 	}

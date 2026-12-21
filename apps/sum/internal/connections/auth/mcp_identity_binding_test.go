@@ -69,7 +69,13 @@ func assertNothingStored(t *testing.T, state hostedState, f hostedFixture) {
 	if got := f.manager.CredentialState(t.Context(), f.connection.ConnectionID); got != StateUnavailable {
 		t.Fatalf("credential stored before confirmation: %s", got)
 	}
-	needles := append([]string{f.fake.Identity["user_id"].(string), f.fake.Identity["workspace_id"].(string)}, f.fake.IssuedSecrets()...)
+	needles := f.fake.IssuedSecrets()
+	for _, member := range []string{"user_id", "workspace_id"} {
+		// An id the fake returned empty or null leaves nothing to find.
+		if id, _ := f.fake.Identity[member].(string); id != "" {
+			needles = append(needles, id)
+		}
+	}
 	err := filepath.WalkDir(state.root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || entry.IsDir() {
 			return walkErr
@@ -252,6 +258,31 @@ func TestHostedMCPUnboundConnectionBindsOnlyAfterConfirmation(t *testing.T) {
 			}
 			if _, err := fixture.manager.ConfirmIdentity(t.Context(), fixture.connection.ConnectionID, started.AttemptID, true); err == nil {
 				t.Fatalf("identity %q could be confirmed", identity)
+			}
+		}
+	})
+	t.Run("a first sign-in must return both ids nonempty", func(t *testing.T) {
+		// An id returned as an empty string or JSON null is not returned.
+		// Each case uses ids no other subtest stores, for the byte scan.
+		for _, mode := range []string{IdentityConfirmPrompt, IdentityConfirmAccept} {
+			member, workspace := returnedMember+"-unreturned-"+mode, returnedWorkspace+"-unreturned-"+mode
+			for _, identity := range []map[string]any{
+				{"user_id": "", "workspace_id": workspace},
+				{"user_id": member, "workspace_id": ""},
+				{"user_id": nil, "workspace_id": workspace},
+				{"user_id": member, "workspace_id": nil},
+				{"user_id": nil, "workspace_id": nil},
+			} {
+				fixture := newHostedFixtureIn(t, state, func(f *mcpauthtest.Fake) { f.Identity = identity }, unboundSpec)
+				started := fixture.start(t, false)
+				binding, err := fixture.completeWith(t, started, fixture.authorize(t, started), mode)
+				if err == nil || binding != nil || !strings.Contains(err.Error(), "carried no user and workspace identity") {
+					t.Fatalf("%s completion returning %v: %+v %v", mode, identity, binding, err)
+				}
+				if _, err := fixture.manager.ConfirmIdentity(t.Context(), fixture.connection.ConnectionID, started.AttemptID, true); err == nil {
+					t.Fatalf("identity %v could be confirmed", identity)
+				}
+				assertNothingStored(t, state, fixture)
 			}
 		}
 	})

@@ -421,6 +421,15 @@ func TestHostedMCPRefreshIdentityRule(t *testing.T) {
 			accepted bool
 		}{
 			{"carries neither member", func(_, _ string) map[string]any { return nil }, true},
+			// An id returned as an empty string or JSON null is not returned.
+			{"carries both empty", func(_, _ string) map[string]any { return map[string]any{"user_id": "", "workspace_id": ""} }, true},
+			{"carries both null", func(_, _ string) map[string]any { return map[string]any{"user_id": nil, "workspace_id": nil} }, true},
+			{"carries a null user and the matching workspace", func(_, workspace string) map[string]any {
+				return map[string]any{"user_id": nil, "workspace_id": workspace}
+			}, true},
+			{"carries an empty user and another workspace", func(_, _ string) map[string]any {
+				return map[string]any{"user_id": "", "workspace_id": "workspace-other"}
+			}, false},
 			{"carries only the matching user", func(member, _ string) map[string]any { return map[string]any{"user_id": member} }, true},
 			{"carries only the matching workspace", func(_, workspace string) map[string]any { return map[string]any{"workspace_id": workspace} }, true},
 			{"carries both, matching", func(member, workspace string) map[string]any {

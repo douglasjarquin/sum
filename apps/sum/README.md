@@ -97,13 +97,14 @@ sum connections add --provider notion \
 
 A Notion connection does not need its member and workspace IDs up front.
 The first successful `oauth complete` shows the member user ID, workspace ID, and workspace name Notion returned with the token, and binds the connection to the two IDs only after you confirm.
+A sign-in that does not return both IDs, nonempty, stores nothing; an ID returned as an empty string or `null` counts as not returned.
 The workspace name only helps you recognize the workspace: two workspaces, or two members, can share a name, so the IDs are what you are confirming.
 On a terminal it asks you to type `yes`; elsewhere, check the identity another way and pass `--accept-identity`; with neither, it refuses and stores nothing.
 The host holds the returned sign-in in memory for five minutes while it waits for your answer; if that time passes or the host restarts, nothing was stored, and you run `oauth start` again.
 If you need certainty about which member and workspace the connection serves, supply both IDs yourself: add `--account-id NOTION_USER_ID --workspace-id NOTION_WORKSPACE_ID` (both or neither) when you register it, or give an existing connection them with `sum connections replace`.
 Supplied IDs are checked strictly from the first sign-in, and a sign-in that returns other IDs stores nothing.
-After binding, either way, every later sign-in must return the same member and workspace.
-A refresh is checked by this rule: each ID the refresh response carries must match the bound one, an ID it omits is accepted, and any mismatch stores nothing and asks for authorization again.
+After binding, either way, every later sign-in must return both IDs, and they must match the bound member and workspace.
+A refresh checks only the IDs it returns: each ID the refresh response returns must match the bound one, an ID it does not return (absent, an empty string, or `null`) is accepted, and any mismatch stores nothing and asks for authorization again.
 Notion documents both IDs in the sign-in's token response but not in its refresh response, so whether a live refresh carries them is unverified until Sum is qualified against live Notion.
 Notion grants hosted MCP access only to workspace members, not guests, and a workspace admin can restrict which MCP clients members may connect.
 

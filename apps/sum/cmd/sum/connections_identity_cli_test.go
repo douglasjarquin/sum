@@ -227,6 +227,7 @@ func TestReturnedIdentityConfirmationNamesWhatIsBound(t *testing.T) {
 		"\n  workspace id:   " + workspace + "\n",
 		"\n  workspace name: Operations\n",
 		"binds this connection to exactly that member user id and workspace id",
+		"Every later sign-in must return both ids, and they must match; a refresh checks only the ids it returns.",
 		"two workspaces, or two members, can share a name",
 		"--account-id and --workspace-id (sum connections replace cn_example)",
 		"holds this sign-in in memory for five minutes: if that passes or the host restarts, run sum connections oauth start again",
@@ -234,6 +235,9 @@ func TestReturnedIdentityConfirmationNamesWhatIsBound(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("confirmation lacks %q:\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "sign-in and refresh must match") {
+		t.Errorf("confirmation claims every refresh is checked against both ids:\n%s", text)
 	}
 	if !strings.Contains(identityConfirmationQuestion, "within five minutes") {
 		t.Errorf("confirmation question does not state the deadline: %s", identityConfirmationQuestion)

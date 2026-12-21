@@ -122,8 +122,10 @@ type tokenResponse struct {
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int64  `json:"expires_in"`
 	// UserID and WorkspaceID are the identity members a hosted MCP server's
-	// token response carries; Notion's hosted MCP server documents both.
-	// WorkspaceName, when present, helps the operator recognize the workspace.
+	// token response carries; Notion's hosted MCP server documents both. An
+	// id that is absent, an empty string, or JSON null decodes empty and is
+	// treated as not returned. WorkspaceName, when present, helps the
+	// operator recognize the workspace.
 	UserID        string `json:"user_id"`
 	WorkspaceID   string `json:"workspace_id"`
 	WorkspaceName string `json:"workspace_name"`
@@ -1179,8 +1181,8 @@ func (m *Manager) ConfirmIdentity(ctx context.Context, connectionID, attemptID s
 }
 
 // returnedHostedMCPIdentity reads the member and workspace a hosted MCP token
-// response names for an unbound connection. The ids must be present and
-// plain; the workspace name, shown to the operator, loses control and format
+// response names for an unbound connection. Both ids must be returned
+// nonempty and plain; the workspace name, shown to the operator, loses control and format
 // characters and is bounded.
 func returnedHostedMCPIdentity(token tokenResponse) (store.ConnectionIdentity, error) {
 	if token.UserID == "" || token.WorkspaceID == "" {
@@ -1256,10 +1258,11 @@ func checkAuthorizationResponseIssuer(attempt store.OAuthAttempt, issuer string)
 // verifyHostedMCPIdentity binds a hosted MCP token response to the
 // connection: user_id must name the connection's account and workspace_id its
 // workspace. The access token is never sent anywhere to learn identity. An
-// authorization code exchange must carry both members. A refresh response is
-// not documented to carry them, so on refresh each member is optional: a
-// member present must match the bound one, an absent member is accepted, and
-// any mismatch fails the refresh, which then stores nothing.
+// authorization code exchange must return both ids nonempty. A refresh
+// response is not documented to carry them, so on refresh each id is
+// optional: an id returned must match the bound one, an id not returned
+// (absent, empty, or null) is accepted, and any mismatch fails the refresh,
+// which then stores nothing.
 func verifyHostedMCPIdentity(connection store.Connection, token tokenResponse, required bool) error {
 	if required && (token.UserID == "" || token.WorkspaceID == "") {
 		return errors.New("oauth identity verification failed: token response carried no user and workspace identity")

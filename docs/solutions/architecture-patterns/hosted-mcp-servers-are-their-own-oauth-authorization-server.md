@@ -61,7 +61,9 @@ Implement the MCP authorization flow as the standard sequence, keyed by "is this
 6. Take identity from the token response (`user_id`, `workspace_id`) and compare it with the connection; never call an identity endpoint.
    A connection added without them binds at its first completion, only after the operator confirms the returned identity on a terminal or with an explicit flag; before that nothing is stored, and afterwards the match is strict.
    Show both ids as what is bound: a workspace name cannot tell apart workspaces or members that share it, so an operator who needs certainty supplies the ids up front.
-   On refresh each id is optional, because the provider documents them only on the code exchange: an id present must match, an absent one is accepted, and a mismatch stores nothing.
+   Every code exchange must return both ids nonempty; an id returned as an empty string or JSON null counts as not returned.
+   On refresh each id is optional, because the provider documents them only on the code exchange: an id returned must match, an id not returned is accepted, and a mismatch stores nothing.
+   This checks returned identifier values, not which JSON keys are present.
    Whether the live refresh response carries them stays unverified until live qualification.
 7. Retire a hosted connection whose config names no discovered issuer when the host starts, without a request: it was authorized with an operator-configured client before discovery, so it needs a new authorization, not a refresh.
    Retiring it at its next refresh was not enough, because a credential without an expiry is never refreshed and its access token stays in use.
