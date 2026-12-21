@@ -2821,10 +2821,12 @@ func startRecoveryReadTask(t *testing.T, requestID string) (*Host, string, int64
 }
 
 // blockedRecoveryRead blocks the first recovery read until its context is done
-// and records how it ended. It closes entered once the read is waiting.
+// and records how it ended. It publishes the context the read received in ctx
+// before it closes entered, so the test can inspect that exact context.
 type blockedRecoveryRead struct {
 	*scriptedLauncher
 	entered chan struct{}
+	ctx     context.Context
 	err     error
 	cause   error
 }
@@ -2834,6 +2836,7 @@ func (l *blockedRecoveryRead) Readback(ctx context.Context, address string) (ter
 		return l.scriptedLauncher.Readback(ctx, address)
 	}
 	l.readbackCalls = append(l.readbackCalls, address)
+	l.ctx = ctx
 	close(l.entered)
 	l.entered = nil
 	<-ctx.Done()
@@ -2858,11 +2861,11 @@ func TestRecoveryReadCarriesTheCallerDeadline(t *testing.T) {
 	}
 }
 
-// TestRecoveryReadHonorsSharedDeadline proves the caller's cancellation, and
-// nothing else, ends a blocked recovery read: the read's context records the
-// caller's cancel cause, which no bound or independent timer can produce. The
-// writer stays claimed, and a later recovery shares one bounded deadline
-// between List and the read.
+// TestRecoveryReadHonorsSharedDeadline proves the caller's cancellation ends a
+// blocked recovery read: the read's own context is already done when the
+// caller's cancel returns, and it records the caller's cancel cause. The writer
+// stays claimed, and a later recovery shares one bounded deadline between List
+// and the read.
 func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
 	t.Parallel()
 	h, dir, task := startRecoveryReadTask(t, "read-cancel")
@@ -2885,6 +2888,18 @@ func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
 		t.Fatalf("reconcile returned before the recovery read began: %v", err)
 	}
 	cancel(errRecoveryCallerCanceled)
+	// The cause alone cannot show what released the read: a context that keeps
+	// the bounded chain for Value but takes Done and Err from its own timer
+	// still reports the caller's cause once that timer fires. So require the
+	// read's context to be done the moment cancel returns. This pins the
+	// synchronous propagation the standard library's context chain performs
+	// today; the general Context interface allows Done to close later. Report
+	// without stopping, so reconcile is still joined before the test ends.
+	select {
+	case <-read.ctx.Done():
+	default:
+		t.Error("the caller's cancellation did not reach the recovery read's context synchronously")
+	}
 	err := <-returned
 	if read.err != context.Canceled || read.cause != errRecoveryCallerCanceled {
 		t.Fatalf("the caller's cancellation did not end the recovery read: err=%v cause=%v", read.err, read.cause)
