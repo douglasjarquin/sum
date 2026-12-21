@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -222,6 +223,14 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	if err == nil {
 		t.Fatal("unavailable core accepted launch")
 	}
+	// The failed readback becomes a plain error, so a read on the core inside
+	// the returned error can only come from started containment. Checking the
+	// operation, not Timeout(), shows containment was attempted: its read may
+	// end on the deadline or on a closed connection.
+	var containRead *net.OpError
+	if !errors.As(err, &containRead) || containRead.Op != "read" {
+		t.Fatalf("started containment did not attempt its read on the core: %v", err)
+	}
 	task, err = h.store.InspectTask(context.Background(), "work", task.ID, now)
 	if err != nil {
 		t.Fatal(err)
@@ -229,9 +238,10 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	if len(task.Intents) != 1 || task.Intents[0].State != "ambiguous" || task.Intents[0].Address != "t7" {
 		t.Fatalf("canceled readback lost the Run address: %+v", task.Intents)
 	}
-	// Containment waits on a core that never answers, so the launch cannot end
-	// before the injected bound. This one-sided check only shows that the wait
-	// happened; it cannot tell the injected bound from a longer one.
+	// A launch that ends before the injected bound cannot have waited it out.
+	// This lower bound alone does not show that containment waited, because
+	// setup inside the measured interval can cover it, and it cannot tell the
+	// injected bound from a longer one.
 	if elapsed < h.controlTimeout {
 		t.Fatalf("launch ended before containment could wait its injected bound: took %v, injected %v", elapsed, h.controlTimeout)
 	}
@@ -239,7 +249,9 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	// caller exactly as withStartedContainment does, and require its deadline
 	// to be the injected bound after a clock reading taken on each side of the
 	// call. Both readings bracket the deadline exactly, so load cannot fail
-	// this check, and a host that substitutes any other bound fails it at once.
+	// this check, and a helper that substitutes any other bound fails it at
+	// once. It reads the helper, not the real containment context, so a bound
+	// substituted only at a containment call site is not caught here.
 	before := time.Now()
 	containCtx, cancelContain := h.boundedVerifiedControl(context.WithoutCancel(ctx))
 	after := time.Now()
