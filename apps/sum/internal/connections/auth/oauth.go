@@ -856,6 +856,8 @@ func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuth
 		return errors.New("connection identity was bound or replaced before the returned identity was confirmed")
 	}
 	hasSecret := clientSecret != ""
+	authorized := store.OAuthConfigFromAttempt(attempt, hasSecret)
+	credential.IssuedUnder = issuedUnder(authorized)
 	credentialSnapshot := snapshotCredential(ctx, m.custody, credentialKey)
 	secretSnapshot := snapshotCredential(ctx, m.custody, secretKey)
 	restore := func(cause error) error {
@@ -878,7 +880,7 @@ func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuth
 	if err != nil {
 		return restore(errors.New("oauth client secret custody write failed"))
 	}
-	if err = m.store.ActivateAuthorizedConnection(ctx, connectionID, accountEpoch, store.OAuthConfigFromAttempt(attempt, hasSecret), bind, "oauth credential available", m.now().UnixMilli()); err != nil {
+	if err = m.store.ActivateAuthorizedConnection(ctx, connectionID, accountEpoch, authorized, bind, "oauth credential available", m.now().UnixMilli()); err != nil {
 		return restore(err)
 	}
 	return nil
@@ -891,18 +893,60 @@ const preDiscoveryMCPReason = "this connection was authorized with an operator-c
 
 // errAuthorizationReplaced reports that an authorization completed while a
 // refresh was in flight. The completed authorization's credential is current;
-// the refreshed credential of the grant it replaced is dropped.
-var errAuthorizationReplaced = errors.New("a new authorization completed while the refresh was in flight; its credential is current and the refreshed credential was discarded")
+// whatever the refresh produced, a refreshed credential or a failure, is
+// dropped.
+var errAuthorizationReplaced = errors.New("a new authorization completed while the refresh was in flight; its credential is current and the refresh's outcome was discarded")
 
-// storeRefreshedCredential stores a refreshed credential, issued under the
-// config the refresh read, and reactivates the connection. The write is
-// refused if a completed authorization replaced that config meanwhile. A
-// rotated refresh token is stored whenever the epoch still matches, even if
-// the connection was paused, locked, or made unavailable mid-refresh, because
-// the previous refresh token is already spent; activation then waits for the
-// connection to come back.
-func (m *Manager) storeRefreshedCredential(ctx context.Context, refreshedUnder store.OAuthConfig, credential Credential) error {
-	connectionID, accountEpoch := refreshedUnder.ConnectionID, refreshedUnder.AccountEpoch
+// errConnectionRemoved reports that the connection was removed before a
+// refresh's outcome could be recorded.
+var errConnectionRemoved = errors.New("connection was removed before the oauth refresh settled")
+
+// credentialBindingReason explains why a credential issued under another
+// OAuth client or authorization server than the connection's config is never
+// refreshed.
+const credentialBindingReason = "the stored credential was issued under a different OAuth client or authorization server than the connection's OAuth config, so its refresh token is not sent; run oauth start to authorize it again"
+
+func issuedUnder(config store.OAuthConfig) IssuedUnder {
+	return IssuedUnder{Issuer: config.Issuer, Resource: config.Resource, ClientID: config.ClientID, TokenEndpoint: config.TokenEndpoint}
+}
+
+func sameOAuthConfig(a, b store.OAuthConfig) bool {
+	return a.AccountEpoch == b.AccountEpoch && a.ClientID == b.ClientID && a.TokenEndpoint == b.TokenEndpoint && a.Issuer == b.Issuer && a.Resource == b.Resource && a.UpdatedAt == b.UpdatedAt
+}
+
+// heldConnectionStatus reports a status only the operator or custody moves a
+// connection out of; no refresh outcome changes it.
+func heldConnectionStatus(status string) bool {
+	switch status {
+	case store.ConnectionPaused, store.ConnectionLocked, store.ConnectionUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// credentialOutcome is the state change one refresh, or the host's retirement
+// of a credential, makes: a refreshed credential to store and activate, or a
+// custody state and connection status to record.
+type credentialOutcome struct {
+	credential      *Credential
+	credentialState string
+	status          string
+	reason          string
+}
+
+// settleCredential applies an outcome under the connection lock as one guarded
+// step. It applies only while the connection keeps the epoch and OAuth config
+// the outcome was produced under, and, when read is given, the credential the
+// refresh read: an authorization that completed meanwhile wins, and the
+// outcome is dropped, success and failure alike. A paused, locked, or
+// unavailable connection keeps its status; a rotated refresh token is still
+// stored for it, because the previous one is already spent.
+func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig, read *Credential, outcome credentialOutcome) error {
+	// The request already happened: its outcome is recorded even if the
+	// caller gave up meanwhile, because a rotated refresh token is spent.
+	ctx = context.WithoutCancel(ctx)
+	connectionID, accountEpoch := under.ConnectionID, under.AccountEpoch
 	credentialKey := CredentialKey(connectionID, accountEpoch)
 	unlock := m.store.LockConnection(connectionID)
 	defer unlock()
@@ -911,36 +955,78 @@ func (m *Manager) storeRefreshedCredential(ctx context.Context, refreshedUnder s
 		return err
 	}
 	if connection.AccountEpoch != accountEpoch {
-		return fmt.Errorf("%w before oauth credential activation", errConnectionIdentityChanged)
+		return fmt.Errorf("%w before the oauth refresh settled", errConnectionIdentityChanged)
 	}
 	if connection.Status == store.ConnectionRemoved {
-		return errors.New("connection was removed before oauth credential activation")
+		return errConnectionRemoved
 	}
 	current, err := m.store.LoadOAuthConfig(ctx, connectionID)
 	if err != nil {
 		return err
 	}
-	if current.AccountEpoch != refreshedUnder.AccountEpoch || current.ClientID != refreshedUnder.ClientID || current.TokenEndpoint != refreshedUnder.TokenEndpoint || current.Issuer != refreshedUnder.Issuer || current.Resource != refreshedUnder.Resource || current.UpdatedAt != refreshedUnder.UpdatedAt {
+	if !sameOAuthConfig(current, under) {
 		return errAuthorizationReplaced
 	}
 	snapshot := snapshotCredential(ctx, m.custody, credentialKey)
-	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
-		return errors.New("oauth credential custody write failed")
+	if read != nil && (!snapshot.exists || snapshot.record.Credential != *read) {
+		return errAuthorizationReplaced
 	}
-	if !activatableConnectionStatus(connection.Status) {
-		return nil
-	}
-	if err = m.store.ActivateConnectionForEpoch(ctx, connectionID, accountEpoch, "oauth credential renewed", m.now().UnixMilli()); err != nil {
-		activationErr := err
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		cleanupErr := m.settleFailedActivation(cleanupCtx, connectionID, accountEpoch, credentialKey, snapshot)
-		cleanupCancel()
-		if cleanupErr != nil {
-			return errors.Join(activationErr, errors.New("oauth credential custody settlement failed"))
+	if outcome.credential != nil {
+		if err = m.custody.Put(ctx, credentialKey, *outcome.credential); err != nil {
+			return errors.New("oauth credential custody write failed")
 		}
-		return activationErr
 	}
-	return nil
+	if outcome.credentialState != "" && snapshot.exists {
+		_ = m.custody.MarkState(ctx, credentialKey, outcome.credentialState)
+	}
+	now := m.now().UnixMilli()
+	switch {
+	case outcome.status == "" || heldConnectionStatus(connection.Status):
+		return nil
+	case outcome.status == store.ConnectionActive:
+		if !activatableConnectionStatus(connection.Status) {
+			return nil
+		}
+		if err = m.store.ActivateConnectionForEpoch(ctx, connectionID, accountEpoch, outcome.reason, now); err != nil {
+			cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 5*time.Second)
+			cleanupErr := m.settleFailedActivation(cleanupCtx, connectionID, accountEpoch, credentialKey, snapshot)
+			cleanupCancel()
+			if cleanupErr != nil {
+				return errors.Join(err, errors.New("oauth credential custody settlement failed"))
+			}
+			return err
+		}
+		return nil
+	default:
+		_, err = m.store.SetConnectionStatus(ctx, connectionID, outcome.status, outcome.reason, now)
+		return err
+	}
+}
+
+// RetirePreDiscoveryCredentials asks every hosted MCP connection authorized
+// before Sum discovered its server's own authorization server (a config
+// without an issuer, as schema v12 wrote it) to authorize again. Its
+// credential is marked reauth_required without any request, so neither its
+// access token nor its refresh token is sent again. The host runs this when it
+// starts, before it serves a request or renews a credential.
+func (m *Manager) RetirePreDiscoveryCredentials(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	configs, err := m.store.ListOAuthConfigs(ctx)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, config := range configs {
+		if !store.HostedMCPProvider(config.Provider) || config.Issuer != "" {
+			continue
+		}
+		err = m.settleCredential(ctx, config, nil, credentialOutcome{credentialState: StateReauthRequired, status: store.ConnectionReauthRequired, reason: preDiscoveryMCPReason})
+		if err != nil && !errors.Is(err, errConnectionIdentityChanged) && !errors.Is(err, errConnectionRemoved) && !errors.Is(err, errAuthorizationReplaced) {
+			failures = append(failures, fmt.Errorf("retire pre-discovery connection credential: %w", err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // CompleteAuth exchanges an authorization response for a credential. For a
@@ -979,6 +1065,13 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) (*store
 	}
 	stateSum := sha256.Sum256([]byte(input.State))
 	if err = m.store.ConsumeOAuthAttempt(ctx, input.ConnectionID, attempt.AccountEpoch, input.AttemptID, hex.EncodeToString(stateSum[:]), now); err != nil {
+		if errors.Is(err, store.ErrOAuthAttemptExpired) {
+			// Consumption marked the attempt expired, so the sweep never
+			// returns it: its verifier and client secret go now.
+			m.retireLoopbackAttempt(input.AttemptID)
+			m.discardVerifier(ctx, input.AttemptID)
+			m.discardAttemptClientSecret(ctx, input.AttemptID)
+		}
 		return nil, err
 	}
 	m.retireLoopbackAttempt(input.AttemptID)
@@ -1159,8 +1252,11 @@ func checkAuthorizationResponseIssuer(attempt store.OAuthAttempt, issuer string)
 
 // verifyHostedMCPIdentity binds a hosted MCP token response to the
 // connection: user_id must name the connection's account and workspace_id its
-// workspace. The access token is never sent anywhere to learn identity. On
-// refresh the members are optional, but any member present must still match.
+// workspace. The access token is never sent anywhere to learn identity. An
+// authorization code exchange must carry both members. A refresh response is
+// not documented to carry them, so on refresh each member is optional: a
+// member present must match the bound one, an absent member is accepted, and
+// any mismatch fails the refresh, which then stores nothing.
 func verifyHostedMCPIdentity(connection store.Connection, token tokenResponse, required bool) error {
 	if required && (token.UserID == "" || token.WorkspaceID == "") {
 		return errors.New("oauth identity verification failed: token response carried no user and workspace identity")
@@ -1253,6 +1349,10 @@ func (m *Manager) CredentialState(ctx context.Context, connectionID string) stri
 	return m.custody.State(ctx, CredentialKey(connectionID, connection.AccountEpoch))
 }
 
+// Refresh renews the connection's credential with its refresh token. Every
+// state change it makes, after a request or instead of one, goes through
+// settleCredential, so a refresh never overrides a pause, a lock, or an
+// authorization that completed while it ran.
 func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1270,37 +1370,61 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	if connection.Status != store.ConnectionActive && connection.Status != store.ConnectionExpired {
 		return StateUnavailable, errors.New("connection cannot refresh OAuth credentials in its current state")
 	}
-	if store.HostedMCPProvider(config.Provider) && config.Issuer == "" {
+	var read *Credential
+	settle := func(state string, cause error, outcome credentialOutcome) (string, error) {
+		settleErr := m.settleCredential(ctx, config, read, outcome)
+		switch {
+		case settleErr == nil:
+			return state, cause
+		case errors.Is(settleErr, errConnectionIdentityChanged):
+			return StateReauthRequired, settleErr
+		case errors.Is(settleErr, errAuthorizationReplaced):
+			return m.CredentialState(ctx, connectionID), settleErr
+		case outcome.credential != nil:
+			return StateUnavailable, settleErr
+		default:
+			return state, errors.Join(cause, settleErr)
+		}
+	}
+	reauthorize := func(reason string, cause error) (string, error) {
+		return settle(StateReauthRequired, cause, credentialOutcome{credentialState: StateReauthRequired, status: store.ConnectionReauthRequired, reason: reason})
+	}
+	hostedMCP := store.HostedMCPProvider(config.Provider)
+	if hostedMCP && config.Issuer == "" {
 		// Authorized before schema v13 with an operator-configured client:
 		// that grant is not one the hosted MCP server's authorization server
-		// issued, so it is never refreshed as one.
-		_ = m.custody.MarkState(ctx, CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
-		m.setConnectionStatus(ctx, connectionID, store.ConnectionReauthRequired, preDiscoveryMCPReason)
-		return StateReauthRequired, errors.New(preDiscoveryMCPReason)
+		// issued, so it is never refreshed as one. The host also retires such
+		// credentials when it starts.
+		return reauthorize(preDiscoveryMCPReason, errors.New(preDiscoveryMCPReason))
 	}
 	record, err := m.custody.Get(ctx, CredentialKey(connectionID, config.AccountEpoch))
 	if err != nil {
-		m.setConnectionStatus(ctx, connectionID, store.ConnectionUnavailable, "credential custody is unavailable")
-		return StateUnavailable, errors.New("credential custody is unavailable")
+		return settle(StateUnavailable, errors.New("credential custody is unavailable"), credentialOutcome{status: store.ConnectionUnavailable, reason: "credential custody is unavailable"})
+	}
+	read = &record.Credential
+	// A credential carries the client and authorization server it was issued
+	// under, and its refresh token goes nowhere else. Every hosted MCP
+	// credential Sum issued carries that binding. An operator-configured
+	// OAuth credential stored by an earlier release carries none; it is
+	// refreshed under the current config, as that release did, and stamped
+	// with it.
+	under := issuedUnder(config)
+	if bound := record.Credential.IssuedUnder; bound != under && (bound != IssuedUnder{} || hostedMCP) {
+		return reauthorize(credentialBindingReason, errors.New(credentialBindingReason))
 	}
 	state := m.CredentialState(ctx, connectionID)
 	if state == StateReady {
 		return state, nil
 	}
 	if state == StateReauthRequired || record.State == StateReauthRequired {
-		m.setConnectionStatus(ctx, connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant")
-		return StateReauthRequired, errors.New("credential requires interactive reauthentication")
+		return reauthorize("provider revoked the refresh grant", errors.New("credential requires interactive reauthentication"))
 	}
 	if state == StateLocked || state == StateUnavailable {
-		m.setConnectionStatus(ctx, connectionID, state, "credential custody is not ready")
-		return state, errors.New("credential custody is not ready")
+		return settle(state, errors.New("credential custody is not ready"), credentialOutcome{status: state, reason: "credential custody is not ready"})
 	}
 	if record.Credential.RefreshToken == "" {
-		_ = m.custody.MarkState(ctx, CredentialKey(connectionID, config.AccountEpoch), StateExpired)
-		m.setConnectionStatus(ctx, connectionID, store.ConnectionExpired, "access token expired without a refresh token")
-		return StateExpired, errors.New("credential expired and has no refresh token")
+		return settle(StateExpired, errors.New("credential expired and has no refresh token"), credentialOutcome{credentialState: StateExpired, status: store.ConnectionExpired, reason: "access token expired without a refresh token"})
 	}
-	hostedMCP := store.HostedMCPProvider(config.Provider)
 	values := url.Values{}
 	values.Set("grant_type", "refresh_token")
 	values.Set("refresh_token", record.Credential.RefreshToken)
@@ -1318,19 +1442,15 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	token, errorCode, err := m.tokenRequest(ctx, config.TokenEndpoint, values)
 	if err != nil {
 		if errorCode == "invalid_grant" {
-			_ = m.custody.MarkState(context.WithoutCancel(ctx), CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
-			m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant")
-			return StateReauthRequired, errors.New("credential requires interactive reauthentication")
+			return reauthorize("provider revoked the refresh grant", errors.New("credential requires interactive reauthentication"))
 		}
 		if hostedMCP && errorCode == "invalid_client" {
-			_ = m.custody.MarkState(context.WithoutCancel(ctx), CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
-			m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, rejectedMCPClientReason)
-			return StateReauthRequired, errors.New(rejectedMCPClientReason)
+			return reauthorize(rejectedMCPClientReason, errors.New(rejectedMCPClientReason))
 		}
-		m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionExpired, "oauth token refresh failed")
-		return StateExpired, err
+		return settle(StateExpired, err, credentialOutcome{status: store.ConnectionExpired, reason: "oauth token refresh failed"})
 	}
 	credential := record.Credential
+	credential.IssuedUnder = under
 	credential.AccessToken = token.AccessToken
 	credential.TokenType = token.TokenType
 	if token.RefreshToken != "" {
@@ -1343,9 +1463,7 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	}
 	if hostedMCP {
 		if err = verifyHostedMCPIdentity(connection, token, false); err != nil {
-			_ = m.custody.MarkState(context.WithoutCancel(ctx), CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
-			m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, "refreshed credential does not belong to the connection account and workspace")
-			return StateReauthRequired, err
+			return reauthorize("refreshed credential does not belong to the connection account and workspace", err)
 		}
 	} else {
 		identityEndpoint := config.IdentityEndpoint
@@ -1357,16 +1475,7 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 			return StateUnavailable, err
 		}
 	}
-	if err = m.storeRefreshedCredential(ctx, config, credential); err != nil {
-		if errors.Is(err, errConnectionIdentityChanged) {
-			return StateReauthRequired, err
-		}
-		if errors.Is(err, errAuthorizationReplaced) {
-			return m.CredentialState(ctx, connectionID), err
-		}
-		return StateUnavailable, err
-	}
-	return StateReady, nil
+	return settle(StateReady, nil, credentialOutcome{credential: &credential, status: store.ConnectionActive, reason: "oauth credential renewed"})
 }
 
 func (m *Manager) RenewExpired(ctx context.Context) error {

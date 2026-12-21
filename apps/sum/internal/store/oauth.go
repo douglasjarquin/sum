@@ -6,9 +6,16 @@ import (
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 )
 
 var ErrOAuthCallbackRejected = errors.New("oauth callback rejected: attempt, state, connection, or expiration did not match")
+
+// ErrOAuthAttemptExpired is the ErrOAuthCallbackRejected a completion gets
+// when its attempt's lifetime ended before the sweep marked it expired.
+// Consumption marks the attempt expired, so the sweep never returns it, and
+// the caller discards its artifacts instead.
+var ErrOAuthAttemptExpired = fmt.Errorf("%w", ErrOAuthCallbackRejected)
 
 type OAuthConfig struct {
 	ConnectionID     string   `json:"connection_id"`
@@ -332,7 +339,7 @@ func (s *Store) ConsumeOAuthAttempt(ctx context.Context, connectionID, accountEp
 	if expires <= now {
 		_, _ = tx.ExecContext(ctx, `UPDATE oauth_attempts SET status='expired' WHERE attempt_id=? AND status='pending'`, attemptID)
 		_ = tx.Commit()
-		return ErrOAuthCallbackRejected
+		return ErrOAuthAttemptExpired
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE oauth_attempts SET status='consumed',consumed_at=? WHERE attempt_id=? AND status='pending'`, now, attemptID)
 	if err != nil {

@@ -63,6 +63,25 @@ func newOAuthFixture(t *testing.T, mode string) oauthFixture {
 
 func newOAuthFixtureProvider(t *testing.T, provider string) oauthFixture {
 	t.Helper()
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	clock := &mutableClock{now: time.UnixMilli(1_700_000_000_000)}
+	custody, err := OpenFileCustodyAt(filepath.Join(root, "custody"), clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newOAuthFixtureIn(t, hostedState{root: root, store: st, custody: custody, clock: clock}, provider)
+}
+
+// newOAuthFixtureIn gives an operator-configured OAuth connection its own
+// provider server and manager in shared durable state, so a test with several
+// cases migrates one database.
+func newOAuthFixtureIn(t *testing.T, state hostedState, provider string) oauthFixture {
+	t.Helper()
 	verifier := &atomic.Value{}
 	tokenCalls := atomic.Int64{}
 	invalid := atomic.Bool{}
@@ -115,12 +134,7 @@ func newOAuthFixtureProvider(t *testing.T, provider string) oauthFixture {
 		}
 	}))
 	t.Cleanup(server.Close)
-	root := t.TempDir()
-	st, err := store.Open(filepath.Join(root, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st, custody, clock := state.store, state.custody, state.clock
 	actions := []string{"google.docs.read"}
 	if provider == "github" {
 		actions = []string{"github.repo.read"}
@@ -129,14 +143,9 @@ func newOAuthFixtureProvider(t *testing.T, provider string) oauthFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clock := &mutableClock{now: time.UnixMilli(1_700_000_000_000)}
-	custody, err := OpenFileCustodyAt(filepath.Join(root, "custody"), clock.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
 	manager := NewManager(st, custody, server.Client(), clock.Now)
 	t.Cleanup(func() { _ = manager.Close() })
-	return oauthFixture{store: st, storePath: filepath.Join(root, "state.sqlite"), custody: custody, manager: manager, server: server, connection: connection, clock: clock, verifier: verifier, tokenCalls: &tokenCalls, invalid: &invalid, tokenHook: tokenHook, identity: identity}
+	return oauthFixture{store: st, storePath: filepath.Join(state.root, "state.sqlite"), custody: custody, manager: manager, server: server, connection: connection, clock: clock, verifier: verifier, tokenCalls: &tokenCalls, invalid: &invalid, tokenHook: tokenHook, identity: identity}
 }
 
 func loopbackRedirectURI(t *testing.T) string {
