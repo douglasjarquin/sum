@@ -830,10 +830,10 @@ func (m *Manager) settleFailedActivation(ctx context.Context, connectionID, acco
 // and activates the connection. The same store transaction promotes the
 // attempt's client and endpoints into the connection's OAuth config, so
 // refreshes use what this credential was issued under, and a non-nil bind
-// binds an unbound hosted MCP connection to the confirmed identity. An
-// operator-supplied client secret moves from the attempt to the epoch with
-// it. On failure the previous credential and secret are restored.
-func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuthAttempt, credential Credential, bind *store.ConnectionIdentity) error {
+// binds an unbound hosted MCP connection to the confirmed identity. The
+// attempt's operator-supplied client secret, if any, becomes the epoch's
+// with it. On failure the previous credential and secret are restored.
+func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuthAttempt, credential Credential, clientSecret string, bind *store.ConnectionIdentity) error {
 	connectionID, accountEpoch := attempt.ConnectionID, attempt.AccountEpoch
 	credentialKey := CredentialKey(connectionID, accountEpoch)
 	secretKey := clientSecretKey(connectionID, accountEpoch)
@@ -855,8 +855,7 @@ func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuth
 	if bind != nil && !store.ConnectionUnbound(connection) {
 		return errors.New("connection identity was bound or replaced before the returned identity was confirmed")
 	}
-	secret, secretErr := m.custody.Get(ctx, attemptClientSecretKey(attempt.AttemptID))
-	hasSecret := secretErr == nil && secret.Credential.AccessToken != ""
+	hasSecret := clientSecret != ""
 	credentialSnapshot := snapshotCredential(ctx, m.custody, credentialKey)
 	secretSnapshot := snapshotCredential(ctx, m.custody, secretKey)
 	restore := func(cause error) error {
@@ -872,7 +871,7 @@ func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuth
 		return restore(errors.New("oauth credential custody write failed"))
 	}
 	if hasSecret {
-		err = m.custody.Put(ctx, secretKey, secret.Credential)
+		err = m.custody.Put(ctx, secretKey, Credential{AccessToken: clientSecret})
 	} else {
 		err = m.custody.Delete(ctx, secretKey)
 	}
@@ -882,9 +881,6 @@ func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuth
 	if err = m.store.ActivateAuthorizedConnection(ctx, connectionID, accountEpoch, store.OAuthConfigFromAttempt(attempt, hasSecret), bind, "oauth credential available", m.now().UnixMilli()); err != nil {
 		return restore(err)
 	}
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	_ = m.custody.Delete(cleanupCtx, attemptClientSecretKey(attempt.AttemptID))
-	cleanupCancel()
 	return nil
 }
 
@@ -987,6 +983,13 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) (*store
 	}
 	m.retireLoopbackAttempt(input.AttemptID)
 	hostedMCP := store.HostedMCPProvider(attempt.Provider)
+	// A consumed attempt is never completed again, so its client secret
+	// leaves custody on every exit; activation copies it to the epoch first.
+	var clientSecret string
+	if secret, secretErr := m.custody.Get(ctx, attemptClientSecretKey(input.AttemptID)); secretErr == nil {
+		clientSecret = secret.Credential.AccessToken
+	}
+	defer m.discardAttemptClientSecret(ctx, input.AttemptID)
 	if hostedMCP {
 		if issuerErr := checkAuthorizationResponseIssuer(attempt, input.Issuer); issuerErr != nil {
 			m.discardVerifier(ctx, input.AttemptID)
@@ -1006,10 +1009,8 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) (*store
 	if attempt.Resource != "" {
 		values.Set("resource", attempt.Resource)
 	}
-	if !hostedMCP {
-		if secret, secretErr := m.custody.Get(ctx, attemptClientSecretKey(attempt.AttemptID)); secretErr == nil && secret.Credential.AccessToken != "" {
-			values.Set("client_secret", secret.Credential.AccessToken)
-		}
+	if !hostedMCP && clientSecret != "" {
+		values.Set("client_secret", clientSecret)
 	}
 	token, errorCode, err := m.tokenRequest(ctx, attempt.TokenEndpoint, values)
 	m.discardVerifier(ctx, input.AttemptID)
@@ -1033,7 +1034,7 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) (*store
 			return nil, identityErr
 		}
 		if input.IdentityConfirmation == IdentityConfirmAccept {
-			if err = m.activateAuthorization(ctx, attempt, credential, &identity); err != nil {
+			if err = m.activateAuthorization(ctx, attempt, credential, "", &identity); err != nil {
 				return nil, err
 			}
 			return &store.IdentityBinding{ConnectionIdentity: identity, State: store.IdentityBindingBound}, nil
@@ -1051,7 +1052,7 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) (*store
 	if err != nil {
 		return nil, err
 	}
-	return nil, m.activateAuthorization(ctx, attempt, credential, nil)
+	return nil, m.activateAuthorization(ctx, attempt, credential, clientSecret, nil)
 }
 
 // ConfirmIdentity settles the identity a prompt-mode completion held for an
@@ -1073,7 +1074,9 @@ func (m *Manager) ConfirmIdentity(ctx context.Context, connectionID, attemptID s
 	if !accept {
 		return &store.IdentityBinding{ConnectionIdentity: held.identity, State: store.IdentityBindingDeclined}, nil
 	}
-	if err := m.activateAuthorization(ctx, held.attempt, held.credential, &held.identity); err != nil {
+	// Held identities belong to hosted MCP connections, which use public
+	// clients without a client secret.
+	if err := m.activateAuthorization(ctx, held.attempt, held.credential, "", &held.identity); err != nil {
 		return nil, err
 	}
 	return &store.IdentityBinding{ConnectionIdentity: held.identity, State: store.IdentityBindingBound}, nil
@@ -1119,6 +1122,12 @@ func displayName(value string) string {
 		count++
 	}
 	return strings.TrimSpace(cleaned.String())
+}
+
+func (m *Manager) discardAttemptClientSecret(ctx context.Context, attemptID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = m.custody.Delete(cleanupCtx, attemptClientSecretKey(attemptID))
+	cancel()
 }
 
 func (m *Manager) discardVerifier(ctx context.Context, attemptID string) {

@@ -3,6 +3,7 @@ package auth
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -255,4 +256,39 @@ func (f hostedFixture) inspectConnection(t *testing.T) store.Connection {
 		t.Fatal(err)
 	}
 	return connection
+}
+
+// A consumed attempt is never completed again, so its operator-supplied
+// client secret leaves custody whether or not the completion succeeds, and a
+// failed completion keeps the live client secret.
+func TestFailedOperatorCompletionDiscardsTheAttemptClientSecret(t *testing.T) {
+	fixture := newOAuthFixture(t, "loopback")
+	started, state := start(t, fixture, "loopback", "")
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.custody.Get(t.Context(), attemptClientSecretKey(started.AttemptID)); err == nil {
+		t.Fatal("a completed attempt kept its client secret")
+	}
+	retry, err := fixture.manager.StartAuth(t.Context(), FlowInput{Config: fixture.config(t, "loopback"), ClientSecret: "retry-client-secret", TTL: 5 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fixture.custody.Get(t.Context(), attemptClientSecretKey(retry.AttemptID)); err != nil {
+		t.Fatalf("pending attempt client secret: %v", err)
+	}
+	parsed, err := url.Parse(retry.AuthorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: retry.AttemptID, State: parsed.Query().Get("state"), Code: "refused-code"}); err == nil {
+		t.Fatal("the provider's refusal did not fail the completion")
+	}
+	if _, err = fixture.custody.Get(t.Context(), attemptClientSecretKey(retry.AttemptID)); err == nil {
+		t.Fatal("a failed completion left its attempt client secret in custody")
+	}
+	live, err := fixture.custody.Get(t.Context(), clientSecretKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch))
+	if err != nil || live.Credential.AccessToken != "client-secret-test" {
+		t.Fatalf("a failed completion changed the live client secret: %v", err)
+	}
 }
