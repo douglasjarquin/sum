@@ -3,7 +3,6 @@ package host
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1159,10 +1158,7 @@ func TestFinishedCleanupUsesSharedReceipt(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_selections SET reservation_state=? WHERE reservation_id=?`, admission.Released, "rsv-owned"); err != nil {
 		t.Fatal(err)
@@ -1229,10 +1225,7 @@ func TestFinishedCleanupStaysUnresolved(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_selections SET reservation_state=? WHERE reservation_id=?`, admission.Released, "rsv-owned"); err != nil {
 		t.Fatal(err)
@@ -1364,10 +1357,7 @@ func TestUnusedReleaseDoesNotNeedAClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='nonstart', outcome='nonstart' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -1500,10 +1490,7 @@ func TestClaimedPhaseDoesNotUseAnotherSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The product writer must not demote a terminal row. This fixture only starts the older row uncertain beside a later selection.
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_selections SET reservation_state=? WHERE id=? AND reservation_state=?`, admission.Uncertain, owned.ID, admission.Released); err != nil {
 		t.Fatal(err)
@@ -2097,10 +2084,7 @@ func TestDiscoveredTerminalAddressIsKept(t *testing.T) {
 	}
 	assignment := saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Active, "found address")
 	intent := beginQualifiedOwnedLaunch(t, h, task, root)
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='ambiguous', hc_address='' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2287,10 +2271,7 @@ func TestLiveReplyDoesNotPromoteSavedTermination(t *testing.T) {
 	}
 	saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Active, "live marker")
 	intent := beginOwnedLaunch(t, h, task, root)
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='hc-terminal-rejected', hc_address='t7' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2332,10 +2313,7 @@ func TestAddresslessTerminalNeedsOneIdentity(t *testing.T) {
 	}
 	saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Active, "addressless")
 	intent := beginOwnedLaunch(t, h, task, root)
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='ambiguous', hc_address='' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2378,10 +2356,7 @@ func TestConfirmedFinishDoesNotReread(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_selections SET reservation_state=? WHERE task_id=?`, admission.Settled, task); err != nil {
 		t.Fatal(err)
@@ -2492,10 +2467,7 @@ func TestClosedLaunchDoesNotReserve(t *testing.T) {
 	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	launchClosed := func(task int64, name string) *scriptedRoutes {
 		t.Helper()
@@ -2561,10 +2533,7 @@ func TestNonstartDoesNotConfirmTheHold(t *testing.T) {
 	}
 	saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Reserved, "nonstart hold")
 	intent := beginOwnedLaunch(t, h, task, root)
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='nonstart', outcome='nonstart' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2673,10 +2642,7 @@ func TestCanonicalAliasReachesLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	aliasTask := startSelectionTask(t, call, "alias-launch")
 	saveOwnedSelection(t, h, aliasTask, checkout, namespace, root, admission.Reserved, "alias")
@@ -2720,10 +2686,7 @@ func TestLiveGetRetainsASavedTermination(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='hc-terminal-rejected', hc_address='t7' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2766,10 +2729,7 @@ func TestLiveGetKeepsTheHoldWhenTheConflictCannotBeRecorded(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='hc-terminal-rejected', hc_address='t7', reservation_id='missing' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -3005,10 +2965,7 @@ func TestLegacyTerminalReportsUnresolvedAfterUpgrade(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local"}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	legacyName := fmt.Sprintf("w%d-%d", task, intent.Ordinal)
 	if _, err = db.Exec(`UPDATE work_intents SET name=? WHERE id=?`, legacyName, intent.ID); err != nil {
 		t.Fatal(err)
@@ -3194,10 +3151,7 @@ func TestFailedConflictWriteNeedsFreshExitAfterRestart(t *testing.T) {
 	if err = h.store.NoteHCTerminal(context.Background(), intent.ID, "t7", false); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	if _, err = db.Exec(`CREATE TRIGGER reject_conflict BEFORE UPDATE OF admission_attempt ON work_selections WHEN NEW.admission_attempt LIKE '%terminal_conflict%' BEGIN SELECT RAISE(ABORT, 'conflict write failed'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -3250,10 +3204,7 @@ func TestPendingWriteFailureSendsNoMutation(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	// A non-string field keeps the receipt readable and makes only the pending-effect writer fail.
 	if _, err = db.Exec(`UPDATE work_selections SET admission_attempt=? WHERE reservation_id=?`, fmt.Sprintf(`{"assignment":%q,"role":"worker","template":"grok-4-7-high-worker","checkout":%q,"namespace":%q,"extra":1}`, assignment, root, namespace), "rsv-owned"); err != nil {
