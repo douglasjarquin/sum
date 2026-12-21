@@ -80,10 +80,7 @@ type hostedState struct {
 func newHostedState(t *testing.T) hostedState {
 	t.Helper()
 	root := t.TempDir()
-	st, err := store.Open(filepath.Join(root, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := seedMigratedStore(t, filepath.Join(root, "state.sqlite"))
 	t.Cleanup(func() { _ = st.Close() })
 	clock := &mutableClock{now: time.UnixMilli(1_700_000_000_000)}
 	custody, err := OpenFileCustodyAt(filepath.Join(root, "custody"), clock.Now)
