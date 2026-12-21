@@ -41,7 +41,6 @@ type scriptedLauncher struct {
 	readback         []string
 	terminal         *terminalReadback
 	readbackCalls    []string
-	blockReadback    bool
 	readbackDeadline time.Time
 	listDeadline     time.Time
 }
@@ -123,10 +122,6 @@ func lastLaunchArgs(args []string) []string {
 func (s *scriptedLauncher) Readback(ctx context.Context, address string) (terminalReadback, error) {
 	s.readbackCalls = append(s.readbackCalls, address)
 	s.readbackDeadline, _ = ctx.Deadline()
-	if s.blockReadback {
-		<-ctx.Done()
-		return terminalReadback{}, ctx.Err()
-	}
 	if s.terminal != nil {
 		return *s.terminal, nil
 	}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -2793,59 +2793,23 @@ func TestLiveGetKeepsTheHoldWhenTheConflictCannotBeRecorded(t *testing.T) {
 	}
 }
 
-// readStartDeadline is a caller deadline whose budget starts when the recovery
-// read begins. Setup before that read, such as inspecting the task, cannot spend
-// the budget under load, so the blocked read is the only timed operation.
-type readStartDeadline struct {
-	context.Context
-	deadline time.Time
-	budget   time.Duration
-	start    sync.Once
-	done     chan struct{}
-}
+// recoveryCallerBudget is the caller deadline in both recovery read tests.
+// Neither test waits for it to pass: one read returns at once and the other
+// ends on an explicit cancel. It must stay below the 5 second recovery read
+// bound so the caller's deadline is the earliest one the read may receive, and
+// it only has to outlast the setup between creating the context and the read.
+const recoveryCallerBudget = 4 * time.Second
 
-func newReadStartDeadline(budget time.Duration) *readStartDeadline {
-	return &readStartDeadline{Context: context.Background(), deadline: time.Now().Add(budget), budget: budget, done: make(chan struct{})}
-}
+// errRecoveryCallerCanceled is the cause the caller cancels with, so a read can
+// tell the caller's cancellation apart from a bound or timer of its own.
+var errRecoveryCallerCanceled = errors.New("recovery caller canceled")
 
-func (c *readStartDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
-func (c *readStartDeadline) Done() <-chan struct{}       { return c.done }
-func (c *readStartDeadline) Err() error {
-	select {
-	case <-c.done:
-		return context.DeadlineExceeded
-	default:
-		return nil
-	}
-}
-func (c *readStartDeadline) begin() {
-	c.start.Do(func() { time.AfterFunc(c.budget, func() { close(c.done) }) })
-}
-
-// deadlineReadLauncher starts the caller's clock at the first recovery read.
-// A read detached from the caller's deadline would block for its own longer
-// bound, so it returns at once and the deadline assertion fails without waiting.
-type deadlineReadLauncher struct {
-	*scriptedLauncher
-	caller *readStartDeadline
-}
-
-func (l *deadlineReadLauncher) Readback(ctx context.Context, address string) (terminalReadback, error) {
-	if l.caller != nil {
-		if deadline, _ := ctx.Deadline(); !deadline.Equal(l.caller.deadline) {
-			l.blockReadback = false
-		}
-		l.caller.begin()
-		l.caller = nil
-	}
-	return l.scriptedLauncher.Readback(ctx, address)
-}
-
-func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
-	t.Parallel()
+// startRecoveryReadTask leaves one started intent at t7 for reconcile to read.
+func startRecoveryReadTask(t *testing.T, requestID string) (*Host, string, int64) {
+	t.Helper()
 	h, dir, call, _ := serveSelection(t)
-	defer h.Close()
-	task := startSelectionTask(t, call, "read-deadline")
+	t.Cleanup(func() { h.Close() })
+	task := startSelectionTask(t, call, requestID)
 	intent, err := h.store.BeginLaunch(context.Background(), "work", task, store.LaunchSpec{Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: dir, OriginalHost: "local"})
 	if err != nil {
 		t.Fatal(err)
@@ -2853,21 +2817,85 @@ func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local"}); err != nil {
 		t.Fatal(err)
 	}
-	launcher := &scriptedLauncher{t: t, dir: dir, listOK: true, found: []store.ListedTerminal{{Address: "t7", Terminal: true}}, blockReadback: true}
-	caller := newReadStartDeadline(30 * time.Millisecond)
-	h.SetLauncher(&deadlineReadLauncher{scriptedLauncher: launcher, caller: caller})
-	_, _ = h.reconcileWorker(caller, protocol.Request{Space: "work", TaskID: task}, 1)
-	if len(launcher.readbackCalls) != 1 || !launcher.readbackDeadline.Equal(caller.deadline) {
-		t.Fatalf("recovery read lost the caller deadline: caller=%v read=%v calls=%v", caller.deadline, launcher.readbackDeadline, launcher.readbackCalls)
+	return h, dir, task
+}
+
+// blockedRecoveryRead blocks the first recovery read until its context is done
+// and records how it ended. It closes entered once the read is waiting.
+type blockedRecoveryRead struct {
+	*scriptedLauncher
+	entered chan struct{}
+	err     error
+	cause   error
+}
+
+func (l *blockedRecoveryRead) Readback(ctx context.Context, address string) (terminalReadback, error) {
+	if l.entered == nil {
+		return l.scriptedLauncher.Readback(ctx, address)
 	}
-	if caller.Err() != context.DeadlineExceeded {
-		t.Fatalf("read ignored deadline: err=%v calls=%v", caller.Err(), launcher.readbackCalls)
+	l.readbackCalls = append(l.readbackCalls, address)
+	close(l.entered)
+	l.entered = nil
+	<-ctx.Done()
+	l.err, l.cause = ctx.Err(), context.Cause(ctx)
+	return terminalReadback{}, l.err
+}
+
+// TestRecoveryReadCarriesTheCallerDeadline proves the recovery List and read
+// receive the caller's own deadline, not a detached, rebuilt, shortened, or
+// lengthened one. The read returns at once, so nothing waits on the deadline.
+func TestRecoveryReadCarriesTheCallerDeadline(t *testing.T) {
+	t.Parallel()
+	h, dir, task := startRecoveryReadTask(t, "read-deadline")
+	launcher := &scriptedLauncher{t: t, dir: dir, listOK: true, found: []store.ListedTerminal{{Address: "t7", Terminal: true}}}
+	h.SetLauncher(launcher)
+	caller, cancel := context.WithDeadline(context.Background(), time.Now().Add(recoveryCallerBudget))
+	defer cancel()
+	want, _ := caller.Deadline()
+	_, _ = h.reconcileWorker(caller, protocol.Request{Space: "work", TaskID: task}, 1)
+	if len(launcher.readbackCalls) != 1 || !launcher.listDeadline.Equal(want) || !launcher.readbackDeadline.Equal(want) {
+		t.Fatalf("recovery read lost the caller deadline: caller=%v list=%v read=%v calls=%v", want, launcher.listDeadline, launcher.readbackDeadline, launcher.readbackCalls)
+	}
+}
+
+// TestRecoveryReadHonorsSharedDeadline proves the caller's cancellation, and
+// nothing else, ends a blocked recovery read: the read's context records the
+// caller's cancel cause, which no bound or independent timer can produce. The
+// writer stays claimed, and a later recovery shares one bounded deadline
+// between List and the read.
+func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
+	t.Parallel()
+	h, dir, task := startRecoveryReadTask(t, "read-cancel")
+	launcher := &scriptedLauncher{t: t, dir: dir, listOK: true, found: []store.ListedTerminal{{Address: "t7", Terminal: true}}}
+	read := &blockedRecoveryRead{scriptedLauncher: launcher, entered: make(chan struct{})}
+	entered := read.entered
+	h.SetLauncher(read)
+	bounded, cancelBound := context.WithDeadline(context.Background(), time.Now().Add(recoveryCallerBudget))
+	defer cancelBound()
+	caller, cancel := context.WithCancelCause(bounded)
+	defer cancel(nil)
+	returned := make(chan error, 1)
+	go func() {
+		_, err := h.reconcileWorker(caller, protocol.Request{Space: "work", TaskID: task}, 1)
+		returned <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-returned:
+		t.Fatalf("reconcile returned before the recovery read began: %v", err)
+	}
+	cancel(errRecoveryCallerCanceled)
+	err := <-returned
+	if read.err != context.Canceled || read.cause != errRecoveryCallerCanceled {
+		t.Fatalf("the caller's cancellation did not end the recovery read: err=%v cause=%v", read.err, read.cause)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconcile did not return the caller's cancellation: %v", err)
 	}
 	seen, err := h.store.InspectTask(context.Background(), "work", task, 1)
 	if err != nil || seen.Writer == nil || !seen.Writer.Claimed {
-		t.Fatalf("deadline released writer: %+v %v", seen.Writer, err)
+		t.Fatalf("cancellation released writer: %+v %v", seen.Writer, err)
 	}
-	launcher.blockReadback = false
 	launcher.found = []store.ListedTerminal{{Address: "t7", Terminal: true}}
 	launcher.readbackDeadline = time.Time{}
 	_, _ = h.reconcileWorker(context.Background(), protocol.Request{Space: "work", TaskID: task}, 1)
