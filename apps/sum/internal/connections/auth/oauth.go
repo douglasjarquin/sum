@@ -45,19 +45,34 @@ type FlowInput struct {
 	ClientSecret string
 	RelaySecret  string
 	TTL          time.Duration
+	// RegisterClient explicitly replaces a hosted MCP connection's registered
+	// OAuth client with a new dynamic registration.
+	RegisterClient bool
 }
+
+// Client registration outcomes a hosted MCP authorization start reports.
+const (
+	ClientRegistered = "registered"
+	ClientReused     = "reused"
+)
 
 type StartResult struct {
 	AttemptID        string `json:"attempt_id"`
 	AuthorizationURL string `json:"authorization_url"`
 	ExpiresAt        int64  `json:"expires_at"`
+	// ClientRegistration is "registered" or "reused" for a hosted MCP
+	// connection and empty for operator-configured OAuth.
+	ClientRegistration string `json:"client_registration,omitempty"`
 }
 
 type CallbackInput struct {
-	ConnectionID   string
-	AttemptID      string
-	State          string
-	Code           string
+	ConnectionID string
+	AttemptID    string
+	State        string
+	Code         string
+	// Issuer is the authorization response's iss parameter (RFC 9207), when
+	// the redirect carried one.
+	Issuer         string
 	RelayTime      int64
 	RelaySignature string
 }
@@ -67,9 +82,11 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int64  `json:"expires_in"`
-	WorkspaceID  string `json:"workspace_id"`
-	BotID        string `json:"bot_id"`
-	Error        string `json:"error"`
+	// UserID and WorkspaceID are the identity members a hosted MCP server's
+	// token response carries; Notion's hosted MCP server documents both.
+	UserID      string `json:"user_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Error       string `json:"error"`
 }
 
 func NewManager(store *store.Store, custody Custody, client *http.Client, now func() time.Time) *Manager {
@@ -121,6 +138,28 @@ func (m *Manager) closeLoopbackAttempt(attemptID string) {
 	_ = callback.listener.Close()
 }
 
+// retireLoopbackAttempt frees a consumed attempt's loopback redirect port at
+// once: it closes the listener synchronously and lets any in-flight callback
+// response finish. A hosted MCP client is registered for one redirect URI, so
+// re-authorization must be able to bind the same port right away.
+func (m *Manager) retireLoopbackAttempt(attemptID string) {
+	m.loopbackMu.Lock()
+	callback, ok := m.loopback[attemptID]
+	if ok {
+		delete(m.loopback, attemptID)
+	}
+	m.loopbackMu.Unlock()
+	if !ok {
+		return
+	}
+	_ = callback.listener.Close()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = callback.server.Shutdown(ctx)
+		cancel()
+	}()
+}
+
 func (m *Manager) discardAttemptArtifacts(ctx context.Context, attempts []store.OAuthAttempt) error {
 	var err error
 	for _, attempt := range attempts {
@@ -141,7 +180,14 @@ func (m *Manager) SweepExpiredAttempts(ctx context.Context) error {
 	return err
 }
 
+// identityEndpointFor names the HTTP identity endpoint operator-configured
+// OAuth verifies a new credential against. Hosted MCP connections have none:
+// their identity comes from the token response, and their access token goes
+// only to the MCP resource.
 func identityEndpointFor(provider, serverURL, configured string) string {
+	if store.HostedMCPProvider(provider) {
+		return ""
+	}
 	if configured != "" {
 		return configured
 	}
@@ -150,8 +196,6 @@ func identityEndpointFor(provider, serverURL, configured string) string {
 		return ""
 	}
 	switch provider {
-	case "notion":
-		parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/v1/users/me"
 	case "github":
 		parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/user"
 	default:
@@ -251,9 +295,18 @@ func (m *Manager) startLoopbackCallback(connectionID, attemptID, redirectURI str
 			http.Error(w, "OAuth callback was incomplete; return to Sum and restart authorization.", http.StatusBadRequest)
 			return
 		}
+		issuers := query["iss"]
+		if len(issuers) > 1 {
+			http.Error(w, "OAuth callback was incomplete; return to Sum and restart authorization.", http.StatusBadRequest)
+			return
+		}
+		issuer := ""
+		if len(issuers) == 1 {
+			issuer = issuers[0]
+		}
 		state, code := states[0], codes[0]
 		callbackCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err := m.CompleteAuth(callbackCtx, CallbackInput{ConnectionID: connectionID, AttemptID: attemptID, State: state, Code: code})
+		err := m.CompleteAuth(callbackCtx, CallbackInput{ConnectionID: connectionID, AttemptID: attemptID, State: state, Code: code, Issuer: issuer})
 		cancel()
 		if err != nil {
 			http.Error(w, "OAuth authorization could not be completed; return to Sum for the exact error.", http.StatusBadRequest)
@@ -320,18 +373,33 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	if input.TTL > 30*time.Minute {
 		return result, errors.New("oauth attempt TTL is too long")
 	}
-	identityEndpoint := identityEndpointFor(connection.Provider, connection.ServerURL, input.Config.IdentityEndpoint)
-	if identityEndpoint == "" || !validEndpoint(input.Config.AuthEndpoint, false) || !validEndpoint(input.Config.TokenEndpoint, false) || !validEndpoint(identityEndpoint, false) || !validRedirect(input.Config.Mode, input.Config.RedirectURI) {
-		return result, errors.New("oauth endpoints or redirect URI are not valid for the selected mode")
+	if !validRedirect(input.Config.Mode, input.Config.RedirectURI) {
+		return result, errors.New("oauth redirect URI is not valid for the selected mode")
 	}
-	now := m.now().UnixMilli()
-	input.Config.UpdatedAt = now
-	input.Config.IdentityEndpoint = identityEndpoint
-	input.Config.HasClientSecret = input.ClientSecret != ""
-	input.Config.HasRelaySecret = input.RelaySecret != ""
 	if input.Config.Mode == "relay" && input.RelaySecret == "" {
 		return result, errors.New("relay mode requires a configured relay secret")
 	}
+	if store.HostedMCPProvider(connection.Provider) {
+		var registration string
+		input.Config, registration, err = m.prepareHostedMCPConfig(ctx, connection, input)
+		if err != nil {
+			return result, err
+		}
+		result.ClientRegistration = registration
+	} else {
+		if input.RegisterClient {
+			return result, errors.New("client registration applies only to hosted MCP connections")
+		}
+		identityEndpoint := identityEndpointFor(connection.Provider, connection.ServerURL, input.Config.IdentityEndpoint)
+		if identityEndpoint == "" || !validEndpoint(input.Config.AuthEndpoint, false) || !validEndpoint(input.Config.TokenEndpoint, false) || !validEndpoint(identityEndpoint, false) {
+			return result, errors.New("oauth endpoints or redirect URI are not valid for the selected mode")
+		}
+		input.Config.IdentityEndpoint = identityEndpoint
+		input.Config.HasClientSecret = input.ClientSecret != ""
+	}
+	now := m.now().UnixMilli()
+	input.Config.UpdatedAt = now
+	input.Config.HasRelaySecret = input.RelaySecret != ""
 	superseded, err := m.store.InvalidatePendingOAuthAttempts(ctx, connection.ConnectionID)
 	if err != nil {
 		return result, err
@@ -375,7 +443,7 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	}
 	stateSum := sha256.Sum256([]byte(state))
 	expires := now + input.TTL.Milliseconds()
-	attempt := store.OAuthAttempt{AttemptID: attemptID, ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, Mode: input.Config.Mode, ClientID: input.Config.ClientID, AuthEndpoint: input.Config.AuthEndpoint, TokenEndpoint: input.Config.TokenEndpoint, IdentityEndpoint: identityEndpoint, RedirectURI: input.Config.RedirectURI, Scopes: append([]string{}, input.Config.Scopes...), CodeChallenge: challenge, ExpiresAt: expires}
+	attempt := store.OAuthAttempt{AttemptID: attemptID, ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, Mode: input.Config.Mode, ClientID: input.Config.ClientID, AuthEndpoint: input.Config.AuthEndpoint, TokenEndpoint: input.Config.TokenEndpoint, IdentityEndpoint: input.Config.IdentityEndpoint, RedirectURI: input.Config.RedirectURI, Scopes: append([]string{}, input.Config.Scopes...), CodeChallenge: challenge, Issuer: input.Config.Issuer, Resource: input.Config.Resource, IssuerParameterRequired: input.Config.IssuerParameterRequired, ExpiresAt: expires}
 	var callback *loopbackCallback
 	if input.Config.Mode == "loopback" {
 		callback, err = m.startLoopbackCallback(connection.ConnectionID, attemptID, input.Config.RedirectURI, expires)
@@ -411,8 +479,58 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	}
 	query.Set("code_challenge", challenge)
 	query.Set("code_challenge_method", "S256")
+	if input.Config.Resource != "" {
+		query.Set("resource", input.Config.Resource)
+	}
 	authURL.RawQuery = query.Encode()
-	return StartResult{AttemptID: attemptID, AuthorizationURL: authURL.String(), ExpiresAt: expires}, nil
+	result.AttemptID = attemptID
+	result.AuthorizationURL = authURL.String()
+	result.ExpiresAt = expires
+	return result, nil
+}
+
+// prepareHostedMCPConfig discovers the hosted MCP server's authorization
+// server and binds the connection to a dynamically registered public client.
+// A client registered for the connection's current account epoch is reused;
+// it is replaced only when the operator explicitly asks for a new
+// registration, never silently. Operator-supplied endpoints, client
+// credentials, scopes, and identity endpoints are refused because the server
+// publishes its own.
+func (m *Manager) prepareHostedMCPConfig(ctx context.Context, connection store.Connection, input FlowInput) (store.OAuthConfig, string, error) {
+	requested := input.Config
+	if requested.ClientID != "" || requested.AuthEndpoint != "" || requested.TokenEndpoint != "" || requested.IdentityEndpoint != "" || len(requested.Scopes) != 0 || input.ClientSecret != "" {
+		return store.OAuthConfig{}, "", errors.New("hosted MCP connections discover their authorization server and register their own OAuth client; omit the client id, client secret, endpoints, identity endpoint, and scopes")
+	}
+	if connection.WorkspaceID == "" {
+		return store.OAuthConfig{}, "", errors.New("hosted MCP connection must name its workspace (--workspace-id) so the authorized workspace can be verified")
+	}
+	server, err := m.discoverMCPAuthorization(ctx, connection.ServerURL)
+	if err != nil {
+		return store.OAuthConfig{}, "", err
+	}
+	config := store.OAuthConfig{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, AuthEndpoint: server.AuthorizationEndpoint, TokenEndpoint: server.TokenEndpoint, RedirectURI: requested.RedirectURI, Scopes: append([]string{}, server.Scopes...), Mode: requested.Mode, Issuer: server.Issuer, Resource: server.Resource, IssuerParameterRequired: server.IssuerParameterRequired, UpdatedAt: m.now().UnixMilli()}
+	existing, loadErr := m.store.LoadOAuthConfig(ctx, connection.ConnectionID)
+	if loadErr == nil && existing.AccountEpoch == connection.AccountEpoch && existing.ClientID != "" && existing.Issuer != "" && !input.RegisterClient {
+		if existing.Issuer != server.Issuer || existing.Resource != server.Resource {
+			return store.OAuthConfig{}, "", errors.New("the hosted MCP server's authorization server changed since its OAuth client was registered; rerun oauth start with --register-client to register a new client")
+		}
+		if existing.RedirectURI != requested.RedirectURI {
+			return store.OAuthConfig{}, "", fmt.Errorf("the registered OAuth client allows only the redirect URI %s; start with that --redirect-uri, or rerun with --register-client to register a new client", existing.RedirectURI)
+		}
+		config.ClientID = existing.ClientID
+		return config, ClientReused, nil
+	}
+	clientID, err := m.registerMCPClient(ctx, server, requested.RedirectURI)
+	if err != nil {
+		return store.OAuthConfig{}, "", err
+	}
+	config.ClientID = clientID
+	// Persist the registration before anything else can fail, so a later
+	// start reuses it instead of registering again.
+	if err = m.store.SaveOAuthConfig(ctx, config, config.UpdatedAt); err != nil {
+		return store.OAuthConfig{}, "", err
+	}
+	return config, ClientRegistered, nil
 }
 
 func (m *Manager) relayValid(ctx context.Context, config store.OAuthAttempt, input CallbackInput, now int64) bool {
@@ -433,40 +551,45 @@ func (m *Manager) relayValid(ctx context.Context, config store.OAuthAttempt, inp
 	return hmac.Equal([]byte(expected), []byte(input.RelaySignature))
 }
 
-func (m *Manager) tokenRequest(ctx context.Context, endpoint string, values url.Values) (tokenResponse, bool, error) {
+// tokenRequest posts one token request. On failure it returns the OAuth
+// error code the endpoint sent, if any, so callers can tell a dead grant
+// (invalid_grant) or an unknown client (invalid_client) from other failures.
+func (m *Manager) tokenRequest(ctx context.Context, endpoint string, values url.Values) (tokenResponse, string, error) {
 	var token tokenResponse
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(values.Encode()))
 	if err != nil {
-		return token, false, errors.New("oauth token endpoint is invalid")
+		return token, "", errors.New("oauth token endpoint is invalid")
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", "application/json")
 	response, err := m.client.Do(request)
 	if err != nil {
-		return token, false, errors.New("oauth token endpoint request failed")
+		return token, "", errors.New("oauth token endpoint request failed")
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
 	if err != nil {
-		return token, false, errors.New("oauth token response could not be read")
+		return token, "", errors.New("oauth token response could not be read")
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		invalidGrant := false
+		errorCode := ""
 		if len(body) > 0 {
-			var failure tokenResponse
+			var failure struct {
+				Error string `json:"error"`
+			}
 			if json.Unmarshal(body, &failure) == nil {
-				invalidGrant = failure.Error == "invalid_grant"
+				errorCode = failure.Error
 			}
 		}
-		return token, invalidGrant, fmt.Errorf("oauth token endpoint rejected the request with status %d", response.StatusCode)
+		return token, errorCode, fmt.Errorf("oauth token endpoint rejected the request with status %d", response.StatusCode)
 	}
 	if err = json.Unmarshal(body, &token); err != nil || token.AccessToken == "" {
-		return token, false, errors.New("oauth token response was not a valid token document")
+		return token, "", errors.New("oauth token response was not a valid token document")
 	}
-	if token.TokenType == "" {
+	if token.TokenType == "" || strings.EqualFold(token.TokenType, "bearer") {
 		token.TokenType = "Bearer"
 	}
-	return token, false, nil
+	return token, "", nil
 }
 
 func identityText(value any) string {
@@ -506,15 +629,9 @@ func accountIdentityValues(provider string, document any) []string {
 		return identityPathValues(document, "sub", "email")
 	case "github":
 		return identityPathValues(document, "id", "login")
-	case "notion":
-		return identityPathValues(document, "id", "bot.owner.user.id", "workspace_id")
 	default:
 		return nil
 	}
-}
-
-func notionWorkspaceIdentityValues(document any) []string {
-	return identityPathValues(document, "workspace_id", "bot.workspace_id")
 }
 
 func identityMatch(values []string, want string) bool {
@@ -556,21 +673,8 @@ func (m *Manager) verifyIdentity(ctx context.Context, connection store.Connectio
 	if err = json.Unmarshal(body, &document); err != nil {
 		return errors.New("oauth identity verification response was not valid JSON")
 	}
-	accountValues := accountIdentityValues(connection.Provider, document)
-	if connection.Provider == "notion" && token.BotID != "" {
-		accountValues = append(accountValues, token.BotID)
-	}
-	if !identityMatch(accountValues, connection.AccountID) {
+	if !identityMatch(accountIdentityValues(connection.Provider, document), connection.AccountID) {
 		return errors.New("oauth identity verification failed: browser account does not match the connection account")
-	}
-	if connection.Provider == "notion" && connection.WorkspaceID != "" {
-		workspaceValues := notionWorkspaceIdentityValues(document)
-		if token.WorkspaceID != "" {
-			workspaceValues = append(workspaceValues, token.WorkspaceID)
-		}
-		if !identityMatch(workspaceValues, connection.WorkspaceID) {
-			return errors.New("oauth identity verification failed: provider workspace does not match the connection workspace")
-		}
 	}
 	return nil
 }
@@ -689,6 +793,14 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
 	if err = m.store.ConsumeOAuthAttempt(ctx, input.ConnectionID, attempt.AccountEpoch, input.AttemptID, hex.EncodeToString(stateSum[:]), now); err != nil {
 		return err
 	}
+	m.retireLoopbackAttempt(input.AttemptID)
+	hostedMCP := store.HostedMCPProvider(attempt.Provider)
+	if hostedMCP {
+		if issuerErr := checkAuthorizationResponseIssuer(attempt, input.Issuer); issuerErr != nil {
+			m.discardVerifier(ctx, input.AttemptID)
+			return issuerErr
+		}
+	}
 	verifierRecord, err := m.custody.Get(ctx, verifierKey(input.AttemptID))
 	if err != nil || verifierRecord.Credential.AccessToken == "" {
 		return errors.New("oauth PKCE verifier is unavailable")
@@ -699,20 +811,32 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
 	values.Set("redirect_uri", attempt.RedirectURI)
 	values.Set("client_id", attempt.ClientID)
 	values.Set("code_verifier", verifierRecord.Credential.AccessToken)
-	if secret, secretErr := m.custody.Get(ctx, clientSecretKey(attempt.ConnectionID, attempt.AccountEpoch)); secretErr == nil && secret.Credential.AccessToken != "" {
-		values.Set("client_secret", secret.Credential.AccessToken)
+	if attempt.Resource != "" {
+		values.Set("resource", attempt.Resource)
 	}
-	token, invalidGrant, err := m.tokenRequest(ctx, attempt.TokenEndpoint, values)
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	_ = m.custody.Delete(cleanupCtx, verifierKey(input.AttemptID))
-	cancel()
+	if !hostedMCP {
+		if secret, secretErr := m.custody.Get(ctx, clientSecretKey(attempt.ConnectionID, attempt.AccountEpoch)); secretErr == nil && secret.Credential.AccessToken != "" {
+			values.Set("client_secret", secret.Credential.AccessToken)
+		}
+	}
+	token, errorCode, err := m.tokenRequest(ctx, attempt.TokenEndpoint, values)
+	m.discardVerifier(ctx, input.AttemptID)
 	if err != nil {
-		if invalidGrant {
+		switch {
+		case errorCode == "invalid_grant":
 			m.setConnectionStatus(context.WithoutCancel(ctx), input.ConnectionID, store.ConnectionReauthRequired, "provider rejected the authorization grant")
+		case hostedMCP && errorCode == "invalid_client":
+			m.setConnectionStatus(context.WithoutCancel(ctx), input.ConnectionID, store.ConnectionReauthRequired, rejectedMCPClientReason)
+			return errors.New(rejectedMCPClientReason)
 		}
 		return err
 	}
-	if err = m.verifyIdentity(ctx, connection, attempt, token); err != nil {
+	if hostedMCP {
+		err = verifyHostedMCPIdentity(connection, token, true)
+	} else {
+		err = m.verifyIdentity(ctx, connection, attempt, token)
+	}
+	if err != nil {
 		return err
 	}
 	credential := Credential{AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, TokenType: token.TokenType}
@@ -720,6 +844,53 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
 		credential.ExpiresAt = m.now().Add(time.Duration(token.ExpiresIn) * time.Second).UnixMilli()
 	}
 	return m.writeCredentialAndActivate(ctx, input.ConnectionID, attempt.AccountEpoch, credential, "oauth credential available")
+}
+
+func (m *Manager) discardVerifier(ctx context.Context, attemptID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = m.custody.Delete(cleanupCtx, verifierKey(attemptID))
+	cancel()
+}
+
+// rejectedMCPClientReason is the connection reason recorded when a hosted MCP
+// authorization server no longer recognizes the registered client. Sum does
+// not register a replacement on its own; the operator does so explicitly.
+const rejectedMCPClientReason = "authorization server rejected the registered OAuth client; rerun oauth start with --register-client to register a new client"
+
+// checkAuthorizationResponseIssuer applies RFC 9207: an iss parameter must
+// equal the discovered issuer, and it must be present when the authorization
+// server advertises that it always sends one.
+func checkAuthorizationResponseIssuer(attempt store.OAuthAttempt, issuer string) error {
+	if issuer == "" {
+		if attempt.IssuerParameterRequired {
+			return errors.New("authorization response omitted the issuer the authorization server promises; restart authorization and complete it with the full redirect URL")
+		}
+		return nil
+	}
+	if issuer != attempt.Issuer {
+		return errors.New("authorization response came from a different issuer than the discovered authorization server")
+	}
+	return nil
+}
+
+// verifyHostedMCPIdentity binds a hosted MCP token response to the
+// connection: user_id must name the connection's account and workspace_id its
+// workspace. The access token is never sent anywhere to learn identity. On
+// refresh the members are optional, but any member present must still match.
+func verifyHostedMCPIdentity(connection store.Connection, token tokenResponse, required bool) error {
+	if required && (token.UserID == "" || token.WorkspaceID == "") {
+		return errors.New("oauth identity verification failed: token response carried no user and workspace identity")
+	}
+	if connection.WorkspaceID == "" {
+		return errors.New("oauth identity verification failed: hosted MCP connection names no workspace")
+	}
+	if token.UserID != "" && token.UserID != connection.AccountID {
+		return errors.New("oauth identity verification failed: browser account does not match the connection account")
+	}
+	if token.WorkspaceID != "" && token.WorkspaceID != connection.WorkspaceID {
+		return errors.New("oauth identity verification failed: provider workspace does not match the connection workspace")
+	}
+	return nil
 }
 
 func (m *Manager) discardEpochCustody(ctx context.Context, connectionID, accountEpoch string, allProofs bool) error {
@@ -836,10 +1007,14 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 		m.setConnectionStatus(ctx, connectionID, store.ConnectionExpired, "access token expired without a refresh token")
 		return StateExpired, errors.New("credential expired and has no refresh token")
 	}
+	hostedMCP := store.HostedMCPProvider(config.Provider)
 	values := url.Values{}
 	values.Set("grant_type", "refresh_token")
 	values.Set("refresh_token", record.Credential.RefreshToken)
 	values.Set("client_id", config.ClientID)
+	if config.Resource != "" {
+		values.Set("resource", config.Resource)
+	}
 	if config.HasClientSecret {
 		secret, secretErr := m.custody.Get(ctx, clientSecretKey(config.ConnectionID, config.AccountEpoch))
 		if secretErr != nil || secret.Credential.AccessToken == "" {
@@ -847,12 +1022,17 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 		}
 		values.Set("client_secret", secret.Credential.AccessToken)
 	}
-	token, invalidGrant, err := m.tokenRequest(ctx, config.TokenEndpoint, values)
+	token, errorCode, err := m.tokenRequest(ctx, config.TokenEndpoint, values)
 	if err != nil {
-		if invalidGrant {
+		if errorCode == "invalid_grant" {
 			_ = m.custody.MarkState(context.WithoutCancel(ctx), CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
 			m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant")
 			return StateReauthRequired, errors.New("credential requires interactive reauthentication")
+		}
+		if hostedMCP && errorCode == "invalid_client" {
+			_ = m.custody.MarkState(context.WithoutCancel(ctx), CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
+			m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, rejectedMCPClientReason)
+			return StateReauthRequired, errors.New(rejectedMCPClientReason)
 		}
 		m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionExpired, "oauth token refresh failed")
 		return StateExpired, err
@@ -868,13 +1048,21 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	} else {
 		credential.ExpiresAt = 0
 	}
-	identityEndpoint := config.IdentityEndpoint
-	if identityEndpoint == "" {
-		identityEndpoint = identityEndpointFor(connection.Provider, connection.ServerURL, "")
-	}
-	identityAttempt := store.OAuthAttempt{IdentityEndpoint: identityEndpoint}
-	if err = m.verifyIdentity(ctx, connection, identityAttempt, token); err != nil {
-		return StateUnavailable, err
+	if hostedMCP {
+		if err = verifyHostedMCPIdentity(connection, token, false); err != nil {
+			_ = m.custody.MarkState(context.WithoutCancel(ctx), CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
+			m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, "refreshed credential does not belong to the connection account and workspace")
+			return StateReauthRequired, err
+		}
+	} else {
+		identityEndpoint := config.IdentityEndpoint
+		if identityEndpoint == "" {
+			identityEndpoint = identityEndpointFor(connection.Provider, connection.ServerURL, "")
+		}
+		identityAttempt := store.OAuthAttempt{IdentityEndpoint: identityEndpoint}
+		if err = m.verifyIdentity(ctx, connection, identityAttempt, token); err != nil {
+			return StateUnavailable, err
+		}
 	}
 	if err = m.writeCredentialAndActivate(ctx, connectionID, config.AccountEpoch, credential, "oauth credential renewed"); err != nil {
 		if errors.Is(err, errConnectionIdentityChanged) {

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth/mcpauthtest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/googletest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
@@ -78,12 +79,6 @@ func newOAuthProviderFake(t *testing.T) *oauthProviderFake {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"sub":"google-acct","email":"google-acct"}`)
-		case "/identity-notion":
-			if !fake.authorized(w, r, "notion-client") {
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"id":"notion-acct","workspace_id":"ws-1","bot":{"workspace_id":"ws-1"}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -225,6 +220,12 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	notion.RequireSession = true
 	notion.Hook = strict.Hook
 	defer notion.Close()
+	// Notion's hosted MCP endpoint is its own OAuth-protected resource: the
+	// authorization fake serves the published discovery metadata, registers
+	// public clients, and gates every MCP request on a resource-bound token.
+	notionAuth := mcpauthtest.New(t, mcpauthtest.Options{ResourceURL: notion.URL()})
+	notionAuth.Identity = map[string]any{"user_id": "notion-acct", "workspace_id": "ws-1"}
+	notion.Intercept = notionAuth.Gate
 	oauthProvider := newOAuthProviderFake(t)
 
 	// The host starts on an entirely empty runtime directory.
@@ -282,7 +283,30 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 		}
 	}
 	completeOAuth(googleID, "google-client", "/identity-google")
-	completeOAuth(notionID, "notion-client", "/identity-notion")
+
+	// Notion takes only a redirect URI: Sum discovers the hosted server's
+	// authorization server, registers a public client once, and reuses it to
+	// reauthorize on the same redirect URI.
+	notionRedirect := "http://127.0.0.1:" + freeLoopbackPort(t) + "/callback"
+	authorizeNotion := func(wantRegistration string) {
+		t.Helper()
+		started := cli.runJSON("connections", "oauth", "start", notionID, "--redirect-uri", notionRedirect)
+		attemptID, _ := started["attempt_id"].(string)
+		authorizationURL, _ := started["authorization_url"].(string)
+		if attemptID == "" || authorizationURL == "" || started["client_registration"] != wantRegistration {
+			t.Fatalf("notion oauth start (want client %s): %+v", wantRegistration, started)
+		}
+		redirect := browserReturn(t, authorizationURL)
+		completed := cli.runJSON("connections", "oauth", "complete", notionID, "--attempt-id", attemptID, "--redirect-url", redirect)
+		if state, _ := completed["credential_state"].(string); state != "ready" {
+			t.Fatalf("notion oauth completion did not produce a ready credential: %+v", completed)
+		}
+	}
+	authorizeNotion("registered")
+	authorizeNotion("reused")
+	if got := notionAuth.Registrations(); got != 1 {
+		t.Fatalf("notion reauthorization registered %d clients, want exactly 1", got)
+	}
 
 	// Custody state transitions are visible and the stored credential is
 	// ciphertext: no plaintext secret exists anywhere in the runtime.
@@ -290,7 +314,7 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	if state, _ := inspect["credential_state"].(string); state != "ready" {
 		t.Fatalf("notion credential state after OAuth: %+v", inspect)
 	}
-	secrets := []string{"secret-access-CLEANSTATE", "secret-refresh-CLEANSTATE", "secret-code-CLEANSTATE", "secret-clientsecret-CLEANSTATE"}
+	secrets := []string{"secret-access-CLEANSTATE", "secret-refresh-CLEANSTATE", "secret-code-CLEANSTATE", "secret-clientsecret-CLEANSTATE", "mcpauthtest-code-", "mcpauthtest-access-secret-", "mcpauthtest-refresh-secret-"}
 	assertRuntimeFreeOfSecrets(t, runtimeDir, secrets)
 
 	// 3. Scoped grants through the shipped CLI.

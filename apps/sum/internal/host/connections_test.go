@@ -7,19 +7,16 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth/mcpauthtest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -340,31 +337,14 @@ func TestHostRestartMarksInterruptedWriteUncertainAndRefusesBlindReplay(t *testi
 }
 
 func TestOAuthProtocolFlowDoesNotReturnOrPersistSecrets(t *testing.T) {
-	verifier := atomic.Value{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/users/me" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"acct-1","workspace_id":"ws-1"}`))
-			return
-		}
-		if r.URL.Path != "/token" {
-			http.NotFound(w, r)
-			return
-		}
-		if err := r.ParseForm(); err != nil {
-			t.Errorf("form: %v", err)
-		}
-		verifier.Store(r.Form.Get("code_verifier"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"protocol-access-token","refresh_token":"protocol-refresh-token","expires_in":3600}`))
-	}))
-	defer server.Close()
+	fake := mcpauthtest.New(t, mcpauthtest.Options{})
+	fake.Identity = map[string]any{"user_id": "acct-1", "workspace_id": "ws-1"}
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
 	socket := filepath.Join(dir, "host.sock")
 	ctx := context.Background()
-	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(server.URL)})
+	registered, err := protocol.Call(ctx, socket, protocol.Request{Command: "register-connection", ConnectionSpec: hostConnectionSpec(fake.ResourceURL())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,16 +353,17 @@ func TestOAuthProtocolFlowDoesNotReturnOrPersistSecrets(t *testing.T) {
 	if err != nil || initialHealth.CredentialState != auth.StateUnavailable {
 		t.Fatalf("initial credential health: %+v %v", initialHealth, err)
 	}
-	config := &store.OAuthConfig{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, ClientID: "client", AuthEndpoint: server.URL + "/authorize", TokenEndpoint: server.URL + "/token", RedirectURI: unusedLoopbackCallback(t), Scopes: []string{"scope"}, Mode: "loopback"}
+	config := &store.OAuthConfig{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, RedirectURI: unusedLoopbackCallback(t), Scopes: []string{}, Mode: "loopback"}
 	started, err := protocol.Call(ctx, socket, protocol.Request{Command: "start-connection-auth", OAuthConfig: config})
-	if err != nil || started.AuthAttemptID == "" || started.AuthorizationURL == "" {
+	if err != nil || started.AuthAttemptID == "" || started.AuthorizationURL == "" || started.OAuthClientRegistration != auth.ClientRegistered {
 		t.Fatalf("start oauth: %+v %v", started, err)
 	}
-	parsed, err := url.Parse(started.AuthorizationURL)
+	redirect, err := fake.Authorize(started.AuthorizationURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	completed, err := protocol.Call(ctx, socket, protocol.Request{Command: "complete-connection-auth", ConnectionID: connection.ConnectionID, OAuthAttemptID: started.AuthAttemptID, OAuthState: parsed.Query().Get("state"), OAuthCode: "protocol-authorization-code"})
+	query := redirect.Query()
+	completed, err := protocol.Call(ctx, socket, protocol.Request{Command: "complete-connection-auth", ConnectionID: connection.ConnectionID, OAuthAttemptID: started.AuthAttemptID, OAuthState: query.Get("state"), OAuthCode: query.Get("code"), OAuthIssuer: query.Get("iss")})
 	if err != nil || completed.CredentialState != auth.StateReady {
 		t.Fatalf("complete oauth: %+v %v", completed, err)
 	}
@@ -394,9 +375,14 @@ func TestOAuthProtocolFlowDoesNotReturnOrPersistSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets := []string{"protocol-authorization-code", "protocol-access-token", "protocol-refresh-token"}
-	if value, ok := verifier.Load().(string); ok {
-		secrets = append(secrets, value)
+	secrets := fake.IssuedSecrets()
+	for _, request := range fake.Requests() {
+		if verifier := request.Form.Get("code_verifier"); verifier != "" {
+			secrets = append(secrets, verifier)
+		}
+	}
+	if len(secrets) < 4 {
+		t.Fatalf("expected the issued code, tokens, and PKCE verifier to check for leaks, got %d values", len(secrets))
 	}
 	for _, secret := range secrets {
 		if strings.Contains(string(encoded), secret) {

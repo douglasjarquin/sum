@@ -122,8 +122,8 @@ func newOAuthFixtureProvider(t *testing.T, provider string) oauthFixture {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	actions := []string{"google.docs.read"}
-	if provider == "notion" {
-		actions = []string{"notion.read_page"}
+	if provider == "github" {
+		actions = []string{"github.repo.read"}
 	}
 	connection, err := st.RegisterConnection(t.Context(), store.ConnectionSpec{Provider: provider, AccountID: "acct", AccountLabel: "Account", ServerURL: server.URL, SupportedActions: actions, EventCapabilities: []string{}}, 1000)
 	if err != nil {
@@ -222,8 +222,8 @@ func TestOAuthLoopbackPKCECallbackAndRefresh(t *testing.T) {
 	}
 }
 
-func TestOAuthNotionHostedMCPAndGoogleInstalledAppFlows(t *testing.T) {
-	for _, provider := range []string{"google", "notion"} {
+func TestOAuthOperatorConfiguredInstalledAppFlows(t *testing.T) {
+	for _, provider := range []string{"google", "github"} {
 		t.Run(provider, func(t *testing.T) {
 			fixture := newOAuthFixtureProvider(t, provider)
 			started, state := start(t, fixture, "loopback", "")
@@ -646,9 +646,14 @@ func TestAccountIdentityValuesUseProviderCanonicalFields(t *testing.T) {
 	if got := accountIdentityValues("github", github); !slices.Equal(got, []string{"42", "octocat"}) {
 		t.Fatalf("github canonical identities: %v", got)
 	}
-	notion := map[string]any{"id": "bot-user", "bot": map[string]any{"owner": map[string]any{"user": map[string]any{"id": "owner-user"}}}, "workspace_id": "workspace", "nested": map[string]any{"login": "decoy"}}
-	if got := accountIdentityValues("notion", notion); !slices.Equal(got, []string{"bot-user", "owner-user", "workspace"}) {
-		t.Fatalf("notion canonical identities: %v", got)
+	// A hosted MCP connection's identity comes only from its token response;
+	// no HTTP identity document or endpoint exists for it.
+	notion := map[string]any{"id": "bot-user", "bot": map[string]any{"owner": map[string]any{"user": map[string]any{"id": "owner-user"}}}, "workspace_id": "workspace"}
+	if got := accountIdentityValues("notion", notion); got != nil {
+		t.Fatalf("hosted MCP identity was read from an HTTP document: %v", got)
+	}
+	if got := identityEndpointFor("notion", "https://mcp.example.test/mcp", "https://api.example.test/v1/users/me"); got != "" {
+		t.Fatalf("hosted MCP connection has an HTTP identity endpoint: %q", got)
 	}
 }
 

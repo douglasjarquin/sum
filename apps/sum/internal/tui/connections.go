@@ -106,22 +106,31 @@ func connectionEpochFor(connections []store.Connection, connectionID string) str
 	return ""
 }
 
-// parseOAuthRedirectURL extracts exactly one authorization code and one state
-// from the redirect URL the operator copies out of the browser. The code and
-// state only ever travel inside the protocol request to the local host; they
-// are never written into Thread text, model prompts, or the persisted outbox.
-func parseOAuthRedirectURL(text string) (string, string, bool) {
+// parseOAuthRedirectURL extracts exactly one authorization code, one state,
+// and the optional iss parameter (RFC 9207) from the redirect URL the operator
+// copies out of the browser. The code and state only ever travel inside the
+// protocol request to the local host; they are never written into Thread
+// text, model prompts, or the persisted outbox.
+func parseOAuthRedirectURL(text string) (string, string, string, bool) {
 	parsed, err := url.Parse(strings.TrimSpace(text))
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	query := parsed.Query()
 	codes := query["code"]
 	states := query["state"]
 	if len(codes) != 1 || len(states) != 1 || codes[0] == "" || states[0] == "" {
-		return "", "", false
+		return "", "", "", false
 	}
-	return codes[0], states[0], true
+	issuers := query["iss"]
+	if len(issuers) > 1 || (len(issuers) == 1 && issuers[0] == "") {
+		return "", "", "", false
+	}
+	issuer := ""
+	if len(issuers) == 1 {
+		issuer = issuers[0]
+	}
+	return codes[0], states[0], issuer, true
 }
 
 func connectionRequest(text, requestID string, connections ...[]store.Connection) (protocol.Request, bool) {
@@ -194,7 +203,7 @@ func connectionRequest(text, requestID string, connections ...[]store.Connection
 		if len(parts) != 4 {
 			return req, false
 		}
-		code, state, valid := parseOAuthRedirectURL(parts[3])
+		code, state, issuer, valid := parseOAuthRedirectURL(parts[3])
 		if !valid {
 			return req, false
 		}
@@ -203,6 +212,7 @@ func connectionRequest(text, requestID string, connections ...[]store.Connection
 		req.OAuthAttemptID = parts[2]
 		req.OAuthCode = code
 		req.OAuthState = state
+		req.OAuthIssuer = issuer
 	case "/connection-oauth-refresh":
 		if len(parts) != 2 {
 			return req, false
@@ -290,11 +300,12 @@ func connectionJSONCommand(command, text string, projected []store.Connection, r
 			Mode             string   `json:"mode"`
 			ClientSecret     string   `json:"client_secret"`
 			RelaySecret      string   `json:"relay_secret"`
+			RegisterClient   bool     `json:"register_client"`
 		}
 		if err := json.Unmarshal([]byte(jsonBody), &input, json.RejectUnknownMembers(true)); err != nil {
 			return true, req, false
 		}
-		if input.ClientID == "" || input.AuthEndpoint == "" || input.TokenEndpoint == "" || input.RedirectURI == "" {
+		if input.RedirectURI == "" {
 			return true, req, false
 		}
 		mode := input.Mode
@@ -314,6 +325,16 @@ func connectionJSONCommand(command, text string, projected []store.Connection, r
 				provider = connection.Provider
 			}
 		}
+		// A hosted MCP connection discovers its authorization server and
+		// registers its own client; operator-configured OAuth names both.
+		operatorOAuth := input.ClientID != "" || input.AuthEndpoint != "" || input.TokenEndpoint != "" || input.IdentityEndpoint != "" || len(input.Scopes) != 0 || input.ClientSecret != ""
+		if store.HostedMCPProvider(provider) {
+			if operatorOAuth {
+				return true, req, false
+			}
+		} else if input.RegisterClient || input.ClientID == "" || input.AuthEndpoint == "" || input.TokenEndpoint == "" {
+			return true, req, false
+		}
 		scopes := input.Scopes
 		if scopes == nil {
 			scopes = []string{}
@@ -325,6 +346,7 @@ func connectionJSONCommand(command, text string, projected []store.Connection, r
 		// command is not outbox-eligible, so they never reach the disk.
 		req.ClientSecret = input.ClientSecret
 		req.RelaySecret = input.RelaySecret
+		req.RegisterOAuthClient = input.RegisterClient
 		return true, req, true
 	case "/connection-grant":
 		fields := strings.Fields(strings.TrimSpace(text))

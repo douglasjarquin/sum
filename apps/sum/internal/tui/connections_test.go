@@ -136,22 +136,34 @@ func TestConnectionOnboardingCommandsParse(t *testing.T) {
 		t.Fatal("connection-add with unknown field parsed")
 	}
 
-	start, ok := connectionRequest(`/connection-oauth-start cn_1 {"client_id":"client","auth_endpoint":"https://provider.example/auth","token_endpoint":"https://provider.example/token","redirect_uri":"http://127.0.0.1:8765/callback","scopes":["read"],"client_secret":"sensitive-secret"}`, "req-start", projected)
-	if !ok || start.Command != "start-connection-auth" || start.OAuthConfig == nil || start.OAuthConfig.AccountEpoch != "ae_1" || start.OAuthConfig.Provider != "notion" || start.OAuthConfig.Mode != "loopback" || start.ClientSecret != "sensitive-secret" {
-		t.Fatalf("oauth-start parse: %+v %v", start, ok)
+	start, ok := connectionRequest(`/connection-oauth-start cn_1 {"redirect_uri":"http://127.0.0.1:8765/callback","register_client":true}`, "req-start", projected)
+	if !ok || start.Command != "start-connection-auth" || start.OAuthConfig == nil || start.OAuthConfig.AccountEpoch != "ae_1" || start.OAuthConfig.Provider != "notion" || start.OAuthConfig.Mode != "loopback" || start.OAuthConfig.ClientID != "" || !start.RegisterOAuthClient {
+		t.Fatalf("hosted MCP oauth-start parse: %+v %v", start, ok)
 	}
-	if _, ok = connectionRequest(`/connection-oauth-start cn_unknown {"client_id":"client","auth_endpoint":"https://provider.example/auth","token_endpoint":"https://provider.example/token","redirect_uri":"http://127.0.0.1:8765/callback"}`, "req-start-unknown", projected); ok {
+	if _, ok = connectionRequest(`/connection-oauth-start cn_1 {"client_id":"client","auth_endpoint":"https://provider.example/auth","token_endpoint":"https://provider.example/token","redirect_uri":"http://127.0.0.1:8765/callback"}`, "req-start-operator", projected); ok {
+		t.Fatal("hosted MCP oauth-start accepted operator-supplied client and endpoints")
+	}
+	withGoogle := append(append([]store.Connection{}, projected...), store.Connection{ConnectionID: "cn_2", AccountEpoch: "ae_2", Provider: "google", AccountID: "acct-2", AccountLabel: "Docs", ServerURL: "https://www.googleapis.com", SupportedActions: []string{"google.docs.read"}, EventCapabilities: []string{}})
+	googleStart, ok := connectionRequest(`/connection-oauth-start cn_2 {"client_id":"client","auth_endpoint":"https://provider.example/auth","token_endpoint":"https://provider.example/token","redirect_uri":"http://127.0.0.1:8765/callback","scopes":["read"],"client_secret":"sensitive-secret"}`, "req-start-google", withGoogle)
+	if !ok || googleStart.OAuthConfig == nil || googleStart.OAuthConfig.Provider != "google" || googleStart.OAuthConfig.ClientID != "client" || googleStart.ClientSecret != "sensitive-secret" || googleStart.RegisterOAuthClient {
+		t.Fatalf("operator-configured oauth-start parse: %+v %v", googleStart, ok)
+	}
+	if _, ok = connectionRequest(`/connection-oauth-start cn_2 {"client_id":"client","auth_endpoint":"https://provider.example/auth","token_endpoint":"https://provider.example/token","redirect_uri":"http://127.0.0.1:8765/callback","register_client":true}`, "req-start-google-register", withGoogle); ok {
+		t.Fatal("operator-configured oauth-start accepted client registration")
+	}
+	if _, ok = connectionRequest(`/connection-oauth-start cn_unknown {"redirect_uri":"http://127.0.0.1:8765/callback"}`, "req-start-unknown", projected); ok {
 		t.Fatal("oauth-start for an unknown connection parsed")
 	}
-
-	complete, ok := connectionRequest("/connection-oauth-complete cn_1 oa_1 https://localhost:8765/callback?code=private-code&state=state-1", "req-complete", projected)
-	if !ok || complete.Command != "complete-connection-auth" || complete.OAuthAttemptID != "oa_1" || complete.OAuthCode != "private-code" || complete.OAuthState != "state-1" {
+	complete, ok := connectionRequest("/connection-oauth-complete cn_1 oa_1 https://localhost:8765/callback?code=private-code&state=state-1&iss=https%3A%2F%2Fissuer.example", "req-complete", projected)
+	if !ok || complete.Command != "complete-connection-auth" || complete.OAuthCode != "private-code" || complete.OAuthState != "state-1" || complete.OAuthIssuer != "https://issuer.example" {
 		t.Fatalf("oauth-complete parse: %+v %v", complete, ok)
 	}
 	if _, ok = connectionRequest("/connection-oauth-complete cn_1 oa_1 https://localhost/callback?state=only-state", "req-complete-bad", projected); ok {
 		t.Fatal("oauth-complete without exactly one code parsed")
 	}
-
+	if _, ok = connectionRequest("/connection-oauth-complete cn_1 oa_1 https://localhost/callback?code=c&state=s&iss=a&iss=b", "req-complete-two-iss", projected); ok {
+		t.Fatal("oauth-complete with two iss parameters parsed")
+	}
 	refresh, ok := connectionRequest("/connection-oauth-refresh cn_1", "req-refresh", projected)
 	if !ok || refresh.Command != "refresh-connection-auth" || refresh.ConnectionID != "cn_1" {
 		t.Fatalf("oauth-refresh parse: %+v %v", refresh, ok)

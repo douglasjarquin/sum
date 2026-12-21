@@ -173,16 +173,17 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 		}
 		authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		var started auth.StartResult
-		started, err = h.oauth.StartAuth(authCtx, auth.FlowInput{Config: *req.OAuthConfig, ClientSecret: req.ClientSecret, RelaySecret: req.RelaySecret})
+		started, err = h.oauth.StartAuth(authCtx, auth.FlowInput{Config: *req.OAuthConfig, ClientSecret: req.ClientSecret, RelaySecret: req.RelaySecret, RegisterClient: req.RegisterOAuthClient})
 		cancel()
 		if err == nil {
 			response.AuthAttemptID = started.AttemptID
 			response.AuthorizationURL = started.AuthorizationURL
 			response.AuthExpiresAt = started.ExpiresAt
+			response.OAuthClientRegistration = started.ClientRegistration
 		}
 	case "complete-connection-auth":
 		authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err = h.oauth.CompleteAuth(authCtx, auth.CallbackInput{ConnectionID: req.ConnectionID, AttemptID: req.OAuthAttemptID, State: req.OAuthState, Code: req.OAuthCode, RelayTime: req.RelayTime, RelaySignature: req.RelaySignature})
+		err = h.oauth.CompleteAuth(authCtx, auth.CallbackInput{ConnectionID: req.ConnectionID, AttemptID: req.OAuthAttemptID, State: req.OAuthState, Code: req.OAuthCode, Issuer: req.OAuthIssuer, RelayTime: req.RelayTime, RelaySignature: req.RelaySignature})
 		cancel()
 		if err == nil {
 			response.CredentialState = h.oauth.CredentialState(ctx, req.ConnectionID)

@@ -23,26 +23,35 @@ type OAuthConfig struct {
 	Mode             string   `json:"mode"`
 	HasClientSecret  bool     `json:"has_client_secret,omitempty"`
 	HasRelaySecret   bool     `json:"has_relay_secret,omitempty"`
-	UpdatedAt        int64    `json:"updated_at"`
+	// Issuer, Resource, and IssuerParameterRequired describe a hosted MCP
+	// connection's discovered authorization server and its registered public
+	// client. They are empty for operator-configured OAuth.
+	Issuer                  string `json:"issuer,omitempty"`
+	Resource                string `json:"resource,omitempty"`
+	IssuerParameterRequired bool   `json:"issuer_parameter_required,omitempty"`
+	UpdatedAt               int64  `json:"updated_at"`
 }
 
 type OAuthAttempt struct {
-	AttemptID        string   `json:"attempt_id"`
-	ConnectionID     string   `json:"connection_id"`
-	AccountEpoch     string   `json:"account_epoch"`
-	Provider         string   `json:"provider"`
-	Mode             string   `json:"mode"`
-	ClientID         string   `json:"client_id"`
-	AuthEndpoint     string   `json:"auth_endpoint"`
-	TokenEndpoint    string   `json:"token_endpoint"`
-	IdentityEndpoint string   `json:"identity_endpoint,omitempty"`
-	RedirectURI      string   `json:"redirect_uri"`
-	Scopes           []string `json:"scopes"`
-	CodeChallenge    string   `json:"code_challenge"`
-	Status           string   `json:"status"`
-	ExpiresAt        int64    `json:"expires_at"`
-	ConsumedAt       int64    `json:"consumed_at,omitempty"`
-	CreatedAt        int64    `json:"created_at"`
+	AttemptID               string   `json:"attempt_id"`
+	ConnectionID            string   `json:"connection_id"`
+	AccountEpoch            string   `json:"account_epoch"`
+	Provider                string   `json:"provider"`
+	Mode                    string   `json:"mode"`
+	ClientID                string   `json:"client_id"`
+	AuthEndpoint            string   `json:"auth_endpoint"`
+	TokenEndpoint           string   `json:"token_endpoint"`
+	IdentityEndpoint        string   `json:"identity_endpoint,omitempty"`
+	RedirectURI             string   `json:"redirect_uri"`
+	Scopes                  []string `json:"scopes"`
+	CodeChallenge           string   `json:"code_challenge"`
+	Issuer                  string   `json:"issuer,omitempty"`
+	Resource                string   `json:"resource,omitempty"`
+	IssuerParameterRequired bool     `json:"issuer_parameter_required,omitempty"`
+	Status                  string   `json:"status"`
+	ExpiresAt               int64    `json:"expires_at"`
+	ConsumedAt              int64    `json:"consumed_at,omitempty"`
+	CreatedAt               int64    `json:"created_at"`
 }
 
 func validateOAuthConfig(config OAuthConfig) error {
@@ -54,6 +63,26 @@ func validateOAuthConfig(config OAuthConfig) error {
 	}
 	if config.Scopes == nil {
 		return errors.New("oauth scopes must be an explicit JSON slice")
+	}
+	return validateOAuthAuthorizationKind(config.Provider, config.Issuer, config.Resource, config.IdentityEndpoint, config.IssuerParameterRequired, config.HasClientSecret)
+}
+
+// validateOAuthAuthorizationKind keeps hosted MCP and operator-configured
+// OAuth records from mixing: a hosted MCP record always names its discovered
+// issuer and protected resource, never an identity endpoint or client secret,
+// and an operator-configured record never carries discovery fields.
+func validateOAuthAuthorizationKind(provider, issuer, resource, identityEndpoint string, issuerParameterRequired, hasClientSecret bool) error {
+	if HostedMCPProvider(provider) {
+		if issuer == "" || resource == "" {
+			return errors.New("hosted MCP oauth requires the discovered issuer and protected resource")
+		}
+		if identityEndpoint != "" || hasClientSecret {
+			return errors.New("hosted MCP oauth takes no identity endpoint or client secret")
+		}
+		return nil
+	}
+	if issuer != "" || resource != "" || issuerParameterRequired {
+		return errors.New("operator-configured oauth takes no discovered issuer or resource")
 	}
 	return nil
 }
@@ -82,7 +111,7 @@ func (s *Store) SaveOAuthConfig(ctx context.Context, config OAuthConfig, now int
 	if currentEpoch != config.AccountEpoch {
 		return errors.New("oauth config does not match the current connection epoch")
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO oauth_configs(connection_id,account_epoch,provider,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,mode,has_client_secret,has_relay_secret,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(connection_id) DO UPDATE SET account_epoch=excluded.account_epoch,provider=excluded.provider,client_id=excluded.client_id,auth_endpoint=excluded.auth_endpoint,token_endpoint=excluded.token_endpoint,identity_endpoint=excluded.identity_endpoint,redirect_uri=excluded.redirect_uri,scopes_json=excluded.scopes_json,mode=excluded.mode,has_client_secret=excluded.has_client_secret,has_relay_secret=excluded.has_relay_secret,updated_at=excluded.updated_at`, config.ConnectionID, config.AccountEpoch, config.Provider, config.ClientID, config.AuthEndpoint, config.TokenEndpoint, config.IdentityEndpoint, config.RedirectURI, string(scopes), config.Mode, config.HasClientSecret, config.HasRelaySecret, now); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO oauth_configs(connection_id,account_epoch,provider,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,mode,has_client_secret,has_relay_secret,issuer,resource,issuer_parameter_required,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(connection_id) DO UPDATE SET account_epoch=excluded.account_epoch,provider=excluded.provider,client_id=excluded.client_id,auth_endpoint=excluded.auth_endpoint,token_endpoint=excluded.token_endpoint,identity_endpoint=excluded.identity_endpoint,redirect_uri=excluded.redirect_uri,scopes_json=excluded.scopes_json,mode=excluded.mode,has_client_secret=excluded.has_client_secret,has_relay_secret=excluded.has_relay_secret,issuer=excluded.issuer,resource=excluded.resource,issuer_parameter_required=excluded.issuer_parameter_required,updated_at=excluded.updated_at`, config.ConnectionID, config.AccountEpoch, config.Provider, config.ClientID, config.AuthEndpoint, config.TokenEndpoint, config.IdentityEndpoint, config.RedirectURI, string(scopes), config.Mode, config.HasClientSecret, config.HasRelaySecret, config.Issuer, config.Resource, config.IssuerParameterRequired, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -91,7 +120,7 @@ func (s *Store) SaveOAuthConfig(ctx context.Context, config OAuthConfig, now int
 func scanOAuthConfig(row interface{ Scan(...any) error }) (OAuthConfig, error) {
 	var config OAuthConfig
 	var scopes string
-	err := row.Scan(&config.ConnectionID, &config.AccountEpoch, &config.Provider, &config.ClientID, &config.AuthEndpoint, &config.TokenEndpoint, &config.IdentityEndpoint, &config.RedirectURI, &scopes, &config.Mode, &config.HasClientSecret, &config.HasRelaySecret, &config.UpdatedAt)
+	err := row.Scan(&config.ConnectionID, &config.AccountEpoch, &config.Provider, &config.ClientID, &config.AuthEndpoint, &config.TokenEndpoint, &config.IdentityEndpoint, &config.RedirectURI, &scopes, &config.Mode, &config.HasClientSecret, &config.HasRelaySecret, &config.Issuer, &config.Resource, &config.IssuerParameterRequired, &config.UpdatedAt)
 	if err != nil {
 		return config, err
 	}
@@ -103,7 +132,7 @@ func scanOAuthConfig(row interface{ Scan(...any) error }) (OAuthConfig, error) {
 	return config, nil
 }
 
-const oauthConfigColumns = `connection_id,account_epoch,provider,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,mode,has_client_secret,has_relay_secret,updated_at`
+const oauthConfigColumns = `connection_id,account_epoch,provider,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,mode,has_client_secret,has_relay_secret,issuer,resource,issuer_parameter_required,updated_at`
 
 func (s *Store) LoadOAuthConfig(ctx context.Context, connectionID string) (OAuthConfig, error) {
 	config, err := scanOAuthConfig(s.db.QueryRowContext(ctx, `SELECT `+oauthConfigColumns+` FROM oauth_configs WHERE connection_id=?`, connectionID))
@@ -133,7 +162,7 @@ func (s *Store) ListOAuthConfigs(ctx context.Context) ([]OAuthConfig, error) {
 func scanOAuthAttempt(row interface{ Scan(...any) error }) (OAuthAttempt, error) {
 	var attempt OAuthAttempt
 	var scopes string
-	err := row.Scan(&attempt.AttemptID, &attempt.ConnectionID, &attempt.AccountEpoch, &attempt.Provider, &attempt.Mode, &attempt.ClientID, &attempt.AuthEndpoint, &attempt.TokenEndpoint, &attempt.IdentityEndpoint, &attempt.RedirectURI, &scopes, &attempt.CodeChallenge, &attempt.Status, &attempt.ExpiresAt, &attempt.ConsumedAt, &attempt.CreatedAt)
+	err := row.Scan(&attempt.AttemptID, &attempt.ConnectionID, &attempt.AccountEpoch, &attempt.Provider, &attempt.Mode, &attempt.ClientID, &attempt.AuthEndpoint, &attempt.TokenEndpoint, &attempt.IdentityEndpoint, &attempt.RedirectURI, &scopes, &attempt.CodeChallenge, &attempt.Issuer, &attempt.Resource, &attempt.IssuerParameterRequired, &attempt.Status, &attempt.ExpiresAt, &attempt.ConsumedAt, &attempt.CreatedAt)
 	if err != nil {
 		return attempt, err
 	}
@@ -145,7 +174,7 @@ func scanOAuthAttempt(row interface{ Scan(...any) error }) (OAuthAttempt, error)
 	return attempt, nil
 }
 
-const oauthAttemptColumns = `attempt_id,connection_id,account_epoch,provider,mode,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,code_challenge,status,expires_at,consumed_at,created_at`
+const oauthAttemptColumns = `attempt_id,connection_id,account_epoch,provider,mode,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,code_challenge,issuer,resource,issuer_parameter_required,status,expires_at,consumed_at,created_at`
 
 func (s *Store) CreateOAuthAttempt(ctx context.Context, attempt OAuthAttempt, stateHash string, now int64) error {
 	if attempt.AttemptID == "" || attempt.ConnectionID == "" || attempt.AccountEpoch == "" || !validProvider(attempt.Provider) || attempt.ClientID == "" || attempt.AuthEndpoint == "" || attempt.TokenEndpoint == "" || attempt.RedirectURI == "" || attempt.CodeChallenge == "" || len(stateHash) != 64 || attempt.ExpiresAt <= now {
@@ -156,6 +185,9 @@ func (s *Store) CreateOAuthAttempt(ctx context.Context, attempt OAuthAttempt, st
 	}
 	if attempt.Scopes == nil {
 		return errors.New("oauth attempt scopes must be an explicit JSON slice")
+	}
+	if err := validateOAuthAuthorizationKind(attempt.Provider, attempt.Issuer, attempt.Resource, attempt.IdentityEndpoint, attempt.IssuerParameterRequired, false); err != nil {
+		return err
 	}
 	scopes, err := json.Marshal(append([]string{}, attempt.Scopes...))
 	if err != nil {
@@ -176,7 +208,7 @@ func (s *Store) CreateOAuthAttempt(ctx context.Context, attempt OAuthAttempt, st
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO oauth_attempts(attempt_id,connection_id,account_epoch,provider,mode,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,code_challenge,state_hash,status,expires_at,consumed_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)`, attempt.AttemptID, attempt.ConnectionID, attempt.AccountEpoch, attempt.Provider, attempt.Mode, attempt.ClientID, attempt.AuthEndpoint, attempt.TokenEndpoint, attempt.IdentityEndpoint, attempt.RedirectURI, string(scopes), attempt.CodeChallenge, stateHash, attempt.Status, attempt.ExpiresAt, attempt.CreatedAt); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO oauth_attempts(attempt_id,connection_id,account_epoch,provider,mode,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,code_challenge,issuer,resource,issuer_parameter_required,state_hash,status,expires_at,consumed_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)`, attempt.AttemptID, attempt.ConnectionID, attempt.AccountEpoch, attempt.Provider, attempt.Mode, attempt.ClientID, attempt.AuthEndpoint, attempt.TokenEndpoint, attempt.IdentityEndpoint, attempt.RedirectURI, string(scopes), attempt.CodeChallenge, attempt.Issuer, attempt.Resource, attempt.IssuerParameterRequired, stateHash, attempt.Status, attempt.ExpiresAt, attempt.CreatedAt); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -61,7 +61,8 @@ usage:
   sum connections inspect CONNECTION [--json]
   sum connections add --provider PROVIDER --account-id ID --account-label LABEL [flags] [--json]
   sum connections register ...                                  (alias of add)
-  sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags] [--json]
+  sum connections oauth start CONNECTION --redirect-uri URL [--register-client] [--mode MODE] [--json]   (hosted MCP: notion)
+  sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags] [--json]   (google, github)
   sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE) [--json]
   sum connections oauth refresh CONNECTION [--json]
   sum connections reconnect CONNECTION [flags] [--json]
@@ -88,15 +89,20 @@ add/replace/reconnect flags:
   --event-capability CAP    event capability catalog entry (repeatable, comma-separated)
 
 oauth start flags:
+  --redirect-uri URL        loopback redirect URI, e.g. http://127.0.0.1:PORT/callback (required)
+  --mode MODE               loopback (default) or relay
+  --relay-secret-stdin      read the relay secret privately from stdin (relay mode)
+ hosted MCP connections (notion) discover the server's OAuth authorization
+ server from the MCP endpoint, register a public OAuth client there once, and
+ reuse it; they take no client id, secret, endpoints, or scopes:
+  --register-client         explicitly replace the registered client with a new registration
+ operator-configured OAuth (google, github):
   --client-id ID            OAuth client id (required)
   --auth-endpoint URL       provider authorization endpoint (required)
   --token-endpoint URL      provider token endpoint (required)
   --identity-endpoint URL   provider identity verification endpoint
-  --redirect-uri URL        loopback redirect URI, e.g. http://127.0.0.1:PORT/callback (required)
   --scope SCOPE             OAuth scope (repeatable, comma-separated)
-  --mode MODE               loopback (default) or relay
   --client-secret-stdin     read the client secret privately from stdin
-  --relay-secret-stdin      read the relay secret privately from stdin (relay mode)
 
 grant add scope flags (fail-closed on scopes the provider does not support):
   notion:  --workspace-id ID --page-id ID --parent-id ID (or --database-id ID)
@@ -476,6 +482,10 @@ func connectionsAdd(ctx context.Context, client cliConn, args []string) error {
 		return printRedactedJSON(response.Connection)
 	}
 	fmt.Fprintf(cliStdout, "connection registered: %s (%s)\n", response.Connection.ConnectionID, response.Connection.Provider)
+	if store.HostedMCPProvider(response.Connection.Provider) {
+		fmt.Fprintf(cliStdout, "next: sum connections oauth start %s --redirect-uri http://127.0.0.1:PORT/callback\n", response.Connection.ConnectionID)
+		return nil
+	}
 	fmt.Fprintf(cliStdout, "next: sum connections oauth start %s --client-id CLIENT_ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL\n", response.Connection.ConnectionID)
 	return nil
 }
@@ -495,7 +505,8 @@ func inspectConnection(ctx context.Context, client cliConn, connectionID string)
 
 func connectionsOAuthUsage() string {
 	return `usage:
-  sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags]
+  sum connections oauth start CONNECTION --redirect-uri URL [--register-client] [--mode MODE]   (hosted MCP: notion)
+  sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags]   (google, github)
   sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE)
   sum connections oauth refresh CONNECTION`
 }
@@ -533,16 +544,17 @@ func connectionsOAuthStart(ctx context.Context, client cliConn, args []string) e
 	set.Var(&scopes, "scope", "OAuth scope (repeatable, comma-separated)")
 	clientSecretStdin := set.Bool("client-secret-stdin", false, "read the client secret privately from stdin")
 	relaySecretStdin := set.Bool("relay-secret-stdin", false, "read the relay secret privately from stdin")
+	registerClient := set.Bool("register-client", false, "hosted MCP: explicitly replace the registered OAuth client with a new registration")
 	positional, err := parseInterspersed(set, args)
 	if err != nil {
 		return flagHelpError(err)
 	}
 	if len(positional) != 1 {
-		return errors.New("usage: sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags]")
+		return errors.New("usage: sum connections oauth start CONNECTION --redirect-uri URL [flags]")
 	}
 	connectionID := positional[0]
-	if *clientID == "" || *authEndpoint == "" || *tokenEndpoint == "" || *redirectURI == "" {
-		return errors.New("oauth start requires --client-id, --auth-endpoint, --token-endpoint, and --redirect-uri")
+	if *redirectURI == "" {
+		return errors.New("oauth start requires --redirect-uri")
 	}
 	if *mode != "loopback" && *mode != "relay" {
 		return errors.New("--mode must be loopback or relay")
@@ -550,6 +562,19 @@ func connectionsOAuthStart(ctx context.Context, client cliConn, args []string) e
 	connection, err := inspectConnection(ctx, client, connectionID)
 	if err != nil {
 		return err
+	}
+	hostedMCP := store.HostedMCPProvider(connection.Provider)
+	if hostedMCP {
+		if *clientID != "" || *authEndpoint != "" || *tokenEndpoint != "" || *identityEndpoint != "" || len(scopes) != 0 || *clientSecretStdin {
+			return errors.New("hosted MCP connections discover their authorization server and register their own OAuth client; omit --client-id, --auth-endpoint, --token-endpoint, --identity-endpoint, --scope, and --client-secret-stdin")
+		}
+	} else {
+		if *registerClient {
+			return errors.New("--register-client applies only to hosted MCP connections")
+		}
+		if *clientID == "" || *authEndpoint == "" || *tokenEndpoint == "" {
+			return errors.New("oauth start requires --client-id, --auth-endpoint, --token-endpoint, and --redirect-uri")
+		}
 	}
 	var clientSecret, relaySecret string
 	secrets := newSecretLineReader(cliStdin)
@@ -570,12 +595,22 @@ func connectionsOAuthStart(ctx context.Context, client cliConn, args []string) e
 	config := store.OAuthConfig{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, ClientID: *clientID, AuthEndpoint: *authEndpoint, TokenEndpoint: *tokenEndpoint, IdentityEndpoint: *identityEndpoint, RedirectURI: *redirectURI, Scopes: append([]string{}, scopes...), Mode: *mode}
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	response, err := client.call(callCtx, protocol.Request{Command: "start-connection-auth", OAuthConfig: &config, ClientSecret: clientSecret, RelaySecret: relaySecret})
+	response, err := client.call(callCtx, protocol.Request{Command: "start-connection-auth", OAuthConfig: &config, ClientSecret: clientSecret, RelaySecret: relaySecret, RegisterOAuthClient: *registerClient})
 	if err != nil {
 		return err
 	}
 	if *jsonOut {
-		return printRedactedJSON(map[string]any{"attempt_id": response.AuthAttemptID, "authorization_url": response.AuthorizationURL, "expires_at": response.AuthExpiresAt})
+		output := map[string]any{"attempt_id": response.AuthAttemptID, "authorization_url": response.AuthorizationURL, "expires_at": response.AuthExpiresAt}
+		if response.OAuthClientRegistration != "" {
+			output["client_registration"] = response.OAuthClientRegistration
+		}
+		return printRedactedJSON(output)
+	}
+	switch response.OAuthClientRegistration {
+	case "registered":
+		fmt.Fprintln(cliStdout, "oauth client: registered a new public client at the provider's authorization server")
+	case "reused":
+		fmt.Fprintln(cliStdout, "oauth client: reused the client registered for this connection")
 	}
 	fmt.Fprintf(cliStdout, "authorization attempt: %s (expires at %d)\n", response.AuthAttemptID, response.AuthExpiresAt)
 	fmt.Fprintf(cliStdout, "open this URL in your browser:\n%s\n", redact.String(response.AuthorizationURL))
@@ -605,6 +640,7 @@ func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string
 	}
 	codeValue := *code
 	stateValue := *state
+	issuerValue := ""
 	if *redirectURL != "" || *redirectURLStdin {
 		urlText := *redirectURL
 		if *redirectURLStdin {
@@ -614,7 +650,7 @@ func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string
 				return err
 			}
 		}
-		codeValue, stateValue, err = parseOAuthRedirect(urlText)
+		codeValue, stateValue, issuerValue, err = parseOAuthRedirect(urlText)
 		if err != nil {
 			return err
 		}
@@ -630,7 +666,7 @@ func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	response, err := client.call(callCtx, protocol.Request{Command: "complete-connection-auth", ConnectionID: connectionID, OAuthAttemptID: *attemptID, OAuthCode: codeValue, OAuthState: stateValue})
+	response, err := client.call(callCtx, protocol.Request{Command: "complete-connection-auth", ConnectionID: connectionID, OAuthAttemptID: *attemptID, OAuthCode: codeValue, OAuthState: stateValue, OAuthIssuer: issuerValue})
 	if err != nil {
 		return err
 	}
@@ -641,22 +677,32 @@ func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string
 	return nil
 }
 
-func parseOAuthRedirect(text string) (string, string, error) {
+// parseOAuthRedirect returns the code, state, and optional iss parameter
+// (RFC 9207) of the redirect URL the operator copied from the browser.
+func parseOAuthRedirect(text string) (string, string, string, error) {
 	text = strings.TrimSpace(text)
 	parsed, err := url.Parse(text)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", "", errors.New("redirect URL is not a valid absolute URL")
+		return "", "", "", errors.New("redirect URL is not a valid absolute URL")
 	}
 	query := parsed.Query()
 	if failure := query.Get("error"); failure != "" {
-		return "", "", fmt.Errorf("provider returned an authorization error: %s", redact.String(failure))
+		return "", "", "", fmt.Errorf("provider returned an authorization error: %s", redact.String(failure))
 	}
 	codes := query["code"]
 	states := query["state"]
 	if len(codes) != 1 || len(states) != 1 || codes[0] == "" || states[0] == "" {
-		return "", "", errors.New("redirect URL does not carry exactly one code and one state")
+		return "", "", "", errors.New("redirect URL does not carry exactly one code and one state")
 	}
-	return codes[0], states[0], nil
+	issuers := query["iss"]
+	if len(issuers) > 1 || (len(issuers) == 1 && issuers[0] == "") {
+		return "", "", "", errors.New("redirect URL carries a malformed iss parameter")
+	}
+	issuer := ""
+	if len(issuers) == 1 {
+		issuer = issuers[0]
+	}
+	return codes[0], states[0], issuer, nil
 }
 
 func connectionsOAuthRefresh(ctx context.Context, client cliConn, args []string) error {

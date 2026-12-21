@@ -110,6 +110,15 @@ func validProvider(provider string) bool {
 	return ok
 }
 
+// HostedMCPProvider reports whether a provider's connection is a hosted MCP
+// server that authorizes clients through the MCP authorization flow: OAuth
+// discovered from the server itself, a dynamically registered public client,
+// and resource-bound tokens. Such connections never take operator-supplied
+// OAuth endpoints or client credentials.
+func HostedMCPProvider(provider string) bool {
+	return provider == "notion"
+}
+
 func ValidActions(provider string) []string {
 	return append([]string{}, providerActions[provider]...)
 }
