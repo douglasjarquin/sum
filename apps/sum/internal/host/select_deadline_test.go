@@ -113,6 +113,7 @@ func (r *lateDecisionRoutes) Invoke(ctx context.Context, checkout, target string
 // client is told the selection timed out, so the task must not later show a
 // completed selection.
 func TestLateLiveDecisionIsNeverSavedAfterTheSelectDeadline(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	h.SetRemainder(filepath.Join(t.TempDir(), "remainder"))
@@ -133,6 +134,7 @@ func TestLateLiveDecisionIsNeverSavedAfterTheSelectDeadline(t *testing.T) {
 // the deadline every protocol client gives the request; it is derived from
 // that client deadline rather than raising it.
 func TestSelectDeadlineFitsInsideTheClientRequestDeadline(t *testing.T) {
+	t.Parallel()
 	h := &Host{}
 	timing := h.selectTiming()
 	if timing.deadline <= 0 || timing.deadline >= protocol.LongRequestTimeout || timing.reserve <= 0 || timing.reserve >= timing.deadline {
@@ -175,6 +177,8 @@ func (r *promptDecisionRoutes) Invoke(ctx context.Context, checkout, target stri
 // be reported as unsaved: the client learns that the outcome was saved, and
 // the task shows the same outcome. The hook stands in for slow storage or
 // scheduling that exhausts the deadline between the save and its readback.
+// It stays serial: the save itself must land inside a 500ms deadline, and
+// parallel tests' contention under the race detector can push it past that.
 func TestCommittedSelectionIsNeverReportedUnsavedWhenTheDeadlinePassesBeforeReadback(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
