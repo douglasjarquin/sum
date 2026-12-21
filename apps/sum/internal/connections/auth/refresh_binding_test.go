@@ -201,3 +201,58 @@ func TestAbandonedOperatorStartKeepsTheLiveClientAndSecret(t *testing.T) {
 		t.Fatalf("the abandoned start's token endpoint received %d requests", elsewhere.Load())
 	}
 }
+
+// Review R9, inverted: pausing a connection while its refresh is in flight
+// keeps the rotated refresh token, so after resume the grant still refreshes
+// instead of replaying a spent token that the server answers by revoking it.
+func TestPauseDuringRefreshKeepsTheRotatedRefreshToken(t *testing.T) {
+	fixture := newHostedFixture(t, nil, nil)
+	fixture.connect(t)
+	base := fixture.manager.client.Transport
+	fixture.manager.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/token" {
+			unlock := fixture.store.LockConnection(fixture.connection.ConnectionID)
+			_, _ = fixture.store.PauseConnection(t.Context(), fixture.connection.ConnectionID, fixture.clock.Now().UnixMilli())
+			unlock()
+		}
+		return base.RoundTrip(request)
+	})
+	fixture.clock.Add(2 * time.Hour)
+	if state, err := fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID); err != nil || state != StateReady {
+		t.Fatalf("refresh during pause: %s %v", state, err)
+	}
+	fixture.manager.client.Transport = base
+	if connection := fixture.inspectConnection(t); connection.Status != store.ConnectionPaused {
+		t.Fatalf("a refresh during pause reactivated the connection: %+v", connection)
+	}
+	rotated := fixture.credential(t)
+	refreshes := fixture.fakeRequests("/token")
+	if rotated.RefreshToken == refreshes[len(refreshes)-1].Form.Get("refresh_token") {
+		t.Fatal("the rotated refresh token was not stored")
+	}
+	unlock := fixture.store.LockConnection(fixture.connection.ConnectionID)
+	_, err := fixture.store.ResumeConnection(t.Context(), fixture.connection.ConnectionID, fixture.clock.Now().UnixMilli())
+	unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.Add(2 * time.Hour)
+	if state, err := fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID); err != nil || state != StateReady {
+		t.Fatalf("refresh after resume: %s %v", state, err)
+	}
+	if fixture.fake.GrantRevoked() {
+		t.Fatal("the grant was revoked after resume")
+	}
+	if connection := fixture.inspectConnection(t); connection.Status != store.ConnectionActive {
+		t.Fatalf("connection after resume and refresh: %+v", connection)
+	}
+}
+
+func (f hostedFixture) inspectConnection(t *testing.T) store.Connection {
+	t.Helper()
+	connection, err := f.store.InspectConnection(t.Context(), f.connection.ConnectionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return connection
+}

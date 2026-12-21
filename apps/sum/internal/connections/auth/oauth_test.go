@@ -539,7 +539,10 @@ func TestPauseDuringCompleteAuthPreservesExistingEpochCredential(t *testing.T) {
 	}
 }
 
-func TestPauseDuringRefreshPreservesLiveEpochCredential(t *testing.T) {
+// A connection paused while its refresh is in flight keeps the refreshed
+// credential: the provider already spent the previous refresh token, so
+// dropping the response would strand the grant. Activation waits for resume.
+func TestPauseDuringRefreshStoresTheRefreshedCredential(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
 	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
@@ -556,7 +559,7 @@ func TestPauseDuringRefreshPreservesLiveEpochCredential(t *testing.T) {
 		}
 	})
 	refreshState, err := fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
-	if err == nil || refreshState != StateUnavailable || !strings.Contains(err.Error(), "paused") {
+	if err != nil || refreshState != StateReady {
 		t.Fatalf("paused refresh state=%s err=%v", refreshState, err)
 	}
 	connection, inspectErr := fixture.store.InspectConnection(t.Context(), fixture.connection.ConnectionID)
@@ -564,8 +567,8 @@ func TestPauseDuringRefreshPreservesLiveEpochCredential(t *testing.T) {
 		t.Fatalf("paused refresh changed connection lifecycle: %+v %v", connection, inspectErr)
 	}
 	record, getErr := fixture.custody.Get(t.Context(), key)
-	if getErr != nil || record.Credential.AccessToken != prior.AccessToken || record.Credential.RefreshToken != prior.RefreshToken {
-		t.Fatalf("paused refresh destroyed the live epoch credential: %+v %v", record, getErr)
+	if getErr != nil || record.Credential.AccessToken != "access-token-two" || record.Credential.RefreshToken != prior.RefreshToken {
+		t.Fatalf("paused refresh did not store the refreshed credential: %+v %v", record, getErr)
 	}
 	if _, err = fixture.store.ResumeConnection(t.Context(), fixture.connection.ConnectionID, 3000); err != nil {
 		t.Fatalf("resume after paused refresh: %v", err)
@@ -573,11 +576,7 @@ func TestPauseDuringRefreshPreservesLiveEpochCredential(t *testing.T) {
 	fixture.tokenHook.Store(func() {})
 	refreshState, err = fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
 	if err != nil || refreshState != StateReady {
-		t.Fatalf("resumed connection could not refresh with the preserved credential: %s %v", refreshState, err)
-	}
-	record, getErr = fixture.custody.Get(t.Context(), key)
-	if getErr != nil || record.Credential.AccessToken != "access-token-two" || record.Credential.RefreshToken != prior.RefreshToken {
-		t.Fatalf("resumed refresh credential: %+v %v", record, getErr)
+		t.Fatalf("resumed connection with the refreshed credential: %s %v", refreshState, err)
 	}
 }
 

@@ -895,36 +895,39 @@ var errAuthorizationReplaced = errors.New("a new authorization completed while t
 
 // storeRefreshedCredential stores a refreshed credential, issued under the
 // config the refresh read, and reactivates the connection. The write is
-// refused if a completed authorization replaced that config meanwhile. It
-// reports whether the connection was activated.
-func (m *Manager) storeRefreshedCredential(ctx context.Context, refreshedUnder store.OAuthConfig, credential Credential) (bool, error) {
+// refused if a completed authorization replaced that config meanwhile. A
+// rotated refresh token is stored whenever the epoch still matches, even if
+// the connection was paused, locked, or made unavailable mid-refresh, because
+// the previous refresh token is already spent; activation then waits for the
+// connection to come back.
+func (m *Manager) storeRefreshedCredential(ctx context.Context, refreshedUnder store.OAuthConfig, credential Credential) error {
 	connectionID, accountEpoch := refreshedUnder.ConnectionID, refreshedUnder.AccountEpoch
 	credentialKey := CredentialKey(connectionID, accountEpoch)
 	unlock := m.store.LockConnection(connectionID)
 	defer unlock()
 	connection, err := m.store.InspectConnection(ctx, connectionID)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if connection.AccountEpoch != accountEpoch {
-		return false, fmt.Errorf("%w before oauth credential activation", errConnectionIdentityChanged)
+		return fmt.Errorf("%w before oauth credential activation", errConnectionIdentityChanged)
 	}
 	if connection.Status == store.ConnectionRemoved {
-		return false, errors.New("connection was removed before oauth credential activation")
+		return errors.New("connection was removed before oauth credential activation")
 	}
 	current, err := m.store.LoadOAuthConfig(ctx, connectionID)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if current.AccountEpoch != refreshedUnder.AccountEpoch || current.ClientID != refreshedUnder.ClientID || current.TokenEndpoint != refreshedUnder.TokenEndpoint || current.Issuer != refreshedUnder.Issuer || current.Resource != refreshedUnder.Resource || current.UpdatedAt != refreshedUnder.UpdatedAt {
-		return false, errAuthorizationReplaced
-	}
-	if !activatableConnectionStatus(connection.Status) {
-		return false, fmt.Errorf("connection cannot activate oauth credentials while status is %s", connection.Status)
+		return errAuthorizationReplaced
 	}
 	snapshot := snapshotCredential(ctx, m.custody, credentialKey)
 	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
-		return false, errors.New("oauth credential custody write failed")
+		return errors.New("oauth credential custody write failed")
+	}
+	if !activatableConnectionStatus(connection.Status) {
+		return nil
 	}
 	if err = m.store.ActivateConnectionForEpoch(ctx, connectionID, accountEpoch, "oauth credential renewed", m.now().UnixMilli()); err != nil {
 		activationErr := err
@@ -932,11 +935,11 @@ func (m *Manager) storeRefreshedCredential(ctx context.Context, refreshedUnder s
 		cleanupErr := m.settleFailedActivation(cleanupCtx, connectionID, accountEpoch, credentialKey, snapshot)
 		cleanupCancel()
 		if cleanupErr != nil {
-			return false, errors.Join(activationErr, errors.New("oauth credential custody settlement failed"))
+			return errors.Join(activationErr, errors.New("oauth credential custody settlement failed"))
 		}
-		return false, activationErr
+		return activationErr
 	}
-	return true, nil
+	return nil
 }
 
 // CompleteAuth exchanges an authorization response for a credential. For a
@@ -1332,7 +1335,7 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 			return StateUnavailable, err
 		}
 	}
-	if _, err = m.storeRefreshedCredential(ctx, config, credential); err != nil {
+	if err = m.storeRefreshedCredential(ctx, config, credential); err != nil {
 		if errors.Is(err, errConnectionIdentityChanged) {
 			return StateReauthRequired, err
 		}
