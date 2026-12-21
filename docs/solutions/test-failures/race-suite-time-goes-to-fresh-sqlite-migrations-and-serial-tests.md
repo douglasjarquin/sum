@@ -9,6 +9,7 @@ symptoms:
   - "go test -race ./internal/host/... took about 430 seconds against Go's 600 second package timeout"
   - "A loaded machine hit the 600 second timeout and the rerun passed"
   - "Hundreds of host tests each took about a second while asserting almost nothing time-dependent"
+  - "Parallel package runs under heavy load failed with SQLITE_BUSY in fixture writes and a missed two-second wait"
 root_cause: test_isolation
 resolution_type: test_fix
 severity: medium
@@ -27,6 +28,7 @@ On a loaded machine the package timed out and then passed on a rerun, which made
 - `go test -json -race -count=1 ./internal/host/...` showed one 113 second test and a long tail of tests that each took 0.8 to 1 second, whatever they checked.
 - Table-driven tests scaled with their row count, at about 0.9 seconds per subtest.
 - No host test called `t.Parallel`, so 290 tests ran one at a time on a 14-core machine.
+- After the speedup, whole-package runs under heavy artificial load failed in tests no change had touched: fixture writes returned `database is locked (5) (SQLITE_BUSY)`, and a routine restart test missed its two-second wait.
 
 ## What Didn't Work
 
@@ -117,6 +119,28 @@ It must stay below the read's 5 second bound so that it is the deadline the read
 On the same 14-core machine at a load average of about 4 to 5, with the optional Rust helpers built so the real resolver and judge tests also run, the package went from 493 seconds to 81 seconds.
 Five iterations with `-count=5` now finish in about 400 seconds, inside the default 600 second timeout.
 
+### Heavy load exposed fixed windows and unconfigured fixture connections
+
+Twelve busy loops on the same 14 CPUs, at one-minute load averages of 32 to 58, failed 5 of 8 whole-package runs.
+A routine restart test failed in 4 of them, and a fixture write failed with `SQLITE_BUSY` in 2.
+None of those tests had changed.
+The same 22 affected tests passed every one of 15 loaded iterations on the base, where they run one at a time, and on the candidate when only they were selected.
+So the defects were already latent, and only the full parallel phase, with dozens of disposable hosts competing for starved CPUs, stretched the timing far enough to expose them.
+
+A served host keeps writing on its own.
+Its routine scheduler ticks at least once a second, and every tick opens a write transaction for `RevalidateProviderQuestions`, whose `UPDATE` takes SQLite's write lock even when no row matches.
+`store.Open` gives the host's connection a 5 second busy timeout, but the fixtures opened `state.sqlite` with a bare `sql.Open`, whose busy timeout is zero.
+Such a handle fails as soon as one of its writes meets a tick's transaction, and starved CPUs hold those transactions open long enough for the two to meet.
+Fixtures that change a served runtime's rows now open it through `openRuntimeDatabaseForTest`, which applies the store's busy timeout and foreign keys, so they wait for the lock exactly as the host's own connection does.
+No database path, seed copy, or WAL file is shared between tests; each test creates its own runtime directory, and the seed is copied in as bytes.
+
+The restart test settled a provider question and then polled the run's state for two seconds.
+The resume takes the settlement's notification, a scheduler tick, a worker start, and a provider round trip, and under load that chain took longer than the window.
+The test now waits for the one event only the resumed worker can produce: the fake provider accepting the approval-gated write.
+That write happens while the worker waits for the provider's reply, so the routine service's existing `Wait` then returns only after that worker has recorded the run's outcome, and the test asserts the same final state as before.
+Nothing bounds this wait, because the host promises the resume but not how soon it happens.
+A run that never resumes holds the test until go test's deadline, which names it as the test still running; the old window reported that failure sooner, but it also failed correct runs.
+
 ## Why This Works
 
 Migration is deterministic for an empty database, so copying its migrated bytes produces the same schema as migrating again, and only the file's creation path differs.
@@ -138,6 +162,9 @@ Parallel tests overlap independent fixture work, while Go's ordering keeps every
 - Before cutting a scale test, list what its late iterations reach that its early ones do not, such as larger IDs, fuller directories, and cleanup at scale.
 - Remember that `-count=N` runs N full iterations inside one binary under one default timeout, so a single 100 second test caps how many iterations can fit.
 - Never fix a slow suite by raising `-timeout`, adding retries, or skipping tests in the default run.
+- Open a served runtime's database in a fixture only with the store's pragmas; a bare `sql.Open` has no busy timeout and fails against the host's own background writer.
+- Wait for the event the code under test produces, such as a fake provider's accepted call followed by the service's existing `Wait`, instead of polling state inside a fixed window.
+- Verify a parallel suite under heavy artificial load as well as on an idle machine; a failure that appears only with the whole package running points at a fixed window or a shared lock rather than at the test's own logic.
 
 ## Related Issues
 
