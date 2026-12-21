@@ -63,18 +63,7 @@ func newOAuthFixture(t *testing.T, mode string) oauthFixture {
 
 func newOAuthFixtureProvider(t *testing.T, provider string) oauthFixture {
 	t.Helper()
-	root := t.TempDir()
-	st, err := store.Open(filepath.Join(root, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	clock := &mutableClock{now: time.UnixMilli(1_700_000_000_000)}
-	custody, err := OpenFileCustodyAt(filepath.Join(root, "custody"), clock.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return newOAuthFixtureIn(t, hostedState{root: root, store: st, custody: custody, clock: clock}, provider)
+	return newOAuthFixtureIn(t, newHostedState(t), provider)
 }
 
 // newOAuthFixtureIn gives an operator-configured OAuth connection its own
