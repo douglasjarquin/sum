@@ -8,7 +8,7 @@ import (
 
 func TestApprovedLaunchPersistsCoreBindingAcrossReopen(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "state.sqlite")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)

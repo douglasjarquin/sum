@@ -12,7 +12,7 @@ import (
 
 func TestApprovedIntentIsDurableBeforeDispatchAndBlocksReplacement(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "state.sqlite")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestApprovedFinishedWriterCanBeReplacedWithoutALiveDuplicate(t *testing.T) 
 
 func TestUnknownListStateDoesNotFinish(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestUnknownListStateDoesNotFinish(t *testing.T) {
 
 func TestConflictingRowsAndRejectedReadbackStayUnclaimed(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestEveryListPhaseStaysDistinct(t *testing.T) {
 	for _, phase := range phases {
 		t.Run(phase.name, func(t *testing.T) {
 			ctx := context.Background()
-			s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+			s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite")))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -370,7 +370,7 @@ func TestEveryListPhaseStaysDistinct(t *testing.T) {
 
 func TestLiveMatchStaysUnclaimedUntilQualified(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +402,7 @@ func TestLiveMatchStaysUnclaimedUntilQualified(t *testing.T) {
 
 func TestRejectedAddressIsNotPromoted(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +495,7 @@ func TestOriginalWorkerNameDistinguishesSeparateStoresAfterReopen(t *testing.T) 
 	intents := make([]WorkIntent, 2)
 	paths := make([]string, 2)
 	for i := range intents {
-		paths[i] = filepath.Join(t.TempDir(), "state.sqlite")
+		paths[i] = seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite"))
 		s, err := Open(paths[i])
 		if err != nil {
 			t.Fatal(err)
@@ -541,7 +541,7 @@ func TestRestartTerminalSettlementNeedsQualifiedOriginalIdentity(t *testing.T) {
 	for _, matching := range []bool{true, false} {
 		t.Run(fmt.Sprintf("matching=%t", matching), func(t *testing.T) {
 			ctx := context.Background()
-			path := filepath.Join(t.TempDir(), "state.sqlite")
+			path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite"))
 			s, err := Open(path)
 			if err != nil {
 				t.Fatal(err)
@@ -590,7 +590,7 @@ func TestRestartTerminalSettlementNeedsQualifiedOriginalIdentity(t *testing.T) {
 
 func TestApprovedRestartKeepsOneWriter(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "state.sqlite")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -916,7 +916,7 @@ func TestHoldingPhaseIsNotAClaimedNonstart(t *testing.T) {
 func openLaunchTask(t *testing.T) (*Store, WorkTask) {
 	t.Helper()
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite")))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,7 +11,7 @@ import (
 
 func openRoutineStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite")))
 	if err != nil {
 		t.Fatal(err)
 	}

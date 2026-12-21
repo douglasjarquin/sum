@@ -12,7 +12,7 @@ import (
 func TestApprovedToolBoundaryRecordsRefusalWithoutRunningCommand(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	s, err := Open(filepath.Join(root, "state.sqlite"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(root, "state.sqlite")))
 	if err != nil {
 		t.Fatal(err)
 	}

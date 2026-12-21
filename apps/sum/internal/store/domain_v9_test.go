@@ -198,7 +198,7 @@ func TestDomainMigrationFromVersionFourPreservesMemoryResultsAndViews(t *testing
 }
 
 func TestApprovedScopedMemoryEditConflictsAndServedRevisions(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -256,7 +256,7 @@ func TestApprovedScopedMemoryEditConflictsAndServedRevisions(t *testing.T) {
 }
 
 func TestApprovedProjectScopedMemoryAuthorizationAndFiltering(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -309,7 +309,7 @@ func TestApprovedProjectScopedMemoryAuthorizationAndFiltering(t *testing.T) {
 }
 
 func TestApprovedSkillServedRevisionsAdvanceOnlyForSubsequentAttempts(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -364,7 +364,7 @@ func TestApprovedSkillServedRevisionsAdvanceOnlyForSubsequentAttempts(t *testing
 }
 
 func TestApprovedSpaceScopedSkillAppliesAcrossProjectsWithoutEditBroadening(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -418,7 +418,7 @@ func TestApprovedSpaceScopedSkillAppliesAcrossProjectsWithoutEditBroadening(t *t
 }
 
 func TestApprovedProviderQuestionViewCannotEscapeSavedSpace(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -469,7 +469,7 @@ func TestApprovedProviderQuestionViewCannotEscapeSavedSpace(t *testing.T) {
 }
 
 func TestApprovedDeclarativeViewValidationEvaluationAndIdempotency(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -554,7 +554,7 @@ func TestApprovedDeclarativeViewValidationEvaluationAndIdempotency(t *testing.T)
 }
 
 func TestApprovedRichResultLinksAndValidation(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
