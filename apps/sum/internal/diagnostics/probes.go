@@ -387,9 +387,16 @@ func checkConnections(runtimeDir string, info store.Info, inspectErr error) Chec
 
 func checkRemainder(ctx context.Context, options Options) Check {
 	details := map[string]any{"linux_packaged_release_boundary": "the Linux packaged-release qualification remains a separate upstream remainder issue #78 lane; this probe never infers zero or unlimited quota"}
-	path, err := exec.LookPath("remainder")
-	if err != nil {
-		return Check{Name: "remainder", Status: StatusUnavailable, Summary: "remainder executable is not on PATH", Action: "install remainder or correct PATH; quota state remains unknown rather than zero or unlimited", Details: details}
+	path := options.RemainderBin
+	if filepath.IsAbs(path) {
+		details["source"] = "SUM_REMAINDER_BIN"
+	} else {
+		found, err := exec.LookPath("remainder")
+		if err != nil {
+			return Check{Name: "remainder", Status: StatusUnavailable, Summary: "remainder executable is not on PATH", Action: "install remainder or correct PATH; quota state remains unknown rather than zero or unlimited", Details: details}
+		}
+		path = found
+		details["source"] = "PATH"
 	}
 	details["executable"] = path
 	result := options.RunCommand(ctx, path, "--format", "json-v2", "--cache", "only", "--freshness", "any", "--all")
@@ -436,6 +443,27 @@ func checkRemainder(ctx context.Context, options Options) Check {
 		details["probe_error_kind"] = "unknown_outcome"
 		return Check{Name: "remainder", Status: StatusUnknown, Summary: "remainder JSON-v2 envelope has an unknown outcome; quota state remains unknown rather than zero or unlimited", Details: details}
 	}
+}
+
+// checkRemainderSelection reports whether host worker selection, including
+// Thread delegation and routine synthesis admission, collects live usage
+// evidence. It inspects file metadata only and never runs Remainder.
+func checkRemainderSelection(options Options) Check {
+	const name = "remainder_selection"
+	details := map[string]any{"setting": "SUM_REMAINDER_BIN", "providers": []string{"codex", "grok", "devin"}, "collection": "bounded one-shot sum-route --remainder-live for approved launch contexts only", "credential_contents_read": false}
+	path := options.RemainderBin
+	if path == "" {
+		return Check{Name: name, Status: StatusUnknown, Summary: "host selection collects no Remainder usage evidence, so Thread delegation and routine synthesis show usage as unknown", Action: "set SUM_REMAINDER_BIN to the absolute Remainder executable before sum host run or sum host setup", Details: details}
+	}
+	details["executable"] = path
+	if !filepath.IsAbs(path) {
+		return Check{Name: name, Status: StatusIncompatible, Summary: "SUM_REMAINDER_BIN is not an absolute path, so host selection refuses instead of searching PATH", Action: "set SUM_REMAINDER_BIN to the absolute Remainder executable, then restart the host or rerun sum host setup", Details: details}
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return Check{Name: name, Status: StatusUnavailable, Summary: "the configured Remainder executable is missing or not executable, so collected usage evidence stays unknown rather than zero or unlimited", Action: "install Remainder at SUM_REMAINDER_BIN or correct the setting, then restart the host or rerun sum host setup", Details: details}
+	}
+	return Check{Name: name, Status: StatusOK, Summary: "host selection collects bounded live Remainder evidence for approved launch contexts; a meter failure stays unknown evidence", Details: details}
 }
 
 func RedactString(value string) string {

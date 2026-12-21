@@ -45,6 +45,7 @@ exit 1
 	t.Setenv("SUM_JUDGE_HOOKS", "review,routine")
 	t.Setenv("SUM_JUDGMENT_GRANTS", filepath.Join(root, "grants", "$HOME", "100%sure.json"))
 	t.Setenv("SUM_ACCOUNT_EVIDENCE", "work-account")
+	t.Setenv("SUM_REMAINDER_BIN", "/opt/remainder/bin/remainder")
 	t.Setenv("USER", "sumtest")
 
 	if err := Setup(); err != nil {
@@ -75,6 +76,7 @@ exit 1
 		`Environment="SUM_STATE_DIR=` + filepath.Join(root, "state") + `"`,
 		`Environment="SUM_ACCOUNT_EVIDENCE=work-account"`,
 		`Environment="SUM_ROUTE_PYTHON=/opt/python/3.13.5/bin/python3.13"`,
+		`Environment="SUM_REMAINDER_BIN=/opt/remainder/bin/remainder"`,
 		`Environment="SUM_JUDGMENT_GRANTS=` + filepath.Join(root, "grants", "$HOME", "100%%sure.json") + `"`,
 	} {
 		if !strings.Contains(text, want) {

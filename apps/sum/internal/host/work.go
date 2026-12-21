@@ -105,6 +105,12 @@ func (h *Host) SetJudgmentGrants(path string) {
 	h.judgmentGrants = path
 }
 
+// SetRemainder configures the Remainder executable that host selection asks
+// sum-route to run for bounded live usage evidence. Empty disables collection.
+func (h *Host) SetRemainder(executable string) {
+	h.remainderBin = strings.TrimSpace(executable)
+}
+
 func splitHooks(value string) []string {
 	if value == "" {
 		return nil
@@ -411,6 +417,12 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 		response.Error = err.Error()
 		if errors.Is(err, store.ErrStaleTaskRevision) {
 			response.ErrorKind = "stale_task_revision"
+		}
+		if errors.Is(err, errSelectionTimedOut) {
+			response.ErrorKind = "selection_timed_out"
+		}
+		if errors.Is(err, errSelectionUnread) {
+			response.ErrorKind = "selection_readback_failed"
 		}
 		return response
 	}

@@ -208,6 +208,10 @@ func TestApprovedWorkerCommandsOutlastStartup(t *testing.T) {
 	if requestTimeout("send-worker") <= 5*time.Second || requestTimeout("launch-worker") <= 5*time.Second {
 		t.Fatal("worker commands still use the short request timeout")
 	}
+	// The host fits a select, including persistence, inside this deadline.
+	if requestTimeout("select-worker") != protocol.LongRequestTimeout {
+		t.Fatalf("select-worker waits %v, not the shared %v the host select deadline is derived from", requestTimeout("select-worker"), protocol.LongRequestTimeout)
+	}
 }
 
 func TestApprovedTaskCommandsKeepSurroundingSpaceOutOfThePayload(t *testing.T) {

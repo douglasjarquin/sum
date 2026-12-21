@@ -260,6 +260,7 @@ When those prerequisites are intentionally configured, `sum tui --space work` ex
 
 Do not invent those paths or the harness name.
 Use the approved policy, template, checkout, coordination directory, and account evidence for the local installation.
+Selection records usage evidence only when the host collects it live through a configured Remainder executable or an operator supplies captured evidence with `/task-select ... remainder FILE`; see [Usage evidence for automatic selection](#usage-evidence-for-automatic-selection).
 A worker or operator can submit immutable evidence with the standalone CLI once the real task and worker-intent IDs are known:
 
 ```sh
@@ -314,7 +315,7 @@ An empty hook list authorizes no hooks.
 A foreground start reads the file from the process environment.
 `sum host setup` copies that path into the service definition; the service does not inherit a later shell change, and a dollar sign in the path stays a dollar sign.
 A supervised service does not inherit a shell.
-`sum host setup` copies `SUM_HELPER_CHECKOUT`, `SUM_JUDGE_PIN`, `SUM_JUDGE_HOOKS`, `SUM_JUDGMENT_GRANTS`, and `SUM_ACCOUNT_EVIDENCE` from the environment that runs setup into a new service definition.
+`sum host setup` copies `SUM_HELPER_CHECKOUT`, `SUM_JUDGE_PIN`, `SUM_JUDGE_HOOKS`, `SUM_JUDGMENT_GRANTS`, `SUM_ACCOUNT_EVIDENCE`, and `SUM_REMAINDER_BIN` from the environment that runs setup into a new service definition.
 `SUM_ACCOUNT_EVIDENCE` is a comma-separated list of account names, not a key.
 Worker route selection runs the helper checkout's `tools/route/discover.py`, which requires Python 3.11 or newer.
 A foreground host runs it with `SUM_ROUTE_PYTHON` when that is set to an absolute interpreter path, otherwise with the `python3` found on its `PATH`.
@@ -350,13 +351,40 @@ Run `loginctl enable-linger USER` when the service must start at boot before log
 Without linger, log in again and start the user manager before using `sum host start`.
 `sum host status` reads the unit's load and active states plus `loginctl show-user USER -p Linger --value` instead of guessing those prerequisites.
 
+### Usage evidence for automatic selection
+
+Worker selection consumes usage (Remainder) evidence only through the qualified `sum-route` helper, and the host collects it only when the operator opts in.
+Set `SUM_REMAINDER_BIN` to the absolute path of an installed Remainder executable that supports the JSON-v2 contract before `sum host run` or `sum host setup`.
+With it set, every host selection asks the helper for bounded one-shot live collection: the TUI `/task-select` command (the protocol's `select-worker` request; the `sum` CLI has no select subcommand), Thread `delegate_task` delegation, routine synthesis admission, and the fixed-helper pre-launch recheck.
+The helper collects only for approved launch contexts whose harness is a candidate for that selection (Codex, Grok, or Devin), as described in [template routing](../../docs/routing.md#allowance-evidence-and-capacity-facts).
+Contexts are collected one after another, and each Remainder child has a ten-second deadline.
+A host selection has one 40-second deadline covering its preparation, the helper, and saving the outcome; it is derived from the 45 seconds that a protocol client such as the TUI waits for the answer.
+The helper gets what remains of that deadline after 3 seconds are kept back to save the outcome, so a live selection gives it at most 37 seconds instead of the usual five.
+The routing contract allows a helper deadline shorter than the sum of the per-context deadlines, and when it is reached the whole selection ends as `timed-out` with no worker chosen, not as missing evidence for some contexts.
+That budget fits at most three contexts that each reach the ten-second meter deadline; more slow contexts, or a slow preparation, end the selection as `timed-out`, so retry once the meter recovers or unset `SUM_REMAINDER_BIN`.
+The host honors its deadline until it starts committing the outcome: a selection that reaches the deadline before then saves nothing and returns a `selection_timed_out` error.
+A commit that has already started is not cancelled, so a stalled store can still save the outcome after the deadline has passed.
+If the outcome was saved and the deadline then passes, or reading it back fails, the request returns a `selection_readback_failed` error that says the outcome was saved; inspect the task to see it.
+A saved refusal is returned as the refusal itself.
+A client that disconnects or stops waiting does not undo a saved outcome, so after a lost or late reply, inspect the task's saved selection before retrying.
+Remainder may refresh its own cache and query the provider's usage meter under its own contract; selection never invokes a model.
+The host forwards only `PATH`, `HOME`, and `XDG_DATA_HOME` to that helper so Remainder can resolve the default credential context itself; Sum never reads or forwards credential values.
+A template whose launch wrapper binds its own credential context is collected with that bound context instead.
+Account-bound grants still need fresh, verified, same-context live evidence, which only this live collection can supply.
+Without `SUM_REMAINDER_BIN`, selection collects nothing live; with no operator-supplied evidence either, the task and Usage surfaces show `unknown (no remainder evidence)`.
+A relative path refuses selection instead of searching `PATH`.
+A missing, failing, or malformed Remainder, or one that reaches its ten-second deadline, is missing evidence: the usage shows unknown, never zero or unlimited, and the policy's `unknown_quota` rule decides eligibility.
+Operator-captured evidence passed with `/task-select ... remainder FILE` is still accepted and merged with live evidence, but captured files cannot satisfy account-bound grants.
+`sum doctor` reports this setting in its `remainder_selection` row and runs its cache-only JSON-v2 probe against the configured executable.
+Like `SUM_HELPER_CHECKOUT`, doctor reads the setting from its own environment, so run it with the same environment used for `sum host run` or `sum host setup`.
+
 ## Model-free diagnostics
 
 `sum doctor` and `sum diagnostics` are aliases for the same local health report.
 Use `sum doctor --json` for structured output and `sum doctor --export PATH` to write an owner-only `0600` JSON export.
 The probe is strictly model-free: it never invokes Pi, an LLM, a paid provider, Google, Notion, GitHub, TypeSafe, or any external network API.
 It uses only local executable probes, local Unix sockets, owner-only file metadata, and read-only SQLite inspection.
-The report covers host and supervisor state, protocol compatibility, store integrity and schema version, HC, configured executables, the route resolver interpreter, the structured-engine bundle and login state, connection credential custody, provider questions, uncertain actions, recovery runs, continuity gaps, and the Remainder JSON-v2 contract.
+The report covers host and supervisor state, protocol compatibility, store integrity and schema version, HC, configured executables, the route resolver interpreter, the structured-engine bundle and login state, connection credential custody, provider questions, uncertain actions, recovery runs, continuity gaps, the Remainder JSON-v2 contract, and whether host selection collects Remainder usage evidence.
 Statuses are `ok`, `degraded`, `unavailable`, `locked`, `reauth_required`, `unknown`, or `incompatible`, with an actionable summary for operator repair.
 The `route_interpreter` check names the interpreter that route selection runs with and the version it reports, and it is `incompatible` below Python 3.11.
 When a host is reachable, the check qualifies the interpreter that host reports, because a supervised host does not share the doctor shell's environment; otherwise it resolves `SUM_ROUTE_PYTHON` or `python3` from the doctor's own environment and says so.
@@ -482,6 +510,7 @@ A custom choice alone defaults to an allow operation outside view-started replie
 A bare `decline` uses the declared `decline` choice or the sole-allow synthetic refusal; otherwise use `decline CHOICE`.
 Routines keys are Enter inspect, `r` run, `p` pause, and `u` resume.
 Usage has no mutation keys and labels remainder evidence as active, exhausted, or unknown; unknown capacity is never rendered as zero or unlimited.
+Evidence appears there only when the host collects it live or an operator supplied it; see [Usage evidence for automatic selection](#usage-evidence-for-automatic-selection).
 
 A disconnected transport shows an explicit `OFFLINE` banner and never presents a detached mutation as host-committed.
 Eligible mutations are written to the private outbox before the host call, remain unacknowledged after a transport failure or restart, and are retried with the exact same request ID by `Ctrl+R`.

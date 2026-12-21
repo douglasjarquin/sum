@@ -231,7 +231,7 @@ func Run(socket, space string) error {
 func requestTimeout(command string) time.Duration {
 	switch command {
 	case "launch-worker", "send-worker", "observe-worker", "read-worker", "reconcile-worker", "attach-worker", "interrupt-worker", "select-worker", "admit-worker", "invoke-view-action":
-		return 45 * time.Second
+		return protocol.LongRequestTimeout
 	default:
 		return 5 * time.Second
 	}

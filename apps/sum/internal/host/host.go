@@ -66,6 +66,8 @@ type Host struct {
 	judgeHooks               []string
 	judgmentGrants           string
 	accountEvidence          []string
+	remainderBin             string
+	selectBounds             selectTiming
 	launchAuthority          launchAuthorityVerifier
 	inflight                 map[int64]struct{}
 	nowMu                    sync.RWMutex
@@ -81,6 +83,9 @@ type Host struct {
 	attachReadbackTimeout    time.Duration
 	controlTimeout           time.Duration
 	afterLaunchRecordForTest func()
+	// afterSelectionSaveForTest runs after a select's outcome is committed
+	// and before it is read back.
+	afterSelectionSaveForTest func(context.Context)
 }
 
 func Open(dir string) (*Host, error) {
@@ -242,6 +247,7 @@ func openWithClock(dir string, clock func() time.Time) (*Host, error) {
 	host.SetHelper(os.Getenv("SUM_HELPER_CHECKOUT"), os.Getenv("SUM_JUDGE_PIN"), os.Getenv("SUM_JUDGE_HOOKS"))
 	host.SetJudgmentGrants(os.Getenv("SUM_JUDGMENT_GRANTS"))
 	host.SetAccountEvidence(os.Getenv("SUM_ACCOUNT_EVIDENCE"))
+	host.SetRemainder(os.Getenv("SUM_REMAINDER_BIN"))
 	host.launchAuthority = productionLaunchAuthority{host: host}
 	return host, nil
 }

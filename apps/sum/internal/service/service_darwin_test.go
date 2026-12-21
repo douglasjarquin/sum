@@ -55,7 +55,7 @@ func TestGrantFilenameIsNotRewritten(t *testing.T) {
 	if line != "Environment=\"SUM_JUDGMENT_GRANTS="+path+"\"" {
 		t.Fatalf("linux grant filename was rewritten: %s", line)
 	}
-	unit := linuxUnit("/usr/local/bin/sum", "/state", "", "", "", "", "/var/grants/%h/$HOME/judgment-grants.json", "work-account")
+	unit := linuxUnit("/usr/local/bin/sum", "/state", "", "", "", "", "/var/grants/%h/$HOME/judgment-grants.json", "work-account", "")
 	if !strings.Contains(unit, `Environment="SUM_JUDGMENT_GRANTS=/var/grants/%%h/$HOME/judgment-grants.json"`) || strings.Contains(unit, `$$HOME`) {
 		t.Fatalf("linux unit rewrote the grant filename: %s", unit)
 	}
@@ -82,6 +82,7 @@ func TestApprovedDarwinSetupStartAndStatusUseOwnerOnlyLaunchAgent(t *testing.T) 
 	t.Setenv("SUM_STATE_DIR", filepath.Join(root, "state"))
 	t.Setenv("SUM_SERVICE_LABEL", "org.sum.test-setup")
 	t.Setenv("SUM_ACCOUNT_EVIDENCE", "work-account")
+	t.Setenv("SUM_REMAINDER_BIN", "/opt/remainder/bin/remainder")
 	if err := Setup(); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +98,7 @@ func TestApprovedDarwinSetupStartAndStatusUseOwnerOnlyLaunchAgent(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"<key>RunAtLoad</key><true/>", "<key>KeepAlive</key><true/>", "<key>ProcessType</key><string>Background</string>", "SUM_ACCOUNT_EVIDENCE", "work-account", "host.out.log", "host.err.log"} {
+	for _, want := range []string{"<key>RunAtLoad</key><true/>", "<key>KeepAlive</key><true/>", "<key>ProcessType</key><string>Background</string>", "SUM_ACCOUNT_EVIDENCE", "work-account", "<key>SUM_REMAINDER_BIN</key><string>/opt/remainder/bin/remainder</string>", "host.out.log", "host.err.log"} {
 		if !strings.Contains(string(body), want) {
 			t.Fatalf("plist missing %q:\n%s", want, body)
 		}
