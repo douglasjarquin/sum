@@ -87,7 +87,11 @@ func validateOAuthAuthorizationKind(provider, issuer, resource, identityEndpoint
 	return nil
 }
 
-func (s *Store) SaveOAuthConfig(ctx context.Context, config OAuthConfig, now int64) error {
+// saveOAuthConfigTx records the OAuth config a connection's current
+// credential was issued under. Only a completed authorization's activation
+// writes it, inside the same transaction, so an unfinished start never changes
+// what the live credential refreshes against.
+func saveOAuthConfigTx(ctx context.Context, tx *sql.Tx, config OAuthConfig, now int64) error {
 	if err := validateOAuthConfig(config); err != nil {
 		return err
 	}
@@ -95,11 +99,6 @@ func (s *Store) SaveOAuthConfig(ctx context.Context, config OAuthConfig, now int
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	var currentEpoch string
 	err = tx.QueryRowContext(ctx, `SELECT account_epoch FROM connections WHERE connection_id=?`, config.ConnectionID).Scan(&currentEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -111,10 +110,14 @@ func (s *Store) SaveOAuthConfig(ctx context.Context, config OAuthConfig, now int
 	if currentEpoch != config.AccountEpoch {
 		return errors.New("oauth config does not match the current connection epoch")
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO oauth_configs(connection_id,account_epoch,provider,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,mode,has_client_secret,has_relay_secret,issuer,resource,issuer_parameter_required,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(connection_id) DO UPDATE SET account_epoch=excluded.account_epoch,provider=excluded.provider,client_id=excluded.client_id,auth_endpoint=excluded.auth_endpoint,token_endpoint=excluded.token_endpoint,identity_endpoint=excluded.identity_endpoint,redirect_uri=excluded.redirect_uri,scopes_json=excluded.scopes_json,mode=excluded.mode,has_client_secret=excluded.has_client_secret,has_relay_secret=excluded.has_relay_secret,issuer=excluded.issuer,resource=excluded.resource,issuer_parameter_required=excluded.issuer_parameter_required,updated_at=excluded.updated_at`, config.ConnectionID, config.AccountEpoch, config.Provider, config.ClientID, config.AuthEndpoint, config.TokenEndpoint, config.IdentityEndpoint, config.RedirectURI, string(scopes), config.Mode, config.HasClientSecret, config.HasRelaySecret, config.Issuer, config.Resource, config.IssuerParameterRequired, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = tx.ExecContext(ctx, `INSERT INTO oauth_configs(connection_id,account_epoch,provider,client_id,auth_endpoint,token_endpoint,identity_endpoint,redirect_uri,scopes_json,mode,has_client_secret,has_relay_secret,issuer,resource,issuer_parameter_required,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(connection_id) DO UPDATE SET account_epoch=excluded.account_epoch,provider=excluded.provider,client_id=excluded.client_id,auth_endpoint=excluded.auth_endpoint,token_endpoint=excluded.token_endpoint,identity_endpoint=excluded.identity_endpoint,redirect_uri=excluded.redirect_uri,scopes_json=excluded.scopes_json,mode=excluded.mode,has_client_secret=excluded.has_client_secret,has_relay_secret=excluded.has_relay_secret,issuer=excluded.issuer,resource=excluded.resource,issuer_parameter_required=excluded.issuer_parameter_required,updated_at=excluded.updated_at`, config.ConnectionID, config.AccountEpoch, config.Provider, config.ClientID, config.AuthEndpoint, config.TokenEndpoint, config.IdentityEndpoint, config.RedirectURI, string(scopes), config.Mode, config.HasClientSecret, config.HasRelaySecret, config.Issuer, config.Resource, config.IssuerParameterRequired, now)
+	return err
+}
+
+// OAuthConfigFromAttempt is the config a credential obtained by completing the
+// attempt was issued under.
+func OAuthConfigFromAttempt(attempt OAuthAttempt, hasClientSecret bool) OAuthConfig {
+	return OAuthConfig{ConnectionID: attempt.ConnectionID, AccountEpoch: attempt.AccountEpoch, Provider: attempt.Provider, ClientID: attempt.ClientID, AuthEndpoint: attempt.AuthEndpoint, TokenEndpoint: attempt.TokenEndpoint, IdentityEndpoint: attempt.IdentityEndpoint, RedirectURI: attempt.RedirectURI, Scopes: append([]string{}, attempt.Scopes...), Mode: attempt.Mode, HasClientSecret: hasClientSecret, HasRelaySecret: attempt.Mode == "relay", Issuer: attempt.Issuer, Resource: attempt.Resource, IssuerParameterRequired: attempt.IssuerParameterRequired}
 }
 
 func scanOAuthConfig(row interface{ Scan(...any) error }) (OAuthConfig, error) {

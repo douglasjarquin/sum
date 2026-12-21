@@ -213,9 +213,14 @@ func TestHostedMCPAuthorizationDiscoversRegistersAuthorizesAndRefreshes(t *testi
 	if query.Get("resource") != fixture.fake.ResourceURL() || query.Get("code_challenge_method") != "S256" || query.Get("code_challenge") == "" || query.Get("response_type") != "code" || query.Get("scope") != "default" || !strings.HasPrefix(query.Get("client_id"), "mcpauthtest-client-") {
 		t.Fatalf("authorization request parameters: %v", query)
 	}
-	config, err := fixture.store.LoadOAuthConfig(t.Context(), fixture.connection.ConnectionID)
-	if err != nil || config.Issuer != fixture.fake.Issuer() || config.Resource != fixture.fake.ResourceURL() || !config.IssuerParameterRequired || config.IdentityEndpoint != "" || config.HasClientSecret || config.ClientID != query.Get("client_id") {
-		t.Fatalf("persisted registration: %+v %v", config, err)
+	// Until an authorization completes, the registration lives only on its
+	// attempt: nothing a refresh reads has changed.
+	if config, loadErr := fixture.store.LoadOAuthConfig(t.Context(), fixture.connection.ConnectionID); loadErr == nil {
+		t.Fatalf("start wrote the refresh config before completion: %+v", config)
+	}
+	attempt, err := fixture.store.InspectOAuthAttempt(t.Context(), started.AttemptID)
+	if err != nil || attempt.ClientID != query.Get("client_id") || attempt.Issuer != fixture.fake.Issuer() || attempt.Resource != fixture.fake.ResourceURL() {
+		t.Fatalf("attempt registration: %+v %v", attempt, err)
 	}
 
 	redirect := fixture.authorize(t, started)
@@ -224,6 +229,10 @@ func TestHostedMCPAuthorizationDiscoversRegistersAuthorizesAndRefreshes(t *testi
 	}
 	if err = fixture.complete(t, started, redirect); err != nil {
 		t.Fatal(err)
+	}
+	config, err := fixture.store.LoadOAuthConfig(t.Context(), fixture.connection.ConnectionID)
+	if err != nil || config.Issuer != fixture.fake.Issuer() || config.Resource != fixture.fake.ResourceURL() || !config.IssuerParameterRequired || config.IdentityEndpoint != "" || config.HasClientSecret || config.ClientID != query.Get("client_id") || config.TokenEndpoint != attempt.TokenEndpoint {
+		t.Fatalf("config promoted at completion: %+v %v", config, err)
 	}
 	if got := fixture.manager.CredentialState(t.Context(), fixture.connection.ConnectionID); got != StateReady {
 		t.Fatalf("credential state after completion: %s", got)
@@ -333,12 +342,26 @@ func TestHostedMCPReauthorizationReusesTheRegisteredClient(t *testing.T) {
 	if replaced.ClientRegistration != ClientRegistered || fixture.fake.Registrations() != 2 {
 		t.Fatalf("explicit re-registration: %q with %d registrations", replaced.ClientRegistration, fixture.fake.Registrations())
 	}
-	current, err := fixture.store.LoadOAuthConfig(t.Context(), fixture.connection.ConnectionID)
-	if err != nil || current.ClientID == firstClient.ClientID {
-		t.Fatalf("explicit re-registration kept the old client: %+v %v", current, err)
+	live, err := fixture.store.LoadOAuthConfig(t.Context(), fixture.connection.ConnectionID)
+	if err != nil || live.ClientID != firstClient.ClientID {
+		t.Fatalf("an uncompleted re-registration changed the live client: %+v %v", live, err)
 	}
-	if err = fixture.complete(t, replaced, fixture.authorize(t, replaced)); err != nil {
+	// The next start reuses the pending registration instead of registering
+	// again.
+	pending := fixture.start(t, false)
+	if pending.ClientRegistration != ClientReused || fixture.fake.Registrations() != 2 {
+		t.Fatalf("start after an uncompleted re-registration: %q with %d registrations", pending.ClientRegistration, fixture.fake.Registrations())
+	}
+	pendingAttempt, err := fixture.store.InspectOAuthAttempt(t.Context(), pending.AttemptID)
+	if err != nil || pendingAttempt.ClientID == firstClient.ClientID {
+		t.Fatalf("start after an uncompleted re-registration used the old client: %+v %v", pendingAttempt, err)
+	}
+	if err = fixture.complete(t, pending, fixture.authorize(t, pending)); err != nil {
 		t.Fatal(err)
+	}
+	current, err := fixture.store.LoadOAuthConfig(t.Context(), fixture.connection.ConnectionID)
+	if err != nil || current.ClientID != pendingAttempt.ClientID {
+		t.Fatalf("completion did not promote the new client: %+v %v", current, err)
 	}
 }
 

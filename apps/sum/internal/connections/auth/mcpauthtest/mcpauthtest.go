@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -136,6 +137,7 @@ type Fake struct {
 	refresh       map[string]*grant
 	grants        []*grant
 	registrations int
+	instance      int64
 	sequence      int
 	requests      []Request
 }
@@ -147,7 +149,7 @@ func New(t testing.TB, options Options) *Fake {
 	if err != nil {
 		t.Fatalf("mcpauthtest fixture: %v", err)
 	}
-	fake := &Fake{t: t, fixture: fixture, clients: map[string]*client{}, codes: map[string]*code{}, access: map[string]string{}, refresh: map[string]*grant{}, ExpiresIn: 3600}
+	fake := &Fake{t: t, instance: instances.Add(1), fixture: fixture, clients: map[string]*client{}, codes: map[string]*code{}, access: map[string]string{}, refresh: map[string]*grant{}, ExpiresIn: 3600}
 	start := httptest.NewServer
 	if options.TLS {
 		start = httptest.NewTLSServer
@@ -303,10 +305,15 @@ func oauthError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]string{"error": code})
 }
 
+// next returns a value unique across every fake in the process, so a test
+// running two authorization servers can tell their codes, tokens, and
+// clients apart.
 func (f *Fake) next(prefix string) string {
 	f.sequence++
-	return fmt.Sprintf("%s-%d", prefix, f.sequence)
+	return fmt.Sprintf("%s-%d-%d", prefix, f.instance, f.sequence)
 }
+
+var instances atomic.Int64
 
 func (f *Fake) serveAuthorizationServer(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()

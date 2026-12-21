@@ -383,21 +383,27 @@ func ConnectionUnbound(connection Connection) bool {
 }
 
 func (s *Store) ActivateConnectionForEpoch(ctx context.Context, connectionID, accountEpoch, reason string, now int64) error {
-	return s.activateConnection(ctx, connectionID, accountEpoch, nil, reason, now)
+	return s.activateConnection(ctx, connectionID, accountEpoch, nil, nil, reason, now)
 }
 
-// BindAndActivateConnectionForEpoch binds an unbound hosted MCP connection to
-// the confirmed identity and activates its credential in one transaction. It
-// fails without change if the connection was bound, replaced, or removed in
-// the meantime. An empty workspace label takes the returned workspace name.
-func (s *Store) BindAndActivateConnectionForEpoch(ctx context.Context, connectionID, accountEpoch string, identity ConnectionIdentity, reason string, now int64) error {
-	if identity.AccountID == "" || identity.WorkspaceID == "" {
+// ActivateAuthorizedConnection activates the credential a completed
+// authorization produced. In one transaction it records the config that
+// credential was issued under, so refreshes use that client and token
+// endpoint, and, for an unbound hosted MCP connection, binds the confirmed
+// identity. It fails without change if the connection was bound, replaced,
+// or removed in the meantime. An empty workspace label takes the returned
+// workspace name.
+func (s *Store) ActivateAuthorizedConnection(ctx context.Context, connectionID, accountEpoch string, authorized OAuthConfig, bind *ConnectionIdentity, reason string, now int64) error {
+	if authorized.ConnectionID != connectionID || authorized.AccountEpoch != accountEpoch {
+		return errors.New("authorized oauth config does not belong to the activated connection epoch")
+	}
+	if bind != nil && (bind.AccountID == "" || bind.WorkspaceID == "") {
 		return errors.New("connection binding requires the returned account and workspace ids")
 	}
-	return s.activateConnection(ctx, connectionID, accountEpoch, &identity, reason, now)
+	return s.activateConnection(ctx, connectionID, accountEpoch, &authorized, bind, reason, now)
 }
 
-func (s *Store) activateConnection(ctx context.Context, connectionID, accountEpoch string, bind *ConnectionIdentity, reason string, now int64) error {
+func (s *Store) activateConnection(ctx context.Context, connectionID, accountEpoch string, authorized *OAuthConfig, bind *ConnectionIdentity, reason string, now int64) error {
 	if connectionID == "" || accountEpoch == "" || now <= 0 {
 		return errors.New("connection activation requires exact identity and time")
 	}
@@ -447,6 +453,11 @@ func (s *Store) activateConnection(ctx context.Context, connectionID, accountEpo
 			return errors.New("connection names no confirmed account, so it cannot activate an oauth credential")
 		}
 		return errors.New("connection cannot activate an oauth credential in its current state")
+	}
+	if authorized != nil {
+		if err = saveOAuthConfigTx(ctx, tx, *authorized, now); err != nil {
+			return err
+		}
 	}
 	if err = appendGlobalUpdate(ctx, tx, "connections"); err != nil {
 		return err
