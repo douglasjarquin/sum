@@ -350,7 +350,8 @@ func (m *Manager) discoverMCPAuthorization(ctx context.Context, serverURL string
 // registerMCPClient performs RFC 7591 dynamic client registration as a public
 // client (token_endpoint_auth_method "none") for exactly one redirect URI. It
 // refuses a response that assigns a client secret or another authentication
-// method, because Sum registers only public clients.
+// method, because Sum registers only public clients, and one that does not
+// list the requested redirect URI among its redirect_uris.
 func (m *Manager) registerMCPClient(ctx context.Context, server mcpAuthorizationServer, redirectURI string) (string, error) {
 	metadata := map[string]any{
 		"client_name":                "Sum",
@@ -402,7 +403,9 @@ func (m *Manager) registerMCPClient(ctx context.Context, server mcpAuthorization
 	if registered.ClientSecret != "" || (registered.TokenEndpointAuthMethod != "" && registered.TokenEndpointAuthMethod != "none") {
 		return "", errors.New("authorization server registered a confidential client; Sum registers only public clients")
 	}
-	if registered.RedirectURIs != nil && !slices.Contains(registered.RedirectURIs, redirectURI) {
+	// RFC 7591 section 3.2.1 returns every registered metadata value, so a
+	// response that does not list the requested redirect did not register it.
+	if !slices.Contains(registered.RedirectURIs, redirectURI) {
 		return "", errors.New("client registration response does not include the requested redirect URI")
 	}
 	return registered.ClientID, nil

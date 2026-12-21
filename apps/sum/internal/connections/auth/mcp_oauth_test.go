@@ -695,6 +695,9 @@ func TestRegisterMCPClientRefusesNonPublicOrIncompleteRegistrations(t *testing.T
 		{"other auth method", http.StatusCreated, `{"client_id":"c","token_endpoint_auth_method":"client_secret_basic"}`, "confidential client"},
 		{"no client id", http.StatusCreated, `{"token_endpoint_auth_method":"none"}`, "no client_id"},
 		{"redirect dropped", http.StatusCreated, `{"client_id":"c","redirect_uris":["http://127.0.0.1:1/other"]}`, "redirect URI"},
+		{"redirect_uris omitted", http.StatusCreated, `{"client_id":"c","token_endpoint_auth_method":"none"}`, "redirect URI"},
+		{"redirect_uris empty", http.StatusCreated, `{"client_id":"c","redirect_uris":[]}`, "redirect URI"},
+		{"redirect_uris null", http.StatusCreated, `{"client_id":"c","redirect_uris":null}`, "redirect URI"},
 		{"refused", http.StatusBadRequest, `{"error":"invalid_redirect_uri"}`, "refused client registration: invalid_redirect_uri"},
 	}
 	for _, tc := range cases {
