@@ -13,10 +13,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -690,6 +692,33 @@ func (m *Manager) tokenRequest(ctx context.Context, endpoint string, values url.
 	return token, "", nil
 }
 
+// transmission is the transport's own account of whether a request may have
+// reached its server. net/http writes no byte of a request until it has a
+// connection for it, and reports both steps through httptrace: GetConn before
+// it creates or retrieves one, GotConn once it has one, before it writes, for
+// HTTP/1 and HTTP/2 alike. WroteHeaderField and WroteHeaders come too late:
+// they fire after bytes reach a buffer that may already have flushed.
+type transmission struct {
+	gettingConn atomic.Bool
+	gotConn     atomic.Bool
+}
+
+// trace returns ctx carrying a trace that fills in t.
+func (t *transmission) trace(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { t.gettingConn.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { t.gotConn.Store(true) },
+	})
+}
+
+// mayHaveSent is false only when the transport shows that no byte of the
+// request was written: it began obtaining a connection and never got one. A
+// transport that reports neither step, or a request that failed before the
+// transport began, may have sent it.
+func (t *transmission) mayHaveSent() bool {
+	return !t.gettingConn.Load() || t.gotConn.Load()
+}
+
 func identityText(value any) string {
 	switch typed := value.(type) {
 	case string:
@@ -948,7 +977,8 @@ type credentialOutcome struct {
 // Once begun, a settlement finishes even if the caller gives up meanwhile:
 // after a token request a rotated refresh token is spent, and a half-applied
 // outcome would leave custody and status disagreeing. Refresh never begins
-// one for an outcome its own cancellation produced.
+// one after its own context ended unless its token request may have reached
+// the provider.
 func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig, read *Credential, outcome credentialOutcome) error {
 	ctx = context.WithoutCancel(ctx)
 	connectionID, accountEpoch := under.ConnectionID, under.AccountEpoch
@@ -1360,10 +1390,17 @@ func (m *Manager) CredentialState(ctx context.Context, connectionID string) stri
 // settleCredential, so a refresh never overrides a pause, a lock, or an
 // authorization that completed while it ran.
 //
-// A refresh whose own context ends before it sends the token request records
-// nothing: a request timeout, a renewal timeout, a client disconnect, or host
-// shutdown is not a custody failure, and the connection keeps the state it
-// had. Only the outcome of a request actually sent is recorded regardless.
+// A refresh records nothing when its own context has ended and its token
+// request cannot have reached the provider: either it was never made, or the
+// transport shows it never got a connection to write it on. A request
+// timeout, a renewal timeout, a client disconnect, or host shutdown is then
+// not a custody or provider failure, and the connection keeps the state it
+// had. Once the request may have reached the provider, its outcome is
+// recorded even if the context ends, including a rotated refresh token from
+// a response that arrived. A failure before transmission with the context
+// still live, such as a DNS, connect, or TLS failure, is recorded as a failed
+// refresh. Refresh makes no discovery or metadata request; the operator OAuth
+// identity request follows a token response, and its failure records nothing.
 func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1382,14 +1419,17 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 		return StateUnavailable, errors.New("connection cannot refresh OAuth credentials in its current state")
 	}
 	var read *Credential
-	requested := false
+	// mayHaveSent turns true once the token request may have reached the
+	// provider.
+	mayHaveSent := false
 	stopped := func() (string, error) {
 		return m.CredentialState(context.WithoutCancel(ctx), connectionID), fmt.Errorf("oauth refresh stopped before it sent a token request, and recorded nothing: %w", context.Cause(ctx))
 	}
 	settle := func(state string, cause error, outcome credentialOutcome) (string, error) {
-		if !requested && ctx.Err() != nil {
+		if !mayHaveSent && ctx.Err() != nil {
 			// The outcome may come from the cancellation itself, such as
-			// custody refusing a cancelled read, so it is not recorded.
+			// custody refusing a cancelled read or a dial abandoned for it,
+			// and the provider saw nothing, so it is not recorded.
 			return stopped()
 		}
 		settleErr := m.settleCredential(ctx, config, read, outcome)
@@ -1462,8 +1502,9 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	if ctx.Err() != nil {
 		return stopped()
 	}
-	requested = true
-	token, errorCode, err := m.tokenRequest(ctx, config.TokenEndpoint, values)
+	var sent transmission
+	token, errorCode, err := m.tokenRequest(sent.trace(ctx), config.TokenEndpoint, values)
+	mayHaveSent = sent.mayHaveSent()
 	if err != nil {
 		if errorCode == "invalid_grant" {
 			return reauthorize("provider revoked the refresh grant", errors.New("credential requires interactive reauthentication"))

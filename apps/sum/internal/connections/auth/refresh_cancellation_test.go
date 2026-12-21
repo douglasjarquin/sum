@@ -3,10 +3,14 @@ package auth
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -251,5 +255,247 @@ func TestRefreshRecordsTheOutcomeOfASentRequestAfterItsContextEnds(t *testing.T)
 	}
 	if refreshed != StateReady || err != nil || after.RefreshToken == before.RefreshToken || connection.Status != store.ConnectionActive {
 		t.Fatalf("a sent refresh whose context ended: %s %v; rotated token stored=%v; connection %s", refreshed, err, after.RefreshToken != before.RefreshToken, connection.Status)
+	}
+}
+
+// refreshSubject is one connection with an expired credential, hosted MCP or
+// operator-configured OAuth, whose refresh a test drives through its own
+// transport.
+type refreshSubject struct {
+	store      *store.Store
+	custody    Custody
+	manager    *Manager
+	connection store.Connection
+	clock      *mutableClock
+	// transport reaches the provider without recording requests on the way.
+	transport     http.RoundTripper
+	tokenRequests func() int
+}
+
+func expiredHostedSubject(t *testing.T, state hostedState) refreshSubject {
+	t.Helper()
+	fixture := newHostedFixtureIn(t, state, func(f *mcpauthtest.Fake) { f.ExpiresIn = 60 }, func(spec *store.ConnectionSpec) {
+		spec.SupportedActions = append(spec.SupportedActions, "notion.update_page")
+	})
+	fixture.connect(t)
+	fixture.clock.Add(2 * time.Minute)
+	return refreshSubject{store: fixture.store, custody: fixture.custody, manager: fixture.manager, connection: fixture.connection, clock: fixture.clock, transport: fixture.wire.base, tokenRequests: func() int { return len(fixture.fakeRequests("/token")) }}
+}
+
+func expiredOperatorSubject(t *testing.T, state hostedState) refreshSubject {
+	t.Helper()
+	fixture := newOAuthFixtureIn(t, state, "google")
+	started, oauthState := start(t, fixture, "loopback", "")
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: oauthState, Code: "authorization-code-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.Add(2 * time.Hour)
+	return refreshSubject{store: fixture.store, custody: fixture.custody, manager: fixture.manager, connection: fixture.connection, clock: fixture.clock, transport: fixture.manager.client.Transport, tokenRequests: func() int { return int(fixture.tokenCalls.Load()) }}
+}
+
+// pendingRows are a pending provider question and a pending action intent on
+// the subject's connection. Recording a failed refresh invalidates the first
+// and marks the second uncertain.
+type pendingRows struct {
+	questionID   string
+	actionCallID string
+}
+
+func seedPendingRows(t *testing.T, subject refreshSubject) pendingRows {
+	t.Helper()
+	connection := subject.connection
+	now := subject.clock.Now().UnixMilli()
+	question, created, err := subject.store.RaiseProviderQuestion(t.Context(), store.ProviderQuestionInput{ConnectionID: connection.ConnectionID, ProviderRequestID: "request-" + connection.ConnectionID, ProviderRequestVersion: 1, ProviderAction: "provider.confirm", Target: []byte(`{}`), Choices: []string{"allow", "decline"}, PriorCompletedStepReceipts: []byte(`[]`)}, now)
+	if err != nil || !created || question.State != "pending" {
+		t.Fatalf("raise a pending provider question: %+v created=%v %v", question, created, err)
+	}
+	action := connection.SupportedActions[len(connection.SupportedActions)-1]
+	if _, err = subject.store.GrantConnection(t.Context(), store.GrantSpec{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, ActionID: action, GrantKind: "standing", GrantedBy: "owner", OriginatingAuthority: "test"}, now); err != nil {
+		t.Fatal(err)
+	}
+	intent, execute, err := subject.store.BeginActionIntent(t.Context(), store.ActionIntentInput{ConnectionID: connection.ConnectionID, ActionID: action, IdempotencyKey: "write-" + connection.ConnectionID, RequestDigest: strings.Repeat("a", 64), Now: now})
+	if err != nil || !execute || intent.State != "pending" {
+		t.Fatalf("begin a pending action intent: %+v execute=%v %v", intent, execute, err)
+	}
+	return pendingRows{questionID: question.QuestionID, actionCallID: intent.ActionCallID}
+}
+
+func (r pendingRows) states(t *testing.T, st *store.Store) (string, string) {
+	t.Helper()
+	question, err := st.InspectProviderQuestion(t.Context(), r.questionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := st.InspectActionIntent(t.Context(), r.actionCallID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return question.State, intent.State
+}
+
+// cancelWhileDialing ends the refresh's context while its transport is still
+// obtaining a connection, so no byte of the request is ever written. It is
+// the C1 review's reproduction.
+func cancelWhileDialing(t *testing.T, _ http.RoundTripper, cancel context.CancelFunc) http.RoundTripper {
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		cancel()
+		return nil, context.Canceled
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	return transport
+}
+
+// refuseTheDial fails the dial on its own while the refresh's context stays
+// live, as a refused connection, a DNS failure, or a TLS failure does.
+func refuseTheDial(t *testing.T, _ http.RoundTripper, _ context.CancelFunc) http.RoundTripper {
+	transport := &http.Transport{DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	return transport
+}
+
+// cancelOnceHeadersAreWritten ends the refresh's context when the transport
+// reports the token request's headers written, and returns that cancellation
+// instead of the response, as a transport does when its caller gives up
+// first. The provider received the whole request.
+func cancelOnceHeadersAreWritten(_ *testing.T, base http.RoundTripper, cancel context.CancelFunc) http.RoundTripper {
+	return roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		ctx := request.Context()
+		traced := request.WithContext(httptrace.WithClientTrace(context.WithoutCancel(ctx), &httptrace.ClientTrace{WroteHeaders: cancel}))
+		response, err := base.RoundTrip(traced)
+		if err != nil {
+			return nil, err
+		}
+		_ = response.Body.Close()
+		if ctx.Err() == nil {
+			return nil, errors.New("the refresh's context did not end when the headers were written")
+		}
+		return nil, context.Cause(ctx)
+	})
+}
+
+// cancelAfterTheResponse lets the token request finish, then ends the
+// refresh's context before the refresh reads the response.
+func cancelAfterTheResponse(_ *testing.T, base http.RoundTripper, cancel context.CancelFunc) http.RoundTripper {
+	return roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		response, err := base.RoundTrip(request.WithContext(context.WithoutCancel(request.Context())))
+		cancel()
+		return response, err
+	})
+}
+
+// A refresh records nothing only when its own context ended and its token
+// request cannot have reached the provider. Once the transport has a
+// connection to write it on, the failure is recorded as before; a failure
+// before then with a live context is a real failed refresh.
+func TestRefreshRecordsNothingOnlyWhenItsRequestCannotHaveReachedTheProvider(t *testing.T) {
+	state := newHostedState(t)
+	subjects := []struct {
+		name    string
+		make    func(*testing.T, hostedState) refreshSubject
+		rotates bool
+	}{
+		{"hosted MCP", expiredHostedSubject, true},
+		{"operator OAuth", expiredOperatorSubject, false},
+	}
+	cases := []struct {
+		name      string
+		transport func(*testing.T, http.RoundTripper, context.CancelFunc) http.RoundTripper
+		// outcome: "nothing", "failed", or "renewed".
+		outcome string
+	}{
+		{"cancelled while dialing", cancelWhileDialing, "nothing"},
+		{"the dial fails with its context live", refuseTheDial, "failed"},
+		{"cancelled once its headers are written", cancelOnceHeadersAreWritten, "failed"},
+		{"cancelled after the response arrives", cancelAfterTheResponse, "renewed"},
+	}
+	for _, subjectCase := range subjects {
+		for _, tc := range cases {
+			if tc.outcome == "renewed" && !subjectCase.rotates {
+				// Operator OAuth then verifies identity under the ended
+				// context, and that request's failure records nothing, as
+				// it always has; its fixture does not rotate either.
+				continue
+			}
+			t.Run(subjectCase.name+"/"+tc.name, func(t *testing.T) {
+				subject := subjectCase.make(t, state)
+				rows := seedPendingRows(t, subject)
+				key := CredentialKey(subject.connection.ConnectionID, subject.connection.AccountEpoch)
+				custodyBefore, err := subject.custody.Get(t.Context(), key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, err := subject.store.InspectConnection(t.Context(), subject.connection.ConnectionID)
+				if err != nil || before.Status != store.ConnectionActive || subject.manager.CredentialState(t.Context(), subject.connection.ConnectionID) != StateExpired {
+					t.Fatalf("before the refresh: %+v %v", before, err)
+				}
+				requests := subject.tokenRequests()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				live := subject.manager.client.Transport
+				subject.manager.client.Transport = tc.transport(t, subject.transport, cancel)
+				refreshed, err := subject.manager.Refresh(ctx, subject.connection.ConnectionID)
+				subject.manager.client.Transport = live
+				after, inspectErr := subject.store.InspectConnection(t.Context(), subject.connection.ConnectionID)
+				if inspectErr != nil {
+					t.Fatal(inspectErr)
+				}
+				custodyAfter, custodyErr := subject.custody.Get(t.Context(), key)
+				if custodyErr != nil {
+					t.Fatal(custodyErr)
+				}
+				question, intent := rows.states(t, subject.store)
+
+				switch tc.outcome {
+				case "nothing":
+					if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "recorded nothing") {
+						t.Fatalf("refresh error %v, want one saying it recorded nothing and wrapping %v", err, context.Canceled)
+					}
+					if refreshed != StateExpired {
+						t.Fatalf("refresh returned %s, want the unchanged %s", refreshed, StateExpired)
+					}
+					if sent := subject.tokenRequests() - requests; sent != 0 {
+						t.Fatalf("%d token requests reached the provider", sent)
+					}
+					if !reflect.DeepEqual(after, before) {
+						t.Fatalf("the connection changed from %s (%s) to %s (%s)", before.Status, before.HealthReason, after.Status, after.HealthReason)
+					}
+					if custodyAfter.Credential != custodyBefore.Credential || custodyAfter.State != custodyBefore.State {
+						t.Fatalf("custody changed: state %s to %s", custodyBefore.State, custodyAfter.State)
+					}
+					if question != "pending" || intent != "pending" {
+						t.Fatalf("the provider question is %s and the action intent %s, want both still pending", question, intent)
+					}
+					// Nothing is left to recover from: the next refresh renews.
+					if renewed, err := subject.manager.Refresh(t.Context(), subject.connection.ConnectionID); renewed != StateReady || err != nil {
+						t.Fatalf("the next refresh: %s %v", renewed, err)
+					}
+				case "failed":
+					if err == nil || strings.Contains(err.Error(), "recorded nothing") || refreshed != StateExpired {
+						t.Fatalf("refresh returned %s %v, want a recorded failure", refreshed, err)
+					}
+					if after.Status != store.ConnectionExpired || after.HealthReason != "oauth token refresh failed" {
+						t.Fatalf("the connection is %s (%s), want %s (oauth token refresh failed)", after.Status, after.HealthReason, store.ConnectionExpired)
+					}
+					if question != "invalidated" || intent != "uncertain" {
+						t.Fatalf("the provider question is %s and the action intent %s, want invalidated and uncertain", question, intent)
+					}
+				case "renewed":
+					if ctx.Err() == nil {
+						t.Fatal("the refresh's context did not end")
+					}
+					if refreshed != StateReady || err != nil || after.Status != store.ConnectionActive {
+						t.Fatalf("refresh returned %s %v; connection %s (%s)", refreshed, err, after.Status, after.HealthReason)
+					}
+					if custodyAfter.Credential.RefreshToken == custodyBefore.Credential.RefreshToken {
+						t.Fatal("the rotated refresh token was not stored")
+					}
+					if question != "pending" || intent != "pending" {
+						t.Fatalf("the provider question is %s and the action intent %s, want both still pending", question, intent)
+					}
+				}
+			})
+		}
 	}
 }
