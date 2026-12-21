@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,11 +58,93 @@ func countFilesUnder(t *testing.T, root string) int {
 	return count
 }
 
+// recordStartedKnowledgeHandoff records one started worker's knowledge
+// handoff through the store and host steps a launch takes around the HC spawn:
+// BeginLaunch, prepareWorkerServedSources, the dispatched boundary, and
+// RecordLaunch's started delivery. It skips the spawn, readback, and checkout
+// checks, which the end-to-end launches in the same test already cover.
+func recordStartedKnowledgeHandoff(t *testing.T, ctx context.Context, h *Host, suffix, cwd string, now int64) {
+	t.Helper()
+	task, err := h.store.CreateTask(ctx, "work", "bulk-task-"+suffix, "Bulk knowledge "+suffix, "on-request", now)
+	if err != nil {
+		t.Fatalf("create bulk %s: %v", suffix, err)
+	}
+	if _, err = h.store.StartTaskGuarded(ctx, "work", task.ID, now+1, store.TaskMutationGuard{RequestID: "bulk-start-" + suffix, ExpectedRevision: task.Revision}); err != nil {
+		t.Fatalf("start bulk %s: %v", suffix, err)
+	}
+	argv := []string{"codex", "--no-daemon"}
+	intent, err := h.store.BeginLaunch(ctx, "work", task.ID, store.LaunchSpec{Profile: "pin", Harness: "codex", Argv: argv, Parentage: "no_parent", Cwd: cwd, CommandIdentity: store.CommandDigest(argv)})
+	if err != nil {
+		t.Fatalf("begin bulk %s: %v", suffix, err)
+	}
+	handoff, err := h.prepareWorkerServedSources(ctx, "work", cwd, task.ID, intent.ID)
+	if err != nil {
+		t.Fatalf("prepare bulk %s: %v", suffix, err)
+	}
+	if handoff.Path == "" {
+		t.Fatalf("bulk %s inside the project wrote no knowledge handoff", suffix)
+	}
+	if err = h.store.MarkLaunchBoundary(ctx, intent.ID, "dispatched"); err != nil {
+		t.Fatalf("dispatch bulk %s: %v", suffix, err)
+	}
+	if err = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "started", Address: "tb" + suffix, Host: "local", Workspace: cwd}); err != nil {
+		t.Fatalf("record bulk %s: %v", suffix, err)
+	}
+}
+
+// requireBackupArtifactLimit proves, in a separate fresh runtime, that backup
+// accepts exactly limit counted artifact files and refuses one more. It ties
+// the scale test's handoff count to the real limit, so a changed limit cannot
+// leave that test quietly below the boundary it exists to cross.
+func requireBackupArtifactLimit(t *testing.T, ctx context.Context, limit int) {
+	t.Helper()
+	runtime := hostDir(t)
+	h, err := Open(runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	artifacts := filepath.Join(runtime, "artifacts", "calibration")
+	if err = os.MkdirAll(artifacts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(i int) {
+		if err := os.WriteFile(filepath.Join(artifacts, "file-"+strconv.Itoa(i)+".txt"), []byte("x\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= limit; i++ {
+		write(i)
+	}
+	report, err := backup.Backup(ctx, runtime, filepath.Join(t.TempDir(), "at-limit"))
+	if err != nil {
+		t.Fatalf("backup of exactly %d artifacts must succeed: %v", limit, err)
+	}
+	if report.ArtifactCount != limit {
+		t.Fatalf("calibration backup counted %d artifacts, want %d", report.ArtifactCount, limit)
+	}
+	write(limit + 1)
+	if _, err = backup.Backup(ctx, runtime, filepath.Join(t.TempDir(), "over-limit")); err == nil || !strings.Contains(err.Error(), "artifact count exceeds") {
+		t.Fatalf("backup of %d artifacts must hit the artifact count limit, got %v", limit+1, err)
+	}
+}
+
+// TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale guards against
+// per-launch handoff files disabling backup, a PR 454 review finding: handoff
+// files once lived under the backup-counted artifacts tree, so the 513th
+// knowledgeable launch would have pushed backup past its 512-file limit. The
+// runtime here accumulates one handoff file more than that limit allows.
 func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {
 		t.Skip("scale regression")
 	}
+	// The backup limit on counted artifact files; requireBackupArtifactLimit
+	// below proves backup still enforces exactly this value.
+	const backupArtifactLimit = 512
+	const handoffTarget = backupArtifactLimit + 1
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	stopped := false
@@ -77,7 +160,10 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	h.SetScreenTiming(time.Millisecond, 300*time.Millisecond)
 	socket := filepath.Join(dir, "host.sock")
 	ctx := context.Background()
-	root := t.TempDir()
+	root, err := canonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	projectRoot := filepath.Join(root, "project")
 	if err := os.MkdirAll(projectRoot, 0700); err != nil {
 		t.Fatal(err)
@@ -97,12 +183,16 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	if err := os.WriteFile(evidence, []byte("host-local evidence\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	const successfulTarget = 513
+	// Real launches through the socket cover the launch-to-handoff path: a
+	// started worker inside the project keeps exactly one handoff file, one
+	// outside it writes none, and an injected definitive nonstart, whether
+	// sourced (i=9) or sourceless (i=18), leaves no file behind.
+	const endToEndLaunches = 18
 	const failureEvery = 9
 	successful := 0
 	failed := 0
 	knowledgeableSuccessful := 0
-	for i := 1; successful < successfulTarget; i++ {
+	for i := 1; i <= endToEndLaunches; i++ {
 		fail := i%failureEvery == 0
 		launcher.failNext = fail
 		// Odd iterations launch inside the project and are served knowledge;
@@ -116,8 +206,7 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 			t.Fatal(err)
 		}
 		suffix := strconv.Itoa(i)
-		// Task creation is test setup, not the behavior under test: the store
-		// boundary keeps the scale run focused on real host launches.
+		// Task creation is test setup, not the behavior under test.
 		createdTask, err := h.store.CreateTask(ctx, "work", "scale-task-"+suffix, "Scale knowledge "+suffix, "on-request", 1000+int64(i))
 		if err != nil {
 			t.Fatalf("create %d: %v", i, err)
@@ -125,8 +214,7 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 		if _, err = h.store.StartTaskGuarded(ctx, "work", createdTask.ID, 1001+int64(i), store.TaskMutationGuard{RequestID: "scale-start-" + suffix, ExpectedRevision: createdTask.Revision}); err != nil {
 			t.Fatalf("start %d: %v", i, err)
 		}
-		started := protocol.Response{Task: &store.WorkTask{ID: createdTask.ID}}
-		launched, launchErr := protocol.Call(ctx, socket, protocol.Request{Command: "launch-worker", Space: "work", TaskID: started.Task.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: cwd})
+		launched, launchErr := protocol.Call(ctx, socket, protocol.Request{Command: "launch-worker", Space: "work", TaskID: createdTask.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: cwd})
 		if launchErr != nil {
 			var rejection *protocol.Rejection
 			if !errors.As(launchErr, &rejection) {
@@ -148,19 +236,32 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 			knowledgeableSuccessful++
 		}
 	}
-	if failed == 0 {
-		t.Fatal("the scale run included no failed launches")
+	if failed != 2 || knowledgeableSuccessful == 0 || successful-knowledgeableSuccessful == 0 {
+		t.Fatalf("end-to-end launches did not mix sourced, sourceless, and failed launches: %d successful (%d sourced), %d failed", successful, knowledgeableSuccessful, failed)
 	}
-	t.Logf("launches: %d successful, %d failed", successful, failed)
-	// Exactly one immutable handoff artifact per started worker survives.
-	// Injected definitive nonstarts never crossed HC, so their ephemeral
-	// files are gone even though their immutable SQLite rows honestly remain.
 	if count := countFilesUnder(t, filepath.Join(dir, "knowledge-handoffs")); count != knowledgeableSuccessful {
-		t.Fatalf("knowledge handoff files=%d, want exactly %d (one per started knowledgeable worker, none for nonstarts or sourceless launches)", count, knowledgeableSuccessful)
+		t.Fatalf("knowledge handoff files after real launches=%d, want exactly %d (one per started knowledgeable worker, none for nonstarts or sourceless launches)", count, knowledgeableSuccessful)
 	}
-	if knowledgeableSuccessful < successful/2 || successful-knowledgeableSuccessful == 0 {
-		t.Fatalf("scale run did not mix sourced and sourceless launches: %d of %d", knowledgeableSuccessful, successful)
+	// The rest of the accumulation goes through the same handoff recording
+	// steps without a full launch each, until the runtime holds one handoff
+	// file more than backup would accept as counted artifacts.
+	bulk := handoffTarget - knowledgeableSuccessful
+	for n := 1; n <= bulk; n++ {
+		cwd := filepath.Join(projectRoot, "b"+strconv.Itoa(n))
+		if err := os.MkdirAll(cwd, 0700); err != nil {
+			t.Fatal(err)
+		}
+		recordStartedKnowledgeHandoff(t, ctx, h, strconv.Itoa(n), cwd, 5000+2*int64(n))
 	}
+	startedHandoffs := knowledgeableSuccessful + bulk
+	t.Logf("handoffs: %d from real launches (%d successful, %d failed), %d recorded directly", knowledgeableSuccessful, successful, failed, bulk)
+	// Exactly one immutable handoff artifact per started knowledgeable worker
+	// survives, and their number is past the backup artifact limit.
+	handoffFiles := countFilesUnder(t, filepath.Join(dir, "knowledge-handoffs"))
+	if handoffFiles != startedHandoffs || handoffFiles != handoffTarget {
+		t.Fatalf("knowledge handoff files=%d, want exactly %d (one per started knowledgeable worker)", handoffFiles, handoffTarget)
+	}
+	requireBackupArtifactLimit(t, ctx, handoffFiles-1)
 	// The backup-counted artifacts tree carries only the real user artifact.
 	if count := countFilesUnder(t, filepath.Join(dir, "artifacts")); count != 1 {
 		t.Fatalf("artifacts tree files=%d, want exactly 1 real user artifact", count)
@@ -168,7 +269,7 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	backupDir := filepath.Join(t.TempDir(), "backup")
 	report, err := backup.Backup(ctx, dir, backupDir)
 	if err != nil {
-		t.Fatalf("backup with %d accumulated knowledge handoffs: %v", successful, err)
+		t.Fatalf("backup with %d accumulated knowledge handoffs: %v", handoffFiles, err)
 	}
 	if report.ArtifactCount != 1 {
 		t.Fatalf("backup artifact count=%d, want exactly 1: handoffs must not enter the backup budget", report.ArtifactCount)
@@ -178,7 +279,7 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	}
 	target := filepath.Join(t.TempDir(), "restored")
 	if _, err = backup.Restore(ctx, backupDir, target); err != nil {
-		t.Fatalf("restore after %d launches: %v", successful+failed, err)
+		t.Fatalf("restore after %d knowledge handoffs: %v", handoffFiles, err)
 	}
 	restoredArtifact, err := os.ReadFile(filepath.Join(target, "artifacts", "reports", "result.txt"))
 	if err != nil || string(restoredArtifact) != "host-local evidence\n" {
@@ -202,8 +303,8 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	if contentBytes == 0 {
 		t.Fatal("restored served-source snapshots lost their immutable content")
 	}
-	if delivered != knowledgeableSuccessful {
-		t.Fatalf("restored delivered rows=%d, want %d: immutable snapshots were not preserved forever", delivered, knowledgeableSuccessful)
+	if delivered != startedHandoffs {
+		t.Fatalf("restored delivered rows=%d, want %d: immutable snapshots were not preserved forever", delivered, startedHandoffs)
 	}
 	t.Logf("restored served-source rows: %d total, %d delivered", total, delivered)
 	if err = database.Close(); err != nil {
@@ -234,7 +335,7 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	if err = inPlaceDB.QueryRow(`SELECT COUNT(*) FROM attempt_served_sources WHERE delivery_state='delivered'`).Scan(&inPlaceDelivered); err != nil {
 		t.Fatal(err)
 	}
-	if inPlaceDelivered != knowledgeableSuccessful {
-		t.Fatalf("in-place restored delivered rows=%d, want %d", inPlaceDelivered, knowledgeableSuccessful)
+	if inPlaceDelivered != startedHandoffs {
+		t.Fatalf("in-place restored delivered rows=%d, want %d", inPlaceDelivered, startedHandoffs)
 	}
 }
