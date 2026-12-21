@@ -50,8 +50,8 @@ Stop the host before replacing or removing an installation.
 
 This walkthrough starts from an installed release archive and empty application state.
 Replace every uppercase placeholder before running a command.
-The provider examples use already-registered OAuth applications and redirect URIs; Sum does not create those provider applications, write credentials into shell history, or claim live provider access until OAuth and the typed actions succeed.
-Google uses the shipped typed Google API connection, while Notion uses the hosted MCP endpoint selected by default.
+The Google example uses an already-registered OAuth application and redirect URI; Sum does not create that application, write credentials into shell history, or claim live provider access until OAuth and the typed actions succeed.
+Google uses the shipped typed Google API connection, while Notion uses the hosted MCP endpoint selected by default, `https://mcp.notion.com/mcp`, which is its own OAuth authorization server.
 Keep the exact connection IDs, account epochs, grant IDs, task IDs, intent IDs, routine IDs, and run IDs printed by each command for the next command.
 
 Install the verified archive, start the supervised host, and confirm its state:
@@ -79,7 +79,7 @@ sum connections add --provider google \
   --json
 
 sum connections add --provider notion \
-  --account-id NOTION_WORKSPACE_ID \
+  --account-id NOTION_USER_ID \
   --account-label "Operations Notion" \
   --workspace-id NOTION_WORKSPACE_ID \
   --workspace-label "Operations" \
@@ -90,11 +90,14 @@ sum connections add --provider notion \
   --json
 ```
 
+A Notion connection names the member who authorizes it: `--account-id` is that person's Notion user ID and `--workspace-id` is the workspace ID, and both must match the identity Notion returns with the token.
+Notion grants hosted MCP access only to workspace members, not guests, and a workspace admin can restrict which MCP clients members may connect.
+
 The Google connection's default server is Google's API root `https://www.googleapis.com`, which serves Drive search and the OAuth userinfo identity check.
 `google.docs.read` sends its requests to the Docs API's published service endpoint `https://docs.googleapis.com` instead.
 
-Start OAuth with the provider application's exact endpoints and redirect URI.
-The endpoint values below are the normal Google and Notion values, but the registered provider application remains authoritative.
+Start Google OAuth with the registered application's exact endpoints and redirect URI.
+The endpoint values below are the normal Google values, but the registered application remains authoritative.
 Add `--client-secret-stdin` only when the registered client is confidential, and type or pipe the secret privately rather than placing it in argv:
 
 ```sh
@@ -108,16 +111,21 @@ sum connections oauth start GOOGLE_CONNECTION_ID \
   --scope https://www.googleapis.com/auth/documents.readonly \
   --scope https://www.googleapis.com/auth/drive.readonly \
   --json
+```
 
+Start Notion OAuth with only a loopback redirect URI.
+Sum asks the hosted MCP endpoint which authorization server protects it, checks that server's published metadata, and registers Sum as a public OAuth client there; the first start therefore creates a client registration at Notion, and the output reports `client_registration: registered`.
+Later starts on the same connection reuse that client and report `reused`, so keep the same redirect URI.
+The authorization request, code exchange, and every refresh name the MCP endpoint as the token's resource, and the access token is sent only to that endpoint:
+
+```sh
 sum connections oauth start NOTION_CONNECTION_ID \
-  --client-id NOTION_OAUTH_CLIENT_ID \
-  --auth-endpoint https://api.notion.com/v1/oauth/authorize \
-  --token-endpoint https://api.notion.com/v1/oauth/token \
-  --identity-endpoint https://api.notion.com/v1/users/me \
   --redirect-uri http://127.0.0.1:8766/callback \
-  --client-secret-stdin \
   --json
 ```
+
+If Notion later rejects the registered client, the connection reports that reauthorization is required and Sum does not register a new client on its own; rerun the start with `--register-client` to register a replacement.
+Replacing or reconnecting the connection starts a new account epoch, so its next start registers a new client.
 
 Open each printed authorization URL in the correct browser account, copy the full redirect URL after approval, and paste it at the private prompt while completing the exact attempt without putting the code in shell arguments:
 
@@ -525,6 +533,9 @@ Custom views accept `/views`, `/view-inspect`, `/view-evaluate`, `/view-custom-s
 Shared connections are host-owned provider identities separate from engine sign-in accounts and HC machines.
 The host keeps OAuth credentials in encrypted owner-only file custody under its runtime state directory; task-scoped capability tokens carry no credential material.
 Relay-mode OAuth callbacks require an HMAC-SHA256 signature over the exact attempt, state, connection, code, and millisecond relay timestamp, and provider or token-endpoint redirects are not followed with credentials.
+Hosted MCP connections discover their authorization server from the endpoint's `WWW-Authenticate` challenge, its protected-resource metadata (RFC 9728), and the authorization server's metadata (RFC 8414); discovery fails closed on a resource or issuer mismatch, a non-HTTPS endpoint, missing PKCE S256, missing dynamic client registration, or oversized, malformed, or redirected metadata.
+They register one public client (RFC 7591) per account epoch, bind every token request to the MCP resource (RFC 8707), check the authorization response issuer when the server advertises it (RFC 9207), and take the account identity from the token response rather than an identity endpoint.
+Refreshes store each rotated refresh token, treat `invalid_grant` as terminal, and are serialized within the single host process, which holds the exclusive runtime lock.
 Mutating provider writes use durable idempotent action intents, preserve uncertain outcomes across restart or identity replacement, and require explicit reconciliation instead of blind replay.
 Provider-required questions are provider operations rather than Sum permission grants, and reconnecting clients restore their exact pending or settled state from the host snapshot.
 The typed catalog is deliberately narrow: Notion search, page read, page update, and brief append; Google Drive search and Docs read; and GitHub repository, CI-run, and pull-request reads.
