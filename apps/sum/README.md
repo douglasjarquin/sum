@@ -362,7 +362,10 @@ A host selection has one 40-second deadline covering its preparation, the helper
 The helper gets what remains of that deadline after 3 seconds are kept back to save the outcome, so a live selection gives it at most 37 seconds instead of the usual five.
 The routing contract allows a helper deadline shorter than the sum of the per-context deadlines, and when it is reached the whole selection ends as `timed-out` with no worker chosen, not as missing evidence for some contexts.
 That budget fits at most three contexts that each reach the ten-second meter deadline; more slow contexts, or a slow preparation, end the selection as `timed-out`, so retry once the meter recovers or unset `SUM_REMAINDER_BIN`.
-A selection that misses the host deadline after the helper answers saves nothing and returns a `selection_timed_out` error, so the task never shows a decision that the client was told had failed.
+A selection that reaches the host deadline before its outcome is saved saves nothing and returns a `selection_timed_out` error.
+If the outcome was saved and the deadline then passes, or reading it back fails, the request returns a `selection_readback_failed` error that says the outcome was saved; inspect the task to see it.
+A saved refusal is returned as the refusal itself.
+The host never saves an outcome after its own deadline, but a client that disconnects or stops waiting does not undo an outcome that was already saved.
 Remainder may refresh its own cache and query the provider's usage meter under its own contract; selection never invokes a model.
 The host forwards only `PATH`, `HOME`, and `XDG_DATA_HOME` to that helper so Remainder can resolve the default credential context itself; Sum never reads or forwards credential values.
 A template whose launch wrapper binds its own credential context is collected with that bound context instead.

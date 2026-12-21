@@ -156,3 +156,56 @@ func TestSelectDeadlineFitsInsideTheClientRequestDeadline(t *testing.T) {
 		t.Fatal("select deadline errors are not typed")
 	}
 }
+
+// promptDecisionRoutes answers a select at once with its envelope, so the
+// select reaches persistence well inside its deadline.
+type promptDecisionRoutes struct {
+	delegationRouteFake
+	envelope route.Envelope
+}
+
+func (r *promptDecisionRoutes) Invoke(ctx context.Context, checkout, target string, timeout time.Duration, args []string) (route.Envelope, error) {
+	if len(args) == 0 || args[0] != "select" {
+		return r.delegationRouteFake.Invoke(ctx, checkout, target, timeout, args)
+	}
+	return r.envelope, nil
+}
+
+// A select whose outcome was committed before its deadline passed must never
+// be reported as unsaved: the client learns that the outcome was saved, and
+// the task shows the same outcome. The hook stands in for slow storage or
+// scheduling that exhausts the deadline between the save and its readback.
+func TestCommittedSelectionIsNeverReportedUnsavedWhenTheDeadlinePassesBeforeReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		envelope  route.Envelope
+		wantState string
+		wantKind  string
+		wantError string
+	}{
+		{name: "completed", envelope: allowanceEnvelope(), wantState: "completed", wantKind: "selection_readback_failed", wantError: "was saved"},
+		{name: "resolver-failed", envelope: route.Envelope{Schema: route.InvocationSchema, State: "failed", Diagnostics: []string{"resolver failed"}}, wantState: "failed", wantKind: "selection_readback_failed", wantError: "was saved"},
+		// The saved refusal is itself the outcome, so its own error is returned.
+		{name: "refused", envelope: route.Envelope{Schema: route.InvocationSchema, State: "completed", Output: []byte(`{}`)}, wantState: "refused", wantError: "route decision is not usable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, call, _ := serveSelection(t)
+			defer h.Close()
+			h.selectBounds = selectTiming{deadline: 500 * time.Millisecond, reserve: 100 * time.Millisecond}
+			h.SetRoutes(&promptDecisionRoutes{envelope: tc.envelope})
+			h.afterSelectionSaveForTest = func(ctx context.Context) { <-ctx.Done() }
+			task := startSelectionTask(t, call, "saved-"+tc.name)
+			selected := call(protocol.Request{Version: protocol.Version, Command: "select-worker", Space: "work", TaskID: task, Role: "worker", Cwd: t.TempDir()})
+			if selected.Error == "" || selected.ErrorKind == "selection_timed_out" || strings.Contains(selected.Error, "no decision was saved") {
+				t.Fatalf("a committed selection was reported as unsaved: %+v", selected)
+			}
+			if selected.ErrorKind != tc.wantKind || !strings.Contains(selected.Error, tc.wantError) {
+				t.Fatalf("error kind %q, error %q; want kind %q containing %q", selected.ErrorKind, selected.Error, tc.wantKind, tc.wantError)
+			}
+			inspected := call(protocol.Request{Version: protocol.Version, Command: "inspect-task", Space: "work", TaskID: task})
+			if inspected.Task == nil || inspected.Task.Selection == nil || inspected.Task.Selection.State != tc.wantState {
+				t.Fatalf("the task does not show the committed %s selection: %+v", tc.wantState, inspected.Task)
+			}
+		})
+	}
+}

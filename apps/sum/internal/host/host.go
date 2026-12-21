@@ -83,6 +83,9 @@ type Host struct {
 	attachReadbackTimeout    time.Duration
 	controlTimeout           time.Duration
 	afterLaunchRecordForTest func()
+	// afterSelectionSaveForTest runs after a select's outcome is committed
+	// and before it is read back.
+	afterSelectionSaveForTest func(context.Context)
 }
 
 func Open(dir string) (*Host, error) {

@@ -77,33 +77,53 @@ func (h *Host) lockPublication(id int64) func() {
 }
 
 // selectWorker runs one host select under a single deadline that covers
-// preparation, the resolver, and persistence, so every caller, including a
-// protocol client waiting LongRequestTimeout, receives the outcome that was
-// saved. A select that misses the deadline saves no decision.
+// preparation, the resolver, persistence, and readback, so every caller,
+// including a protocol client waiting LongRequestTimeout, receives the outcome
+// that was saved. A select that misses the deadline before its outcome is
+// committed saves nothing and says so; once the outcome is committed, a
+// deadline or other failure while reading it back is reported as a saved
+// outcome that could not be read, never as an unsaved one.
 func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
 	timing := h.selectTiming()
 	ctx, cancel := context.WithTimeout(ctx, timing.deadline)
 	defer cancel()
-	task, err := h.decideWorker(ctx, req, now, timing.reserve)
-	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, errSelectionTimedOut) {
-		return store.WorkTask{}, selectDeadlineError(err)
+	committed, err := h.decideWorker(ctx, req, now, timing.reserve)
+	if !committed {
+		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, errSelectionTimedOut) {
+			return store.WorkTask{}, selectDeadlineError(err)
+		}
+		return store.WorkTask{}, err
 	}
-	return task, err
+	if h.afterSelectionSaveForTest != nil {
+		h.afterSelectionSaveForTest(ctx)
+	}
+	if err != nil {
+		// The refusal itself is the committed outcome.
+		return store.WorkTask{}, err
+	}
+	task, err := h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+	if err != nil {
+		return store.WorkTask{}, fmt.Errorf("%w: %v", errSelectionUnread, err)
+	}
+	return task, nil
 }
 
-func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64, reserve time.Duration) (store.WorkTask, error) {
+// decideWorker runs the resolver for one select and saves its outcome. It
+// reports whether that outcome was committed; a committed refusal is returned
+// as its error.
+func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64, reserve time.Duration) (bool, error) {
 	if req.Role == "" || req.Cwd == "" {
-		return store.WorkTask{}, errors.New("role and launch directory are required")
+		return false, errors.New("role and launch directory are required")
 	}
 	if !route.KnownPreference(req.Preference) {
-		return store.WorkTask{}, errors.New("unknown allowance preference")
+		return false, errors.New("unknown allowance preference")
 	}
 	if !accountEvidenceAllowed(h.accountEvidence, req.AccountEvidence) {
-		return store.WorkTask{}, errors.New("account evidence is not usable")
+		return false, errors.New("account evidence is not usable")
 	}
 	cwd, err := canonicalPath(req.Cwd)
 	if err != nil {
-		return store.WorkTask{}, err
+		return false, err
 	}
 	args := []string{"select", "--role", req.Role, "--task-id", taskKey(store.WorkTask{ID: req.TaskID}), "--launch-cwd", cwd, "--context", req.Space}
 	if req.PolicyPath != "" {
@@ -138,23 +158,23 @@ func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64
 	}
 	for _, file := range req.Remainder {
 		if err = regularEvidence(file); err != nil {
-			return store.WorkTask{}, err
+			return false, err
 		}
 		args = append(args, "--remainder-file", file)
 	}
 	live, err := h.remainderLive()
 	if err != nil {
-		return store.WorkTask{}, err
+		return false, err
 	}
 	args = append(args, live...)
 	templates, err := installedTemplatesDir()
 	if err != nil {
-		return store.WorkTask{}, err
+		return false, err
 	}
 	args = append(args, "--templates-dir", templates)
 	bound, bindErr := h.boundNamespace(ctx, req, nil, cwd)
 	if bindErr != nil {
-		return store.WorkTask{}, bindErr
+		return false, bindErr
 	}
 	if bound != "" {
 		req.Coordination = bound
@@ -162,7 +182,7 @@ func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64
 	if req.Coordination != "" {
 		facts, factsErr := h.occupancyFacts(ctx, req.PolicyPath, req.Coordination, cwd)
 		if factsErr != nil {
-			return store.WorkTask{}, factsErr
+			return false, factsErr
 		}
 		if facts != "" {
 			defer os.Remove(facts)
@@ -171,11 +191,11 @@ func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64
 	}
 	timeout := resolverBudget(ctx, len(live) > 0, reserve)
 	if timeout <= 0 {
-		return store.WorkTask{}, selectDeadlineError(context.DeadlineExceeded)
+		return false, selectDeadlineError(context.DeadlineExceeded)
 	}
 	envelope, err := h.selectRoutes(len(live) > 0).Invoke(ctx, h.helperCheckout, cwd, timeout, args)
 	if err != nil {
-		return store.WorkTask{}, err
+		return false, err
 	}
 	accepted, err := route.AcceptDecision(req.Pin, req.Role, req.Preference, envelope, nil)
 	record := store.Selection{
@@ -205,7 +225,7 @@ func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64
 	}
 	if root, rootErr := comparableCheckout(cwd); rootErr != nil {
 		if req.Coordination != "" {
-			return store.WorkTask{}, rootErr
+			return false, rootErr
 		}
 	} else {
 		scope["checkout"] = root
@@ -216,7 +236,7 @@ func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64
 	if req.Operation == "routine-synthesize" && record.Template != "" {
 		execution, executionErr := synthesisExecutionEvidence(ctx, h, req, &record, scope)
 		if executionErr != nil {
-			return store.WorkTask{}, executionErr
+			return false, executionErr
 		}
 		scope[executionModelKey] = execution.Model
 		scope[executionTemplateKey] = execution.Template
@@ -233,11 +253,11 @@ func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64
 		// The caller may already have been told the select failed; never
 		// save an outcome it will not receive.
 		h.scopeMu.Unlock()
-		return store.WorkTask{}, err
+		return false, err
 	}
 	if err = h.guardCustody(ctx, cwd, req.Coordination, false); err != nil {
 		h.scopeMu.Unlock()
-		return store.WorkTask{}, err
+		return false, err
 	}
 	if decisionErr != nil {
 		record.State = "refused"
@@ -246,16 +266,16 @@ func (h *Host) decideWorker(ctx context.Context, req protocol.Request, now int64
 		_, saveErr := h.store.SaveSelection(ctx, req.Space, req.TaskID, record)
 		h.scopeMu.Unlock()
 		if saveErr != nil {
-			return store.WorkTask{}, saveErr
+			return false, saveErr
 		}
-		return store.WorkTask{}, decisionErr
+		return true, decisionErr
 	}
 	_, err = h.store.SaveSelection(ctx, req.Space, req.TaskID, record)
 	h.scopeMu.Unlock()
 	if err != nil {
-		return store.WorkTask{}, err
+		return false, err
 	}
-	return h.store.InspectTask(ctx, req.Space, req.TaskID, now)
+	return true, nil
 }
 
 // remainderProviders are the providers sum-route can collect live. The helper
@@ -300,6 +320,10 @@ func (h *Host) selectTiming() selectTiming {
 // errSelectionTimedOut marks a select that missed its host deadline before
 // any outcome was saved.
 var errSelectionTimedOut = errors.New("selection did not finish within its host deadline; no decision was saved")
+
+// errSelectionUnread marks a select whose outcome was saved but could not be
+// read back, for example because the host deadline passed after the save.
+var errSelectionUnread = errors.New("selection was saved but could not be read back; inspect the task for the saved outcome")
 
 func selectDeadlineError(err error) error {
 	return fmt.Errorf("%w: %v", errSelectionTimedOut, err)

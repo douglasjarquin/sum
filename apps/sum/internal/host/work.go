@@ -421,6 +421,9 @@ func (h *Host) handleTask(req protocol.Request) protocol.Response {
 		if errors.Is(err, errSelectionTimedOut) {
 			response.ErrorKind = "selection_timed_out"
 		}
+		if errors.Is(err, errSelectionUnread) {
+			response.ErrorKind = "selection_readback_failed"
+		}
 		return response
 	}
 	response.Task = &task
