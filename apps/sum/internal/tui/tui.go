@@ -156,11 +156,13 @@ type model struct {
 		url       string
 		expiresAt int64
 	}
-	// pendingIdentity is the identity a hosted MCP sign-in returned for a
-	// connection that did not name its member and workspace. It stays on
-	// screen until the operator settles it.
-	pendingIdentity  *pendingIdentity
-	credentialStates map[string]string
+	// pendingIdentities are the identities hosted MCP sign-ins returned for
+	// connections that did not name their member and workspace, one per
+	// attempt, in the order they arrived. The host holds each one
+	// separately, so each stays on screen until it is settled or the host's
+	// hold on it ends.
+	pendingIdentities []pendingIdentity
+	credentialStates  map[string]string
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -376,6 +378,12 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.everConnected = true
 		m.disconnectSeen = false
 		m.notice = msg.err.Error()
+		if msg.command == "confirm-connection-identity" && identitySettledElsewhere(msg.err) {
+			// The host no longer holds this identity, so it is off screen.
+			m.pendingIdentities = dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool {
+				return pending.connectionID == msg.connectionID && pending.attemptID == msg.attemptID
+			})
+		}
 		if msg.send && m.pending != nil {
 			if err := clearPending(m.outbox, m.pending.RequestID); err != nil {
 				m.notice = err.Error()
@@ -548,9 +556,10 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 		m.notice = "attach refused: host did not return a verified absolute HC socket"
 	}
-	if msg.command == "start-connection-auth" && msg.err == nil && m.pendingIdentity != nil && m.pendingIdentity.connectionID == msg.connectionID {
-		// A new start drops whatever the host held for the connection.
-		m.pendingIdentity = nil
+	if msg.err == nil && (msg.command == "start-connection-auth" || msg.command == "replace-connection-account" || msg.command == "reconnect-connection" || msg.command == "remove-connection") {
+		// A new start, a replacement, or a removal drops whatever the host
+		// held for the connection.
+		m.pendingIdentities = dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool { return pending.connectionID == msg.connectionID })
 	}
 	if msg.command == "start-connection-auth" && msg.err == nil && msg.value.AuthorizationURL != "" {
 		m.pendingAuthorization.attemptID = msg.value.AuthAttemptID
@@ -566,10 +575,13 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.notice = identityBindingNotice(*msg.value.OAuthIdentityBinding)
 	}
 	if binding := msg.value.OAuthIdentityBinding; msg.command == "complete-connection-auth" && msg.err == nil && binding != nil && binding.State == store.IdentityBindingPending {
-		m.pendingIdentity = &pendingIdentity{connectionID: msg.connectionID, attemptID: msg.attemptID, identity: binding.ConnectionIdentity}
+		held := pendingIdentity{connectionID: msg.connectionID, attemptID: msg.attemptID, identity: binding.ConnectionIdentity}
+		m.pendingIdentities = append(dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool { return pending.attemptID == held.attemptID }), held)
 	}
-	if msg.command == "confirm-connection-identity" && m.pendingIdentity != nil && m.pendingIdentity.connectionID == msg.connectionID && m.pendingIdentity.attemptID == msg.attemptID && (msg.err == nil || identitySettledElsewhere(msg.err)) {
-		m.pendingIdentity = nil
+	if msg.command == "confirm-connection-identity" {
+		m.pendingIdentities = dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool {
+			return pending.connectionID == msg.connectionID && pending.attemptID == msg.attemptID
+		})
 	}
 	if msg.mutation || msg.decision || msg.send {
 		return m, m.snapshot()

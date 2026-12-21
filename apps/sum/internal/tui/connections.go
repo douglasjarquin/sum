@@ -422,36 +422,57 @@ type pendingIdentity struct {
 	identity     store.ConnectionIdentity
 }
 
+// dropPendingIdentities returns the pending identities without those drop
+// matches, keeping their order.
+func dropPendingIdentities(pending []pendingIdentity, drop func(pendingIdentity) bool) []pendingIdentity {
+	kept := make([]pendingIdentity, 0, len(pending))
+	for _, held := range pending {
+		if !drop(held) {
+			kept = append(kept, held)
+		}
+	}
+	return kept
+}
+
 // identitySettledElsewhere reports a confirmation the host refused because
 // it no longer holds the identity: it was settled, it expired, or
-// authorization restarted.
+// authorization restarted. Only an answer from the host says so.
 func identitySettledElsewhere(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "no returned identity awaits confirmation")
+	return rejectionOf(err) != nil && strings.Contains(err.Error(), "no returned identity awaits confirmation")
 }
 
 // renderIdentityConfirmation wraps, at the given width, everything the
-// operator needs to settle a returned identity: the connection, the attempt,
-// both identifiers that would be bound, and the exact commands.
+// operator needs to settle each returned identity: its connection, its
+// attempt, both identifiers that would be bound, and the exact commands.
+// Guidance that applies to every one is shown once, after them.
 func (m model) renderIdentityConfirmation(width int) []string {
-	pending := m.pendingIdentity
-	if pending == nil {
+	if len(m.pendingIdentities) == 0 {
 		return nil
 	}
-	name := pending.identity.WorkspaceName
-	if name == "" {
-		name = "no workspace name returned"
-	}
-	connection, attempt := safeText(pending.connectionID), safeText(pending.attemptID)
 	lines := []string{"Confirm the identity this sign-in returned"}
+	if len(m.pendingIdentities) > 1 {
+		lines = []string{"Confirm the identities these " + strconv.Itoa(len(m.pendingIdentities)) + " sign-ins returned, each on its own"}
+	}
+	for _, pending := range m.pendingIdentities {
+		name := pending.identity.WorkspaceName
+		if name == "" {
+			name = "no workspace name returned"
+		}
+		connection, attempt := safeText(pending.connectionID), safeText(pending.attemptID)
+		for _, text := range []string{
+			"Connection " + connection + " · attempt " + attempt,
+			"Member user id: " + safeText(pending.identity.AccountID),
+			"Workspace id: " + safeText(pending.identity.WorkspaceID),
+			"Workspace name: " + safeText(name),
+			"Accept: /connection-oauth-confirm " + connection + " " + attempt + " accept",
+			"Decline: /connection-oauth-confirm " + connection + " " + attempt + " decline",
+		} {
+			lines = appendWrapped(lines, text, width)
+		}
+	}
 	for _, text := range []string{
-		"Connection " + connection + " · attempt " + attempt,
-		"Member user id: " + safeText(pending.identity.AccountID),
-		"Workspace id: " + safeText(pending.identity.WorkspaceID),
-		"Workspace name: " + safeText(name),
-		"Accepting binds exactly these two ids; a workspace name cannot tell apart workspaces or members that share it.",
-		"Accept: /connection-oauth-confirm " + connection + " " + attempt + " accept",
-		"Decline: /connection-oauth-confirm " + connection + " " + attempt + " decline",
-		"Nothing is stored until you accept. The host holds this sign-in in memory for five minutes; after that or a host restart, run /connection-oauth-start again. For certainty, decline and set checked ids with /connection-replace.",
+		"Accepting binds exactly the two ids shown; a workspace name cannot tell apart workspaces or members that share it. Every later sign-in must return both ids, and they must match; a refresh checks only the ids it returns.",
+		"Nothing is stored until you accept. The host holds each sign-in in memory for five minutes; after that or a host restart, run /connection-oauth-start again. For certainty, decline and set checked ids with /connection-replace.",
 	} {
 		lines = appendWrapped(lines, text, width)
 	}

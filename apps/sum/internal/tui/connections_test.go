@@ -3,6 +3,7 @@ package tui
 import (
 	"encoding/json/jsontext"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -285,8 +286,118 @@ func TestIdentityConfirmationRendersWhole(t *testing.T) {
 			}
 			next, _ = m.Update(response{command: "confirm-connection-identity", connectionID: connectionID, attemptID: attemptID, mutation: true, value: protocol.Response{OAuthIdentityBinding: &store.IdentityBinding{ConnectionIdentity: binding.ConnectionIdentity, State: store.IdentityBindingBound}}})
 			m = next.(model)
-			if m.pendingIdentity != nil || strings.Contains(m.View().Content, "Confirm the identity") {
+			if len(m.pendingIdentities) != 0 || strings.Contains(m.View().Content, "Confirm the identity") {
 				t.Fatalf("width %d: the settled identity is still awaiting confirmation", width)
+			}
+		}
+	}
+}
+
+// assertIdentityShown fails unless the rendered view shows each value whole on
+// one line and each settle command for the attempt whole once wrapping is
+// undone.
+func assertIdentityShown(t *testing.T, label, rendered, connectionID, attemptID string, values ...string) {
+	t.Helper()
+	lines := strings.Split(rendered, "\n")
+	for _, whole := range append([]string{connectionID, attemptID}, values...) {
+		found := false
+		for _, line := range lines {
+			found = found || strings.Contains(line, whole)
+		}
+		if !found {
+			t.Fatalf("%s: no line shows %q whole:\n%s", label, whole, rendered)
+		}
+	}
+	flowed := strings.Join(strings.Fields(rendered), " ")
+	for _, command := range []string{"/connection-oauth-confirm " + connectionID + " " + attemptID + " accept", "/connection-oauth-confirm " + connectionID + " " + attemptID + " decline"} {
+		if !strings.Contains(flowed, command) {
+			t.Fatalf("%s: the command %q is not shown whole:\n%s", label, command, rendered)
+		}
+	}
+}
+
+// Two connections can each await confirmation of a returned identity at once:
+// the host holds both. Completing B before answering A keeps A on screen, and
+// settling B leaves A, whole, until A is settled or its hold ends.
+func TestEveryPendingIdentityStaysOnScreenUntilSettled(t *testing.T) {
+	type held struct{ connectionID, attemptID, member, workspace, name string }
+	a := held{"cn_01a29816-edbd-727e-878e-632b1793a73d", "oa_01a29816-ee0c-7d2a-9a51-4f0d2c6e8b17", "4f1c2b9a-8e4d-4f30-92ab-45cd6e7f8a90", "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", "Operations"}
+	b := held{"cn_01a29817-1b2c-7d3e-8f40-5a6b7c8d9e0f", "oa_01a29817-2c3d-7e4f-9051-6b7c8d9e0f1a", "7e6d5c4b-3a29-4180-9f7e-6d5c4b3a2918", "1f2e3d4c-5b6a-4798-8a7b-6c5d4e3f2a1b", "Marketing"}
+	complete := func(m model, h held) model {
+		binding := &store.IdentityBinding{ConnectionIdentity: store.ConnectionIdentity{AccountID: h.member, WorkspaceID: h.workspace, WorkspaceName: h.name}, State: store.IdentityBindingPending}
+		next, _ := m.Update(response{command: "complete-connection-auth", connectionID: h.connectionID, attemptID: h.attemptID, mutation: true, value: protocol.Response{OAuthIdentityBinding: binding, CredentialState: "unavailable"}})
+		return next.(model)
+	}
+	settle := func(m model, h held, state string) model {
+		next, _ := m.Update(response{command: "confirm-connection-identity", connectionID: h.connectionID, attemptID: h.attemptID, mutation: true, value: protocol.Response{OAuthIdentityBinding: &store.IdentityBinding{ConnectionIdentity: store.ConnectionIdentity{AccountID: h.member, WorkspaceID: h.workspace, WorkspaceName: h.name}, State: state}}})
+		return next.(model)
+	}
+	for _, width := range []int{80, 160} {
+		for _, surface := range []string{"Connections", "Tasks"} {
+			label := fmt.Sprintf("width %d %s", width, surface)
+			// Tall enough to show both confirmations at once.
+			m := model{width: width, height: 60, surface: surface}
+			m = complete(m, a)
+			m = complete(m, b)
+			both := m.View().Content
+			assertIdentityShown(t, label+", A and B pending", both, a.connectionID, a.attemptID, a.member, a.workspace, "Workspace name: "+a.name)
+			assertIdentityShown(t, label+", A and B pending", both, b.connectionID, b.attemptID, b.member, b.workspace, "Workspace name: "+b.name)
+			if !strings.Contains(both, "these 2 sign-ins") {
+				t.Fatalf("%s: the view does not say two identities await confirmation:\n%s", label, both)
+			}
+			for _, line := range m.renderIdentityConfirmation(width) {
+				if len([]rune(line)) >= width {
+					t.Fatalf("%s: confirmation line overflows: %q", label, line)
+				}
+			}
+
+			// Settling B, at an ordinary terminal height, leaves A whole.
+			m.height = 24
+			m = settle(m, b, store.IdentityBindingDeclined)
+			afterB := m.View().Content
+			assertIdentityShown(t, label+", after B was declined", afterB, a.connectionID, a.attemptID, a.member, a.workspace, "Workspace name: "+a.name, "five minutes")
+			// The notice reports B's declined ids; nothing asks to settle B.
+			for _, gone := range []string{b.connectionID, b.attemptID, "Workspace id: " + b.workspace, "Member user id: " + b.member} {
+				if strings.Contains(afterB, gone) {
+					t.Fatalf("%s: settled B still awaits confirmation (%q):\n%s", label, gone, afterB)
+				}
+			}
+			if !strings.Contains(afterB, "Confirm the identity this sign-in returned") {
+				t.Fatalf("%s: the view does not show one identity awaiting confirmation:\n%s", label, afterB)
+			}
+
+			// A new start, a refused confirmation, or settling B again does
+			// not touch A; a new start for A's connection ends A's hold.
+			for _, other := range []response{
+				{command: "start-connection-auth", connectionID: b.connectionID, mutation: true, value: protocol.Response{AuthAttemptID: "oa_other", AuthorizationURL: "https://auth.example.test/authorize"}},
+				{command: "confirm-connection-identity", connectionID: a.connectionID, attemptID: a.attemptID, mutation: true, err: errors.New("host unreachable")},
+				{command: "remove-connection", connectionID: b.connectionID, mutation: true},
+			} {
+				next, _ := m.Update(other)
+				m = next.(model)
+			}
+			assertIdentityShown(t, label+", after unrelated results", m.View().Content, a.connectionID, a.attemptID, a.member, a.workspace)
+			next, _ := m.Update(response{command: "start-connection-auth", connectionID: a.connectionID, mutation: true, value: protocol.Response{AuthAttemptID: "oa_again", AuthorizationURL: "https://auth.example.test/authorize"}})
+			m = next.(model)
+			if len(m.pendingIdentities) != 0 || strings.Contains(m.View().Content, a.attemptID) {
+				t.Fatalf("%s: a restarted authorization left A awaiting confirmation", label)
+			}
+
+			// A confirmation the host refuses because it no longer holds the
+			// identity removes it; settling it removes it too.
+			m = complete(complete(m, a), b)
+			next, _ = m.Update(response{command: "confirm-connection-identity", connectionID: b.connectionID, attemptID: b.attemptID, mutation: true, err: &protocol.Rejection{Message: "connection is paused"}})
+			m = next.(model)
+			assertIdentityShown(t, label+", after a refusal for another reason", m.View().Content, b.connectionID, b.attemptID, b.member, b.workspace)
+			next, _ = m.Update(response{command: "confirm-connection-identity", connectionID: a.connectionID, attemptID: a.attemptID, mutation: true, err: &protocol.Rejection{Message: "no returned identity awaits confirmation for this connection and attempt: it was already settled, it expired, or authorization restarted; run oauth start again"}})
+			m = next.(model)
+			assertIdentityShown(t, label+", after A's hold ended", m.View().Content, b.connectionID, b.attemptID, b.member, b.workspace)
+			if strings.Contains(m.View().Content, a.attemptID) {
+				t.Fatalf("%s: A is shown after the host refused it as no longer held", label)
+			}
+			m = settle(m, b, store.IdentityBindingBound)
+			if len(m.pendingIdentities) != 0 || strings.Contains(m.View().Content, "Confirm the identit") {
+				t.Fatalf("%s: a settled identity is still awaiting confirmation", label)
 			}
 		}
 	}
