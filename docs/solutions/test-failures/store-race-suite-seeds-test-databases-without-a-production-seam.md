@@ -46,7 +46,7 @@ Tests are split by subject:
 
 - Tests whose subject is migration, schema creation, or schema validation keep opening new paths and their own historical fixtures.
   These are all tests in `migration_test.go`, `schema_ownership_test.go`, `version_guard_test.go`, `foreign_database_test.go`, and `foreign_schema_test.go`, the `TestDomainMigration*` tests, `TestEventMigrationFromVersionSevenPreservesData`, `TestApprovedVersion1DatabaseGainsWorkTables`, and `TestLaunchSchemaOmitsTheCommandScalar`.
-- Every other test opens a seeded copy.
+- Every other test that opens a store uses a seeded copy.
 
 A copy is only equivalent to a fresh database if migration writes schema and no rows.
 If a migration ever wrote a per-database identity, every seeded copy would share it, and tests such as `TestOriginalWorkerNameDistinguishesSeparateStoresAfterReopen` would stop meaning what they say.
