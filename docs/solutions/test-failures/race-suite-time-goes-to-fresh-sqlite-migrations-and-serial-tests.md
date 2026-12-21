@@ -28,7 +28,7 @@ On a loaded machine the package timed out and then passed on a rerun, which made
 - `go test -json -race -count=1 ./internal/host/...` showed one 113 second test and a long tail of tests that each took 0.8 to 1 second, whatever they checked.
 - Table-driven tests scaled with their row count, at about 0.9 seconds per subtest.
 - No host test called `t.Parallel`, so 290 tests ran one at a time on a 14-core machine.
-- After the speedup, whole-package runs under heavy artificial load failed in tests no change had touched: fixture writes returned `database is locked (5) (SQLITE_BUSY)`, and a routine restart test missed its two-second wait.
+- After the speedup, whole-package runs under heavy artificial load failed in three tests to which this branch had added `t.Parallel()`: fixture writes returned `database is locked (5) (SQLITE_BUSY)`, and a routine restart test missed its two-second wait.
 
 ## What Didn't Work
 
@@ -123,12 +123,15 @@ Five iterations with `-count=5` now finish in about 400 seconds, inside the defa
 
 Twelve busy loops on the same 14 CPUs, at one-minute load averages of 32 to 58, failed 5 of 8 whole-package runs.
 A routine restart test failed in 4 of them, and a fixture write failed with `SQLITE_BUSY` in 2.
-None of those tests had changed.
+The fixtures' raw database opens and the restart test's two-second poll predated parallelization, but this branch added `t.Parallel()` to all three tests that failed.
 The same 22 affected tests passed every one of 15 loaded iterations on the base, where they run one at a time, and on the candidate when only they were selected.
-So the defects were already latent, and only the full parallel phase, with dozens of disposable hosts competing for starved CPUs, stretched the timing far enough to expose them.
+The failures appeared only in the full parallel runs sampled, with dozens of disposable hosts competing for starved CPUs.
+That comparison changes scheduling and seeding together, so it cannot say which one stretched the timing, and it does not prove the serial tests could never fail.
 
 A served host keeps writing on its own.
-Its routine scheduler ticks at least once a second, and every tick opens a write transaction for `RevalidateProviderQuestions`, whose `UPDATE` takes SQLite's write lock even when no row matches.
+Its routine loop runs a scheduler tick on each signal from the routine service and on a one-second ticker.
+Ticks run one at a time, so a slow tick delays the next one.
+A tick that lists its due routines then opens a write transaction for `RevalidateProviderQuestions`, whose `UPDATE` takes SQLite's write lock even when no row matches.
 `store.Open` gives the host's connection a 5 second busy timeout, but the fixtures opened `state.sqlite` with a bare `sql.Open`, whose busy timeout is zero.
 Such a handle fails as soon as one of its writes meets a tick's transaction, and starved CPUs hold those transactions open long enough for the two to meet.
 Fixtures that change a served runtime's rows now open it through `openRuntimeDatabaseForTest`, which applies the store's busy timeout and foreign keys, so they wait for the lock exactly as the host's own connection does.
