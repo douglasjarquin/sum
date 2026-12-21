@@ -35,6 +35,9 @@ On a loaded machine the package timed out and then passed on a rerun, which made
   The old test never reached the limit it was named for, but its later requests ran real launches and real nonstart cleanup at three-digit task and intent IDs.
   A first redesign ran its 18 real requests before the bulk accumulation and only required some sourced starts, and review showed it passed when nonstart cleanup skipped intent IDs of 100 and above.
 - Raising a 30 millisecond test deadline to 2 seconds made a load-sensitive test pass, but it raised a timeout, and the test still passed when the guarded read ignored the caller's deadline.
+- A fake context that reported one fixed deadline but canceled on a clock started at the read let a host pass that forwarded the caller's deadline while canceling on an independent timer.
+- Timing a whole launch against a range from the injected bound to the production default still passed when the host substituted one second for the injected bound.
+- Exact outcome counts per planned request position still passed when an unrelated error rejected a request before its spawn, because that request sat where an injected failure was planned.
 
 ## Solution
 
@@ -58,8 +61,10 @@ A stale-socket test failed this way: its closed listener was still accepting in 
 
 Inject existing deadlines instead of waiting them out.
 One test waited out a 10 second verified-control default because its mock HC core stopped accepting, and the existing `controlTimeout` field already bounded that path.
-The test now asserts that the launch took at least the injected 250 milliseconds and less than the production default, so a host that ignores the injected value fails it.
-That failure still takes the full 10 seconds, because the wait it measures is the one being ignored.
+The test now builds the containment context the way the host does and requires its deadline to lie between clock readings taken just before and just after the call, each plus the injected 250 milliseconds.
+Those two readings bracket the deadline exactly, so load cannot fail the check, and a host that substitutes any other bound, one second or the 10 second default, fails it at once.
+The test keeps only a one-sided check that the launch lasted at least the injected bound, which shows that containment waited but not for how long.
+The real containment context is not reachable from a test without a production seam, so a change that bypassed the shared bound at all three containment call sites would still pass.
 
 Rebuild a scale test around the boundary it exists for, and keep the coverage its iteration count actually bought.
 `TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale` guards a review finding that per-launch knowledge handoff files could disable backup once they passed its 512-file artifact limit.
@@ -72,10 +77,15 @@ The test now sends 20 real requests through the socket in two phases of 10.
 The first phase runs before the bulk accumulation, and the second runs after it, at task and intent IDs past every bulk record.
 Each phase has four sourced starts, four sourceless starts, one sourced nonstart, and one sourceless nonstart.
 The test asserts those exact outcomes and the exact handoff file count after each phase and after the bulk step.
+It checks each request by what happened to it rather than by its planned position.
+Exactly one spawn reached the launcher and consumed any injected failure, the task holds the matching started or definitive nonstart record, and a nonstart fails with its own injected error.
+The request's own handoff file existed at the spawn and survives only a sourced start.
+Every late request must run above the largest bulk task and intent IDs, computed from the bulk records rather than assumed.
 Between the phases, 505 handoffs go through the same store and host steps a launch takes around the HC spawn, and the second phase's last sourced start writes the 513th handoff file.
 A calibration backup in a separate runtime proves the limit is still exactly 512, so a changed limit fails the test instead of silently leaving it below the boundary.
 The test takes about 23 seconds under `-race`, down from about 110.
-It catches all nine backup and cleanup mutations used in review, including the four the old test missed and the high-ID cleanup break the first redesign missed.
+It catches every backup, cleanup, and rejection mutation used in both reviews.
+These include the four the old test missed, the high-ID cleanup break the first redesign missed, and an unrelated rejection before the spawn that exact outcome counts alone accepted.
 
 This proof has limits.
 The bulk records skip the socket request, the checkout and scope checks, the HC spawn, readback, containment, and deferred cleanup.
@@ -84,10 +94,14 @@ With 20 real socket launches, the test no longer runs hundreds of real launches 
 Neither the old test nor the new one notices a restore that skips rebasing artifact paths onto the new runtime.
 
 Running in parallel exposed one tight wall-clock assumption: a 30 millisecond caller deadline had to cover race-instrumented task inspection before the read it guarded, and under load it expired first.
-Do not give such a deadline more time.
-Start its clock where the guarded operation starts instead.
-The test now passes a context whose fixed 30 millisecond deadline starts counting only when the recovery read begins, and it asserts that the read saw exactly that deadline.
-Setup under load can no longer spend the budget, and a read detached from the caller's deadline fails at once instead of waiting out its own 5 second bound.
+Do not give such a deadline more time, and do not fake a context whose reported deadline and cancellation disagree.
+Prove the two properties separately with real contexts so that no test waits on the deadline at all.
+One test gives the caller a real deadline and a read that returns at once, and asserts that List and the read received exactly that deadline.
+Another blocks the read until its context is done, cancels the caller with a distinct cause once the read signals that it is waiting, and asserts that the read saw that cause.
+No bound or independent timer can produce that cause, so a host that forwards the caller's deadline but cancels on its own clock fails.
+The 30 millisecond value is gone because nothing waits for a deadline any more, so it was not raised.
+The caller deadline is now 4 seconds, and it never elapses in a passing run.
+It must stay below the read's 5 second bound so that it is the deadline the read should receive, and it only has to outlast the setup before the read.
 
 On the same 14-core machine at a load average of about 4 to 5, with the optional Rust helpers built so the real resolver and judge tests also run, the package went from 493 seconds to 81 seconds.
 Five iterations with `-count=5` now finish in about 400 seconds, inside the default 600 second timeout.
@@ -104,11 +118,12 @@ Parallel tests overlap independent fixture work, while Go's ordering keeps every
 - Call `t.Parallel()` in new host tests that touch no process-global state, and prefer an existing per-host setter over `t.Setenv` when one exists.
 - Do not add a new process-global hook that parallel tests would read while a test changes it; Go only forbids that for the environment.
 - Do not make a test parallel if it needs a closed listener, port, or lock to be released everywhere at once; release paths that unlink or explicitly unlock are safe.
-- When a test only needs a deadline to expire, set the existing timeout field instead of waiting out a production default, and assert that the injected value bounded the wait.
-- When a short deadline must bound one operation, start its clock at that operation rather than raising it, and assert the deadline the operation actually received.
+- When a test only needs a deadline to expire, set the existing timeout field instead of waiting out a production default, and assert the injected value where it becomes a deadline, for example by bracketing that deadline between two clock readings, rather than timing the wait.
+- When a test must prove that an operation honors its caller's deadline, assert the deadline the operation received, and separately assert that the caller's cancellation, identified by its cause, ended it; do not raise the deadline or fake a context whose deadline and cancellation disagree.
 - When a test is named after a limit, assert that its state actually crosses that limit, and calibrate against the real limit rather than a copied constant.
 - Build bulk state for a scale test through the cheapest real API that applies the production validation.
   Keep full end-to-end runs both before and after the bulk state, cover each outcome in each group, and assert exact outcome counts.
+  Check each request by what actually happened to it, such as whether it reached the spawn and consumed its injected failure, rather than by its planned position.
 - Before cutting a scale test, list what its late iterations reach that its early ones do not, such as larger IDs, fuller directories, and cleanup at scale.
 - Remember that `-count=N` runs N full iterations inside one binary under one default timeout, so a single 100 second test caps how many iterations can fit.
 - Never fix a slow suite by raising `-timeout`, adding retries, or skipping tests in the default run.
