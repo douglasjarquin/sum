@@ -650,7 +650,13 @@ func connectionsOAuthStart(ctx context.Context, client cliConn, args []string) e
 	}
 	fmt.Fprintf(cliStdout, "authorization attempt: %s (expires at %d)\n", response.AuthAttemptID, response.AuthExpiresAt)
 	fmt.Fprintf(cliStdout, "open this URL in your browser:\n%s\n", redact.String(response.AuthorizationURL))
-	fmt.Fprintf(cliStdout, "after the browser returns, complete with: sum connections oauth complete %s --attempt-id %s --redirect-url-stdin\n", connectionID, response.AuthAttemptID)
+	complete := fmt.Sprintf("sum connections oauth complete %s --attempt-id %s --redirect-url-stdin", connectionID, response.AuthAttemptID)
+	if *mode == "loopback" {
+		fmt.Fprintln(cliStdout, "when the browser says Sum connection authorization is complete, you are done.")
+		fmt.Fprintf(cliStdout, "only if the browser page asks you to, or its return never reached the host, complete with: %s\n", complete)
+	} else {
+		fmt.Fprintf(cliStdout, "after the browser returns, complete with: %s\n", complete)
+	}
 	return nil
 }
 
@@ -755,7 +761,7 @@ func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string
 			return errors.New("the host is holding a returned identity for confirmation that this command did not ask for")
 		}
 		fmt.Fprint(os.Stderr, describeReturnedIdentity(connection, binding.ConnectionIdentity))
-		answer, promptErr := prompt("Bind this connection to that member and workspace? Type yes to confirm, anything else declines: ")
+		answer, promptErr := prompt(identityConfirmationQuestion)
 		decision := "decline"
 		if promptErr == nil && (strings.EqualFold(answer, "yes") || strings.EqualFold(answer, "y")) {
 			decision = "accept"
@@ -799,10 +805,22 @@ func workspaceNameText(name string) string {
 	return name
 }
 
+const identityConfirmationQuestion = "Bind this connection to that member user id and workspace id? Type yes within five minutes to confirm; anything else declines: "
+
 // describeReturnedIdentity tells the operator, on their own terminal, which
 // member and workspace the sign-in returned before they bind the connection.
+// The two ids are what is bound; the workspace name only helps recognize the
+// workspace, and cannot tell apart workspaces or members that share a name.
 func describeReturnedIdentity(connection store.Connection, identity store.ConnectionIdentity) string {
-	return fmt.Sprintf("The sign-in for connection %s (%s) returned:\n  workspace: %s\n  workspace id: %s\n  member user id: %s\nNothing is stored until you confirm.\n", connection.ConnectionID, connection.AccountLabel, workspaceNameText(identity.WorkspaceName), identity.WorkspaceID, identity.AccountID)
+	return fmt.Sprintf(`The sign-in for connection %s (%s) returned:
+  member user id: %s
+  workspace id:   %s
+  workspace name: %s
+Confirming binds this connection to exactly that member user id and workspace id; every later sign-in and refresh must match them.
+The workspace name only helps you recognize the workspace: two workspaces, or two members, can share a name.
+If you need certainty, decline, and give this connection the ids you checked yourself with --account-id and --workspace-id (sum connections replace %s); a sign-in must then match them before anything is stored.
+Nothing is stored until you confirm. The host holds this sign-in in memory for five minutes: if that passes or the host restarts, run sum connections oauth start again.
+`, connection.ConnectionID, connection.AccountLabel, identity.AccountID, identity.WorkspaceID, workspaceNameText(identity.WorkspaceName), connection.ConnectionID)
 }
 
 // parseOAuthRedirect returns the code, state, and optional iss parameter

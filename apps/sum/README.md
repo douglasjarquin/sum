@@ -96,10 +96,15 @@ sum connections add --provider notion \
 ```
 
 A Notion connection does not need its member and workspace IDs up front.
-The first successful `oauth complete` shows the member ID, workspace ID, and workspace name Notion returned with the token, and binds the connection to them only after you confirm.
+The first successful `oauth complete` shows the member user ID, workspace ID, and workspace name Notion returned with the token, and binds the connection to the two IDs only after you confirm.
+The workspace name only helps you recognize the workspace: two workspaces, or two members, can share a name, so the IDs are what you are confirming.
 On a terminal it asks you to type `yes`; elsewhere, check the identity another way and pass `--accept-identity`; with neither, it refuses and stores nothing.
-After that first confirmation, every later sign-in and refresh must return the same member and workspace.
-If you already know both IDs, add `--account-id NOTION_USER_ID --workspace-id NOTION_WORKSPACE_ID` (both or neither), and they are checked strictly from the first sign-in.
+The host holds the returned sign-in in memory for five minutes while it waits for your answer; if that time passes or the host restarts, nothing was stored, and you run `oauth start` again.
+If you need certainty about which member and workspace the connection serves, supply both IDs yourself: add `--account-id NOTION_USER_ID --workspace-id NOTION_WORKSPACE_ID` (both or neither) when you register it, or give an existing connection them with `sum connections replace`.
+Supplied IDs are checked strictly from the first sign-in, and a sign-in that returns other IDs stores nothing.
+After binding, either way, every later sign-in must return the same member and workspace.
+A refresh is checked by this rule: each ID the refresh response carries must match the bound one, an ID it omits is accepted, and any mismatch stores nothing and asks for authorization again.
+Notion documents both IDs in the sign-in's token response but not in its refresh response, so whether a live refresh carries them is unverified until Sum is qualified against live Notion.
 Notion grants hosted MCP access only to workspace members, not guests, and a workspace admin can restrict which MCP clients members may connect.
 
 The Google connection's default server is Google's API root `https://www.googleapis.com`, which serves Drive search and the OAuth userinfo identity check.
@@ -126,6 +131,7 @@ Start Notion OAuth with only a loopback redirect URI.
 Sum asks the hosted MCP endpoint which authorization server protects it, checks that server's published metadata, and registers Sum as a public OAuth client there; the first start therefore creates a client registration at Notion, and the output reports `client_registration: registered`.
 Later starts on the same connection reuse that client and report `reused`, so keep the same redirect URI.
 A start changes nothing the current credential refreshes with: a new client or endpoint set takes effect only when its authorization completes, so an abandoned start leaves the connection refreshing as before, and the next start reuses the client it registered.
+Each credential records the client and authorization server that issued it, and a refresh never sends its refresh token anywhere else; a credential whose record does not match the connection's configuration asks for authorization again instead.
 The authorization request, code exchange, and every refresh name the MCP endpoint as the token's resource, and the access token is sent only to that endpoint:
 
 ```sh
@@ -136,16 +142,24 @@ sum connections oauth start NOTION_CONNECTION_ID \
 
 If Notion later rejects the registered client, the connection reports that reauthorization is required and Sum does not register a new client on its own; rerun the start with `--register-client` to register a replacement.
 Replacing or reconnecting the connection starts a new account epoch, so its next start registers a new client.
-A Notion connection authorized by an earlier release, with an operator-configured client, reports that reauthorization is required at its next refresh; run the start above to move it onto the hosted server's own OAuth.
+A Notion connection authorized by an earlier release, with an operator-configured client, is marked as requiring reauthorization when the host starts, before it serves anything and without any request, so its old token is never sent again; run the start above to move it onto the hosted server's own OAuth.
 
-Open each printed authorization URL in the correct browser account, copy the full redirect URL after approval, and paste it at the private prompt while completing the exact attempt without putting the code in shell arguments.
+Open each printed authorization URL in the correct browser account and approve.
+With a loopback redirect the host receives the browser's return and completes the sign-in itself, so when the browser says `Sum connection authorization is complete` you are done: that attempt is used, and running `oauth complete` for it afterwards fails.
+Run `oauth complete` only in two cases.
+First, a Notion connection still waiting for its identity: the loopback callback does not complete that sign-in, and the browser page names the `oauth complete` command to run, which shows the returned identity for confirmation.
+Second, a return that never reached the host, for example because the browser ran on another machine or the page could not load: copy the full redirect URL from the browser's address bar and paste it at the private prompt, never in shell arguments.
 A Notion connection completes only from the redirect URL, because Sum must check the `iss` it carries; `--code` and `--state` are refused before anything is submitted.
-For a Notion connection still waiting for its identity, the loopback callback does not complete the sign-in itself: the browser page names the `oauth complete` command to run, which then shows the returned identity for confirmation:
 
 ```sh
+# only when the browser page asks for it, or the return never reached the host
 sum connections oauth complete GOOGLE_CONNECTION_ID --attempt-id GOOGLE_ATTEMPT_ID --redirect-url-stdin --json
 sum connections oauth complete NOTION_CONNECTION_ID --attempt-id NOTION_ATTEMPT_ID --redirect-url-stdin --json
+```
 
+Then check both connections:
+
+```sh
 sum connections list --json
 sum connections inspect GOOGLE_CONNECTION_ID --json
 sum connections inspect NOTION_CONNECTION_ID --json

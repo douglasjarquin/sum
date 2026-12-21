@@ -10,6 +10,7 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth/mcpauthtest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
 // Every help form prints the same provider-specific synopses, so following any
@@ -211,5 +212,30 @@ func TestHostedConnectionIdentityIsConfirmedAtFirstCompletion(t *testing.T) {
 	}
 	if connection := connectionOf(secondID); connection["workspace_label"] != "Mine" {
 		t.Fatalf("operator workspace label after binding: %+v", connection)
+	}
+}
+
+// The terminal confirmation shows both identifiers on their own lines, says
+// they are what is bound, says why a workspace name is not enough and how to
+// supply checked ids instead, and says how long the host holds the sign-in.
+func TestReturnedIdentityConfirmationNamesWhatIsBound(t *testing.T) {
+	member := strings.Repeat("m", 36)
+	workspace := strings.Repeat("w", 36)
+	text := describeReturnedIdentity(store.Connection{ConnectionID: "cn_example", AccountLabel: "Notion"}, store.ConnectionIdentity{AccountID: member, WorkspaceID: workspace, WorkspaceName: "Operations"})
+	for _, want := range []string{
+		"\n  member user id: " + member + "\n",
+		"\n  workspace id:   " + workspace + "\n",
+		"\n  workspace name: Operations\n",
+		"binds this connection to exactly that member user id and workspace id",
+		"two workspaces, or two members, can share a name",
+		"--account-id and --workspace-id (sum connections replace cn_example)",
+		"holds this sign-in in memory for five minutes: if that passes or the host restarts, run sum connections oauth start again",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("confirmation lacks %q:\n%s", want, text)
+		}
+	}
+	if !strings.Contains(identityConfirmationQuestion, "within five minutes") {
+		t.Errorf("confirmation question does not state the deadline: %s", identityConfirmationQuestion)
 	}
 }

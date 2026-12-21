@@ -196,6 +196,27 @@ func browserReturn(t *testing.T, authorizationURL string) string {
 	return location
 }
 
+// browserDeliver finishes what the operator's browser does after approval: it
+// loads the redirect URL, which reaches the host's loopback listener, and
+// returns the page the browser shows.
+func browserDeliver(t *testing.T, redirect string) string {
+	t.Helper()
+	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }, Timeout: 20 * time.Second}
+	response, err := client.Get(redirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("the loopback callback answered %d: %s", response.StatusCode, body)
+	}
+	return string(body)
+}
+
 func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	root, err := os.MkdirTemp("/tmp", "sum-cleanstate-")
 	if err != nil {
@@ -256,7 +277,23 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 		t.Fatalf("notion registration did not return a connection id: %+v", notionAdd)
 	}
 
-	// 2. Complete headless OAuth for both connections through the shipped CLI.
+	// 2. Authorize both connections through the shipped CLI. As the README
+	// says, a loopback return the browser delivers completes the sign-in in
+	// the host, and the operator stops there: a manual oauth complete of
+	// that attempt is refused. Manual completion is for a return that never
+	// reached the host.
+	requireDelivered := func(connectionID, attemptID, redirect string) {
+		t.Helper()
+		if page := browserDeliver(t, redirect); !strings.Contains(page, "Sum connection authorization is complete") {
+			t.Fatalf("browser page after the loopback return: %s", page)
+		}
+		if inspected := cli.runJSON("connections", "inspect", connectionID); inspected["credential_state"] != "ready" {
+			t.Fatalf("credential after the browser delivered the return: %+v", inspected)
+		}
+		if err := run([]string{"connections", "oauth", "complete", connectionID, "--attempt-id", attemptID, "--redirect-url", redirect}); err == nil || !strings.Contains(err.Error(), "oauth callback rejected") {
+			t.Fatalf("manual completion of a delivered attempt: %v", err)
+		}
+	}
 	completeOAuth := func(connectionID, clientID, identityPath string) {
 		t.Helper()
 		port := freeLoopbackPort(t)
@@ -276,11 +313,7 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 		if attemptID == "" || authorizationURL == "" {
 			t.Fatalf("oauth start did not return attempt metadata: %+v", started)
 		}
-		redirect := browserReturn(t, authorizationURL)
-		completed := cli.runJSON("connections", "oauth", "complete", connectionID, "--attempt-id", attemptID, "--redirect-url", redirect)
-		if state, _ := completed["credential_state"].(string); state != "ready" {
-			t.Fatalf("oauth completion did not produce a ready credential: %+v", completed)
-		}
+		requireDelivered(connectionID, attemptID, browserReturn(t, authorizationURL))
 	}
 	completeOAuth(googleID, "google-client", "/identity-google")
 
@@ -288,7 +321,7 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	// authorization server, registers a public client once, and reuses it to
 	// reauthorize on the same redirect URI.
 	notionRedirect := "http://127.0.0.1:" + freeLoopbackPort(t) + "/callback"
-	authorizeNotion := func(wantRegistration string) {
+	authorizeNotion := func(wantRegistration string, delivered bool) {
 		t.Helper()
 		started := cli.runJSON("connections", "oauth", "start", notionID, "--redirect-uri", notionRedirect)
 		attemptID, _ := started["attempt_id"].(string)
@@ -297,13 +330,18 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 			t.Fatalf("notion oauth start (want client %s): %+v", wantRegistration, started)
 		}
 		redirect := browserReturn(t, authorizationURL)
+		if delivered {
+			requireDelivered(notionID, attemptID, redirect)
+			return
+		}
 		completed := cli.runJSON("connections", "oauth", "complete", notionID, "--attempt-id", attemptID, "--redirect-url", redirect)
 		if state, _ := completed["credential_state"].(string); state != "ready" {
 			t.Fatalf("notion oauth completion did not produce a ready credential: %+v", completed)
 		}
 	}
-	authorizeNotion("registered")
-	authorizeNotion("reused")
+	authorizeNotion("registered", true)
+	// The second return never reaches the host, so the operator pastes it.
+	authorizeNotion("reused", false)
 	if got := notionAuth.Registrations(); got != 1 {
 		t.Fatalf("notion reauthorization registered %d clients, want exactly 1", got)
 	}
