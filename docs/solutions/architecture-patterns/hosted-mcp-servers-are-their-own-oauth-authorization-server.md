@@ -38,6 +38,11 @@ Without `--identity-endpoint`, Sum would also have called a URL derived from the
   Its authorization server, client registry, and token audience belong to the MCP resource, not to the provider's REST API.
 - Keeping an HTTP identity call.
   An MCP access token is only meaningful to the MCP resource; any other host that receives it is a leak.
+- Saving a new registration into the connection's OAuth config when `oauth start` ran.
+  Refresh reads that config, so an abandoned `--register-client` start swapped the live client and stranded the grant, and a start against a newly advertised issuer sent the old refresh token to that issuer's token endpoint.
+  Operator-configured OAuth had the same shape with the operator's endpoints and client secret.
+- Requiring the operator to supply the provider's member and workspace IDs before the first sign-in.
+  Nothing in the browser flow shows them, so an operator either guesses or looks them up elsewhere.
 
 ## Solution
 
@@ -47,15 +52,21 @@ Implement the MCP authorization flow as the standard sequence, keyed by "is this
 2. Fetch the protected-resource metadata (RFC 9728) and require its `resource` to equal the connection's MCP URL and to name exactly one authorization server.
 3. Fetch the authorization-server metadata (RFC 8414, path-inserted well-known URL) and require an exact issuer match, HTTPS endpoints, PKCE S256, a registration endpoint, the `code` response type, and public-client support.
    Bound every metadata body, decode it with a typed decoder, and never follow redirects.
-4. Register a public client once (RFC 7591) and persist it with the connection's account epoch.
-   Reuse it on every later authorization; re-register only when the operator asks (`--register-client`).
+4. Register a public client once (RFC 7591) and record it on the authorization attempt, never in the config a refresh reads.
+   Promote the attempt's client and endpoints into the connection's OAuth config in the same store transaction that activates the credential its completion produced.
+   The next start reuses the newest attempt's client, so an abandoned registration is reused rather than registered again; re-register only when the operator asks (`--register-client`).
+   Refuse a registration response that does not list the requested redirect URI, and refuse one that is not a public client.
    A stored client rejected with `invalid_client` sets `reauth_required` with that hint instead of registering silently.
 5. Send `resource` (RFC 8707) on authorize, code exchange, and every refresh; check the callback `iss` (RFC 9207) when the server advertises it.
 6. Take identity from the token response (`user_id`, `workspace_id`) and compare it with the connection; never call an identity endpoint.
+   A connection added without them binds at its first completion, only after the operator confirms the returned identity on a terminal or with an explicit flag; before that nothing is stored, and afterwards the match is strict.
+7. Refuse to refresh a hosted connection whose config names no discovered issuer: it was authorized with an operator-configured client before discovery, so it needs a new authorization, not a refresh.
 
 Refresh-token rotation needs no concurrent refresh across processes.
 That is enforced by construction: only the host constructs the OAuth manager, the host holds an exclusive `flock` on its runtime state directory, and the manager serializes refreshes in-process.
 A guard test fails if another package constructs the manager.
+A refresh that completes after its connection was paused still stores the rotated refresh token, because the server has already spent the old one; activation waits for resume.
+A refresh whose config a completion replaced while it was in flight discards its result.
 
 ## Testing approach
 
@@ -65,9 +76,12 @@ Make the fake strict where the real server is strict: unknown clients, missing o
 Give it knobs to mutate each document so every fail-closed case is one table row.
 Record every request the client sends through a wrapping `RoundTripper` and assert the access token reaches only the resource host.
 Gate the existing MCP fake with the authorization fake so the end-to-end CLI test exercises the real bearer check.
+Prove a schema migration with a database the previous release wrote: generate it with that release's code, check it in as a SQL dump, and drive the operator's next steps through the real host and CLI with a transport that refuses every non-loopback host.
+That test found the pre-discovery refresh defect in step 7.
 
 ## Prevention
 
 - When a provider's product is an MCP server, start from its `.well-known` documents, not its REST API documentation.
 - Persist registration with the identity epoch, and make every replacement of it an explicit operator action.
+- Keep anything an unfinished authorization creates on the attempt; change what refresh reads only when a credential issued under it is activated.
 - Reproduce the defect against a fake built from captured public metadata before writing the flow; it shows which assumption fails first.

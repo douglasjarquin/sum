@@ -68,6 +68,13 @@ sum host status
 Use `sum host run` in a dedicated terminal instead of `sum host setup` when foreground operation is preferred.
 If assistant responses or automatic worker launches are needed, run `sum engine login` in an interactive terminal and restart the host after the isolated sign-in completes.
 
+Two Notion limits apply before you register anything.
+Sum's hosted MCP sign-in has not been validated against live Notion: it is tested only against a local fake built from Notion's published discovery metadata and documentation, and no sign-in at `mcp.notion.com` has been recorded.
+The shipped Notion actions also cannot yet run against live Notion.
+They call tools named `notion_search`, `notion_read_page`, `notion_update_page`, and `notion_append_brief`, while Notion documents other names, such as `notion-search` and `notion-fetch`, and no append tool.
+Sum checks each tool against the server's `tools/list` before calling it, so every live Notion action, including the Notion step of the routine below, fails closed before anything is written.
+The Notion half of this walkthrough is therefore proven only against Sum's local fakes, not accepted live.
+
 Register the Google and Notion connections before OAuth so the later browser identity is checked against the intended account:
 
 ```sh
@@ -79,9 +86,7 @@ sum connections add --provider google \
   --json
 
 sum connections add --provider notion \
-  --account-id NOTION_USER_ID \
   --account-label "Operations Notion" \
-  --workspace-id NOTION_WORKSPACE_ID \
   --workspace-label "Operations" \
   --action notion.search \
   --action notion.read_page \
@@ -90,7 +95,11 @@ sum connections add --provider notion \
   --json
 ```
 
-A Notion connection names the member who authorizes it: `--account-id` is that person's Notion user ID and `--workspace-id` is the workspace ID, and both must match the identity Notion returns with the token.
+A Notion connection does not need its member and workspace IDs up front.
+The first successful `oauth complete` shows the member ID, workspace ID, and workspace name Notion returned with the token, and binds the connection to them only after you confirm.
+On a terminal it asks you to type `yes`; elsewhere, check the identity another way and pass `--accept-identity`; with neither, it refuses and stores nothing.
+After that first confirmation, every later sign-in and refresh must return the same member and workspace.
+If you already know both IDs, add `--account-id NOTION_USER_ID --workspace-id NOTION_WORKSPACE_ID` (both or neither), and they are checked strictly from the first sign-in.
 Notion grants hosted MCP access only to workspace members, not guests, and a workspace admin can restrict which MCP clients members may connect.
 
 The Google connection's default server is Google's API root `https://www.googleapis.com`, which serves Drive search and the OAuth userinfo identity check.
@@ -116,6 +125,7 @@ sum connections oauth start GOOGLE_CONNECTION_ID \
 Start Notion OAuth with only a loopback redirect URI.
 Sum asks the hosted MCP endpoint which authorization server protects it, checks that server's published metadata, and registers Sum as a public OAuth client there; the first start therefore creates a client registration at Notion, and the output reports `client_registration: registered`.
 Later starts on the same connection reuse that client and report `reused`, so keep the same redirect URI.
+A start changes nothing the current credential refreshes with: a new client or endpoint set takes effect only when its authorization completes, so an abandoned start leaves the connection refreshing as before, and the next start reuses the client it registered.
 The authorization request, code exchange, and every refresh name the MCP endpoint as the token's resource, and the access token is sent only to that endpoint:
 
 ```sh
@@ -126,8 +136,11 @@ sum connections oauth start NOTION_CONNECTION_ID \
 
 If Notion later rejects the registered client, the connection reports that reauthorization is required and Sum does not register a new client on its own; rerun the start with `--register-client` to register a replacement.
 Replacing or reconnecting the connection starts a new account epoch, so its next start registers a new client.
+A Notion connection authorized by an earlier release, with an operator-configured client, reports that reauthorization is required at its next refresh; run the start above to move it onto the hosted server's own OAuth.
 
-Open each printed authorization URL in the correct browser account, copy the full redirect URL after approval, and paste it at the private prompt while completing the exact attempt without putting the code in shell arguments:
+Open each printed authorization URL in the correct browser account, copy the full redirect URL after approval, and paste it at the private prompt while completing the exact attempt without putting the code in shell arguments.
+A Notion connection completes only from the redirect URL, because Sum must check the `iss` it carries; `--code` and `--state` are refused before anything is submitted.
+For a Notion connection still waiting for its identity, the loopback callback does not complete the sign-in itself: the browser page names the `oauth complete` command to run, which then shows the returned identity for confirmation:
 
 ```sh
 sum connections oauth complete GOOGLE_CONNECTION_ID --attempt-id GOOGLE_ATTEMPT_ID --redirect-url-stdin --json
@@ -231,6 +244,7 @@ So does an element carrying two kinds that Google's Docs reference marks as mutu
 Element kinds the reference does not list are ignored, so any text a future kind carries would be left out until the read learns it.
 A well-formed document with no text runs is a successful read with empty `text`, and the routine above then writes a brief holding only its `# Operations brief` heading.
 Live qualification against Google is still open: the endpoint, query, field mask, and response shape follow Google's published Docs API reference, not a recorded live response.
+The routine's Notion append is proven end to end only against Sum's local Notion MCP fake; against live Notion it fails closed at the tool check described before registration, so this routine is not yet a live acceptance.
 
 Create, preview, enable, manually run, and inspect that exact immutable routine revision:
 
@@ -534,11 +548,13 @@ Shared connections are host-owned provider identities separate from engine sign-
 The host keeps OAuth credentials in encrypted owner-only file custody under its runtime state directory; task-scoped capability tokens carry no credential material.
 Relay-mode OAuth callbacks require an HMAC-SHA256 signature over the exact attempt, state, connection, code, and millisecond relay timestamp, and provider or token-endpoint redirects are not followed with credentials.
 Hosted MCP connections discover their authorization server from the endpoint's `WWW-Authenticate` challenge, its protected-resource metadata (RFC 9728), and the authorization server's metadata (RFC 8414); discovery fails closed on a resource or issuer mismatch, a non-HTTPS endpoint, missing PKCE S256, missing dynamic client registration, or oversized, malformed, or redirected metadata.
-They register one public client (RFC 7591) per account epoch, bind every token request to the MCP resource (RFC 8707), check the authorization response issuer when the server advertises it (RFC 9207), and take the account identity from the token response rather than an identity endpoint.
+They register a public client (RFC 7591) at the first start of an account epoch and reuse it, bind every token request to the MCP resource (RFC 8707), check the authorization response issuer when the server advertises it (RFC 9207), and take the account identity from the token response rather than an identity endpoint.
+A new registration or endpoint set waits on its authorization attempt and replaces what refreshes use only when that authorization completes.
 Refreshes store each rotated refresh token, treat `invalid_grant` as terminal, and are serialized within the single host process, which holds the exclusive runtime lock.
 Mutating provider writes use durable idempotent action intents, preserve uncertain outcomes across restart or identity replacement, and require explicit reconciliation instead of blind replay.
 Provider-required questions are provider operations rather than Sum permission grants, and reconnecting clients restore their exact pending or settled state from the host snapshot.
 The typed catalog is deliberately narrow: Notion search, page read, page update, and brief append; Google Drive search and Docs read; and GitHub repository, CI-run, and pull-request reads.
+The Notion actions' tool names do not match Notion's documented hosted catalog yet, so they fail closed against live Notion.
 Docs read returns the bounded typed document output described in the routine walkthrough rather than the raw Docs resource.
 Only GitHub declares the CI-failure event capability (`github.ci.failure`); connected read/write actions or MCP tool availability never imply a durable provider event stream, and no other provider event source is qualified.
 Routines are durable host-owned schedules over those typed connection actions.
