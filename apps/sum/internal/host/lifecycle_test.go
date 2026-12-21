@@ -11,6 +11,7 @@ import (
 )
 
 func TestApprovedHostOwnershipAndStop(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
 		t.Fatal(err)

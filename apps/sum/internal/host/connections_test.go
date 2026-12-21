@@ -74,6 +74,7 @@ func hostConnectionSpec(serverURL string) *store.ConnectionSpec {
 }
 
 func TestConnectionProtocolLifecycleAndSnapshotProjection(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -115,6 +116,7 @@ func raiseHostQuestion(t *testing.T, h *Host, connection store.Connection, reque
 }
 
 func TestProviderQuestionConcurrentClientsSingleSettlementAndReconnectProjection(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -189,6 +191,7 @@ func TestProviderQuestionConcurrentClientsSingleSettlementAndReconnectProjection
 }
 
 func TestHostRestartRevalidatesProviderQuestions(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	socket := filepath.Join(dir, "host.sock")
@@ -225,6 +228,7 @@ func TestHostRestartRevalidatesProviderQuestions(t *testing.T) {
 }
 
 func TestHostRestartDoesNotReplaySettledQuestionOrConfirmedWrite(t *testing.T) {
+	t.Parallel()
 	ledger := mcptest.NewLedger()
 	server := mcptest.NewNotion()
 	server.Hook = ledger.Hook
@@ -282,6 +286,7 @@ func TestHostRestartDoesNotReplaySettledQuestionOrConfirmedWrite(t *testing.T) {
 }
 
 func TestHostRestartMarksInterruptedWriteUncertainAndRefusesBlindReplay(t *testing.T) {
+	t.Parallel()
 	ledger := mcptest.NewLedger()
 	server := mcptest.NewNotion()
 	server.Hook = ledger.Hook
@@ -414,6 +419,7 @@ func TestOAuthProtocolFlowDoesNotReturnOrPersistSecrets(t *testing.T) {
 }
 
 func TestHostRestartReconcilesDispatchedWriteWithoutReplay(t *testing.T) {
+	t.Parallel()
 	ledger := mcptest.NewLedger()
 	server := mcptest.NewNotion()
 	server.Hook = ledger.Hook

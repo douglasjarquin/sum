@@ -49,6 +49,7 @@ func (d *delayedRealRefusal) Invoke(ctx context.Context, checkout, target string
 }
 
 func TestApprovedLateRealRefusalClearsOnlyItsOwnHostOperation(t *testing.T) {
+	t.Parallel()
 	_, source, _, _ := runtime.Caller(0)
 	repo := filepath.Clean(filepath.Join(filepath.Dir(source), "../../../.."))
 	binary := filepath.Join(repo, "tools/route/target/release/sum-route")

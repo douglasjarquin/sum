@@ -3,9 +3,9 @@ package host
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -85,6 +85,7 @@ func (c *commandRoutes) Invoke(ctx context.Context, _, _ string, _ time.Duration
 }
 
 func TestPinnedSelectionSurvivesAnotherEligibleProfile(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "pin")
@@ -174,6 +175,7 @@ func TestPinnedSelectionSurvivesAnotherEligibleProfile(t *testing.T) {
 }
 
 func TestEnrolledCheckoutBindsAnotherTask(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	checkout := t.TempDir()
@@ -205,6 +207,7 @@ func TestEnrolledCheckoutBindsAnotherTask(t *testing.T) {
 }
 
 func TestUnpinnedInspectShowsPreferenceAndExclusions(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "reason")
@@ -220,6 +223,7 @@ func TestUnpinnedInspectShowsPreferenceAndExclusions(t *testing.T) {
 }
 
 func TestRemainderContextKeepsUnknowns(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "remainder")
@@ -246,6 +250,7 @@ func TestRemainderContextKeepsUnknowns(t *testing.T) {
 }
 
 func TestSharedAdmissionNamespace(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	task := startSelectionTask(t, call, "admit")
 	checkout := t.TempDir()
@@ -374,6 +379,7 @@ func (r *recordingLauncher) Keys(context.Context, string, []string) error       
 func (r *recordingLauncher) Interrupt(context.Context, string) (bool, error)    { return true, nil }
 
 func TestFallbackWaitsForWriterAndUncertainReservation(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	launcher := &recordingLauncher{readback: []string{"grok"}}
@@ -511,6 +517,7 @@ func decisionEnvelope(source, template, pin string) route.Envelope {
 }
 
 func TestHoldingPhaseRecoversTheOwnedReceipt(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-recover")
@@ -575,6 +582,7 @@ func TestHoldingPhaseRecoversTheOwnedReceipt(t *testing.T) {
 }
 
 func TestHoldingPhaseDoesNotAdoptAnotherClaim(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-other")
@@ -622,6 +630,7 @@ func TestHoldingPhaseDoesNotAdoptAnotherClaim(t *testing.T) {
 }
 
 func TestHoldingPhaseDoesNotClearOnAnotherSelection(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-other-selection")
@@ -680,6 +689,7 @@ func TestHoldingPhaseDoesNotClearOnAnotherSelection(t *testing.T) {
 }
 
 func TestHoldingPhaseAccountsForATerminalReceipt(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-terminal")
@@ -732,6 +742,7 @@ func TestHoldingPhaseAccountsForATerminalReceipt(t *testing.T) {
 }
 
 func TestHoldingPhaseLeavesAFailedSharedCleanup(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-retry")
@@ -784,6 +795,7 @@ func TestHoldingPhaseLeavesAFailedSharedCleanup(t *testing.T) {
 }
 
 func TestHoldingPhaseDoesNotAdoptAForeignTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-foreign-terminal")
@@ -831,6 +843,7 @@ func TestHoldingPhaseDoesNotAdoptAForeignTerminal(t *testing.T) {
 }
 
 func TestHoldingPhaseRecoversAnUnusedRelease(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-released")
@@ -881,6 +894,7 @@ func TestHoldingPhaseRecoversAnUnusedRelease(t *testing.T) {
 }
 
 func TestClaimedPhaseNeedsSharedTerminalEvidence(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "claimed-cached-terminal")
@@ -929,6 +943,7 @@ func TestClaimedPhaseNeedsSharedTerminalEvidence(t *testing.T) {
 }
 
 func TestOpenedPhaseDoesNotFinishFromCachedTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "opened-cached-terminal")
@@ -970,6 +985,7 @@ func TestOpenedPhaseDoesNotFinishFromCachedTerminal(t *testing.T) {
 }
 
 func TestClaimedPhaseRejectsUnclaimedRelease(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "claimed-unclaimed-release")
@@ -1015,6 +1031,7 @@ func TestClaimedPhaseRejectsUnclaimedRelease(t *testing.T) {
 }
 
 func TestHoldingPhaseCleansUpDespiteCachedTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-cached-terminal")
@@ -1064,6 +1081,7 @@ func TestHoldingPhaseCleansUpDespiteCachedTerminal(t *testing.T) {
 }
 
 func TestClaimedPhaseDoesNotReleaseUnclaimed(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "claimed-no-release")
@@ -1113,6 +1131,7 @@ func TestClaimedPhaseDoesNotReleaseUnclaimed(t *testing.T) {
 }
 
 func TestFinishedCleanupUsesSharedReceipt(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "finished-shared")
@@ -1139,10 +1158,7 @@ func TestFinishedCleanupUsesSharedReceipt(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_selections SET reservation_state=? WHERE reservation_id=?`, admission.Released, "rsv-owned"); err != nil {
 		t.Fatal(err)
@@ -1182,6 +1198,7 @@ func TestFinishedCleanupUsesSharedReceipt(t *testing.T) {
 }
 
 func TestFinishedCleanupStaysUnresolved(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "finished-unresolved")
@@ -1208,10 +1225,7 @@ func TestFinishedCleanupStaysUnresolved(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_selections SET reservation_state=? WHERE reservation_id=?`, admission.Released, "rsv-owned"); err != nil {
 		t.Fatal(err)
@@ -1240,6 +1254,7 @@ func TestFinishedCleanupStaysUnresolved(t *testing.T) {
 }
 
 func TestReleaseUsesHeldReceiptDespiteTerminalCache(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "release-held")
@@ -1283,6 +1298,7 @@ func TestReleaseUsesHeldReceiptDespiteTerminalCache(t *testing.T) {
 }
 
 func TestActiveReleaseIsNotSentDespiteTerminalCache(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "release-active")
@@ -1317,6 +1333,7 @@ func TestActiveReleaseIsNotSentDespiteTerminalCache(t *testing.T) {
 }
 
 func TestUnusedReleaseDoesNotNeedAClaim(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "unused-release-reconcile")
@@ -1340,10 +1357,7 @@ func TestUnusedReleaseDoesNotNeedAClaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='nonstart', outcome='nonstart' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -1366,6 +1380,7 @@ func TestUnusedReleaseDoesNotNeedAClaim(t *testing.T) {
 }
 
 func TestReserveRefusesUnjournaledTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "reserve-terminal")
@@ -1396,6 +1411,7 @@ func TestReserveRefusesUnjournaledTerminal(t *testing.T) {
 }
 
 func TestUncertainNoteDoesNotDemoteTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "terminal-note")
@@ -1415,6 +1431,7 @@ func TestUncertainNoteDoesNotDemoteTerminal(t *testing.T) {
 }
 
 func TestOpenedPhaseIsNotLegacyAmbiguity(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "opened-phase")
@@ -1445,6 +1462,7 @@ func TestOpenedPhaseIsNotLegacyAmbiguity(t *testing.T) {
 }
 
 func TestClaimedPhaseDoesNotUseAnotherSelection(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "claimed-other-selection")
@@ -1472,10 +1490,7 @@ func TestClaimedPhaseDoesNotUseAnotherSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The product writer must not demote a terminal row. This fixture only starts the older row uncertain beside a later selection.
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_selections SET reservation_state=? WHERE id=? AND reservation_state=?`, admission.Uncertain, owned.ID, admission.Released); err != nil {
 		t.Fatal(err)
@@ -1513,6 +1528,7 @@ func TestClaimedPhaseDoesNotUseAnotherSelection(t *testing.T) {
 }
 
 func TestReservedReceiptReachesDispatch(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "reserved-launch")
@@ -1711,6 +1727,7 @@ func TestJudgmentGrantConfigAuthorizesAdvice(t *testing.T) {
 }
 
 func TestAdmissionRecoveryKeepsTheExactReceipt(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	for _, state := range []string{"reserved", "active", "uncertain", "settled", "failed", "released"} {
@@ -1797,6 +1814,7 @@ func admissionAgain(h *Host, task int64, checkout, namespace string) error {
 }
 
 func TestIsolationUsesTheConfiguredPolicy(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "isolated-policy")
@@ -1852,6 +1870,7 @@ func TestIsolationUsesTheConfiguredPolicy(t *testing.T) {
 }
 
 func TestRequestAuthorityFlagsAreNotTrusted(t *testing.T) {
+	t.Parallel()
 	_, err := verifiedJudgmentSubject(`{"exact_grant_matches":true,"input":{"account_standing_grant":true}}`, "inside_approved_job", "work", nil, judgmentGrant{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "unverified authority") {
 		t.Fatalf("request authority was accepted: %v", err)
@@ -1866,6 +1885,7 @@ func TestRequestAuthorityFlagsAreNotTrusted(t *testing.T) {
 }
 
 func TestGitProbeFailureIsNotAMissingRepository(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	if err := exec.Command("git", "-C", repo, "init").Run(); err != nil {
 		t.Fatal(err)
@@ -1886,6 +1906,7 @@ func TestGitProbeFailureIsNotAMissingRepository(t *testing.T) {
 }
 
 func TestFixedLaunchKeepsEveryArgument(t *testing.T) {
+	t.Parallel()
 	argv := []string{"/bin/grok", "--model", "grok-4"}
 	req := protocol.Request{Argv: argv}
 	selection := &store.Selection{Launch: []byte(`{"launch_digest":"` + argvDigest(argv) + `","executable":"/bin/grok"}`)}
@@ -1902,6 +1923,7 @@ func TestFixedLaunchKeepsEveryArgument(t *testing.T) {
 }
 
 func TestRecoveryRejectsAnOmittedSavedRole(t *testing.T) {
+	t.Parallel()
 	task := store.WorkTask{Selection: &store.Selection{ReservationID: "rsv-1", AdmissionAttempt: `{"operation":"reserve","role":"worker","policy_revision":"rev","template_revision":"trev","checkout":"/checkout"}`}}
 	receipt := admissionReceipt("rsv-1", "reserved", "/checkout")
 	receipt.PolicyRevision = "rev"
@@ -1962,6 +1984,7 @@ func beginQualifiedOwnedLaunch(t *testing.T, h *Host, task int64, root string) s
 }
 
 func TestHCTerminalSurvivesAFailedSettlement(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "hc-terminal")
@@ -2012,6 +2035,7 @@ func TestHCTerminalSurvivesAFailedSettlement(t *testing.T) {
 }
 
 func TestRejectedTerminalIsNotAnOrdinaryFinish(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "rejected-terminal")
@@ -2048,6 +2072,7 @@ func TestRejectedTerminalIsNotAnOrdinaryFinish(t *testing.T) {
 }
 
 func TestDiscoveredTerminalAddressIsKept(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "found-address")
@@ -2059,10 +2084,7 @@ func TestDiscoveredTerminalAddressIsKept(t *testing.T) {
 	}
 	assignment := saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Active, "found address")
 	intent := beginQualifiedOwnedLaunch(t, h, task, root)
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='ambiguous', hc_address='' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2093,6 +2115,7 @@ func TestDiscoveredTerminalAddressIsKept(t *testing.T) {
 }
 
 func TestRecordedFinishDoesNotReread(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "no-reread")
@@ -2136,6 +2159,7 @@ func TestRecordedFinishDoesNotReread(t *testing.T) {
 }
 
 func TestLiveListRowPrecedesATerminalRow(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "list-order")
@@ -2162,6 +2186,7 @@ func TestLiveListRowPrecedesATerminalRow(t *testing.T) {
 }
 
 func TestCloseAndCancelRefuseTheSameSharedHold(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "same-hold")
@@ -2191,6 +2216,7 @@ func TestCloseAndCancelRefuseTheSameSharedHold(t *testing.T) {
 }
 
 func TestExplicitReleaseFailureStaysUnresolved(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "release-unresolved")
@@ -2233,6 +2259,7 @@ func TestExplicitReleaseFailureStaysUnresolved(t *testing.T) {
 }
 
 func TestLiveReplyDoesNotPromoteSavedTermination(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "live-marker")
@@ -2244,10 +2271,7 @@ func TestLiveReplyDoesNotPromoteSavedTermination(t *testing.T) {
 	}
 	saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Active, "live marker")
 	intent := beginOwnedLaunch(t, h, task, root)
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='hc-terminal-rejected', hc_address='t7' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2277,6 +2301,7 @@ func TestLiveReplyDoesNotPromoteSavedTermination(t *testing.T) {
 }
 
 func TestAddresslessTerminalNeedsOneIdentity(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "addressless")
@@ -2288,10 +2313,7 @@ func TestAddresslessTerminalNeedsOneIdentity(t *testing.T) {
 	}
 	saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Active, "addressless")
 	intent := beginOwnedLaunch(t, h, task, root)
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='ambiguous', hc_address='' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2319,6 +2341,7 @@ func TestAddresslessTerminalNeedsOneIdentity(t *testing.T) {
 }
 
 func TestConfirmedFinishDoesNotReread(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "confirmed-finish")
@@ -2333,10 +2356,7 @@ func TestConfirmedFinishDoesNotReread(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_selections SET reservation_state=? WHERE task_id=?`, admission.Settled, task); err != nil {
 		t.Fatal(err)
@@ -2369,6 +2389,7 @@ func TestConfirmedFinishDoesNotReread(t *testing.T) {
 }
 
 func TestTimedOutReleaseStaysPending(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "release-timeout")
@@ -2420,6 +2441,7 @@ func TestTimedOutReleaseStaysPending(t *testing.T) {
 }
 
 func TestClosedTaskRefusesAdmission(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "closed-admit")
@@ -2442,12 +2464,10 @@ func TestClosedTaskRefusesAdmission(t *testing.T) {
 }
 
 func TestClosedLaunchDoesNotReserve(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	launchClosed := func(task int64, name string) *scriptedRoutes {
 		t.Helper()
@@ -2501,6 +2521,7 @@ func TestClosedLaunchDoesNotReserve(t *testing.T) {
 }
 
 func TestNonstartDoesNotConfirmTheHold(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "nonstart-hold")
@@ -2512,10 +2533,7 @@ func TestNonstartDoesNotConfirmTheHold(t *testing.T) {
 	}
 	saveOwnedSelection(t, h, task, checkout, namespace, root, admission.Reserved, "nonstart hold")
 	intent := beginOwnedLaunch(t, h, task, root)
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='nonstart', outcome='nonstart' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2530,6 +2548,7 @@ func TestNonstartDoesNotConfirmTheHold(t *testing.T) {
 }
 
 func TestExactReadbackClearsPendingEffect(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "pending-clear")
@@ -2554,6 +2573,7 @@ func TestExactReadbackClearsPendingEffect(t *testing.T) {
 }
 
 func TestSettlementDecisionsUseAnIndependentTable(t *testing.T) {
+	t.Parallel()
 	states := []string{"", "started", "ambiguous", "reconciled_lost", "rejected", "nonstart"}
 	outcomes := []string{"", "started", "finished", "rejected", "hc-terminal", "hc-terminal-rejected", "nonstart"}
 	sharedConfirmed := map[string]bool{
@@ -2613,6 +2633,7 @@ func TestSettlementDecisionsUseAnIndependentTable(t *testing.T) {
 }
 
 func TestCanonicalAliasReachesLaunch(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	checkout := t.TempDir()
@@ -2621,10 +2642,7 @@ func TestCanonicalAliasReachesLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	aliasTask := startSelectionTask(t, call, "alias-launch")
 	saveOwnedSelection(t, h, aliasTask, checkout, namespace, root, admission.Reserved, "alias")
@@ -2653,6 +2671,7 @@ func TestCanonicalAliasReachesLaunch(t *testing.T) {
 }
 
 func TestLiveGetRetainsASavedTermination(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "live-get")
@@ -2667,10 +2686,7 @@ func TestLiveGetRetainsASavedTermination(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='hc-terminal-rejected', hc_address='t7' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2698,6 +2714,7 @@ func TestLiveGetRetainsASavedTermination(t *testing.T) {
 }
 
 func TestLiveGetKeepsTheHoldWhenTheConflictCannotBeRecorded(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "missing-conflict-owner")
@@ -2712,10 +2729,7 @@ func TestLiveGetKeepsTheHoldWhenTheConflictCannotBeRecorded(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`UPDATE work_intents SET state='ambiguous', outcome='hc-terminal-rejected', hc_address='t7', reservation_id='missing' WHERE id=?`, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2739,10 +2753,23 @@ func TestLiveGetKeepsTheHoldWhenTheConflictCannotBeRecorded(t *testing.T) {
 	}
 }
 
-func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
+// recoveryCallerBudget is the caller deadline in both recovery read tests.
+// Neither test waits for it to pass: one read returns at once and the other
+// ends on an explicit cancel. It must stay below the 5 second recovery read
+// bound so the caller's deadline is the earliest one the read may receive, and
+// it only has to outlast the setup between creating the context and the read.
+const recoveryCallerBudget = 4 * time.Second
+
+// errRecoveryCallerCanceled is the cause the caller cancels with, so a read can
+// tell the caller's cancellation apart from a bound or timer of its own.
+var errRecoveryCallerCanceled = errors.New("recovery caller canceled")
+
+// startRecoveryReadTask leaves one started intent at t7 for reconcile to read.
+func startRecoveryReadTask(t *testing.T, requestID string) (*Host, string, int64) {
+	t.Helper()
 	h, dir, call, _ := serveSelection(t)
-	defer h.Close()
-	task := startSelectionTask(t, call, "read-deadline")
+	t.Cleanup(func() { h.Close() })
+	task := startSelectionTask(t, call, requestID)
 	intent, err := h.store.BeginLaunch(context.Background(), "work", task, store.LaunchSpec{Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: dir, OriginalHost: "local"})
 	if err != nil {
 		t.Fatal(err)
@@ -2750,19 +2777,100 @@ func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local"}); err != nil {
 		t.Fatal(err)
 	}
-	launcher := &scriptedLauncher{t: t, dir: dir, listOK: true, found: []store.ListedTerminal{{Address: "t7", Terminal: true}}, blockReadback: true}
+	return h, dir, task
+}
+
+// blockedRecoveryRead blocks the first recovery read until its context is done
+// and records how it ended. It publishes the context the read received in ctx
+// before it closes entered, so the test can inspect that exact context.
+type blockedRecoveryRead struct {
+	*scriptedLauncher
+	entered chan struct{}
+	ctx     context.Context
+	err     error
+	cause   error
+}
+
+func (l *blockedRecoveryRead) Readback(ctx context.Context, address string) (terminalReadback, error) {
+	if l.entered == nil {
+		return l.scriptedLauncher.Readback(ctx, address)
+	}
+	l.readbackCalls = append(l.readbackCalls, address)
+	l.ctx = ctx
+	close(l.entered)
+	l.entered = nil
+	<-ctx.Done()
+	l.err, l.cause = ctx.Err(), context.Cause(ctx)
+	return terminalReadback{}, l.err
+}
+
+// TestRecoveryReadCarriesTheCallerDeadline proves the recovery List and read
+// receive the caller's own deadline, not a detached, rebuilt, shortened, or
+// lengthened one. The read returns at once, so nothing waits on the deadline.
+func TestRecoveryReadCarriesTheCallerDeadline(t *testing.T) {
+	t.Parallel()
+	h, dir, task := startRecoveryReadTask(t, "read-deadline")
+	launcher := &scriptedLauncher{t: t, dir: dir, listOK: true, found: []store.ListedTerminal{{Address: "t7", Terminal: true}}}
 	h.SetLauncher(launcher)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	caller, cancel := context.WithDeadline(context.Background(), time.Now().Add(recoveryCallerBudget))
 	defer cancel()
-	_, _ = h.reconcileWorker(ctx, protocol.Request{Space: "work", TaskID: task}, 1)
-	if ctx.Err() != context.DeadlineExceeded || len(launcher.readbackCalls) != 1 {
-		t.Fatalf("read ignored deadline: err=%v calls=%v", ctx.Err(), launcher.readbackCalls)
+	want, _ := caller.Deadline()
+	_, _ = h.reconcileWorker(caller, protocol.Request{Space: "work", TaskID: task}, 1)
+	if len(launcher.readbackCalls) != 1 || !launcher.listDeadline.Equal(want) || !launcher.readbackDeadline.Equal(want) {
+		t.Fatalf("recovery read lost the caller deadline: caller=%v list=%v read=%v calls=%v", want, launcher.listDeadline, launcher.readbackDeadline, launcher.readbackCalls)
+	}
+}
+
+// TestRecoveryReadHonorsSharedDeadline proves the caller's cancellation ends a
+// blocked recovery read: the read's own context is already done when the
+// caller's cancel returns, and it records the caller's cancel cause. The writer
+// stays claimed, and a later recovery shares one bounded deadline between List
+// and the read.
+func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
+	t.Parallel()
+	h, dir, task := startRecoveryReadTask(t, "read-cancel")
+	launcher := &scriptedLauncher{t: t, dir: dir, listOK: true, found: []store.ListedTerminal{{Address: "t7", Terminal: true}}}
+	read := &blockedRecoveryRead{scriptedLauncher: launcher, entered: make(chan struct{})}
+	entered := read.entered
+	h.SetLauncher(read)
+	bounded, cancelBound := context.WithDeadline(context.Background(), time.Now().Add(recoveryCallerBudget))
+	defer cancelBound()
+	caller, cancel := context.WithCancelCause(bounded)
+	defer cancel(nil)
+	returned := make(chan error, 1)
+	go func() {
+		_, err := h.reconcileWorker(caller, protocol.Request{Space: "work", TaskID: task}, 1)
+		returned <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-returned:
+		t.Fatalf("reconcile returned before the recovery read began: %v", err)
+	}
+	cancel(errRecoveryCallerCanceled)
+	// The cause alone cannot show what released the read: a context that keeps
+	// the bounded chain for Value but takes Done and Err from its own timer
+	// still reports the caller's cause once that timer fires. So require the
+	// read's context to be done the moment cancel returns. This pins the
+	// synchronous propagation the standard library's context chain performs
+	// today; the general Context interface allows Done to close later. Report
+	// without stopping, so reconcile is still joined before the test ends.
+	select {
+	case <-read.ctx.Done():
+	default:
+		t.Error("the caller's cancellation did not reach the recovery read's context synchronously")
+	}
+	err := <-returned
+	if read.err != context.Canceled || read.cause != errRecoveryCallerCanceled {
+		t.Fatalf("the caller's cancellation did not end the recovery read: err=%v cause=%v", read.err, read.cause)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconcile did not return the caller's cancellation: %v", err)
 	}
 	seen, err := h.store.InspectTask(context.Background(), "work", task, 1)
 	if err != nil || seen.Writer == nil || !seen.Writer.Claimed {
-		t.Fatalf("deadline released writer: %+v %v", seen.Writer, err)
+		t.Fatalf("cancellation released writer: %+v %v", seen.Writer, err)
 	}
-	launcher.blockReadback = false
 	launcher.found = []store.ListedTerminal{{Address: "t7", Terminal: true}}
 	launcher.readbackDeadline = time.Time{}
 	_, _ = h.reconcileWorker(context.Background(), protocol.Request{Space: "work", TaskID: task}, 1)
@@ -2844,6 +2952,7 @@ func TestTerminalPhasesUseOneQualifiedProductionReadback(t *testing.T) {
 }
 
 func TestLegacyTerminalReportsUnresolvedAfterUpgrade(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	task := startSelectionTask(t, call, "legacy-terminal")
 	checkout, namespace := t.TempDir(), t.TempDir()
@@ -2856,10 +2965,7 @@ func TestLegacyTerminalReportsUnresolvedAfterUpgrade(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local"}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	legacyName := fmt.Sprintf("w%d-%d", task, intent.Ordinal)
 	if _, err = db.Exec(`UPDATE work_intents SET name=? WHERE id=?`, legacyName, intent.ID); err != nil {
 		t.Fatal(err)
@@ -2901,6 +3007,7 @@ func TestLegacyTerminalReportsUnresolvedAfterUpgrade(t *testing.T) {
 }
 
 func TestReopenedHostRejectsOtherStoreWorker(t *testing.T) {
+	t.Parallel()
 	for _, entry := range []struct{ kind, path string }{{"started", "list"}, {"rejected", "list"}, {"started", "observe"}, {"started", "settle"}} {
 		kind := entry.kind
 		t.Run(kind+"/"+entry.path, func(t *testing.T) {
@@ -2972,6 +3079,7 @@ func TestReopenedHostRejectsOtherStoreWorker(t *testing.T) {
 }
 
 func TestReopenedHostSettlesOnlyQualifiedOriginalTerminal(t *testing.T) {
+	t.Parallel()
 	for _, matching := range []bool{true, false} {
 		t.Run(fmt.Sprintf("matching=%t", matching), func(t *testing.T) {
 			h, dir, call, _ := serveSelection(t)
@@ -3026,6 +3134,7 @@ func TestReopenedHostSettlesOnlyQualifiedOriginalTerminal(t *testing.T) {
 }
 
 func TestFailedConflictWriteNeedsFreshExitAfterRestart(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	task := startSelectionTask(t, call, "restart-after-conflict-write")
 	checkout := t.TempDir()
@@ -3042,10 +3151,7 @@ func TestFailedConflictWriteNeedsFreshExitAfterRestart(t *testing.T) {
 	if err = h.store.NoteHCTerminal(context.Background(), intent.ID, "t7", false); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	if _, err = db.Exec(`CREATE TRIGGER reject_conflict BEFORE UPDATE OF admission_attempt ON work_selections WHEN NEW.admission_attempt LIKE '%terminal_conflict%' BEGIN SELECT RAISE(ABORT, 'conflict write failed'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -3083,6 +3189,7 @@ func TestFailedConflictWriteNeedsFreshExitAfterRestart(t *testing.T) {
 }
 
 func TestPendingWriteFailureSendsNoMutation(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "unjournaled-mutation")
@@ -3097,10 +3204,7 @@ func TestPendingWriteFailureSendsNoMutation(t *testing.T) {
 	if err = h.store.RecordLaunch(context.Background(), intent.ID, store.LaunchRecord{Kind: "started", Address: "t7", Host: "local", Workspace: root}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	// A non-string field keeps the receipt readable and makes only the pending-effect writer fail.
 	if _, err = db.Exec(`UPDATE work_selections SET admission_attempt=? WHERE reservation_id=?`, fmt.Sprintf(`{"assignment":%q,"role":"worker","template":"grok-4-7-high-worker","checkout":%q,"namespace":%q,"extra":1}`, assignment, root, namespace), "rsv-owned"); err != nil {
@@ -3124,6 +3228,7 @@ func TestPendingWriteFailureSendsNoMutation(t *testing.T) {
 }
 
 func TestLostReplyClearsOnlyAfterExactRead(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "lost-reply")
@@ -3199,6 +3304,7 @@ func (l *ledgerRoutes) Invoke(_ context.Context, _, _ string, _ time.Duration, h
 }
 
 func TestLostLedgerWriteKeepsThePendingEffect(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "lost-ledger")
@@ -3238,6 +3344,7 @@ func TestLostLedgerWriteKeepsThePendingEffect(t *testing.T) {
 }
 
 func TestUnqualifiedRefusalTokenDoesNotClearPending(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "unqualified-refusal")
@@ -3265,6 +3372,7 @@ func TestUnqualifiedRefusalTokenDoesNotClearPending(t *testing.T) {
 }
 
 func TestSelectionAccountEvidenceMustComeFromConfiguredHostEvidence(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "account-evidence")

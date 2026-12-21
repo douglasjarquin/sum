@@ -49,6 +49,7 @@ func (*cancelToolBackend) Reconcile(context.Context, engine.Attempt) (engine.Out
 	return engine.Outcome{}, engine.ErrUncertain
 }
 func TestApprovedCancellationRefusesRacingToolWithoutUncertainty(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-cancel-")
 	if err != nil {
 		t.Fatal(err)

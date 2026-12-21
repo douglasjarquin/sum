@@ -92,6 +92,12 @@ func Open(dir string) (*Host, error) {
 	return openWithClock(dir, nil)
 }
 
+// newDatabaseSeedForTest is nil in production. The package tests set it once to
+// the bytes of a database that store.Open already migrated, and openWithClock
+// writes it into a database file it has just created. Each disposable test
+// runtime then starts from that one migration instead of repeating it.
+var newDatabaseSeedForTest []byte
+
 func openWithClock(dir string, clock func() time.Time) (*Host, error) {
 	transitionLock, err := runlock.Acquire(dir, false)
 	if err != nil {
@@ -174,6 +180,12 @@ func openWithClock(dir string, clock func() time.Time) (*Host, error) {
 		file, e := os.OpenFile(databasePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if e != nil {
 			return fail(e)
+		}
+		if len(newDatabaseSeedForTest) > 0 {
+			if _, e = file.Write(newDatabaseSeedForTest); e != nil {
+				file.Close()
+				return fail(e)
+			}
 		}
 		if e = file.Close(); e != nil {
 			return fail(e)

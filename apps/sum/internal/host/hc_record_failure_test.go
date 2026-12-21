@@ -2,9 +2,7 @@ package host
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,6 +12,7 @@ import (
 )
 
 func TestApprovedFailedLaunchRecordDoesNotSettle(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	id := startSelectionTask(t, call, "failed-launch-record")
@@ -28,10 +27,7 @@ func TestApprovedFailedLaunchRecordDoesNotSettle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := openRuntimeDatabaseForTest(t, dir)
 	defer db.Close()
 	if _, err = db.Exec(`CREATE TRIGGER reject_launch_record BEFORE UPDATE ON work_intents BEGIN SELECT RAISE(ABORT, 'launch write failed'); END`); err != nil {
 		t.Fatal(err)

@@ -12,6 +12,7 @@ import (
 )
 
 func TestCustomViewThreadToolsAreReceiptedAndHostScoped(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()

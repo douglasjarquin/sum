@@ -64,6 +64,7 @@ func assertNoActiveMutation(t *testing.T, routes *scriptedRoutes) {
 	}
 }
 func TestApprovedExplicitLiveReconcileConsumesOwnedActiveCommit(t *testing.T) {
+	t.Parallel()
 	h, req, routes := explicitActiveFixture(t, "commit", false)
 	got, err := h.admitWorker(context.Background(), req, 1)
 	if err != nil {
@@ -75,6 +76,7 @@ func TestApprovedExplicitLiveReconcileConsumesOwnedActiveCommit(t *testing.T) {
 	assertNoActiveMutation(t, routes)
 }
 func TestApprovedExplicitLiveReconcileRejectsOtherClaim(t *testing.T) {
+	t.Parallel()
 	h, req, routes := explicitActiveFixture(t, "commit", true)
 	if _, err := h.admitWorker(context.Background(), req, 1); err == nil {
 		t.Fatal("a different dispatch claim was accepted")
@@ -86,6 +88,7 @@ func TestApprovedExplicitLiveReconcileRejectsOtherClaim(t *testing.T) {
 	assertNoActiveMutation(t, routes)
 }
 func TestApprovedGovernedActiveReceiptRemainsPendingWithoutCurrentPolicy(t *testing.T) {
+	t.Parallel()
 	h, req, routes := explicitActiveFixture(t, "commit", false)
 	original := string(routes.envelopes[0].Output)
 	routes.envelopes[0].Output = json.RawMessage(strings.Replace(original, `"state":`, `"policy_governed":true,"state":`, 1))
@@ -100,6 +103,7 @@ func TestApprovedGovernedActiveReceiptRemainsPendingWithoutCurrentPolicy(t *test
 }
 
 func TestApprovedActiveReceiptDoesNotResolveLiveReconcile(t *testing.T) {
+	t.Parallel()
 	h, req, routes := explicitActiveFixture(t, "reconcile", false)
 	if _, err := h.admitWorker(context.Background(), req, 1); err == nil {
 		t.Fatal("an active receipt resolved a live reconciliation of unknown outcome")

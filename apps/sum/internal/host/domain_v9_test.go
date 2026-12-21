@@ -32,6 +32,7 @@ func startDomainTestHost(t *testing.T) (*Host, string) {
 }
 
 func TestApprovedSkillEditIsAtomicIdempotentAndConflicted(t *testing.T) {
+	t.Parallel()
 	_, socket := startDomainTestHost(t)
 	ctx := context.Background()
 	root := t.TempDir()
@@ -100,6 +101,7 @@ func TestApprovedSkillEditIsAtomicIdempotentAndConflicted(t *testing.T) {
 }
 
 func TestApprovedNativeWorkerServedSourcesAreRecorded(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -195,6 +197,7 @@ func (n *nonstartKnowledgeLauncher) Launch(ctx context.Context, args []string) (
 }
 
 func TestWorkerKnowledgeNonstartStaysAvailableAndRetrievalFailsClosed(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -262,6 +265,7 @@ func TestWorkerKnowledgeNonstartStaysAvailableAndRetrievalFailsClosed(t *testing
 }
 
 func TestApprovedWorkerServedSourceRevisionsAreImmutablePerIntent(t *testing.T) {
+	t.Parallel()
 	h, _ := startDomainTestHost(t)
 	ctx := context.Background()
 	root := t.TempDir()
@@ -330,6 +334,7 @@ func TestApprovedWorkerServedSourceRevisionsAreImmutablePerIntent(t *testing.T) 
 }
 
 func TestApprovedRichResultInspectionAndDeterministicExport(t *testing.T) {
+	t.Parallel()
 	h, socket := startDomainTestHost(t)
 	ctx := context.Background()
 	root := t.TempDir()
@@ -426,6 +431,7 @@ func TestApprovedRichResultInspectionAndDeterministicExport(t *testing.T) {
 }
 
 func TestApprovedArtifactPreviewTruncatesBeforeIncompleteUTF8Rune(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "artifact.txt")
 	content := strings.Repeat("x", artifactPreviewLimit-1) + "😀"
@@ -439,6 +445,7 @@ func TestApprovedArtifactPreviewTruncatesBeforeIncompleteUTF8Rune(t *testing.T) 
 }
 
 func TestApprovedDomainProtocolResponsesUseNonNilSlices(t *testing.T) {
+	t.Parallel()
 	_, socket := startDomainTestHost(t)
 	ctx := context.Background()
 	listed, err := protocol.Call(ctx, socket, protocol.Request{Command: "list-views", Space: "work"})
@@ -470,6 +477,7 @@ func TestApprovedDomainProtocolResponsesUseNonNilSlices(t *testing.T) {
 }
 
 func TestApprovedCustomViewProtocolEvaluationAndAction(t *testing.T) {
+	t.Parallel()
 	_, socket := startDomainTestHost(t)
 	ctx := context.Background()
 	call := func(req protocol.Request) protocol.Response {
@@ -544,6 +552,7 @@ func TestApprovedSkillWritePreRenameDriftConflictPreservesExternalEdit(t *testin
 }
 
 func TestApprovedResultInspectionAndExportRequireOwningSpace(t *testing.T) {
+	t.Parallel()
 	h, socket := startDomainTestHost(t)
 	ctx := context.Background()
 	result, err := h.store.AddRichResult(ctx, "alpha", "result-alpha", store.ResultInput{Kind: "markdown", Content: "secret brief", Origin: "test", EvidenceClass: "operator_report"})
@@ -572,6 +581,7 @@ func TestApprovedResultInspectionAndExportRequireOwningSpace(t *testing.T) {
 }
 
 func TestApprovedSkillEditRestoresHostWriteWhenStoreTransactionFails(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, err := Open(dir)
 	if err != nil {
@@ -612,6 +622,7 @@ func TestApprovedSkillEditRestoresHostWriteWhenStoreTransactionFails(t *testing.
 }
 
 func TestWorkerKnowledgeRetrievalRequiresLaunchedProof(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -669,6 +680,7 @@ func TestWorkerKnowledgeRetrievalRequiresLaunchedProof(t *testing.T) {
 }
 
 func TestWorkerReportResultBindingFailsClosedAtHostBoundary(t *testing.T) {
+	t.Parallel()
 	h, socket := startDomainTestHost(t)
 	ctx := context.Background()
 	root := t.TempDir()
@@ -713,6 +725,7 @@ func TestWorkerReportResultBindingFailsClosedAtHostBoundary(t *testing.T) {
 }
 
 func TestWorkerLaunchWithoutKnowledgeWritesNoHandoffEvidence(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()

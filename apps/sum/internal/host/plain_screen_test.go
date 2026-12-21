@@ -9,6 +9,7 @@ import (
 )
 
 func TestPollScreenTreatsReadOutputAsPlainTerminalText(t *testing.T) {
+	t.Parallel()
 	inner := "fake settled output"
 	payload, err := json.Marshal(map[string]string{"text": inner})
 	if err != nil {
@@ -28,6 +29,7 @@ func TestPollScreenTreatsReadOutputAsPlainTerminalText(t *testing.T) {
 }
 
 func TestDirectoryTrustDoesNotDecodeLiteralJSONScreen(t *testing.T) {
+	t.Parallel()
 	cwd := t.TempDir()
 	inner := "Workspace trust\n" + cwd + "\nYes, trust this directory y"
 	payload, err := json.Marshal(map[string]string{"text": inner, "note": "password"})

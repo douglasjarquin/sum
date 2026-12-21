@@ -20,6 +20,7 @@ func routineToolEvent(callID, name string, input []byte) engine.Event {
 }
 
 func TestRoutineThreadToolsCreatePreviewEnableInspectAndPause(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()

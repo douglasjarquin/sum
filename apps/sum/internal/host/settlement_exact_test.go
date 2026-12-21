@@ -12,6 +12,7 @@ import (
 )
 
 func TestApprovedFinishedCleanupDoesNotConsumeFailedReceipt(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	id := startSelectionTask(t, call, "contradictory-settlement")

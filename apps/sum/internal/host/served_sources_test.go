@@ -35,6 +35,7 @@ func setupKnowledgeWriteTarget(t *testing.T, h *Host) (int64, int64) {
 }
 
 func TestKnowledgeHandoffWriteRefusesAncestorSymlinkEscape(t *testing.T) {
+	t.Parallel()
 	h, _ := startDomainTestHost(t)
 	ctx := context.Background()
 	dir := h.runtimeDir
@@ -68,6 +69,7 @@ func TestKnowledgeHandoffWriteRefusesAncestorSymlinkEscape(t *testing.T) {
 }
 
 func TestKnowledgeHandoffWriteRefusesSymlinkAndHardlinkDestinations(t *testing.T) {
+	t.Parallel()
 	runtimeDir := t.TempDir()
 	if err := os.Chmod(runtimeDir, 0700); err != nil {
 		t.Fatal(err)
@@ -220,6 +222,7 @@ func findKnowledgeCleanupStagedFile(t *testing.T, runtimeDir string) string {
 // sentinel file. The cleanup must refuse the swap and the external sentinel
 // must survive untouched.
 func TestKnowledgeHandoffCleanupRefusesReplacedAncestorSymlink(t *testing.T) {
+	t.Parallel()
 	h, _ := startDomainTestHost(t)
 	ctx := context.Background()
 	taskID, intentID := setupKnowledgeWriteTarget(t, h)
@@ -260,6 +263,7 @@ func TestKnowledgeHandoffCleanupRefusesReplacedAncestorSymlink(t *testing.T) {
 // contained symlink case os.Root itself would otherwise permit: containment
 // alone is not sufficient for cleanup. The swapped ancestor must still fail.
 func TestKnowledgeHandoffCleanupRefusesInternalAncestorSymlink(t *testing.T) {
+	t.Parallel()
 	h, _ := startDomainTestHost(t)
 	ctx := context.Background()
 	taskID, intentID := setupKnowledgeWriteTarget(t, h)
@@ -296,6 +300,7 @@ func TestKnowledgeHandoffCleanupRefusesInternalAncestorSymlink(t *testing.T) {
 // TestKnowledgeHandoffCleanupRemovesGenuineArtifact proves the normal nonstart
 // path still removes the artifact and prunes its empty private directories.
 func TestKnowledgeHandoffCleanupRemovesGenuineArtifact(t *testing.T) {
+	t.Parallel()
 	h, _ := startDomainTestHost(t)
 	ctx := context.Background()
 	taskID, intentID := setupKnowledgeWriteTarget(t, h)
@@ -328,6 +333,7 @@ func TestKnowledgeHandoffCleanupRemovesGenuineArtifact(t *testing.T) {
 // bytes no longer match its content-addressed name is never unlinked, even
 // inside an untouched directory chain.
 func TestKnowledgeHandoffCleanupRefusesSubstitutedContent(t *testing.T) {
+	t.Parallel()
 	h, _ := startDomainTestHost(t)
 	ctx := context.Background()
 	taskID, intentID := setupKnowledgeWriteTarget(t, h)

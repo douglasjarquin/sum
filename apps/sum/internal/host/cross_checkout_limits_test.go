@@ -142,6 +142,7 @@ func nativeActiveReceipt(t *testing.T, fixture crossCheckoutLimitFixture, reposi
 }
 
 func TestApprovedRealCrossCheckoutCapsAcrossNativeAndHostRestart(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		templateCap   int
@@ -261,6 +262,7 @@ func claimCrossCheckoutReceipt(t *testing.T, fixture crossCheckoutLimitFixture, 
 }
 
 func TestApprovedRealCrossCheckoutMutationRefusesUnknownScope(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                 string
 		omitCheckout         bool

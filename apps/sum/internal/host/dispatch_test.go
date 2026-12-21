@@ -28,6 +28,7 @@ func (scriptedBackend) Reconcile(context.Context, engine.Attempt) (engine.Outcom
 }
 
 func TestApprovedDispatchCommitsBeforeInferenceAndPersistsToolDecision(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
 		t.Fatal(err)

@@ -62,6 +62,7 @@ func wantLiveRemainderSelect(t *testing.T, selects []recordedSelect, bin string)
 }
 
 func TestThreadDelegationRequestsHostConfiguredRemainderEvidence(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	bin := filepath.Join(t.TempDir(), "remainder")
@@ -110,6 +111,7 @@ func TestThreadDelegationRequestsHostConfiguredRemainderEvidence(t *testing.T) {
 }
 
 func TestRoutineSynthesisAdmissionRequestsHostConfiguredRemainderEvidence(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -141,6 +143,7 @@ func TestRoutineSynthesisAdmissionRequestsHostConfiguredRemainderEvidence(t *tes
 }
 
 func TestUnconfiguredRemainderKeepsTheShortFileOnlySelect(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	h.SetRemainder("")
@@ -158,6 +161,7 @@ func TestUnconfiguredRemainderKeepsTheShortFileOnlySelect(t *testing.T) {
 }
 
 func TestRelativeRemainderExecutableRefusesSelectionWithoutPathLookup(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	h.SetRemainder("remainder")

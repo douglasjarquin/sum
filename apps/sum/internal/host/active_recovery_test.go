@@ -14,6 +14,7 @@ import (
 )
 
 func TestApprovedLostCommitRecoversFromOwnedActiveReceipt(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	id := startSelectionTask(t, call, "lost-commit")
@@ -58,6 +59,7 @@ func TestApprovedLostCommitRecoversFromOwnedActiveReceipt(t *testing.T) {
 }
 
 func TestApprovedActiveReceiptDoesNotClearOtherPendingOperation(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	id := startSelectionTask(t, call, "lost-commit")
@@ -119,6 +121,7 @@ func TestApprovedActiveReceiptDoesNotClearOtherPendingOperation(t *testing.T) {
 }
 
 func TestApprovedHeldActiveDoesNotResolveLiveReconcile(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	id := startSelectionTask(t, call, "lost-commit")
@@ -163,6 +166,7 @@ func TestApprovedHeldActiveDoesNotResolveLiveReconcile(t *testing.T) {
 }
 
 func TestApprovedHeldActiveKeepsGovernedCommitPending(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	id := startSelectionTask(t, call, "lost-commit")

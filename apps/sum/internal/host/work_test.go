@@ -41,12 +41,12 @@ type scriptedLauncher struct {
 	readback         []string
 	terminal         *terminalReadback
 	readbackCalls    []string
-	blockReadback    bool
 	readbackDeadline time.Time
 	listDeadline     time.Time
 }
 
 func TestNamedCommandIdentity(t *testing.T) {
+	t.Parallel()
 	if !namedCommandAgrees("grok", "grok", "/home/u/.grok/downloads/grok-macos-aarch64", false) {
 		t.Fatal("a canonical-only alias was refused")
 	}
@@ -56,6 +56,7 @@ func TestNamedCommandIdentity(t *testing.T) {
 }
 
 func TestMissingAddressStaysUncertain(t *testing.T) {
+	t.Parallel()
 	if admissionOutcome("reconciled_lost", "lost") != "ambiguous" {
 		t.Fatal("a missing known address was treated as finished")
 	}
@@ -121,10 +122,6 @@ func lastLaunchArgs(args []string) []string {
 func (s *scriptedLauncher) Readback(ctx context.Context, address string) (terminalReadback, error) {
 	s.readbackCalls = append(s.readbackCalls, address)
 	s.readbackDeadline, _ = ctx.Deadline()
-	if s.blockReadback {
-		<-ctx.Done()
-		return terminalReadback{}, ctx.Err()
-	}
 	if s.terminal != nil {
 		return *s.terminal, nil
 	}
@@ -213,6 +210,7 @@ func (s *scriptedLauncher) Interrupt(context.Context, string) (bool, error) {
 }
 
 func TestApprovedHostLaunchKeepsOneWriterAcrossRestart(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-work-")
 	if err != nil {
 		t.Fatal(err)
@@ -315,6 +313,7 @@ func (errorLauncher) Keys(context.Context, string, []string) error       { retur
 func (errorLauncher) Interrupt(context.Context, string) (bool, error)    { return false, nil }
 
 func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-lost-launch-")
 	if err != nil {
 		t.Fatal(err)
@@ -381,6 +380,7 @@ func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) 
 
 // docs/decisions/hc-runtime.md and skills/sum-work: send follows idle or done, refuses other statuses, and confirms only a directory-trust prompt for the launch directory.
 func TestApprovedSendFollowsStatusAndConfirmsOnlyDirectoryTrust(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-send-")
 	if err != nil {
 		t.Fatal(err)
@@ -477,6 +477,7 @@ func TestApprovedSendFollowsStatusAndConfirmsOnlyDirectoryTrust(t *testing.T) {
 }
 
 func TestApprovedUnreportedLiveStatusWaitsBeforeSend(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-unreported-")
 	if err != nil {
 		t.Fatal(err)
@@ -523,6 +524,7 @@ func TestApprovedUnreportedLiveStatusWaitsBeforeSend(t *testing.T) {
 }
 
 func TestApprovedTrustPromptKeysAndSettlingSend(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-trust-")
 	if err != nil {
 		t.Fatal(err)
@@ -601,6 +603,7 @@ func TestApprovedTrustPromptKeysAndSettlingSend(t *testing.T) {
 }
 
 func TestApprovedPreStatusTrustDialogIsReadWithoutAStatusWait(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-trust-")
 	if err != nil {
 		t.Fatal(err)
@@ -654,6 +657,7 @@ func TestApprovedPreStatusTrustDialogIsReadWithoutAStatusWait(t *testing.T) {
 }
 
 func TestApprovedScreenBudgetCoversHarnessStartup(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-budget-")
 	if err != nil {
 		t.Fatal(err)
@@ -671,6 +675,7 @@ func TestApprovedScreenBudgetCoversHarnessStartup(t *testing.T) {
 }
 
 func TestApprovedUndeliveredSendStaysUnsent(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-settle-")
 	if err != nil {
 		t.Fatal(err)
@@ -722,6 +727,7 @@ func TestApprovedUndeliveredSendStaysUnsent(t *testing.T) {
 }
 
 func TestApprovedDoneDuringSettleStillSends(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-done-")
 	if err != nil {
 		t.Fatal(err)
@@ -769,6 +775,7 @@ func TestApprovedDoneDuringSettleStillSends(t *testing.T) {
 }
 
 func TestApprovedLoginAfterTrustIsNotARemainingPrompt(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-login-")
 	if err != nil {
 		t.Fatal(err)
@@ -794,6 +801,7 @@ func TestApprovedLoginAfterTrustIsNotARemainingPrompt(t *testing.T) {
 }
 
 func TestFinishedRejectionDoesNotReplaceTheCurrentAttempt(t *testing.T) {
+	t.Parallel()
 	task := store.WorkTask{Intents: []store.WorkIntent{
 		{ID: 1, State: "rejected", Outcome: "rejected"},
 		{ID: 2, State: "started", Outcome: "started"},
@@ -817,6 +825,7 @@ func TestFinishedRejectionDoesNotReplaceTheCurrentAttempt(t *testing.T) {
 }
 
 func TestNamedReadbackAcceptsTheDocumentedShellForm(t *testing.T) {
+	t.Parallel()
 	expected := []string{"/bin/grok", "--model", "grok-4"}
 	scalar := "/bin/grok --model grok-4"
 	if !argvReadbackMatches(expected, expected, true, scalar) {
@@ -884,6 +893,7 @@ func TestNamedReadbackAcceptsTheDocumentedShellForm(t *testing.T) {
 }
 
 func TestLegacyNamedReadbackRejectsUnquotedBacktick(t *testing.T) {
+	t.Parallel()
 	expected := []string{"worker", "`sh", "payload`"}
 	scalar := "worker `sh payload`"
 	wrapped := []string{"sh", "-c", scalar}
@@ -897,6 +907,7 @@ func TestLegacyNamedReadbackRejectsUnquotedBacktick(t *testing.T) {
 }
 
 func TestWrappedReadbackMatchesThePrivateDigest(t *testing.T) {
+	t.Parallel()
 	expected := []string{"/bin/grok", "a]b"}
 	scalar := "/bin/grok a]b"
 	digest := store.CommandDigest(expected)
@@ -915,6 +926,7 @@ func TestWrappedReadbackMatchesThePrivateDigest(t *testing.T) {
 }
 
 func TestManualGitLaunchUsesATaskWorktree(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	git := func(dir string, args ...string) {
 		t.Helper()

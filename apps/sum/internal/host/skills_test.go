@@ -13,6 +13,7 @@ import (
 )
 
 func TestApprovedSkillSourceIsScopedReadOnlyAndVersioned(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +64,7 @@ func TestApprovedSkillSourceIsScopedReadOnlyAndVersioned(t *testing.T) {
 }
 
 func TestApprovedSkillSourceCannotEscapeConfiguredRoot(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "SKILL.md"), []byte("# External\n"), 0600); err != nil {
@@ -123,6 +125,7 @@ func assertSkillFileContent(t *testing.T, path, want string) {
 }
 
 func TestApprovedSkillRollbackRestoresOriginalWhenLiveBytesMatchReplacement(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	result, path := writeSkillRollbackFixture(t, root, "SKILL.md", "one", "two")
 	if err := result.Restore(); err != nil {
@@ -133,6 +136,7 @@ func TestApprovedSkillRollbackRestoresOriginalWhenLiveBytesMatchReplacement(t *t
 }
 
 func TestApprovedSkillRollbackLeavesOriginalBytesAlreadyInPlace(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	result, path := writeSkillRollbackFixture(t, root, "SKILL.md", "one", "two")
 	if err := os.WriteFile(path, []byte("one"), 0o640); err != nil {
@@ -146,6 +150,7 @@ func TestApprovedSkillRollbackLeavesOriginalBytesAlreadyInPlace(t *testing.T) {
 }
 
 func TestApprovedSkillRollbackRefusesToClobberThirdPartyWrite(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	result, path := writeSkillRollbackFixture(t, root, "SKILL.md", "one", "two")
 	if err := os.WriteFile(path, []byte("third-party"), 0o640); err != nil {
@@ -164,6 +169,7 @@ func TestApprovedSkillRollbackRefusesToClobberThirdPartyWrite(t *testing.T) {
 }
 
 func TestApprovedSkillRollbackRefusesNonUTF8ThirdPartyWrite(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	result, path := writeSkillRollbackFixture(t, root, "SKILL.md", "one", "two")
 	nonUTF8 := []byte{0xff, 's', 0x00}
@@ -183,6 +189,7 @@ func TestApprovedSkillRollbackRefusesNonUTF8ThirdPartyWrite(t *testing.T) {
 }
 
 func TestApprovedSkillEditJoinsRollbackConflictWhenStoreTransactionFails(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, err := Open(dir)
 	if err != nil {

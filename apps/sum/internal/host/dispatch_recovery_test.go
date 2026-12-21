@@ -39,6 +39,7 @@ func (*cancelBackend) Reconcile(context.Context, engine.Attempt) (engine.Outcome
 }
 
 func TestApprovedCancellationReachesActiveBackend(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +93,7 @@ func TestApprovedCancellationReachesActiveBackend(t *testing.T) {
 }
 
 func TestApprovedUnknownBackendOutcomeIsNotAutomaticallyReplayed(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
 		t.Fatal(err)

@@ -37,6 +37,7 @@ func independentCanonicalSocket(t *testing.T, socket string) string {
 }
 
 func TestVerifiedAttachSelectorUsesGeneratedNameAndRefusesReplacementName(t *testing.T) {
+	t.Parallel()
 	intent := store.WorkIntent{Name: "sum-aaaaaaaaaaaaaaaaaaaaaaaaaa", Address: "t3"}
 	selector, err := verifiedAttachSelector(intent, terminalReadback{Name: intent.Name, Address: "t3"})
 	if err != nil || selector != intent.Name || selector == intent.Address {
