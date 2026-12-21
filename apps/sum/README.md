@@ -423,16 +423,28 @@ The palette can open surfaces, refresh the host projection, select a configured 
 `Tab` or `Shift+Tab` switches focus between the composer and the body.
 With body focus, `j`/Down and `k`/Up move the durable selection for the current surface, and `PgUp`/`PgDn` scroll the body.
 `Ctrl+R` retries the same saved unacknowledged host request when one exists and otherwise refreshes the snapshot and current surface.
-`Ctrl+C` detaches the client, Escape closes the palette when it is open and otherwise detaches the client, and neither key stops the host or a worker.
+`Ctrl+C` detaches the client, including while the palette is open, Escape closes the palette when it is open and otherwise detaches the client, and neither key stops the host or a worker.
 
 In the composer, Enter or `Ctrl+S` submits to the exact reply target shown in the header.
+After Enter selects a palette action, whether the action succeeds or refuses, Enter does not submit the composer until another key is pressed, so holding or repeating that Enter cannot send the draft; `Ctrl+S` submits at once and the footer shows `Ctrl+S send` until then.
 `Ctrl+J` or Alt+Enter inserts a newline without submitting.
 Bracketed paste inserts multiline and Unicode text into the draft without submitting partial lines.
-`Ctrl+E` writes the draft to an owner-only temporary file and opens `$VISUAL` or `$EDITOR` through Bubble Tea's `ExecProcess` handoff.
+Only bracketed paste is protected: text a terminal delivers without paste brackets arrives as typed keys, so a carriage return in it is Enter and submits.
+`Ctrl+E` writes the draft to an owner-only temporary file and opens `$VISUAL` or `$EDITOR` through Bubble Tea's `ExecProcess` handoff from either focus; it never continues an attempt.
+While the palette is open `Ctrl+E` does nothing.
 The editor command is parsed as command arguments without a shell, so flags and quoted binary paths are supported.
 A successful exit loads UTF-8 editor content back into the draft; a missing binary, nonzero exit, cancellation, unreadable result, or unchanged file preserves the prior draft and host connection.
-If an unresolved uncertain Thread attempt exists, `Ctrl+E` instead requests its explicit continuation; uncertainty is never canceled away or hidden.
+Continuing an unresolved uncertain Thread attempt starts a new attempt that can repeat external effects, so it runs only from the composer command `/attempt-continue N`, submitted with Enter or `Ctrl+S` like the other slash commands.
+Thread shows the uncertain attempt with the repeat-effects warning and the exact command, for example `Send /attempt-continue 7 to continue it`, and `/help`, which switches to Thread, names the same command with the real attempt number.
+No key, key repeat, or palette action sends a continuation by itself; typing the command and the attempt number is the deliberate act.
+On submit, `N` must name the attempt awaiting continuation at that moment.
+A malformed command, another attempt number, an attempt that has already been continued or resolved, a waiting Memory decision, an unacknowledged host request, or a terminal too small to show the warning refuses with a specific notice and leaves the typed command in the composer.
+A mistyped verb in the reserved `/attempt-` namespace, such as `/attempt-cont 7`, is refused with the usage and kept rather than sent as a message, as are unknown `/view-`, `/skill-`, and `/project-` verbs alongside the namespaces that already refused them (`/task-`, `/connection-`, `/question-`, `/routine-`, `/memory`, `/result-`, `/served-`).
+The command uses the single composer, so an unsent draft must be sent, cleared, or saved through the editor first.
+A successful submit clears the composer like any submitted command and switches to Thread; uncertainty is never canceled away or hidden.
+A command typed ahead with its Enter is checked against the state at the moment that Enter is handled, and a command inserted by bracketed paste, even with a trailing newline, is not submitted.
 `Ctrl+X` can cancel a pending or dispatching attempt only when no decision, unresolved uncertainty, or still-unacknowledged host request blocks that action.
+Only submitting the composer clears the draft and only a successful editor exit replaces it; cancellation and other keyboard or palette actions leave it untouched, and the Tasks `c` close preparation refuses to replace a nonempty draft.
 Memory and Skill external edits use the recorded expected revision and, for skills, content version; revision and content conflicts are shown as host refusals and are not overwritten.
 Pending Memory decisions use `Ctrl+Y` to accept and `Ctrl+N` to reject, or `d` in Thread to set an explicit decision reply target before typing an answer.
 

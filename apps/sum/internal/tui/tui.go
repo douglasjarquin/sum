@@ -153,6 +153,9 @@ type model struct {
 		expiresAt int64
 	}
 	credentialStates map[string]string
+	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
+	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
+	paletteEnterHeld bool
 }
 
 func newComposer() textarea.Model {
@@ -273,6 +276,8 @@ func (m model) Init() tea.Cmd {
 
 func surfaceForCommand(command string) string {
 	switch command {
+	case "continue-attempt":
+		return "Thread"
 	case "board", "inspect-task", "read-worker":
 		return "Tasks"
 	case "routine-list", "routine-inspect", "routine-history", "routine-preview", "routine-run-inspect":
@@ -644,12 +649,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
+	key := msg.String()
+	// Ctrl+C always detaches the client, including while the palette is open.
+	if key == "ctrl+c" {
+		return m, tea.Quit
+	}
 	if m.paletteOpen {
 		return m.handlePaletteKey(msg)
 	}
-	key := msg.String()
-	if key == "ctrl+c" {
-		return m, tea.Quit
+	// The Enter that selected a palette action, and every repeat of it, must not submit whatever the composer holds,
+	// whichever action ran and whether it succeeded or refused. Any other key ends that; Ctrl+S is such a key.
+	if m.paletteEnterHeld {
+		if key == "enter" {
+			if !m.bodyFocus {
+				return m, nil
+			}
+		} else {
+			m.paletteEnterHeld = false
+		}
 	}
 	if key == "esc" {
 		return m, tea.Quit
@@ -707,9 +724,6 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	case "ctrl+x":
 		return m.cancelActiveAttempt()
 	case "ctrl+e":
-		if id := m.continuableAttempt(); id != 0 {
-			return m.continueAttempt(id)
-		}
 		return m.openComposerEditor()
 	case "ctrl+y", "ctrl+n":
 		return m.answerSelectedMemoryDecision(key == "ctrl+y")
@@ -751,20 +765,55 @@ func (m model) cancelActiveAttempt() (model, tea.Cmd) {
 		return m, nil
 	}
 	req := protocol.Request{Command: "cancel-attempt", Space: m.space, RequestID: requestID, AttemptID: id}
-	return m.submitRequest(req, true)
+	return m.submitRequest(req, false)
 }
 
-func (m model) continueAttempt(id int64) (model, tea.Cmd) {
-	if m.busy || m.pending != nil || len(m.decisions) > 0 || m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width {
-		return m, nil
+// continuationUsage is the refusal for a malformed /attempt-continue.
+const continuationUsage = "Usage: /attempt-continue ATTEMPT_ID (continuing may repeat external effects)"
+
+// continuationRequest parses /attempt-continue ID. Continuing starts a new attempt that may repeat external effects,
+// so it runs only when a submitted composer command names the attempt that is awaiting continuation at submit time.
+func (m model) continuationRequest(parts []string, requestID string) (protocol.Request, bool, string) {
+	if len(parts) != 2 {
+		return protocol.Request{}, false, continuationUsage
 	}
-	requestID, err := newRequestID()
-	if err != nil {
-		m.notice = err.Error()
-		return m, nil
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || id <= 0 {
+		return protocol.Request{}, false, continuationUsage
 	}
-	req := protocol.Request{Command: "continue-attempt", Space: m.space, RequestID: requestID, AttemptID: id}
-	return m.submitRequest(req, true)
+	if refusal := m.continuationRefusal(id); refusal != "" {
+		return protocol.Request{}, false, refusal
+	}
+	return protocol.Request{Command: "continue-attempt", Space: m.space, RequestID: requestID, AttemptID: id}, true, ""
+}
+
+// continuationRefusal explains why attempt id cannot be continued now, or returns "" when it can.
+// Each refusal fits the 80-column notice row so the attempt numbers stay visible.
+// submitComposer has already refused while a host request is unacknowledged.
+func (m model) continuationRefusal(id int64) string {
+	current := m.continuableAttempt()
+	switch {
+	case current == 0:
+		return fmt.Sprintf("No uncertain attempt is awaiting continuation; attempt #%d was not continued", id)
+	case id != current:
+		return fmt.Sprintf("Attempt #%d is not awaiting continuation; attempt #%d is", id, current)
+	case len(m.decisions) > 0:
+		return "Answer the waiting Memory decision before continuing an attempt"
+	case m.compactContinuation():
+		return "Resize the terminal to continue explicitly"
+	}
+	return ""
+}
+
+func (m model) compactContinuation() bool {
+	return m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width
+}
+
+const continuationWarning = "Continuing may repeat external effects."
+
+// continuationHint names the exact command that continues attempt id.
+func continuationHint(id int64) string {
+	return fmt.Sprintf("Send /attempt-continue %d to continue it; uncertainty is not canceled away", id)
 }
 
 func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, tea.Cmd) {
@@ -809,6 +858,10 @@ func (m model) submitComposer() (model, tea.Cmd) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "/help" {
 		m.help = !m.help
+		if m.help {
+			// Help renders in Thread, so showing it from another surface switches there.
+			m.surface = "Thread"
+		}
 		m.scroll = 0
 		m.input.SetValue("")
 		return m, nil
@@ -873,6 +926,12 @@ func (m model) parseSlashCommand(text, requestID string) (protocol.Request, bool
 		req, ok := connectionRequest(trimmed, requestID, m.connections)
 		req.Space = m.space
 		return req, ok, connectionUsage()
+	}
+	if len(parts) > 0 && strings.HasPrefix(parts[0], "/attempt-") {
+		if parts[0] != "/attempt-continue" {
+			return protocol.Request{}, false, continuationUsage
+		}
+		return m.continuationRequest(parts, requestID)
 	}
 	if len(parts) > 0 && (parts[0] == "/routines" || strings.HasPrefix(parts[0], "/routine-")) {
 		req, ok := routineRequest(m.space, trimmed, requestID)
@@ -967,6 +1026,14 @@ func (m model) parseSlashCommand(text, requestID string) (protocol.Request, bool
 			return protocol.Request{}, false, domainUsage()
 		}
 		req = parsed
+	}
+	if req.Command == "send" {
+		// Hyphenated command namespaces are reserved: a mistyped verb is refused and kept, never sent as a message.
+		for _, namespace := range []string{"/view-", "/skill-", "/project-"} {
+			if strings.HasPrefix(parts[0], namespace) {
+				return protocol.Request{}, false, "Unknown " + namespace + " command; nothing was sent"
+			}
+		}
 	}
 	return req, true, ""
 }

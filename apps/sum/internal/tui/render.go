@@ -265,10 +265,14 @@ func (m model) renderHeader(width, height int) []string {
 
 func (m model) renderFooter(width int) []string {
 	notice := m.fitNoticeRow()
-	keys := "Enter send · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · PgUp/PgDn history · /help · Esc detach"
+	send := "Enter send"
+	if m.paletteEnterHeld {
+		send = "Ctrl+S send (Enter after another key)"
+	}
+	keys := send + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · PgUp/PgDn history · /help · Esc detach"
 	shortcut := m.ctrlRShortcut()
 	if shortcut != "" && width >= 50 {
-		keys = "Enter send · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · Esc detach"
+		keys = send + " · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · Esc detach"
 	}
 	return []string{notice, keys}
 }
@@ -331,18 +335,31 @@ func (m model) renderSurface(width int) []string {
 	}
 }
 
+// attemptsHelp names the continuation command with the real attempt number when one is awaiting continuation.
+func (m model) attemptsHelp() string {
+	command := "send /attempt-continue N to continue uncertain attempt N"
+	if id := m.continuableAttempt(); id != 0 {
+		command = fmt.Sprintf("send /attempt-continue %d to continue uncertain attempt #%d", id, id)
+	}
+	return "Attempts: " + command + " (may repeat external effects) · Ctrl+X cancel pending attempt"
+}
+
 func (m model) renderThread(width int) []string {
 	lines := []string{}
 	if m.help {
-		return append(lines,
+		for _, line := range []string{
 			"Keys: Enter submit · Ctrl+J or Alt+Enter newline · Ctrl+S submit · Ctrl+E editor · Ctrl+P or : palette",
+			m.attemptsHelp(),
 			"Focus: Tab composer/body · Ctrl+O next surface · j/k or arrows select · PgUp/PgDn scroll · Esc detach",
 			"Tasks: h/l group · q queue · s start · p park · u resume · x cancel · a attach · c close draft · t reply · d answer",
 			"Results: Enter inspect · e export · Memory/Skills: Enter inspect/read · e external edit",
 			"Views: h/l select view · Enter evaluate · j/k row · [/] action · v invoke",
 			"Connections: p pause · u resume · y allow question · n decline · t targeted reply · [/] select question",
 			"Routines: Enter inspect · r run · p pause · u resume · Decisions: Ctrl+Y accept · Ctrl+N reject",
-		)
+		} {
+			lines = appendWrapped(lines, line, width)
+		}
+		return lines
 	}
 	lines = append(lines, m.renderLegacyProjections(width)...)
 	if decision := m.currentMemoryDecision(); decision != nil {
@@ -377,12 +394,11 @@ func (m model) renderThread(width int) []string {
 	}
 	if id := m.continuableAttempt(); id != 0 {
 		lines = append(lines, fmt.Sprintf("Attempt #%d outcome uncertain: unknown outcome", id))
-		if m.width < 70 || m.height < 6 || lipgloss.Width("Sum · "+safeText(m.space)) > m.width {
-			lines = append(lines, "Continuing may repeat external effects.")
+		lines = append(lines, continuationWarning)
+		if m.compactContinuation() {
 			lines = append(lines, "Resize the terminal to continue explicitly.")
 		} else {
-			lines = append(lines, "Continuing may repeat external effects.")
-			lines = append(lines, "Ctrl+E continues; uncertainty is not canceled away")
+			lines = appendWrapped(lines, continuationHint(id), width)
 		}
 	}
 	if len(m.messages) == 0 {
