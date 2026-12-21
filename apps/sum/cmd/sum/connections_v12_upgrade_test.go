@@ -316,10 +316,12 @@ func TestV12OAuthConnectionsUpgradeAndMoveNotionToHostedMCP(t *testing.T) {
 	// The v12 Notion credential came from an operator-configured client, not
 	// from the hosted MCP server's authorization server, so it cannot be
 	// refreshed as a hosted MCP credential. The refresh asks for oauth start
-	// and sends nothing anywhere.
+	// and sends nothing anywhere. The host renews expired credentials when it
+	// starts, so its own renewal may reach the connection first; the
+	// operator's refresh then finds it already waiting for reauthorization.
 	before := cli.out.Len()
 	err = run([]string{"connections", "oauth", "refresh", v12NotionConnection})
-	if err == nil || !strings.Contains(err.Error(), "oauth start") {
+	if err == nil || !strings.Contains(err.Error(), "oauth start") && !strings.Contains(err.Error(), "cannot refresh OAuth credentials in its current state") {
 		t.Fatalf("refresh of the v12 Notion credential: %v\n%s", err, cli.out.String()[before:])
 	}
 	requireNothingRefused("refreshing the v12 Notion credential")
