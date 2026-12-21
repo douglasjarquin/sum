@@ -888,6 +888,11 @@ func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuth
 	return nil
 }
 
+// preDiscoveryMCPReason explains why a hosted MCP connection authorized with
+// operator-configured OAuth, before Sum discovered the server's own
+// authorization server, needs authorizing again.
+const preDiscoveryMCPReason = "this connection was authorized with an operator-configured OAuth client, not by its hosted MCP server's own authorization server; run oauth start to authorize it again"
+
 // errAuthorizationReplaced reports that an authorization completed while a
 // refresh was in flight. The completed authorization's credential is current;
 // the refreshed credential of the grant it replaced is dropped.
@@ -1255,6 +1260,14 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	}
 	if connection.Status != store.ConnectionActive && connection.Status != store.ConnectionExpired {
 		return StateUnavailable, errors.New("connection cannot refresh OAuth credentials in its current state")
+	}
+	if store.HostedMCPProvider(config.Provider) && config.Issuer == "" {
+		// Authorized before schema v13 with an operator-configured client:
+		// that grant is not one the hosted MCP server's authorization server
+		// issued, so it is never refreshed as one.
+		_ = m.custody.MarkState(ctx, CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
+		m.setConnectionStatus(ctx, connectionID, store.ConnectionReauthRequired, preDiscoveryMCPReason)
+		return StateReauthRequired, errors.New(preDiscoveryMCPReason)
 	}
 	record, err := m.custody.Get(ctx, CredentialKey(connectionID, config.AccountEpoch))
 	if err != nil {
