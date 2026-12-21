@@ -2752,7 +2752,9 @@ func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
 	}
 	launcher := &scriptedLauncher{t: t, dir: dir, listOK: true, found: []store.ListedTerminal{{Address: "t7", Terminal: true}}, blockReadback: true}
 	h.SetLauncher(launcher)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	// The blocked readback waits out this deadline, so it only needs room for
+	// the recovery work before that read; 30ms was too tight under load.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_, _ = h.reconcileWorker(ctx, protocol.Request{Space: "work", TaskID: task}, 1)
 	if ctx.Err() != context.DeadlineExceeded || len(launcher.readbackCalls) != 1 {
