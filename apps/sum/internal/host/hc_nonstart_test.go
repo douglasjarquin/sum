@@ -216,7 +216,9 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	if err = os.Mkdir(cwd, 0700); err != nil {
 		t.Fatal(err)
 	}
+	started := time.Now()
 	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "pin", Harness: "grok", Argv: []string{"grok"}, Parentage: "no_parent", Cwd: cwd}, now, "")
+	elapsed := time.Since(started)
 	if err == nil {
 		t.Fatal("unavailable core accepted launch")
 	}
@@ -226,5 +228,10 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	}
 	if len(task.Intents) != 1 || task.Intents[0].State != "ambiguous" || task.Intents[0].Address != "t7" {
 		t.Fatalf("canceled readback lost the Run address: %+v", task.Intents)
+	}
+	// Containment waits on a core that never answers, so it takes at least the
+	// injected bound and ends before the production bound that bound replaces.
+	if production := (&Host{}).verifiedControlTimeout(); elapsed < h.controlTimeout || elapsed >= production {
+		t.Fatalf("containment was not bounded by the injected control timeout: took %v, injected %v, production %v", elapsed, h.controlTimeout, production)
 	}
 }
