@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
@@ -199,6 +200,9 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	defer h.Close()
 	h.SetHelper(filepath.Join(dir, "missing-helper"), "", "")
 	h.launchAuthority = mockLaunchAuthority{}
+	// The mock core stops accepting after the canceled readback, so started
+	// containment can only time out; bound it instead of waiting 10 seconds.
+	h.controlTimeout = 250 * time.Millisecond
 	const now int64 = 1700000000000
 	task, err := h.store.CreateTask(ctx, "work", "create", "Dial failure", "on-request", now)
 	if err != nil {
