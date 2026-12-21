@@ -5,6 +5,9 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -237,7 +240,7 @@ func newServiceFixture(t *testing.T) *serviceFixture {
 	custody := newMemoryCustody()
 	clock := &mutableClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	google := newFakeAdapter("google", func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
-		return jsontext.Value(`{"text":"source content"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"source content"}`), nil
 	})
 	notion := newFakeAdapter("notion", func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
 		return jsontext.Value(`{"applied":true}`), nil
@@ -716,7 +719,7 @@ func TestOverlapCapCoalescedPendingDrainsAfterActiveRun(t *testing.T) {
 	fixture.google.execute = func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
 		once.Do(func() { close(started) })
 		<-release
-		return jsontext.Value(`{"text":"source content"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"source content"}`), nil
 	}
 	routine, revision, _, _ := createGoogleNotionRoutine(t, fixture, fixture.custody, briefSteps(), "create-routine-overlap")
 	routine, err := fixture.store.EnableRoutine(context.Background(), "work", routine.RoutineID, revision.Revision, fixture.clock.Now().Add(time.Hour).UnixMilli(), fixture.clock.Now().UnixMilli())
@@ -828,7 +831,7 @@ func TestProviderOutageRoutineDoesNotBlockUnrelatedRoutine(t *testing.T) {
 			<-release
 			return nil, &connections.ActionError{Kind: "failed", Message: "provider outage"}
 		}
-		return jsontext.Value(`{"text":"source content"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"source content"}`), nil
 	}
 	independentWrite := make(chan struct{})
 	var writeOnce sync.Once
@@ -903,7 +906,7 @@ func TestRevokedGrantFailsClosedBeforeNotionWrite(t *testing.T) {
 			_, err := fixture.store.RevokeConnectionGrant(context.Background(), notionGrantID, fixture.clock.Now().UnixMilli())
 			revokeErr <- err
 		}
-		return jsontext.Value(`{"text":"source content"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"source content"}`), nil
 	}
 	routine, err = fixture.store.EnableRoutine(context.Background(), "work", routine.RoutineID, revision.Revision, fixture.clock.Now().Add(time.Hour).UnixMilli(), fixture.clock.Now().UnixMilli())
 	if err != nil {
@@ -1082,7 +1085,7 @@ func TestFormatOutputExceedsSpendBoundBeforeNotionWrite(t *testing.T) {
 func TestGatewayOutputExceedsSpendBoundBeforeStepCompletion(t *testing.T) {
 	fixture := newServiceFixture(t)
 	fixture.google.execute = func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
-		return jsontext.Value(`{"text":"` + strings.Repeat("x", 80) + `"}`), nil
+		return jsontext.Value(`{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"` + strings.Repeat("x", 80) + `"}`), nil
 	}
 	routine, revision, _, _ := createGoogleNotionRoutine(t, fixture, fixture.custody, briefSteps(), "create-routine-gateway-bound", func(spec *store.RoutineSpec) {
 		spec.SpendPolicy.MaxOutputBytes = 20
@@ -1104,12 +1107,116 @@ func TestGatewayOutputExceedsSpendBoundBeforeStepCompletion(t *testing.T) {
 	}
 }
 
+// A documents.get response with malformed tab structure, including an element
+// carrying two members of one union in a child tab that is selected whole,
+// must fail the read step through the real Google adapter, so the routine
+// never formats or writes a brief from it to Notion. The valid case shows the
+// same path completes when the structure is sound, including the masked empty
+// elements Google returns for a section break and a person chip.
+func TestMalformedGoogleDocsTabsFailBeforeNotionWrite(t *testing.T) {
+	const validTab = `{"documentTab":{"body":{"content":[{},{"paragraph":{"elements":[{"textRun":{"content":"kept "}},{},{"textRun":{"content":"text\n"}}]}}]}}}`
+	withChild := func(child string) string { return validTab[:len(validTab)-1] + `,"childTabs":[` + child + `]}` }
+	for _, tc := range []struct {
+		name, tabs string
+		valid      bool
+	}{
+		{name: "valid masked tab", tabs: `[` + withChild(validTab) + `]`, valid: true},
+		{name: "null root tab", tabs: `[null]`},
+		{name: "empty root tab", tabs: `[{}]`},
+		{name: "malformed child tab beside valid text", tabs: `[` + withChild(`{}`) + `]`},
+		{name: "malformed root tab after valid text", tabs: `[` + validTab + `,{"documentTab":{}}]`},
+		{name: "malformed element beside valid text", tabs: `[{"documentTab":{"body":{"content":[{"paragraph":{"elements":[{"textRun":{"content":"kept\n"}}]}},{"table":{"tableRows":[{"tableCells":[null]}]}}]}}}]`},
+		{name: "section break and paragraph in one child element", tabs: `[` + withChild(`{"documentTab":{"body":{"content":[{"sectionBreak":{},"paragraph":{"elements":[{"textRun":{"content":"x"}}]}}]}}}`) + `]`},
+		{name: "text run and person in one child paragraph element", tabs: `[` + withChild(`{"documentTab":{"body":{"content":[{"paragraph":{"elements":[{"textRun":{"content":"x"},"person":{"personProperties":{"email":"owner@example.com"}}}]}}]}}}`) + `]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"documentId":"doc-1","title":"Source","tabs":`+tc.tabs+`}`)
+			}))
+			t.Cleanup(server.Close)
+			fixture := newServiceFixture(t)
+			google := connections.DefaultAdapters(server.Client())["google"]
+			fixture.google.execute = func(request connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
+				request.Connection.ServerURL = server.URL
+				return google.Execute(context.Background(), request)
+			}
+			routine, revision, _, _ := createGoogleNotionRoutine(t, fixture, fixture.custody, briefSteps(), "create-routine-malformed-docs")
+			routine, err := fixture.store.EnableRoutine(context.Background(), "work", routine.RoutineID, revision.Revision, fixture.clock.Now().Add(time.Hour).UnixMilli(), fixture.clock.Now().UnixMilli())
+			if err != nil {
+				t.Fatal(err)
+			}
+			occurrence := runManualAndWait(t, fixture, routine, "manual-malformed-docs")
+			detail, err := fixture.store.InspectRoutineRun(context.Background(), occurrence.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.valid {
+				if detail.Run.State != store.RoutineRunCompleted || fixture.notion.callCount("notion.append_brief", "kept text") != 1 {
+					t.Fatalf("valid docs read detail=%+v steps=%+v", detail.Run, detail.Steps)
+				}
+				return
+			}
+			if detail.Run.State != store.RoutineRunFailed || detail.Steps[0].State != store.RoutineStepFailed || !strings.Contains(detail.Steps[0].ErrorText, "malformed") {
+				t.Fatalf("malformed docs read detail=%+v steps=%+v", detail.Run, detail.Steps)
+			}
+			if detail.Steps[1].State != store.RoutineStepPending || detail.Steps[2].State != store.RoutineStepPending || detail.Steps[2].ActionCallID != "" {
+				t.Fatalf("later steps ran after a malformed docs read: %+v", detail.Steps)
+			}
+			if got := fixture.notion.callCount("notion.append_brief", ""); got != 0 {
+				t.Fatalf("notion write count=%d after a malformed docs read", got)
+			}
+		})
+	}
+}
+
+// A well-formed document with no text runs is a successful read with empty
+// text, not a malformed one, so the documented brief template still writes
+// its heading. The README states this outcome rather than promising that no
+// empty brief is ever written.
+func TestGoogleDocsWithoutTextWritesHeadingOnlyBrief(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"documentId":"doc-1","title":"Blank","tabs":[{"documentTab":{"body":{"content":[{}]}}}]}`)
+	}))
+	t.Cleanup(server.Close)
+	fixture := newServiceFixture(t)
+	google := connections.DefaultAdapters(server.Client())["google"]
+	fixture.google.execute = func(request connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
+		request.Connection.ServerURL = server.URL
+		return google.Execute(context.Background(), request)
+	}
+	routine, revision, _, _ := createGoogleNotionRoutine(t, fixture, fixture.custody, briefSteps(), "create-routine-blank-docs")
+	routine, err := fixture.store.EnableRoutine(context.Background(), "work", routine.RoutineID, revision.Revision, fixture.clock.Now().Add(time.Hour).UnixMilli(), fixture.clock.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	occurrence := runManualAndWait(t, fixture, routine, "manual-blank-docs")
+	detail, err := fixture.store.InspectRoutineRun(context.Background(), occurrence.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Run.State != store.RoutineRunCompleted {
+		t.Fatalf("blank docs read detail=%+v steps=%+v", detail.Run, detail.Steps)
+	}
+	if total, headingOnly := fixture.notion.callCount("notion.append_brief", ""), fixture.notion.callCount("notion.append_brief", `"content":"# Operations brief\n\n"`); total != 1 || headingOnly != 1 {
+		t.Fatalf("notion writes=%d heading-only writes=%d", total, headingOnly)
+	}
+}
+
 func TestEngineOutputExceedsSpendBoundBeforeNotionWrite(t *testing.T) {
+	// The bound admits the normalized read (about 70 bytes) and refuses the
+	// larger synthesized output, so the engine step is the one that fails.
+	const maxOutputBytes = 128
+	read := `{"document_id":"doc-1","title":"Source","revision_id":"rev-1","text":"x"}`
+	if len(read) >= maxOutputBytes {
+		t.Fatalf("normalized read is %d bytes, not under the %d-byte bound", len(read), maxOutputBytes)
+	}
 	fixture := newServiceFixture(t)
 	fixture.google.execute = func(connections.ExecuteRequest) (jsontext.Value, *connections.ActionError) {
-		return jsontext.Value(`{"text":"x"}`), nil
+		return jsontext.Value(read), nil
 	}
-	synthesizer := &scriptedSynthesizer{output: strings.Repeat("x", 80)}
+	synthesizer := &scriptedSynthesizer{output: strings.Repeat("x", 2*maxOutputBytes)}
 	fixture.service.synthesizer = synthesizer
 	steps := []store.RoutineStepSpec{
 		{StepID: "read_source", Kind: store.RoutineStepGatewayCall, ActionID: "google.docs.read", Input: jsontext.Value(`{"doc_id":"doc-1"}`)},
@@ -1119,7 +1226,7 @@ func TestEngineOutputExceedsSpendBoundBeforeNotionWrite(t *testing.T) {
 	routine, revision, _, _ := createGoogleNotionRoutine(t, fixture, fixture.custody, steps, "create-routine-engine-bound", func(spec *store.RoutineSpec) {
 		spec.SpendPolicy.Route = "included-allowance"
 		spec.SpendPolicy.MaxEngineSteps = 1
-		spec.SpendPolicy.MaxOutputBytes = 20
+		spec.SpendPolicy.MaxOutputBytes = maxOutputBytes
 		allowTestSynthesisAdmission(t, spec)
 	})
 	routine, err := fixture.store.EnableRoutine(context.Background(), "work", routine.RoutineID, revision.Revision, fixture.clock.Now().Add(time.Hour).UnixMilli(), fixture.clock.Now().UnixMilli())
@@ -1131,10 +1238,13 @@ func TestEngineOutputExceedsSpendBoundBeforeNotionWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if detail.Run.State != store.RoutineRunFailed || detail.Steps[1].State != store.RoutineStepFailed || !strings.Contains(detail.Steps[1].ErrorText, "output bound") {
+	if detail.Run.State != store.RoutineRunFailed || detail.Steps[0].State != store.RoutineStepCompleted || detail.Steps[1].State != store.RoutineStepFailed || !strings.Contains(detail.Steps[1].ErrorText, "output bound") {
 		t.Fatalf("engine bound detail=%+v steps=%+v", detail.Run, detail.Steps)
 	}
-	if synthesizer.requestCount() != 1 || synthesizer.requests[0].MaxOutputBytes != 20 {
+	if detail.Steps[2].State != store.RoutineStepPending || detail.Steps[2].ActionCallID != "" {
+		t.Fatalf("notion step ran after engine bound failure: %+v", detail.Steps[2])
+	}
+	if synthesizer.requestCount() != 1 || synthesizer.requests[0].MaxOutputBytes != maxOutputBytes {
 		t.Fatalf("synthesis requests=%+v", synthesizer.requests)
 	}
 	if got := fixture.notion.callCount("notion.append_brief", ""); got != 0 {

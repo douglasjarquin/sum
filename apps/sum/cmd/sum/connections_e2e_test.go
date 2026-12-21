@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/googletest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 )
@@ -212,9 +213,7 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	// Deterministic local provider fakes: Google REST, Notion hosted MCP with
 	// the strict settlement contract, and one OAuth2 provider serving both.
 	google := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if strings.HasPrefix(r.URL.Path, "/docs/v1/documents/") {
-			_, _ = io.WriteString(w, `{"text":"scheduled source"}`)
+		if googletest.ServeDocument(w, r) {
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -319,7 +318,7 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec := fmt.Sprintf(`{"name":"operations-brief","schedule_kind":"once","schedule":{"timezone":"UTC","weekdays":[],"once_at":%d},"originating_authority":"thread:cleanstate","created_by":"owner","prompt":"Write the operations brief.","steps":[{"step_id":"read_source","kind":"gateway_call","connection_id":%q,"action_id":"google.docs.read","input":{"document_id":"doc-1"}},{"step_id":"format_brief","kind":"format","template":"# Operations brief\n\n{{steps.read_source.text}}"},{"step_id":"append_brief","kind":"gateway_call","connection_id":%q,"action_id":"notion.append_brief","input":{"workspace_id":"ws-1","page_id":"page-1","content":"{{steps.format_brief.text}}"}}],"permitted_connections":[{"connection_id":%q,"account_epoch":%q,"action_id":"google.docs.read","target_scope":{"document_id":"doc-1"},"grant_id":%q},{"connection_id":%q,"account_epoch":%q,"action_id":"notion.append_brief","target_scope":{"workspace_id":"ws-1","page_id":"page-1"},"grant_id":%q}],"spend_policy":{"route":"none","paid_fallback":"denied","max_engine_steps":0,"max_output_bytes":4096}}`,
+	spec := fmt.Sprintf(`{"name":"operations-brief","schedule_kind":"once","schedule":{"timezone":"UTC","weekdays":[],"once_at":%d},"originating_authority":"thread:cleanstate","created_by":"owner","prompt":"Write the operations brief.","steps":[{"step_id":"read_source","kind":"gateway_call","connection_id":%q,"action_id":"google.docs.read","input":{"document_id":"doc-1"}},{"step_id":"format_brief","kind":"format","template":"# Operations brief\n\n{{steps.read_source.text}}"},{"step_id":"append_brief","kind":"gateway_call","connection_id":%q,"action_id":"notion.append_brief","input":{"workspace_id":"ws-1","page_id":"page-1","content":"{{steps.format_brief.text}}"}}],"permitted_connections":[{"connection_id":%q,"account_epoch":%q,"action_id":"google.docs.read","target_scope":{"document_id":"doc-1"},"grant_id":%q},{"connection_id":%q,"account_epoch":%q,"action_id":"notion.append_brief","target_scope":{"workspace_id":"ws-1","page_id":"page-1"},"grant_id":%q}],"spend_policy":{"route":"none","paid_fallback":"denied","max_engine_steps":0,"max_output_bytes":65536}}`,
 		time.Now().Add(time.Hour).UnixMilli(),
 		googleConn.ConnectionID, notionConn.ConnectionID,
 		googleConn.ConnectionID, googleConn.AccountEpoch, googleGrant["grant_id"],
@@ -346,8 +345,9 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	// Wait for the run to complete by inspecting it through the shipped CLI.
 	deadline := time.Now().Add(5 * time.Second)
 	completedRun := false
+	var history map[string]any
 	for time.Now().Before(deadline) {
-		history := cli.runJSON("routines", "history", routineID)
+		history = cli.runJSON("routines", "history", routineID)
 		view, _ := history["routine_view"].(map[string]any)
 		occurrences, _ := view["occurrences"].([]any)
 		for _, item := range occurrences {
@@ -362,11 +362,11 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !completedRun {
-		t.Fatal("routine run did not complete through the shipped CLI surface")
+		t.Fatalf("routine run did not complete through the shipped CLI surface: %+v", history)
 	}
 	writeContents := strict.WriteContents()
-	if len(writeContents) != 1 || !strings.Contains(writeContents[0], "scheduled source") {
-		t.Fatalf("notion write did not carry the google source content: %v", writeContents)
+	if len(writeContents) != 1 || !strings.Contains(writeContents[0], "# Operations brief\n\n"+googletest.DocumentText) {
+		t.Fatalf("notion write did not carry the google document text: %v", writeContents)
 	}
 
 	// 5. Raise a pending provider question through a gated write, then verify

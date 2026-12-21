@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/googletest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -164,6 +165,9 @@ func TestTypedGatewayEnforcesGoogleAndGitHubTargets(t *testing.T) {
 			mu.Lock()
 			queries = append(queries, r.URL.Query().Get("q"))
 			mu.Unlock()
+			if googletest.ServeDocument(w, r) {
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		})
