@@ -229,9 +229,23 @@ func TestApprovedCanceledReadbackPreservesRunAddress(t *testing.T) {
 	if len(task.Intents) != 1 || task.Intents[0].State != "ambiguous" || task.Intents[0].Address != "t7" {
 		t.Fatalf("canceled readback lost the Run address: %+v", task.Intents)
 	}
-	// Containment waits on a core that never answers, so it takes at least the
-	// injected bound and ends before the production bound that bound replaces.
-	if production := (&Host{}).verifiedControlTimeout(); elapsed < h.controlTimeout || elapsed >= production {
-		t.Fatalf("containment was not bounded by the injected control timeout: took %v, injected %v, production %v", elapsed, h.controlTimeout, production)
+	// Containment waits on a core that never answers, so the launch cannot end
+	// before the injected bound. This one-sided check only shows that the wait
+	// happened; it cannot tell the injected bound from a longer one.
+	if elapsed < h.controlTimeout {
+		t.Fatalf("launch ended before containment could wait its injected bound: took %v, injected %v", elapsed, h.controlTimeout)
+	}
+	// The bound's value: derive the containment context from the canceled
+	// caller exactly as withStartedContainment does, and require its deadline
+	// to be the injected bound after a clock reading taken on each side of the
+	// call. Both readings bracket the deadline exactly, so load cannot fail
+	// this check, and a host that substitutes any other bound fails it at once.
+	before := time.Now()
+	containCtx, cancelContain := h.boundedVerifiedControl(context.WithoutCancel(ctx))
+	after := time.Now()
+	deadline, bounded := containCtx.Deadline()
+	cancelContain()
+	if !bounded || deadline.Before(before.Add(h.controlTimeout)) || deadline.After(after.Add(h.controlTimeout)) {
+		t.Fatalf("containment bound is not the injected control timeout: deadline=%v bounded=%v, want between %v and %v", deadline, bounded, before.Add(h.controlTimeout), after.Add(h.controlTimeout))
 	}
 }
