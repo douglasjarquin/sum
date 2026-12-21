@@ -62,9 +62,14 @@ A stale-socket test failed this way: its closed listener was still accepting in 
 Inject existing deadlines instead of waiting them out.
 One test waited out a 10 second verified-control default because its mock HC core stopped accepting, and the existing `controlTimeout` field already bounded that path.
 The test now builds the containment context the way the host does and requires its deadline to lie between clock readings taken just before and just after the call, each plus the injected 250 milliseconds.
-Those two readings bracket the deadline exactly, so load cannot fail the check, and a host that substitutes any other bound, one second or the 10 second default, fails it at once.
-The test keeps only a one-sided check that the launch lasted at least the injected bound, which shows that containment waited but not for how long.
-The real containment context is not reachable from a test without a production seam, so a change that bypassed the shared bound at all three containment call sites would still pass.
+Those two readings bracket the deadline exactly, so load cannot fail the check, and a helper that substitutes any other bound, one second or the 10 second default, fails it at once.
+The test keeps a one-sided check that the launch lasted at least the injected bound, but that check alone cannot show that containment waited.
+Setup inside the measured interval can cover the bound, and a host that skipped containment passed it under load and with a 300 millisecond stall before the launch.
+So the test also requires the returned error to hold a read on the core.
+The failed readback becomes a plain error, so that read can only come from containment.
+It checks the operation rather than `Timeout()`, because the read can end on the deadline or on a closed connection, and it shows that containment was attempted, not how long it waited.
+The real containment context is not reachable from a test without a production seam, and the bracket reads the helper rather than that context.
+A change that bypassed the shared bound at all three containment call sites, or only at the outer containment call, would still pass.
 
 Rebuild a scale test around the boundary it exists for, and keep the coverage its iteration count actually bought.
 `TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale` guards a review finding that per-launch knowledge handoff files could disable backup once they passed its 512-file artifact limit.
@@ -97,8 +102,14 @@ Running in parallel exposed one tight wall-clock assumption: a 30 millisecond ca
 Do not give such a deadline more time, and do not fake a context whose reported deadline and cancellation disagree.
 Prove the two properties separately with real contexts so that no test waits on the deadline at all.
 One test gives the caller a real deadline and a read that returns at once, and asserts that List and the read received exactly that deadline.
-Another blocks the read until its context is done, cancels the caller with a distinct cause once the read signals that it is waiting, and asserts that the read saw that cause.
-No bound or independent timer can produce that cause, so a host that forwards the caller's deadline but cancels on its own clock fails.
+Another blocks the read until its context is done, publishes that context, and cancels the caller with a distinct cause once the read signals that it is waiting.
+The cause alone does not prove what released the read.
+A context that keeps the caller's chain for value lookups but takes `Done` and `Err` from its own timer still reports the caller's cause once that timer fires, because `context.Cause` finds the already canceled parent through `Value`.
+So the test requires the read's own context to be done the moment the caller's cancel returns.
+It then joins reconcile and asserts the read's error and cause, the returned error, the claimed writer, and the shared List and Get deadline of a later recovery.
+A host that forwards the caller's deadline but ends the read on its own clock, through a separate context or only through a detached `Done`, fails.
+That check pins the synchronous cancellation propagation the standard library's context chain performs today.
+The general `Context` interface allows `Done` to close later, so a production change that puts a custom context in that chain must revisit this test.
 The 30 millisecond value is gone because nothing waits for a deadline any more, so it was not raised.
 The caller deadline is now 4 seconds, and it never elapses in a passing run.
 It must stay below the read's 5 second bound so that it is the deadline the read should receive, and it only has to outlast the setup before the read.
@@ -119,7 +130,7 @@ Parallel tests overlap independent fixture work, while Go's ordering keeps every
 - Do not add a new process-global hook that parallel tests would read while a test changes it; Go only forbids that for the environment.
 - Do not make a test parallel if it needs a closed listener, port, or lock to be released everywhere at once; release paths that unlink or explicitly unlock are safe.
 - When a test only needs a deadline to expire, set the existing timeout field instead of waiting out a production default, and assert the injected value where it becomes a deadline, for example by bracketing that deadline between two clock readings, rather than timing the wait.
-- When a test must prove that an operation honors its caller's deadline, assert the deadline the operation received, and separately assert that the caller's cancellation, identified by its cause, ended it; do not raise the deadline or fake a context whose deadline and cancellation disagree.
+- When a test must prove that an operation honors its caller's deadline, assert the deadline the operation received, and separately assert that the caller's cancellation ended it, identified by its cause and by the operation's own context being done when the cancel returns; do not raise the deadline or fake a context whose deadline and cancellation disagree.
 - When a test is named after a limit, assert that its state actually crosses that limit, and calibrate against the real limit rather than a copied constant.
 - Build bulk state for a scale test through the cheapest real API that applies the production validation.
   Keep full end-to-end runs both before and after the bulk state, cover each outcome in each group, and assert exact outcome counts.
