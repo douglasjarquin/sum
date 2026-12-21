@@ -1,12 +1,21 @@
 package host
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
+// TestApprovedHostCreatesPrivateDatabase is the package's one unseeded
+// creation: it stays serial while it clears the TestMain seed, so Open creates
+// an empty database and migrates it through store.Open itself.
 func TestApprovedHostCreatesPrivateDatabase(t *testing.T) {
+	seed := newDatabaseSeedForTest
+	newDatabaseSeedForTest = nil
+	t.Cleanup(func() { newDatabaseSeedForTest = seed })
 	dir, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
 		t.Fatal(err)
@@ -16,10 +25,22 @@ func TestApprovedHostCreatesPrivateDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h.Close()
 	info, err := os.Stat(filepath.Join(dir, "state.sqlite"))
 	if err != nil || info.Mode().Perm() != 0600 {
+		h.Close()
 		t.Fatalf("database permissions: %v %v", info, err)
+	}
+	if err = h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	var version int
+	if err = database.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != store.SchemaVersion {
+		t.Fatalf("fresh database schema version=%d err=%v, want %d", version, err, store.SchemaVersion)
 	}
 }
 
