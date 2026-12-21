@@ -79,10 +79,13 @@ func (h *Host) lockPublication(id int64) func() {
 // selectWorker runs one host select under a single deadline that covers
 // preparation, the resolver, persistence, and readback, so every caller,
 // including a protocol client waiting LongRequestTimeout, receives the outcome
-// that was saved. A select that misses the deadline before its outcome is
-// committed saves nothing and says so; once the outcome is committed, a
-// deadline or other failure while reading it back is reported as a saved
-// outcome that could not be read, never as an unsaved one.
+// that was saved. Cancellation is honored until the store begins committing
+// the outcome: a select that misses the deadline before then saves nothing
+// and says so, while a commit already under way is not interrupted and can
+// finish after the deadline. Once the outcome is committed, a deadline or
+// other failure while reading it back is reported as a saved outcome that
+// could not be read, never as an unsaved one. A caller whose reply was lost
+// or late should inspect the saved selection before retrying.
 func (h *Host) selectWorker(ctx context.Context, req protocol.Request, now int64) (store.WorkTask, error) {
 	timing := h.selectTiming()
 	ctx, cancel := context.WithTimeout(ctx, timing.deadline)
