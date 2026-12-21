@@ -12,6 +12,7 @@ import (
 )
 
 func TestApprovedStopClosesAdmissionBeforeAcknowledging(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-stop-")
 	if err != nil {
 		t.Fatal(err)

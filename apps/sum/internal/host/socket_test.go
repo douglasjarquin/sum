@@ -11,6 +11,10 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
 
+// TestApprovedStaleSocketAndStopCommand stays serial: its stale socket must
+// refuse connections once closed, but a parallel test's fork can hold the
+// listening descriptor open until that child execs, and Open then sees an
+// active socket.
 func TestApprovedStaleSocketAndStopCommand(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
@@ -46,6 +50,7 @@ func TestApprovedStaleSocketAndStopCommand(t *testing.T) {
 }
 
 func TestApprovedSocketPathDoesNotReplaceFile(t *testing.T) {
+	t.Parallel()
 	dir, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
 		t.Fatal(err)

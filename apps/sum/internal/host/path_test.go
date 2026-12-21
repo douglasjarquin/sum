@@ -8,6 +8,7 @@ import (
 )
 
 func TestApprovedLongSocketPathFailsBeforeMigration(t *testing.T) {
+	t.Parallel()
 	parent, err := os.MkdirTemp("/tmp", "sum-host-")
 	if err != nil {
 		t.Fatal(err)

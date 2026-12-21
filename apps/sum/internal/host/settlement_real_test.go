@@ -104,6 +104,7 @@ func TestApprovedRealReturnedCommitStateDiffersAndFailsClosed(t *testing.T) {
 }
 
 func TestApprovedRealEmptyTerminalListDoesNotSettleNonstart(t *testing.T) {
+	t.Parallel()
 	fixture := startGovernedCommitLoss(t)
 	h := fixture.host
 	if err := h.store.RecordLaunch(context.Background(), fixture.intent.ID, store.LaunchRecord{Kind: "ambiguous"}); err != nil {

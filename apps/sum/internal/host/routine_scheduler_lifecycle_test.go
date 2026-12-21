@@ -44,6 +44,7 @@ func serveUntilReturn(t *testing.T, h *Host) {
 }
 
 func TestCloseBeforeServeStartsNoRoutineScheduler(t *testing.T) {
+	t.Parallel()
 	h := openRoutineLifecycleHost(t)
 	if err := h.Close(); err != nil {
 		t.Fatalf("close before serve: %v", err)
@@ -55,6 +56,7 @@ func TestCloseBeforeServeStartsNoRoutineScheduler(t *testing.T) {
 }
 
 func TestCloseJoinsRoutineSchedulerRegisteredBeforeIt(t *testing.T) {
+	t.Parallel()
 	h := openRoutineLifecycleHost(t)
 	h.startRoutineService()
 	if !routineSchedulerStarted(h) {
@@ -74,6 +76,7 @@ func TestCloseJoinsRoutineSchedulerRegisteredBeforeIt(t *testing.T) {
 }
 
 func TestConcurrentServeAndCloseNeverRegistersSchedulerAfterClosing(t *testing.T) {
+	t.Parallel()
 	h := openRoutineLifecycleHost(t)
 	start := make(chan struct{})
 	served := make(chan error, 1)

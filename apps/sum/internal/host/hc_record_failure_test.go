@@ -14,6 +14,7 @@ import (
 )
 
 func TestApprovedFailedLaunchRecordDoesNotSettle(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	id := startSelectionTask(t, call, "failed-launch-record")

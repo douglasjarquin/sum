@@ -113,6 +113,7 @@ func assertReserveRefusedCleanly(t *testing.T, h *Host, task store.WorkTask, err
 }
 
 func TestApprovedRealCrossRuntimeCheckoutWriterRefusalDoesNotWedgeReserve(t *testing.T) {
+	t.Parallel()
 	fixture := newRefusalFixture(t)
 	checkout := fixture.checkout(t, "checkout")
 	out, err := exec.Command(fixture.binary, "reserve", "--coordination-dir", fixture.namespace, "--policy", fixture.policy, "--task-id", "native", "--assignment-id", "native", "--role", "worker", "--template", "pin", "--policy-revision", fixture.revision, "--template-revision", "template", "--template-limit", "1", "--checkout", checkout).CombinedOutput()
@@ -128,6 +129,7 @@ func TestApprovedRealCrossRuntimeCheckoutWriterRefusalDoesNotWedgeReserve(t *tes
 }
 
 func TestApprovedRealTemplateCapacityRefusalDoesNotWedgeReserve(t *testing.T) {
+	t.Parallel()
 	fixture := newRefusalFixture(t)
 	firstCheckout := fixture.checkout(t, "first-checkout")
 	first := fixture.task(t, "First template occupant")
@@ -143,6 +145,7 @@ func TestApprovedRealTemplateCapacityRefusalDoesNotWedgeReserve(t *testing.T) {
 }
 
 func TestApprovedRealEmptyAuthoritativeReadRetiresLostPreReceiptReserve(t *testing.T) {
+	t.Parallel()
 	fixture := newRefusalFixture(t)
 	checkout := fixture.checkout(t, "checkout")
 	task := fixture.task(t, "Lost pre-receipt reserve")

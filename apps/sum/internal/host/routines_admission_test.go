@@ -352,6 +352,7 @@ func countingSynthesisBackend(calls *atomic.Int32) synthesisTestBackend {
 }
 
 func TestRoutineSynthesisWaitsBehindWorkerAdmissionAcrossRestartAndReleases(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h, done := startTestHostWithClock(t, dir, clock.Now)
@@ -440,6 +441,7 @@ func TestRoutineSynthesisWaitsBehindWorkerAdmissionAcrossRestartAndReleases(t *t
 }
 
 func TestRoutineSynthesisQuotaWaitInvokesNoBackendUntilQuotaReturns(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h, done := startTestHostWithClock(t, dir, clock.Now)
@@ -490,6 +492,7 @@ func TestRoutineSynthesisQuotaWaitInvokesNoBackendUntilQuotaReturns(t *testing.T
 }
 
 func TestRoutineSynthesisReserveUncertaintyRecoversWithoutDuplicateDispatchAcrossRestart(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h, done := startTestHostWithClock(t, dir, clock.Now)
@@ -544,6 +547,7 @@ func TestRoutineSynthesisReserveUncertaintyRecoversWithoutDuplicateDispatchAcros
 }
 
 func TestRoutineSynthesisBackendErrorStillReleasesAdmission(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h, done := startTestHostWithClock(t, dir, clock.Now)
@@ -578,6 +582,7 @@ func TestRoutineSynthesisBackendErrorStillReleasesAdmission(t *testing.T) {
 }
 
 func TestRoutineSynthesisPanicStillAttemptsAdmissionRelease(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -616,6 +621,7 @@ func directSynthesisRequest(taskID int64, checkout, policy, coordination string)
 }
 
 func TestRoutineSynthesisBackendIdentityMismatchFailsClosedAndReleases(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		mutate func(*engine.ExecutionIdentity)
@@ -658,6 +664,7 @@ func TestRoutineSynthesisBackendIdentityMismatchFailsClosedAndReleases(t *testin
 }
 
 func TestRoutineSynthesisPassesVerifiedExecutionIdentityToBackend(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -695,6 +702,7 @@ func TestRoutineSynthesisPassesVerifiedExecutionIdentityToBackend(t *testing.T) 
 }
 
 func TestRoutineSynthesisStaleReceiptAfterRestartWaitsWithoutBackend(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
 	h, err := openWithClock(dir, clock.Now)
@@ -778,6 +786,7 @@ func TestRoutineSynthesisStaleReceiptAfterRestartWaitsWithoutBackend(t *testing.
 // fails closed before the sidecar process is ever spawned, with the shared
 // admission released exactly once.
 func TestRoutineSynthesisCredentialReplacementFailsClosedBeforeInference(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()

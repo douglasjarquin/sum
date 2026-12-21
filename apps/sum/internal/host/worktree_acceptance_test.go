@@ -77,6 +77,7 @@ func launchUnselectedWorktree(t *testing.T, h *Host, task store.WorkTask, repo s
 }
 
 func TestIsolatedFallbackLaunchesOnlyInPreparedTaskWorktree(t *testing.T) {
+	t.Parallel()
 	repo := worktreeAcceptanceRepo(t)
 	h, launcher, _ := worktreeAcceptanceHost(t)
 	task := startWorktreeAcceptanceTask(t, h, "Isolated fallback success")
@@ -194,6 +195,7 @@ func TestIsolatedFallbackRefusesPresentHelperHoldGitFailureAndEnrollment(t *test
 }
 
 func TestApprovedLinkedWorktreeWorkerServesProjectSources(t *testing.T) {
+	t.Parallel()
 	repo := worktreeAcceptanceRepo(t)
 	if err := os.WriteFile(filepath.Join(repo, "SPACE.md"), []byte("space skill"), 0o600); err != nil {
 		t.Fatal(err)

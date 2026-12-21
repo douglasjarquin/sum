@@ -87,6 +87,7 @@ func hostEventRoutineSpec(name string, trigger *store.RoutineEventTrigger) *stor
 }
 
 func TestHostEventRoutineEndToEndProtocolProjection(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -187,6 +188,7 @@ func TestHostEventRoutineEndToEndProtocolProjection(t *testing.T) {
 }
 
 func TestHostEventRoutineRestartPreservesDedupAndRecovery(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	socket := filepath.Join(dir, "host.sock")

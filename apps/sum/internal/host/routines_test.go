@@ -192,6 +192,7 @@ func enableHostRoutine(t *testing.T, socket string, routine store.Routine, revis
 }
 
 func TestRoutineProtocolDetachReattachWeekdayGoogleNotionBrief(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -283,6 +284,7 @@ func waitForRoutineHostCondition(t *testing.T, timeout time.Duration, condition 
 }
 
 func TestProviderQuestionContinuationAcrossHostRestart(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	provider := newRoutineProviderServer(t)
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 8, 59, 0, 0, time.UTC)}
@@ -365,6 +367,7 @@ func TestProviderQuestionContinuationAcrossHostRestart(t *testing.T) {
 }
 
 func TestRoutineRunCancelProtocolInvalidatesPendingQuestion(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -405,6 +408,7 @@ func TestRoutineRunCancelProtocolInvalidatesPendingQuestion(t *testing.T) {
 }
 
 func TestAccountReplacementPausesRoutineFailClosedWhileUnrelatedRoutineCompletes(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -454,6 +458,7 @@ func TestAccountReplacementPausesRoutineFailClosedWhileUnrelatedRoutineCompletes
 }
 
 func TestRoutinePauseAllResumeAndDeleteControls(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -499,6 +504,7 @@ func TestRoutinePauseAllResumeAndDeleteControls(t *testing.T) {
 }
 
 func TestHostRoutineSynthesizerEnforcesOutputBoundDuringStreaming(t *testing.T) {
+	t.Parallel()
 	h, err := Open(hostDir(t))
 	if err != nil {
 		t.Fatal(err)
@@ -536,6 +542,7 @@ func TestHostRoutineSynthesizerEnforcesOutputBoundDuringStreaming(t *testing.T) 
 }
 
 func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -607,6 +614,7 @@ func TestRoutineEngineSynthesisUsesConfiguredBackendWithoutTools(t *testing.T) {
 }
 
 func TestRoutineProtocolRejectsInvalidScheduleWithError(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -619,6 +627,7 @@ func TestRoutineProtocolRejectsInvalidScheduleWithError(t *testing.T) {
 }
 
 func TestRoutinePreviewIntervalDefaultsAnchorLikeCreate(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()
@@ -659,6 +668,7 @@ func TestRoutinePreviewIntervalDefaultsAnchorLikeCreate(t *testing.T) {
 }
 
 func TestRoutineProtocolVersionAndNonNilSlices(t *testing.T) {
+	t.Parallel()
 	if protocol.Version != 5 {
 		t.Fatalf("protocol version=%d want 5", protocol.Version)
 	}
@@ -683,6 +693,7 @@ func TestRoutineProtocolVersionAndNonNilSlices(t *testing.T) {
 }
 
 func TestRoutineReviseProtocolPausesEnabledRoutineAndReenablesNewRevision(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	clock := &routineTestClock{now: time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)}

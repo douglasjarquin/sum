@@ -58,6 +58,7 @@ func countFilesUnder(t *testing.T, root string) int {
 }
 
 func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("scale regression")
 	}

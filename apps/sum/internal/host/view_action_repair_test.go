@@ -10,6 +10,7 @@ import (
 )
 
 func TestInvokeViewActionAnswersMemoryDecision(t *testing.T) {
+	t.Parallel()
 	_, socket := startDomainTestHost(t)
 	ctx := context.Background()
 	proposed, err := protocol.Call(ctx, socket, protocol.Request{Command: "propose-memory", Space: "work", RequestID: "memory-proposal", Name: "preferences", Text: "Prefer concise summaries"})
@@ -34,6 +35,7 @@ func TestInvokeViewActionAnswersMemoryDecision(t *testing.T) {
 }
 
 func TestInvokeViewActionAnswersTaskDecision(t *testing.T) {
+	t.Parallel()
 	h, socket := startDomainTestHost(t)
 	ctx := context.Background()
 	created, err := protocol.Call(ctx, socket, protocol.Request{Command: "create-task", Space: "work", RequestID: "decision-task", Text: "On call", Policy: "on-request"})
@@ -124,6 +126,7 @@ func requireAnswerDecisionCollisionState(t *testing.T, fixture answerDecisionCol
 }
 
 func TestInvokeViewActionAnswerDecisionFailsClosedWithoutExactKindAndIdentity(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name                 string
 		kind                 string
@@ -165,6 +168,7 @@ func TestInvokeViewActionAnswerDecisionFailsClosedWithoutExactKindAndIdentity(t 
 }
 
 func TestInvokeViewActionAnswerDecisionMemoryKindDoesNotTouchCollidingTaskDecision(t *testing.T) {
+	t.Parallel()
 	fixture := setupAnswerDecisionCollision(t)
 	if _, err := protocol.Call(context.Background(), fixture.socket, protocol.Request{Command: "invoke-view-action", Space: "work", RequestID: "answer-collision-memory", Name: "decisions", Operation: "answer_decision", Kind: "memory", DecisionID: fixture.memoryDecision.ID, DecisionRevision: fixture.memoryDecision.Revision, TargetRevision: fixture.memoryDecision.TargetRevision, Text: "accept"}); err != nil {
 		t.Fatal(err)
@@ -173,6 +177,7 @@ func TestInvokeViewActionAnswerDecisionMemoryKindDoesNotTouchCollidingTaskDecisi
 }
 
 func TestInvokeViewActionAnswerDecisionTaskKindDoesNotTouchCollidingMemoryDecision(t *testing.T) {
+	t.Parallel()
 	fixture := setupAnswerDecisionCollision(t)
 	if _, err := protocol.Call(context.Background(), fixture.socket, protocol.Request{Command: "invoke-view-action", Space: "work", RequestID: "answer-collision-task", Name: "decisions", Operation: "answer_decision", Kind: "task", TaskID: fixture.taskID, DecisionID: fixture.taskDecision.ID, DecisionRevision: fixture.taskDecision.Revision, Text: "yes"}); err != nil {
 		t.Fatal(err)

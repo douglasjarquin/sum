@@ -135,6 +135,7 @@ func (m *delegationMultiLauncher) Launch(ctx context.Context, args []string) (st
 }
 
 func TestThreadDelegationLaunchesWorkerAndAcceptsAttemptBoundReports(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	// Knowledge provenance is only handed off when knowledge exists: seed a
@@ -322,6 +323,7 @@ func TestThreadDelegationLaunchesWorkerAndAcceptsAttemptBoundReports(t *testing.
 }
 
 func TestDelegationIdentityIgnoresRoutingOnlyRetryChanges(t *testing.T) {
+	t.Parallel()
 	base := delegateTaskToolInput{Title: "Delegate", Prompt: "do the work", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy-a.json", Coordination: "/tmp/admission-a", Preference: "use-before-reset", Repo: "owner/repo", Operation: "implement", Require: []string{"capability-a"}}
 	changed := base
 	changed.PolicyPath = "/tmp/policy-b.json"
@@ -338,6 +340,7 @@ func TestDelegationIdentityIgnoresRoutingOnlyRetryChanges(t *testing.T) {
 }
 
 func TestDelegationIdentityScopesExplicitTargetsToTheirTask(t *testing.T) {
+	t.Parallel()
 	base := delegateTaskToolInput{TaskID: 7, Prompt: "do the work", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy-a.json"}
 	other := base
 	other.TaskID = 8
@@ -360,6 +363,7 @@ func TestDelegationIdentityScopesExplicitTargetsToTheirTask(t *testing.T) {
 }
 
 func TestDelegationRecoveryIgnoresUnrelatedManualLaunch(t *testing.T) {
+	t.Parallel()
 	input := delegateTaskToolInput{TaskID: 5, Prompt: "implement the bounded assignment", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy.json"}
 	key := delegationTaskRequestID(input)
 	h := &Host{}
@@ -391,6 +395,7 @@ func TestDelegationRecoveryIgnoresUnrelatedManualLaunch(t *testing.T) {
 // neither adopt the unrelated writer nor report already_delegated, so the
 // failed delegation may be retried.
 func TestDelegationRecoveryIgnoresUnrelatedWriterAfterNonstart(t *testing.T) {
+	t.Parallel()
 	input := delegateTaskToolInput{TaskID: 5, Prompt: "implement the bounded assignment", Role: "worker", Cwd: "/tmp/checkout", PolicyPath: "/tmp/policy.json"}
 	key := delegationTaskRequestID(input)
 	h := &Host{}
@@ -432,6 +437,7 @@ func TestDelegationRecoveryIgnoresUnrelatedWriterAfterNonstart(t *testing.T) {
 }
 
 func TestDelegationExplicitTargetsWithIdenticalInputsDoNotCollide(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	checkout := t.TempDir()
@@ -497,6 +503,7 @@ func TestDelegationExplicitTargetsWithIdenticalInputsDoNotCollide(t *testing.T) 
 // delegation_id is refused at ingress before command dispatch, so reusing a
 // prior visible key can never hijack already_delegated replay recovery.
 func TestPublicSocketRejectsDelegationBinding(t *testing.T) {
+	t.Parallel()
 	dir := hostDir(t)
 	h, done := startTestHost(t, dir)
 	defer func() { stopTestHost(t, h, done) }()

@@ -136,9 +136,11 @@ func runFixedRealReservation(t *testing.T, governed bool) {
 }
 
 func TestApprovedPolicyFreeFixedCommandReserveUsesRealResolver(t *testing.T) {
+	t.Parallel()
 	runFixedRealReservation(t, false)
 }
 
 func TestApprovedGovernedFixedCommandReserveUsesCurrentPolicyDigest(t *testing.T) {
+	t.Parallel()
 	runFixedRealReservation(t, true)
 }

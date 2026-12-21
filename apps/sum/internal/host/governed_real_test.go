@@ -167,6 +167,7 @@ func startGovernedCommitLoss(t *testing.T) governedRealFixture {
 }
 
 func TestApprovedGovernedRealReserveCommitAndHeldActiveRecover(t *testing.T) {
+	t.Parallel()
 	fixture := startGovernedCommitLoss(t)
 	h := fixture.host
 	req := protocol.Request{Space: "work", TaskID: fixture.task.ID, Cwd: fixture.checkout, Coordination: fixture.namespace}
@@ -186,6 +187,7 @@ func TestApprovedGovernedRealReserveCommitAndHeldActiveRecover(t *testing.T) {
 }
 
 func TestApprovedGovernedRealExplicitLiveReconcileRecovers(t *testing.T) {
+	t.Parallel()
 	fixture := startGovernedCommitLoss(t)
 	h := fixture.host
 	if err := h.store.RecordLaunch(context.Background(), fixture.intent.ID, store.LaunchRecord{Kind: "ambiguous", Address: "t7"}); err != nil {
@@ -209,6 +211,7 @@ func TestApprovedGovernedRealExplicitLiveReconcileRecovers(t *testing.T) {
 }
 
 func TestApprovedGovernedRealPolicyDriftKeepsCommitPending(t *testing.T) {
+	t.Parallel()
 	fixture := startGovernedCommitLoss(t)
 	drifted := []byte(`{"version":1,"templates":{"pin":{"max_concurrent":2,"approved":{"executable":"/bin/true","permission":"inherited","launch_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}},"roles":{}}`)
 	if err := os.WriteFile(fixture.policy, drifted, 0o600); err != nil {
@@ -226,6 +229,7 @@ func TestApprovedGovernedRealPolicyDriftKeepsCommitPending(t *testing.T) {
 }
 
 func TestApprovedGovernedRealTemplateCapacityDriftKeepsCommitPending(t *testing.T) {
+	t.Parallel()
 	fixture := startGovernedCommitLoss(t)
 	otherCheckout := filepath.Join(fixture.dir, "other-checkout")
 	if err := os.Mkdir(otherCheckout, 0o700); err != nil {

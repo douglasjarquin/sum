@@ -85,6 +85,7 @@ func (c *commandRoutes) Invoke(ctx context.Context, _, _ string, _ time.Duration
 }
 
 func TestPinnedSelectionSurvivesAnotherEligibleProfile(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "pin")
@@ -174,6 +175,7 @@ func TestPinnedSelectionSurvivesAnotherEligibleProfile(t *testing.T) {
 }
 
 func TestEnrolledCheckoutBindsAnotherTask(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	checkout := t.TempDir()
@@ -205,6 +207,7 @@ func TestEnrolledCheckoutBindsAnotherTask(t *testing.T) {
 }
 
 func TestUnpinnedInspectShowsPreferenceAndExclusions(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "reason")
@@ -220,6 +223,7 @@ func TestUnpinnedInspectShowsPreferenceAndExclusions(t *testing.T) {
 }
 
 func TestRemainderContextKeepsUnknowns(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "remainder")
@@ -246,6 +250,7 @@ func TestRemainderContextKeepsUnknowns(t *testing.T) {
 }
 
 func TestSharedAdmissionNamespace(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	task := startSelectionTask(t, call, "admit")
 	checkout := t.TempDir()
@@ -374,6 +379,7 @@ func (r *recordingLauncher) Keys(context.Context, string, []string) error       
 func (r *recordingLauncher) Interrupt(context.Context, string) (bool, error)    { return true, nil }
 
 func TestFallbackWaitsForWriterAndUncertainReservation(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	launcher := &recordingLauncher{readback: []string{"grok"}}
@@ -511,6 +517,7 @@ func decisionEnvelope(source, template, pin string) route.Envelope {
 }
 
 func TestHoldingPhaseRecoversTheOwnedReceipt(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-recover")
@@ -575,6 +582,7 @@ func TestHoldingPhaseRecoversTheOwnedReceipt(t *testing.T) {
 }
 
 func TestHoldingPhaseDoesNotAdoptAnotherClaim(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-other")
@@ -622,6 +630,7 @@ func TestHoldingPhaseDoesNotAdoptAnotherClaim(t *testing.T) {
 }
 
 func TestHoldingPhaseDoesNotClearOnAnotherSelection(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-other-selection")
@@ -680,6 +689,7 @@ func TestHoldingPhaseDoesNotClearOnAnotherSelection(t *testing.T) {
 }
 
 func TestHoldingPhaseAccountsForATerminalReceipt(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-terminal")
@@ -732,6 +742,7 @@ func TestHoldingPhaseAccountsForATerminalReceipt(t *testing.T) {
 }
 
 func TestHoldingPhaseLeavesAFailedSharedCleanup(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-retry")
@@ -784,6 +795,7 @@ func TestHoldingPhaseLeavesAFailedSharedCleanup(t *testing.T) {
 }
 
 func TestHoldingPhaseDoesNotAdoptAForeignTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-foreign-terminal")
@@ -831,6 +843,7 @@ func TestHoldingPhaseDoesNotAdoptAForeignTerminal(t *testing.T) {
 }
 
 func TestHoldingPhaseRecoversAnUnusedRelease(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-released")
@@ -881,6 +894,7 @@ func TestHoldingPhaseRecoversAnUnusedRelease(t *testing.T) {
 }
 
 func TestClaimedPhaseNeedsSharedTerminalEvidence(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "claimed-cached-terminal")
@@ -929,6 +943,7 @@ func TestClaimedPhaseNeedsSharedTerminalEvidence(t *testing.T) {
 }
 
 func TestOpenedPhaseDoesNotFinishFromCachedTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "opened-cached-terminal")
@@ -970,6 +985,7 @@ func TestOpenedPhaseDoesNotFinishFromCachedTerminal(t *testing.T) {
 }
 
 func TestClaimedPhaseRejectsUnclaimedRelease(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "claimed-unclaimed-release")
@@ -1015,6 +1031,7 @@ func TestClaimedPhaseRejectsUnclaimedRelease(t *testing.T) {
 }
 
 func TestHoldingPhaseCleansUpDespiteCachedTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "holding-cached-terminal")
@@ -1064,6 +1081,7 @@ func TestHoldingPhaseCleansUpDespiteCachedTerminal(t *testing.T) {
 }
 
 func TestClaimedPhaseDoesNotReleaseUnclaimed(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "claimed-no-release")
@@ -1113,6 +1131,7 @@ func TestClaimedPhaseDoesNotReleaseUnclaimed(t *testing.T) {
 }
 
 func TestFinishedCleanupUsesSharedReceipt(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "finished-shared")
@@ -1182,6 +1201,7 @@ func TestFinishedCleanupUsesSharedReceipt(t *testing.T) {
 }
 
 func TestFinishedCleanupStaysUnresolved(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "finished-unresolved")
@@ -1240,6 +1260,7 @@ func TestFinishedCleanupStaysUnresolved(t *testing.T) {
 }
 
 func TestReleaseUsesHeldReceiptDespiteTerminalCache(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "release-held")
@@ -1283,6 +1304,7 @@ func TestReleaseUsesHeldReceiptDespiteTerminalCache(t *testing.T) {
 }
 
 func TestActiveReleaseIsNotSentDespiteTerminalCache(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "release-active")
@@ -1317,6 +1339,7 @@ func TestActiveReleaseIsNotSentDespiteTerminalCache(t *testing.T) {
 }
 
 func TestUnusedReleaseDoesNotNeedAClaim(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "unused-release-reconcile")
@@ -1366,6 +1389,7 @@ func TestUnusedReleaseDoesNotNeedAClaim(t *testing.T) {
 }
 
 func TestReserveRefusesUnjournaledTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "reserve-terminal")
@@ -1396,6 +1420,7 @@ func TestReserveRefusesUnjournaledTerminal(t *testing.T) {
 }
 
 func TestUncertainNoteDoesNotDemoteTerminal(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "terminal-note")
@@ -1415,6 +1440,7 @@ func TestUncertainNoteDoesNotDemoteTerminal(t *testing.T) {
 }
 
 func TestOpenedPhaseIsNotLegacyAmbiguity(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "opened-phase")
@@ -1445,6 +1471,7 @@ func TestOpenedPhaseIsNotLegacyAmbiguity(t *testing.T) {
 }
 
 func TestClaimedPhaseDoesNotUseAnotherSelection(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "claimed-other-selection")
@@ -1513,6 +1540,7 @@ func TestClaimedPhaseDoesNotUseAnotherSelection(t *testing.T) {
 }
 
 func TestReservedReceiptReachesDispatch(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "reserved-launch")
@@ -1711,6 +1739,7 @@ func TestJudgmentGrantConfigAuthorizesAdvice(t *testing.T) {
 }
 
 func TestAdmissionRecoveryKeepsTheExactReceipt(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	for _, state := range []string{"reserved", "active", "uncertain", "settled", "failed", "released"} {
@@ -1797,6 +1826,7 @@ func admissionAgain(h *Host, task int64, checkout, namespace string) error {
 }
 
 func TestIsolationUsesTheConfiguredPolicy(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "isolated-policy")
@@ -1852,6 +1882,7 @@ func TestIsolationUsesTheConfiguredPolicy(t *testing.T) {
 }
 
 func TestRequestAuthorityFlagsAreNotTrusted(t *testing.T) {
+	t.Parallel()
 	_, err := verifiedJudgmentSubject(`{"exact_grant_matches":true,"input":{"account_standing_grant":true}}`, "inside_approved_job", "work", nil, judgmentGrant{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "unverified authority") {
 		t.Fatalf("request authority was accepted: %v", err)
@@ -1866,6 +1897,7 @@ func TestRequestAuthorityFlagsAreNotTrusted(t *testing.T) {
 }
 
 func TestGitProbeFailureIsNotAMissingRepository(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	if err := exec.Command("git", "-C", repo, "init").Run(); err != nil {
 		t.Fatal(err)
@@ -1886,6 +1918,7 @@ func TestGitProbeFailureIsNotAMissingRepository(t *testing.T) {
 }
 
 func TestFixedLaunchKeepsEveryArgument(t *testing.T) {
+	t.Parallel()
 	argv := []string{"/bin/grok", "--model", "grok-4"}
 	req := protocol.Request{Argv: argv}
 	selection := &store.Selection{Launch: []byte(`{"launch_digest":"` + argvDigest(argv) + `","executable":"/bin/grok"}`)}
@@ -1902,6 +1935,7 @@ func TestFixedLaunchKeepsEveryArgument(t *testing.T) {
 }
 
 func TestRecoveryRejectsAnOmittedSavedRole(t *testing.T) {
+	t.Parallel()
 	task := store.WorkTask{Selection: &store.Selection{ReservationID: "rsv-1", AdmissionAttempt: `{"operation":"reserve","role":"worker","policy_revision":"rev","template_revision":"trev","checkout":"/checkout"}`}}
 	receipt := admissionReceipt("rsv-1", "reserved", "/checkout")
 	receipt.PolicyRevision = "rev"
@@ -1962,6 +1996,7 @@ func beginQualifiedOwnedLaunch(t *testing.T, h *Host, task int64, root string) s
 }
 
 func TestHCTerminalSurvivesAFailedSettlement(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "hc-terminal")
@@ -2012,6 +2047,7 @@ func TestHCTerminalSurvivesAFailedSettlement(t *testing.T) {
 }
 
 func TestRejectedTerminalIsNotAnOrdinaryFinish(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "rejected-terminal")
@@ -2048,6 +2084,7 @@ func TestRejectedTerminalIsNotAnOrdinaryFinish(t *testing.T) {
 }
 
 func TestDiscoveredTerminalAddressIsKept(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "found-address")
@@ -2093,6 +2130,7 @@ func TestDiscoveredTerminalAddressIsKept(t *testing.T) {
 }
 
 func TestRecordedFinishDoesNotReread(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "no-reread")
@@ -2136,6 +2174,7 @@ func TestRecordedFinishDoesNotReread(t *testing.T) {
 }
 
 func TestLiveListRowPrecedesATerminalRow(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "list-order")
@@ -2162,6 +2201,7 @@ func TestLiveListRowPrecedesATerminalRow(t *testing.T) {
 }
 
 func TestCloseAndCancelRefuseTheSameSharedHold(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "same-hold")
@@ -2191,6 +2231,7 @@ func TestCloseAndCancelRefuseTheSameSharedHold(t *testing.T) {
 }
 
 func TestExplicitReleaseFailureStaysUnresolved(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "release-unresolved")
@@ -2233,6 +2274,7 @@ func TestExplicitReleaseFailureStaysUnresolved(t *testing.T) {
 }
 
 func TestLiveReplyDoesNotPromoteSavedTermination(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "live-marker")
@@ -2277,6 +2319,7 @@ func TestLiveReplyDoesNotPromoteSavedTermination(t *testing.T) {
 }
 
 func TestAddresslessTerminalNeedsOneIdentity(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "addressless")
@@ -2319,6 +2362,7 @@ func TestAddresslessTerminalNeedsOneIdentity(t *testing.T) {
 }
 
 func TestConfirmedFinishDoesNotReread(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "confirmed-finish")
@@ -2369,6 +2413,7 @@ func TestConfirmedFinishDoesNotReread(t *testing.T) {
 }
 
 func TestTimedOutReleaseStaysPending(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "release-timeout")
@@ -2420,6 +2465,7 @@ func TestTimedOutReleaseStaysPending(t *testing.T) {
 }
 
 func TestClosedTaskRefusesAdmission(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "closed-admit")
@@ -2442,6 +2488,7 @@ func TestClosedTaskRefusesAdmission(t *testing.T) {
 }
 
 func TestClosedLaunchDoesNotReserve(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	db, err := sql.Open("sqlite", filepath.Join(dir, "state.sqlite"))
@@ -2501,6 +2548,7 @@ func TestClosedLaunchDoesNotReserve(t *testing.T) {
 }
 
 func TestNonstartDoesNotConfirmTheHold(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "nonstart-hold")
@@ -2530,6 +2578,7 @@ func TestNonstartDoesNotConfirmTheHold(t *testing.T) {
 }
 
 func TestExactReadbackClearsPendingEffect(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "pending-clear")
@@ -2554,6 +2603,7 @@ func TestExactReadbackClearsPendingEffect(t *testing.T) {
 }
 
 func TestSettlementDecisionsUseAnIndependentTable(t *testing.T) {
+	t.Parallel()
 	states := []string{"", "started", "ambiguous", "reconciled_lost", "rejected", "nonstart"}
 	outcomes := []string{"", "started", "finished", "rejected", "hc-terminal", "hc-terminal-rejected", "nonstart"}
 	sharedConfirmed := map[string]bool{
@@ -2613,6 +2663,7 @@ func TestSettlementDecisionsUseAnIndependentTable(t *testing.T) {
 }
 
 func TestCanonicalAliasReachesLaunch(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	checkout := t.TempDir()
@@ -2653,6 +2704,7 @@ func TestCanonicalAliasReachesLaunch(t *testing.T) {
 }
 
 func TestLiveGetRetainsASavedTermination(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "live-get")
@@ -2698,6 +2750,7 @@ func TestLiveGetRetainsASavedTermination(t *testing.T) {
 }
 
 func TestLiveGetKeepsTheHoldWhenTheConflictCannotBeRecorded(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "missing-conflict-owner")
@@ -2740,6 +2793,7 @@ func TestLiveGetKeepsTheHoldWhenTheConflictCannotBeRecorded(t *testing.T) {
 }
 
 func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "read-deadline")
@@ -2846,6 +2900,7 @@ func TestTerminalPhasesUseOneQualifiedProductionReadback(t *testing.T) {
 }
 
 func TestLegacyTerminalReportsUnresolvedAfterUpgrade(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	task := startSelectionTask(t, call, "legacy-terminal")
 	checkout, namespace := t.TempDir(), t.TempDir()
@@ -2903,6 +2958,7 @@ func TestLegacyTerminalReportsUnresolvedAfterUpgrade(t *testing.T) {
 }
 
 func TestReopenedHostRejectsOtherStoreWorker(t *testing.T) {
+	t.Parallel()
 	for _, entry := range []struct{ kind, path string }{{"started", "list"}, {"rejected", "list"}, {"started", "observe"}, {"started", "settle"}} {
 		kind := entry.kind
 		t.Run(kind+"/"+entry.path, func(t *testing.T) {
@@ -2974,6 +3030,7 @@ func TestReopenedHostRejectsOtherStoreWorker(t *testing.T) {
 }
 
 func TestReopenedHostSettlesOnlyQualifiedOriginalTerminal(t *testing.T) {
+	t.Parallel()
 	for _, matching := range []bool{true, false} {
 		t.Run(fmt.Sprintf("matching=%t", matching), func(t *testing.T) {
 			h, dir, call, _ := serveSelection(t)
@@ -3028,6 +3085,7 @@ func TestReopenedHostSettlesOnlyQualifiedOriginalTerminal(t *testing.T) {
 }
 
 func TestFailedConflictWriteNeedsFreshExitAfterRestart(t *testing.T) {
+	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
 	task := startSelectionTask(t, call, "restart-after-conflict-write")
 	checkout := t.TempDir()
@@ -3085,6 +3143,7 @@ func TestFailedConflictWriteNeedsFreshExitAfterRestart(t *testing.T) {
 }
 
 func TestPendingWriteFailureSendsNoMutation(t *testing.T) {
+	t.Parallel()
 	h, dir, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "unjournaled-mutation")
@@ -3126,6 +3185,7 @@ func TestPendingWriteFailureSendsNoMutation(t *testing.T) {
 }
 
 func TestLostReplyClearsOnlyAfterExactRead(t *testing.T) {
+	t.Parallel()
 	h, _, call, launcher := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "lost-reply")
@@ -3201,6 +3261,7 @@ func (l *ledgerRoutes) Invoke(_ context.Context, _, _ string, _ time.Duration, h
 }
 
 func TestLostLedgerWriteKeepsThePendingEffect(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "lost-ledger")
@@ -3240,6 +3301,7 @@ func TestLostLedgerWriteKeepsThePendingEffect(t *testing.T) {
 }
 
 func TestUnqualifiedRefusalTokenDoesNotClearPending(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "unqualified-refusal")
@@ -3267,6 +3329,7 @@ func TestUnqualifiedRefusalTokenDoesNotClearPending(t *testing.T) {
 }
 
 func TestSelectionAccountEvidenceMustComeFromConfiguredHostEvidence(t *testing.T) {
+	t.Parallel()
 	h, _, call, _ := serveSelection(t)
 	defer h.Close()
 	task := startSelectionTask(t, call, "account-evidence")
