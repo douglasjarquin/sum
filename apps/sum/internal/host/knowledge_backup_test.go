@@ -19,23 +19,50 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// scaleSpawn is what the scale launcher observed at one HC spawn.
+type scaleSpawn struct {
+	task         string // the sum_task label
+	knowledgeRef string // the sum_knowledge label, empty for a sourceless launch
+	handoff      string // that task's handoff file for knowledgeRef on disk at spawn
+	injected     bool   // the spawn returned the injected definitive nonstart
+}
+
 // scaleLauncher reuses the scripted readback machinery but supports many
 // sequential launches across distinct tasks with unique addresses, plus
-// injected definitive nonstarts.
+// injected definitive nonstarts. It records every spawn it receives.
 type scaleLauncher struct {
 	scriptedLauncher
-	failNext bool
-	launches int
+	runtimeDir string
+	failNext   bool
+	spawns     []scaleSpawn
 }
 
 func (s *scaleLauncher) Launch(ctx context.Context, args []string) (store.LaunchRecord, error) {
-	s.launches++
 	s.scriptedLauncher.args = append([]string(nil), args...)
+	spawn := scaleSpawn{injected: s.failNext}
+	for i := 1; i < len(args); i++ {
+		if args[i-1] != "--label" {
+			continue
+		}
+		if task, ok := strings.CutPrefix(args[i], "sum_task="); ok {
+			spawn.task = task
+		}
+		if ref, ok := strings.CutPrefix(args[i], "sum_knowledge="); ok {
+			spawn.knowledgeRef = ref
+		}
+	}
+	if spawn.knowledgeRef != "" {
+		matches, err := filepath.Glob(filepath.Join(s.runtimeDir, "knowledge-handoffs", "task-"+spawn.task, "intent-*", spawn.knowledgeRef+".json"))
+		if err == nil && len(matches) == 1 {
+			spawn.handoff = matches[0]
+		}
+	}
+	s.spawns = append(s.spawns, spawn)
 	if s.failNext {
 		s.failNext = false
-		return store.LaunchRecord{}, fmt.Errorf("hc spawn: %w", exec.ErrNotFound)
+		return store.LaunchRecord{}, fmt.Errorf("hc spawn: injected nonstart %d: %w", len(s.spawns), exec.ErrNotFound)
 	}
-	return store.LaunchRecord{Kind: "started", Address: "ts" + strconv.Itoa(s.launches), Host: "local", Workspace: cwdFromArgs(args)}, nil
+	return store.LaunchRecord{Kind: "started", Address: "ts" + strconv.Itoa(len(s.spawns)), Host: "local", Workspace: cwdFromArgs(args)}, nil
 }
 
 func countFilesUnder(t *testing.T, root string) int {
@@ -62,8 +89,9 @@ func countFilesUnder(t *testing.T, root string) int {
 // handoff through the store and host steps a launch takes around the HC spawn:
 // BeginLaunch, prepareWorkerServedSources, the dispatched boundary, and
 // RecordLaunch's started delivery. It skips the spawn, readback, and checkout
-// checks, which the end-to-end launches in the same test already cover.
-func recordStartedKnowledgeHandoff(t *testing.T, ctx context.Context, h *Host, suffix, cwd string, now int64) {
+// checks, which the end-to-end launches in the same test already cover. It
+// returns the task and intent IDs it used.
+func recordStartedKnowledgeHandoff(t *testing.T, ctx context.Context, h *Host, suffix, cwd string, now int64) (int64, int64) {
 	t.Helper()
 	task, err := h.store.CreateTask(ctx, "work", "bulk-task-"+suffix, "Bulk knowledge "+suffix, "on-request", now)
 	if err != nil {
@@ -90,6 +118,7 @@ func recordStartedKnowledgeHandoff(t *testing.T, ctx context.Context, h *Host, s
 	if err = h.store.RecordLaunch(ctx, intent.ID, store.LaunchRecord{Kind: "started", Address: "tb" + suffix, Host: "local", Workspace: cwd}); err != nil {
 		t.Fatalf("record bulk %s: %v", suffix, err)
 	}
+	return task.ID, intent.ID
 }
 
 // requireBackupArtifactLimit proves, in a separate fresh runtime, that backup
@@ -155,7 +184,7 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 		}
 	}
 	defer stop()
-	launcher := &scaleLauncher{scriptedLauncher: scriptedLauncher{t: t, dir: dir, listOK: true}}
+	launcher := &scaleLauncher{scriptedLauncher: scriptedLauncher{t: t, dir: dir, listOK: true}, runtimeDir: h.runtimeDir}
 	h.SetLauncher(launcher)
 	h.SetScreenTiming(time.Millisecond, 300*time.Millisecond)
 	socket := filepath.Join(dir, "host.sock")
@@ -188,23 +217,26 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	// outside it writes none, and a definitive nonstart, sourced or sourceless,
 	// leaves no file behind. One phase runs at low task and intent IDs before
 	// the bulk accumulation and one at high IDs after it, so real launches and
-	// real nonstart cleanup also run against the accumulated runtime.
+	// real nonstart cleanup also run against the accumulated runtime. Every
+	// request is checked by what happened to it, not by its planned position:
+	// its spawn reached the launcher, an injected nonstart was consumed by that
+	// spawn, its task holds the matching launch record, and its own handoff
+	// file existed at the spawn and survives only a start.
 	type realOutcomes struct{ sourcedStarts, sourcelessStarts, sourcedNonstarts, sourcelessNonstarts int }
 	var outcomes realOutcomes
 	request := 0
+	handoffs := func() int { return countFilesUnder(t, filepath.Join(dir, "knowledge-handoffs")) }
 	// realPhase sends ten requests: odd positions run inside the project and
 	// are served knowledge, even ones run outside it. Position 5 is a sourced
-	// nonstart and position 10 a sourceless one. It returns the sourced
-	// nonstart's task.
+	// nonstart and position 10 a sourceless one. Every task and intent ID it
+	// uses must exceed aboveTask and aboveIntent.
 	const realPhaseSize = 10
-	realPhase := func() int64 {
-		var sourcedNonstart int64
+	realPhase := func(aboveTask, aboveIntent int64) {
 		for k := 1; k <= realPhaseSize; k++ {
 			request++
 			suffix := strconv.Itoa(request)
 			sourced := k%2 == 1
 			fail := k == 5 || k == realPhaseSize
-			launcher.failNext = fail
 			cwd := filepath.Join(root, "w"+suffix)
 			if sourced {
 				cwd = filepath.Join(projectRoot, "w"+suffix)
@@ -220,6 +252,8 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 			if _, err = h.store.StartTaskGuarded(ctx, "work", createdTask.ID, 1001+int64(request), store.TaskMutationGuard{RequestID: "scale-start-" + suffix, ExpectedRevision: createdTask.Revision}); err != nil {
 				t.Fatalf("start %d: %v", request, err)
 			}
+			spawned, filesBefore := len(launcher.spawns), handoffs()
+			launcher.failNext = fail
 			launched, launchErr := protocol.Call(ctx, socket, protocol.Request{Command: "launch-worker", Space: "work", TaskID: createdTask.ID, Profile: "pin", Harness: "codex", Argv: []string{"codex", "--no-daemon"}, Parentage: "no_parent", Cwd: cwd})
 			if launchErr != nil {
 				var rejection *protocol.Rejection
@@ -227,26 +261,63 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 					t.Fatalf("launch transport %d: %v", request, launchErr)
 				}
 			}
-			switch {
-			case fail && launched.Error == "":
-				t.Fatalf("injected nonstart %d unexpectedly succeeded", request)
-			case fail && sourced:
-				outcomes.sourcedNonstarts++
-				sourcedNonstart = createdTask.ID
-			case fail:
-				outcomes.sourcelessNonstarts++
-			case launched.Error != "" || launched.Task == nil:
-				t.Fatalf("launch %d: %+v", request, launched)
-			case sourced:
+			if len(launcher.spawns) != spawned+1 || launcher.failNext {
+				t.Fatalf("request %d did not reach exactly one HC spawn that consumed its injection: spawns %d->%d, unconsumed=%v, response=%+v", request, spawned, len(launcher.spawns), launcher.failNext, launched)
+			}
+			spawn := launcher.spawns[spawned]
+			if spawn.injected != fail || spawn.task != strconv.FormatInt(createdTask.ID, 10) {
+				t.Fatalf("request %d spawn=%+v, want task %d injected=%v", request, spawn, createdTask.ID, fail)
+			}
+			inspected, err := h.store.InspectTask(ctx, "work", createdTask.ID, 1)
+			if err != nil || len(inspected.Intents) != 1 {
+				t.Fatalf("request %d intents=%+v err=%v", request, inspected.Intents, err)
+			}
+			intent := inspected.Intents[0]
+			if inspected.ID <= aboveTask || intent.ID <= aboveIntent {
+				t.Fatalf("request %d ran at task %d intent %d, want above task %d intent %d", request, inspected.ID, intent.ID, aboveTask, aboveIntent)
+			}
+			if (spawn.knowledgeRef != "") != sourced {
+				t.Fatalf("request %d sourced=%v but its spawn carried knowledge %q", request, sourced, spawn.knowledgeRef)
+			}
+			if sourced && spawn.handoff != knowledgeHandoffPath(h.runtimeDir, createdTask.ID, intent.ID, spawn.knowledgeRef) {
+				t.Fatalf("request %d handoff at spawn=%q, want its own %q", request, spawn.handoff, knowledgeHandoffPath(h.runtimeDir, createdTask.ID, intent.ID, spawn.knowledgeRef))
+			}
+			_, statErr := os.Stat(spawn.handoff)
+			filesAfter := handoffs()
+			if fail {
+				if want := fmt.Sprintf("injected nonstart %d", spawned+1); !strings.Contains(launched.Error, want) {
+					t.Fatalf("request %d error=%q, want its injected %q", request, launched.Error, want)
+				}
+				if intent.State != "nonstart" || intent.Outcome != "nonstart" {
+					t.Fatalf("request %d holds %s/%s, want a definitive nonstart", request, intent.State, intent.Outcome)
+				}
+				if filesAfter != filesBefore || (sourced && !os.IsNotExist(statErr)) {
+					t.Fatalf("nonstart %d kept its handoff: files %d->%d, own file err=%v", request, filesBefore, filesAfter, statErr)
+				}
+				if sourced {
+					outcomes.sourcedNonstarts++
+				} else {
+					outcomes.sourcelessNonstarts++
+				}
+				continue
+			}
+			if launched.Error != "" || launched.Task == nil || intent.State != "started" {
+				t.Fatalf("launch %d: state=%s response=%+v", request, intent.State, launched)
+			}
+			if sourced {
+				if filesAfter != filesBefore+1 || statErr != nil {
+					t.Fatalf("sourced start %d: files %d->%d, own file err=%v", request, filesBefore, filesAfter, statErr)
+				}
 				outcomes.sourcedStarts++
-			default:
+			} else {
+				if filesAfter != filesBefore {
+					t.Fatalf("sourceless start %d wrote a handoff: files %d->%d", request, filesBefore, filesAfter)
+				}
 				outcomes.sourcelessStarts++
 			}
 		}
-		return sourcedNonstart
 	}
-	handoffs := func() int { return countFilesUnder(t, filepath.Join(dir, "knowledge-handoffs")) }
-	realPhase()
+	realPhase(0, 0)
 	if want := (realOutcomes{4, 4, 1, 1}); outcomes != want {
 		t.Fatalf("early real launches=%+v, want %+v", outcomes, want)
 	}
@@ -257,25 +328,23 @@ func TestWorkerKnowledgeHandoffsSurviveBackupLimitsAtScale(t *testing.T) {
 	// steps without a full launch each. It leaves room for the late phase's
 	// four sourced starts, whose last one is the handoff file past the limit.
 	bulk := handoffTarget - 2*outcomes.sourcedStarts
+	var maxBulkTask, maxBulkIntent int64
 	for n := 1; n <= bulk; n++ {
 		cwd := filepath.Join(projectRoot, "b"+strconv.Itoa(n))
 		if err := os.MkdirAll(cwd, 0700); err != nil {
 			t.Fatal(err)
 		}
-		recordStartedKnowledgeHandoff(t, ctx, h, strconv.Itoa(n), cwd, 5000+2*int64(n))
+		taskID, intentID := recordStartedKnowledgeHandoff(t, ctx, h, strconv.Itoa(n), cwd, 5000+2*int64(n))
+		maxBulkTask, maxBulkIntent = max(maxBulkTask, taskID), max(maxBulkIntent, intentID)
 	}
 	if count := handoffs(); count != outcomes.sourcedStarts+bulk {
 		t.Fatalf("knowledge handoff files after bulk accumulation=%d, want exactly %d", count, outcomes.sourcedStarts+bulk)
 	}
-	lateNonstart := realPhase()
+	// The late phase, nonstart cleanup included, runs at task and intent IDs
+	// past every bulk record, not only at the low IDs of the early phase.
+	realPhase(maxBulkTask, maxBulkIntent)
 	if want := (realOutcomes{8, 8, 2, 2}); outcomes != want {
 		t.Fatalf("real launches=%+v, want %+v", outcomes, want)
-	}
-	// The late sourced nonstart's cleanup ran at a task and intent ID past
-	// every bulk record, not only at the low IDs of the early phase.
-	late, err := h.store.InspectTask(ctx, "work", lateNonstart, 1)
-	if err != nil || len(late.Intents) != 1 || late.ID <= int64(bulk) || late.Intents[0].ID <= int64(bulk) {
-		t.Fatalf("late sourced nonstart did not run at high IDs: task=%d intents=%+v bulk=%d err=%v", late.ID, late.Intents, bulk, err)
 	}
 	startedHandoffs := outcomes.sourcedStarts + bulk
 	t.Logf("handoffs: %d from real launches %+v, %d recorded directly", outcomes.sourcedStarts, outcomes, bulk)
