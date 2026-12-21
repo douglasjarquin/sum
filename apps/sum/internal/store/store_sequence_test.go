@@ -7,7 +7,7 @@ import (
 )
 
 func TestApprovedSpaceUpdatesAreContiguous(t *testing.T) {
-	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db")))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,7 +10,7 @@ import (
 func TestApprovedDecisionOrderBound(t *testing.T) {
 	for first := 0; first < 2; first++ {
 		t.Run(string(rune('A'+first)), func(t *testing.T) {
-			s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+			s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db")))
 			if err != nil {
 				t.Fatal(err)
 			}

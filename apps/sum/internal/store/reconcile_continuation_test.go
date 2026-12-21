@@ -8,7 +8,7 @@ import (
 
 func TestApprovedMatchingOutcomeSupersedesPendingContinuation(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite")))
 	if err != nil {
 		t.Fatal(err)
 	}

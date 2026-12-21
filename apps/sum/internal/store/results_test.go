@@ -9,7 +9,7 @@ import (
 )
 
 func TestApprovedSavedResultView(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)

@@ -13,7 +13,7 @@ import (
 
 func TestApprovedSkillEditRestoresFileWhenStoreCommitFails(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db")))
 	if err != nil {
 		t.Fatal(err)
 	}

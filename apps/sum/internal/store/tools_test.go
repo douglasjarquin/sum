@@ -13,7 +13,7 @@ import (
 
 func TestApprovedMemoryToolIsBoundedAndReceipted(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "thread.db")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db"))
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func decodeMemoryLookupOutcome(t *testing.T, receipt ToolReceipt) memoryLookupOu
 
 func TestApprovedLookupMemoryUsesImmutableServedSnapshot(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestApprovedLookupMemoryUsesImmutableServedSnapshot(t *testing.T) {
 
 func TestApprovedLookupMemoryServesProjectSnapshotImmutable(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestApprovedLookupMemoryServesProjectSnapshotImmutable(t *testing.T) {
 
 func TestApprovedThreadKnowledgeSnapshotIsDeliveredWithImmutableSkillContent(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestApprovedThreadKnowledgeSnapshotIsDeliveredWithImmutableSkillContent(t *
 
 func TestApprovedLookupMemoryScopedSelectionIsDeterministic(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestApprovedLookupMemoryScopedSelectionIsDeterministic(t *testing.T) {
 
 func TestApprovedLookupMemoryDoesNotFallBackToLiveMemory(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "thread.db"))
+	s, err := Open(seedMigratedDatabase(t, filepath.Join(t.TempDir(), "thread.db")))
 	if err != nil {
 		t.Fatal(err)
 	}

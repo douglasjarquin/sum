@@ -9,7 +9,7 @@ import (
 
 func openDelegationTestStore(t *testing.T) *Store {
 	t.Helper()
-	store, err := Open(t.TempDir() + "/state.sqlite")
+	store, err := Open(seedMigratedDatabase(t, t.TempDir()+"/state.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,7 +11,7 @@ import (
 func TestApprovedSnapshotWatermarkAndRowsShareOneReadTransaction(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	path := filepath.Join(t.TempDir(), "state.sqlite")
+	path := seedMigratedDatabase(t, filepath.Join(t.TempDir(), "state.sqlite"))
 	reader, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
