@@ -110,6 +110,15 @@ func validProvider(provider string) bool {
 	return ok
 }
 
+// HostedMCPProvider reports whether a provider's connection is a hosted MCP
+// server that authorizes clients through the MCP authorization flow: OAuth
+// discovered from the server itself, a dynamically registered public client,
+// and resource-bound tokens. Such connections never take operator-supplied
+// OAuth endpoints or client credentials.
+func HostedMCPProvider(provider string) bool {
+	return provider == "notion"
+}
+
 func ValidActions(provider string) []string {
 	return append([]string{}, providerActions[provider]...)
 }
@@ -143,7 +152,17 @@ func validateCatalog(spec ConnectionSpec) error {
 	if !validProvider(spec.Provider) {
 		return errors.New("connection provider must be notion, google, or github")
 	}
-	if spec.AccountID == "" || spec.AccountLabel == "" {
+	if spec.AccountLabel == "" {
+		return errors.New("verified account id and label are required")
+	}
+	if HostedMCPProvider(spec.Provider) {
+		// A hosted MCP connection either names the member and workspace up
+		// front, or names neither and binds them once the operator confirms
+		// the identity the first authorization returns.
+		if (spec.AccountID == "") != (spec.WorkspaceID == "") {
+			return errors.New("a hosted MCP connection names both its account id and workspace id, or neither so they are confirmed at its first authorization")
+		}
+	} else if spec.AccountID == "" {
 		return errors.New("verified account id and label are required")
 	}
 	if len(spec.SupportedActions) == 0 || spec.SupportedActions == nil {
@@ -327,7 +346,64 @@ func (s *Store) InspectConnection(ctx context.Context, connectionID string) (Con
 	return connection, err
 }
 
+// ConnectionIdentity is the member and workspace a hosted MCP authorization
+// returned, bound to a connection registered without them only after the
+// operator confirms it.
+type ConnectionIdentity struct {
+	AccountID     string `json:"account_id"`
+	WorkspaceID   string `json:"workspace_id"`
+	WorkspaceName string `json:"workspace_name,omitempty"`
+}
+
+// Identity binding states a hosted MCP authorization reports for a connection
+// registered without its member and workspace.
+const (
+	// IdentityBindingPending: the authorization returned an identity that the
+	// operator has not yet confirmed; nothing is stored.
+	IdentityBindingPending = "pending"
+	// IdentityBindingBound: the connection now holds the confirmed identity.
+	IdentityBindingBound = "bound"
+	// IdentityBindingDeclined: the operator refused it; the credential was
+	// discarded and the connection stays unbound.
+	IdentityBindingDeclined = "declined"
+)
+
+// IdentityBinding reports the identity a hosted MCP authorization returned
+// for an unbound connection, and what became of it. It is shown only to the
+// operator who completes the authorization.
+type IdentityBinding struct {
+	ConnectionIdentity
+	State string `json:"state"`
+}
+
+// ConnectionUnbound reports whether a hosted MCP connection still waits for
+// its first authorization to name its member and workspace.
+func ConnectionUnbound(connection Connection) bool {
+	return HostedMCPProvider(connection.Provider) && connection.AccountID == "" && connection.WorkspaceID == ""
+}
+
 func (s *Store) ActivateConnectionForEpoch(ctx context.Context, connectionID, accountEpoch, reason string, now int64) error {
+	return s.activateConnection(ctx, connectionID, accountEpoch, nil, nil, reason, now)
+}
+
+// ActivateAuthorizedConnection activates the credential a completed
+// authorization produced. In one transaction it records the config that
+// credential was issued under, so refreshes use that client and token
+// endpoint, and, for an unbound hosted MCP connection, binds the confirmed
+// identity. It fails without change if the connection was bound, replaced,
+// or removed in the meantime. An empty workspace label takes the returned
+// workspace name.
+func (s *Store) ActivateAuthorizedConnection(ctx context.Context, connectionID, accountEpoch string, authorized OAuthConfig, bind *ConnectionIdentity, reason string, now int64) error {
+	if authorized.ConnectionID != connectionID || authorized.AccountEpoch != accountEpoch {
+		return errors.New("authorized oauth config does not belong to the activated connection epoch")
+	}
+	if bind != nil && (bind.AccountID == "" || bind.WorkspaceID == "") {
+		return errors.New("connection binding requires the returned account and workspace ids")
+	}
+	return s.activateConnection(ctx, connectionID, accountEpoch, &authorized, bind, reason, now)
+}
+
+func (s *Store) activateConnection(ctx context.Context, connectionID, accountEpoch string, authorized *OAuthConfig, bind *ConnectionIdentity, reason string, now int64) error {
 	if connectionID == "" || accountEpoch == "" || now <= 0 {
 		return errors.New("connection activation requires exact identity and time")
 	}
@@ -336,7 +412,21 @@ func (s *Store) ActivateConnectionForEpoch(ctx context.Context, connectionID, ac
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE connections SET status='active',health_state='ready',health_reason=?,checked_at=?,updated_at=? WHERE connection_id=? AND account_epoch=? AND status IN ('active','expired','reauth_required')`, reason, now, now, connectionID, accountEpoch)
+	if bind != nil {
+		bound, bindErr := tx.ExecContext(ctx, `UPDATE connections SET account_id=?,workspace_id=?,workspace_label=CASE WHEN workspace_label='' THEN ? ELSE workspace_label END,updated_at=? WHERE connection_id=? AND account_epoch=? AND account_id='' AND workspace_id='' AND status IN ('active','expired','reauth_required')`, bind.AccountID, bind.WorkspaceID, bind.WorkspaceName, now, connectionID, accountEpoch)
+		if bindErr != nil {
+			return bindErr
+		}
+		if affected, affectedErr := bound.RowsAffected(); affectedErr != nil || affected != 1 {
+			if affectedErr != nil {
+				return affectedErr
+			}
+			return errors.New("connection identity was bound, replaced, or removed before the returned identity was confirmed")
+		}
+	}
+	// No credential activates a connection that names no account: an unbound
+	// hosted MCP connection activates only through a confirmed binding above.
+	result, err := tx.ExecContext(ctx, `UPDATE connections SET status='active',health_state='ready',health_reason=?,checked_at=?,updated_at=? WHERE connection_id=? AND account_epoch=? AND account_id!='' AND status IN ('active','expired','reauth_required')`, reason, now, now, connectionID, accountEpoch)
 	if err != nil {
 		return err
 	}
@@ -345,8 +435,8 @@ func (s *Store) ActivateConnectionForEpoch(ctx context.Context, connectionID, ac
 		return err
 	}
 	if affected != 1 {
-		var status, epoch string
-		inspectErr := tx.QueryRowContext(ctx, `SELECT status,account_epoch FROM connections WHERE connection_id=?`, connectionID).Scan(&status, &epoch)
+		var status, epoch, accountID string
+		inspectErr := tx.QueryRowContext(ctx, `SELECT status,account_epoch,account_id FROM connections WHERE connection_id=?`, connectionID).Scan(&status, &epoch, &accountID)
 		if errors.Is(inspectErr, sql.ErrNoRows) {
 			return errors.New("connection not found")
 		}
@@ -359,7 +449,15 @@ func (s *Store) ActivateConnectionForEpoch(ctx context.Context, connectionID, ac
 		if status == ConnectionRemoved {
 			return errors.New("connection was removed before oauth credential activation")
 		}
+		if accountID == "" {
+			return errors.New("connection names no confirmed account, so it cannot activate an oauth credential")
+		}
 		return errors.New("connection cannot activate an oauth credential in its current state")
+	}
+	if authorized != nil {
+		if err = saveOAuthConfigTx(ctx, tx, *authorized, now); err != nil {
+			return err
+		}
 	}
 	if err = appendGlobalUpdate(ctx, tx, "connections"); err != nil {
 		return err

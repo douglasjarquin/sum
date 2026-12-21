@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth/mcpauthtest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/googletest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/mcptest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
@@ -78,12 +79,6 @@ func newOAuthProviderFake(t *testing.T) *oauthProviderFake {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"sub":"google-acct","email":"google-acct"}`)
-		case "/identity-notion":
-			if !fake.authorized(w, r, "notion-client") {
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"id":"notion-acct","workspace_id":"ws-1","bot":{"workspace_id":"ws-1"}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -201,6 +196,27 @@ func browserReturn(t *testing.T, authorizationURL string) string {
 	return location
 }
 
+// browserDeliver finishes what the operator's browser does after approval: it
+// loads the redirect URL, which reaches the host's loopback listener, and
+// returns the page the browser shows.
+func browserDeliver(t *testing.T, redirect string) string {
+	t.Helper()
+	client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }, Timeout: 20 * time.Second}
+	response, err := client.Get(redirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("the loopback callback answered %d: %s", response.StatusCode, body)
+	}
+	return string(body)
+}
+
 func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	root, err := os.MkdirTemp("/tmp", "sum-cleanstate-")
 	if err != nil {
@@ -225,6 +241,12 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	notion.RequireSession = true
 	notion.Hook = strict.Hook
 	defer notion.Close()
+	// Notion's hosted MCP endpoint is its own OAuth-protected resource: the
+	// authorization fake serves the published discovery metadata, registers
+	// public clients, and gates every MCP request on a resource-bound token.
+	notionAuth := mcpauthtest.New(t, mcpauthtest.Options{ResourceURL: notion.URL()})
+	notionAuth.Identity = map[string]any{"user_id": "notion-acct", "workspace_id": "ws-1"}
+	notion.Intercept = notionAuth.Gate
 	oauthProvider := newOAuthProviderFake(t)
 
 	// The host starts on an entirely empty runtime directory.
@@ -255,7 +277,23 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 		t.Fatalf("notion registration did not return a connection id: %+v", notionAdd)
 	}
 
-	// 2. Complete headless OAuth for both connections through the shipped CLI.
+	// 2. Authorize both connections through the shipped CLI. As the README
+	// says, a loopback return the browser delivers completes the sign-in in
+	// the host, and the operator stops there: a manual oauth complete of
+	// that attempt is refused. Manual completion is for a return that never
+	// reached the host.
+	requireDelivered := func(connectionID, attemptID, redirect string) {
+		t.Helper()
+		if page := browserDeliver(t, redirect); !strings.Contains(page, "Sum connection authorization is complete") {
+			t.Fatalf("browser page after the loopback return: %s", page)
+		}
+		if inspected := cli.runJSON("connections", "inspect", connectionID); inspected["credential_state"] != "ready" {
+			t.Fatalf("credential after the browser delivered the return: %+v", inspected)
+		}
+		if err := run([]string{"connections", "oauth", "complete", connectionID, "--attempt-id", attemptID, "--redirect-url", redirect}); err == nil || !strings.Contains(err.Error(), "oauth callback rejected") {
+			t.Fatalf("manual completion of a delivered attempt: %v", err)
+		}
+	}
 	completeOAuth := func(connectionID, clientID, identityPath string) {
 		t.Helper()
 		port := freeLoopbackPort(t)
@@ -275,14 +313,38 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 		if attemptID == "" || authorizationURL == "" {
 			t.Fatalf("oauth start did not return attempt metadata: %+v", started)
 		}
-		redirect := browserReturn(t, authorizationURL)
-		completed := cli.runJSON("connections", "oauth", "complete", connectionID, "--attempt-id", attemptID, "--redirect-url", redirect)
-		if state, _ := completed["credential_state"].(string); state != "ready" {
-			t.Fatalf("oauth completion did not produce a ready credential: %+v", completed)
-		}
+		requireDelivered(connectionID, attemptID, browserReturn(t, authorizationURL))
 	}
 	completeOAuth(googleID, "google-client", "/identity-google")
-	completeOAuth(notionID, "notion-client", "/identity-notion")
+
+	// Notion takes only a redirect URI: Sum discovers the hosted server's
+	// authorization server, registers a public client once, and reuses it to
+	// reauthorize on the same redirect URI.
+	notionRedirect := "http://127.0.0.1:" + freeLoopbackPort(t) + "/callback"
+	authorizeNotion := func(wantRegistration string, delivered bool) {
+		t.Helper()
+		started := cli.runJSON("connections", "oauth", "start", notionID, "--redirect-uri", notionRedirect)
+		attemptID, _ := started["attempt_id"].(string)
+		authorizationURL, _ := started["authorization_url"].(string)
+		if attemptID == "" || authorizationURL == "" || started["client_registration"] != wantRegistration {
+			t.Fatalf("notion oauth start (want client %s): %+v", wantRegistration, started)
+		}
+		redirect := browserReturn(t, authorizationURL)
+		if delivered {
+			requireDelivered(notionID, attemptID, redirect)
+			return
+		}
+		completed := cli.runJSON("connections", "oauth", "complete", notionID, "--attempt-id", attemptID, "--redirect-url", redirect)
+		if state, _ := completed["credential_state"].(string); state != "ready" {
+			t.Fatalf("notion oauth completion did not produce a ready credential: %+v", completed)
+		}
+	}
+	authorizeNotion("registered", true)
+	// The second return never reaches the host, so the operator pastes it.
+	authorizeNotion("reused", false)
+	if got := notionAuth.Registrations(); got != 1 {
+		t.Fatalf("notion reauthorization registered %d clients, want exactly 1", got)
+	}
 
 	// Custody state transitions are visible and the stored credential is
 	// ciphertext: no plaintext secret exists anywhere in the runtime.
@@ -290,7 +352,7 @@ func TestCleanStateConnectionOnboardingEndToEnd(t *testing.T) {
 	if state, _ := inspect["credential_state"].(string); state != "ready" {
 		t.Fatalf("notion credential state after OAuth: %+v", inspect)
 	}
-	secrets := []string{"secret-access-CLEANSTATE", "secret-refresh-CLEANSTATE", "secret-code-CLEANSTATE", "secret-clientsecret-CLEANSTATE"}
+	secrets := []string{"secret-access-CLEANSTATE", "secret-refresh-CLEANSTATE", "secret-code-CLEANSTATE", "secret-clientsecret-CLEANSTATE", "mcpauthtest-code-", "mcpauthtest-access-secret-", "mcpauthtest-refresh-secret-"}
 	assertRuntimeFreeOfSecrets(t, runtimeDir, secrets)
 
 	// 3. Scoped grants through the shipped CLI.

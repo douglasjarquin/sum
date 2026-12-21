@@ -605,7 +605,7 @@ func TestApprovedRestoreFailsClosedForUnreadableOrMalformedTargetDatabase(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = db.Exec(`PRAGMA user_version=12`); err != nil {
+		if _, err = db.Exec(fmt.Sprintf(`PRAGMA user_version=%d`, store.SchemaVersion+1)); err != nil {
 			db.Close()
 			t.Fatal(err)
 		}

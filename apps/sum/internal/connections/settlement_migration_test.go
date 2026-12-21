@@ -92,6 +92,11 @@ func newLegacySettlementMigrationFixture(t *testing.T) legacyMigrationFixture {
 		execMigrationFixtureSQL(t, db, fmt.Sprintf(`ALTER TABLE attempt_served_sources DROP COLUMN %s`, column))
 	}
 	execMigrationFixtureSQL(t, db, `ALTER TABLE work_intents DROP COLUMN delegation_id`)
+	for _, table := range []string{"oauth_configs", "oauth_attempts"} {
+		for _, column := range []string{"issuer", "resource", "issuer_parameter_required"} {
+			execMigrationFixtureSQL(t, db, fmt.Sprintf(`ALTER TABLE %s DROP COLUMN %s`, table, column))
+		}
+	}
 	execMigrationFixtureSQL(t, db, `PRAGMA user_version=9`)
 	if err = db.Close(); err != nil {
 		t.Fatal(err)

@@ -31,6 +31,10 @@ type response struct {
 	interactive bool
 	mutation    bool
 	command     string
+	// connectionID and attemptID name the connection and authorization
+	// attempt the request was about, when it named them.
+	connectionID string
+	attemptID    string
 }
 type pollTick struct{}
 type pollResponse struct {
@@ -152,7 +156,13 @@ type model struct {
 		url       string
 		expiresAt int64
 	}
-	credentialStates map[string]string
+	// pendingIdentities are the identities hosted MCP sign-ins returned for
+	// connections that did not name their member and workspace, one per
+	// attempt, in the order they arrived. The host holds each one
+	// separately, so each stays on screen until it is settled or the host's
+	// hold on it ends.
+	pendingIdentities []pendingIdentity
+	credentialStates  map[string]string
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -241,7 +251,7 @@ func mutationCommand(command string) bool {
 	switch command {
 	case "send", "save-project", "save-skill-source", "edit-skill", "cancel-attempt", "continue-attempt", "edit-memory", "propose-memory", "reject-memory", "accept-memory", "add-result", "save-view", "save-custom-view", "invoke-view-action",
 		"create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "add-dependency", "add-hold", "release-hold", "open-decision", "settle-decision", "link-factory", "record-turn", "launch-worker", "reconcile-worker", "observe-worker", "send-worker", "interrupt-worker", "cancel-task", "select-worker", "admit-worker",
-		"register-connection", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "start-connection-auth", "complete-connection-auth", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "settle-provider-question", "reconcile-provider-question",
+		"register-connection", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "start-connection-auth", "complete-connection-auth", "confirm-connection-identity", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "settle-provider-question", "reconcile-provider-question",
 		"routine-create", "routine-revise", "routine-enable", "routine-run", "routine-run-cancel", "routine-pause", "routine-resume", "routine-pause-all", "routine-delete":
 		return true
 	default:
@@ -254,7 +264,7 @@ func (m model) request(req protocol.Request, send bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects"}
+		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects"}
 	}
 }
 func (m model) snapshot() tea.Cmd {
@@ -368,6 +378,12 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.everConnected = true
 		m.disconnectSeen = false
 		m.notice = msg.err.Error()
+		if msg.command == "confirm-connection-identity" && identitySettledElsewhere(msg.err) {
+			// The host no longer holds this identity, so it is off screen.
+			m.pendingIdentities = dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool {
+				return pending.connectionID == msg.connectionID && pending.attemptID == msg.attemptID
+			})
+		}
 		if msg.send && m.pending != nil {
 			if err := clearPending(m.outbox, m.pending.RequestID); err != nil {
 				m.notice = err.Error()
@@ -540,6 +556,11 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 		m.notice = "attach refused: host did not return a verified absolute HC socket"
 	}
+	if msg.err == nil && (msg.command == "start-connection-auth" || msg.command == "replace-connection-account" || msg.command == "reconnect-connection" || msg.command == "remove-connection") {
+		// A new start, a replacement, or a removal drops whatever the host
+		// held for the connection.
+		m.pendingIdentities = dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool { return pending.connectionID == msg.connectionID })
+	}
 	if msg.command == "start-connection-auth" && msg.err == nil && msg.value.AuthorizationURL != "" {
 		m.pendingAuthorization.attemptID = msg.value.AuthAttemptID
 		m.pendingAuthorization.url = msg.value.AuthorizationURL
@@ -549,6 +570,18 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.pendingAuthorization.url = ""
 		m.pendingAuthorization.attemptID = ""
 		m.pendingAuthorization.expiresAt = 0
+	}
+	if (msg.command == "complete-connection-auth" || msg.command == "confirm-connection-identity") && msg.err == nil && msg.value.OAuthIdentityBinding != nil {
+		m.notice = identityBindingNotice(*msg.value.OAuthIdentityBinding)
+	}
+	if binding := msg.value.OAuthIdentityBinding; msg.command == "complete-connection-auth" && msg.err == nil && binding != nil && binding.State == store.IdentityBindingPending {
+		held := pendingIdentity{connectionID: msg.connectionID, attemptID: msg.attemptID, identity: binding.ConnectionIdentity}
+		m.pendingIdentities = append(dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool { return pending.attemptID == held.attemptID }), held)
+	}
+	if msg.command == "confirm-connection-identity" {
+		m.pendingIdentities = dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool {
+			return pending.connectionID == msg.connectionID && pending.attemptID == msg.attemptID
+		})
 	}
 	if msg.mutation || msg.decision || msg.send {
 		return m, m.snapshot()

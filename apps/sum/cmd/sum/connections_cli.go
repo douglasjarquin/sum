@@ -53,17 +53,33 @@ var providerDefaults = map[string]struct {
 	"github": {serverURL: "https://api.github.com", actions: []string{"github.repo.read", "github.ci.list_runs", "github.pr.read"}},
 }
 
+// Provider-specific synopses. The connections group help, the oauth group
+// help, and each leaf command's help all print these same lines, so no help
+// form can describe a flow another form contradicts.
+const (
+	addHostedSynopsis             = "sum connections add --provider notion --account-label LABEL [--account-id ID --workspace-id ID] [flags] [--json]   (hosted MCP: omit both ids to confirm them at the first oauth complete)"
+	addOperatorSynopsis           = "sum connections add --provider google|github --account-id ID --account-label LABEL [flags] [--json]"
+	oauthStartHostedSynopsis      = "sum connections oauth start CONNECTION --redirect-uri URL [--register-client] [--mode MODE] [--json]   (hosted MCP: notion)"
+	oauthStartOperatorSynopsis    = "sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags] [--json]   (google, github)"
+	oauthCompleteHostedSynopsis   = "sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url-stdin | --redirect-url URL) [--accept-identity] [--json]   (hosted MCP: notion; only the full redirect URL carries the issuer it requires)"
+	oauthCompleteOperatorSynopsis = "sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE) [--json]   (google, github)"
+	oauthRefreshSynopsis          = "sum connections oauth refresh CONNECTION [--json]"
+)
+
 func connectionsUsage() string {
 	return `sum connections - manage connections to Google, Notion (hosted MCP), and GitHub
 
 usage:
   sum connections list [--json]
   sum connections inspect CONNECTION [--json]
-  sum connections add --provider PROVIDER --account-id ID --account-label LABEL [flags] [--json]
+  ` + addHostedSynopsis + `
+  ` + addOperatorSynopsis + `
   sum connections register ...                                  (alias of add)
-  sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags] [--json]
-  sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE) [--json]
-  sum connections oauth refresh CONNECTION [--json]
+  ` + oauthStartHostedSynopsis + `
+  ` + oauthStartOperatorSynopsis + `
+  ` + oauthCompleteHostedSynopsis + `
+  ` + oauthCompleteOperatorSynopsis + `
+  ` + oauthRefreshSynopsis + `
   sum connections reconnect CONNECTION [flags] [--json]
   sum connections grant add CONNECTION --action ACTION [scope flags] [--json]
   sum connections grant list CONNECTION [--json]
@@ -81,6 +97,8 @@ add/replace/reconnect flags:
   --provider NAME           notion, google, or github (required for add)
   --server-url URL          provider endpoint; defaults to the hosted endpoint
   --account-id ID           verified provider account id the connection must bind to
+                            (notion: the member's user id; omit it with --workspace-id
+                            to confirm both from the first sign-in instead)
   --account-label LABEL     human label for the account
   --workspace-id ID         provider workspace id (notion)
   --workspace-label LABEL   human label for the workspace
@@ -88,15 +106,27 @@ add/replace/reconnect flags:
   --event-capability CAP    event capability catalog entry (repeatable, comma-separated)
 
 oauth start flags:
+  --redirect-uri URL        loopback redirect URI, e.g. http://127.0.0.1:PORT/callback (required)
+  --mode MODE               loopback (default) or relay
+  --relay-secret-stdin      read the relay secret privately from stdin (relay mode)
+ hosted MCP connections (notion) discover the server's OAuth authorization
+ server from the MCP endpoint, register a public OAuth client there once, and
+ reuse it; they take no client id, secret, endpoints, or scopes:
+  --register-client         explicitly replace the registered client with a new registration
+ operator-configured OAuth (google, github):
   --client-id ID            OAuth client id (required)
   --auth-endpoint URL       provider authorization endpoint (required)
   --token-endpoint URL      provider token endpoint (required)
   --identity-endpoint URL   provider identity verification endpoint
-  --redirect-uri URL        loopback redirect URI, e.g. http://127.0.0.1:PORT/callback (required)
   --scope SCOPE             OAuth scope (repeatable, comma-separated)
-  --mode MODE               loopback (default) or relay
   --client-secret-stdin     read the client secret privately from stdin
-  --relay-secret-stdin      read the relay secret privately from stdin (relay mode)
+
+oauth complete flags:
+  --redirect-url-stdin      read the full redirect URL privately from stdin (recommended)
+  --accept-identity         hosted MCP connection without ids: bind the member and
+                            workspace the sign-in returns without the terminal prompt
+ a hosted MCP connection takes only the full redirect URL, which carries the
+ issuer it checks; --code and --code-stdin are for google and github
 
 grant add scope flags (fail-closed on scopes the provider does not support):
   notion:  --workspace-id ID --page-id ID --parent-id ID (or --database-id ID)
@@ -213,10 +243,10 @@ func parseInterspersed(set *flag.FlagSet, args []string) ([]string, error) {
 var leafCommandUsage = map[string]string{
 	"connections list":               "sum connections list [--json]",
 	"connections inspect":            "sum connections inspect CONNECTION [--json]",
-	"connections add":                "sum connections add --provider PROVIDER --account-id ID --account-label LABEL [flags] [--json]",
-	"connections oauth start":        "sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags] [--json]",
-	"connections oauth complete":     "sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE) [--json]",
-	"connections oauth refresh":      "sum connections oauth refresh CONNECTION [--json]",
+	"connections add":                addHostedSynopsis + "\n  " + addOperatorSynopsis,
+	"connections oauth start":        oauthStartHostedSynopsis + "\n  " + oauthStartOperatorSynopsis,
+	"connections oauth complete":     oauthCompleteHostedSynopsis + "\n  " + oauthCompleteOperatorSynopsis,
+	"connections oauth refresh":      oauthRefreshSynopsis,
 	"connections reconnect":          "sum connections reconnect CONNECTION [flags] [--json]",
 	"connections replace":            "sum connections replace CONNECTION [flags] [--json]",
 	"connections grant add":          "sum connections grant add CONNECTION --action ACTION [scope flags] [--json]",
@@ -346,6 +376,15 @@ func (flags specFlags) spec(existing *store.Connection) (store.ConnectionSpec, e
 		events = []string{}
 	}
 	spec = store.ConnectionSpec{Provider: provider, AccountID: accountID, AccountLabel: accountLabel, WorkspaceID: workspaceID, WorkspaceLabel: workspaceLabel, ServerURL: serverURL, SupportedActions: actions, EventCapabilities: events}
+	if store.HostedMCPProvider(provider) {
+		if spec.AccountLabel == "" {
+			return spec, errors.New("--account-label is required")
+		}
+		if (spec.AccountID == "") != (spec.WorkspaceID == "") {
+			return spec, errors.New("a hosted MCP connection takes both --account-id and --workspace-id, or neither so the first oauth complete shows the member and workspace the sign-in returns for you to confirm")
+		}
+		return spec, nil
+	}
 	if spec.AccountID == "" || spec.AccountLabel == "" {
 		return spec, errors.New("--account-id and --account-label are required")
 	}
@@ -443,9 +482,13 @@ func connectionsInspect(ctx context.Context, client cliConn, args []string) erro
 		return printRedactedJSON(map[string]any{"connection": response.Connection, "credential_state": response.CredentialState})
 	}
 	connection := response.Connection
+	accountID, workspaceID := connection.AccountID, connection.WorkspaceID
+	if store.ConnectionUnbound(*connection) {
+		accountID, workspaceID = "confirmed at the first oauth complete", "confirmed at the first oauth complete"
+	}
 	fmt.Fprintf(cliStdout, "connection: %s\nprovider: %s\nstatus: %s\naccount: %s (%s)\nworkspace: %s (%s)\nserver: %s\ncredential: %s\nactions: %s\nevent capabilities: %s\nhealth: %s %s\n",
-		connection.ConnectionID, connection.Provider, connection.Status, connection.AccountLabel, connection.AccountID,
-		connection.WorkspaceLabel, connection.WorkspaceID, redact.String(connection.ServerURL), response.CredentialState,
+		connection.ConnectionID, connection.Provider, connection.Status, connection.AccountLabel, accountID,
+		connection.WorkspaceLabel, workspaceID, redact.String(connection.ServerURL), response.CredentialState,
 		strings.Join(connection.SupportedActions, ","), strings.Join(connection.EventCapabilities, ","), connection.HealthState, redact.String(connection.HealthReason))
 	return nil
 }
@@ -460,7 +503,7 @@ func connectionsAdd(ctx context.Context, client cliConn, args []string) error {
 		return flagHelpError(err)
 	}
 	if len(positional) != 0 {
-		return errors.New("usage: sum connections add --provider PROVIDER --account-id ID --account-label LABEL [flags] [--json]")
+		return errors.New("usage:\n  " + addHostedSynopsis + "\n  " + addOperatorSynopsis)
 	}
 	spec, err := flags.spec(nil)
 	if err != nil {
@@ -476,6 +519,13 @@ func connectionsAdd(ctx context.Context, client cliConn, args []string) error {
 		return printRedactedJSON(response.Connection)
 	}
 	fmt.Fprintf(cliStdout, "connection registered: %s (%s)\n", response.Connection.ConnectionID, response.Connection.Provider)
+	if store.HostedMCPProvider(response.Connection.Provider) {
+		if store.ConnectionUnbound(*response.Connection) {
+			fmt.Fprintln(cliStdout, "member and workspace: confirmed from the first sign-in at oauth complete")
+		}
+		fmt.Fprintf(cliStdout, "next: sum connections oauth start %s --redirect-uri http://127.0.0.1:PORT/callback\n", response.Connection.ConnectionID)
+		return nil
+	}
 	fmt.Fprintf(cliStdout, "next: sum connections oauth start %s --client-id CLIENT_ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL\n", response.Connection.ConnectionID)
 	return nil
 }
@@ -494,10 +544,7 @@ func inspectConnection(ctx context.Context, client cliConn, connectionID string)
 }
 
 func connectionsOAuthUsage() string {
-	return `usage:
-  sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags]
-  sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE)
-  sum connections oauth refresh CONNECTION`
+	return "usage:\n  " + strings.Join([]string{oauthStartHostedSynopsis, oauthStartOperatorSynopsis, oauthCompleteHostedSynopsis, oauthCompleteOperatorSynopsis, oauthRefreshSynopsis}, "\n  ")
 }
 
 func connectionsOAuth(ctx context.Context, client cliConn, args []string) error {
@@ -533,16 +580,17 @@ func connectionsOAuthStart(ctx context.Context, client cliConn, args []string) e
 	set.Var(&scopes, "scope", "OAuth scope (repeatable, comma-separated)")
 	clientSecretStdin := set.Bool("client-secret-stdin", false, "read the client secret privately from stdin")
 	relaySecretStdin := set.Bool("relay-secret-stdin", false, "read the relay secret privately from stdin")
+	registerClient := set.Bool("register-client", false, "hosted MCP: explicitly replace the registered OAuth client with a new registration")
 	positional, err := parseInterspersed(set, args)
 	if err != nil {
 		return flagHelpError(err)
 	}
 	if len(positional) != 1 {
-		return errors.New("usage: sum connections oauth start CONNECTION --client-id ID --auth-endpoint URL --token-endpoint URL --redirect-uri URL [flags]")
+		return errors.New("usage: sum connections oauth start CONNECTION --redirect-uri URL [flags]")
 	}
 	connectionID := positional[0]
-	if *clientID == "" || *authEndpoint == "" || *tokenEndpoint == "" || *redirectURI == "" {
-		return errors.New("oauth start requires --client-id, --auth-endpoint, --token-endpoint, and --redirect-uri")
+	if *redirectURI == "" {
+		return errors.New("oauth start requires --redirect-uri")
 	}
 	if *mode != "loopback" && *mode != "relay" {
 		return errors.New("--mode must be loopback or relay")
@@ -550,6 +598,19 @@ func connectionsOAuthStart(ctx context.Context, client cliConn, args []string) e
 	connection, err := inspectConnection(ctx, client, connectionID)
 	if err != nil {
 		return err
+	}
+	hostedMCP := store.HostedMCPProvider(connection.Provider)
+	if hostedMCP {
+		if *clientID != "" || *authEndpoint != "" || *tokenEndpoint != "" || *identityEndpoint != "" || len(scopes) != 0 || *clientSecretStdin {
+			return errors.New("hosted MCP connections discover their authorization server and register their own OAuth client; omit --client-id, --auth-endpoint, --token-endpoint, --identity-endpoint, --scope, and --client-secret-stdin")
+		}
+	} else {
+		if *registerClient {
+			return errors.New("--register-client applies only to hosted MCP connections")
+		}
+		if *clientID == "" || *authEndpoint == "" || *tokenEndpoint == "" {
+			return errors.New("oauth start requires --client-id, --auth-endpoint, --token-endpoint, and --redirect-uri")
+		}
 	}
 	var clientSecret, relaySecret string
 	secrets := newSecretLineReader(cliStdin)
@@ -570,17 +631,51 @@ func connectionsOAuthStart(ctx context.Context, client cliConn, args []string) e
 	config := store.OAuthConfig{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, ClientID: *clientID, AuthEndpoint: *authEndpoint, TokenEndpoint: *tokenEndpoint, IdentityEndpoint: *identityEndpoint, RedirectURI: *redirectURI, Scopes: append([]string{}, scopes...), Mode: *mode}
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	response, err := client.call(callCtx, protocol.Request{Command: "start-connection-auth", OAuthConfig: &config, ClientSecret: clientSecret, RelaySecret: relaySecret})
+	response, err := client.call(callCtx, protocol.Request{Command: "start-connection-auth", OAuthConfig: &config, ClientSecret: clientSecret, RelaySecret: relaySecret, RegisterOAuthClient: *registerClient})
 	if err != nil {
 		return err
 	}
 	if *jsonOut {
-		return printRedactedJSON(map[string]any{"attempt_id": response.AuthAttemptID, "authorization_url": response.AuthorizationURL, "expires_at": response.AuthExpiresAt})
+		output := map[string]any{"attempt_id": response.AuthAttemptID, "authorization_url": response.AuthorizationURL, "expires_at": response.AuthExpiresAt}
+		if response.OAuthClientRegistration != "" {
+			output["client_registration"] = response.OAuthClientRegistration
+		}
+		return printRedactedJSON(output)
+	}
+	switch response.OAuthClientRegistration {
+	case "registered":
+		fmt.Fprintln(cliStdout, "oauth client: registered a new public client at the provider's authorization server")
+	case "reused":
+		fmt.Fprintln(cliStdout, "oauth client: reused the client registered for this connection")
 	}
 	fmt.Fprintf(cliStdout, "authorization attempt: %s (expires at %d)\n", response.AuthAttemptID, response.AuthExpiresAt)
 	fmt.Fprintf(cliStdout, "open this URL in your browser:\n%s\n", redact.String(response.AuthorizationURL))
-	fmt.Fprintf(cliStdout, "after the browser returns, complete with: sum connections oauth complete %s --attempt-id %s --redirect-url REDIRECT_URL\n", connectionID, response.AuthAttemptID)
+	complete := fmt.Sprintf("sum connections oauth complete %s --attempt-id %s --redirect-url-stdin", connectionID, response.AuthAttemptID)
+	if *mode == "loopback" {
+		fmt.Fprintln(cliStdout, "when the browser says Sum connection authorization is complete, you are done.")
+		fmt.Fprintf(cliStdout, "only if the browser page asks you to, or its return never reached the host, complete with: %s\n", complete)
+	} else {
+		fmt.Fprintf(cliStdout, "after the browser returns, complete with: %s\n", complete)
+	}
 	return nil
+}
+
+// cliIdentityPrompter returns a function that asks the operator a question on
+// the terminal and reads the typed answer, or nil when stdin is not a
+// terminal and so nobody can answer.
+var cliIdentityPrompter = func() func(question string) (string, error) {
+	file, ok := cliStdin.(*os.File)
+	if !ok || !term.IsTerminal(file.Fd()) {
+		return nil
+	}
+	return func(question string) (string, error) {
+		fmt.Fprint(os.Stderr, question)
+		line, err := bufio.NewReader(file).ReadString('\n')
+		if err != nil && line == "" {
+			return "", err
+		}
+		return strings.TrimSpace(line), nil
+	}
 }
 
 func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string) error {
@@ -589,22 +684,48 @@ func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string
 	attemptID := set.String("attempt-id", "", "authorization attempt id from oauth start")
 	redirectURL := set.String("redirect-url", "", "full redirect URL copied from the browser")
 	redirectURLStdin := set.Bool("redirect-url-stdin", false, "read the redirect URL privately from stdin")
-	code := set.String("code", "", "authorization code")
-	codeStdin := set.Bool("code-stdin", false, "read the authorization code privately from stdin")
-	state := set.String("state", "", "oauth state value")
+	code := set.String("code", "", "authorization code (google, github; hosted MCP needs the full redirect URL)")
+	codeStdin := set.Bool("code-stdin", false, "read the authorization code privately from stdin (google, github; hosted MCP needs the full redirect URL)")
+	state := set.String("state", "", "oauth state value (google, github)")
+	acceptIdentity := set.Bool("accept-identity", false, "hosted MCP connection without ids: bind the member and workspace the sign-in returns without the terminal prompt, for non-interactive use")
 	positional, err := parseInterspersed(set, args)
 	if err != nil {
 		return flagHelpError(err)
 	}
 	if len(positional) != 1 {
-		return errors.New("usage: sum connections oauth complete CONNECTION --attempt-id ID (--redirect-url URL | --redirect-url-stdin | --code CODE --state STATE | --code-stdin --state STATE)")
+		return errors.New("usage:\n  " + oauthCompleteHostedSynopsis + "\n  " + oauthCompleteOperatorSynopsis)
 	}
 	connectionID := positional[0]
 	if *attemptID == "" {
 		return errors.New("--attempt-id is required")
 	}
+	connection, err := inspectConnection(ctx, client, connectionID)
+	if err != nil {
+		return err
+	}
+	hostedMCP := store.HostedMCPProvider(connection.Provider)
+	if !hostedMCP && *acceptIdentity {
+		return errors.New("--accept-identity applies only to hosted MCP connections")
+	}
+	// Refuse forms a hosted MCP completion cannot use before anything reaches
+	// the host, so the authorization attempt stays usable.
+	if hostedMCP && (*code != "" || *codeStdin || *state != "") {
+		return errors.New("a hosted MCP connection checks the issuer that only the full redirect URL carries, so --code, --code-stdin, and --state cannot complete it; nothing was submitted and the attempt is still usable: rerun with --redirect-url-stdin and paste the browser's full address")
+	}
+	confirmation := ""
+	var prompt func(string) (string, error)
+	if store.ConnectionUnbound(connection) {
+		if *acceptIdentity {
+			confirmation = "accept"
+		} else if prompt = cliIdentityPrompter(); prompt != nil {
+			confirmation = "prompt"
+		} else {
+			return errors.New("this connection does not name its member and workspace yet, and stdin is not a terminal on which to confirm the identity the sign-in returns; nothing was submitted and the attempt is still usable: rerun on a terminal, or pass --accept-identity to bind whatever member and workspace the sign-in returns")
+		}
+	}
 	codeValue := *code
 	stateValue := *state
+	issuerValue := ""
 	if *redirectURL != "" || *redirectURLStdin {
 		urlText := *redirectURL
 		if *redirectURLStdin {
@@ -614,7 +735,7 @@ func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string
 				return err
 			}
 		}
-		codeValue, stateValue, err = parseOAuthRedirect(urlText)
+		codeValue, stateValue, issuerValue, err = parseOAuthRedirect(urlText)
 		if err != nil {
 			return err
 		}
@@ -630,33 +751,104 @@ func connectionsOAuthComplete(ctx context.Context, client cliConn, args []string
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	response, err := client.call(callCtx, protocol.Request{Command: "complete-connection-auth", ConnectionID: connectionID, OAuthAttemptID: *attemptID, OAuthCode: codeValue, OAuthState: stateValue})
+	response, err := client.call(callCtx, protocol.Request{Command: "complete-connection-auth", ConnectionID: connectionID, OAuthAttemptID: *attemptID, OAuthCode: codeValue, OAuthState: stateValue, OAuthIssuer: issuerValue, OAuthIdentityConfirmation: confirmation})
 	if err != nil {
 		return err
 	}
-	if *jsonOut {
-		return printRedactedJSON(map[string]any{"connection_id": connectionID, "credential_state": response.CredentialState})
+	binding := response.OAuthIdentityBinding
+	if binding != nil && binding.State == store.IdentityBindingPending {
+		if prompt == nil {
+			return errors.New("the host is holding a returned identity for confirmation that this command did not ask for")
+		}
+		fmt.Fprint(os.Stderr, describeReturnedIdentity(connection, binding.ConnectionIdentity))
+		answer, promptErr := prompt(identityConfirmationQuestion)
+		decision := "decline"
+		if promptErr == nil && (strings.EqualFold(answer, "yes") || strings.EqualFold(answer, "y")) {
+			decision = "accept"
+		}
+		confirmCtx, confirmCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer confirmCancel()
+		response, err = client.call(confirmCtx, protocol.Request{Command: "confirm-connection-identity", ConnectionID: connectionID, OAuthAttemptID: *attemptID, OAuthIdentityConfirmation: decision})
+		if err != nil {
+			return err
+		}
+		if promptErr != nil {
+			return fmt.Errorf("could not read the confirmation, so the returned credential was discarded and the connection still names no member or workspace: %w", promptErr)
+		}
+		binding = response.OAuthIdentityBinding
 	}
-	fmt.Fprintf(cliStdout, "connection authorized: %s (credential %s)\n", connectionID, response.CredentialState)
+	declined := binding != nil && binding.State == store.IdentityBindingDeclined
+	if *jsonOut {
+		output := map[string]any{"connection_id": connectionID, "credential_state": response.CredentialState}
+		if binding != nil {
+			output["identity_binding"] = binding
+		}
+		if err = printRedactedJSON(output); err != nil {
+			return err
+		}
+	} else if !declined {
+		if binding != nil && binding.State == store.IdentityBindingBound {
+			fmt.Fprintf(cliStdout, "connection bound to member %s in workspace %s (%s)\n", binding.AccountID, binding.WorkspaceID, workspaceNameText(binding.WorkspaceName))
+		}
+		fmt.Fprintf(cliStdout, "connection authorized: %s (credential %s)\n", connectionID, response.CredentialState)
+	}
+	if declined {
+		return fmt.Errorf("identity declined: the returned credential was discarded and connection %s still names no member or workspace; to try again, sign in as the intended member after sum connections oauth start %s --redirect-uri SAME_REDIRECT_URI", connectionID, connectionID)
+	}
 	return nil
 }
 
-func parseOAuthRedirect(text string) (string, string, error) {
+func workspaceNameText(name string) string {
+	if name == "" {
+		return "no workspace name returned"
+	}
+	return name
+}
+
+const identityConfirmationQuestion = "Bind this connection to that member user id and workspace id? Type yes within five minutes to confirm; anything else declines: "
+
+// describeReturnedIdentity tells the operator, on their own terminal, which
+// member and workspace the sign-in returned before they bind the connection.
+// The two ids are what is bound; the workspace name only helps recognize the
+// workspace, and cannot tell apart workspaces or members that share a name.
+func describeReturnedIdentity(connection store.Connection, identity store.ConnectionIdentity) string {
+	return fmt.Sprintf(`The sign-in for connection %s (%s) returned:
+  member user id: %s
+  workspace id:   %s
+  workspace name: %s
+Confirming binds this connection to exactly that member user id and workspace id. Every later sign-in must return both ids, and they must match; a refresh checks only the ids it returns.
+The workspace name only helps you recognize the workspace: two workspaces, or two members, can share a name.
+If you need certainty, decline, and give this connection the ids you checked yourself with --account-id and --workspace-id (sum connections replace %s); a sign-in must then match them before anything is stored.
+Nothing is stored until you confirm. The host holds this sign-in in memory for five minutes: if that passes or the host restarts, run sum connections oauth start again.
+`, connection.ConnectionID, connection.AccountLabel, identity.AccountID, identity.WorkspaceID, workspaceNameText(identity.WorkspaceName), connection.ConnectionID)
+}
+
+// parseOAuthRedirect returns the code, state, and optional iss parameter
+// (RFC 9207) of the redirect URL the operator copied from the browser.
+func parseOAuthRedirect(text string) (string, string, string, error) {
 	text = strings.TrimSpace(text)
 	parsed, err := url.Parse(text)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", "", errors.New("redirect URL is not a valid absolute URL")
+		return "", "", "", errors.New("redirect URL is not a valid absolute URL")
 	}
 	query := parsed.Query()
 	if failure := query.Get("error"); failure != "" {
-		return "", "", fmt.Errorf("provider returned an authorization error: %s", redact.String(failure))
+		return "", "", "", fmt.Errorf("provider returned an authorization error: %s", redact.String(failure))
 	}
 	codes := query["code"]
 	states := query["state"]
 	if len(codes) != 1 || len(states) != 1 || codes[0] == "" || states[0] == "" {
-		return "", "", errors.New("redirect URL does not carry exactly one code and one state")
+		return "", "", "", errors.New("redirect URL does not carry exactly one code and one state")
 	}
-	return codes[0], states[0], nil
+	issuers := query["iss"]
+	if len(issuers) > 1 || (len(issuers) == 1 && issuers[0] == "") {
+		return "", "", "", errors.New("redirect URL carries a malformed iss parameter")
+	}
+	issuer := ""
+	if len(issuers) == 1 {
+		issuer = issuers[0]
+	}
+	return codes[0], states[0], issuer, nil
 }
 
 func connectionsOAuthRefresh(ctx context.Context, client cliConn, args []string) error {

@@ -42,6 +42,22 @@ type Credential struct {
 	RefreshToken string `json:"refresh_token,omitempty"`
 	TokenType    string `json:"token_type,omitempty"`
 	ExpiresAt    int64  `json:"expires_at,omitempty"`
+	// IssuedUnder names the OAuth client and authorization server that
+	// issued an OAuth credential. It is empty for other custody records and
+	// for credentials an earlier release stored.
+	IssuedUnder IssuedUnder `json:"issued_under,omitzero"`
+}
+
+// IssuedUnder binds an OAuth credential to what issued it. A refresh sends the
+// credential's refresh token only when the connection's OAuth config names the
+// same client, token endpoint, issuer, and resource, so a credential stored
+// before its config was promoted, as a crash between the two would leave it,
+// never reaches another authorization server.
+type IssuedUnder struct {
+	Issuer        string `json:"issuer,omitempty"`
+	Resource      string `json:"resource,omitempty"`
+	ClientID      string `json:"client_id"`
+	TokenEndpoint string `json:"token_endpoint"`
 }
 
 type Record struct {

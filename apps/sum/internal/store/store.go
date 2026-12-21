@@ -18,7 +18,7 @@ import (
 var ErrConflict = errors.New("request ID already used with different content")
 
 // SchemaVersion is the newest durable SQLite layout this binary can open or migrate to.
-const SchemaVersion = 12
+const SchemaVersion = 13
 
 type Store struct {
 	db             *sql.DB
@@ -233,6 +233,13 @@ func migrate(db *sql.DB, schema string) error {
 			return err
 		}
 		version = 12
+	}
+	if version == 12 {
+		if err = migrateOAuthV12ToV13(tx); err != nil {
+			tx.Rollback()
+			return err
+		}
+		version = 13
 	}
 	if err = ensureIntentBinding(tx); err != nil {
 		tx.Rollback()

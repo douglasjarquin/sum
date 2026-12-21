@@ -243,6 +243,15 @@ func openWithClock(dir string, clock func() time.Time) (*Host, error) {
 		listener.Close()
 		return fail(err)
 	}
+	// Before any request or renewal can use one, a hosted MCP credential from
+	// before discovery is retired, so it is never sent again.
+	if err = oauth.RetirePreDiscoveryCredentials(context.Background()); err != nil {
+		shutdownCancel()
+		_ = oauth.Close()
+		database.Close()
+		listener.Close()
+		return fail(err)
+	}
 	var host *Host
 	gateway := connections.NewGateway(database, custody, connections.DefaultAdapters(nil), func() time.Time {
 		if host == nil {

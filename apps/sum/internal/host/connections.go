@@ -14,7 +14,7 @@ import (
 
 func connectionCommand(command string) bool {
 	switch command {
-	case "register-connection", "list-connections", "inspect-connection", "connection-health", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "list-connection-grants", "start-connection-auth", "complete-connection-auth", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "list-provider-questions", "inspect-provider-question", "settle-provider-question", "reconcile-provider-question":
+	case "register-connection", "list-connections", "inspect-connection", "connection-health", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "list-connection-grants", "start-connection-auth", "complete-connection-auth", "confirm-connection-identity", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "list-provider-questions", "inspect-provider-question", "settle-provider-question", "reconcile-provider-question":
 		return true
 	default:
 		return false
@@ -173,18 +173,34 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 		}
 		authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		var started auth.StartResult
-		started, err = h.oauth.StartAuth(authCtx, auth.FlowInput{Config: *req.OAuthConfig, ClientSecret: req.ClientSecret, RelaySecret: req.RelaySecret})
+		started, err = h.oauth.StartAuth(authCtx, auth.FlowInput{Config: *req.OAuthConfig, ClientSecret: req.ClientSecret, RelaySecret: req.RelaySecret, RegisterClient: req.RegisterOAuthClient})
 		cancel()
 		if err == nil {
 			response.AuthAttemptID = started.AttemptID
 			response.AuthorizationURL = started.AuthorizationURL
 			response.AuthExpiresAt = started.ExpiresAt
+			response.OAuthClientRegistration = started.ClientRegistration
 		}
 	case "complete-connection-auth":
 		authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err = h.oauth.CompleteAuth(authCtx, auth.CallbackInput{ConnectionID: req.ConnectionID, AttemptID: req.OAuthAttemptID, State: req.OAuthState, Code: req.OAuthCode, RelayTime: req.RelayTime, RelaySignature: req.RelaySignature})
+		var binding *store.IdentityBinding
+		binding, err = h.oauth.CompleteAuth(authCtx, auth.CallbackInput{ConnectionID: req.ConnectionID, AttemptID: req.OAuthAttemptID, State: req.OAuthState, Code: req.OAuthCode, Issuer: req.OAuthIssuer, RelayTime: req.RelayTime, RelaySignature: req.RelaySignature, IdentityConfirmation: req.OAuthIdentityConfirmation})
 		cancel()
 		if err == nil {
+			response.OAuthIdentityBinding = binding
+			response.CredentialState = h.oauth.CredentialState(ctx, req.ConnectionID)
+		}
+	case "confirm-connection-identity":
+		if req.OAuthIdentityConfirmation != "accept" && req.OAuthIdentityConfirmation != "decline" {
+			err = errors.New("identity confirmation must be accept or decline")
+			break
+		}
+		authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		var binding *store.IdentityBinding
+		binding, err = h.oauth.ConfirmIdentity(authCtx, req.ConnectionID, req.OAuthAttemptID, req.OAuthIdentityConfirmation == "accept")
+		cancel()
+		if err == nil {
+			response.OAuthIdentityBinding = binding
 			response.CredentialState = h.oauth.CredentialState(ctx, req.ConnectionID)
 		}
 	case "refresh-connection-auth":

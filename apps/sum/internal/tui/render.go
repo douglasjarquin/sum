@@ -293,6 +293,9 @@ func (m model) visibleBody(width, count int) []string {
 			lines = append(lines, shortcut)
 		}
 	}
+	// A returned identity awaiting confirmation stays at the foot of every
+	// surface, wrapped, until it is settled.
+	lines = append(lines, m.renderIdentityConfirmation(width)...)
 	effectiveScroll := min(m.scroll, max(0, len(lines)-count))
 	end := len(lines) - effectiveScroll
 	if end < 0 {

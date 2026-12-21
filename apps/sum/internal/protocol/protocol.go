@@ -138,8 +138,15 @@ type Request struct {
 	OAuthAttemptID         string                `json:"oauth_attempt_id,omitempty"`
 	OAuthState             string                `json:"oauth_state,omitempty"`
 	OAuthCode              string                `json:"oauth_code,omitempty"`
-	RelayTime              int64                 `json:"relay_time,omitempty"`
-	RelaySignature         string                `json:"relay_signature,omitempty"`
+	OAuthIssuer            string                `json:"oauth_issuer,omitempty"`
+	RegisterOAuthClient    bool                  `json:"register_oauth_client,omitempty"`
+	// OAuthIdentityConfirmation is "prompt" or "accept" on
+	// complete-connection-auth for a hosted MCP connection that does not yet
+	// name its member and workspace, and "accept" or "decline" on
+	// confirm-connection-identity.
+	OAuthIdentityConfirmation string `json:"oauth_identity_confirmation,omitempty"`
+	RelayTime                 int64  `json:"relay_time,omitempty"`
+	RelaySignature            string `json:"relay_signature,omitempty"`
 
 	RoutineSpec    *store.RoutineSpec `json:"routine_spec,omitempty"`
 	ResultInput    *store.ResultInput `json:"result_input,omitempty"`
@@ -187,19 +194,23 @@ type Response struct {
 	// Its absence means the host did not supply that information, not that route selection is off.
 	RouteInterpreter *RouteInterpreter `json:"route_interpreter,omitempty"`
 
-	Connections       []store.Connection       `json:"connections"`
-	Connection        *store.Connection        `json:"connection,omitempty"`
-	ConnectionGrants  []store.ConnectionGrant  `json:"connection_grants"`
-	ConnectionGrant   *store.ConnectionGrant   `json:"connection_grant,omitempty"`
-	ActionIntent      *store.ActionIntent      `json:"action_intent,omitempty"`
-	ActionReceipt     jsontext.Value           `json:"action_receipt,omitempty"`
-	ProviderQuestions []store.ProviderQuestion `json:"provider_questions"`
-	ProviderQuestion  *store.ProviderQuestion  `json:"provider_question,omitempty"`
-	AuthAttemptID     string                   `json:"auth_attempt_id,omitempty"`
-	AuthorizationURL  string                   `json:"authorization_url,omitempty"`
-	AuthExpiresAt     int64                    `json:"auth_expires_at,omitempty"`
-	CredentialState   string                   `json:"credential_state,omitempty"`
-	CapabilityToken   string                   `json:"capability_token,omitempty"`
+	Connections             []store.Connection       `json:"connections"`
+	Connection              *store.Connection        `json:"connection,omitempty"`
+	ConnectionGrants        []store.ConnectionGrant  `json:"connection_grants"`
+	ConnectionGrant         *store.ConnectionGrant   `json:"connection_grant,omitempty"`
+	ActionIntent            *store.ActionIntent      `json:"action_intent,omitempty"`
+	ActionReceipt           jsontext.Value           `json:"action_receipt,omitempty"`
+	ProviderQuestions       []store.ProviderQuestion `json:"provider_questions"`
+	ProviderQuestion        *store.ProviderQuestion  `json:"provider_question,omitempty"`
+	AuthAttemptID           string                   `json:"auth_attempt_id,omitempty"`
+	AuthorizationURL        string                   `json:"authorization_url,omitempty"`
+	AuthExpiresAt           int64                    `json:"auth_expires_at,omitempty"`
+	OAuthClientRegistration string                   `json:"oauth_client_registration,omitempty"`
+	// OAuthIdentityBinding is the identity a hosted MCP authorization returned
+	// for a connection that did not yet name it, and its binding state.
+	OAuthIdentityBinding *store.IdentityBinding `json:"oauth_identity_binding,omitempty"`
+	CredentialState      string                 `json:"credential_state,omitempty"`
+	CapabilityToken      string                 `json:"capability_token,omitempty"`
 
 	Routine           *store.Routine             `json:"routine,omitempty"`
 	RoutineRevision   *store.RoutineRevision     `json:"routine_revision,omitempty"`

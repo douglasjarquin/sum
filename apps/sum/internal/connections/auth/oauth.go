@@ -13,11 +13,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -33,7 +37,41 @@ type Manager struct {
 	loopbackMu sync.Mutex
 	closed     bool
 	closeOnce  sync.Once
+	// held keeps, in memory only, the credential an unbound hosted MCP
+	// connection's authorization returned until the operator confirms or
+	// declines the identity that came with it. Nothing reaches custody or the
+	// store before confirmation, and a host restart drops it.
+	held   map[string]heldIdentity
+	heldMu sync.Mutex
 }
+
+type heldIdentity struct {
+	connectionID string
+	attempt      store.OAuthAttempt
+	credential   Credential
+	identity     store.ConnectionIdentity
+	expiresAt    time.Time
+}
+
+// identityConfirmationWindow bounds how long a returned identity waits for the
+// operator's answer.
+const identityConfirmationWindow = 5 * time.Minute
+
+// Identity confirmation modes an authorization completion carries for a
+// hosted MCP connection registered without its member and workspace.
+const (
+	// IdentityConfirmPrompt holds the returned identity for the operator to
+	// confirm or decline with ConfirmIdentity.
+	IdentityConfirmPrompt = "prompt"
+	// IdentityConfirmAccept binds the returned identity at once; the operator
+	// accepted it in advance for non-interactive use.
+	IdentityConfirmAccept = "accept"
+)
+
+// ErrIdentityConfirmationRequired refuses a completion for an unbound hosted
+// MCP connection that carries no confirmation mode. The attempt is not
+// consumed, so the operator can complete it again with one.
+var ErrIdentityConfirmationRequired = errors.New("this connection does not name its member and workspace yet, so the identity this sign-in returns must be confirmed: complete it with sum connections oauth complete on a terminal to confirm it at the prompt, or pass --accept-identity; the authorization attempt is still usable")
 
 type loopbackCallback struct {
 	server   *http.Server
@@ -45,21 +83,39 @@ type FlowInput struct {
 	ClientSecret string
 	RelaySecret  string
 	TTL          time.Duration
+	// RegisterClient explicitly replaces a hosted MCP connection's registered
+	// OAuth client with a new dynamic registration.
+	RegisterClient bool
 }
+
+// Client registration outcomes a hosted MCP authorization start reports.
+const (
+	ClientRegistered = "registered"
+	ClientReused     = "reused"
+)
 
 type StartResult struct {
 	AttemptID        string `json:"attempt_id"`
 	AuthorizationURL string `json:"authorization_url"`
 	ExpiresAt        int64  `json:"expires_at"`
+	// ClientRegistration is "registered" or "reused" for a hosted MCP
+	// connection and empty for operator-configured OAuth.
+	ClientRegistration string `json:"client_registration,omitempty"`
 }
 
 type CallbackInput struct {
-	ConnectionID   string
-	AttemptID      string
-	State          string
-	Code           string
+	ConnectionID string
+	AttemptID    string
+	State        string
+	Code         string
+	// Issuer is the authorization response's iss parameter (RFC 9207), when
+	// the redirect carried one.
+	Issuer         string
 	RelayTime      int64
 	RelaySignature string
+	// IdentityConfirmation is IdentityConfirmPrompt or IdentityConfirmAccept
+	// for an unbound hosted MCP connection, and ignored otherwise.
+	IdentityConfirmation string
 }
 
 type tokenResponse struct {
@@ -67,9 +123,15 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int64  `json:"expires_in"`
-	WorkspaceID  string `json:"workspace_id"`
-	BotID        string `json:"bot_id"`
-	Error        string `json:"error"`
+	// UserID and WorkspaceID are the identity members a hosted MCP server's
+	// token response carries; Notion's hosted MCP server documents both. An
+	// id that is absent, an empty string, or JSON null decodes empty and is
+	// treated as not returned. WorkspaceName, when present, helps the
+	// operator recognize the workspace.
+	UserID        string `json:"user_id"`
+	WorkspaceID   string `json:"workspace_id"`
+	WorkspaceName string `json:"workspace_name"`
+	Error         string `json:"error"`
 }
 
 func NewManager(store *store.Store, custody Custody, client *http.Client, now func() time.Time) *Manager {
@@ -82,7 +144,7 @@ func NewManager(store *store.Store, custody Custody, client *http.Client, now fu
 	if now == nil {
 		now = time.Now
 	}
-	return &Manager{store: store, custody: custody, client: client, now: now, loopback: make(map[string]*loopbackCallback)}
+	return &Manager{store: store, custody: custody, client: client, now: now, loopback: make(map[string]*loopbackCallback), held: make(map[string]heldIdentity)}
 }
 
 func (m *Manager) Close() error {
@@ -103,8 +165,24 @@ func (m *Manager) Close() error {
 			err = errors.Join(err, callback.server.Close())
 			_ = callback.listener.Close()
 		}
+		m.heldMu.Lock()
+		m.held = make(map[string]heldIdentity)
+		m.heldMu.Unlock()
 	})
 	return err
+}
+
+// dropHeldIdentities discards every held identity for the connection, or the
+// expired ones when connectionID is empty.
+func (m *Manager) dropHeldIdentities(connectionID string) {
+	now := m.now()
+	m.heldMu.Lock()
+	for attemptID, held := range m.held {
+		if (connectionID != "" && held.connectionID == connectionID) || (connectionID == "" && !now.Before(held.expiresAt)) {
+			delete(m.held, attemptID)
+		}
+	}
+	m.heldMu.Unlock()
 }
 
 func (m *Manager) closeLoopbackAttempt(attemptID string) {
@@ -121,16 +199,39 @@ func (m *Manager) closeLoopbackAttempt(attemptID string) {
 	_ = callback.listener.Close()
 }
 
+// retireLoopbackAttempt frees a consumed attempt's loopback redirect port at
+// once: it closes the listener synchronously and lets any in-flight callback
+// response finish. A hosted MCP client is registered for one redirect URI, so
+// re-authorization must be able to bind the same port right away.
+func (m *Manager) retireLoopbackAttempt(attemptID string) {
+	m.loopbackMu.Lock()
+	callback, ok := m.loopback[attemptID]
+	if ok {
+		delete(m.loopback, attemptID)
+	}
+	m.loopbackMu.Unlock()
+	if !ok {
+		return
+	}
+	_ = callback.listener.Close()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = callback.server.Shutdown(ctx)
+		cancel()
+	}()
+}
+
 func (m *Manager) discardAttemptArtifacts(ctx context.Context, attempts []store.OAuthAttempt) error {
 	var err error
 	for _, attempt := range attempts {
 		m.closeLoopbackAttempt(attempt.AttemptID)
-		err = errors.Join(err, m.custody.Delete(ctx, verifierKey(attempt.AttemptID)))
+		err = errors.Join(err, m.custody.Delete(ctx, verifierKey(attempt.AttemptID)), m.custody.Delete(ctx, attemptClientSecretKey(attempt.AttemptID)))
 	}
 	return err
 }
 
 func (m *Manager) SweepExpiredAttempts(ctx context.Context) error {
+	m.dropHeldIdentities("")
 	expired, err := m.store.ExpireOAuthAttempts(ctx, m.now().UnixMilli())
 	if err != nil {
 		return err
@@ -141,7 +242,14 @@ func (m *Manager) SweepExpiredAttempts(ctx context.Context) error {
 	return err
 }
 
+// identityEndpointFor names the HTTP identity endpoint operator-configured
+// OAuth verifies a new credential against. Hosted MCP connections have none:
+// their identity comes from the token response, and their access token goes
+// only to the MCP resource.
 func identityEndpointFor(provider, serverURL, configured string) string {
+	if store.HostedMCPProvider(provider) {
+		return ""
+	}
 	if configured != "" {
 		return configured
 	}
@@ -150,8 +258,6 @@ func identityEndpointFor(provider, serverURL, configured string) string {
 		return ""
 	}
 	switch provider {
-	case "notion":
-		parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/v1/users/me"
 	case "github":
 		parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/user"
 	default:
@@ -166,6 +272,14 @@ func CredentialKey(connectionID, accountEpoch string) string {
 	return "connection/" + connectionID + "/" + accountEpoch
 }
 func verifierKey(attemptID string) string { return "oauth-verifier/" + attemptID }
+
+// attemptClientSecretKey holds an operator-supplied client secret for one
+// attempt. It moves to the epoch's clientSecretKey only when that attempt's
+// credential is activated, so an unfinished start never changes the secret
+// the live credential refreshes with.
+func attemptClientSecretKey(attemptID string) string {
+	return "oauth-attempt-client-secret/" + attemptID
+}
 func clientSecretKey(connectionID, epoch string) string {
 	return "oauth-client-secret/" + connectionID + "/" + epoch
 }
@@ -251,10 +365,26 @@ func (m *Manager) startLoopbackCallback(connectionID, attemptID, redirectURI str
 			http.Error(w, "OAuth callback was incomplete; return to Sum and restart authorization.", http.StatusBadRequest)
 			return
 		}
+		issuers := query["iss"]
+		if len(issuers) > 1 {
+			http.Error(w, "OAuth callback was incomplete; return to Sum and restart authorization.", http.StatusBadRequest)
+			return
+		}
+		issuer := ""
+		if len(issuers) == 1 {
+			issuer = issuers[0]
+		}
 		state, code := states[0], codes[0]
 		callbackCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err := m.CompleteAuth(callbackCtx, CallbackInput{ConnectionID: connectionID, AttemptID: attemptID, State: state, Code: code})
+		_, err := m.CompleteAuth(callbackCtx, CallbackInput{ConnectionID: connectionID, AttemptID: attemptID, State: state, Code: code, Issuer: issuer})
 		cancel()
+		if errors.Is(err, ErrIdentityConfirmationRequired) {
+			// The browser cannot confirm the returned identity, so this
+			// attempt stays unconsumed for the operator's terminal.
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = fmt.Fprintf(w, "Sum needs you to confirm which member and workspace this connection is for.\nCopy this page's full address from the browser's address bar, return to your terminal, run\n\n  sum connections oauth complete %s --attempt-id %s --redirect-url-stdin\n\nand paste the address at its prompt.\n", connectionID, attemptID)
+			return
+		}
 		if err != nil {
 			http.Error(w, "OAuth authorization could not be completed; return to Sum for the exact error.", http.StatusBadRequest)
 			return
@@ -297,6 +427,10 @@ func (m *Manager) startLoopbackCallback(connectionID, attemptID, redirectURI str
 	return callback, nil
 }
 
+// StartAuth begins an authorization attempt. It never changes the OAuth config
+// the connection's current credential refreshes against: the attempt row
+// carries the client and endpoints this authorization uses, and a completed
+// authorization promotes them when it activates its credential.
 func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, error) {
 	var result StartResult
 	if m == nil || m.store == nil || m.custody == nil {
@@ -320,18 +454,17 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	if input.TTL > 30*time.Minute {
 		return result, errors.New("oauth attempt TTL is too long")
 	}
-	identityEndpoint := identityEndpointFor(connection.Provider, connection.ServerURL, input.Config.IdentityEndpoint)
-	if identityEndpoint == "" || !validEndpoint(input.Config.AuthEndpoint, false) || !validEndpoint(input.Config.TokenEndpoint, false) || !validEndpoint(identityEndpoint, false) || !validRedirect(input.Config.Mode, input.Config.RedirectURI) {
-		return result, errors.New("oauth endpoints or redirect URI are not valid for the selected mode")
+	if !validRedirect(input.Config.Mode, input.Config.RedirectURI) {
+		return result, errors.New("oauth redirect URI is not valid for the selected mode")
 	}
-	now := m.now().UnixMilli()
-	input.Config.UpdatedAt = now
-	input.Config.IdentityEndpoint = identityEndpoint
-	input.Config.HasClientSecret = input.ClientSecret != ""
-	input.Config.HasRelaySecret = input.RelaySecret != ""
 	if input.Config.Mode == "relay" && input.RelaySecret == "" {
 		return result, errors.New("relay mode requires a configured relay secret")
 	}
+	if !store.HostedMCPProvider(connection.Provider) && input.RegisterClient {
+		return result, errors.New("client registration applies only to hosted MCP connections")
+	}
+	now := m.now().UnixMilli()
+	m.dropHeldIdentities(connection.ConnectionID)
 	superseded, err := m.store.InvalidatePendingOAuthAttempts(ctx, connection.ConnectionID)
 	if err != nil {
 		return result, err
@@ -353,48 +486,65 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	challengeSum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
 	attemptID := "oa_" + uuid.NewV7().String()
+	expires := now + input.TTL.Milliseconds()
+	// Bind the loopback redirect before discovery, so a busy port fails the
+	// start before a new client is registered for that redirect.
+	var callback *loopbackCallback
+	if input.Config.Mode == "loopback" {
+		callback, err = m.startLoopbackCallback(connection.ConnectionID, attemptID, input.Config.RedirectURI, expires)
+		if err != nil {
+			return result, err
+		}
+	}
+	discardArtifacts := func() {
+		if callback != nil {
+			m.closeLoopbackAttempt(attemptID)
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = m.custody.Delete(cleanupCtx, verifierKey(attemptID))
+		_ = m.custody.Delete(cleanupCtx, attemptClientSecretKey(attemptID))
+		cancel()
+	}
+	if store.HostedMCPProvider(connection.Provider) {
+		var registration string
+		input.Config, registration, err = m.prepareHostedMCPConfig(ctx, connection, input)
+		if err != nil {
+			discardArtifacts()
+			return result, err
+		}
+		result.ClientRegistration = registration
+	} else {
+		identityEndpoint := identityEndpointFor(connection.Provider, connection.ServerURL, input.Config.IdentityEndpoint)
+		if identityEndpoint == "" || !validEndpoint(input.Config.AuthEndpoint, false) || !validEndpoint(input.Config.TokenEndpoint, false) || !validEndpoint(identityEndpoint, false) {
+			discardArtifacts()
+			return result, errors.New("oauth endpoints or redirect URI are not valid for the selected mode")
+		}
+		input.Config.IdentityEndpoint = identityEndpoint
+	}
 	if input.ClientSecret != "" {
-		if err = m.custody.Put(ctx, clientSecretKey(connection.ConnectionID, connection.AccountEpoch), Credential{AccessToken: input.ClientSecret}); err != nil {
+		if err = m.custody.Put(ctx, attemptClientSecretKey(attemptID), Credential{AccessToken: input.ClientSecret}); err != nil {
+			discardArtifacts()
 			return result, errors.New("client secret custody write failed")
 		}
-	} else {
-		_ = m.custody.Delete(ctx, clientSecretKey(connection.ConnectionID, connection.AccountEpoch))
 	}
+	// The relay secret authenticates completions of this connection's
+	// attempts only; the start above already superseded every earlier one.
 	if input.RelaySecret != "" {
 		if err = m.custody.Put(ctx, relaySecretKey(connection.ConnectionID, connection.AccountEpoch), Credential{AccessToken: input.RelaySecret}); err != nil {
+			discardArtifacts()
 			return result, errors.New("relay secret custody write failed")
 		}
 	} else {
 		_ = m.custody.Delete(ctx, relaySecretKey(connection.ConnectionID, connection.AccountEpoch))
 	}
-	if err = m.store.SaveOAuthConfig(ctx, input.Config, now); err != nil {
-		return result, err
-	}
 	if err = m.custody.Put(ctx, verifierKey(attemptID), Credential{AccessToken: verifier}); err != nil {
+		discardArtifacts()
 		return result, errors.New("PKCE verifier custody write failed")
 	}
 	stateSum := sha256.Sum256([]byte(state))
-	expires := now + input.TTL.Milliseconds()
-	attempt := store.OAuthAttempt{AttemptID: attemptID, ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, Mode: input.Config.Mode, ClientID: input.Config.ClientID, AuthEndpoint: input.Config.AuthEndpoint, TokenEndpoint: input.Config.TokenEndpoint, IdentityEndpoint: identityEndpoint, RedirectURI: input.Config.RedirectURI, Scopes: append([]string{}, input.Config.Scopes...), CodeChallenge: challenge, ExpiresAt: expires}
-	var callback *loopbackCallback
-	if input.Config.Mode == "loopback" {
-		callback, err = m.startLoopbackCallback(connection.ConnectionID, attemptID, input.Config.RedirectURI, expires)
-		if err != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = m.custody.Delete(cleanupCtx, verifierKey(attemptID))
-			cancel()
-			return result, err
-		}
-	}
+	attempt := store.OAuthAttempt{AttemptID: attemptID, ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, Mode: input.Config.Mode, ClientID: input.Config.ClientID, AuthEndpoint: input.Config.AuthEndpoint, TokenEndpoint: input.Config.TokenEndpoint, IdentityEndpoint: input.Config.IdentityEndpoint, RedirectURI: input.Config.RedirectURI, Scopes: append([]string{}, input.Config.Scopes...), CodeChallenge: challenge, Issuer: input.Config.Issuer, Resource: input.Config.Resource, IssuerParameterRequired: input.Config.IssuerParameterRequired, ExpiresAt: expires}
 	if err = m.store.CreateOAuthAttempt(ctx, attempt, hex.EncodeToString(stateSum[:]), now); err != nil {
-		if callback != nil {
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			_ = callback.server.Shutdown(shutdownCtx)
-			shutdownCancel()
-		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = m.custody.Delete(cleanupCtx, verifierKey(attemptID))
-		cancel()
+		discardArtifacts()
 		return result, err
 	}
 	authURL, err := url.Parse(input.Config.AuthEndpoint)
@@ -411,8 +561,76 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	}
 	query.Set("code_challenge", challenge)
 	query.Set("code_challenge_method", "S256")
+	if input.Config.Resource != "" {
+		query.Set("resource", input.Config.Resource)
+	}
 	authURL.RawQuery = query.Encode()
-	return StartResult{AttemptID: attemptID, AuthorizationURL: authURL.String(), ExpiresAt: expires}, nil
+	result.AttemptID = attemptID
+	result.AuthorizationURL = authURL.String()
+	result.ExpiresAt = expires
+	return result, nil
+}
+
+// registeredMCPClient is the public client most recently registered for the
+// connection's account epoch: the newest hosted attempt's client, which may be
+// a registration whose authorization was never completed, else the client the
+// current credential was issued to.
+func (m *Manager) registeredMCPClient(ctx context.Context, connection store.Connection) (store.OAuthConfig, bool, error) {
+	attempts, err := m.store.ListOAuthAttempts(ctx, connection.ConnectionID, connection.AccountEpoch)
+	if err != nil {
+		return store.OAuthConfig{}, false, err
+	}
+	for index := len(attempts) - 1; index >= 0; index-- {
+		if attempt := attempts[index]; attempt.ClientID != "" && attempt.Issuer != "" {
+			return store.OAuthConfigFromAttempt(attempt, false), true, nil
+		}
+	}
+	existing, err := m.store.LoadOAuthConfig(ctx, connection.ConnectionID)
+	if err == nil && existing.AccountEpoch == connection.AccountEpoch && existing.ClientID != "" && existing.Issuer != "" {
+		return existing, true, nil
+	}
+	return store.OAuthConfig{}, false, nil
+}
+
+// prepareHostedMCPConfig discovers the hosted MCP server's authorization
+// server and picks the dynamically registered public client this attempt
+// uses. The client registered for the connection's current account epoch is
+// reused; it is replaced only when the operator explicitly asks for a new
+// registration, never silently. A new registration is recorded only on the
+// attempt it starts: the live credential keeps refreshing with its own client
+// until an authorization with the new one completes. Operator-supplied
+// endpoints, client credentials, scopes, and identity endpoints are refused
+// because the server publishes its own.
+func (m *Manager) prepareHostedMCPConfig(ctx context.Context, connection store.Connection, input FlowInput) (store.OAuthConfig, string, error) {
+	requested := input.Config
+	if requested.ClientID != "" || requested.AuthEndpoint != "" || requested.TokenEndpoint != "" || requested.IdentityEndpoint != "" || len(requested.Scopes) != 0 || input.ClientSecret != "" {
+		return store.OAuthConfig{}, "", errors.New("hosted MCP connections discover their authorization server and register their own OAuth client; omit the client id, client secret, endpoints, identity endpoint, and scopes")
+	}
+	server, err := m.discoverMCPAuthorization(ctx, connection.ServerURL)
+	if err != nil {
+		return store.OAuthConfig{}, "", err
+	}
+	config := store.OAuthConfig{ConnectionID: connection.ConnectionID, AccountEpoch: connection.AccountEpoch, Provider: connection.Provider, AuthEndpoint: server.AuthorizationEndpoint, TokenEndpoint: server.TokenEndpoint, RedirectURI: requested.RedirectURI, Scopes: append([]string{}, server.Scopes...), Mode: requested.Mode, Issuer: server.Issuer, Resource: server.Resource, IssuerParameterRequired: server.IssuerParameterRequired}
+	registered, found, err := m.registeredMCPClient(ctx, connection)
+	if err != nil {
+		return store.OAuthConfig{}, "", err
+	}
+	if found && !input.RegisterClient {
+		if registered.Issuer != server.Issuer || registered.Resource != server.Resource {
+			return store.OAuthConfig{}, "", errors.New("the hosted MCP server's authorization server changed since its OAuth client was registered; rerun oauth start with --register-client to register a new client")
+		}
+		if registered.RedirectURI != requested.RedirectURI {
+			return store.OAuthConfig{}, "", fmt.Errorf("the registered OAuth client allows only the redirect URI %s; start with that --redirect-uri, or rerun with --register-client to register a new client", registered.RedirectURI)
+		}
+		config.ClientID = registered.ClientID
+		return config, ClientReused, nil
+	}
+	clientID, err := m.registerMCPClient(ctx, server, requested.RedirectURI)
+	if err != nil {
+		return store.OAuthConfig{}, "", err
+	}
+	config.ClientID = clientID
+	return config, ClientRegistered, nil
 }
 
 func (m *Manager) relayValid(ctx context.Context, config store.OAuthAttempt, input CallbackInput, now int64) bool {
@@ -433,40 +651,72 @@ func (m *Manager) relayValid(ctx context.Context, config store.OAuthAttempt, inp
 	return hmac.Equal([]byte(expected), []byte(input.RelaySignature))
 }
 
-func (m *Manager) tokenRequest(ctx context.Context, endpoint string, values url.Values) (tokenResponse, bool, error) {
+// tokenRequest posts one token request. On failure it returns the OAuth
+// error code the endpoint sent, if any, so callers can tell a dead grant
+// (invalid_grant) or an unknown client (invalid_client) from other failures.
+func (m *Manager) tokenRequest(ctx context.Context, endpoint string, values url.Values) (tokenResponse, string, error) {
 	var token tokenResponse
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(values.Encode()))
 	if err != nil {
-		return token, false, errors.New("oauth token endpoint is invalid")
+		return token, "", errors.New("oauth token endpoint is invalid")
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", "application/json")
 	response, err := m.client.Do(request)
 	if err != nil {
-		return token, false, errors.New("oauth token endpoint request failed")
+		return token, "", errors.New("oauth token endpoint request failed")
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
 	if err != nil {
-		return token, false, errors.New("oauth token response could not be read")
+		return token, "", errors.New("oauth token response could not be read")
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		invalidGrant := false
+		errorCode := ""
 		if len(body) > 0 {
-			var failure tokenResponse
+			var failure struct {
+				Error string `json:"error"`
+			}
 			if json.Unmarshal(body, &failure) == nil {
-				invalidGrant = failure.Error == "invalid_grant"
+				errorCode = failure.Error
 			}
 		}
-		return token, invalidGrant, fmt.Errorf("oauth token endpoint rejected the request with status %d", response.StatusCode)
+		return token, errorCode, fmt.Errorf("oauth token endpoint rejected the request with status %d", response.StatusCode)
 	}
 	if err = json.Unmarshal(body, &token); err != nil || token.AccessToken == "" {
-		return token, false, errors.New("oauth token response was not a valid token document")
+		return token, "", errors.New("oauth token response was not a valid token document")
 	}
-	if token.TokenType == "" {
+	if token.TokenType == "" || strings.EqualFold(token.TokenType, "bearer") {
 		token.TokenType = "Bearer"
 	}
-	return token, false, nil
+	return token, "", nil
+}
+
+// transmission is the transport's own account of whether a request may have
+// reached its server. net/http writes no byte of a request until it has a
+// connection for it, and reports both steps through httptrace: GetConn before
+// it creates or retrieves one, GotConn once it has one, before it writes, for
+// HTTP/1 and HTTP/2 alike. WroteHeaderField and WroteHeaders come too late:
+// they fire after bytes reach a buffer that may already have flushed.
+type transmission struct {
+	gettingConn atomic.Bool
+	gotConn     atomic.Bool
+}
+
+// trace returns ctx carrying a trace that fills in t.
+func (t *transmission) trace(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { t.gettingConn.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { t.gotConn.Store(true) },
+	})
+}
+
+// mayHaveSent is false only when the transport shows that no byte of the
+// request was written: it began obtaining a connection and never got one. A
+// transport that reports neither step, or a request that failed before the
+// transport began, may have sent it.
+func (t *transmission) mayHaveSent() bool {
+	return !t.gettingConn.Load() || t.gotConn.Load()
 }
 
 func identityText(value any) string {
@@ -506,15 +756,9 @@ func accountIdentityValues(provider string, document any) []string {
 		return identityPathValues(document, "sub", "email")
 	case "github":
 		return identityPathValues(document, "id", "login")
-	case "notion":
-		return identityPathValues(document, "id", "bot.owner.user.id", "workspace_id")
 	default:
 		return nil
 	}
-}
-
-func notionWorkspaceIdentityValues(document any) []string {
-	return identityPathValues(document, "workspace_id", "bot.workspace_id")
 }
 
 func identityMatch(values []string, want string) bool {
@@ -556,21 +800,8 @@ func (m *Manager) verifyIdentity(ctx context.Context, connection store.Connectio
 	if err = json.Unmarshal(body, &document); err != nil {
 		return errors.New("oauth identity verification response was not valid JSON")
 	}
-	accountValues := accountIdentityValues(connection.Provider, document)
-	if connection.Provider == "notion" && token.BotID != "" {
-		accountValues = append(accountValues, token.BotID)
-	}
-	if !identityMatch(accountValues, connection.AccountID) {
+	if !identityMatch(accountIdentityValues(connection.Provider, document), connection.AccountID) {
 		return errors.New("oauth identity verification failed: browser account does not match the connection account")
-	}
-	if connection.Provider == "notion" && connection.WorkspaceID != "" {
-		workspaceValues := notionWorkspaceIdentityValues(document)
-		if token.WorkspaceID != "" {
-			workspaceValues = append(workspaceValues, token.WorkspaceID)
-		}
-		if !identityMatch(workspaceValues, connection.WorkspaceID) {
-			return errors.New("oauth identity verification failed: provider workspace does not match the connection workspace")
-		}
 	}
 	return nil
 }
@@ -626,8 +857,17 @@ func (m *Manager) settleFailedActivation(ctx context.Context, connectionID, acco
 	return restoreCredentialSnapshot(ctx, m.custody, credentialKey, snapshot)
 }
 
-func (m *Manager) writeCredentialAndActivate(ctx context.Context, connectionID, accountEpoch string, credential Credential, reason string) error {
+// activateAuthorization stores the credential a completed attempt produced
+// and activates the connection. The same store transaction promotes the
+// attempt's client and endpoints into the connection's OAuth config, so
+// refreshes use what this credential was issued under, and a non-nil bind
+// binds an unbound hosted MCP connection to the confirmed identity. The
+// attempt's operator-supplied client secret, if any, becomes the epoch's
+// with it. On failure the previous credential and secret are restored.
+func (m *Manager) activateAuthorization(ctx context.Context, attempt store.OAuthAttempt, credential Credential, clientSecret string, bind *store.ConnectionIdentity) error {
+	connectionID, accountEpoch := attempt.ConnectionID, attempt.AccountEpoch
 	credentialKey := CredentialKey(connectionID, accountEpoch)
+	secretKey := clientSecretKey(connectionID, accountEpoch)
 	unlock := m.store.LockConnection(connectionID)
 	defer unlock()
 	connection, err := m.store.InspectConnection(ctx, connectionID)
@@ -643,55 +883,250 @@ func (m *Manager) writeCredentialAndActivate(ctx context.Context, connectionID, 
 	if !activatableConnectionStatus(connection.Status) {
 		return fmt.Errorf("connection cannot activate oauth credentials while status is %s", connection.Status)
 	}
-	snapshot := snapshotCredential(ctx, m.custody, credentialKey)
-	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
-		return errors.New("oauth credential custody write failed")
+	if bind != nil && !store.ConnectionUnbound(connection) {
+		return errors.New("connection identity was bound or replaced before the returned identity was confirmed")
 	}
-	if err = m.store.ActivateConnectionForEpoch(ctx, connectionID, accountEpoch, reason, m.now().UnixMilli()); err != nil {
-		activationErr := err
+	hasSecret := clientSecret != ""
+	authorized := store.OAuthConfigFromAttempt(attempt, hasSecret)
+	credential.IssuedUnder = issuedUnder(authorized)
+	credentialSnapshot := snapshotCredential(ctx, m.custody, credentialKey)
+	secretSnapshot := snapshotCredential(ctx, m.custody, secretKey)
+	restore := func(cause error) error {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		cleanupErr := m.settleFailedActivation(cleanupCtx, connectionID, accountEpoch, credentialKey, snapshot)
-		cleanupCancel()
+		defer cleanupCancel()
+		cleanupErr := errors.Join(m.settleFailedActivation(cleanupCtx, connectionID, accountEpoch, credentialKey, credentialSnapshot), restoreCredentialSnapshot(cleanupCtx, m.custody, secretKey, secretSnapshot))
 		if cleanupErr != nil {
-			return errors.Join(activationErr, errors.New("oauth credential custody settlement failed"))
+			return errors.Join(cause, errors.New("oauth credential custody settlement failed"))
 		}
-		return activationErr
+		return cause
+	}
+	if err = m.custody.Put(ctx, credentialKey, credential); err != nil {
+		return restore(errors.New("oauth credential custody write failed"))
+	}
+	if hasSecret {
+		err = m.custody.Put(ctx, secretKey, Credential{AccessToken: clientSecret})
+	} else {
+		err = m.custody.Delete(ctx, secretKey)
+	}
+	if err != nil {
+		return restore(errors.New("oauth client secret custody write failed"))
+	}
+	if err = m.store.ActivateAuthorizedConnection(ctx, connectionID, accountEpoch, authorized, bind, "oauth credential available", m.now().UnixMilli()); err != nil {
+		return restore(err)
 	}
 	return nil
 }
 
-func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
+// preDiscoveryMCPReason explains why a hosted MCP connection authorized with
+// operator-configured OAuth, before Sum discovered the server's own
+// authorization server, needs authorizing again.
+const preDiscoveryMCPReason = "this connection was authorized with an operator-configured OAuth client, not by its hosted MCP server's own authorization server; run oauth start to authorize it again"
+
+// errAuthorizationReplaced reports that an authorization completed while a
+// refresh was in flight. The completed authorization's credential is current;
+// whatever the refresh produced, a refreshed credential or a failure, is
+// dropped.
+var errAuthorizationReplaced = errors.New("a new authorization completed while the refresh was in flight; its credential is current and the refresh's outcome was discarded")
+
+// errConnectionRemoved reports that the connection was removed before a
+// refresh's outcome could be recorded.
+var errConnectionRemoved = errors.New("connection was removed before the oauth refresh settled")
+
+// credentialBindingReason explains why a credential issued under another
+// OAuth client or authorization server than the connection's config is never
+// refreshed.
+const credentialBindingReason = "the stored credential was issued under a different OAuth client or authorization server than the connection's OAuth config, so its refresh token is not sent; run oauth start to authorize it again"
+
+func issuedUnder(config store.OAuthConfig) IssuedUnder {
+	return IssuedUnder{Issuer: config.Issuer, Resource: config.Resource, ClientID: config.ClientID, TokenEndpoint: config.TokenEndpoint}
+}
+
+func sameOAuthConfig(a, b store.OAuthConfig) bool {
+	return a.AccountEpoch == b.AccountEpoch && a.ClientID == b.ClientID && a.TokenEndpoint == b.TokenEndpoint && a.Issuer == b.Issuer && a.Resource == b.Resource && a.UpdatedAt == b.UpdatedAt
+}
+
+// heldConnectionStatus reports a status only the operator or custody moves a
+// connection out of; no refresh outcome changes it.
+func heldConnectionStatus(status string) bool {
+	switch status {
+	case store.ConnectionPaused, store.ConnectionLocked, store.ConnectionUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// credentialOutcome is the state change one refresh, or the host's retirement
+// of a credential, makes: a refreshed credential to store and activate, or a
+// custody state and connection status to record.
+type credentialOutcome struct {
+	credential      *Credential
+	credentialState string
+	status          string
+	reason          string
+}
+
+// settleCredential applies an outcome under the connection lock as one guarded
+// step. It applies only while the connection keeps the epoch and OAuth config
+// the outcome was produced under, and, when read is given, the credential the
+// refresh read: an authorization that completed meanwhile wins, and the
+// outcome is dropped, success and failure alike. A paused, locked, or
+// unavailable connection keeps its status; a rotated refresh token is still
+// stored for it, because the previous one is already spent.
+//
+// Once begun, a settlement finishes even if the caller gives up meanwhile:
+// after a token request a rotated refresh token is spent, and a half-applied
+// outcome would leave custody and status disagreeing. Refresh never begins
+// one after its own context ended unless its token request may have reached
+// the provider.
+func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig, read *Credential, outcome credentialOutcome) error {
+	ctx = context.WithoutCancel(ctx)
+	connectionID, accountEpoch := under.ConnectionID, under.AccountEpoch
+	credentialKey := CredentialKey(connectionID, accountEpoch)
+	unlock := m.store.LockConnection(connectionID)
+	defer unlock()
+	connection, err := m.store.InspectConnection(ctx, connectionID)
+	if err != nil {
+		return err
+	}
+	if connection.AccountEpoch != accountEpoch {
+		return fmt.Errorf("%w before the oauth refresh settled", errConnectionIdentityChanged)
+	}
+	if connection.Status == store.ConnectionRemoved {
+		return errConnectionRemoved
+	}
+	current, err := m.store.LoadOAuthConfig(ctx, connectionID)
+	if err != nil {
+		return err
+	}
+	if !sameOAuthConfig(current, under) {
+		return errAuthorizationReplaced
+	}
+	snapshot := snapshotCredential(ctx, m.custody, credentialKey)
+	if read != nil && (!snapshot.exists || snapshot.record.Credential != *read) {
+		return errAuthorizationReplaced
+	}
+	if outcome.credential != nil {
+		if err = m.custody.Put(ctx, credentialKey, *outcome.credential); err != nil {
+			return errors.New("oauth credential custody write failed")
+		}
+	}
+	if outcome.credentialState != "" && snapshot.exists {
+		_ = m.custody.MarkState(ctx, credentialKey, outcome.credentialState)
+	}
+	now := m.now().UnixMilli()
+	switch {
+	case outcome.status == "" || heldConnectionStatus(connection.Status):
+		return nil
+	case outcome.status == store.ConnectionActive:
+		if !activatableConnectionStatus(connection.Status) {
+			return nil
+		}
+		if err = m.store.ActivateConnectionForEpoch(ctx, connectionID, accountEpoch, outcome.reason, now); err != nil {
+			cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 5*time.Second)
+			cleanupErr := m.settleFailedActivation(cleanupCtx, connectionID, accountEpoch, credentialKey, snapshot)
+			cleanupCancel()
+			if cleanupErr != nil {
+				return errors.Join(err, errors.New("oauth credential custody settlement failed"))
+			}
+			return err
+		}
+		return nil
+	default:
+		_, err = m.store.SetConnectionStatus(ctx, connectionID, outcome.status, outcome.reason, now)
+		return err
+	}
+}
+
+// RetirePreDiscoveryCredentials asks every hosted MCP connection authorized
+// before Sum discovered its server's own authorization server (a config
+// without an issuer, as schema v12 wrote it) to authorize again. Its
+// credential is marked reauth_required without any request, so neither its
+// access token nor its refresh token is sent again. The host runs this when it
+// starts, before it serves a request or renews a credential.
+func (m *Manager) RetirePreDiscoveryCredentials(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	configs, err := m.store.ListOAuthConfigs(ctx)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, config := range configs {
+		if !store.HostedMCPProvider(config.Provider) || config.Issuer != "" {
+			continue
+		}
+		err = m.settleCredential(ctx, config, nil, credentialOutcome{credentialState: StateReauthRequired, status: store.ConnectionReauthRequired, reason: preDiscoveryMCPReason})
+		if err != nil && !errors.Is(err, errConnectionIdentityChanged) && !errors.Is(err, errConnectionRemoved) && !errors.Is(err, errAuthorizationReplaced) {
+			failures = append(failures, fmt.Errorf("retire pre-discovery connection credential: %w", err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// CompleteAuth exchanges an authorization response for a credential. For a
+// hosted MCP connection registered without its member and workspace it returns
+// the identity the token response carried: bound at once with
+// IdentityConfirmAccept, or held for ConfirmIdentity with
+// IdentityConfirmPrompt. It returns nil for every other connection.
+func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) (*store.IdentityBinding, error) {
 	if input.ConnectionID == "" || input.AttemptID == "" || input.State == "" || input.Code == "" {
-		return errors.New("oauth callback requires attempt, connection, state, and code")
+		return nil, errors.New("oauth callback requires attempt, connection, state, and code")
 	}
 	attempt, err := m.store.InspectOAuthAttempt(ctx, input.AttemptID)
 	if err != nil {
-		return store.ErrOAuthCallbackRejected
+		return nil, store.ErrOAuthCallbackRejected
 	}
 	if attempt.ConnectionID != input.ConnectionID {
-		return store.ErrOAuthCallbackRejected
+		return nil, store.ErrOAuthCallbackRejected
 	}
 	now := m.now().UnixMilli()
 	connection, err := m.store.InspectConnection(ctx, input.ConnectionID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if connection.AccountEpoch != attempt.AccountEpoch {
-		return errors.New("oauth callback does not match the current connection epoch")
+		return nil, errors.New("oauth callback does not match the current connection epoch")
 	}
 	if connection.Status == store.ConnectionRemoved {
-		return errors.New("oauth callback belongs to a removed connection")
+		return nil, errors.New("oauth callback belongs to a removed connection")
+	}
+	unbound := store.ConnectionUnbound(connection)
+	if unbound && input.IdentityConfirmation != IdentityConfirmPrompt && input.IdentityConfirmation != IdentityConfirmAccept {
+		return nil, ErrIdentityConfirmationRequired
 	}
 	if !m.relayValid(ctx, attempt, input, now) {
-		return errors.New("oauth callback relay authentication failed")
+		return nil, errors.New("oauth callback relay authentication failed")
 	}
 	stateSum := sha256.Sum256([]byte(input.State))
 	if err = m.store.ConsumeOAuthAttempt(ctx, input.ConnectionID, attempt.AccountEpoch, input.AttemptID, hex.EncodeToString(stateSum[:]), now); err != nil {
-		return err
+		if errors.Is(err, store.ErrOAuthAttemptExpired) {
+			// Consumption marked the attempt expired, so the sweep never
+			// returns it: its verifier and client secret go now.
+			m.retireLoopbackAttempt(input.AttemptID)
+			m.discardVerifier(ctx, input.AttemptID)
+			m.discardAttemptClientSecret(ctx, input.AttemptID)
+		}
+		return nil, err
+	}
+	m.retireLoopbackAttempt(input.AttemptID)
+	hostedMCP := store.HostedMCPProvider(attempt.Provider)
+	// A consumed attempt is never completed again, so its client secret
+	// leaves custody on every exit; activation copies it to the epoch first.
+	var clientSecret string
+	if secret, secretErr := m.custody.Get(ctx, attemptClientSecretKey(input.AttemptID)); secretErr == nil {
+		clientSecret = secret.Credential.AccessToken
+	}
+	defer m.discardAttemptClientSecret(ctx, input.AttemptID)
+	if hostedMCP {
+		if issuerErr := checkAuthorizationResponseIssuer(attempt, input.Issuer); issuerErr != nil {
+			m.discardVerifier(ctx, input.AttemptID)
+			return nil, issuerErr
+		}
 	}
 	verifierRecord, err := m.custody.Get(ctx, verifierKey(input.AttemptID))
 	if err != nil || verifierRecord.Credential.AccessToken == "" {
-		return errors.New("oauth PKCE verifier is unavailable")
+		return nil, errors.New("oauth PKCE verifier is unavailable")
 	}
 	values := url.Values{}
 	values.Set("grant_type", "authorization_code")
@@ -699,33 +1134,186 @@ func (m *Manager) CompleteAuth(ctx context.Context, input CallbackInput) error {
 	values.Set("redirect_uri", attempt.RedirectURI)
 	values.Set("client_id", attempt.ClientID)
 	values.Set("code_verifier", verifierRecord.Credential.AccessToken)
-	if secret, secretErr := m.custody.Get(ctx, clientSecretKey(attempt.ConnectionID, attempt.AccountEpoch)); secretErr == nil && secret.Credential.AccessToken != "" {
-		values.Set("client_secret", secret.Credential.AccessToken)
+	if attempt.Resource != "" {
+		values.Set("resource", attempt.Resource)
 	}
-	token, invalidGrant, err := m.tokenRequest(ctx, attempt.TokenEndpoint, values)
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	_ = m.custody.Delete(cleanupCtx, verifierKey(input.AttemptID))
-	cancel()
+	if !hostedMCP && clientSecret != "" {
+		values.Set("client_secret", clientSecret)
+	}
+	token, errorCode, err := m.tokenRequest(ctx, attempt.TokenEndpoint, values)
+	m.discardVerifier(ctx, input.AttemptID)
 	if err != nil {
-		if invalidGrant {
+		switch {
+		case errorCode == "invalid_grant":
 			m.setConnectionStatus(context.WithoutCancel(ctx), input.ConnectionID, store.ConnectionReauthRequired, "provider rejected the authorization grant")
+		case hostedMCP && errorCode == "invalid_client":
+			m.setConnectionStatus(context.WithoutCancel(ctx), input.ConnectionID, store.ConnectionReauthRequired, rejectedMCPClientReason)
+			return nil, errors.New(rejectedMCPClientReason)
 		}
-		return err
-	}
-	if err = m.verifyIdentity(ctx, connection, attempt, token); err != nil {
-		return err
+		return nil, err
 	}
 	credential := Credential{AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, TokenType: token.TokenType}
 	if token.ExpiresIn > 0 {
 		credential.ExpiresAt = m.now().Add(time.Duration(token.ExpiresIn) * time.Second).UnixMilli()
 	}
-	return m.writeCredentialAndActivate(ctx, input.ConnectionID, attempt.AccountEpoch, credential, "oauth credential available")
+	if unbound {
+		identity, identityErr := returnedHostedMCPIdentity(token)
+		if identityErr != nil {
+			return nil, identityErr
+		}
+		if input.IdentityConfirmation == IdentityConfirmAccept {
+			if err = m.activateAuthorization(ctx, attempt, credential, "", &identity); err != nil {
+				return nil, err
+			}
+			return &store.IdentityBinding{ConnectionIdentity: identity, State: store.IdentityBindingBound}, nil
+		}
+		m.heldMu.Lock()
+		m.held[input.AttemptID] = heldIdentity{connectionID: input.ConnectionID, attempt: attempt, credential: credential, identity: identity, expiresAt: m.now().Add(identityConfirmationWindow)}
+		m.heldMu.Unlock()
+		return &store.IdentityBinding{ConnectionIdentity: identity, State: store.IdentityBindingPending}, nil
+	}
+	if hostedMCP {
+		err = verifyHostedMCPIdentity(connection, token, true)
+	} else {
+		err = m.verifyIdentity(ctx, connection, attempt, token)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, m.activateAuthorization(ctx, attempt, credential, clientSecret, nil)
+}
+
+// ConfirmIdentity settles the identity a prompt-mode completion held for an
+// unbound hosted MCP connection. Accepting binds the connection to it and
+// activates the credential; declining discards the credential and leaves the
+// connection unbound. Either way the held identity is gone afterwards.
+func (m *Manager) ConfirmIdentity(ctx context.Context, connectionID, attemptID string, accept bool) (*store.IdentityBinding, error) {
+	m.heldMu.Lock()
+	held, ok := m.held[attemptID]
+	if ok && held.connectionID == connectionID {
+		delete(m.held, attemptID)
+	} else {
+		ok = false
+	}
+	m.heldMu.Unlock()
+	if !ok || !m.now().Before(held.expiresAt) {
+		return nil, errors.New("no returned identity awaits confirmation for this connection and attempt: it was already settled, it expired, or authorization restarted; run oauth start again")
+	}
+	if !accept {
+		return &store.IdentityBinding{ConnectionIdentity: held.identity, State: store.IdentityBindingDeclined}, nil
+	}
+	// Held identities belong to hosted MCP connections, which use public
+	// clients without a client secret.
+	if err := m.activateAuthorization(ctx, held.attempt, held.credential, "", &held.identity); err != nil {
+		return nil, err
+	}
+	return &store.IdentityBinding{ConnectionIdentity: held.identity, State: store.IdentityBindingBound}, nil
+}
+
+// returnedHostedMCPIdentity reads the member and workspace a hosted MCP token
+// response names for an unbound connection. Both ids must be returned
+// nonempty and plain; the workspace name, shown to the operator, loses control and format
+// characters and is bounded.
+func returnedHostedMCPIdentity(token tokenResponse) (store.ConnectionIdentity, error) {
+	if token.UserID == "" || token.WorkspaceID == "" {
+		return store.ConnectionIdentity{}, errors.New("oauth identity verification failed: token response carried no user and workspace identity")
+	}
+	if !plainIdentifier(token.UserID) || !plainIdentifier(token.WorkspaceID) {
+		return store.ConnectionIdentity{}, errors.New("oauth identity verification failed: token response carried a malformed user or workspace identity")
+	}
+	return store.ConnectionIdentity{AccountID: token.UserID, WorkspaceID: token.WorkspaceID, WorkspaceName: displayName(token.WorkspaceName)}, nil
+}
+
+func plainIdentifier(value string) bool {
+	if len(value) > 256 {
+		return false
+	}
+	for _, r := range value {
+		if r == utf8.RuneError || unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func displayName(value string) string {
+	var cleaned strings.Builder
+	count := 0
+	for _, r := range value {
+		if r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if count == 100 {
+			break
+		}
+		cleaned.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(cleaned.String())
+}
+
+func (m *Manager) discardAttemptClientSecret(ctx context.Context, attemptID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = m.custody.Delete(cleanupCtx, attemptClientSecretKey(attemptID))
+	cancel()
+}
+
+func (m *Manager) discardVerifier(ctx context.Context, attemptID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = m.custody.Delete(cleanupCtx, verifierKey(attemptID))
+	cancel()
+}
+
+// rejectedMCPClientReason is the connection reason recorded when a hosted MCP
+// authorization server no longer recognizes the registered client. Sum does
+// not register a replacement on its own; the operator does so explicitly.
+const rejectedMCPClientReason = "authorization server rejected the registered OAuth client; rerun oauth start with --register-client to register a new client"
+
+// checkAuthorizationResponseIssuer applies RFC 9207: an iss parameter must
+// equal the discovered issuer, and it must be present when the authorization
+// server advertises that it always sends one.
+func checkAuthorizationResponseIssuer(attempt store.OAuthAttempt, issuer string) error {
+	if issuer == "" {
+		if attempt.IssuerParameterRequired {
+			return errors.New("authorization response omitted the issuer the authorization server promises, so this authorization attempt is now used up and its code was not exchanged; run oauth start again with the same --redirect-uri (the registered client is reused), sign in, and complete with --redirect-url-stdin, pasting the browser's full address unchanged")
+		}
+		return nil
+	}
+	if issuer != attempt.Issuer {
+		return errors.New("authorization response came from a different issuer than the discovered authorization server, so this authorization attempt is now used up and its code was not exchanged; run oauth start again with the same --redirect-uri and paste the full address the browser shows after signing in")
+	}
+	return nil
+}
+
+// verifyHostedMCPIdentity binds a hosted MCP token response to the
+// connection: user_id must name the connection's account and workspace_id its
+// workspace. The access token is never sent anywhere to learn identity. An
+// authorization code exchange must return both ids nonempty. A refresh
+// response is not documented to carry them, so on refresh each id is
+// optional: an id returned must match the bound one, an id not returned
+// (absent, empty, or null) is accepted, and any mismatch fails the refresh,
+// which then stores nothing.
+func verifyHostedMCPIdentity(connection store.Connection, token tokenResponse, required bool) error {
+	if required && (token.UserID == "" || token.WorkspaceID == "") {
+		return errors.New("oauth identity verification failed: token response carried no user and workspace identity")
+	}
+	if connection.WorkspaceID == "" {
+		return errors.New("oauth identity verification failed: hosted MCP connection names no workspace")
+	}
+	if token.UserID != "" && token.UserID != connection.AccountID {
+		return errors.New("oauth identity verification failed: browser account does not match the connection account")
+	}
+	if token.WorkspaceID != "" && token.WorkspaceID != connection.WorkspaceID {
+		return errors.New("oauth identity verification failed: provider workspace does not match the connection workspace")
+	}
+	return nil
 }
 
 func (m *Manager) discardEpochCustody(ctx context.Context, connectionID, accountEpoch string, allProofs bool) error {
 	if connectionID == "" || accountEpoch == "" {
 		return errors.New("connection and account epoch are required for credential cleanup")
 	}
+	m.dropHeldIdentities(connectionID)
 	attemptEpoch := accountEpoch
 	proofEpoch := accountEpoch
 	if allProofs {
@@ -797,6 +1385,22 @@ func (m *Manager) CredentialState(ctx context.Context, connectionID string) stri
 	return m.custody.State(ctx, CredentialKey(connectionID, connection.AccountEpoch))
 }
 
+// Refresh renews the connection's credential with its refresh token. Every
+// state change it makes, after a request or instead of one, goes through
+// settleCredential, so a refresh never overrides a pause, a lock, or an
+// authorization that completed while it ran.
+//
+// A refresh records nothing when its own context has ended and its token
+// request cannot have reached the provider: either it was never made, or the
+// transport shows it never got a connection to write it on. A request
+// timeout, a renewal timeout, a client disconnect, or host shutdown is then
+// not a custody or provider failure, and the connection keeps the state it
+// had. Once the request may have reached the provider, its outcome is
+// recorded even if the context ends, including a rotated refresh token from
+// a response that arrived. A failure before transmission with the context
+// still live, such as a DNS, connect, or TLS failure, is recorded as a failed
+// refresh. Refresh makes no discovery or metadata request; the operator OAuth
+// identity request follows a token response, and its failure records nothing.
 func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -814,32 +1418,80 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	if connection.Status != store.ConnectionActive && connection.Status != store.ConnectionExpired {
 		return StateUnavailable, errors.New("connection cannot refresh OAuth credentials in its current state")
 	}
+	var read *Credential
+	// mayHaveSent turns true once the token request may have reached the
+	// provider.
+	mayHaveSent := false
+	stopped := func() (string, error) {
+		return m.CredentialState(context.WithoutCancel(ctx), connectionID), fmt.Errorf("oauth refresh stopped before it sent a token request, and recorded nothing: %w", context.Cause(ctx))
+	}
+	settle := func(state string, cause error, outcome credentialOutcome) (string, error) {
+		if !mayHaveSent && ctx.Err() != nil {
+			// The outcome may come from the cancellation itself, such as
+			// custody refusing a cancelled read or a dial abandoned for it,
+			// and the provider saw nothing, so it is not recorded.
+			return stopped()
+		}
+		settleErr := m.settleCredential(ctx, config, read, outcome)
+		switch {
+		case settleErr == nil:
+			return state, cause
+		case errors.Is(settleErr, errConnectionIdentityChanged):
+			return StateReauthRequired, settleErr
+		case errors.Is(settleErr, errAuthorizationReplaced):
+			return m.CredentialState(ctx, connectionID), settleErr
+		case outcome.credential != nil:
+			return StateUnavailable, settleErr
+		default:
+			return state, errors.Join(cause, settleErr)
+		}
+	}
+	reauthorize := func(reason string, cause error) (string, error) {
+		return settle(StateReauthRequired, cause, credentialOutcome{credentialState: StateReauthRequired, status: store.ConnectionReauthRequired, reason: reason})
+	}
+	hostedMCP := store.HostedMCPProvider(config.Provider)
+	if hostedMCP && config.Issuer == "" {
+		// Authorized before schema v13 with an operator-configured client:
+		// that grant is not one the hosted MCP server's authorization server
+		// issued, so it is never refreshed as one. The host also retires such
+		// credentials when it starts.
+		return reauthorize(preDiscoveryMCPReason, errors.New(preDiscoveryMCPReason))
+	}
 	record, err := m.custody.Get(ctx, CredentialKey(connectionID, config.AccountEpoch))
 	if err != nil {
-		m.setConnectionStatus(ctx, connectionID, store.ConnectionUnavailable, "credential custody is unavailable")
-		return StateUnavailable, errors.New("credential custody is unavailable")
+		return settle(StateUnavailable, errors.New("credential custody is unavailable"), credentialOutcome{status: store.ConnectionUnavailable, reason: "credential custody is unavailable"})
+	}
+	read = &record.Credential
+	// A credential carries the client and authorization server it was issued
+	// under, and its refresh token goes nowhere else. Every hosted MCP
+	// credential Sum issued carries that binding. An operator-configured
+	// OAuth credential stored by an earlier release carries none; it is
+	// refreshed under the current config, as that release did, and stamped
+	// with it.
+	under := issuedUnder(config)
+	if bound := record.Credential.IssuedUnder; bound != under && (bound != IssuedUnder{} || hostedMCP) {
+		return reauthorize(credentialBindingReason, errors.New(credentialBindingReason))
 	}
 	state := m.CredentialState(ctx, connectionID)
 	if state == StateReady {
 		return state, nil
 	}
 	if state == StateReauthRequired || record.State == StateReauthRequired {
-		m.setConnectionStatus(ctx, connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant")
-		return StateReauthRequired, errors.New("credential requires interactive reauthentication")
+		return reauthorize("provider revoked the refresh grant", errors.New("credential requires interactive reauthentication"))
 	}
 	if state == StateLocked || state == StateUnavailable {
-		m.setConnectionStatus(ctx, connectionID, state, "credential custody is not ready")
-		return state, errors.New("credential custody is not ready")
+		return settle(state, errors.New("credential custody is not ready"), credentialOutcome{status: state, reason: "credential custody is not ready"})
 	}
 	if record.Credential.RefreshToken == "" {
-		_ = m.custody.MarkState(ctx, CredentialKey(connectionID, config.AccountEpoch), StateExpired)
-		m.setConnectionStatus(ctx, connectionID, store.ConnectionExpired, "access token expired without a refresh token")
-		return StateExpired, errors.New("credential expired and has no refresh token")
+		return settle(StateExpired, errors.New("credential expired and has no refresh token"), credentialOutcome{credentialState: StateExpired, status: store.ConnectionExpired, reason: "access token expired without a refresh token"})
 	}
 	values := url.Values{}
 	values.Set("grant_type", "refresh_token")
 	values.Set("refresh_token", record.Credential.RefreshToken)
 	values.Set("client_id", config.ClientID)
+	if config.Resource != "" {
+		values.Set("resource", config.Resource)
+	}
 	if config.HasClientSecret {
 		secret, secretErr := m.custody.Get(ctx, clientSecretKey(config.ConnectionID, config.AccountEpoch))
 		if secretErr != nil || secret.Credential.AccessToken == "" {
@@ -847,17 +1499,23 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 		}
 		values.Set("client_secret", secret.Credential.AccessToken)
 	}
-	token, invalidGrant, err := m.tokenRequest(ctx, config.TokenEndpoint, values)
+	if ctx.Err() != nil {
+		return stopped()
+	}
+	var sent transmission
+	token, errorCode, err := m.tokenRequest(sent.trace(ctx), config.TokenEndpoint, values)
+	mayHaveSent = sent.mayHaveSent()
 	if err != nil {
-		if invalidGrant {
-			_ = m.custody.MarkState(context.WithoutCancel(ctx), CredentialKey(connectionID, config.AccountEpoch), StateReauthRequired)
-			m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionReauthRequired, "provider revoked the refresh grant")
-			return StateReauthRequired, errors.New("credential requires interactive reauthentication")
+		if errorCode == "invalid_grant" {
+			return reauthorize("provider revoked the refresh grant", errors.New("credential requires interactive reauthentication"))
 		}
-		m.setConnectionStatus(context.WithoutCancel(ctx), connectionID, store.ConnectionExpired, "oauth token refresh failed")
-		return StateExpired, err
+		if hostedMCP && errorCode == "invalid_client" {
+			return reauthorize(rejectedMCPClientReason, errors.New(rejectedMCPClientReason))
+		}
+		return settle(StateExpired, err, credentialOutcome{status: store.ConnectionExpired, reason: "oauth token refresh failed"})
 	}
 	credential := record.Credential
+	credential.IssuedUnder = under
 	credential.AccessToken = token.AccessToken
 	credential.TokenType = token.TokenType
 	if token.RefreshToken != "" {
@@ -868,21 +1526,21 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	} else {
 		credential.ExpiresAt = 0
 	}
-	identityEndpoint := config.IdentityEndpoint
-	if identityEndpoint == "" {
-		identityEndpoint = identityEndpointFor(connection.Provider, connection.ServerURL, "")
-	}
-	identityAttempt := store.OAuthAttempt{IdentityEndpoint: identityEndpoint}
-	if err = m.verifyIdentity(ctx, connection, identityAttempt, token); err != nil {
-		return StateUnavailable, err
-	}
-	if err = m.writeCredentialAndActivate(ctx, connectionID, config.AccountEpoch, credential, "oauth credential renewed"); err != nil {
-		if errors.Is(err, errConnectionIdentityChanged) {
-			return StateReauthRequired, err
+	if hostedMCP {
+		if err = verifyHostedMCPIdentity(connection, token, false); err != nil {
+			return reauthorize("refreshed credential does not belong to the connection account and workspace", err)
 		}
-		return StateUnavailable, err
+	} else {
+		identityEndpoint := config.IdentityEndpoint
+		if identityEndpoint == "" {
+			identityEndpoint = identityEndpointFor(connection.Provider, connection.ServerURL, "")
+		}
+		identityAttempt := store.OAuthAttempt{IdentityEndpoint: identityEndpoint}
+		if err = m.verifyIdentity(ctx, connection, identityAttempt, token); err != nil {
+			return StateUnavailable, err
+		}
 	}
-	return StateReady, nil
+	return settle(StateReady, nil, credentialOutcome{credential: &credential, status: store.ConnectionActive, reason: "oauth credential renewed"})
 }
 
 func (m *Manager) RenewExpired(ctx context.Context) error {
