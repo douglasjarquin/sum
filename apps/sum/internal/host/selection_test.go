@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2792,6 +2793,54 @@ func TestLiveGetKeepsTheHoldWhenTheConflictCannotBeRecorded(t *testing.T) {
 	}
 }
 
+// readStartDeadline is a caller deadline whose budget starts when the recovery
+// read begins. Setup before that read, such as inspecting the task, cannot spend
+// the budget under load, so the blocked read is the only timed operation.
+type readStartDeadline struct {
+	context.Context
+	deadline time.Time
+	budget   time.Duration
+	start    sync.Once
+	done     chan struct{}
+}
+
+func newReadStartDeadline(budget time.Duration) *readStartDeadline {
+	return &readStartDeadline{Context: context.Background(), deadline: time.Now().Add(budget), budget: budget, done: make(chan struct{})}
+}
+
+func (c *readStartDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *readStartDeadline) Done() <-chan struct{}       { return c.done }
+func (c *readStartDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+func (c *readStartDeadline) begin() {
+	c.start.Do(func() { time.AfterFunc(c.budget, func() { close(c.done) }) })
+}
+
+// deadlineReadLauncher starts the caller's clock at the first recovery read.
+// A read detached from the caller's deadline would block for its own longer
+// bound, so it returns at once and the deadline assertion fails without waiting.
+type deadlineReadLauncher struct {
+	*scriptedLauncher
+	caller *readStartDeadline
+}
+
+func (l *deadlineReadLauncher) Readback(ctx context.Context, address string) (terminalReadback, error) {
+	if l.caller != nil {
+		if deadline, _ := ctx.Deadline(); !deadline.Equal(l.caller.deadline) {
+			l.blockReadback = false
+		}
+		l.caller.begin()
+		l.caller = nil
+	}
+	return l.scriptedLauncher.Readback(ctx, address)
+}
+
 func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
 	t.Parallel()
 	h, dir, call, _ := serveSelection(t)
@@ -2805,14 +2854,14 @@ func TestRecoveryReadHonorsSharedDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	launcher := &scriptedLauncher{t: t, dir: dir, listOK: true, found: []store.ListedTerminal{{Address: "t7", Terminal: true}}, blockReadback: true}
-	h.SetLauncher(launcher)
-	// The blocked readback waits out this deadline, so it only needs room for
-	// the recovery work before that read; 30ms was too tight under load.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = h.reconcileWorker(ctx, protocol.Request{Space: "work", TaskID: task}, 1)
-	if ctx.Err() != context.DeadlineExceeded || len(launcher.readbackCalls) != 1 {
-		t.Fatalf("read ignored deadline: err=%v calls=%v", ctx.Err(), launcher.readbackCalls)
+	caller := newReadStartDeadline(30 * time.Millisecond)
+	h.SetLauncher(&deadlineReadLauncher{scriptedLauncher: launcher, caller: caller})
+	_, _ = h.reconcileWorker(caller, protocol.Request{Space: "work", TaskID: task}, 1)
+	if len(launcher.readbackCalls) != 1 || !launcher.readbackDeadline.Equal(caller.deadline) {
+		t.Fatalf("recovery read lost the caller deadline: caller=%v read=%v calls=%v", caller.deadline, launcher.readbackDeadline, launcher.readbackCalls)
+	}
+	if caller.Err() != context.DeadlineExceeded {
+		t.Fatalf("read ignored deadline: err=%v calls=%v", caller.Err(), launcher.readbackCalls)
 	}
 	seen, err := h.store.InspectTask(context.Background(), "work", task, 1)
 	if err != nil || seen.Writer == nil || !seen.Writer.Claimed {
