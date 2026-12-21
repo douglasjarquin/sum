@@ -49,6 +49,13 @@ type routineProviderServer struct {
 	strict      *mcptest.StrictProvider
 	mu          sync.Mutex
 	googleReads int
+	writeWaits  []routineWriteWait
+}
+
+// routineWriteWait is closed once the provider accepts a write carrying marker.
+type routineWriteWait struct {
+	marker string
+	seen   chan struct{}
 }
 
 func newRoutineProviderServer(t *testing.T) *routineProviderServer {
@@ -70,9 +77,51 @@ func newRoutineProviderServer(t *testing.T) *routineProviderServer {
 	provider.strict.GatedContent = "needs-approval"
 	provider.notion = mcptest.NewNotion()
 	provider.notion.RequireSession = true
-	provider.notion.Hook = provider.strict.Hook
+	provider.notion.Hook = provider.notionHook
 	t.Cleanup(provider.notion.Close)
 	return provider
+}
+
+// notionHook serves the strict provider and then releases every wait whose
+// marker an accepted write now carries. It runs inside the provider request,
+// so the caller that made the write is still waiting for this reply.
+func (p *routineProviderServer) notionHook(tool string, arguments map[string]any) mcptest.ToolOutcome {
+	outcome := p.strict.Hook(tool, arguments)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pending := p.writeWaits[:0]
+	for _, wait := range p.writeWaits {
+		if p.acceptedWriteLocked(wait.marker) {
+			close(wait.seen)
+			continue
+		}
+		pending = append(pending, wait)
+	}
+	p.writeWaits = pending
+	return outcome
+}
+
+// acceptedWrite returns a channel that closes once the provider has accepted
+// a write whose content carries marker, including one it accepted earlier.
+func (p *routineProviderServer) acceptedWrite(marker string) <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seen := make(chan struct{})
+	if p.acceptedWriteLocked(marker) {
+		close(seen)
+		return seen
+	}
+	p.writeWaits = append(p.writeWaits, routineWriteWait{marker: marker, seen: seen})
+	return seen
+}
+
+func (p *routineProviderServer) acceptedWriteLocked(marker string) bool {
+	for _, content := range p.strict.WriteContents() {
+		if strings.Contains(content, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *routineProviderServer) googleURL() string { return p.google.URL }
@@ -269,20 +318,6 @@ func hostQuestionSteps(notionConnection store.Connection) []store.RoutineStepSpe
 	}
 }
 
-func waitForRoutineHostCondition(t *testing.T, timeout time.Duration, condition func() bool, message string) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if condition() {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if !condition() {
-		t.Fatal(message)
-	}
-}
-
 func TestProviderQuestionContinuationAcrossHostRestart(t *testing.T) {
 	t.Parallel()
 	dir := hostDir(t)
@@ -345,14 +380,20 @@ func TestProviderQuestionContinuationAcrossHostRestart(t *testing.T) {
 	if !questionProjected {
 		t.Fatalf("reattach snapshot missing the pending provider question: %+v", snapshot.Snapshot.ProviderQuestions)
 	}
+	settledAt := time.Now()
 	settled, err := protocol.Call(context.Background(), socket, protocol.Request{Command: "settle-provider-question", RequestID: "settle-restart-question", QuestionID: question.QuestionID, ProviderRequestID: question.ProviderRequestID, ProviderRequestVersion: question.ProviderRequestVersion, QuestionOperation: "allow", Choice: "allow", SettledBy: "owner"})
 	if err != nil || settled.ProviderQuestion == nil || settled.ProviderQuestion.State != "allowed" {
 		t.Fatalf("settle after restart: %+v %v", settled, err)
 	}
-	waitForRoutineHostCondition(t, 2*time.Second, func() bool {
-		current, inspectErr := h2.store.InspectRoutineRun(context.Background(), occurrence.RunID)
-		return inspectErr == nil && current.Run.State == store.RoutineRunCompleted && current.Steps[0].State == store.RoutineStepCompleted && current.Steps[1].State == store.RoutineStepCompleted
-	}, "settling the provider question did not automatically resume the restarted routine run")
+	// Only the resumed run's worker can make the approval-gated write, and it
+	// is still running when the provider accepts it, so the routine service's
+	// Wait returns only after that worker has recorded the run's outcome.
+	// The host promises the resume but not how soon, so nothing bounds this
+	// wait: a run that never resumes holds the test until go test's deadline,
+	// which names this test as the one still running.
+	<-provider.acceptedWrite("needs-approval")
+	h2.routineService.Wait()
+	t.Logf("the restarted run resumed and finished %s after the settlement request", time.Since(settledAt))
 	detail, err = h2.store.InspectRoutineRun(context.Background(), occurrence.RunID)
 	if err != nil || detail.Run.State != store.RoutineRunCompleted || detail.Steps[0].State != store.RoutineStepCompleted || detail.Steps[1].State != store.RoutineStepCompleted {
 		t.Fatalf("resumed run after restart: %+v %+v %v", detail.Run, detail.Steps, err)
