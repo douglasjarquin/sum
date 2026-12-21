@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json/jsontext"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -233,6 +234,60 @@ func TestConnectionSecretBearingCommandsAreNotOutboxEligible(t *testing.T) {
 	for _, command := range []string{"start-connection-auth", "complete-connection-auth", "refresh-connection-auth"} {
 		if validPendingCommand(command) {
 			t.Fatalf("secret-bearing command %s must never persist to the outbox", command)
+		}
+	}
+}
+
+// A returned identity awaiting confirmation stays on screen, wrapped, with
+// the actual connection, attempt, workspace name, both identifiers, and the
+// exact settle commands, on any surface, until it is settled.
+func TestIdentityConfirmationRendersWhole(t *testing.T) {
+	const (
+		connectionID = "cn_01a29816-edbd-727e-878e-632b1793a73d"
+		attemptID    = "oa_01a29816-ee0c-7d2a-9a51-4f0d2c6e8b17"
+		member       = "4f1c2b9a-8e4d-4f30-92ab-45cd6e7f8a90"
+		workspace    = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+	)
+	binding := &store.IdentityBinding{ConnectionIdentity: store.ConnectionIdentity{AccountID: member, WorkspaceID: workspace, WorkspaceName: "Operations"}, State: store.IdentityBindingPending}
+	for _, width := range []int{80, 160} {
+		for _, surface := range []string{"Connections", "Tasks"} {
+			m := model{width: width, height: 24, surface: surface}
+			next, _ := m.Update(response{command: "complete-connection-auth", connectionID: connectionID, attemptID: attemptID, mutation: true, value: protocol.Response{OAuthIdentityBinding: binding, CredentialState: "unavailable"}})
+			m = next.(model)
+			rendered := m.View().Content
+			lines := strings.Split(rendered, "\n")
+			for _, whole := range []string{connectionID, attemptID, member, workspace, "Workspace name: Operations", "five minutes"} {
+				found := false
+				for _, line := range lines {
+					found = found || strings.Contains(line, whole)
+				}
+				if !found {
+					t.Fatalf("width %d %s: no line shows %q whole:\n%s", width, surface, whole, rendered)
+				}
+			}
+			flowed := strings.Join(strings.Fields(rendered), " ")
+			for _, command := range []string{"/connection-oauth-confirm " + connectionID + " " + attemptID + " accept", "/connection-oauth-confirm " + connectionID + " " + attemptID + " decline"} {
+				if !strings.Contains(flowed, command) {
+					t.Fatalf("width %d %s: the command %q is not shown whole:\n%s", width, surface, command, rendered)
+				}
+			}
+			for _, line := range m.renderIdentityConfirmation(width) {
+				if len([]rune(line)) >= width {
+					t.Fatalf("width %d: confirmation line overflows: %q", width, line)
+				}
+			}
+
+			// A refusal for another reason keeps it; settling it removes it.
+			next, _ = m.Update(response{command: "confirm-connection-identity", connectionID: connectionID, attemptID: attemptID, mutation: true, err: errors.New("host unreachable")})
+			m = next.(model)
+			if !strings.Contains(m.View().Content, member) {
+				t.Fatalf("width %d: a failed confirmation request hid the pending identity", width)
+			}
+			next, _ = m.Update(response{command: "confirm-connection-identity", connectionID: connectionID, attemptID: attemptID, mutation: true, value: protocol.Response{OAuthIdentityBinding: &store.IdentityBinding{ConnectionIdentity: binding.ConnectionIdentity, State: store.IdentityBindingBound}}})
+			m = next.(model)
+			if m.pendingIdentity != nil || strings.Contains(m.View().Content, "Confirm the identity") {
+				t.Fatalf("width %d: the settled identity is still awaiting confirmation", width)
+			}
 		}
 	}
 }

@@ -415,3 +415,45 @@ func identityBindingNotice(binding store.IdentityBinding) string {
 		return "Declined " + identity + "; the credential was discarded and the connection still names no member or workspace"
 	}
 }
+
+type pendingIdentity struct {
+	connectionID string
+	attemptID    string
+	identity     store.ConnectionIdentity
+}
+
+// identitySettledElsewhere reports a confirmation the host refused because
+// it no longer holds the identity: it was settled, it expired, or
+// authorization restarted.
+func identitySettledElsewhere(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no returned identity awaits confirmation")
+}
+
+// renderIdentityConfirmation wraps, at the given width, everything the
+// operator needs to settle a returned identity: the connection, the attempt,
+// both identifiers that would be bound, and the exact commands.
+func (m model) renderIdentityConfirmation(width int) []string {
+	pending := m.pendingIdentity
+	if pending == nil {
+		return nil
+	}
+	name := pending.identity.WorkspaceName
+	if name == "" {
+		name = "no workspace name returned"
+	}
+	connection, attempt := safeText(pending.connectionID), safeText(pending.attemptID)
+	lines := []string{"Confirm the identity this sign-in returned"}
+	for _, text := range []string{
+		"Connection " + connection + " · attempt " + attempt,
+		"Member user id: " + safeText(pending.identity.AccountID),
+		"Workspace id: " + safeText(pending.identity.WorkspaceID),
+		"Workspace name: " + safeText(name),
+		"Accepting binds exactly these two ids; a workspace name cannot tell apart workspaces or members that share it.",
+		"Accept: /connection-oauth-confirm " + connection + " " + attempt + " accept",
+		"Decline: /connection-oauth-confirm " + connection + " " + attempt + " decline",
+		"Nothing is stored until you accept. The host holds this sign-in in memory for five minutes; after that or a host restart, run /connection-oauth-start again. For certainty, decline and set checked ids with /connection-replace.",
+	} {
+		lines = appendWrapped(lines, text, width)
+	}
+	return lines
+}
