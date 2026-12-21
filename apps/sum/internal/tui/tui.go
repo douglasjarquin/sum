@@ -241,7 +241,7 @@ func mutationCommand(command string) bool {
 	switch command {
 	case "send", "save-project", "save-skill-source", "edit-skill", "cancel-attempt", "continue-attempt", "edit-memory", "propose-memory", "reject-memory", "accept-memory", "add-result", "save-view", "save-custom-view", "invoke-view-action",
 		"create-task", "queue-task", "start-task", "park-task", "resume-task", "close-task", "add-dependency", "add-hold", "release-hold", "open-decision", "settle-decision", "link-factory", "record-turn", "launch-worker", "reconcile-worker", "observe-worker", "send-worker", "interrupt-worker", "cancel-task", "select-worker", "admit-worker",
-		"register-connection", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "start-connection-auth", "complete-connection-auth", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "settle-provider-question", "reconcile-provider-question",
+		"register-connection", "pause-connection", "resume-connection", "replace-connection-account", "reconnect-connection", "remove-connection", "grant-connection", "revoke-connection-grant", "start-connection-auth", "complete-connection-auth", "confirm-connection-identity", "refresh-connection-auth", "invoke-action", "reconcile-action", "issue-capability", "settle-provider-question", "reconcile-provider-question",
 		"routine-create", "routine-revise", "routine-enable", "routine-run", "routine-run-cancel", "routine-pause", "routine-resume", "routine-pause-all", "routine-delete":
 		return true
 	default:
@@ -549,6 +549,9 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.pendingAuthorization.url = ""
 		m.pendingAuthorization.attemptID = ""
 		m.pendingAuthorization.expiresAt = 0
+	}
+	if (msg.command == "complete-connection-auth" || msg.command == "confirm-connection-identity") && msg.err == nil && msg.value.OAuthIdentityBinding != nil {
+		m.notice = identityBindingNotice(*msg.value.OAuthIdentityBinding)
 	}
 	if msg.mutation || msg.decision || msg.send {
 		return m, m.snapshot()

@@ -158,6 +158,29 @@ func TestConnectionOnboardingCommandsParse(t *testing.T) {
 	if !ok || complete.Command != "complete-connection-auth" || complete.OAuthCode != "private-code" || complete.OAuthState != "state-1" || complete.OAuthIssuer != "https://issuer.example" {
 		t.Fatalf("oauth-complete parse: %+v %v", complete, ok)
 	}
+	if complete.OAuthIdentityConfirmation != "" {
+		t.Fatalf("a bound connection's completion asked for identity confirmation: %+v", complete)
+	}
+	unbound := append(append([]store.Connection{}, projected...), store.Connection{ConnectionID: "cn_3", AccountEpoch: "ae_3", Provider: "notion", AccountLabel: "New", ServerURL: "https://mcp.notion.com/mcp", SupportedActions: []string{"notion.append_brief"}, EventCapabilities: []string{}})
+	unboundComplete, ok := connectionRequest("/connection-oauth-complete cn_3 oa_3 https://localhost:8765/callback?code=c&state=s&iss=https%3A%2F%2Fissuer.example", "req-complete-unbound", unbound)
+	if !ok || unboundComplete.OAuthIdentityConfirmation != "prompt" {
+		t.Fatalf("unbound hosted completion must hold the identity for confirmation: %+v %v", unboundComplete, ok)
+	}
+	for _, decision := range []string{"accept", "decline"} {
+		confirm, ok := connectionRequest("/connection-oauth-confirm cn_3 oa_3 "+decision, "req-confirm", unbound)
+		if !ok || confirm.Command != "confirm-connection-identity" || confirm.ConnectionID != "cn_3" || confirm.OAuthAttemptID != "oa_3" || confirm.OAuthIdentityConfirmation != decision {
+			t.Fatalf("oauth-confirm %s parse: %+v %v", decision, confirm, ok)
+		}
+	}
+	for _, bad := range []string{"/connection-oauth-confirm cn_3 oa_3", "/connection-oauth-confirm cn_3 oa_3 yes", "/connection-oauth-confirm cn_3 oa_3 accept extra"} {
+		if _, ok = connectionRequest(bad, "req-confirm-bad", unbound); ok {
+			t.Fatalf("%q parsed", bad)
+		}
+	}
+	notice := identityBindingNotice(store.IdentityBinding{ConnectionIdentity: store.ConnectionIdentity{AccountID: "member-1", WorkspaceID: "ws-9", WorkspaceName: "Ops\x1b[2J"}, State: store.IdentityBindingPending})
+	if !strings.Contains(notice, "member-1") || !strings.Contains(notice, "ws-9") || !strings.Contains(notice, "/connection-oauth-confirm") || strings.Contains(notice, "\x1b") {
+		t.Fatalf("pending identity notice: %q", notice)
+	}
 	if _, ok = connectionRequest("/connection-oauth-complete cn_1 oa_1 https://localhost/callback?state=only-state", "req-complete-bad", projected); ok {
 		t.Fatal("oauth-complete without exactly one code parsed")
 	}

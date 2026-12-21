@@ -71,6 +71,7 @@ type hostedFixture struct {
 // runs the full schema migration, so a table test opens one and gives each
 // case its own connection, fake, and manager.
 type hostedState struct {
+	root    string
 	store   *store.Store
 	custody *FileCustody
 	clock   *mutableClock
@@ -89,7 +90,7 @@ func newHostedState(t *testing.T) hostedState {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return hostedState{store: st, custody: custody, clock: clock}
+	return hostedState{root: root, store: st, custody: custody, clock: clock}
 }
 
 func newHostedFixture(t *testing.T, configure func(*mcpauthtest.Fake), spec func(*store.ConnectionSpec)) hostedFixture {
@@ -144,7 +145,8 @@ func (f hostedFixture) authorize(t *testing.T, started StartResult) url.Values {
 
 func (f hostedFixture) complete(t *testing.T, started StartResult, query url.Values) error {
 	t.Helper()
-	return f.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: f.connection.ConnectionID, AttemptID: started.AttemptID, State: query.Get("state"), Code: query.Get("code"), Issuer: query.Get("iss")})
+	_, err := f.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: f.connection.ConnectionID, AttemptID: started.AttemptID, State: query.Get("state"), Code: query.Get("code"), Issuer: query.Get("iss")})
+	return err
 }
 
 func (f hostedFixture) connect(t *testing.T) {
@@ -474,7 +476,7 @@ func TestHostedMCPCallbackChecksTheAuthorizationResponseIssuer(t *testing.T) {
 		started := fixture.start(t, false)
 		query := fixture.authorize(t, started)
 		query.Set("iss", "https://attacker.example.test")
-		if err := fixture.complete(t, started, query); err == nil || !strings.Contains(err.Error(), "different issuer") {
+		if err := fixture.complete(t, started, query); err == nil || !strings.Contains(err.Error(), "different issuer") || !strings.Contains(err.Error(), "attempt is now used up") || !strings.Contains(err.Error(), "run oauth start again") {
 			t.Fatalf("mismatched iss: %v", err)
 		}
 		if len(fixture.fakeRequests("/token")) != 0 {
@@ -496,7 +498,7 @@ func TestHostedMCPCallbackChecksTheAuthorizationResponseIssuer(t *testing.T) {
 		omitted := ""
 		fixture := newHostedFixtureIn(t, state, func(f *mcpauthtest.Fake) { f.IssuerParameter = &omitted }, nil)
 		started := fixture.start(t, false)
-		if err := fixture.complete(t, started, fixture.authorize(t, started)); err == nil || !strings.Contains(err.Error(), "omitted the issuer") {
+		if err := fixture.complete(t, started, fixture.authorize(t, started)); err == nil || !strings.Contains(err.Error(), "omitted the issuer") || !strings.Contains(err.Error(), "attempt is now used up") || !strings.Contains(err.Error(), "--redirect-url-stdin") {
 			t.Fatalf("missing iss: %v", err)
 		}
 		if len(fixture.fakeRequests("/token")) != 0 {
@@ -544,13 +546,14 @@ func TestHostedMCPIdentityComesFromTheTokenResponse(t *testing.T) {
 			}
 		})
 	}
-	t.Run("connection without a workspace", func(t *testing.T) {
-		fixture := newHostedFixtureIn(t, state, nil, func(spec *store.ConnectionSpec) { spec.WorkspaceID = ""; spec.WorkspaceLabel = "" })
-		if _, err := fixture.manager.StartAuth(t.Context(), fixture.startInput(false)); err == nil || !strings.Contains(err.Error(), "must name its workspace") {
-			t.Fatalf("start without a workspace: %v", err)
-		}
-		if len(fixture.wire.all()) != 0 {
-			t.Fatal("a connection without a workspace reached the network")
+	t.Run("connection naming only one of member and workspace", func(t *testing.T) {
+		for _, spec := range []store.ConnectionSpec{
+			{Provider: "notion", AccountID: "user-1", AccountLabel: "Operations", ServerURL: "https://mcp.example.test/mcp", SupportedActions: []string{"notion.read_page"}, EventCapabilities: []string{}},
+			{Provider: "notion", AccountLabel: "Operations", WorkspaceID: "ws-1", ServerURL: "https://mcp.example.test/mcp", SupportedActions: []string{"notion.read_page"}, EventCapabilities: []string{}},
+		} {
+			if _, err := state.store.RegisterConnection(t.Context(), spec, 1000); err == nil || !strings.Contains(err.Error(), "both its account id and workspace id, or neither") {
+				t.Fatalf("hosted connection with account %q workspace %q: %v", spec.AccountID, spec.WorkspaceID, err)
+			}
 		}
 	})
 }

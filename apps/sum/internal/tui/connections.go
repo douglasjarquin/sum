@@ -85,7 +85,7 @@ func upsertProviderQuestion(questions []store.ProviderQuestion, question store.P
 }
 
 func connectionUsage() string {
-	return "/connections · /connection-add JSON · /connection-oauth-start CONNECTION JSON · /connection-oauth-complete CONNECTION ATTEMPT REDIRECT_URL · /connection-oauth-refresh CONNECTION · /connection-reconnect CONNECTION · /connection-replace CONNECTION JSON · /connection-remove CONNECTION · /connection-grant CONNECTION JSON · /connection-grants CONNECTION · /connection-grant-revoke GRANT · /connection-pause CONNECTION · /connection-resume CONNECTION · /questions [CONNECTION] · /question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE · /question-reconcile QUESTION · /action-reconcile ACTION_CALL"
+	return "/connections · /connection-add JSON · /connection-oauth-start CONNECTION JSON · /connection-oauth-complete CONNECTION ATTEMPT REDIRECT_URL · /connection-oauth-confirm CONNECTION ATTEMPT accept|decline · /connection-oauth-refresh CONNECTION · /connection-reconnect CONNECTION · /connection-replace CONNECTION JSON · /connection-remove CONNECTION · /connection-grant CONNECTION JSON · /connection-grants CONNECTION · /connection-grant-revoke GRANT · /connection-pause CONNECTION · /connection-resume CONNECTION · /questions [CONNECTION] · /question-answer QUESTION PROVIDER_REQUEST VERSION allow|decline CHOICE · /question-reconcile QUESTION · /action-reconcile ACTION_CALL"
 }
 
 func connectionSpecFor(connections []store.Connection, connectionID string) (store.ConnectionSpec, bool) {
@@ -213,6 +213,21 @@ func connectionRequest(text, requestID string, connections ...[]store.Connection
 		req.OAuthCode = code
 		req.OAuthState = state
 		req.OAuthIssuer = issuer
+		// The TUI is interactive: an unbound hosted MCP connection's returned
+		// identity is shown and settled with /connection-oauth-confirm.
+		for _, connection := range projected {
+			if connection.ConnectionID == parts[1] && store.ConnectionUnbound(connection) {
+				req.OAuthIdentityConfirmation = "prompt"
+			}
+		}
+	case "/connection-oauth-confirm":
+		if len(parts) != 4 || (parts[3] != "accept" && parts[3] != "decline") {
+			return req, false
+		}
+		req.Command = "confirm-connection-identity"
+		req.ConnectionID = parts[1]
+		req.OAuthAttemptID = parts[2]
+		req.OAuthIdentityConfirmation = parts[3]
 	case "/connection-oauth-refresh":
 		if len(parts) != 2 {
 			return req, false
@@ -380,4 +395,23 @@ func connectionJSONCommand(command, text string, projected []store.Connection, r
 		return true, req, true
 	}
 	return false, req, false
+}
+
+// identityBindingNotice tells the operator which member and workspace a hosted
+// MCP sign-in returned for a connection that did not name them, and how to
+// settle it. The values come from the provider, so they are shown as safe text.
+func identityBindingNotice(binding store.IdentityBinding) string {
+	name := binding.WorkspaceName
+	if name == "" {
+		name = "no workspace name returned"
+	}
+	identity := "workspace " + safeText(name) + " (" + safeText(binding.WorkspaceID) + "), member " + safeText(binding.AccountID)
+	switch binding.State {
+	case store.IdentityBindingPending:
+		return "Sign-in returned " + identity + ". Nothing is stored yet: /connection-oauth-confirm CONNECTION ATTEMPT accept|decline"
+	case store.IdentityBindingBound:
+		return "Connection bound to " + identity
+	default:
+		return "Declined " + identity + "; the credential was discarded and the connection still names no member or workspace"
+	}
 }

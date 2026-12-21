@@ -227,7 +227,7 @@ func TestOAuthOperatorConfiguredInstalledAppFlows(t *testing.T) {
 		t.Run(provider, func(t *testing.T) {
 			fixture := newOAuthFixtureProvider(t, provider)
 			started, state := start(t, fixture, "loopback", "")
-			if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+			if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 				t.Fatal(err)
 			}
 			if got := fixture.manager.CredentialState(t.Context(), fixture.connection.ConnectionID); got != StateReady {
@@ -271,14 +271,14 @@ func TestOAuthRejectsWrongStateReplayExpiryAndAttempt(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
 	calls := fixture.tokenCalls.Load()
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: "wrong-state", Code: "authorization-code-secret"}); !errors.Is(err, store.ErrOAuthCallbackRejected) {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: "wrong-state", Code: "authorization-code-secret"}); !errors.Is(err, store.ErrOAuthCallbackRejected) {
 		t.Fatalf("wrong state: %v", err)
 	}
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: "wrong-attempt", State: state, Code: "authorization-code-secret"}); !errors.Is(err, store.ErrOAuthCallbackRejected) {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: "wrong-attempt", State: state, Code: "authorization-code-secret"}); !errors.Is(err, store.ErrOAuthCallbackRejected) {
 		t.Fatalf("wrong attempt: %v", err)
 	}
 	fixture.clock.Add(6 * time.Minute)
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); !errors.Is(err, store.ErrOAuthCallbackRejected) {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); !errors.Is(err, store.ErrOAuthCallbackRejected) {
 		t.Fatalf("expired attempt: %v", err)
 	}
 	if fixture.tokenCalls.Load() != calls {
@@ -287,10 +287,10 @@ func TestOAuthRejectsWrongStateReplayExpiryAndAttempt(t *testing.T) {
 
 	fixture = newOAuthFixture(t, "loopback")
 	started, state = start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); !errors.Is(err, store.ErrOAuthCallbackRejected) {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); !errors.Is(err, store.ErrOAuthCallbackRejected) {
 		t.Fatalf("replay: %v", err)
 	}
 	if fixture.tokenCalls.Load() != 1 {
@@ -307,15 +307,15 @@ func relaySignature(secret, attemptID, state, connectionID string, relayTime int
 func TestOAuthRelayCallbackRequiresSignedBoundedHandoff(t *testing.T) {
 	fixture := newOAuthFixture(t, "relay")
 	started, state := start(t, fixture, "relay", "relay-secret")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err == nil || !strings.Contains(err.Error(), "relay authentication") {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err == nil || !strings.Contains(err.Error(), "relay authentication") {
 		t.Fatalf("unsigned relay callback: %v", err)
 	}
 	relayTime := fixture.clock.Now().UnixMilli()
 	signature := relaySignature("relay-secret", started.AttemptID, state, fixture.connection.ConnectionID, relayTime)
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "tampered-code", RelayTime: relayTime, RelaySignature: signature}); err == nil || !strings.Contains(err.Error(), "relay authentication") {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "tampered-code", RelayTime: relayTime, RelaySignature: signature}); err == nil || !strings.Contains(err.Error(), "relay authentication") {
 		t.Fatalf("tampered relay code: %v", err)
 	}
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret", RelayTime: relayTime, RelaySignature: signature}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret", RelayTime: relayTime, RelaySignature: signature}); err != nil {
 		t.Fatal(err)
 	}
 	if state := fixture.manager.CredentialState(t.Context(), fixture.connection.ConnectionID); state != StateReady {
@@ -337,7 +337,7 @@ func TestOAuthCompletionDoesNotActivateReplacedConnectionIdentity(t *testing.T) 
 	if _, err := fixture.store.ReplaceConnectionAccount(context.Background(), fixture.connection.ConnectionID, earlySpec, 1500); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err == nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err == nil {
 		t.Fatalf("pre-replaced completion: %v", err)
 	}
 	if fixture.tokenCalls.Load() != 0 {
@@ -352,7 +352,7 @@ func TestOAuthCompletionDoesNotActivateReplacedConnectionIdentity(t *testing.T) 
 			t.Errorf("replace connection during token exchange: %v", err)
 		}
 	})
-	err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	_, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
 	if err == nil || !strings.Contains(err.Error(), "identity changed") {
 		t.Fatalf("replacement completion: %v", err)
 	}
@@ -374,7 +374,7 @@ func TestOAuthCompletionDoesNotActivateReplacedConnectionIdentity(t *testing.T) 
 			t.Errorf("remove connection during token exchange: %v", err)
 		}
 	})
-	err = fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	_, err = fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
 	if err == nil || !strings.Contains(err.Error(), "removed") {
 		t.Fatalf("removed-during-completion callback: %v", err)
 	}
@@ -389,7 +389,7 @@ func TestOAuthCompletionAfterConnectionRemovalReachesNoTokenEndpoint(t *testing.
 	if _, err := fixture.store.RemoveConnection(context.Background(), fixture.connection.ConnectionID, 1500); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err == nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err == nil {
 		t.Fatal("removed connection OAuth callback unexpectedly completed")
 	}
 	if fixture.tokenCalls.Load() != 0 {
@@ -403,7 +403,7 @@ func TestOAuthCompletionAfterConnectionRemovalReachesNoTokenEndpoint(t *testing.
 func TestOAuthCustodyStatesAndInvalidGrant(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
@@ -452,7 +452,7 @@ func TestOAuthCustodyStatesAndInvalidGrant(t *testing.T) {
 func TestOAuthRefreshDoesNotActivateReplacedConnectionIdentity(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
@@ -481,7 +481,7 @@ func TestOAuthRefreshDoesNotActivateReplacedConnectionIdentity(t *testing.T) {
 func TestOAuthRefreshDoesNotWriteAfterConnectionRemoval(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
@@ -506,7 +506,7 @@ func TestOAuthRefreshDoesNotWriteAfterConnectionRemoval(t *testing.T) {
 func TestPauseDuringCompleteAuthPreservesExistingEpochCredential(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
@@ -519,7 +519,7 @@ func TestPauseDuringCompleteAuthPreservesExistingEpochCredential(t *testing.T) {
 			t.Errorf("pause connection during completion: %v", err)
 		}
 	})
-	err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	_, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
 	if err == nil || !strings.Contains(err.Error(), "paused") {
 		t.Fatalf("paused completion error: %v", err)
 	}
@@ -542,7 +542,7 @@ func TestPauseDuringCompleteAuthPreservesExistingEpochCredential(t *testing.T) {
 func TestPauseDuringRefreshPreservesLiveEpochCredential(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
@@ -584,7 +584,7 @@ func TestPauseDuringRefreshPreservesLiveEpochCredential(t *testing.T) {
 func TestOAuthTransientActivationFailureRestoresPriorCredential(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
@@ -628,7 +628,7 @@ func TestOAuthCompletionRejectsNestedIdentityDecoy(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	fixture.identity.Store(`{"sub":"different-account","profile":{"id":"acct","email":"acct","user_id":"acct","login":"acct"}}`)
 	started, state := start(t, fixture, "loopback", "")
-	err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	_, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
 	if err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("nested identity decoy completed: %v", err)
 	}
@@ -660,7 +660,7 @@ func TestAccountIdentityValuesUseProviderCanonicalFields(t *testing.T) {
 func TestOAuthArtifactsDoNotLeakCodesOrTokens(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	_, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +759,7 @@ func TestFileCustodyEnforcesOwnerOnlyPermissions(t *testing.T) {
 func TestOAuthRenewalSkipsRemovedConnection(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
@@ -797,7 +797,7 @@ func TestOAuthCompletionRejectsMismatchedBrowserAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.identity.Store(`{"sub":"different-account","id":"different-account","workspace_id":"ws-1"}`)
-	err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
+	_, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
 	if err == nil || !strings.Contains(err.Error(), "browser account does not match") {
 		t.Fatalf("mismatched browser account completion: %v", err)
 	}
@@ -813,7 +813,7 @@ func TestOAuthCompletionRejectsMismatchedBrowserAccount(t *testing.T) {
 func TestOAuthRefreshVerifiesIdentityBeforeWritingCredential(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	key := CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)
@@ -908,7 +908,7 @@ func TestOAuthRestartSupersedesPriorAttemptAndKeepsImmutableSnapshot(t *testing.
 	if got := fixture.custody.State(t.Context(), verifierKey(first.AttemptID)); got != StateUnavailable {
 		t.Fatalf("superseded verifier remains in custody: %s", got)
 	}
-	if err = fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: first.AttemptID, State: firstState, Code: "authorization-code-secret"}); err == nil || !strings.Contains(err.Error(), "relay authentication failed") {
+	if _, err = fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: first.AttemptID, State: firstState, Code: "authorization-code-secret"}); err == nil || !strings.Contains(err.Error(), "relay authentication failed") {
 		t.Fatalf("superseded relay callback was validated with replacement loopback semantics: %v", err)
 	}
 	if fixture.tokenCalls.Load() != 0 {
@@ -1022,7 +1022,7 @@ func TestOAuthCompletionActivatesExactReauthenticationEpoch(t *testing.T) {
 	if _, err := fixture.store.SetConnectionStatus(t.Context(), fixture.connection.ConnectionID, store.ConnectionReauthRequired, "test reauthentication", 1500); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
+	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	connection, err := fixture.store.InspectConnection(t.Context(), fixture.connection.ConnectionID)
