@@ -942,9 +942,12 @@ type credentialOutcome struct {
 // outcome is dropped, success and failure alike. A paused, locked, or
 // unavailable connection keeps its status; a rotated refresh token is still
 // stored for it, because the previous one is already spent.
+//
+// Once begun, a settlement finishes even if the caller gives up meanwhile:
+// after a token request a rotated refresh token is spent, and a half-applied
+// outcome would leave custody and status disagreeing. Refresh never begins
+// one for an outcome its own cancellation produced.
 func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig, read *Credential, outcome credentialOutcome) error {
-	// The request already happened: its outcome is recorded even if the
-	// caller gave up meanwhile, because a rotated refresh token is spent.
 	ctx = context.WithoutCancel(ctx)
 	connectionID, accountEpoch := under.ConnectionID, under.AccountEpoch
 	credentialKey := CredentialKey(connectionID, accountEpoch)
@@ -1353,6 +1356,11 @@ func (m *Manager) CredentialState(ctx context.Context, connectionID string) stri
 // state change it makes, after a request or instead of one, goes through
 // settleCredential, so a refresh never overrides a pause, a lock, or an
 // authorization that completed while it ran.
+//
+// A refresh whose own context ends before it sends the token request records
+// nothing: a request timeout, a renewal timeout, a client disconnect, or host
+// shutdown is not a custody failure, and the connection keeps the state it
+// had. Only the outcome of a request actually sent is recorded regardless.
 func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1371,7 +1379,16 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 		return StateUnavailable, errors.New("connection cannot refresh OAuth credentials in its current state")
 	}
 	var read *Credential
+	requested := false
+	stopped := func() (string, error) {
+		return m.CredentialState(context.WithoutCancel(ctx), connectionID), fmt.Errorf("oauth refresh stopped before it sent a token request, and recorded nothing: %w", context.Cause(ctx))
+	}
 	settle := func(state string, cause error, outcome credentialOutcome) (string, error) {
+		if !requested && ctx.Err() != nil {
+			// The outcome may come from the cancellation itself, such as
+			// custody refusing a cancelled read, so it is not recorded.
+			return stopped()
+		}
 		settleErr := m.settleCredential(ctx, config, read, outcome)
 		switch {
 		case settleErr == nil:
@@ -1439,6 +1456,10 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 		}
 		values.Set("client_secret", secret.Credential.AccessToken)
 	}
+	if ctx.Err() != nil {
+		return stopped()
+	}
+	requested = true
 	token, errorCode, err := m.tokenRequest(ctx, config.TokenEndpoint, values)
 	if err != nil {
 		if errorCode == "invalid_grant" {
