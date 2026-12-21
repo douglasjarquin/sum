@@ -30,6 +30,21 @@ func TestMissingHelperIsAbsentAndCargoIsRefused(t *testing.T) {
 }
 
 func TestQualifiedAdapterKeepsAPreMutationRefusal(t *testing.T) {
+	python := qualifiedPython(t)
+	t.Run("qualified interpreter", func(t *testing.T) { assertAdapterKeepsAPreMutationRefusal(t, python) })
+	// A recorded interpreter may live under a directory with a space, such as a virtual environment in "Application Support".
+	spaced := filepath.Join(t.TempDir(), "with space", "python3")
+	if err := os.MkdirAll(filepath.Dir(spaced), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(python, spaced); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("interpreter path with a space", func(t *testing.T) { assertAdapterKeepsAPreMutationRefusal(t, spaced) })
+}
+
+func assertAdapterKeepsAPreMutationRefusal(t *testing.T, python string) {
+	t.Helper()
 	source := filepath.Clean(filepath.Join("..", "..", "..", "..", "tools", "route", "discover.py"))
 	for _, item := range []struct {
 		stderr string
@@ -40,8 +55,8 @@ func TestQualifiedAdapterKeepsAPreMutationRefusal(t *testing.T) {
 		{stderr: "sum-route: reservation-not-releasable\n", exit: "1", keep: false},
 		{stderr: "sum-route: reservation-not-releasable: connection reset\n", exit: "2", keep: false},
 	} {
-		checkout := qualifiedRouteCheckout(t, source, item.stderr, item.exit)
-		cmd := exec.Command("python3", filepath.Join(checkout, "tools", "route", "discover.py"), "--target", checkout, "--sum-checkout", checkout, "--sum-skill", filepath.Join(checkout, "skills", "sum-work", "SKILL.md"), "--timeout-ms", "5000", "--invoke", "release")
+		checkout := qualifiedRouteCheckout(t, source, python, item.stderr, item.exit)
+		cmd := exec.Command(python, filepath.Join(checkout, "tools", "route", "discover.py"), "--target", checkout, "--sum-checkout", checkout, "--sum-skill", filepath.Join(checkout, "skills", "sum-work", "SKILL.md"), "--timeout-ms", "5000", "--invoke", "release")
 		out, _ := cmd.Output()
 		var native Envelope
 		if err := json.Unmarshal(out, &native); err != nil {
@@ -51,7 +66,7 @@ func TestQualifiedAdapterKeepsAPreMutationRefusal(t *testing.T) {
 		if nativeUncertain == item.keep {
 			t.Fatalf("native refusal uncertainty disagreed: %+v", native)
 		}
-		got, err := (DiscoverInvoker{Root: checkout}).Invoke(context.Background(), checkout, checkout, 5*time.Second, []string{"release"})
+		got, err := (DiscoverInvoker{Root: checkout, Python: python}).Invoke(context.Background(), checkout, checkout, 5*time.Second, []string{"release"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,7 +112,27 @@ func TestAdapterDoesNotInventHelperExitStatus(t *testing.T) {
 	}
 }
 
-func qualifiedRouteCheckout(t *testing.T, source, stderr, exit string) string {
+// qualifiedPython is the explicit interpreter for tests that run the real resolver.
+// It follows the production contract and fails with the fix instead of letting an older ambient python3 fail opaquely.
+func qualifiedPython(t *testing.T) string {
+	t.Helper()
+	python, err := ResolvePython()
+	if err == nil {
+		var found Interpreter
+		if found, err = QualifyPython(context.Background(), python); err == nil {
+			return found.Path
+		}
+	}
+	t.Fatalf("real-resolver tests need Python 3.11 or newer: %v; set %s to an absolute Python 3.11+ interpreter, for example $(mise which python3)", err, PythonEnv)
+	return ""
+}
+
+// shellQuote passes value to /bin/sh as exactly one argument.
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func qualifiedRouteCheckout(t *testing.T, source, python, stderr, exit string) string {
 	t.Helper()
 	checkout := t.TempDir()
 	route := filepath.Join(checkout, "tools", "route")
@@ -137,8 +172,8 @@ func qualifiedRouteCheckout(t *testing.T, source, stderr, exit string) string {
 	if err = os.WriteFile(filepath.Join(route, "exit.txt"), []byte(exit), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stub := `#!/usr/bin/env python3
-import json, sys
+	// The stub runs as a separate script behind a shell launcher, because a shebang line cannot carry an interpreter path with a space.
+	stub := `import json, sys
 from pathlib import Path
 checkout = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(checkout / "tools" / "route"))
@@ -162,7 +197,12 @@ sys.stderr.write((checkout / "tools" / "route" / "refusal.txt").read_text())
 raise SystemExit(int((checkout / "tools" / "route" / "exit.txt").read_text()))
 `
 	artifact := filepath.Join(route, "target", "release", "sum-route")
-	if err = os.WriteFile(artifact, []byte(stub), 0o700); err != nil {
+	script := artifact + ".py"
+	if err = os.WriteFile(script, []byte(stub), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launcher := "#!/bin/sh\nexec " + shellQuote(python) + " " + shellQuote(script) + " \"$@\"\n"
+	if err = os.WriteFile(artifact, []byte(launcher), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	git := exec.Command("git", "init", "-q", checkout)

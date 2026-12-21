@@ -10,6 +10,14 @@ import (
 
 const Version = 5
 
+// RouteInterpreter is a host's own account of the interpreter its route resolver runs with.
+type RouteInterpreter struct {
+	// HelperCheckout is false when the host has no SUM_HELPER_CHECKOUT and so runs no route resolver.
+	HelperCheckout bool   `json:"helper_checkout"`
+	Path           string `json:"path,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
 type Skill struct {
 	Source  store.SkillSource `json:"source"`
 	Content string            `json:"content"`
@@ -168,6 +176,10 @@ type Response struct {
 	Attach           string                `json:"attach,omitempty"`
 	AttachSocket     string                `json:"attach_socket,omitempty"`
 	Advice           json.RawMessage       `json:"advice,omitempty"`
+
+	// RouteInterpreter is set on every status reply from a host that reports its route resolver interpreter.
+	// Its absence means the host did not supply that information, not that route selection is off.
+	RouteInterpreter *RouteInterpreter `json:"route_interpreter,omitempty"`
 
 	Connections       []store.Connection       `json:"connections"`
 	Connection        *store.Connection        `json:"connection,omitempty"`

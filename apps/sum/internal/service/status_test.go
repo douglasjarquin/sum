@@ -30,13 +30,13 @@ func TestApprovedSupervisorStatusParsing(t *testing.T) {
 }
 
 func TestApprovedLinuxUnitSupervisionAndLogoutGuidance(t *testing.T) {
-	unit := linuxUnit("/opt/sum/bin/sum", "/var/lib/sum-state", "", "", "", "", "")
+	unit := linuxUnit("/opt/sum/bin/sum", "/var/lib/sum-state", "", "", "", "", "", "")
 	for _, want := range []string{"Restart=on-failure", "RestartSec=2", "UMask=0077", "StandardOutput=journal", "StandardError=journal", "WantedBy=default.target", `Environment="SUM_STATE_DIR=/var/lib/sum-state"`} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("linux unit missing %q:\n%s", want, unit)
 		}
 	}
-	escaped := linuxUnit("/opt/sum 100%/$bin/sum", "/var/lib/sum-state", "", "", "", "", "")
+	escaped := linuxUnit("/opt/sum 100%/$bin/sum", "/var/lib/sum-state", "", "", "", "", "", "")
 	if !strings.Contains(escaped, `ExecStart="/opt/sum 100%%/$$bin/sum" host run`) {
 		t.Fatalf("linux unit did not preserve executable characters safely:\n%s", escaped)
 	}
