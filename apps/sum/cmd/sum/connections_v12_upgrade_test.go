@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -314,18 +313,25 @@ func TestV12OAuthConnectionsUpgradeAndMoveNotionToHostedMCP(t *testing.T) {
 		t.Fatalf("upgraded Google connection: %v", connection)
 	}
 	// The v12 Notion credential came from an operator-configured client, not
-	// from the hosted MCP server's authorization server, so it cannot be
-	// refreshed as a hosted MCP credential. The refresh asks for oauth start
-	// and sends nothing anywhere. The host renews expired credentials when it
-	// starts, so its own renewal may reach the connection first; the
-	// operator's refresh then finds it already waiting for reauthorization.
+	// from the hosted MCP server's authorization server. The host retires it
+	// while it opens, before it serves a request or its renewal loop runs, so
+	// the outcome does not depend on which comes first: the connection asks
+	// for oauth start, the credential is never sent again, and the operator's
+	// refresh is refused without a request.
+	const preDiscoveryReason = "this connection was authorized with an operator-configured OAuth client, not by its hosted MCP server's own authorization server; run oauth start to authorize it again"
+	if connection := inspect(v12NotionConnection); connection["status"] != "reauth_required" || connection["health_reason"] != preDiscoveryReason || connection["credential_state"] != auth.StateReauthRequired {
+		t.Fatalf("v12 Notion connection after the host opened: %v", connection)
+	}
 	before := cli.out.Len()
 	err = run([]string{"connections", "oauth", "refresh", v12NotionConnection})
-	if err == nil || !strings.Contains(err.Error(), "oauth start") && !strings.Contains(err.Error(), "cannot refresh OAuth credentials in its current state") {
-		t.Fatalf("refresh of the v12 Notion credential: %v\n%s", err, cli.out.String()[before:])
+	if err == nil || !strings.Contains(err.Error(), "connection cannot refresh OAuth credentials in its current state") {
+		t.Fatalf("refresh of the retired v12 Notion credential: %v\n%s", err, cli.out.String()[before:])
 	}
 	requireNothingRefused("refreshing the v12 Notion credential")
-	if connection := inspect(v12NotionConnection); connection["status"] != "reauth_required" || !strings.Contains(fmt.Sprint(connection["health_reason"]), "oauth start") {
+	if authorization.Registrations() != 0 || len(authorization.Requests()) != 0 {
+		t.Fatalf("retiring the v12 Notion credential reached the authorization server: %d requests", len(authorization.Requests()))
+	}
+	if connection := inspect(v12NotionConnection); connection["status"] != "reauth_required" || connection["health_reason"] != preDiscoveryReason {
 		t.Fatalf("v12 Notion connection after its refresh: %v", connection)
 	}
 
