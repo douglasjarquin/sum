@@ -60,13 +60,22 @@ Implement the MCP authorization flow as the standard sequence, keyed by "is this
 5. Send `resource` (RFC 8707) on authorize, code exchange, and every refresh; check the callback `iss` (RFC 9207) when the server advertises it.
 6. Take identity from the token response (`user_id`, `workspace_id`) and compare it with the connection; never call an identity endpoint.
    A connection added without them binds at its first completion, only after the operator confirms the returned identity on a terminal or with an explicit flag; before that nothing is stored, and afterwards the match is strict.
-7. Refuse to refresh a hosted connection whose config names no discovered issuer: it was authorized with an operator-configured client before discovery, so it needs a new authorization, not a refresh.
+   Show both ids as what is bound: a workspace name cannot tell apart workspaces or members that share it, so an operator who needs certainty supplies the ids up front.
+   On refresh each id is optional, because the provider documents them only on the code exchange: an id present must match, an absent one is accepted, and a mismatch stores nothing.
+   Whether the live refresh response carries them stays unverified until live qualification.
+7. Retire a hosted connection whose config names no discovered issuer when the host starts, without a request: it was authorized with an operator-configured client before discovery, so it needs a new authorization, not a refresh.
+   Retiring it at its next refresh was not enough, because a credential without an expiry is never refreshed and its access token stays in use.
+8. Record on each credential the client, token endpoint, issuer, and resource it was issued under, and refuse a refresh when they differ from the config.
+   The credential reaches custody before the store transaction that promotes its config, so a crash between the two otherwise pairs a new credential with the old config.
+   A credential an earlier release stored without that record is refreshed under the current config, as that release did, and stamped; a hosted one is asked to authorize again.
 
 Refresh-token rotation needs no concurrent refresh across processes.
 That is enforced by construction: only the host constructs the OAuth manager, the host holds an exclusive `flock` on its runtime state directory, and the manager serializes refreshes in-process.
 A guard test fails if another package constructs the manager.
 A refresh that completes after its connection was paused still stores the rotated refresh token, because the server has already spent the old one; activation waits for resume.
-A refresh whose config a completion replaced while it was in flight discards its result.
+Every state change a refresh makes, failures included, goes through one step under the connection lock that requires the same epoch, config, and credential the refresh read, and never moves a connection out of paused, locked, or unavailable.
+Guarding only the success path let a failed refresh revive a paused connection and overwrite an authorization that completed while it ran.
+A completion that finds its attempt expired discards the attempt's verifier and client secret itself, because the expiry sweep returns only attempts still pending.
 
 ## Testing approach
 
@@ -84,4 +93,6 @@ That test found the pre-discovery refresh defect in step 7.
 - When a provider's product is an MCP server, start from its `.well-known` documents, not its REST API documentation.
 - Persist registration with the identity epoch, and make every replacement of it an explicit operator action.
 - Keep anything an unfinished authorization creates on the attempt; change what refresh reads only when a credential issued under it is activated.
+- Guard a background operation's failure outcomes exactly as its success outcome; a race test that covers only success proves half the guard.
+- When durable state is written in two steps, make the second step's reader able to tell the first step's leftovers apart, rather than trusting their order.
 - Reproduce the defect against a fake built from captured public metadata before writing the flow; it shows which assumption fails first.
