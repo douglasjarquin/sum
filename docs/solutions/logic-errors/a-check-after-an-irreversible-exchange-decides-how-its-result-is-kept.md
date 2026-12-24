@@ -114,15 +114,17 @@ Three refusing identity answers within about two minutes force reauthorization f
 A provider-side userinfo incident that answers 401 for a few minutes therefore requires `oauth start` for each connection that renews in that window, and invalidates its pending questions.
 The bound was chosen over unbounded refresh-token rotation; if it bites, space the fresh attempt in time without changing the count.
 An identity endpoint that answers inconclusively forever, for example with only another account's subject, keeps the credential `unverified` with no time bound.
-The credential is never used, and each renewal tick costs one identity request and each access-token lifetime one token request, with doctor reporting the connection degraded and the reason naming `oauth start`.
-The same holds for a token endpoint that stays down after a refusal, while the refused access token is still valid: one identity and one token request per tick, no status change.
+The credential is never used, and each attempted check costs one identity request and each access-token lifetime one token request, with doctor reporting the connection degraded and the reason naming `oauth start`.
+A renewal tick shares one deadline across all connections, so a tick need not reach a given connection.
+The same holds for a token endpoint that stays down after a refusal, while the refused access token is still valid: one identity and one token request per attempted renewal, no status change.
 Once that token expires, a failed renewal is an ordinary failed refresh, and the connection becomes `expired`, invalidating its pending provider questions.
 
 An open TUI can show `ready` for a connection whose credential is not usable, with no time bound, until a fresh read of that connection is applied, and a late response to an older read can undo a fresh one.
 The CLI's `connections list` and `connections inspect` and doctor read custody on each call and are the authoritative view.
 A custody change under a stored-ready connection writes no row and so sends the TUI no update: an expired access token, a failed health write, or a custody read that failed and later succeeded can leave it showing a health custody no longer holds.
 Renewal is a timed attempt started on each tick, and neither its settlement nor what the TUI shows is bounded by the tick.
-`Ctrl+R` or the palette's refresh takes a snapshot unless a saved request is waiting, the Connections surface reads the list when it is opened or refreshed, and Enter inspects a connection and reads its grants as separate requests.
+`Ctrl+R` or the palette's refresh takes a snapshot; when a saved request is waiting, `Ctrl+R` retries that request instead, while the palette's refresh still takes the snapshot.
+The Connections surface reads the list when it is opened or refreshed, and Enter inspects a connection and reads its grants as separate requests.
 The TUI does not order the responses to its reads: equal-sequence snapshots, lists, and same-epoch inspections can roll a row back, a failed reconnection snapshot is not retried while idle, and an inspection of an epoch the TUI does not show is ignored even when newer.
 Grant lines do not name their connection, follow the last grant list applied, and can show `revoked false` with no time bound; a snapshot does not refresh them.
 A follow-up change addresses these TUI limits.

@@ -132,7 +132,8 @@ If userinfo also refuses the access token renewed after a refusal, with no accep
 If the check keeps failing for another reason, run `sum connections oauth start` to authorize the connection again.
 Two limits follow from these rules.
 Three refusing userinfo answers within about two minutes require `oauth start` even for a healthy grant, so a userinfo incident that answers 401 for a few minutes requires it for each connection that renews in that window, and invalidates that connection's pending provider questions.
-A userinfo endpoint that never decides, for example one that names only another account's subject, keeps the credential `unverified` with no time bound: the credential is never used, each renewal tick sends one userinfo request, and `sum doctor` reports the connection degraded.
+A userinfo endpoint that never decides, for example one that names only another account's subject, keeps the credential `unverified` with no time bound: the credential is never used, each attempted check sends one userinfo request, and `sum doctor` reports the connection degraded.
+A renewal tick shares one deadline across all connections, so a tick need not reach a given connection.
 If custody cannot record a refresh's outcome, the connection keeps its status, and its health gives the state custody still holds, never `ready`, with a reason saying the next renewal tries again.
 A restore that preserves an unverified credential keeps an active connection active with health `unverified` and the general identity-pending reason, which replaces a more specific one, and renewal checks it.
 `google.docs.read` sends its requests to the Docs API's published service endpoint `https://docs.googleapis.com` instead.
@@ -156,7 +157,9 @@ The TUI ignores an inspection of an account epoch other than the one it shows, e
 The grant response to Enter is applied on its own even when the inspection is ignored.
 Grant lines do not name their connection, show the last grant list applied whatever connection is focused or account epoch is shown, and can revert when reads overlap.
 After a revocation, removal, or replacement, grants can show `revoked false` with no time bound.
-To see current grants, read them again for the intended connection with Enter or `/connection-grants`, or restart the TUI; a snapshot does not refresh them.
+A snapshot does not refresh grant lines.
+Restarting the TUI clears them and shows no grant lines at all, even for live grants.
+To see current grants, press Enter on the intended connection or run `/connection-grants CONNECTION`.
 These limits affect only what the TUI displays.
 A follow-up change addresses these TUI limits.
 
