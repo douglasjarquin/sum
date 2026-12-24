@@ -77,7 +77,7 @@ type Host struct {
 	routineService           *routineexec.Service
 	routineStarted           bool
 	oauth                    *auth.Manager
-	custody                  *auth.FileCustody
+	custody                  auth.Custody
 	screenPause              time.Duration
 	screenBudget             time.Duration
 	attachReadbackTimeout    time.Duration

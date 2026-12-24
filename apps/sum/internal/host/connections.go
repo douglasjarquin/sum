@@ -94,6 +94,10 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 	now := connectionNow(h)
 	ctx := h.requestContext()
 	var err error
+	// observed is set by a command whose response already reports its
+	// connection from one custody observation (observeConnection), so its
+	// health is not read from custody a second time.
+	observed := false
 	switch req.Command {
 	case "register-connection":
 		if req.ConnectionSpec == nil {
@@ -110,13 +114,16 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 		connections, err = h.store.ListConnections(ctx)
 		response.Connections = connections
 	case "inspect-connection":
+		observed = true
 		var connection store.Connection
-		connection, err = h.store.InspectConnection(ctx, req.ConnectionID)
+		var state string
+		connection, state, err = h.observeConnection(ctx, req.ConnectionID)
 		if err == nil {
 			response.Connection = &connection
-			response.CredentialState = h.oauth.CredentialState(ctx, connection.ConnectionID)
+			response.CredentialState = state
 		}
 	case "connection-health":
+		observed = true
 		err = h.connectionHealth(ctx, req.ConnectionID, &response)
 	case "pause-connection":
 		var connection store.Connection
@@ -280,7 +287,9 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 	if err != nil {
 		response.Error = scrubSensitive(err.Error(), req)
 	}
-	h.reportConnectionHealth(ctx, &response)
+	if !observed {
+		h.reportConnectionHealth(ctx, &response)
+	}
 	return response
 }
 
@@ -295,28 +304,60 @@ func (h *Host) reportConnectionHealth(ctx context.Context, response *protocol.Re
 	response.Connections = auth.ReportConnections(ctx, h.custody, response.Connections)
 }
 
-func (h *Host) connectionHealth(ctx context.Context, connectionID string, response *protocol.Response) error {
+// observeConnectionAttempts bounds how many account replacements one
+// observation waits out before it reports that the connection kept changing.
+const observeConnectionAttempts = 3
+
+// observeConnection reads a connection's row and its credential custody as one
+// observation: custody is read once, for the account epoch of the row it
+// reports, and the reported health is derived from that same custody state.
+// The row is read again afterwards only to confirm that its account epoch did
+// not change meanwhile; if a replacement landed, the observation is taken
+// again from the newer row, so a response never names one account epoch and
+// reports another's custody.
+func (h *Host) observeConnection(ctx context.Context, connectionID string) (store.Connection, string, error) {
 	connection, err := h.store.InspectConnection(ctx, connectionID)
+	if err != nil {
+		return store.Connection{}, "", err
+	}
+	for range observeConnectionAttempts {
+		observed, state := auth.ObserveConnection(ctx, h.custody, connection)
+		current, err := h.store.InspectConnection(ctx, connectionID)
+		if err != nil {
+			return store.Connection{}, "", err
+		}
+		if current.AccountEpoch == connection.AccountEpoch {
+			return observed, state, nil
+		}
+		connection = current
+	}
+	return store.Connection{}, "", errors.New("the connection's account kept changing while it was read; read it again")
+}
+
+func (h *Host) connectionHealth(ctx context.Context, connectionID string, response *protocol.Response) error {
+	connection, state, err := h.observeConnection(ctx, connectionID)
 	if err != nil {
 		return err
 	}
-	response.Connection = &connection
-	state := h.oauth.CredentialState(ctx, connectionID)
+	response.Connection, response.CredentialState = &connection, state
 	if _, err = h.store.LoadOAuthConfig(ctx, connectionID); err != nil {
-		response.CredentialState = state
 		return nil
 	}
-	if state == auth.StateExpired || state == auth.StateUnverified || auth.RecoveryDue(connection.Status, state) {
-		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		state, err = h.oauth.Refresh(refreshCtx, connectionID)
-		cancel()
+	if state != auth.StateExpired && state != auth.StateUnverified && !auth.RecoveryDue(connection.Status, state) {
+		return nil
 	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	_, err = h.oauth.Refresh(refreshCtx, connectionID)
+	cancel()
 	// A failed refresh can still have settled a status or health reason, so
-	// the response carries the connection as it stands now either way.
-	response.CredentialState = state
-	if refreshed, inspectErr := h.store.InspectConnection(ctx, connectionID); inspectErr == nil {
-		response.Connection = &refreshed
+	// the response reports the connection as it stands now either way, from
+	// one new observation.
+	refreshed, refreshedState, observeErr := h.observeConnection(ctx, connectionID)
+	if observeErr != nil {
+		response.Connection, response.CredentialState = nil, ""
+		return errors.Join(err, observeErr)
 	}
+	response.Connection, response.CredentialState = &refreshed, refreshedState
 	return err
 }
 

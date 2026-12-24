@@ -61,6 +61,17 @@ func ReportConnection(ctx context.Context, custody Custody, connection store.Con
 	return connection
 }
 
+// ObserveConnection reads connection's credential custody once, for the
+// connection's own account epoch, and returns the connection with the health
+// ReportedHealth derives from that state, together with the state itself. A
+// response that reports both a custody state and a health takes them from
+// one ObserveConnection, so they describe one observation.
+func ObserveConnection(ctx context.Context, custody Custody, connection store.Connection) (store.Connection, string) {
+	state := custody.State(ctx, CredentialKey(connection.ConnectionID, connection.AccountEpoch))
+	connection.HealthState, connection.HealthReason = ReportedHealth(connection.HealthState, connection.HealthReason, state)
+	return connection, state
+}
+
 // ReportConnections returns a copy of connections with the health
 // ReportConnection gives each.
 func ReportConnections(ctx context.Context, custody Custody, connections []store.Connection) []store.Connection {
