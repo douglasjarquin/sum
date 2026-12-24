@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
@@ -63,5 +64,29 @@ func TestConnectionHealthRefreshesAnUnverifiedCredential(t *testing.T) {
 	}
 	if got := h.custody.State(ctx, key); got != auth.StateReady {
 		t.Fatalf("custody after the health check is %s, want %s", got, auth.StateReady)
+	}
+}
+
+// A health check moves an unavailable connection whose credential custody
+// reads cleanly again back to the status its credential supports.
+func TestConnectionHealthRecoversAnUnavailableConnection(t *testing.T) {
+	fake := mcpauthtest.New(t, mcpauthtest.Options{})
+	fake.Identity = map[string]any{"user_id": "acct-1", "workspace_id": "ws-1"}
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	socket := filepath.Join(dir, "host.sock")
+	connection := connectThroughHost(t, socket, fake)
+	ctx := context.Background()
+	// A refresh earlier found custody unreadable; it reads cleanly now.
+	if _, err := h.store.SetConnectionStatus(ctx, connection.ConnectionID, store.ConnectionUnavailable, "credential custody is unavailable", connectionNow(h)); err != nil {
+		t.Fatal(err)
+	}
+	health, err := protocol.Call(ctx, socket, protocol.Request{Command: "connection-health", ConnectionID: connection.ConnectionID})
+	if err != nil || health.CredentialState != auth.StateReady || health.Connection == nil {
+		t.Fatalf("health of a recovered connection: %+v %v", health, err)
+	}
+	if health.Connection.Status != store.ConnectionActive || !strings.HasPrefix(health.Connection.HealthReason, "credential custody recovered: ") {
+		t.Fatalf("after the health check the connection is %s (%s)", health.Connection.Status, health.Connection.HealthReason)
 	}
 }

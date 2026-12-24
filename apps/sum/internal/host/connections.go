@@ -294,7 +294,7 @@ func (h *Host) connectionHealth(ctx context.Context, connectionID string, respon
 		response.CredentialState = state
 		return nil
 	}
-	if state == auth.StateExpired || state == auth.StateUnverified {
+	if state == auth.StateExpired || state == auth.StateUnverified || auth.RecoveryDue(connection.Status, state) {
 		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		state, err = h.oauth.Refresh(refreshCtx, connectionID)
 		cancel()

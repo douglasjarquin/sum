@@ -219,7 +219,7 @@ func TestRefreshRecordsARealCustodyFailure(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 	refreshed, err := manager.Refresh(t.Context(), fixture.connection.ConnectionID)
 	connection := fixture.inspectConnection(t)
-	if refreshed != StateUnavailable || err == nil || connection.Status != store.ConnectionUnavailable || connection.HealthReason != "credential custody is unavailable" {
+	if refreshed != StateUnavailable || err == nil || connection.Status != store.ConnectionUnavailable || connection.HealthReason != custodyUnavailableReason {
 		t.Fatalf("a failed custody read: %s %v; connection %s (%s)", refreshed, err, connection.Status, connection.HealthReason)
 	}
 	if len(fixture.fakeRequests("/token")) != 1 {

@@ -445,7 +445,9 @@ func (m *Manager) StartAuth(ctx context.Context, input FlowInput) (StartResult, 
 	if connection.AccountEpoch != input.Config.AccountEpoch || connection.Provider != input.Config.Provider {
 		return result, errors.New("oauth config does not match the current connection identity")
 	}
-	if connection.Status == store.ConnectionRemoved || connection.Status == store.ConnectionLocked || connection.Status == store.ConnectionUnavailable {
+	// An unavailable connection can be authorized again: its new credential
+	// replaces the one custody could not read.
+	if connection.Status == store.ConnectionRemoved || connection.Status == store.ConnectionLocked {
 		return result, errors.New("connection cannot start OAuth in its current state")
 	}
 	if input.TTL <= 0 {
@@ -834,7 +836,7 @@ func snapshotCredential(ctx context.Context, custody Custody, key string) creden
 
 func activatableConnectionStatus(status string) bool {
 	switch status {
-	case store.ConnectionActive, store.ConnectionExpired, store.ConnectionReauthRequired:
+	case store.ConnectionActive, store.ConnectionExpired, store.ConnectionReauthRequired, store.ConnectionUnavailable:
 		return true
 	default:
 		return false
@@ -942,6 +944,21 @@ var errConnectionRemoved = errors.New("connection was removed before the oauth r
 // refreshed.
 const credentialBindingReason = "the stored credential was issued under a different OAuth client or authorization server than the connection's OAuth config, so its refresh token is not sent; run oauth start to authorize it again"
 
+// custodyUnavailableReason explains a connection whose credential custody a
+// refresh could not read, and how it recovers.
+const custodyUnavailableReason = "credential custody is unavailable; the next renewal or oauth refresh recovers the connection once custody is readable again, or run oauth start to authorize it again"
+
+// custodyRecoveredPrefix begins the reason a refresh records when it moves a
+// connection out of unavailable.
+const custodyRecoveredPrefix = "credential custody recovered: "
+
+// RecoveryDue reports whether an unavailable connection's credential custody
+// reads cleanly again, so a refresh can settle the status its credential
+// supports.
+func RecoveryDue(status, credentialState string) bool {
+	return status == store.ConnectionUnavailable && credentialState != StateUnavailable && credentialState != StateLocked
+}
+
 // identityUnverifiedReason explains a connection whose refreshed credential is
 // stored but not yet usable, because the identity check after its token
 // response did not complete.
@@ -956,7 +973,9 @@ func sameOAuthConfig(a, b store.OAuthConfig) bool {
 }
 
 // heldConnectionStatus reports a status only the operator or custody moves a
-// connection out of; no refresh outcome changes it.
+// connection out of; no refresh outcome changes it, except that a refresh that
+// read the credential moves an unavailable connection out (see
+// settleCredential).
 func heldConnectionStatus(status string) bool {
 	switch status {
 	case store.ConnectionPaused, store.ConnectionLocked, store.ConnectionUnavailable:
@@ -980,9 +999,13 @@ type credentialOutcome struct {
 // step. It applies only while the connection keeps the epoch and OAuth config
 // the outcome was produced under, and, when read is given, the credential the
 // refresh read: an authorization that completed meanwhile wins, and the
-// outcome is dropped, success and failure alike. A paused, locked, or
-// unavailable connection keeps its status; a rotated refresh token is still
-// stored for it, because the previous one is already spent.
+// outcome is dropped, success and failure alike. A paused or locked connection
+// keeps its status; a rotated refresh token is still stored for it, because
+// the previous one is already spent. An unavailable connection keeps its
+// status too unless the refresh read its credential from custody: custody is
+// then readable again, and the connection takes the active, expired, or
+// reauth_required status the outcome records, with a reason saying it
+// recovered.
 //
 // Once begun, a settlement finishes even if the caller gives up meanwhile:
 // after a token request a rotated refresh token is spent, and a half-applied
@@ -1030,8 +1053,16 @@ func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig,
 		_ = m.custody.MarkState(ctx, credentialKey, outcome.credentialState)
 	}
 	now := m.now().UnixMilli()
+	held := heldConnectionStatus(connection.Status)
+	if held && connection.Status == store.ConnectionUnavailable && read != nil {
+		switch outcome.status {
+		case store.ConnectionActive, store.ConnectionExpired, store.ConnectionReauthRequired:
+			held = false
+			outcome.reason = custodyRecoveredPrefix + outcome.reason
+		}
+	}
 	switch {
-	case outcome.status == "" || heldConnectionStatus(connection.Status):
+	case outcome.status == "" || held:
 		return nil
 	case outcome.status == store.ConnectionActive:
 		if !activatableConnectionStatus(connection.Status) {
@@ -1403,7 +1434,9 @@ func (m *Manager) CredentialState(ctx context.Context, connectionID string) stri
 // Refresh renews the connection's credential with its refresh token. Every
 // state change it makes, after a request or instead of one, goes through
 // settleCredential, so a refresh never overrides a pause, a lock, or an
-// authorization that completed while it ran.
+// authorization that completed while it ran. It also refreshes an unavailable
+// connection: once custody reads cleanly again, the connection takes the
+// status its credential supports.
 //
 // A refresh records nothing when its own context has ended and its token
 // request cannot have reached the provider: either it was never made, or the
@@ -1438,7 +1471,7 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	if connection.AccountEpoch != config.AccountEpoch {
 		return StateReauthRequired, errors.New("oauth config belongs to a replaced connection epoch")
 	}
-	if connection.Status != store.ConnectionActive && connection.Status != store.ConnectionExpired {
+	if connection.Status != store.ConnectionActive && connection.Status != store.ConnectionExpired && connection.Status != store.ConnectionUnavailable {
 		return StateUnavailable, errors.New("connection cannot refresh OAuth credentials in its current state")
 	}
 	var read *Credential
@@ -1482,7 +1515,7 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	}
 	record, err := m.custody.Get(ctx, CredentialKey(connectionID, config.AccountEpoch))
 	if err != nil {
-		return settle(StateUnavailable, errors.New("credential custody is unavailable"), credentialOutcome{status: store.ConnectionUnavailable, reason: "credential custody is unavailable"})
+		return settle(StateUnavailable, errors.New("credential custody is unavailable"), credentialOutcome{status: store.ConnectionUnavailable, reason: custodyUnavailableReason})
 	}
 	read = &record.Credential
 	// A credential carries the client and authorization server it was issued
@@ -1497,13 +1530,20 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	}
 	state := m.CredentialState(ctx, connectionID)
 	if state == StateReady {
+		if connection.Status == store.ConnectionUnavailable {
+			return settle(StateReady, nil, credentialOutcome{status: store.ConnectionActive, reason: "oauth credential available"})
+		}
 		return state, nil
 	}
 	if state == StateReauthRequired || record.State == StateReauthRequired {
 		return reauthorize("provider revoked the refresh grant", errors.New("credential requires interactive reauthentication"))
 	}
 	if state == StateLocked || state == StateUnavailable {
-		return settle(state, errors.New("credential custody is not ready"), credentialOutcome{status: state, reason: "credential custody is not ready"})
+		reason := "credential custody is not ready"
+		if state == StateUnavailable {
+			reason = custodyUnavailableReason
+		}
+		return settle(state, errors.New("credential custody is not ready"), credentialOutcome{status: state, reason: reason})
 	}
 	identityEndpoint := config.IdentityEndpoint
 	if identityEndpoint == "" {
@@ -1597,11 +1637,19 @@ func (m *Manager) RenewExpired(ctx context.Context) error {
 	var failures []error
 	for _, config := range configs {
 		connection, inspectErr := m.store.InspectConnection(ctx, config.ConnectionID)
-		if inspectErr != nil || connection.AccountEpoch != config.AccountEpoch || (connection.Status != store.ConnectionActive && connection.Status != store.ConnectionExpired) {
+		if inspectErr != nil || connection.AccountEpoch != config.AccountEpoch {
 			continue
 		}
-		if state := m.CredentialState(ctx, config.ConnectionID); state != StateExpired && state != StateUnverified {
-			continue
+		state := m.CredentialState(ctx, config.ConnectionID)
+		switch connection.Status {
+		case store.ConnectionActive, store.ConnectionExpired:
+			if state != StateExpired && state != StateUnverified {
+				continue
+			}
+		default:
+			if !RecoveryDue(connection.Status, state) {
+				continue
+			}
 		}
 		refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, err = m.Refresh(refreshCtx, config.ConnectionID)
