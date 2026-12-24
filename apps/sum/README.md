@@ -116,7 +116,7 @@ Custody then keeps the credential it holds, unusable: the previous one when the 
 A refresh stores the renewed credential as `unverified` as soon as Google answers, before the check, since Google may already have retired the refresh token it replaced.
 Sum reports health from custody: every surface that shows a connection's health shows a recorded `ready` only while custody holds the credential ready, and otherwise shows the state custody holds.
 So the connection shows health `unverified` during the check and after a host restart, even if recording that health failed.
-The recorded health is a cache that only a sign-in, a refresh, or a status change writes, when it settles the credential; nothing writes the health shown from custody back into it, so a ready credential put back in custody shows `ready` again at once.
+The recorded health is a cache that only a sign-in, a refresh, or a status change writes, when it settles the credential; nothing writes the health shown from custody back into it, so once a ready credential is put back in custody, the next read of a connection whose recorded health is `ready` shows `ready` again.
 By the same rule an `active` connection whose access token has expired shows health `expired` until a renewal settles it.
 `sum connections list`, `sum connections inspect`, and `sum doctor` read custody on each call, so they are the authoritative view of whether a credential is usable.
 `connections inspect` reads custody once, for the account epoch of the connection it prints, and prints both the credential state and the health from that one read.
