@@ -43,7 +43,11 @@ Nothing writes the reported health back into the stored row.
 The stored health is a cache that only the settlements and status changes that decide a credential write.
 Two earlier repairs reconciled that cache from custody on each renewal tick, and each version of the write outlived the custody state it was derived from: first a transient read failure, then a ready credential put back in custody, which an `active` connection never refreshes, so nothing cleared the written state.
 The write was removed rather than narrowed again.
-A one-shot reader is current by construction: each `sum connections` command, `connection-health`, doctor, and the routine catalog read custody when they run.
+A one-shot reader reads custody when it runs: `connections list`, `connections inspect`, `connection-health`, doctor, and the routine catalog.
+A list reads custody only for a stored-ready row and reports any other stored health as stored, and grant commands read no custody.
+A response that reports both a custody state and a health takes them from one observation (`auth.ObserveConnection`): inspect and `connection-health` read the row, read custody once for that row's account epoch, and derive both fields from that one read.
+They read the row again only to confirm its account epoch held; if a replacement landed meanwhile, they observe the newer row instead, and after three replacements in a row they fail rather than report a mix.
+An earlier version read custody twice, once through a second lookup of the row by ID, so one response could name one epoch beside another's custody, or show custody `ready` beside health `expired` when the token expired between the reads.
 Only the TUI keeps what it read, and a custody change that writes no row sends it no update; its limits are below.
 The TUI drops every custody state an inspection read when a later connection list or snapshot replaces the rows, so the Connections detail never shows an earlier inspection's custody state beside a fresher row, and it ignores an inspection of an account epoch other than the one shown.
 The same rule shows an `active` connection whose access token has expired as health `expired` until its renewal.
@@ -99,7 +103,7 @@ Hosted MCP connections read identity from the token response and make no identit
 `TestRefreshKeepsARotatedCredentialWhoseIdentityCouldNotBeVerified` fails the identity request by a network error, a 503, and the refresh's own cancellation after the token response, each with a pending provider question and action intent that stay pending.
 `TestRefreshKeepsTheRotatedCredentialWhenTheIdentityResponseIsInconclusive`, `TestRefreshKeepsTheRotatedCredentialOnDiskDuringItsIdentityRequest`, `TestRefreshActivatesNothingWhenCustodyCannotMarkTheCredentialReady`, `TestUnverifiedCredentialWhoseAccessTokenIsRejectedIsRenewed`, and `TestUnverifiedRetryThatChangesNothingWritesNothing` pin the review repairs.
 `TestIdentityRefusalIsDecidedByItsStatusBeforeItsBody`, `TestARenewalThatFailsAfterARefusalLeavesTheStatusAlone`, `TestHealthIsUnverifiedWhileTheRenewedCredentialAwaitsItsCheck`, and `TestAFailedKeepWriteReportsTheStateCustodyHolds` pin the second reviews' repairs, with `TestConnectionsListShowsHealthBesideStatus` and `TestD2ThreadConnectionSummaryShowsAnActiveConnectionsUnverifiedCredential` for the summaries.
-`TestAFailedUnverifiedHealthWriteStillReportsTheCredentialUnverified` reproduces the third functional review's case, a refused health write with the store reopened during the identity request and after a restart, `TestARestoredReadyCredentialReportsReadyBecauseNothingStoredTheDerivedHealth` pins the fifth review's case, a ready credential put back in custody after a tick, and `TestTUINeverShowsAnEarlierInspectionBesideAFresherSnapshot` and `TestTUINeverAppliesAnInspectionOfAnEarlierAccountEpoch` pin the TUI's inspection custody states; `TestHostReportsTheCustodyStateOverAStoredReadyHealth`, `TestConnectionsListAndInspectReportAnUnverifiedCredentialOverReadyHealth`, `TestTUIShowsAnUnverifiedCredentialOverAStoredReadyHealth`, `TestDoctorReportsTheCustodyStateOverAStoredReadyHealth`, and `TestBackupAndRestoreReportTheCustodyStateOverAStoredReadyHealth` pin each surface.
+`TestAFailedUnverifiedHealthWriteStillReportsTheCredentialUnverified` reproduces the third functional review's case, a refused health write with the store reopened during the identity request and after a restart, `TestARestoredReadyCredentialReportsReadyBecauseNothingStoredTheDerivedHealth` pins the fifth review's case, a ready credential put back in custody after a tick, and `TestTUINeverShowsAnEarlierInspectionBesideAFresherSnapshot` and `TestTUINeverAppliesAnInspectionOfAnEarlierAccountEpoch` pin the TUI's inspection custody states; `TestConnectionInspectionReportsOneCustodyObservation`, `TestConnectionInspectionNeverMixesAReplacedAccountEpoch`, and `TestConnectionInspectionRefusesAConnectionWhoseAccountKeepsChanging` pin the single observation with a custody fixture that changes in the middle of the request; `TestHostReportsTheCustodyStateOverAStoredReadyHealth`, `TestConnectionsListAndInspectReportAnUnverifiedCredentialOverReadyHealth`, `TestTUIShowsAnUnverifiedCredentialOverAStoredReadyHealth`, `TestDoctorReportsTheCustodyStateOverAStoredReadyHealth`, and `TestBackupAndRestoreReportTheCustodyStateOverAStoredReadyHealth` pin each surface.
 `TestIdentityEndpointThatRefusesEveryAccessTokenStopsAfterOneFreshAttempt`, `TestATransientIdentityFailureKeepsTheRefusalMark`, and `TestANewAuthorizationClearsTheRefusalMark` pin the refusal bound across host restarts, and `TestApprovedRestoreKeepsAnActiveConnectionWithAnUnverifiedCredentialActive` pins restore.
 `TestRefreshIdentityMismatchRequiresReauthorization`, `TestRefreshRenewsAnUnverifiedCredentialWithItsRotatedRefreshToken`, and `TestPausedConnectionKeepsAnUnverifiedCredentialUntilItIsVerified` pin the other rows and the guards; the operator fake rotates refresh tokens and refuses a replayed one.
 
@@ -114,12 +118,14 @@ The credential is never used, and each renewal tick costs one identity request a
 The same holds for a token endpoint that stays down after a refusal, while the refused access token is still valid: one identity and one token request per tick, no status change.
 Once that token expires, a failed renewal is an ordinary failed refresh, and the connection becomes `expired`, invalidating its pending provider questions.
 
-An open TUI shows connection health as of the last snapshot, connection list, or inspection it applied.
-A custody change under a stored-ready connection writes no row and so sends it no update: a health write that failed, a paused connection's access token that expired, or a custody read that failed and later succeeded can leave it showing a health custody no longer holds.
-That lasts until the TUI next reads: a snapshot follows any store update its poll reports, a reconnection or resynchronization, its own state-changing requests, and `Ctrl+R` or the palette's refresh, and the Connections surface also reads the list when it is opened or refreshed and inspects a connection on Enter.
-The TUI does not order the responses to its reads, so a late inspection, list, or snapshot that read the host before a custody change can replace a newer one's health until the next read is applied.
-Grants are shown as of the last grant list read, and a snapshot does not refresh them, so a revocation shows `revoked false` until they are read again.
-A follow-up change addresses these.
+An open TUI can show `ready` for a connection whose credential is not usable, with no time bound, until a fresh read of that connection is applied, and a late response to an older read can undo a fresh one.
+The CLI's `connections list` and `connections inspect` and doctor read custody on each call and are the authoritative view.
+A custody change under a stored-ready connection writes no row and so sends the TUI no update: an expired access token, a failed health write, or a custody read that failed and later succeeded can leave it showing a health custody no longer holds.
+Renewal is a timed attempt started on each tick, and neither its settlement nor what the TUI shows is bounded by the tick.
+`Ctrl+R` or the palette's refresh takes a snapshot unless a saved request is waiting, the Connections surface reads the list when it is opened or refreshed, and Enter inspects a connection and reads its grants as separate requests.
+The TUI does not order the responses to its reads: equal-sequence snapshots, lists, and same-epoch inspections can roll a row back, a failed reconnection snapshot is not retried while idle, and an inspection of an epoch the TUI does not show is ignored even when newer.
+Grant lines do not name their connection, follow the last grant list applied, and can show `revoked false` with no time bound; a snapshot does not refresh them.
+A follow-up change addresses these TUI limits.
 
 ## Prevention
 
@@ -134,7 +140,8 @@ Every surface an operator reads must show the quarantine: derive the displayed h
 Do not write a value derived at read time back into the cache it was derived over: it outlives the reading it came from, whether that was a failed read or a state the enforcing record has since left.
 Let only the writer that decides a value write it.
 A client that caches a derived value must drop it when the data it was derived beside is replaced, and must not apply it to a row of another identity epoch.
-A value that can change without an event is stale in any client that refreshes only on events; say how long, and what refreshes it.
+A value that can change without an event is stale in any client that refreshes only on events; do not promise a bound the client does not enforce, say what refreshes it, and name the reader that is authoritative.
+A response that reports two values derived from one record must derive both from one read of it, keyed by the identity epoch of the row it names, and confirm that epoch still held when it answers.
 Before a quarantine changes a shared status, list what that status change does to other records, and prefer a marker the enforcing reader already checks.
 Give every retry a way to make progress, and write nothing when a retry changes nothing.
 Bound a retry that spends something, such as a rotated refresh token, by durable evidence: count the attempts in the record that survives a restart, not in memory.

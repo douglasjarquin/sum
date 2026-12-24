@@ -117,10 +117,11 @@ A refresh stores the renewed credential as `unverified` as soon as Google answer
 Sum reports health from custody: every surface that shows a connection's health shows a recorded `ready` only while custody holds the credential ready, and otherwise shows the state custody holds.
 So the connection shows health `unverified` during the check and after a host restart, even if recording that health failed.
 The recorded health is a cache that only a sign-in, a refresh, or a status change writes, when it settles the credential; nothing writes the health shown from custody back into it, so a ready credential put back in custody shows `ready` again at once.
-By the same rule an `active` connection whose access token has expired shows health `expired` until its renewal, which the running host attempts within a minute.
-Each `sum connections` command and `sum doctor` reads custody when it runs, so what it shows is current.
-An open TUI shows the health it last read, from a snapshot, a connection list, or an inspection; see the TUI limits below.
-When a list or snapshot replaces the connections, the TUI drops the custody states earlier inspections read, so the Connections detail shows the custody state as unknown until the connection is inspected again, and it ignores an inspection of an account epoch other than the one shown.
+By the same rule an `active` connection whose access token has expired shows health `expired` until a renewal settles it.
+`sum connections list`, `sum connections inspect`, and `sum doctor` read custody on each call, so they are the authoritative view of whether a credential is usable.
+`connections inspect` reads custody once, for the account epoch of the connection it prints, and prints both the credential state and the health from that one read.
+`connections list` checks custody only for a connection whose recorded health is `ready`, and shows any other recorded health as recorded.
+An open TUI can show a health that is no longer true, with no time bound; see the TUI limits below.
 If the check cannot decide, for example because the userinfo request fails or times out, or its answer omits the subject or email and names the connection's account in neither, the credential stays `unverified`.
 An unverified credential is never used for a provider request, but the connection keeps its status, so pending provider questions and action intents are untouched; `connections list` and the TUI show health `unverified` beside the status, `connections inspect` shows the credential as `unverified` and the connection's health as `unverified` with the reason, and `sum doctor` reports the connection degraded.
 The next renewal or `sum connections oauth refresh` checks it again, sending no new token request while its access token is still valid.
@@ -136,15 +137,28 @@ If custody cannot record a refresh's outcome, the connection keeps its status, a
 A restore that preserves an unverified credential keeps an active connection active with health `unverified` and the general identity-pending reason, which replaces a more specific one, and renewal checks it.
 `google.docs.read` sends its requests to the Docs API's published service endpoint `https://docs.googleapis.com` instead.
 
-TUI limits: an open `sum tui` shows each connection's health as of the last snapshot, connection list, or inspection it applied.
-Only a stored `ready` health is derived from custody, and a custody change under a stored-ready connection writes no connection row, so it sends the TUI no update.
-The TUI takes a snapshot when it starts, when its once-a-second poll reports any store update (every connection row write reaches every space), when it reconnects or the host asks it to resynchronize, after each of its own requests the host accepts that changes state, and on `Ctrl+R` (when no saved request is waiting to be retried) or the palette's refresh.
-Opening the Connections surface, `Ctrl+R` or the palette's refresh there, and `/connections` also read the connection list, and Enter on a connection inspects it.
-Until one of those reads is applied, the TUI can show a health custody no longer holds: a stored-ready connection whose health write failed still shows `ready` over its unverified credential, a paused connection whose access token expired still shows `ready`, and a connection read while custody could not be read keeps showing `unavailable` or `locked` after custody reads again.
-An active connection whose access token expires shows `ready` until the host's renewal settles it, within about a minute, because that settlement writes the row.
-The TUI does not order the responses to its reads, so an inspection, connection list, or snapshot that read the host before a custody change but arrives after a newer read can put the older health back until the next read is applied.
-Grants are shown as of the last grant list read with Enter or `/connection-grants`, whichever connection is selected; a snapshot does not refresh them, so a revocation, including one made from the TUI, shows `revoked false` until the grants are read again.
-A follow-up change addresses these limits.
+TUI limits: an open `sum tui` can show `ready` for a connection whose credential is not usable, with no time bound, until a fresh read of that connection is applied, and a late response to an older read can undo a fresh one.
+`sum connections list`, `sum connections inspect`, and `sum doctor` read custody on each call; use them, not the TUI, to decide whether a credential is usable.
+To make the TUI read again, press `Ctrl+R` or use the palette's refresh, which takes a snapshot; when a saved request is waiting, `Ctrl+R` retries that request instead.
+Opening or refreshing the Connections surface and `/connections` read the connection list, and Enter on a connection inspects it and reads its grants as two separate requests.
+The TUI also takes a snapshot when it starts, when its poll reports a store update, when it reconnects or the host asks it to resynchronize, and after each change, decision, or message it sends that the host accepts.
+Renewal is a timed attempt the running host starts on each tick; neither when a renewal settles nor when the TUI shows its result is bounded by the tick.
+The thread and the Connections surface show the last connection row the TUI applied.
+`ready` can stay shown over a credential that is not usable, including after an active or paused connection's access token expires, after a health write fails, or after a late response is applied.
+A recovered credential can likewise keep an old non-ready health on screen.
+The host checks only a recorded `ready` health against custody when it answers a read; any other recorded health is shown as recorded until a sign-in, refresh, or status change writes a new one.
+Only a fresh read that the TUI applies and that covers the connection clears a stale health, and a later response to an older read can put the old health back.
+If the snapshot after a reconnection fails, nothing retries it while the TUI is idle, and a successful unrelated response can clear the disconnected state before the next poll notices.
+The TUI rejects a snapshot older than the one it shows but applies one of the same age, and a connection list can roll back a connection's status, account, account epoch, membership, or health.
+An inspection of the account epoch shown can roll back the row, and a response to a read sent before a disconnection can still be applied.
+A connection list or snapshot clears every custody state earlier inspections read, so the Connections detail shows the custody state as unknown.
+The TUI ignores an inspection of an account epoch other than the one it shows, even a newer one, until a list or snapshot shows that epoch and a new inspection reads its custody.
+The grant response to Enter is applied on its own even when the inspection is ignored.
+Grant lines do not name their connection, show the last grant list applied whatever connection is focused or account epoch is shown, and can revert when reads overlap.
+After a revocation, removal, or replacement, grants can show `revoked false` with no time bound.
+To see current grants, read them again for the intended connection with Enter or `/connection-grants`, or restart the TUI; a snapshot does not refresh them.
+These limits affect only what the TUI displays.
+A follow-up change addresses these TUI limits.
 
 Start Google OAuth with the registered application's exact endpoints and redirect URI.
 The endpoint values below are the normal Google values, but the registered application remains authoritative.
