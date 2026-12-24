@@ -334,16 +334,17 @@ func checkConnections(runtimeDir string, info store.Info, inspectErr error) Chec
 	defer cancel()
 	for _, connection := range info.Connections {
 		state, stateDetail := custodyState(ctx, runtimeDir, connection.ConnectionID, connection.AccountEpoch)
+		healthState, healthReason := auth.ReportedHealth(connection.HealthState, connection.HealthReason, state)
 		entry := map[string]any{
 			"connection_id":     connection.ConnectionID,
 			"account_epoch":     connection.AccountEpoch,
 			"provider":          connection.Provider,
 			"connection_status": connection.Status,
-			"health_state":      connection.HealthState,
+			"health_state":      healthState,
 			"custody_state":     state,
 		}
-		if connection.HealthReason != "" {
-			entry["health_reason"] = connection.HealthReason
+		if healthReason != "" {
+			entry["health_reason"] = healthReason
 		}
 		if stateDetail != "" {
 			entry["custody_detail"] = stateDetail

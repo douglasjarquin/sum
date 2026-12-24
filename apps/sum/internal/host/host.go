@@ -651,6 +651,7 @@ func (h *Host) serveClient(conn net.Conn) {
 				if err != nil {
 					response.Error = err.Error()
 				} else {
+					snapshot.Connections = auth.ReportConnections(context.Background(), h.custody, snapshot.Connections)
 					response.Snapshot = &snapshot
 				}
 			default:

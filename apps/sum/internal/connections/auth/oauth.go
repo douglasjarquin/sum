@@ -1099,12 +1099,14 @@ type credentialOutcome struct {
 // status too unless the refresh read its credential from custody: custody is
 // then readable again, and the connection takes the active, expired, or
 // reauth_required status the outcome records, with a reason saying it
-// recovered. A connection's health never reads ready over a credential
-// custody does not offer: an outcome that stores a credential as unverified
-// records the unverified health before the custody write, and a custody write
-// that fails ends the settlement with an error before any status change,
-// with the health giving the state custody holds (see custodyWriteFailed). A
-// status and reason the connection already has are not written again.
+// recovered. The stored health is a cache that every surface reports through
+// ReportedHealth, so a health write that fails never shows ready over a
+// credential custody does not offer. The settlement still keeps that cache
+// fresh: an outcome that stores a credential as unverified records the
+// unverified health before the custody write, and a custody write that fails
+// ends the settlement with an error before any status change, with the health
+// giving the state custody holds (see custodyWriteFailed). A status and
+// reason the connection already has are not written again.
 //
 // Once begun, a settlement finishes even if the caller gives up meanwhile:
 // after a token request a rotated refresh token is spent, and a half-applied
@@ -1139,12 +1141,12 @@ func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig,
 		return errAuthorizationReplaced
 	}
 	now := m.now().UnixMilli()
-	// Health never reads ready over a credential custody does not offer. An
-	// outcome that stores a credential as unverified writes the unverified
-	// health first, so no reader, and no restart between the two writes,
-	// sees ready health over it. A failed health write does not stop the
-	// custody write, which keeps a renewed credential; it is tried again
-	// after it when the outcome records one.
+	// An outcome that stores a credential as unverified writes the
+	// unverified health first, so the stored health is fresh before custody
+	// changes. A failed health write does not stop the custody write, which
+	// keeps a renewed credential; it is tried again after it when the
+	// outcome records one, and readers report custody's state over the
+	// stale ready health meanwhile (ReportedHealth).
 	if healthReason := cmp.Or(outcome.unverified, outcome.pending); healthReason != "" && outcome.credentialState == StateUnverified && connection.HealthState == StateReady && connection.Status != store.ConnectionUnavailable {
 		if m.noteUnverified(ctx, connection, healthReason, now) == nil {
 			connection.HealthState, connection.HealthReason = StateUnverified, healthReason
@@ -1895,6 +1897,8 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	}
 }
 
+// RenewExpired refreshes every connection whose credential custody holds
+// expired or unverified, or whose unavailable custody reads again.
 func (m *Manager) RenewExpired(ctx context.Context) error {
 	if err := m.SweepExpiredAttempts(ctx); err != nil {
 		return err

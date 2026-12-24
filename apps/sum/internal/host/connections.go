@@ -280,7 +280,19 @@ func (h *Host) handleConnectionCommand(req protocol.Request) protocol.Response {
 	if err != nil {
 		response.Error = scrubSensitive(err.Error(), req)
 	}
+	h.reportConnectionHealth(ctx, &response)
 	return response
+}
+
+// reportConnectionHealth gives every connection a response carries the
+// health its credential custody supports (auth.ReportedHealth), never a
+// stored ready health over a credential custody does not offer.
+func (h *Host) reportConnectionHealth(ctx context.Context, response *protocol.Response) {
+	if response.Connection != nil {
+		connection := auth.ReportConnection(ctx, h.custody, *response.Connection)
+		response.Connection = &connection
+	}
+	response.Connections = auth.ReportConnections(ctx, h.custody, response.Connections)
 }
 
 func (h *Host) connectionHealth(ctx context.Context, connectionID string, response *protocol.Response) error {

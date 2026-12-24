@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -101,7 +102,7 @@ func (h *Host) routineConnectionCatalog(ctx context.Context) (any, error) {
 		}
 		grants = append(grants, grant)
 	}
-	return outcome{Connections: filtered, Grants: grants}, nil
+	return outcome{Connections: auth.ReportConnections(ctx, h.custody, filtered), Grants: grants}, nil
 }
 
 type saveRoutineToolInput struct {

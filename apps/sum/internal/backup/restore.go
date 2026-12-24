@@ -591,6 +591,20 @@ func copyCustodyTree(source, destination string) (bool, error) {
 	return true, nil
 }
 
+// reportSnapshotHealth gives each connection in a database snapshot the
+// health its credential custody in custodyDir supports
+// (auth.ReportedHealth), so a manifest or restore report never shows a
+// stored ready health over a credential custody does not offer.
+func reportSnapshotHealth(ctx context.Context, custodyDir string, snapshot *store.Info) {
+	for i, connection := range snapshot.Connections {
+		if connection.HealthState != auth.StateReady {
+			continue
+		}
+		state := custodyState(ctx, custodyDir, connection.ConnectionID, connection.AccountEpoch)
+		snapshot.Connections[i].HealthState, snapshot.Connections[i].HealthReason = auth.ReportedHealth(connection.HealthState, connection.HealthReason, state)
+	}
+}
+
 func custodyState(ctx context.Context, custodyDir, connectionID, accountEpoch string) string {
 	info, err := os.Lstat(custodyDir)
 	if err != nil || !info.IsDir() {
@@ -1040,6 +1054,7 @@ func Restore(ctx context.Context, backupDir, runtimeDir string) (RestoreReport, 
 	if err != nil {
 		return report, fmt.Errorf("post-restore staged database validation failed: %w", err)
 	}
+	reportSnapshotHealth(ctx, filepath.Join(stage, "custody"), &post)
 	post.Path = ""
 	post = redactedSnapshot(post)
 	restoredSHA, _, err := sha256File(filepath.Join(stage, "state.sqlite"))

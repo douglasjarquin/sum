@@ -444,6 +444,9 @@ func Backup(ctx context.Context, runtimeDir, destination string) (BackupReport, 
 	if !snapshot.Exists || snapshot.UserVersion == 0 || snapshot.Integrity != "ok" {
 		return report, errors.New("backup snapshot is not a valid integral sum database")
 	}
+	// Custody is not exported, so the manifest reports each connection's
+	// health as the source custody supported it when the backup was taken.
+	reportSnapshotHealth(ctx, filepath.Join(runtimeDir, "custody"), &snapshot)
 	dbSHA, dbSize, err := sha256File(stagedDB)
 	if err != nil {
 		return report, err
