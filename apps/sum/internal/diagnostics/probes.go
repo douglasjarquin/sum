@@ -313,7 +313,7 @@ func connectionCheckStatus(state string) Status {
 		return StatusReauthRequired
 	case auth.StateUnavailable:
 		return StatusUnavailable
-	case auth.StateExpired, store.ConnectionPaused:
+	case auth.StateExpired, auth.StateUnverified, store.ConnectionPaused:
 		return StatusDegraded
 	default:
 		return StatusUnknown

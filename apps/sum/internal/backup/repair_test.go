@@ -1027,6 +1027,46 @@ func TestApprovedRestoreRequiresReauthenticationForLegacyUnboundCustody(t *testi
 	}
 }
 
+// A preserved credential a refresh stored before its identity was verified
+// keeps its grant: restore marks the connection expired, so renewal verifies
+// it, instead of asking for a new authorization.
+func TestApprovedRestoreKeepsAnUnverifiedCredentialRenewable(t *testing.T) {
+	runtimeDir, connection := prepareRuntime(t)
+	backupDir := filepath.Join(t.TempDir(), "backup")
+	if _, err := Backup(context.Background(), runtimeDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "runtime")
+	prepareExistingTargetState(t, target)
+	custody, err := auth.OpenFileCustody(filepath.Join(target, "custody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
+	if err = custody.PutState(context.Background(), key, auth.Credential{AccessToken: "unverified-access-token", RefreshToken: "rotated-refresh-token", TokenType: "Bearer"}, auth.StateUnverified); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Restore(context.Background(), backupDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.CustodyPreserved || len(report.ReauthRequired) != 0 {
+		t.Fatalf("unverified custody restore report: %+v", report)
+	}
+	matched := false
+	for _, item := range report.ReconciledConnections {
+		if item.ConnectionID == connection.ConnectionID && item.CustodyState == auth.StateUnverified && item.AfterStatus == store.ConnectionExpired {
+			matched = true
+		}
+	}
+	if !matched {
+		t.Fatalf("unverified custody was not reconciled to expired: %+v", report.ReconciledConnections)
+	}
+	if got := custody.State(context.Background(), key); got != auth.StateUnverified {
+		t.Fatalf("unverified custody state after restore=%s, want %s", got, auth.StateUnverified)
+	}
+}
+
 func TestApprovedRestoreCleanEmptyCustodyRequiresReauthentication(t *testing.T) {
 	runtimeDir, connection := prepareRuntime(t)
 	backupDir := filepath.Join(t.TempDir(), "backup")

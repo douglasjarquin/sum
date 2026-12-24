@@ -770,6 +770,11 @@ func identityMatch(values []string, want string) bool {
 	return false
 }
 
+// errIdentityMismatch reports that the identity endpoint named another account
+// than the connection's. It is definite evidence about the credential, unlike
+// every other identity verification failure, which only leaves it unverified.
+var errIdentityMismatch = errors.New("oauth identity verification failed: browser account does not match the connection account")
+
 func (m *Manager) verifyIdentity(ctx context.Context, connection store.Connection, attempt store.OAuthAttempt, token tokenResponse) error {
 	if attempt.IdentityEndpoint == "" {
 		return errors.New("oauth identity verification endpoint is unavailable")
@@ -801,7 +806,7 @@ func (m *Manager) verifyIdentity(ctx context.Context, connection store.Connectio
 		return errors.New("oauth identity verification response was not valid JSON")
 	}
 	if !identityMatch(accountIdentityValues(connection.Provider, document), connection.AccountID) {
-		return errors.New("oauth identity verification failed: browser account does not match the connection account")
+		return errIdentityMismatch
 	}
 	return nil
 }
@@ -937,6 +942,11 @@ var errConnectionRemoved = errors.New("connection was removed before the oauth r
 // refreshed.
 const credentialBindingReason = "the stored credential was issued under a different OAuth client or authorization server than the connection's OAuth config, so its refresh token is not sent; run oauth start to authorize it again"
 
+// identityUnverifiedReason explains a connection whose refreshed credential is
+// stored but not yet usable, because the identity check after its token
+// response did not complete.
+const identityUnverifiedReason = "oauth credential was renewed but its account could not be verified, so it is not used yet; the next renewal or oauth refresh verifies it without a new token request"
+
 func issuedUnder(config store.OAuthConfig) IssuedUnder {
 	return IssuedUnder{Issuer: config.Issuer, Resource: config.Resource, ClientID: config.ClientID, TokenEndpoint: config.TokenEndpoint}
 }
@@ -1006,12 +1016,17 @@ func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig,
 	if read != nil && (!snapshot.exists || snapshot.record.Credential != *read) {
 		return errAuthorizationReplaced
 	}
-	if outcome.credential != nil {
+	switch {
+	case outcome.credential != nil && outcome.credentialState != "":
+		// One write, so the credential is never readable in another state.
+		if err = m.custody.PutState(ctx, credentialKey, *outcome.credential, outcome.credentialState); err != nil {
+			return errors.New("oauth credential custody write failed")
+		}
+	case outcome.credential != nil:
 		if err = m.custody.Put(ctx, credentialKey, *outcome.credential); err != nil {
 			return errors.New("oauth credential custody write failed")
 		}
-	}
-	if outcome.credentialState != "" && snapshot.exists {
+	case outcome.credentialState != "" && snapshot.exists:
 		_ = m.custody.MarkState(ctx, credentialKey, outcome.credentialState)
 	}
 	now := m.now().UnixMilli()
@@ -1399,8 +1414,16 @@ func (m *Manager) CredentialState(ctx context.Context, connectionID string) stri
 // recorded even if the context ends, including a rotated refresh token from
 // a response that arrived. A failure before transmission with the context
 // still live, such as a DNS, connect, or TLS failure, is recorded as a failed
-// refresh. Refresh makes no discovery or metadata request; the operator OAuth
-// identity request follows a token response, and its failure records nothing.
+// refresh. Refresh makes no discovery or metadata request.
+//
+// Operator OAuth verifies a token response's identity with a request of its
+// own. Only a definite mismatch discards the response and asks for a new
+// authorization. Any other failure of that request, including the context
+// ending, stores the renewed credential as unverified, because the provider
+// may already have spent the refresh token it replaced: custody never offers
+// an unverified credential for a provider request, and the next refresh
+// verifies it with its stored access token, sending no token request while
+// that token is still valid.
 func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1482,6 +1505,34 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	if state == StateLocked || state == StateUnavailable {
 		return settle(state, errors.New("credential custody is not ready"), credentialOutcome{status: state, reason: "credential custody is not ready"})
 	}
+	identityEndpoint := config.IdentityEndpoint
+	if identityEndpoint == "" {
+		identityEndpoint = identityEndpointFor(connection.Provider, connection.ServerURL, "")
+	}
+	// confirmIdentity settles a credential by the operator OAuth identity
+	// check: a renewed one when renewed is given, else the stored unverified
+	// one.
+	confirmIdentity := func(token tokenResponse, renewed *Credential) (string, error) {
+		err := m.verifyIdentity(ctx, connection, store.OAuthAttempt{IdentityEndpoint: identityEndpoint}, token)
+		switch {
+		case errors.Is(err, errIdentityMismatch):
+			return reauthorize("refreshed credential does not belong to the connection account", err)
+		case err != nil:
+			return settle(StateUnverified, err, credentialOutcome{credential: renewed, credentialState: StateUnverified, status: store.ConnectionExpired, reason: identityUnverifiedReason})
+		case renewed != nil:
+			return settle(StateReady, nil, credentialOutcome{credential: renewed, status: store.ConnectionActive, reason: "oauth credential renewed"})
+		default:
+			return settle(StateReady, nil, credentialOutcome{credentialState: StateReady, status: store.ConnectionActive, reason: "oauth credential identity verified"})
+		}
+	}
+	if state == StateUnverified && !hostedMCP && (record.Credential.ExpiresAt == 0 || record.Credential.ExpiresAt > m.now().UnixMilli()) {
+		// A renewed credential whose identity check did not complete: check
+		// it again with its own access token. Its refresh token stays unsent.
+		if ctx.Err() != nil {
+			return stopped()
+		}
+		return confirmIdentity(tokenResponse{AccessToken: record.Credential.AccessToken, TokenType: record.Credential.TokenType}, nil)
+	}
 	if record.Credential.RefreshToken == "" {
 		return settle(StateExpired, errors.New("credential expired and has no refresh token"), credentialOutcome{credentialState: StateExpired, status: store.ConnectionExpired, reason: "access token expired without a refresh token"})
 	}
@@ -1526,19 +1577,11 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	} else {
 		credential.ExpiresAt = 0
 	}
-	if hostedMCP {
-		if err = verifyHostedMCPIdentity(connection, token, false); err != nil {
-			return reauthorize("refreshed credential does not belong to the connection account and workspace", err)
-		}
-	} else {
-		identityEndpoint := config.IdentityEndpoint
-		if identityEndpoint == "" {
-			identityEndpoint = identityEndpointFor(connection.Provider, connection.ServerURL, "")
-		}
-		identityAttempt := store.OAuthAttempt{IdentityEndpoint: identityEndpoint}
-		if err = m.verifyIdentity(ctx, connection, identityAttempt, token); err != nil {
-			return StateUnavailable, err
-		}
+	if !hostedMCP {
+		return confirmIdentity(token, &credential)
+	}
+	if err = verifyHostedMCPIdentity(connection, token, false); err != nil {
+		return reauthorize("refreshed credential does not belong to the connection account and workspace", err)
 	}
 	return settle(StateReady, nil, credentialOutcome{credential: &credential, status: store.ConnectionActive, reason: "oauth credential renewed"})
 }
@@ -1557,7 +1600,7 @@ func (m *Manager) RenewExpired(ctx context.Context) error {
 		if inspectErr != nil || connection.AccountEpoch != config.AccountEpoch || (connection.Status != store.ConnectionActive && connection.Status != store.ConnectionExpired) {
 			continue
 		}
-		if m.CredentialState(ctx, config.ConnectionID) != StateExpired {
+		if state := m.CredentialState(ctx, config.ConnectionID); state != StateExpired && state != StateUnverified {
 			continue
 		}
 		refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

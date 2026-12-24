@@ -521,6 +521,7 @@ func TestApprovedConnectionStatusMappingCoversExactStates(t *testing.T) {
 		{store.ConnectionLocked, StatusLocked},
 		{auth.StateExpired, StatusDegraded},
 		{store.ConnectionExpired, StatusDegraded},
+		{auth.StateUnverified, StatusDegraded},
 		{auth.StateUnavailable, StatusUnavailable},
 		{store.ConnectionUnavailable, StatusUnavailable},
 		{auth.StateReauthRequired, StatusReauthRequired},

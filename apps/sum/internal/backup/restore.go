@@ -663,7 +663,8 @@ func reconcileStaged(ctx context.Context, databasePath, custodyDir string, rebas
 				}
 			} else {
 				desired := store.ConnectionReauthRequired
-				if state == auth.StateExpired {
+				if state == auth.StateExpired || state == auth.StateUnverified {
+					// Renewal refreshes or verifies the preserved credential.
 					desired = store.ConnectionExpired
 				}
 				if connection.Status != desired {

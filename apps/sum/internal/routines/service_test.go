@@ -37,6 +37,13 @@ func (c *memoryCustody) Put(_ context.Context, key string, credential auth.Crede
 	return nil
 }
 
+func (c *memoryCustody) PutState(_ context.Context, key string, credential auth.Credential, state string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.records[key] = auth.Record{Credential: credential, State: state}
+	return nil
+}
+
 func (c *memoryCustody) Get(_ context.Context, key string) (auth.Record, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

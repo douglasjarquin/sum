@@ -55,6 +55,9 @@ type oauthFixture struct {
 	invalid    *atomic.Bool
 	tokenHook  *atomic.Value
 	identity   *atomic.Value
+	// rotate makes the provider issue a new refresh token with every refresh
+	// and refuse the one it replaced, as a provider that rotates does.
+	rotate *atomic.Bool
 }
 
 func newOAuthFixture(t *testing.T, mode string) oauthFixture {
@@ -76,6 +79,10 @@ func newOAuthFixtureIn(t *testing.T, state hostedState, provider string) oauthFi
 	invalid := atomic.Bool{}
 	tokenHook := &atomic.Value{}
 	identity := &atomic.Value{}
+	rotate := &atomic.Bool{}
+	liveRefreshToken := &atomic.Value{}
+	liveRefreshToken.Store("refresh-token-one")
+	rotations := atomic.Int64{}
 	identity.Store(`{"sub":"acct","id":"acct","user_id":"acct","login":"acct","workspace_id":"ws-1"}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth2/v3/userinfo" || r.URL.Path == "/v1/users/me" || r.URL.Path == "/user" {
@@ -106,6 +113,17 @@ func newOAuthFixtureIn(t *testing.T, state hostedState, provider string) oauthFi
 			verifier.Store(r.Form.Get("code_verifier"))
 			_, _ = w.Write([]byte(`{"access_token":"access-token-one","refresh_token":"refresh-token-one","token_type":"Bearer","expires_in":3600}`))
 		case "refresh_token":
+			if rotate.Load() {
+				if invalid.Load() || r.Form.Get("refresh_token") != liveRefreshToken.Load() {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+					return
+				}
+				rotation := strconv.FormatInt(rotations.Add(1), 10)
+				liveRefreshToken.Store("refresh-token-rotated-" + rotation)
+				_, _ = w.Write([]byte(`{"access_token":"access-token-rotated-` + rotation + `","refresh_token":"refresh-token-rotated-` + rotation + `","token_type":"Bearer","expires_in":3600}`))
+				return
+			}
 			if invalid.Load() || r.Form.Get("refresh_token") == "revoked-refresh-token" {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"revoked refresh-token-one"}`))
@@ -134,7 +152,7 @@ func newOAuthFixtureIn(t *testing.T, state hostedState, provider string) oauthFi
 	}
 	manager := NewManager(st, custody, server.Client(), clock.Now)
 	t.Cleanup(func() { _ = manager.Close() })
-	return oauthFixture{store: st, storePath: filepath.Join(state.root, "state.sqlite"), custody: custody, manager: manager, server: server, connection: connection, clock: clock, verifier: verifier, tokenCalls: &tokenCalls, invalid: &invalid, tokenHook: tokenHook, identity: identity}
+	return oauthFixture{store: st, storePath: filepath.Join(state.root, "state.sqlite"), custody: custody, manager: manager, server: server, connection: connection, clock: clock, verifier: verifier, tokenCalls: &tokenCalls, invalid: &invalid, tokenHook: tokenHook, identity: identity, rotate: rotate}
 }
 
 func loopbackRedirectURI(t *testing.T) string {
@@ -819,12 +837,15 @@ func TestOAuthRefreshVerifiesIdentityBeforeWritingCredential(t *testing.T) {
 	}
 	fixture.identity.Store(`{"sub":"different-account","id":"different-account","workspace_id":"ws-1"}`)
 	refreshState, err := fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
-	if err == nil || refreshState != StateUnavailable || !strings.Contains(err.Error(), "browser account does not match") {
+	if err == nil || refreshState != StateReauthRequired || !strings.Contains(err.Error(), "browser account does not match") {
 		t.Fatalf("mismatched refresh state=%s err=%v", refreshState, err)
 	}
 	record, getErr := fixture.custody.Get(t.Context(), key)
-	if getErr != nil || record.Credential.AccessToken != "access-token-one" {
-		t.Fatalf("mismatched refresh overwrote the existing credential: %+v %v", record, getErr)
+	if getErr != nil || record.Credential.AccessToken != "access-token-one" || record.State != StateReauthRequired {
+		t.Fatalf("mismatched refresh overwrote the existing credential or left it usable: %+v %v", record, getErr)
+	}
+	if connection, inspectErr := fixture.store.InspectConnection(t.Context(), fixture.connection.ConnectionID); inspectErr != nil || connection.Status != store.ConnectionReauthRequired {
+		t.Fatalf("mismatched refresh did not require reauthorization: %+v %v", connection, inspectErr)
 	}
 }
 
