@@ -47,10 +47,17 @@ func identityFails(base http.RoundTripper, fail func(*http.Request) (*http.Respo
 	})
 }
 
+// subject gives the fixture's connection to the shared refresh test helpers.
+func (f oauthFixture) subject() refreshSubject {
+	return refreshSubject{store: f.store, custody: f.custody, manager: f.manager, connection: f.connection, clock: f.clock, transport: f.manager.client.Transport, tokenRequests: func() int { return int(f.tokenCalls.Load()) }}
+}
+
 // A rotated credential whose identity could not be verified is stored, but
 // never as usable: custody reports it unverified, so no provider request uses
-// it, and the connection is expired. A later renewal verifies it with the
-// stored access token and sends no second token request.
+// it. The connection keeps its status, so its pending provider question and
+// action intent are untouched, and only its health says the credential is
+// unverified. A later renewal verifies it with the stored access token and
+// sends no second token request.
 func TestRefreshKeepsARotatedCredentialWhoseIdentityCouldNotBeVerified(t *testing.T) {
 	cases := []struct {
 		name string
@@ -82,6 +89,7 @@ func TestRefreshKeepsARotatedCredentialWhoseIdentityCouldNotBeVerified(t *testin
 		t.Run(tc.name, func(t *testing.T) {
 			// Its own state, so renewal reaches only this connection.
 			fixture := expiredRotatingOperator(t, newHostedState(t))
+			rows := seedPendingRows(t, fixture.subject())
 			before := fixture.record(t)
 			tokens := fixture.tokenCalls.Load()
 			ctx, cancel := context.WithCancel(t.Context())
@@ -104,8 +112,11 @@ func TestRefreshKeepsARotatedCredentialWhoseIdentityCouldNotBeVerified(t *testin
 			if stored.State != StateUnverified || fixture.custody.State(t.Context(), CredentialKey(fixture.connection.ConnectionID, fixture.connection.AccountEpoch)) != StateUnverified || fixture.manager.CredentialState(t.Context(), fixture.connection.ConnectionID) != StateUnverified {
 				t.Fatalf("the unverified credential is stored as %s, want %s", stored.State, StateUnverified)
 			}
-			if connection.Status != store.ConnectionExpired || connection.HealthReason != identityUnverifiedReason {
-				t.Fatalf("the connection is %s (%s), want %s (%s)", connection.Status, connection.HealthReason, store.ConnectionExpired, identityUnverifiedReason)
+			if connection.Status != store.ConnectionActive || connection.HealthState != StateUnverified || connection.HealthReason != IdentityUnverifiedReason {
+				t.Fatalf("the connection is %s, health %s (%s), want it still %s with health %s (%s)", connection.Status, connection.HealthState, connection.HealthReason, store.ConnectionActive, StateUnverified, IdentityUnverifiedReason)
+			}
+			if question, intent := rows.states(t, fixture.store); question != "pending" || intent != "pending" {
+				t.Fatalf("an identity check that did not complete moved the question to %s and the intent to %s", question, intent)
 			}
 
 			// The identity endpoint answers again: renewal verifies the stored
@@ -121,8 +132,11 @@ func TestRefreshKeepsARotatedCredentialWhoseIdentityCouldNotBeVerified(t *testin
 			if verified.Credential != stored.Credential || verified.State != StateReady {
 				t.Fatalf("after verification the credential changed or is %s, want the stored one %s", verified.State, StateReady)
 			}
-			if connection.Status != store.ConnectionActive || connection.HealthReason != "oauth credential identity verified" {
-				t.Fatalf("after verification the connection is %s (%s)", connection.Status, connection.HealthReason)
+			if connection.Status != store.ConnectionActive || connection.HealthState != "ready" || connection.HealthReason != "oauth credential identity verified" {
+				t.Fatalf("after verification the connection is %s, health %s (%s)", connection.Status, connection.HealthState, connection.HealthReason)
+			}
+			if question, intent := rows.states(t, fixture.store); question != "pending" || intent != "pending" {
+				t.Fatalf("verification moved the question to %s and the intent to %s", question, intent)
 			}
 		})
 	}
@@ -157,7 +171,7 @@ func TestRefreshRenewsAnUnverifiedCredentialWithItsRotatedRefreshToken(t *testin
 // authorization, whether it comes with the token response or with the later
 // check of an unverified credential. Neither sends a token request afterwards.
 func TestRefreshIdentityMismatchRequiresReauthorization(t *testing.T) {
-	const otherAccount = `{"sub":"different-account","id":"different-account","workspace_id":"ws-1"}`
+	const otherAccount = `{"sub":"different-account","email":"different@example.test","id":"different-account","workspace_id":"ws-1"}`
 	t.Run("with the token response", func(t *testing.T) {
 		fixture := expiredRotatingOperator(t, newHostedState(t))
 		before := fixture.record(t)

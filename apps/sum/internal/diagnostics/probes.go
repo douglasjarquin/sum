@@ -380,7 +380,7 @@ func checkConnections(runtimeDir string, info store.Info, inspectErr error) Chec
 	action := ""
 	if worst != StatusOK {
 		summary = "connections or credential custody require attention"
-		action = "inspect the listed correlation IDs; reauthenticate only the affected connection or settle the pending recovery state"
+		action = "inspect the listed correlation IDs; run sum connections oauth refresh CONNECTION_ID to retry an expired, unverified, or unavailable credential, reauthenticate only the affected connection with sum connections oauth start, or settle the pending recovery state"
 	}
 	return Check{Name: "connections", Status: worst, Summary: summary, Action: action, Details: details, CorrelationIDs: correlation}
 }

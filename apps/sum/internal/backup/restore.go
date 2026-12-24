@@ -661,14 +661,29 @@ func reconcileStaged(ctx context.Context, databasePath, custodyDir string, rebas
 					}
 					after = store.ConnectionActive
 				}
+			} else if state == auth.StateUnverified && (connection.Status == store.ConnectionActive || connection.Status == store.ConnectionExpired || connection.Status == store.ConnectionUnavailable) {
+				// A preserved credential whose identity check is pending is
+				// never used, whatever the status, so the connection keeps its
+				// status, as it does when a live identity check cannot
+				// complete, and its provider questions and action intents stay
+				// as they are. Renewal verifies the credential, and an
+				// unavailable connection recovers once renewal reads it.
+				if connection.Status != store.ConnectionUnavailable && (connection.HealthState != auth.StateUnverified || connection.HealthReason != auth.IdentityUnverifiedReason) {
+					if _, err = database.UpdateConnectionHealth(ctx, connection.ConnectionID, auth.StateUnverified, auth.IdentityUnverifiedReason, now); err != nil {
+						database.Close()
+						return nil, nil, 0, err
+					}
+				}
 			} else {
 				desired := store.ConnectionReauthRequired
+				reason := "credential custody is unavailable or non-ready after restore; reauthenticate this connection before provider writes"
 				if state == auth.StateExpired || state == auth.StateUnverified {
 					// Renewal refreshes or verifies the preserved credential.
 					desired = store.ConnectionExpired
+					reason = "the credential preserved through restore needs renewal or identity verification before use; the next renewal or oauth refresh retries it, or run oauth start to authorize it again"
 				}
 				if connection.Status != desired {
-					updated, updateErr := database.SetConnectionStatus(ctx, connection.ConnectionID, desired, "credential custody is unavailable or non-ready after restore; reauthenticate this connection before provider writes", now)
+					updated, updateErr := database.SetConnectionStatus(ctx, connection.ConnectionID, desired, reason, now)
 					if updateErr != nil {
 						database.Close()
 						return nil, nil, 0, updateErr

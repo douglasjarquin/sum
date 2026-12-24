@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -752,15 +753,25 @@ func identityPathValues(document any, paths ...string) []string {
 	return values
 }
 
-func accountIdentityValues(provider string, document any) []string {
+// accountIdentityPaths names the identity document fields that together name
+// a provider account; a connection's account ID is one of them.
+func accountIdentityPaths(provider string) []string {
 	switch provider {
 	case "google":
-		return identityPathValues(document, "sub", "email")
+		return []string{"sub", "email"}
 	case "github":
-		return identityPathValues(document, "id", "login")
+		return []string{"id", "login"}
 	default:
 		return nil
 	}
+}
+
+func accountIdentityValues(provider string, document any) []string {
+	paths := accountIdentityPaths(provider)
+	if paths == nil {
+		return nil
+	}
+	return identityPathValues(document, paths...)
 }
 
 func identityMatch(values []string, want string) bool {
@@ -773,9 +784,21 @@ func identityMatch(values []string, want string) bool {
 }
 
 // errIdentityMismatch reports that the identity endpoint named another account
-// than the connection's. It is definite evidence about the credential, unlike
-// every other identity verification failure, which only leaves it unverified.
+// than the connection's: it returned every field that names an account, and
+// none is the connection's account ID. It is definite evidence about the
+// credential, unlike every other identity verification failure, which only
+// leaves it unverified.
 var errIdentityMismatch = errors.New("oauth identity verification failed: browser account does not match the connection account")
+
+// errIdentityInconclusive reports a successful identity response that does not
+// name a whole account: an empty, partial, or unrecognized document is no
+// evidence of another account.
+var errIdentityInconclusive = errors.New("oauth identity verification response did not name the whole account identity")
+
+// errIdentityTokenRejected reports that the identity endpoint refused the
+// access token itself (401 or 403), which says the token is unusable, not
+// which account it belongs to.
+var errIdentityTokenRejected = errors.New("oauth identity verification endpoint rejected the access token")
 
 func (m *Manager) verifyIdentity(ctx context.Context, connection store.Connection, attempt store.OAuthAttempt, token tokenResponse) error {
 	if attempt.IdentityEndpoint == "" {
@@ -796,21 +819,33 @@ func (m *Manager) verifyIdentity(ctx context.Context, connection store.Connectio
 		return errors.New("oauth identity verification request failed")
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024+1))
-	if err != nil || len(body) > 64*1024 {
-		return errors.New("oauth identity verification response could not be read")
+	// The status alone decides a refusal and every other non-2xx answer, so
+	// a body that is too large or fails mid-read cannot turn a refusal into
+	// an inconclusive answer.
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		return errIdentityTokenRejected
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return errors.New("oauth identity verification endpoint rejected the credential")
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024+1))
+	if err != nil || len(body) > 64*1024 {
+		return errors.New("oauth identity verification response could not be read")
 	}
 	var document any
 	if err = json.Unmarshal(body, &document); err != nil {
 		return errors.New("oauth identity verification response was not valid JSON")
 	}
-	if !identityMatch(accountIdentityValues(connection.Provider, document), connection.AccountID) {
+	paths := accountIdentityPaths(connection.Provider)
+	values := identityPathValues(document, paths...)
+	switch {
+	case identityMatch(values, connection.AccountID):
+		return nil
+	case len(paths) == 0 || len(values) < len(paths):
+		return errIdentityInconclusive
+	default:
 		return errIdentityMismatch
 	}
-	return nil
 }
 
 func (m *Manager) setConnectionStatus(ctx context.Context, connectionID, status, reason string) {
@@ -847,13 +882,12 @@ func restoreCredentialSnapshot(ctx context.Context, custody Custody, key string,
 	if !snapshot.exists {
 		return custody.Delete(ctx, key)
 	}
-	if err := custody.Put(ctx, key, snapshot.record.Credential); err != nil {
-		return err
+	state := snapshot.record.State
+	if state == "" {
+		state = StateReady
 	}
-	if snapshot.record.State != "" && snapshot.record.State != StateReady {
-		return custody.MarkState(ctx, key, snapshot.record.State)
-	}
-	return nil
+	// One write, so a restored credential is never readable in another state.
+	return custody.PutState(ctx, key, snapshot.record.Credential, state)
 }
 
 func (m *Manager) settleFailedActivation(ctx context.Context, connectionID, accountEpoch, credentialKey string, snapshot credentialSnapshot) error {
@@ -959,10 +993,60 @@ func RecoveryDue(status, credentialState string) bool {
 	return status == store.ConnectionUnavailable && credentialState != StateUnavailable && credentialState != StateLocked
 }
 
-// identityUnverifiedReason explains a connection whose refreshed credential is
+// IdentityUnverifiedReason explains a connection whose refreshed credential is
 // stored but not yet usable, because the identity check after its token
-// response did not complete.
-const identityUnverifiedReason = "oauth credential was renewed but its account could not be verified, so it is not used yet; the next renewal or oauth refresh verifies it without a new token request"
+// response did not complete. Restore gives the same reason to a connection
+// whose preserved credential is unverified.
+const IdentityUnverifiedReason = "oauth credential was renewed but its account could not be verified yet, so it is not used; renewal and oauth refresh retry the check, with no new token request while its access token is valid; if the check keeps failing, run oauth start to authorize it again"
+
+// identityTokenRejectedReason explains an unverified credential renewed
+// because the identity endpoint refused its access token: the renewed one is
+// verified by the next refresh, and a refusal of it too is conclusive.
+const identityTokenRejectedReason = "the identity endpoint rejected the unverified oauth credential's access token, so it was renewed with its refresh token and is not used yet; the next renewal or oauth refresh verifies it; if the identity endpoint rejects the renewed one too, run oauth start to authorize it again"
+
+// identityTokenRefusedReason explains an unverified credential whose access
+// token, just issued by a token request, the identity endpoint refused: the
+// next refresh renews it once more, and a refusal of that one is conclusive.
+const identityTokenRefusedReason = "the identity endpoint rejected the renewed oauth credential's access token, so it is not used; the next renewal or oauth refresh renews it once more; if the identity endpoint rejects that one too, run oauth start to authorize it again"
+
+// identityRefusedAfterRenewalReason explains a connection whose credential,
+// obtained because the identity endpoint refused the access token before it,
+// was refused too: no further token or identity request is sent.
+const identityRefusedAfterRenewalReason = "the identity endpoint also rejected the access token renewed after it rejected the previous one, so no further token or identity request is sent; run oauth start to authorize it again"
+
+// Values of Credential.IdentityRefusal. A refusal of an access token issued
+// after an earlier refusal in the same grant, with no acceptance since, is
+// conclusive: the grant needs a new authorization.
+const (
+	// identityRefused marks a credential whose own access token, issued by
+	// a token request, the identity endpoint refused. The credential that
+	// replaces it is the one fresh attempt.
+	identityRefused = "refused"
+	// identityRenewedAfterRefusal marks a credential obtained by a token
+	// request after a refusal and not accepted since. A refusal of its
+	// access token requires a new authorization.
+	identityRenewedAfterRefusal = "renewed_after_refusal"
+)
+
+// identityRenewalAfterRefusalFailedReason explains an unverified credential
+// whose access token the identity endpoint refused, and whose renewal with
+// its refresh token then failed without a definite answer: nothing about the
+// grant was decided, so the next refresh tries the renewal again.
+const identityRenewalAfterRefusalFailedReason = "the identity endpoint rejected the unverified oauth credential's access token, and renewing it with its refresh token could not complete, so it is not used; the next renewal or oauth refresh tries the renewal again; if it keeps failing, run oauth start to authorize it again"
+
+// custodyWriteFailedReason explains a connection whose refresh could not
+// record its outcome in credential custody: custody still holds a credential
+// that is not ready, and the health gives that credential's state.
+const custodyWriteFailedReason = "credential custody could not record the outcome of the last oauth refresh, so the credential it holds is not used; the next renewal or oauth refresh tries again; if it keeps failing, run oauth start to authorize it again"
+
+// identityTokenRejectedWithoutRefreshReason explains an unverified credential
+// whose access token the identity endpoint refused and which has no refresh
+// token to renew it with.
+const identityTokenRejectedWithoutRefreshReason = "the identity endpoint rejected the unverified oauth credential's access token and it has no refresh token; run oauth start to authorize it again"
+
+// errCustodyWrite reports that a settlement could not write credential
+// custody; nothing after that write was applied.
+var errCustodyWrite = errors.New("oauth credential custody write failed")
 
 func issuedUnder(config store.OAuthConfig) IssuedUnder {
 	return IssuedUnder{Issuer: config.Issuer, Resource: config.Resource, ClientID: config.ClientID, TokenEndpoint: config.TokenEndpoint}
@@ -993,6 +1077,16 @@ type credentialOutcome struct {
 	credentialState string
 	status          string
 	reason          string
+	// unverified, when set, records that the credential stays unverified
+	// after an identity check that did not complete: the connection keeps
+	// its status and its health gives this reason. An unavailable connection
+	// whose credential the refresh read becomes expired instead.
+	unverified string
+	// pending, with an unverified credentialState, is the health reason a
+	// connection whose health reads ready gets while its credential waits
+	// for the identity check this refresh sends next. The status is left to
+	// the settlement after that check.
+	pending string
 }
 
 // settleCredential applies an outcome under the connection lock as one guarded
@@ -1005,7 +1099,12 @@ type credentialOutcome struct {
 // status too unless the refresh read its credential from custody: custody is
 // then readable again, and the connection takes the active, expired, or
 // reauth_required status the outcome records, with a reason saying it
-// recovered.
+// recovered. A connection's health never reads ready over a credential
+// custody does not offer: an outcome that stores a credential as unverified
+// records the unverified health before the custody write, and a custody write
+// that fails ends the settlement with an error before any status change,
+// with the health giving the state custody holds (see custodyWriteFailed). A
+// status and reason the connection already has are not written again.
 //
 // Once begun, a settlement finishes even if the caller gives up meanwhile:
 // after a token request a rotated refresh token is spent, and a half-applied
@@ -1039,20 +1138,44 @@ func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig,
 	if read != nil && (!snapshot.exists || snapshot.record.Credential != *read) {
 		return errAuthorizationReplaced
 	}
+	now := m.now().UnixMilli()
+	// Health never reads ready over a credential custody does not offer. An
+	// outcome that stores a credential as unverified writes the unverified
+	// health first, so no reader, and no restart between the two writes,
+	// sees ready health over it. A failed health write does not stop the
+	// custody write, which keeps a renewed credential; it is tried again
+	// after it when the outcome records one.
+	if healthReason := cmp.Or(outcome.unverified, outcome.pending); healthReason != "" && outcome.credentialState == StateUnverified && connection.HealthState == StateReady && connection.Status != store.ConnectionUnavailable {
+		if m.noteUnverified(ctx, connection, healthReason, now) == nil {
+			connection.HealthState, connection.HealthReason = StateUnverified, healthReason
+		}
+	}
+	// A custody write that fails stops the settlement before any status
+	// change, so no connection is activated over a credential custody still
+	// holds in another state.
 	switch {
 	case outcome.credential != nil && outcome.credentialState != "":
 		// One write, so the credential is never readable in another state.
 		if err = m.custody.PutState(ctx, credentialKey, *outcome.credential, outcome.credentialState); err != nil {
-			return errors.New("oauth credential custody write failed")
+			return m.custodyWriteFailed(ctx, connection, credentialKey, now)
 		}
 	case outcome.credential != nil:
 		if err = m.custody.Put(ctx, credentialKey, *outcome.credential); err != nil {
-			return errors.New("oauth credential custody write failed")
+			return m.custodyWriteFailed(ctx, connection, credentialKey, now)
 		}
 	case outcome.credentialState != "" && snapshot.exists:
-		_ = m.custody.MarkState(ctx, credentialKey, outcome.credentialState)
+		if err = m.custody.MarkState(ctx, credentialKey, outcome.credentialState); err != nil {
+			return m.custodyWriteFailed(ctx, connection, credentialKey, now)
+		}
 	}
-	now := m.now().UnixMilli()
+	if outcome.unverified != "" {
+		if connection.Status != store.ConnectionUnavailable || read == nil {
+			return m.noteUnverified(ctx, connection, outcome.unverified, now)
+		}
+		// Custody reads again, so the connection leaves unavailable; its
+		// credential is not usable yet.
+		outcome.status, outcome.reason = store.ConnectionExpired, outcome.unverified
+	}
 	held := heldConnectionStatus(connection.Status)
 	if held && connection.Status == store.ConnectionUnavailable && read != nil {
 		switch outcome.status {
@@ -1062,7 +1185,15 @@ func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig,
 		}
 	}
 	switch {
-	case outcome.status == "" || held:
+	case outcome.status == "":
+		return nil
+	case held:
+		// A paused connection keeps its status, but its health stops
+		// reporting a credential that is verified now.
+		if connection.Status == store.ConnectionPaused && outcome.status == store.ConnectionActive && connection.HealthState == StateUnverified {
+			_, err = m.store.UpdateConnectionHealth(ctx, connectionID, StateReady, outcome.reason, now)
+			return err
+		}
 		return nil
 	case outcome.status == store.ConnectionActive:
 		if !activatableConnectionStatus(connection.Status) {
@@ -1078,10 +1209,47 @@ func (m *Manager) settleCredential(ctx context.Context, under store.OAuthConfig,
 			return err
 		}
 		return nil
+	case connection.Status == outcome.status && connection.HealthState == outcome.status && connection.HealthReason == outcome.reason:
+		// A retry that changes nothing writes nothing: no row update, no
+		// event, and no second invalidation.
+		return nil
 	default:
 		_, err = m.store.SetConnectionStatus(ctx, connectionID, outcome.status, outcome.reason, now)
 		return err
 	}
+}
+
+// noteUnverified records, in the connection's health only, that its
+// credential is unverified and why. The status stays: an unverified
+// credential is never used for a provider request whatever the status, so
+// pending provider questions and action intents are left as they are. A
+// locked connection keeps the health its lock gave it, and a health that
+// already says this is not written again.
+func (m *Manager) noteUnverified(ctx context.Context, connection store.Connection, reason string, now int64) error {
+	if connection.Status == store.ConnectionLocked || (connection.HealthState == StateUnverified && connection.HealthReason == reason) {
+		return nil
+	}
+	_, err := m.store.UpdateConnectionHealth(ctx, connection.ConnectionID, StateUnverified, reason, now)
+	return err
+}
+
+// custodyWriteFailed ends a settlement whose custody write failed, with
+// errCustodyWrite. Custody holds what it held before, or what the failed
+// write left, and no outcome after the write was applied. Unless custody
+// holds a ready credential, the connection's health gives the state it does
+// hold, with custodyWriteFailedReason, so it neither reads ready nor reports
+// an outcome custody did not record. The status is unchanged; a locked or
+// unavailable connection keeps the health its status gave it, and a health
+// that already says this is not written again.
+func (m *Manager) custodyWriteFailed(ctx context.Context, connection store.Connection, credentialKey string, now int64) error {
+	state := m.custody.State(ctx, credentialKey)
+	if state == StateReady || connection.Status == store.ConnectionLocked || connection.Status == store.ConnectionUnavailable || (connection.HealthState == state && connection.HealthReason == custodyWriteFailedReason) {
+		return errCustodyWrite
+	}
+	if _, err := m.store.UpdateConnectionHealth(ctx, connection.ConnectionID, state, custodyWriteFailedReason, now); err != nil {
+		return errors.Join(errCustodyWrite, err)
+	}
+	return errCustodyWrite
 }
 
 // RetirePreDiscoveryCredentials asks every hosted MCP connection authorized
@@ -1450,13 +1618,38 @@ func (m *Manager) CredentialState(ctx context.Context, connectionID string) stri
 // refresh. Refresh makes no discovery or metadata request.
 //
 // Operator OAuth verifies a token response's identity with a request of its
-// own. Only a definite mismatch discards the response and asks for a new
-// authorization. Any other failure of that request, including the context
-// ending, stores the renewed credential as unverified, because the provider
-// may already have spent the refresh token it replaced: custody never offers
-// an unverified credential for a provider request, and the next refresh
-// verifies it with its stored access token, sending no token request while
-// that token is still valid.
+// own. It first stores the renewed credential as unverified, because the
+// provider may already have spent the refresh token it replaced, and custody
+// never offers an unverified credential for a provider request. A match then
+// marks it ready and activates the connection. Only a definite mismatch, a
+// response naming every account field with none the connection's, puts the
+// previous credential back as reauth_required and asks for a new
+// authorization. Any other failure, including an empty or partial response or
+// the context ending, leaves the credential unverified: the connection keeps
+// its status, so pending provider questions and action intents are untouched,
+// and only its health says why.
+//
+// The next refresh verifies an unverified credential with its stored access
+// token, sending no token request while that token is still valid. If the
+// identity endpoint refuses that access token (401 or 403), the refresh
+// renews it with the stored refresh token instead, and the refresh after that
+// verifies the new credential. A renewal there that fails with anything but
+// a definite invalid_grant or invalid_client decides nothing: the credential
+// stays unverified, the status stays, and the next refresh tries again. One
+// refresh therefore sends at most one token request and one identity request.
+//
+// A refusal (401 or 403) is conclusive only once a fresh token was tried. The
+// credential records the refusals since its grant was last accepted
+// (Credential.IdentityRefusal): a credential renewed because the access token
+// before it was refused is marked identityRenewedAfterRefusal, and a refusal of
+// its own access token then requires a new authorization, with no further
+// token or identity request. A refusal of an access token a token request
+// just issued, with no earlier refusal, marks it identityRefused, so the
+// credential that replaces it is the fresh attempt. A transient failure keeps
+// the mark; a match clears it in the same write that marks the credential
+// ready. A grant whose identity endpoint refuses every access token therefore
+// reaches reauth_required after at most three token and three identity
+// requests.
 func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1496,10 +1689,13 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 			return StateReauthRequired, settleErr
 		case errors.Is(settleErr, errAuthorizationReplaced):
 			return m.CredentialState(ctx, connectionID), settleErr
-		case outcome.credential != nil:
+		case outcome.credential != nil && outcome.credentialState != StateReady && !errors.Is(settleErr, errCustodyWrite):
 			return StateUnavailable, settleErr
 		default:
-			return state, errors.Join(cause, settleErr)
+			// Report the state custody actually holds, never the one the
+			// outcome meant to reach: a custody write that failed left
+			// custody readable, holding what it held before.
+			return m.CredentialState(context.WithoutCancel(ctx), connectionID), errors.Join(cause, settleErr)
 		}
 	}
 	reauthorize := func(reason string, cause error) (string, error) {
@@ -1549,29 +1745,51 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	if identityEndpoint == "" {
 		identityEndpoint = identityEndpointFor(connection.Provider, connection.ServerURL, "")
 	}
-	// confirmIdentity settles a credential by the operator OAuth identity
-	// check: a renewed one when renewed is given, else the stored unverified
-	// one.
-	confirmIdentity := func(token tokenResponse, renewed *Credential) (string, error) {
-		err := m.verifyIdentity(ctx, connection, store.OAuthAttempt{IdentityEndpoint: identityEndpoint}, token)
-		switch {
-		case errors.Is(err, errIdentityMismatch):
-			return reauthorize("refreshed credential does not belong to the connection account", err)
-		case err != nil:
-			return settle(StateUnverified, err, credentialOutcome{credential: renewed, credentialState: StateUnverified, status: store.ConnectionExpired, reason: identityUnverifiedReason})
-		case renewed != nil:
-			return settle(StateReady, nil, credentialOutcome{credential: renewed, status: store.ConnectionActive, reason: "oauth credential renewed"})
-		default:
-			return settle(StateReady, nil, credentialOutcome{credentialState: StateReady, status: store.ConnectionActive, reason: "oauth credential identity verified"})
-		}
+	identityAttempt := store.OAuthAttempt{IdentityEndpoint: identityEndpoint}
+	// stillUnverified leaves the stored credential unverified: the
+	// connection keeps its status, and its health gives the reason.
+	stillUnverified := func(reason string, cause error) (string, error) {
+		return settle(StateUnverified, cause, credentialOutcome{unverified: reason})
 	}
+	// verified marks the stored credential ready and activates the
+	// connection. A refusal mark is cleared in the same custody write, so a
+	// later refusal starts counting again.
+	verified := func(stored Credential, reason string) (string, error) {
+		outcome := credentialOutcome{credentialState: StateReady, status: store.ConnectionActive, reason: reason}
+		if stored.IdentityRefusal != "" {
+			stored.IdentityRefusal = ""
+			outcome.credential = &stored
+		}
+		return settle(StateReady, nil, outcome)
+	}
+	// tokenRejected is set when the identity endpoint refused the stored
+	// unverified credential's access token. The refresh then renews it, and
+	// sends no second identity request: the next refresh verifies the new
+	// credential, so one refresh sends at most one identity request.
+	tokenRejected := false
 	if state == StateUnverified && !hostedMCP && (record.Credential.ExpiresAt == 0 || record.Credential.ExpiresAt > m.now().UnixMilli()) {
 		// A renewed credential whose identity check did not complete: check
-		// it again with its own access token. Its refresh token stays unsent.
+		// it again with its own access token. Its refresh token stays unsent
+		// unless the endpoint refuses that access token.
 		if ctx.Err() != nil {
 			return stopped()
 		}
-		return confirmIdentity(tokenResponse{AccessToken: record.Credential.AccessToken, TokenType: record.Credential.TokenType}, nil)
+		err = m.verifyIdentity(ctx, connection, identityAttempt, tokenResponse{AccessToken: record.Credential.AccessToken, TokenType: record.Credential.TokenType})
+		switch {
+		case err == nil:
+			return verified(record.Credential, "oauth credential identity verified")
+		case errors.Is(err, errIdentityMismatch):
+			return reauthorize("refreshed credential does not belong to the connection account", err)
+		case !errors.Is(err, errIdentityTokenRejected):
+			return stillUnverified(IdentityUnverifiedReason, err)
+		case record.Credential.IdentityRefusal == identityRenewedAfterRefusal:
+			// This credential is the fresh attempt that followed a refusal,
+			// and its access token is refused too.
+			return reauthorize(identityRefusedAfterRenewalReason, err)
+		case record.Credential.RefreshToken == "":
+			return reauthorize(identityTokenRejectedWithoutRefreshReason, err)
+		}
+		tokenRejected = true
 	}
 	if record.Credential.RefreshToken == "" {
 		return settle(StateExpired, errors.New("credential expired and has no refresh token"), credentialOutcome{credentialState: StateExpired, status: store.ConnectionExpired, reason: "access token expired without a refresh token"})
@@ -1603,6 +1821,14 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 		if hostedMCP && errorCode == "invalid_client" {
 			return reauthorize(rejectedMCPClientReason, errors.New(rejectedMCPClientReason))
 		}
+		if tokenRejected && errorCode != "invalid_client" {
+			// Renewing a credential whose access token the identity
+			// endpoint refused decided nothing about the grant, and that
+			// access token has not expired: the credential stays
+			// unverified, the status stays, and the next refresh tries
+			// the renewal again.
+			return stillUnverified(identityRenewalAfterRefusalFailedReason, err)
+		}
 		return settle(StateExpired, err, credentialOutcome{status: store.ConnectionExpired, reason: "oauth token refresh failed"})
 	}
 	credential := record.Credential
@@ -1617,13 +1843,56 @@ func (m *Manager) Refresh(ctx context.Context, connectionID string) (string, err
 	} else {
 		credential.ExpiresAt = 0
 	}
-	if !hostedMCP {
-		return confirmIdentity(token, &credential)
+	// A credential renewed after a refusal, in this refresh or an earlier
+	// one with no acceptance since, is the fresh attempt: a refusal of its
+	// access token is conclusive.
+	credential.IdentityRefusal = ""
+	if !hostedMCP && (tokenRejected || record.Credential.IdentityRefusal != "") {
+		credential.IdentityRefusal = identityRenewedAfterRefusal
 	}
-	if err = verifyHostedMCPIdentity(connection, token, false); err != nil {
-		return reauthorize("refreshed credential does not belong to the connection account and workspace", err)
+	if hostedMCP {
+		if err = verifyHostedMCPIdentity(connection, token, false); err != nil {
+			return reauthorize("refreshed credential does not belong to the connection account and workspace", err)
+		}
+		return settle(StateReady, nil, credentialOutcome{credential: &credential, status: store.ConnectionActive, reason: "oauth credential renewed"})
 	}
-	return settle(StateReady, nil, credentialOutcome{credential: &credential, status: store.ConnectionActive, reason: "oauth credential renewed"})
+	// Operator OAuth keeps the renewed credential, unverified, before its
+	// identity request: the provider may already have retired the refresh
+	// token it replaced, so a process that stops during that request still
+	// has the live one. A connection whose health reads ready says it is
+	// unverified first, with the reason that stands if the check is
+	// interrupted.
+	pending := IdentityUnverifiedReason
+	if tokenRejected {
+		pending = identityTokenRejectedReason
+	}
+	if kept, keepErr := settle(StateUnverified, nil, credentialOutcome{credential: &credential, credentialState: StateUnverified, pending: pending}); keepErr != nil {
+		return kept, keepErr
+	}
+	previous := record.Credential
+	read = &credential
+	if tokenRejected {
+		return stillUnverified(identityTokenRejectedReason, errors.New("oauth identity verification endpoint rejected the stored access token; the renewed credential is verified by the next refresh"))
+	}
+	err = m.verifyIdentity(ctx, connection, identityAttempt, token)
+	switch {
+	case err == nil:
+		return verified(credential, "oauth credential renewed")
+	case errors.Is(err, errIdentityMismatch):
+		// Another account's credential is not kept: custody holds the
+		// previous one again, unusable, until a new authorization.
+		return settle(StateReauthRequired, err, credentialOutcome{credential: &previous, credentialState: StateReauthRequired, status: store.ConnectionReauthRequired, reason: "refreshed credential does not belong to the connection account"})
+	case errors.Is(err, errIdentityTokenRejected) && credential.IdentityRefusal == identityRenewedAfterRefusal:
+		return reauthorize(identityRefusedAfterRenewalReason, err)
+	case errors.Is(err, errIdentityTokenRejected):
+		// The first refusal since the grant was last accepted: the
+		// credential that replaces this one is the fresh attempt.
+		refused := credential
+		refused.IdentityRefusal = identityRefused
+		return settle(StateUnverified, err, credentialOutcome{credential: &refused, credentialState: StateUnverified, unverified: identityTokenRefusedReason})
+	default:
+		return stillUnverified(IdentityUnverifiedReason, err)
+	}
 }
 
 func (m *Manager) RenewExpired(ctx context.Context) error {

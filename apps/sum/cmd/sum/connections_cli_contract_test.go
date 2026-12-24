@@ -216,3 +216,18 @@ func TestPrintRedactedJSONRedactsNestedProviderQuestionProofFields(t *testing.T)
 		t.Fatalf("CLI JSON did not show redacted replacement:\n%s", output)
 	}
 }
+
+// A failed oauth refresh names what resolves it: a retry, unless the
+// credential needs a new authorization, and oauth start either way.
+func TestRefreshFailureGuidanceNamesTheRetryAndOAuthStart(t *testing.T) {
+	for _, state := range []string{"expired", "unverified", "unavailable"} {
+		got := refreshFailureGuidance("conn-1", state)
+		if !strings.Contains(got, "sum connections oauth refresh conn-1 again to retry") || !strings.Contains(got, "sum connections oauth start conn-1") || !strings.Contains(got, state) {
+			t.Errorf("guidance for %s: %q", state, got)
+		}
+	}
+	got := refreshFailureGuidance("conn-1", "reauth_required")
+	if strings.Contains(got, "oauth refresh") || !strings.Contains(got, "sum connections oauth start conn-1") {
+		t.Errorf("guidance for reauth_required: %q", got)
+	}
+}

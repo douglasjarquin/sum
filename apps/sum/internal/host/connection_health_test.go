@@ -90,3 +90,34 @@ func TestConnectionHealthRecoversAnUnavailableConnection(t *testing.T) {
 		t.Fatalf("after the health check the connection is %s (%s)", health.Connection.Status, health.Connection.HealthReason)
 	}
 }
+
+// A health check whose refresh fails still answers with the connection as that
+// refresh settled it, not as it stood before.
+func TestConnectionHealthReturnsTheSettledConnectionWhenItsRefreshFails(t *testing.T) {
+	fake := mcpauthtest.New(t, mcpauthtest.Options{})
+	fake.Identity = map[string]any{"user_id": "acct-1", "workspace_id": "ws-1"}
+	dir := hostDir(t)
+	h, done := startTestHost(t, dir)
+	defer func() { stopTestHost(t, h, done) }()
+	socket := filepath.Join(dir, "host.sock")
+	connection := connectThroughHost(t, socket, fake)
+	ctx := context.Background()
+	key := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
+	record, err := h.custody.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An expired credential whose refresh grant the provider no longer knows.
+	record.Credential.RefreshToken = "revoked-refresh-token"
+	record.Credential.ExpiresAt = 1
+	if err = h.custody.Put(ctx, key, record.Credential); err != nil {
+		t.Fatal(err)
+	}
+	health, err := protocol.Call(ctx, socket, protocol.Request{Command: "connection-health", ConnectionID: connection.ConnectionID})
+	if err == nil || health.CredentialState != auth.StateReauthRequired || health.Connection == nil {
+		t.Fatalf("health with a revoked grant: %+v %v", health, err)
+	}
+	if health.Connection.Status != store.ConnectionReauthRequired {
+		t.Fatalf("health answered the connection as %s (%s), not as the refresh settled it", health.Connection.Status, health.Connection.HealthReason)
+	}
+}

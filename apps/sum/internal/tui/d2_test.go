@@ -1341,6 +1341,19 @@ func TestD2ConnectionSurfaceShowsExactCredentialCustodyState(t *testing.T) {
 	}
 }
 
+// An active connection whose credential is unverified shows that in its list
+// line and its detail, not a healthy state.
+func TestD2ConnectionSurfaceShowsAnActiveConnectionsUnverifiedCredential(t *testing.T) {
+	reason := "oauth credential was renewed but its account could not be verified yet, so it is not used"
+	m := model{width: 120, height: 30, surface: "Connections", connections: []store.Connection{{ConnectionID: "cn_1", Provider: "google", Status: "active", HealthState: "unverified", HealthReason: reason, AccountLabel: "Research"}}, selectedConnectionID: "cn_1", credentialStates: map[string]string{"cn_1": "unverified"}}
+	content := m.View().Content
+	for _, want := range []string{"status active · health unverified", "Credential custody state unverified", "Health reason " + reason} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("connection surface missing %q:\n%s", want, content)
+		}
+	}
+}
+
 func TestD2EveryOutboxEligibleMutationRoundTripsWithExactRequestID(t *testing.T) {
 	for _, command := range outboxEligibleCommands {
 		t.Run(command, func(t *testing.T) {

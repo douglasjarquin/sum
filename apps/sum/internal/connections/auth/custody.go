@@ -60,6 +60,13 @@ type Credential struct {
 	// issued an OAuth credential. It is empty for other custody records and
 	// for credentials an earlier release stored.
 	IssuedUnder IssuedUnder `json:"issued_under,omitzero"`
+	// IdentityRefusal records, for an operator OAuth credential awaiting
+	// its identity check, that the identity endpoint refused an access token
+	// of this grant since it last accepted one: identityRefused or
+	// identityRenewedAfterRefusal (see Refresh). It is stored with the
+	// credential, so it survives a host restart. A successful identity check
+	// clears it, and a new authorization stores a credential without it.
+	IdentityRefusal string `json:"identity_refusal,omitempty"`
 }
 
 // IssuedUnder binds an OAuth credential to what issued it. A refresh sends the

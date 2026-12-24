@@ -298,16 +298,14 @@ func (h *Host) connectionHealth(ctx context.Context, connectionID string, respon
 		refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		state, err = h.oauth.Refresh(refreshCtx, connectionID)
 		cancel()
-		if err != nil {
-			response.CredentialState = state
-			return err
-		}
 	}
+	// A failed refresh can still have settled a status or health reason, so
+	// the response carries the connection as it stands now either way.
 	response.CredentialState = state
 	if refreshed, inspectErr := h.store.InspectConnection(ctx, connectionID); inspectErr == nil {
 		response.Connection = &refreshed
 	}
-	return nil
+	return err
 }
 
 func (h *Host) credentialRenewalLoop() {

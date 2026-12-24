@@ -626,22 +626,25 @@ func TestOAuthTransientActivationFailureRestoresPriorCredential(t *testing.T) {
 	if rollbackErr := writeTx.Rollback(); rollbackErr != nil {
 		t.Fatal(rollbackErr)
 	}
-	if refreshErr == nil || refreshState != StateUnavailable {
+	// The renewed credential was kept unverified before its identity check;
+	// the failed activation puts custody back to that, never ready.
+	if refreshErr == nil || refreshState != StateUnverified {
 		t.Fatalf("transient activation failure state=%s err=%v", refreshState, refreshErr)
 	}
 	record, getErr := fixture.custody.Get(t.Context(), key)
-	if getErr != nil || record.Credential.AccessToken != prior.AccessToken || record.Credential.RefreshToken != prior.RefreshToken || record.Credential.ExpiresAt != prior.ExpiresAt {
-		t.Fatalf("transient activation failure did not restore the prior credential: %+v %v", record, getErr)
+	if getErr != nil || record.Credential.AccessToken != "access-token-two" || record.Credential.RefreshToken != prior.RefreshToken || record.State != StateUnverified {
+		t.Fatalf("transient activation failure left custody %+v %v, want the renewed credential unverified", record, getErr)
 	}
+	tokens := fixture.tokenCalls.Load()
 	refreshState, refreshErr = fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
-	if refreshErr != nil || refreshState != StateReady {
-		t.Fatalf("activation did not recover after the transient failure: %s %v", refreshState, refreshErr)
+	if refreshErr != nil || refreshState != StateReady || fixture.tokenCalls.Load() != tokens {
+		t.Fatalf("activation did not recover after the transient failure: %s %v, %d token requests", refreshState, refreshErr, fixture.tokenCalls.Load()-tokens)
 	}
 }
 
 func TestOAuthCompletionRejectsNestedIdentityDecoy(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
-	fixture.identity.Store(`{"sub":"different-account","profile":{"id":"acct","email":"acct","user_id":"acct","login":"acct"}}`)
+	fixture.identity.Store(`{"sub":"different-account","email":"different@example.test","profile":{"id":"acct","email":"acct","user_id":"acct","login":"acct"}}`)
 	started, state := start(t, fixture, "loopback", "")
 	_, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
 	if err == nil || !strings.Contains(err.Error(), "does not match") {
@@ -811,7 +814,7 @@ func TestOAuthCompletionRejectsMismatchedBrowserAccount(t *testing.T) {
 	if _, err := fixture.store.SetConnectionStatus(t.Context(), fixture.connection.ConnectionID, store.ConnectionReauthRequired, "test reauthentication", 1500); err != nil {
 		t.Fatal(err)
 	}
-	fixture.identity.Store(`{"sub":"different-account","id":"different-account","workspace_id":"ws-1"}`)
+	fixture.identity.Store(`{"sub":"different-account","email":"different@example.test","id":"different-account","workspace_id":"ws-1"}`)
 	_, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"})
 	if err == nil || !strings.Contains(err.Error(), "browser account does not match") {
 		t.Fatalf("mismatched browser account completion: %v", err)
@@ -825,7 +828,9 @@ func TestOAuthCompletionRejectsMismatchedBrowserAccount(t *testing.T) {
 	}
 }
 
-func TestOAuthRefreshVerifiesIdentityBeforeWritingCredential(t *testing.T) {
+// A refresh whose identity check names another account does not keep that
+// account's credential: custody holds the previous one again, unusable.
+func TestOAuthRefreshMismatchKeepsOnlyThePriorCredentialUnusable(t *testing.T) {
 	fixture := newOAuthFixture(t, "loopback")
 	started, state := start(t, fixture, "loopback", "")
 	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: state, Code: "authorization-code-secret"}); err != nil {
@@ -835,7 +840,7 @@ func TestOAuthRefreshVerifiesIdentityBeforeWritingCredential(t *testing.T) {
 	if err := fixture.custody.Put(t.Context(), key, Credential{AccessToken: "access-token-one", RefreshToken: "refresh-token-one", TokenType: "Bearer", ExpiresAt: fixture.clock.Now().Add(-time.Second).UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	fixture.identity.Store(`{"sub":"different-account","id":"different-account","workspace_id":"ws-1"}`)
+	fixture.identity.Store(`{"sub":"different-account","email":"different@example.test","id":"different-account","workspace_id":"ws-1"}`)
 	refreshState, err := fixture.manager.Refresh(t.Context(), fixture.connection.ConnectionID)
 	if err == nil || refreshState != StateReauthRequired || !strings.Contains(err.Error(), "browser account does not match") {
 		t.Fatalf("mismatched refresh state=%s err=%v", refreshState, err)
