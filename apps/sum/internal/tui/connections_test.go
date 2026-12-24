@@ -53,10 +53,10 @@ func TestConnectionCommandsParseExactProviderQuestionSettlement(t *testing.T) {
 func TestConnectionSnapshotAndQuestionRenderWithoutReceiptLoss(t *testing.T) {
 	m := model{width: 100, height: 40}
 	question := store.ProviderQuestion{QuestionID: "pq_1", ConnectionID: "cn_1", State: "pending", ProviderAction: "notion.confirm_write", Target: jsontext.Value(`{"page_id":"page-1"}`), Choices: []string{"allow", "decline"}, PriorCompletedStepReceipts: jsontext.Value(`[{"step":"write","state":"confirmed"}]`), ContinuationRef: "continuation-1", CreatedAt: time.Now().UnixMilli()}
-	next, _ := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, Connections: []store.Connection{{ConnectionID: "cn_1", Provider: "notion", Status: "active", AccountLabel: "Research"}}, ProviderQuestions: []store.ProviderQuestion{question}}}})
+	next, _ := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, Connections: []store.Connection{{ConnectionID: "cn_1", Provider: "notion", Status: "active", HealthState: "ready", AccountLabel: "Research"}}, ProviderQuestions: []store.ProviderQuestion{question}}}})
 	m = next.(model)
 	rendered := m.View().Content
-	for _, want := range []string{"Connection cn_1 · notion · active · Research", "Provider question pq_1 · pending · notion.confirm_write", "choices allow,decline", `Target {"page_id":"page-1"}`, `Prior completed steps [{"step":"write","state":"confirmed"}]`, "Continuation continuation-1"} {
+	for _, want := range []string{"Connection cn_1 · notion · active · health ready · Research", "Provider question pq_1 · pending · notion.confirm_write", "choices allow,decline", `Target {"page_id":"page-1"}`, `Prior completed steps [{"step":"write","state":"confirmed"}]`, "Continuation continuation-1"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("rendered connections missing %q:\n%s", want, rendered)
 		}

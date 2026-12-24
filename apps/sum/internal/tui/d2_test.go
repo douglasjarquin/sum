@@ -1354,6 +1354,19 @@ func TestD2ConnectionSurfaceShowsAnActiveConnectionsUnverifiedCredential(t *test
 	}
 }
 
+// The thread's connection summary shows health beside status too, so an
+// active connection with a pending identity check does not read like a
+// healthy one there either.
+func TestD2ThreadConnectionSummaryShowsAnActiveConnectionsUnverifiedCredential(t *testing.T) {
+	m := model{width: 120, height: 30, connections: []store.Connection{{ConnectionID: "cn_1", Provider: "google", Status: "active", HealthState: "unverified", AccountLabel: "Research"}, {ConnectionID: "cn_2", Provider: "google", Status: "active", HealthState: "ready", AccountLabel: "Ops"}}}
+	content := m.View().Content
+	for _, want := range []string{"Connection cn_1 · google · active · health unverified · Research", "Connection cn_2 · google · active · health ready · Ops"} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("thread summary missing %q:\n%s", want, content)
+		}
+	}
+}
+
 func TestD2EveryOutboxEligibleMutationRoundTripsWithExactRequestID(t *testing.T) {
 	for _, command := range outboxEligibleCommands {
 		t.Run(command, func(t *testing.T) {

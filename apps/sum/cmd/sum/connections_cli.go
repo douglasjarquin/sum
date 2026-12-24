@@ -456,8 +456,10 @@ func connectionsList(ctx context.Context, client cliConn, args []string) error {
 		fmt.Fprintln(cliStdout, "no connections registered")
 		return nil
 	}
+	// Health goes beside status: an active connection whose credential is
+	// unverified must not print like a healthy one.
 	for _, connection := range response.Connections {
-		fmt.Fprintf(cliStdout, "%s\t%s\t%s\taccount=%s\tworkspace=%s\t%s\n", connection.ConnectionID, connection.Provider, connection.Status, connection.AccountLabel, connection.WorkspaceLabel, redact.String(connection.ServerURL))
+		fmt.Fprintf(cliStdout, "%s\t%s\t%s\thealth=%s\taccount=%s\tworkspace=%s\t%s\n", connection.ConnectionID, connection.Provider, connection.Status, connection.HealthState, connection.AccountLabel, connection.WorkspaceLabel, redact.String(connection.ServerURL))
 	}
 	return nil
 }
