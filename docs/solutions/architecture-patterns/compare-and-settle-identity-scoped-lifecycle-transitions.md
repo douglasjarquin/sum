@@ -68,13 +68,14 @@ UPDATE connections
 SET status='active', health_state='ready', health_reason=?, checked_at=?, updated_at=?
 WHERE connection_id=?
   AND account_epoch=?
-  AND status IN ('active','expired','reauth_required')
+  AND status IN ('active','expired','reauth_required','unavailable')
 ```
 
-Before the custody write, the serialized critical section rejects paused, locked, unavailable, or otherwise non-activatable states without touching custody.
+Before the custody write, the serialized critical section rejects paused, locked, or otherwise non-activatable states without touching custody.
+An `unavailable` connection is activatable: its custody could not be read, and a completed authorization replaces that credential.
 If activation fails because the epoch changed or the connection was removed, the just-written stale credential is deleted.
 If activation fails while the connection remains on the same epoch, the prior credential for that exact epoch is restored; when no prior credential existed, the unactivated new credential is removed.
-A paused, locked, or unavailable connection, or a transient activation failure, therefore cannot destroy the live credential for the current epoch.
+A paused or locked connection, or a transient activation failure, therefore cannot destroy the live credential for the current epoch.
 Regression coverage includes a blocked provider write racing replacement, grant revocation before reconciliation, replacement during token exchange and refresh, pause during OAuth completion and refresh, transient activation failure, and restart-after-dispatch reconciliation.
 
 ## Why This Works

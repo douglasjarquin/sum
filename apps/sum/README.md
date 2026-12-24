@@ -109,7 +109,42 @@ Notion documents both IDs in the sign-in's token response but not in its refresh
 Notion grants hosted MCP access only to workspace members, not guests, and a workspace admin can restrict which MCP clients members may connect.
 
 The Google connection's default server is Google's API root `https://www.googleapis.com`, which serves Drive search and the OAuth userinfo identity check.
+Every sign-in and refresh checks the returned credential's account there.
+An answer whose subject (`sub`) or email is the connection's account ID verifies the credential, even when it omits the other field.
+A different account means a response that names both the subject and email and neither is the connection's account ID; a sign-in then stores nothing, and a refresh asks for authorization again.
+Custody then keeps the credential it holds, unusable: the previous one when the mismatch answers the check right after the token response, or the renewed one, already stored, when it answers a later check after one that did not decide.
+A refresh stores the renewed credential as `unverified` as soon as Google answers, before the check, since Google may already have retired the refresh token it replaced.
+Sum reports health from custody: every surface that shows a connection's health shows a recorded `ready` only while custody holds the credential ready, and otherwise shows the state custody holds.
+So the connection shows health `unverified` during the check and after a host restart, even if recording that health failed.
+The recorded health is a cache that only a sign-in, a refresh, or a status change writes, when it settles the credential; nothing writes the health shown from custody back into it, so a ready credential put back in custody shows `ready` again at once.
+By the same rule an `active` connection whose access token has expired shows health `expired` until its renewal, which the running host attempts within a minute.
+Each `sum connections` command and `sum doctor` reads custody when it runs, so what it shows is current.
+An open TUI shows the health it last read, from a snapshot, a connection list, or an inspection; see the TUI limits below.
+When a list or snapshot replaces the connections, the TUI drops the custody states earlier inspections read, so the Connections detail shows the custody state as unknown until the connection is inspected again, and it ignores an inspection of an account epoch other than the one shown.
+If the check cannot decide, for example because the userinfo request fails or times out, or its answer omits the subject or email and names the connection's account in neither, the credential stays `unverified`.
+An unverified credential is never used for a provider request, but the connection keeps its status, so pending provider questions and action intents are untouched; `connections list` and the TUI show health `unverified` beside the status, `connections inspect` shows the credential as `unverified` and the connection's health as `unverified` with the reason, and `sum doctor` reports the connection degraded.
+The next renewal or `sum connections oauth refresh` checks it again, sending no new token request while its access token is still valid.
+If userinfo refuses that access token, the refresh renews it with its refresh token, and the following renewal or `oauth refresh` checks the new one; each refresh sends at most one token request and one userinfo request.
+If that renewal fails without a definite answer, for example because the token endpoint is down, the credential stays `unverified` and the status stays while the refused access token is still valid, and the next renewal or `oauth refresh` tries the renewal again; a definite `invalid_grant` still asks for authorization again.
+Once the refused access token expires, a renewal that fails is an ordinary failed refresh: the connection becomes `expired`, which invalidates its pending provider questions and marks its pending action intents uncertain.
+If userinfo also refuses the access token renewed after a refusal, with no accepted check in between, the connection requires `sum connections oauth start`, and Sum sends no further token or userinfo request for it; this takes at most three of each when those renewals succeed and no undecided check comes between the refusals.
+If the check keeps failing for another reason, run `sum connections oauth start` to authorize the connection again.
+Two limits follow from these rules.
+Three refusing userinfo answers within about two minutes require `oauth start` even for a healthy grant, so a userinfo incident that answers 401 for a few minutes requires it for each connection that renews in that window, and invalidates that connection's pending provider questions.
+A userinfo endpoint that never decides, for example one that names only another account's subject, keeps the credential `unverified` with no time bound: the credential is never used, each renewal tick sends one userinfo request, and `sum doctor` reports the connection degraded.
+If custody cannot record a refresh's outcome, the connection keeps its status, and its health gives the state custody still holds, never `ready`, with a reason saying the next renewal tries again.
+A restore that preserves an unverified credential keeps an active connection active with health `unverified` and the general identity-pending reason, which replaces a more specific one, and renewal checks it.
 `google.docs.read` sends its requests to the Docs API's published service endpoint `https://docs.googleapis.com` instead.
+
+TUI limits: an open `sum tui` shows each connection's health as of the last snapshot, connection list, or inspection it applied.
+Only a stored `ready` health is derived from custody, and a custody change under a stored-ready connection writes no connection row, so it sends the TUI no update.
+The TUI takes a snapshot when it starts, when its once-a-second poll reports any store update (every connection row write reaches every space), when it reconnects or the host asks it to resynchronize, after each of its own requests the host accepts that changes state, and on `Ctrl+R` (when no saved request is waiting to be retried) or the palette's refresh.
+Opening the Connections surface, `Ctrl+R` or the palette's refresh there, and `/connections` also read the connection list, and Enter on a connection inspects it.
+Until one of those reads is applied, the TUI can show a health custody no longer holds: a stored-ready connection whose health write failed still shows `ready` over its unverified credential, a paused connection whose access token expired still shows `ready`, and a connection read while custody could not be read keeps showing `unavailable` or `locked` after custody reads again.
+An active connection whose access token expires shows `ready` until the host's renewal settles it, within about a minute, because that settlement writes the row.
+The TUI does not order the responses to its reads, so an inspection, connection list, or snapshot that read the host before a custody change but arrives after a newer read can put the older health back until the next read is applied.
+Grants are shown as of the last grant list read with Enter or `/connection-grants`, whichever connection is selected; a snapshot does not refresh them, so a revocation, including one made from the TUI, shows `revoked false` until the grants are read again.
+A follow-up change addresses these limits.
 
 Start Google OAuth with the registered application's exact endpoints and redirect URI.
 The endpoint values below are the normal Google values, but the registered application remains authoritative.
@@ -165,6 +200,12 @@ sum connections list --json
 sum connections inspect GOOGLE_CONNECTION_ID --json
 sum connections inspect NOTION_CONNECTION_ID --json
 ```
+
+A connection reports `unavailable` when a refresh could not read its credential from the host's encrypted custody, for example because a custody file could not be read at that moment.
+It recovers on its own: the host's renewal check, a health check, or `sum connections oauth refresh CONNECTION_ID` reads custody again, and once it reads cleanly the connection returns to `active`, `expired`, or `reauth_required`, whichever its credential supports, with a health reason starting `credential custody recovered`.
+If the credential is gone or custody stays unreadable, run `sum connections oauth start` again to authorize the connection; you do not need to replace or remove it.
+Entering `unavailable` invalidates the connection's pending provider questions and marks its pending action intents uncertain, as `expired` does, and recovery does not restore them.
+A routine run that was waiting on such a question stays waiting after the connection recovers: cancel it with `/routine-run-cancel` in `sum tui` and start the routine again with `sum routines run`.
 
 Grant only the document and page scopes the first routine needs:
 
