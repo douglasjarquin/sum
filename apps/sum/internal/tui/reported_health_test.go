@@ -90,3 +90,83 @@ func readyD2Connection(t *testing.T, dir, socket string) (store.Connection, func
 		}
 	}
 }
+
+// The fourth review's TUI finding: a client that inspected a connection
+// while its credential was ready, and then takes a fresh snapshot that
+// reports the credential unverified, never shows the earlier inspection's
+// ready custody state beside it.
+func TestTUINeverShowsAnEarlierInspectionBesideAFresherSnapshot(t *testing.T) {
+	dir, h, done := startD2Host(t)
+	defer func() { stopD2Host(t, h, done) }()
+	socket := filepath.Join(dir, "host.sock")
+	connection, contradict := readyD2Connection(t, dir, socket)
+
+	m := refreshD2Client(t, d2Client(socket, "work", filepath.Join(dir, "outbox")))
+	m.width = 140
+	m.surface = "Connections"
+	m.selectedConnectionID = connection.ConnectionID
+	m = driveD2Response(t, m, m.request(protocol.Request{Command: "inspect-connection", ConnectionID: connection.ConnectionID}, false))
+	if surface := m.View().Content; !strings.Contains(surface, "status active · health ready") || !strings.Contains(surface, "Credential custody state ready") {
+		t.Fatalf("setup: the inspection does not show the ready credential:\n%s", surface)
+	}
+
+	contradict()
+	for _, replace := range []struct {
+		name    string
+		command protocol.Request
+	}{
+		{"snapshot", protocol.Request{Command: "snapshot", Space: "work"}},
+		{"connection list", protocol.Request{Command: "list-connections"}},
+	} {
+		inspected := driveD2Response(t, m, m.request(protocol.Request{Command: "inspect-connection", ConnectionID: connection.ConnectionID}, false))
+		if surface := inspected.View().Content; !strings.Contains(surface, "health unverified") || !strings.Contains(surface, "Credential custody state unverified") {
+			t.Fatalf("setup: a fresh inspection does not show the unverified credential:\n%s", surface)
+		}
+		fresh := driveD2Response(t, m, m.request(replace.command, false))
+		surface := fresh.View().Content
+		if !strings.Contains(surface, "status active · health unverified") {
+			t.Fatalf("the fresh %s does not show the unverified credential:\n%s", replace.name, surface)
+		}
+		if strings.Contains(surface, "health ready") || strings.Contains(surface, "Credential custody state ready") {
+			t.Fatalf("after a fresh %s the surface still shows the earlier inspection's ready credential:\n%s", replace.name, surface)
+		}
+	}
+}
+
+// An inspection of a connection's earlier account epoch is never applied to
+// the connection at its current epoch: not when it arrives after the
+// snapshot that showed the replacement, and not to a client that shows the
+// current epoch however it came to.
+func TestTUINeverAppliesAnInspectionOfAnEarlierAccountEpoch(t *testing.T) {
+	dir, h, done := startD2Host(t)
+	defer func() { stopD2Host(t, h, done) }()
+	socket := filepath.Join(dir, "host.sock")
+	connection, _ := readyD2Connection(t, dir, socket)
+	m := refreshD2Client(t, d2Client(socket, "work", filepath.Join(dir, "outbox")))
+	earlier := m.request(protocol.Request{Command: "inspect-connection", ConnectionID: connection.ConnectionID}, false)()
+	if inspected, ok := earlier.(response); !ok || inspected.value.Connection == nil || inspected.value.Connection.AccountEpoch != connection.AccountEpoch {
+		t.Fatalf("setup: the inspection is %+v", earlier)
+	}
+	replacement := store.ConnectionSpec{Provider: "notion", AccountID: "acct-2", AccountLabel: "Research", WorkspaceID: "ws-1", WorkspaceLabel: "Workspace", ServerURL: "https://mcp.example.test/mcp", SupportedActions: []string{"notion.read_page"}, EventCapabilities: []string{}}
+	if _, err := protocol.Call(context.Background(), socket, protocol.Request{Command: "replace-connection-account", ConnectionID: connection.ConnectionID, ConnectionSpec: &replacement}); err != nil {
+		t.Fatal(err)
+	}
+	m = refreshD2Client(t, m)
+	current := m.selectedConnection()
+	if current == nil || current.AccountEpoch == connection.AccountEpoch {
+		t.Fatalf("setup: the snapshot shows %+v, want the replaced epoch", current)
+	}
+	shown := d2Client(socket, "work", filepath.Join(dir, "outbox"))
+	shown.connections = []store.Connection{*current}
+	for name, client := range map[string]model{"after the snapshot": m, "with the current epoch shown": shown} {
+		client.width = 140
+		client.surface = "Connections"
+		client.selectedConnectionID = connection.ConnectionID
+		next, _ := client.Update(earlier)
+		after := next.(model)
+		surface := after.View().Content
+		if shownEpoch := after.selectedConnection().AccountEpoch; shownEpoch != current.AccountEpoch || !strings.Contains(surface, "status "+current.Status+" · health "+current.HealthState) || strings.Contains(surface, "health ready") || strings.Contains(surface, "Credential custody state ready") {
+			t.Fatalf("%s the earlier epoch's inspection replaced the current one (shown epoch %s):\n%s", name, shownEpoch, surface)
+		}
+	}
+}
