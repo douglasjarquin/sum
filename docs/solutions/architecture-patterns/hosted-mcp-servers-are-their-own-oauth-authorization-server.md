@@ -75,7 +75,8 @@ Refresh-token rotation needs no concurrent refresh across processes.
 That is enforced by construction: only the host constructs the OAuth manager, the host holds an exclusive `flock` on its runtime state directory, and the manager serializes refreshes in-process.
 A guard test fails if another package constructs the manager.
 A refresh that completes after its connection was paused still stores the rotated refresh token, because the server has already spent the old one; activation waits for resume.
-Every state change a refresh makes, failures included, goes through one step under the connection lock that requires the same epoch, config, and credential the refresh read, and never moves a connection out of paused, locked, or unavailable.
+Every state change a refresh makes, failures included, goes through one step under the connection lock that requires the same epoch, config, and credential the refresh read, and never moves a connection out of paused or locked.
+It moves a connection out of `unavailable` only when the refresh read the credential from custody, which shows custody is readable again; see [a held status needs a way out](../logic-errors/a-held-status-needs-a-way-out.md).
 Guarding only the success path let a failed refresh revive a paused connection and overwrite an authorization that completed while it ran.
 A completion that finds its attempt expired discards the attempt's verifier and client secret itself, because the expiry sweep returns only attempts still pending.
 

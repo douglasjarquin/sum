@@ -456,8 +456,10 @@ func connectionsList(ctx context.Context, client cliConn, args []string) error {
 		fmt.Fprintln(cliStdout, "no connections registered")
 		return nil
 	}
+	// Health goes beside status: an active connection whose credential is
+	// unverified must not print like a healthy one.
 	for _, connection := range response.Connections {
-		fmt.Fprintf(cliStdout, "%s\t%s\t%s\taccount=%s\tworkspace=%s\t%s\n", connection.ConnectionID, connection.Provider, connection.Status, connection.AccountLabel, connection.WorkspaceLabel, redact.String(connection.ServerURL))
+		fmt.Fprintf(cliStdout, "%s\t%s\t%s\thealth=%s\taccount=%s\tworkspace=%s\t%s\n", connection.ConnectionID, connection.Provider, connection.Status, connection.HealthState, connection.AccountLabel, connection.WorkspaceLabel, redact.String(connection.ServerURL))
 	}
 	return nil
 }
@@ -865,6 +867,10 @@ func connectionsOAuthRefresh(ctx context.Context, client cliConn, args []string)
 	defer cancel()
 	response, err := client.call(callCtx, protocol.Request{Command: "refresh-connection-auth", ConnectionID: positional[0]})
 	if err != nil {
+		var rejection *protocol.Rejection
+		if errors.As(err, &rejection) && response.CredentialState != "" {
+			return fmt.Errorf("%w\n%s", err, refreshFailureGuidance(positional[0], response.CredentialState))
+		}
 		return err
 	}
 	if *jsonOut {
@@ -872,6 +878,17 @@ func connectionsOAuthRefresh(ctx context.Context, client cliConn, args []string)
 	}
 	fmt.Fprintf(cliStdout, "credential refreshed: %s (%s)\n", positional[0], response.CredentialState)
 	return nil
+}
+
+// refreshFailureGuidance tells the operator what resolves a refresh that
+// failed with the credential in state: a credential that needs a new
+// authorization only oauth start resolves; any other can also be retried.
+func refreshFailureGuidance(connectionID, state string) string {
+	start := "sum connections oauth start " + connectionID
+	if state == "reauth_required" {
+		return "credential " + state + ": run " + start + " to authorize it again"
+	}
+	return "credential " + state + ": run sum connections oauth refresh " + connectionID + " again to retry, or " + start + " to authorize it again"
 }
 
 func connectionsReplace(ctx context.Context, client cliConn, args []string, command string) error {

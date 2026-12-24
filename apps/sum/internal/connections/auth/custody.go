@@ -26,7 +26,21 @@ const (
 	StateExpired        = "expired"
 	StateUnavailable    = "unavailable"
 	StateReauthRequired = "reauth_required"
+	// StateUnverified is an OAuth credential a refresh received whose
+	// account identity has not been verified yet. It is never used for a
+	// provider request; a later refresh verifies it or asks for a new
+	// authorization.
+	StateUnverified = "unverified"
 )
+
+func knownCustodyState(state string) bool {
+	switch state {
+	case StateReady, StateLocked, StateExpired, StateUnavailable, StateReauthRequired, StateUnverified:
+		return true
+	default:
+		return false
+	}
+}
 
 var errCustodyRecordCorrupt = errors.New("custody record is corrupt")
 var errCustodyRecordUnbound = errors.New("custody record is not identity-bound")
@@ -46,6 +60,13 @@ type Credential struct {
 	// issued an OAuth credential. It is empty for other custody records and
 	// for credentials an earlier release stored.
 	IssuedUnder IssuedUnder `json:"issued_under,omitzero"`
+	// IdentityRefusal records, for an operator OAuth credential awaiting
+	// its identity check, that the identity endpoint refused an access token
+	// of this grant since it last accepted one: identityRefused or
+	// identityRenewedAfterRefusal (see Refresh). It is stored with the
+	// credential, so it survives a host restart. A successful identity check
+	// clears it, and a new authorization stores a credential without it.
+	IdentityRefusal string `json:"identity_refusal,omitempty"`
 }
 
 // IssuedUnder binds an OAuth credential to what issued it. A refresh sends the
@@ -67,6 +88,9 @@ type Record struct {
 
 type Custody interface {
 	Put(ctx context.Context, key string, credential Credential) error
+	// PutState stores a credential already in the given state, in one
+	// write, so no reader ever sees it in another state.
+	PutState(ctx context.Context, key string, credential Credential, state string) error
 	Get(ctx context.Context, key string) (Record, error)
 	Delete(ctx context.Context, key string) error
 	State(ctx context.Context, key string) string
@@ -321,13 +345,20 @@ func (c *FileCustody) decrypt(body []byte, recordName string) (Record, envelope,
 }
 
 func (c *FileCustody) Put(ctx context.Context, key string, credential Credential) error {
+	return c.PutState(ctx, key, credential, StateReady)
+}
+
+func (c *FileCustody) PutState(ctx context.Context, key string, credential Credential, state string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if key == "" || credential.AccessToken == "" {
 		return errors.New("custody key and access token are required")
 	}
-	body, err := c.encrypt(key, credential, StateReady)
+	if !knownCustodyState(state) {
+		return errors.New("unknown custody state")
+	}
+	body, err := c.encrypt(key, credential, state)
 	if err != nil {
 		return err
 	}
@@ -366,7 +397,7 @@ func (c *FileCustody) MarkState(ctx context.Context, key, state string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if state != StateReady && state != StateLocked && state != StateExpired && state != StateUnavailable && state != StateReauthRequired {
+	if !knownCustodyState(state) {
 		return errors.New("unknown custody state")
 	}
 	path := c.recordPath(key)
@@ -418,7 +449,7 @@ func (c *FileCustody) State(ctx context.Context, key string) string {
 		}
 		return StateLocked
 	}
-	if record.State == StateReauthRequired || record.State == StateLocked || record.State == StateUnavailable {
+	if record.State == StateReauthRequired || record.State == StateLocked || record.State == StateUnavailable || record.State == StateUnverified {
 		return record.State
 	}
 	if record.Credential.ExpiresAt != 0 && record.Credential.ExpiresAt <= c.now().UnixMilli() {

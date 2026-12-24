@@ -55,10 +55,11 @@ A transport that reports neither step is treated as having possibly sent the req
 Recording nothing returns the unchanged credential state with the cancellation as the cause; the connection status, custody, pending provider questions, and pending intents are untouched.
 A settlement that begins still finishes under `WithoutCancel`, so a half-applied settlement cannot leave custody and status disagreeing.
 A real custody failure with a live context still settles `unavailable`.
-The refresh makes no discovery or metadata request, and the operator OAuth identity request follows a token response; its failure records nothing, as it did before.
+The refresh makes no discovery or metadata request.
+The operator OAuth identity request follows a token response, so its failure, including one the cancellation causes, stores the renewed credential as unverified; see [a check after an irreversible exchange decides how its result is kept, not whether](a-check-after-an-irreversible-exchange-decides-how-its-result-is-kept.md).
 
 `TestRefreshEndedBeforeItsTokenRequestRecordsNothing` ends the context at three points before the request through four endings shaped like the host's: a cancelled request, the host's refresh timeout, the renewal loop's timeout, and shutdown.
-`TestRefreshRecordsNothingOnlyWhenItsRequestCannotHaveReachedTheProvider` drives hosted MCP and operator OAuth connections, each with a pending provider question and a pending action intent, through a transport cancelled while dialing, a dial refused with the context live, a cancellation once the headers are written, and, for hosted MCP, a cancellation after a response that rotates the refresh token.
+`TestRefreshRecordsNothingOnlyWhenItsRequestCannotHaveReachedTheProvider` drives hosted MCP and operator OAuth connections, each with a pending provider question and a pending action intent, through a transport cancelled while dialing, a dial refused with the context live, a cancellation once the headers are written, and a cancellation after a response that rotates the refresh token.
 Only the dial cancellation leaves the connection, custody, question, and intent unchanged; before this repair it recorded `expired`, invalidated the question, and marked the intent uncertain.
 `TestRefreshRecordsARealCustodyFailure` and `TestRefreshRecordsTheOutcomeOfASentRequestAfterItsContextEnds` pin what is still recorded.
 The tests fire timeouts on demand with a test context whose deadline passes when called, then wait for the derived context to report done, so nothing sleeps.

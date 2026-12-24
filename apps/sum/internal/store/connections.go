@@ -413,7 +413,7 @@ func (s *Store) activateConnection(ctx context.Context, connectionID, accountEpo
 	}
 	defer tx.Rollback()
 	if bind != nil {
-		bound, bindErr := tx.ExecContext(ctx, `UPDATE connections SET account_id=?,workspace_id=?,workspace_label=CASE WHEN workspace_label='' THEN ? ELSE workspace_label END,updated_at=? WHERE connection_id=? AND account_epoch=? AND account_id='' AND workspace_id='' AND status IN ('active','expired','reauth_required')`, bind.AccountID, bind.WorkspaceID, bind.WorkspaceName, now, connectionID, accountEpoch)
+		bound, bindErr := tx.ExecContext(ctx, `UPDATE connections SET account_id=?,workspace_id=?,workspace_label=CASE WHEN workspace_label='' THEN ? ELSE workspace_label END,updated_at=? WHERE connection_id=? AND account_epoch=? AND account_id='' AND workspace_id='' AND status IN ('active','expired','reauth_required','unavailable')`, bind.AccountID, bind.WorkspaceID, bind.WorkspaceName, now, connectionID, accountEpoch)
 		if bindErr != nil {
 			return bindErr
 		}
@@ -426,7 +426,7 @@ func (s *Store) activateConnection(ctx context.Context, connectionID, accountEpo
 	}
 	// No credential activates a connection that names no account: an unbound
 	// hosted MCP connection activates only through a confirmed binding above.
-	result, err := tx.ExecContext(ctx, `UPDATE connections SET status='active',health_state='ready',health_reason=?,checked_at=?,updated_at=? WHERE connection_id=? AND account_epoch=? AND account_id!='' AND status IN ('active','expired','reauth_required')`, reason, now, now, connectionID, accountEpoch)
+	result, err := tx.ExecContext(ctx, `UPDATE connections SET status='active',health_state='ready',health_reason=?,checked_at=?,updated_at=? WHERE connection_id=? AND account_epoch=? AND account_id!='' AND status IN ('active','expired','reauth_required','unavailable')`, reason, now, now, connectionID, accountEpoch)
 	if err != nil {
 		return err
 	}

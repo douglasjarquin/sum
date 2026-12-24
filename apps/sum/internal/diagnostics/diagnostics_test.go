@@ -521,6 +521,7 @@ func TestApprovedConnectionStatusMappingCoversExactStates(t *testing.T) {
 		{store.ConnectionLocked, StatusLocked},
 		{auth.StateExpired, StatusDegraded},
 		{store.ConnectionExpired, StatusDegraded},
+		{auth.StateUnverified, StatusDegraded},
 		{auth.StateUnavailable, StatusUnavailable},
 		{store.ConnectionUnavailable, StatusUnavailable},
 		{auth.StateReauthRequired, StatusReauthRequired},
@@ -558,6 +559,35 @@ func TestApprovedDoctorReportsReauthenticationCustodyState(t *testing.T) {
 	}
 	if !strings.Contains(string(encoded), `"custody_state":"reauth_required"`) || !strings.Contains(string(encoded), connectionID) || !strings.Contains(string(encoded), accountEpoch) {
 		t.Fatalf("reauth custody details missing exact state/correlation: %s", encoded)
+	}
+}
+
+// An active connection whose credential custody holds an unverified
+// credential does not look healthy: doctor reports the custody state beside
+// the active status, degrades the check, and names the retry.
+func TestDoctorReportsAnActiveConnectionWithAnUnverifiedCredential(t *testing.T) {
+	options, connectionID, accountEpoch, _, _ := prepareFixture(t)
+	custody, err := auth.OpenFileCustody(filepath.Join(options.RuntimeDir, "custody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = custody.MarkState(context.Background(), auth.CredentialKey(connectionID, accountEpoch), auth.StateUnverified); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := checkByName(report, "connections")
+	if statusRank(check.Status) < statusRank(StatusDegraded) || !strings.Contains(check.Action, "sum connections oauth refresh") {
+		t.Fatalf("unverified custody under an active connection: status %s, action %q", check.Status, check.Action)
+	}
+	encoded, err := json.Marshal(check.Details)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"connection_status":"active"`) || !strings.Contains(string(encoded), `"custody_state":"unverified"`) {
+		t.Fatalf("doctor details do not show the active connection's unverified custody: %s", encoded)
 	}
 }
 

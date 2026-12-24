@@ -1,14 +1,17 @@
 package main
 
 import (
+	"encoding/json"
 	"encoding/json/jsontext"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
@@ -214,5 +217,66 @@ func TestPrintRedactedJSONRedactsNestedProviderQuestionProofFields(t *testing.T)
 	}
 	if !strings.Contains(output, "[redacted]") {
 		t.Fatalf("CLI JSON did not show redacted replacement:\n%s", output)
+	}
+}
+
+// A failed oauth refresh names what resolves it: a retry, unless the
+// credential needs a new authorization, and oauth start either way.
+func TestRefreshFailureGuidanceNamesTheRetryAndOAuthStart(t *testing.T) {
+	for _, state := range []string{"expired", "unverified", "unavailable"} {
+		got := refreshFailureGuidance("conn-1", state)
+		if !strings.Contains(got, "sum connections oauth refresh conn-1 again to retry") || !strings.Contains(got, "sum connections oauth start conn-1") || !strings.Contains(got, state) {
+			t.Errorf("guidance for %s: %q", state, got)
+		}
+	}
+	got := refreshFailureGuidance("conn-1", "reauth_required")
+	if strings.Contains(got, "oauth refresh") || !strings.Contains(got, "sum connections oauth start conn-1") {
+		t.Errorf("guidance for reauth_required: %q", got)
+	}
+}
+
+// Plain connections list shows each connection's health beside its status,
+// so an active connection whose credential awaits its identity check does not
+// print like a healthy one.
+func TestConnectionsListShowsHealthBesideStatus(t *testing.T) {
+	dir, err := os.MkdirTemp("", "sum-list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	listener, err := net.Listen("unix", filepath.Join(dir, "host.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	done := make(chan error, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			done <- acceptErr
+			return
+		}
+		defer conn.Close()
+		var request protocol.Request
+		if decodeErr := json.NewDecoder(conn).Decode(&request); decodeErr != nil || request.Command != "list-connections" {
+			done <- fmt.Errorf("request %q: %v", request.Command, decodeErr)
+			return
+		}
+		done <- json.NewEncoder(conn).Encode(protocol.Response{Version: protocol.Version, Connections: []store.Connection{
+			{ConnectionID: "cn_1", Provider: "google", Status: "active", HealthState: "unverified", AccountLabel: "Research"},
+			{ConnectionID: "cn_2", Provider: "google", Status: "active", HealthState: "ready", AccountLabel: "Ops"},
+		}})
+	}()
+	harness := newCLIHarness(t)
+	if err = connectionsList(t.Context(), cliConn{socket: filepath.Join(dir, "host.sock")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"cn_1\tgoogle\tactive\thealth=unverified\taccount=Research", "cn_2\tgoogle\tactive\thealth=ready\taccount=Ops"} {
+		if !strings.Contains(harness.out.String(), want) {
+			t.Fatalf("connections list output missing %q:\n%s", want, harness.out.String())
+		}
 	}
 }

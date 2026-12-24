@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -162,7 +163,12 @@ type model struct {
 	// separately, so each stays on screen until it is settled or the host's
 	// hold on it ends.
 	pendingIdentities []pendingIdentity
-	credentialStates  map[string]string
+	// credentialStates holds the credential custody state an inspection
+	// read for each connection. It describes only the row that inspection
+	// returned, so a connection list or snapshot that replaces the rows
+	// drops it (see applyConnections), and an inspection of another account
+	// epoch than the one shown is not applied (see applyInspection).
+	credentialStates map[string]string
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -335,7 +341,7 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool) mod
 	m.attempts = snapshot.Attempts
 	m.decisions = snapshot.Decisions
 	m.memory = snapshot.Memory
-	m.connections = append([]store.Connection{}, snapshot.Connections...)
+	m = m.applyConnections(snapshot.Connections)
 	m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
 	m.routines = append([]store.RoutineView{}, snapshot.Routines...)
 	if snapshot.Board != nil {
@@ -356,6 +362,41 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool) mod
 		m.views = append([]store.View{}, snapshot.Views...)
 	}
 	return m.reconcileSelections()
+}
+
+// applyConnections replaces the shown connections with a connection list or
+// snapshot. The custody states earlier inspections read describe rows this
+// replaces, so they are dropped with them; the Connections detail then
+// shows the custody state as unknown until the connection is inspected
+// again.
+func (m model) applyConnections(connections []store.Connection) model {
+	m.connections = append([]store.Connection{}, connections...)
+	m.credentialStates = nil
+	return m
+}
+
+// applyInspection replaces one shown connection's row, and the custody state
+// shown with it, with an inspection's. An inspection of a connection that is
+// not shown, or of another account epoch than the one shown, is not applied:
+// it describes a credential the shown row is not about.
+func (m model) applyInspection(connection store.Connection, credentialState string) model {
+	id := connection.ConnectionID
+	index := slices.IndexFunc(m.connections, func(shown store.Connection) bool { return shown.ConnectionID == id })
+	if index < 0 || m.connections[index].AccountEpoch != connection.AccountEpoch {
+		return m
+	}
+	m.connections = slices.Clone(m.connections)
+	m.connections[index] = connection
+	states := make(map[string]string, len(m.credentialStates)+1)
+	for shownID, state := range m.credentialStates {
+		states[shownID] = state
+	}
+	delete(states, id)
+	if credentialState != "" {
+		states[id] = credentialState
+	}
+	m.credentialStates = states
+	return m
 }
 
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
@@ -467,24 +508,10 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.servedSources = msg.value.ServedSources
 	}
 	if msg.command == "list-connections" {
-		m.connections = append([]store.Connection{}, msg.value.Connections...)
+		m = m.applyConnections(msg.value.Connections)
 	}
 	if msg.command == "inspect-connection" && msg.value.Connection != nil {
-		connection := *msg.value.Connection
-		if msg.value.CredentialState != "" {
-			states := make(map[string]string, len(m.credentialStates)+1)
-			for id, state := range m.credentialStates {
-				states[id] = state
-			}
-			states[connection.ConnectionID] = msg.value.CredentialState
-			m.credentialStates = states
-		}
-		for index, existing := range m.connections {
-			if existing.ConnectionID == connection.ConnectionID {
-				m.connections[index] = connection
-				break
-			}
-		}
+		m = m.applyInspection(*msg.value.Connection, msg.value.CredentialState)
 	}
 	if msg.command == "list-connection-grants" {
 		m.connectionGrants = append([]store.ConnectionGrant{}, msg.value.ConnectionGrants...)

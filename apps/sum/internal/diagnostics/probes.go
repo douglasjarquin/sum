@@ -313,7 +313,7 @@ func connectionCheckStatus(state string) Status {
 		return StatusReauthRequired
 	case auth.StateUnavailable:
 		return StatusUnavailable
-	case auth.StateExpired, store.ConnectionPaused:
+	case auth.StateExpired, auth.StateUnverified, store.ConnectionPaused:
 		return StatusDegraded
 	default:
 		return StatusUnknown
@@ -334,16 +334,17 @@ func checkConnections(runtimeDir string, info store.Info, inspectErr error) Chec
 	defer cancel()
 	for _, connection := range info.Connections {
 		state, stateDetail := custodyState(ctx, runtimeDir, connection.ConnectionID, connection.AccountEpoch)
+		healthState, healthReason := auth.ReportedHealth(connection.HealthState, connection.HealthReason, state)
 		entry := map[string]any{
 			"connection_id":     connection.ConnectionID,
 			"account_epoch":     connection.AccountEpoch,
 			"provider":          connection.Provider,
 			"connection_status": connection.Status,
-			"health_state":      connection.HealthState,
+			"health_state":      healthState,
 			"custody_state":     state,
 		}
-		if connection.HealthReason != "" {
-			entry["health_reason"] = connection.HealthReason
+		if healthReason != "" {
+			entry["health_reason"] = healthReason
 		}
 		if stateDetail != "" {
 			entry["custody_detail"] = stateDetail
@@ -380,7 +381,7 @@ func checkConnections(runtimeDir string, info store.Info, inspectErr error) Chec
 	action := ""
 	if worst != StatusOK {
 		summary = "connections or credential custody require attention"
-		action = "inspect the listed correlation IDs; reauthenticate only the affected connection or settle the pending recovery state"
+		action = "inspect the listed correlation IDs; run sum connections oauth refresh CONNECTION_ID to retry an expired, unverified, or unavailable credential, reauthenticate only the affected connection with sum connections oauth start, or settle the pending recovery state"
 	}
 	return Check{Name: "connections", Status: worst, Summary: summary, Action: action, Details: details, CorrelationIDs: correlation}
 }

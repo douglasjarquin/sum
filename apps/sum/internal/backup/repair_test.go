@@ -1027,6 +1027,76 @@ func TestApprovedRestoreRequiresReauthenticationForLegacyUnboundCustody(t *testi
 	}
 }
 
+// A preserved credential a refresh stored before its identity was verified
+// keeps its grant, and its connection keeps its status, as it does when a live
+// identity check cannot complete: restore leaves an active connection active
+// with the identity-pending reason, its pending provider question stays
+// pending, and renewal verifies the credential.
+func TestApprovedRestoreKeepsAnActiveConnectionWithAnUnverifiedCredentialActive(t *testing.T) {
+	runtimeDir, connection := prepareRuntime(t)
+	source, err := store.Open(filepath.Join(runtimeDir, "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	question, created, err := source.RaiseProviderQuestion(context.Background(), store.ProviderQuestionInput{ConnectionID: connection.ConnectionID, ProviderRequestID: "request-restore", ProviderRequestVersion: 1, ProviderAction: "provider.confirm", Target: []byte(`{}`), Choices: []string{"allow", "decline"}, PriorCompletedStepReceipts: []byte(`[]`)}, connection.CreatedAt+1)
+	if closeErr := source.Close(); err != nil || closeErr != nil || !created || question.State != "pending" {
+		t.Fatalf("raise a pending provider question: %+v created=%v %v %v", question, created, err, closeErr)
+	}
+	backupDir := filepath.Join(t.TempDir(), "backup")
+	if _, err = Backup(context.Background(), runtimeDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "runtime")
+	prepareExistingTargetState(t, target)
+	custody, err := auth.OpenFileCustody(filepath.Join(target, "custody"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := auth.CredentialKey(connection.ConnectionID, connection.AccountEpoch)
+	if err = custody.PutState(context.Background(), key, auth.Credential{AccessToken: "unverified-access-token", RefreshToken: "rotated-refresh-token", TokenType: "Bearer"}, auth.StateUnverified); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Restore(context.Background(), backupDir, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.CustodyPreserved || len(report.ReauthRequired) != 0 {
+		t.Fatalf("unverified custody restore report: %+v", report)
+	}
+	matched := false
+	for _, item := range report.ReconciledConnections {
+		if item.ConnectionID == connection.ConnectionID && item.CustodyState == auth.StateUnverified && item.BeforeStatus == store.ConnectionActive && item.AfterStatus == store.ConnectionActive {
+			matched = true
+		}
+	}
+	if !matched {
+		t.Fatalf("the active connection with unverified custody did not stay active: %+v", report.ReconciledConnections)
+	}
+	restored, err := store.Open(filepath.Join(target, "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciled, err := restored.InspectConnection(context.Background(), connection.ConnectionID)
+	if err != nil {
+		_ = restored.Close()
+		t.Fatal(err)
+	}
+	pending, err := restored.InspectProviderQuestion(context.Background(), question.QuestionID)
+	_ = restored.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reconciled.Status != store.ConnectionActive || reconciled.HealthState != auth.StateUnverified || reconciled.HealthReason != auth.IdentityUnverifiedReason {
+		t.Fatalf("restored connection %s, health %s (%q); want it active with the identity-pending reason", reconciled.Status, reconciled.HealthState, reconciled.HealthReason)
+	}
+	if pending.State != "pending" {
+		t.Fatalf("restore moved the pending provider question to %s", pending.State)
+	}
+	if got := custody.State(context.Background(), key); got != auth.StateUnverified {
+		t.Fatalf("unverified custody state after restore=%s, want %s", got, auth.StateUnverified)
+	}
+}
+
 func TestApprovedRestoreCleanEmptyCustodyRequiresReauthentication(t *testing.T) {
 	runtimeDir, connection := prepareRuntime(t)
 	backupDir := filepath.Join(t.TempDir(), "backup")

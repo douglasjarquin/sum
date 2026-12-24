@@ -219,7 +219,7 @@ func TestRefreshRecordsARealCustodyFailure(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 	refreshed, err := manager.Refresh(t.Context(), fixture.connection.ConnectionID)
 	connection := fixture.inspectConnection(t)
-	if refreshed != StateUnavailable || err == nil || connection.Status != store.ConnectionUnavailable || connection.HealthReason != "credential custody is unavailable" {
+	if refreshed != StateUnavailable || err == nil || connection.Status != store.ConnectionUnavailable || connection.HealthReason != custodyUnavailableReason {
 		t.Fatalf("a failed custody read: %s %v; connection %s (%s)", refreshed, err, connection.Status, connection.HealthReason)
 	}
 	if len(fixture.fakeRequests("/token")) != 1 {
@@ -285,6 +285,7 @@ func expiredHostedSubject(t *testing.T, state hostedState) refreshSubject {
 func expiredOperatorSubject(t *testing.T, state hostedState) refreshSubject {
 	t.Helper()
 	fixture := newOAuthFixtureIn(t, state, "google")
+	fixture.rotate.Store(true)
 	started, oauthState := start(t, fixture, "loopback", "")
 	if _, err := fixture.manager.CompleteAuth(t.Context(), CallbackInput{ConnectionID: fixture.connection.ConnectionID, AttemptID: started.AttemptID, State: oauthState, Code: "authorization-code-secret"}); err != nil {
 		t.Fatal(err)
@@ -392,12 +393,11 @@ func cancelAfterTheResponse(_ *testing.T, base http.RoundTripper, cancel context
 func TestRefreshRecordsNothingOnlyWhenItsRequestCannotHaveReachedTheProvider(t *testing.T) {
 	state := newHostedState(t)
 	subjects := []struct {
-		name    string
-		make    func(*testing.T, hostedState) refreshSubject
-		rotates bool
+		name string
+		make func(*testing.T, hostedState) refreshSubject
 	}{
-		{"hosted MCP", expiredHostedSubject, true},
-		{"operator OAuth", expiredOperatorSubject, false},
+		{"hosted MCP", expiredHostedSubject},
+		{"operator OAuth", expiredOperatorSubject},
 	}
 	cases := []struct {
 		name      string
@@ -412,12 +412,6 @@ func TestRefreshRecordsNothingOnlyWhenItsRequestCannotHaveReachedTheProvider(t *
 	}
 	for _, subjectCase := range subjects {
 		for _, tc := range cases {
-			if tc.outcome == "renewed" && !subjectCase.rotates {
-				// Operator OAuth then verifies identity under the ended
-				// context, and that request's failure records nothing, as
-				// it always has; its fixture does not rotate either.
-				continue
-			}
 			t.Run(subjectCase.name+"/"+tc.name, func(t *testing.T) {
 				subject := subjectCase.make(t, state)
 				rows := seedPendingRows(t, subject)

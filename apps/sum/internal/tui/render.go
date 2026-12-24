@@ -510,7 +510,7 @@ func (m model) renderLegacyProjections(width int) []string {
 		}
 	}
 	for _, connection := range m.connections {
-		lines = append(lines, fmt.Sprintf("Connection %s · %s · %s · %s", safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.AccountLabel)))
+		lines = append(lines, fmt.Sprintf("Connection %s · %s · %s · health %s · %s", safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.HealthState), safeText(connection.AccountLabel)))
 	}
 	for _, question := range m.questions {
 		lines = append(lines, fmt.Sprintf("Provider question %s · %s · %s · choices %s", safeText(question.QuestionID), safeText(question.State), safeText(question.ProviderAction), safeText(strings.Join(question.Choices, ","))))
