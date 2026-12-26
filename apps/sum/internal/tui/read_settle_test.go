@@ -15,18 +15,24 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
-// storeHost stands in for a host whose store changes: results, tasks and
-// routines are created, updated, paused and deleted, each change one
-// sequence. It answers a request when the test delivers its answer, from
-// what it holds then, or, for a connection read the test chose to read at
-// once, from what it held when the read was sent.
+// storeHost stands in for a host whose store changes: results, tasks,
+// routines, provider questions, saved views, memory, skills and projects
+// are created, updated, moved, paused, answered or deleted, each change one
+// sequence and labelled with it. It answers a request from what it holds
+// when the test reads the answer: when the request is sent, or when its
+// answer is delivered.
 type storeHost struct {
-	sequence int64
-	next     int64
-	results  []store.Result
-	tasks    []store.WorkTask
-	routines []store.RoutineView
-	rows     []store.Connection
+	sequence  int64
+	next      int64
+	results   []store.Result
+	tasks     []store.WorkTask
+	routines  []store.RoutineView
+	rows      []store.Connection
+	questions []store.ProviderQuestion
+	views     []store.View
+	memory    []store.Memory
+	skills    []store.SkillSource
+	projects  []store.Project
 }
 
 func (h *storeHost) board() *store.Board {
@@ -48,13 +54,19 @@ func (h *storeHost) summaries() []store.Result {
 	return slices.DeleteFunc(slices.Clone(h.results), func(result store.Result) bool { return result.Kind != "summary" })
 }
 
+// snapshot is the host's snapshot now. A list the host holds as nil is not
+// carried.
+func (h *storeHost) snapshot() *store.Snapshot {
+	return &store.Snapshot{Sequence: h.sequence, Connections: slices.Clone(h.rows), Results: slices.Clone(h.results), Board: h.board(), Routines: slices.Clone(h.routines), ProviderQuestions: slices.Clone(h.questions), Views: slices.Clone(h.views), Memory: slices.Clone(h.memory), SkillSources: slices.Clone(h.skills), Projects: slices.Clone(h.projects)}
+}
+
 // answer is the host's answer, from what it holds now, to req, a request
 // about subject: a routine, result or task ID.
 func (h *storeHost) answer(req response, subject string) response {
 	req.err, req.value = nil, protocol.Response{}
 	switch req.command {
 	case "snapshot":
-		req.value.Snapshot = &store.Snapshot{Sequence: h.sequence, Connections: slices.Clone(h.rows), Results: slices.Clone(h.results), Board: h.board(), Routines: slices.Clone(h.routines)}
+		req.value.Snapshot = h.snapshot()
 	case "list-connections":
 		req.value.Connections = slices.Clone(h.rows)
 	case "inspect-connection":
@@ -68,6 +80,16 @@ func (h *storeHost) answer(req response, subject string) response {
 		req.value.Board = h.board()
 	case "routine-list":
 		req.value.RoutineViews = slices.Clone(h.routines)
+	case "list-provider-questions":
+		req.value.ProviderQuestions = slices.Clone(h.questions)
+	case "list-views":
+		req.value.Views = slices.Clone(h.views)
+	case "list-memory-sources":
+		req.value.Memories = slices.Clone(h.memory)
+	case "list-skill-sources":
+		req.value.SkillSources = slices.Clone(h.skills)
+	case "list-projects":
+		req.value.Projects = slices.Clone(h.projects)
 	case "routine-inspect":
 		index := slices.IndexFunc(h.routines, func(view store.RoutineView) bool { return view.Routine.RoutineID == subject })
 		if index < 0 {
@@ -95,13 +117,14 @@ func (h *storeHost) change(rng *rand.Rand) string {
 	h.next++
 	id := h.next
 	groups := []string{store.GroupWaiting, store.GroupBacklog, store.GroupDone}
-	switch rng.IntN(9) {
+	pick := func(n int) int { return rng.IntN(n) }
+	switch rng.IntN(15) {
 	case 0:
 		h.results = append([]store.Result{{ID: id, Kind: []string{"summary", "note"}[rng.IntN(2)], Content: fmt.Sprint("result ", id)}}, h.results...)
 		return "a result created"
 	case 1:
 		if len(h.results) > 0 {
-			i := rng.IntN(len(h.results))
+			i := pick(len(h.results))
 			h.results = slices.Clone(h.results)
 			h.results[i].Content = fmt.Sprint("updated ", id)
 			return "a result updated"
@@ -116,14 +139,14 @@ func (h *storeHost) change(rng *rand.Rand) string {
 		return "a task created"
 	case 4:
 		if len(h.tasks) > 0 {
-			i := rng.IntN(len(h.tasks))
+			i := pick(len(h.tasks))
 			h.tasks = slices.Clone(h.tasks)
 			h.tasks[i].Group = groups[rng.IntN(len(groups))]
 			return "a task moved"
 		}
 	case 5:
 		if len(h.tasks) > 0 {
-			i := rng.IntN(len(h.tasks))
+			i := pick(len(h.tasks))
 			h.tasks = slices.Delete(slices.Clone(h.tasks), i, i+1)
 			return "a task deleted"
 		}
@@ -132,20 +155,74 @@ func (h *storeHost) change(rng *rand.Rand) string {
 		return "a routine created"
 	case 7:
 		if len(h.routines) > 0 {
-			i := rng.IntN(len(h.routines))
-			h.routines = slices.Clone(h.routines)
-			h.routines[i].Routine.State = map[string]string{"active": "paused", "paused": "active"}[h.routines[i].Routine.State]
-			return "a routine paused or resumed"
+			return h.changeRoutine(rng, h.routines[pick(len(h.routines))].Routine.RoutineID)
 		}
 	case 8:
 		if len(h.routines) > 0 {
-			i := rng.IntN(len(h.routines))
+			i := pick(len(h.routines))
 			h.routines = slices.Delete(slices.Clone(h.routines), i, i+1)
 			return "a routine deleted"
 		}
+	case 9:
+		asked := question(fmt.Sprint("pq_", id), "pending")
+		asked.UpdatedAt = id
+		h.questions = append(slices.Clone(h.questions), asked)
+		return "a provider question asked"
+	case 10:
+		// A question is answered once and never asked again, as the
+		// client's projection assumes.
+		if i := slices.IndexFunc(h.questions, func(q store.ProviderQuestion) bool { return q.State == "pending" }); i >= 0 {
+			h.questions = slices.Clone(h.questions)
+			h.questions[i].State, h.questions[i].UpdatedAt = "answered", id
+			return "a provider question answered"
+		}
+	case 11:
+		if len(h.views) == 0 || rng.IntN(2) == 0 {
+			h.views = append(slices.Clone(h.views), store.View{Name: fmt.Sprint("view ", id), KindFilter: "note", Revision: id})
+			return "a view saved"
+		}
+		i := pick(len(h.views))
+		h.views = slices.Clone(h.views)
+		h.views[i].Revision = id
+		return "a view revised"
+	case 12:
+		if len(h.memory) == 0 || rng.IntN(2) == 0 {
+			h.memory = append(slices.Clone(h.memory), store.Memory{Name: fmt.Sprint("memory ", id), Scope: "space", Content: fmt.Sprint("memory ", id), Revision: id})
+			return "a memory written"
+		}
+		i := pick(len(h.memory))
+		h.memory = slices.Clone(h.memory)
+		h.memory[i].Content, h.memory[i].Revision = fmt.Sprint("revised ", id), id
+		return "a memory revised"
+	case 13:
+		if len(h.skills) == 0 || rng.IntN(2) == 0 {
+			h.skills = append(slices.Clone(h.skills), store.SkillSource{Name: fmt.Sprint("skill ", id), Root: fmt.Sprint("/skills/", id), Revision: id})
+			return "a skill source saved"
+		}
+		i := pick(len(h.skills))
+		h.skills = slices.Clone(h.skills)
+		h.skills[i].Revision = id
+		return "a skill source revised"
+	case 14:
+		h.projects = append(slices.Clone(h.projects), store.Project{Name: fmt.Sprint("project ", id), Root: fmt.Sprint("/projects/", id), Revision: id})
+		return "a project saved"
 	}
 	h.sequence--
+	h.next--
 	return "no change"
+}
+
+// changeRoutine pauses, resumes or deletes routine id, chosen by rng; the
+// caller has moved the host to the change's sequence.
+func (h *storeHost) changeRoutine(rng *rand.Rand, id string) string {
+	i := slices.IndexFunc(h.routines, func(view store.RoutineView) bool { return view.Routine.RoutineID == id })
+	if rng.IntN(3) == 0 {
+		h.routines = slices.Delete(slices.Clone(h.routines), i, i+1)
+		return "routine " + id + " deleted"
+	}
+	h.routines = slices.Clone(h.routines)
+	h.routines[i].Routine.State = map[string]string{"active": "paused", "paused": "active"}[h.routines[i].Routine.State]
+	return "routine " + id + " paused or resumed"
 }
 
 func (h *storeHost) poll(m model) pollResponse {
@@ -161,11 +238,12 @@ func (h *storeHost) poll(m model) pollResponse {
 
 // held is a request the client sent and the host has not answered: about
 // is its subject, and read, if set, the answer the host read when it was
-// sent.
+// sent, at host sequence readAt.
 type held struct {
-	req   response
-	about string
-	read  *response
+	req    response
+	about  string
+	read   *response
+	readAt int64
 }
 
 // sentBy runs cmd's host requests, never the poll tick, against the test
@@ -185,13 +263,6 @@ func sentBy(cmd tea.Cmd) []response {
 		return []response{msg}
 	}
 	return nil
-}
-
-// projection is what m shows of the store, in a stable order, and the same
-// read from the host's snapshot. Results show either the whole list or,
-// with a view open, the view's rows.
-func projection(m model) string {
-	return fmt.Sprintf("results %v\ntasks %v\nroutines %v\nconnections %v", sortedResults(m.results), sortedTasks(m.board), sortedRoutines(m.routines), m.connections)
 }
 
 func sortedResults(results []store.Result) []string {
@@ -221,160 +292,437 @@ func sortedRoutines(routines []store.RoutineView) []string {
 	return out
 }
 
-// settleSeeds is how many schedules TestTheCursorNeverPassesAChangeNotShown
+// settledLists are the lists a snapshot carries that the settle test
+// compares, and listNames names them.
+var (
+	settledLists = []piece{pieceResults, pieceBoard, pieceRoutines, pieceQuestions, pieceViews, pieceMemory, pieceSkills, pieceProjects}
+	listNames    = map[piece]string{pieceResults: "results", pieceBoard: "tasks", pieceRoutines: "routines", pieceQuestions: "provider questions", pieceViews: "views", pieceMemory: "memory", pieceSkills: "skills", pieceProjects: "projects"}
+)
+
+// shownList is what m shows of list p, in a stable order.
+func shownList(m model, p piece) string {
+	sorted := func(out []string) string { slices.Sort(out); return fmt.Sprint(out) }
+	var out []string
+	switch p {
+	case pieceResults:
+		return fmt.Sprint(sortedResults(m.results))
+	case pieceBoard:
+		return fmt.Sprint(sortedTasks(m.board))
+	case pieceRoutines:
+		return fmt.Sprint(sortedRoutines(m.routines))
+	case pieceQuestions:
+		for _, q := range m.questions {
+			out = append(out, q.QuestionID+"="+q.State)
+		}
+	case pieceViews:
+		for _, view := range m.views {
+			out = append(out, fmt.Sprintf("%s:%d", view.Name, view.Revision))
+		}
+	case pieceMemory:
+		for _, memory := range m.memory {
+			out = append(out, memory.Name+"="+memory.Content)
+		}
+	case pieceSkills:
+		for _, skill := range m.skills {
+			out = append(out, fmt.Sprintf("%s:%d", skill.Name, skill.Revision))
+		}
+	case pieceProjects:
+		for _, project := range m.projects {
+			out = append(out, project.Name)
+		}
+	}
+	return sorted(out)
+}
+
+// shownBy is a model showing snapshot's lists and rows.
+func shownBy(snapshot *store.Snapshot) model {
+	return model{results: snapshot.Results, board: snapshot.Board, routines: snapshot.Routines, questions: snapshot.ProviderQuestions, views: snapshot.Views, memory: snapshot.Memory, skills: snapshot.SkillSources, projects: snapshot.Projects, connections: snapshot.Connections}
+}
+
+// listsWritten are the lists a successful answer to command replaces or
+// writes an item into.
+func listsWritten(command string) []piece {
+	switch command {
+	case "list-results", "open-view":
+		return []piece{pieceResults}
+	case "board":
+		return []piece{pieceBoard}
+	case "routine-list", "routine-inspect":
+		return []piece{pieceRoutines}
+	case "list-provider-questions":
+		return []piece{pieceQuestions}
+	case "list-views":
+		return []piece{pieceViews}
+	case "list-memory-sources":
+		return []piece{pieceMemory}
+	case "list-skill-sources":
+		return []piece{pieceSkills}
+	case "list-projects":
+		return []piece{pieceProjects}
+	}
+	return nil
+}
+
+// settleRun drives a client against a storeHost: events send requests,
+// which are held until released, and each is read by the host when it is
+// sent, if readNow says so, or when its answer is delivered.
+//
+// It also records the one ordering the settle test excludes, which main
+// shares: an answer the host read before the store reached the sequence of
+// the snapshot that last replaced its list, delivered after that snapshot
+// applied. Main applies that older answer over the newer snapshot too, and
+// keeps it until the next event takes a snapshot that replaces it. Such a
+// list is stale until a snapshot applies and leaves it showing what the
+// snapshot carries. An answer delivered before a snapshot applies is never
+// excluded, whatever the snapshot keeps.
+type settleRun struct {
+	t       *testing.T
+	h       *storeHost
+	m       model
+	now     time.Time
+	pending []held
+	log     []string
+	readNow func(req response) bool
+	// replacedAt is, for each list, the sequence of the snapshot that last
+	// left it showing what the snapshot carried; stale marks a list an
+	// older answer wrote after that.
+	replacedAt map[piece]int64
+	stale      map[piece]bool
+	// waited counts answers to reads that waited, holds snapshots that
+	// kept the cursor back, losses transport failures, windows inspections
+	// inside a waited snapshot's window followed by a change to the
+	// routine, and readAtSend requests the host read when sent.
+	waited, holds, losses, windows, readAtSend int
+}
+
+// newSettleRun is a run against h whose client has applied h's snapshot.
+func newSettleRun(t *testing.T, h *storeHost, readNow func(req response) bool) *settleRun {
+	r := &settleRun{t: t, h: h, now: time.Unix(1_800_000_000, 0), readNow: readNow, replacedAt: map[piece]int64{}, stale: map[piece]bool{}}
+	r.m = readsClient()
+	r.m.socket, r.m.width = "", 100
+	r.m.clock = func() time.Time { return r.now }
+	r.m.selectedConnectionID = "cn_a"
+	r.step("start", r.m.snapshot, "")
+	return r
+}
+
+// settleHost is a host at sequence 1 with one connection, one routine and
+// an empty list of every other kind a snapshot carries.
+func settleHost() *storeHost {
+	return &storeHost{sequence: 1, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}, routines: []store.RoutineView{routineView("rt_0", "active")}, results: []store.Result{}, questions: []store.ProviderQuestion{}, views: []store.View{}, memory: []store.Memory{}, skills: []store.SkillSource{}, projects: []store.Project{}}
+}
+
+// step runs do, logged as name, and holds every request the client sends in
+// reply.
+func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) {
+	r.log = append(r.log, name)
+	var cmd tea.Cmd
+	r.m, cmd = do()
+	for _, req := range sentBy(cmd) {
+		p := held{req: req, about: about, readAt: -1}
+		if r.readNow(req) {
+			read := r.h.answer(req, about)
+			p.read, p.readAt = &read, r.h.sequence
+			r.readAtSend++
+		}
+		r.pending = append(r.pending, p)
+	}
+}
+
+// deliver delivers msg to the client.
+func (r *settleRun) deliver(msg tea.Msg) func() (model, tea.Cmd) {
+	return func() (model, tea.Cmd) {
+		next, cmd := r.m.Update(msg)
+		return next.(model), cmd
+	}
+}
+
+// typed submits text from the composer.
+func (r *settleRun) typed(text string) func() (model, tea.Cmd) {
+	return func() (model, tea.Cmd) { return typeCommand(r.t, r.m, text) }
+}
+
+// change makes one store change and logs it.
+func (r *settleRun) change(rng *rand.Rand) { r.log = append(r.log, r.h.change(rng)) }
+
+// held is the index of the first, or with last the last, request of
+// command held.
+func (r *settleRun) held(command string, last bool) int {
+	r.t.Helper()
+	index := slices.IndexFunc(r.pending, func(p held) bool { return p.req.command == command })
+	if last {
+		for i, p := range r.pending {
+			if p.req.command == command {
+				index = i
+			}
+		}
+	}
+	if index < 0 {
+		r.t.Fatalf("no %s request is held\n%s", command, strings.Join(r.log, "\n"))
+	}
+	return index
+}
+
+// release delivers the answer to the request held at index i, with outcome
+// in place of the host's answer if it is set.
+func (r *settleRun) release(i int, outcome error) {
+	p := r.pending[i]
+	r.pending = slices.Delete(r.pending, i, i+1)
+	answer, readAt := p.read, p.readAt
+	name := "the answer to " + p.req.command
+	if answer == nil {
+		read := r.h.answer(p.req, p.about)
+		answer, readAt = &read, r.h.sequence
+	} else {
+		name += fmt.Sprintf(" read at %d", readAt)
+	}
+	msg := *answer
+	if outcome != nil {
+		msg.err, msg.value = outcome, protocol.Response{}
+		name += ": " + outcome.Error()
+	}
+	answers := p.req.readToken != 0 && p.req.readToken == r.m.reads.token && r.m.reads.inFlight
+	if answers && r.m.reads.inFlightAsked < r.m.reads.inFlightSent {
+		r.waited++
+	}
+	if msg.err != nil && rejectionOf(msg.err) == nil {
+		r.losses++
+	}
+	before := r.m.sequence
+	r.step(name, r.deliver(msg), "")
+	if msg.err != nil {
+		return
+	}
+	if snapshot := msg.value.Snapshot; snapshot != nil {
+		if !answers || snapshot.Sequence < before {
+			return
+		}
+		if r.m.sequence < snapshot.Sequence {
+			r.holds++
+		}
+		for _, list := range settledLists {
+			if shownList(r.m, list) == shownList(shownBy(snapshot), list) {
+				r.replacedAt[list], r.stale[list] = snapshot.Sequence, false
+			}
+		}
+		return
+	}
+	for _, list := range listsWritten(msg.command) {
+		if readAt < r.replacedAt[list] {
+			r.stale[list] = true
+		}
+	}
+}
+
+// settle answers everything held, in the order pick chooses, then takes
+// four polls from the client's own cursor, answering what each sends.
+func (r *settleRun) settle(pick func(n int) int) {
+	for len(r.pending) > 0 {
+		r.release(pick(len(r.pending)), nil)
+	}
+	for range 4 {
+		r.step("a cursor poll", r.deliver(r.h.poll(r.m)), "")
+		for len(r.pending) > 0 {
+			r.release(0, nil)
+		}
+	}
+}
+
+// differences is how what the client shows differs from a host snapshot
+// at the same sequence: its sequence, its connection rows, and each list
+// but the stale ones. With the summaries view open the results may be the
+// view's rows of the host's results.
+func (r *settleRun) differences() string {
+	if r.m.reads.inFlight || slices.Contains(r.m.reads.wanted[:], true) {
+		return fmt.Sprintf("reads are outstanding after settling (reads %+v)", r.m.reads)
+	}
+	want := r.h.snapshot()
+	host := shownBy(want)
+	var out []string
+	if r.m.sequence != want.Sequence {
+		out = append(out, fmt.Sprintf("the client is at %d, the host at %d", r.m.sequence, want.Sequence))
+	}
+	if fmt.Sprint(r.m.connections) != fmt.Sprint(want.Connections) {
+		out = append(out, fmt.Sprintf("connections: client %v, host %v", r.m.connections, want.Connections))
+	}
+	for _, p := range settledLists {
+		if r.stale[p] {
+			continue
+		}
+		shown, hosted := shownList(r.m, p), shownList(host, p)
+		if p == pieceResults && shown != hosted && r.m.view != nil && r.m.view.KindFilter == "summary" {
+			hosted = fmt.Sprint(sortedResults(r.h.summaries()))
+		}
+		if shown != hosted {
+			out = append(out, fmt.Sprintf("%s: client %s, host %s", listNames[p], shown, hosted))
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// event runs one random event: a store change, an operator read or
+// inspection, a refresh, a typed read, an inspection inside a waited
+// snapshot's window followed by a change to that routine, a poll answered
+// or refused, or the release of a held answer, some rejected or unable to
+// reach the host.
+func (r *settleRun) event(rng *rand.Rand) {
+	rejected := &protocol.Rejection{Message: "database is locked"}
+	transport := errors.New("connection refused")
+	switch event := rng.IntN(22); {
+	case event < 5:
+		r.change(rng)
+	case event < 7:
+		// Half the time the open surface is read again, so two answers of
+		// one kind can be held, read at different sequences.
+		surface := []string{"Results", "Tasks", "Routines", "Connections", "Thread", "Views", "Memory", "Skills"}[rng.IntN(8)]
+		if rng.IntN(2) == 0 && r.m.surface != "Connections" && r.m.surface != "Thread" {
+			surface = r.m.surface
+		}
+		r.step("open "+surface, func() (model, tea.Cmd) { return r.m.gotoSurface(surface) }, "")
+	case event == 7:
+		r.step("open the summaries view", r.typed("/view-open summaries"), "")
+	case event == 8:
+		id := fmt.Sprint("rt_", rng.Int64N(r.h.next+1))
+		if len(r.h.routines) > 0 && rng.IntN(3) > 0 {
+			id = r.h.routines[rng.IntN(len(r.h.routines))].Routine.RoutineID
+		}
+		r.step("inspect "+id, r.typed("/routine-inspect "+id), id)
+	case event == 9:
+		if len(r.m.results) > 0 {
+			r.m.selectedResultID = r.m.results[rng.IntN(len(r.m.results))].ID
+			r.step("inspect a result", r.m.inspectSelectedResult, fmt.Sprint(r.m.selectedResultID))
+		}
+	case event == 10:
+		if tasks := allBoardTasks(r.m.board); len(tasks) > 0 {
+			r.m.selectedTaskID = tasks[rng.IntN(len(tasks))].ID
+			r.step("inspect a task", r.m.inspectSelectedTask, fmt.Sprint(r.m.selectedTaskID))
+		}
+	case event == 11:
+		r.step("refresh", r.deliver(ctrlKey('r')), "")
+	case event == 12:
+		r.step("type /connections", r.typed("/connections"), "")
+	case event == 13:
+		r.step("type /projects", r.typed("/projects"), "")
+	case event == 14:
+		// The host reads the inspection when it is sent and the client
+		// applies it at once, while the snapshot waits; then the store
+		// changes that routine.
+		if !r.m.reads.wanted[readSnapshot] || len(r.h.routines) == 0 {
+			break
+		}
+		id := r.h.routines[rng.IntN(len(r.h.routines))].Routine.RoutineID
+		readNow := r.readNow
+		r.readNow = func(response) bool { return true }
+		sent := len(r.pending)
+		r.step("inspect "+id+" while a snapshot waits", r.typed("/routine-inspect "+id), id)
+		r.readNow = readNow
+		if len(r.pending) == sent {
+			// The busy indicator refused it.
+			break
+		}
+		r.release(r.held("routine-inspect", true), nil)
+		r.h.sequence++
+		r.h.next++
+		r.log = append(r.log, r.h.changeRoutine(rng, id))
+		r.windows++
+	case event < 17:
+		if rng.IntN(5) == 0 {
+			r.step("a failed poll", r.deliver(refused), "")
+		} else {
+			r.step("an answered poll", r.deliver(r.h.poll(r.m)), "")
+		}
+	default:
+		if len(r.pending) > 0 {
+			outcome := []error{nil, nil, nil, nil, nil, nil, nil, nil, rejected, transport}[rng.IntN(10)]
+			r.release(rng.IntN(len(r.pending)), outcome)
+		}
+	}
+	if rng.IntN(8) == 0 {
+		r.now = r.now.Add(idleRefreshInterval)
+	}
+}
+
+// settleSeeds is how many schedules TestSeededSchedulesSettleOnTheHostsLists
 // runs.
 const settleSeeds = 120
 
-// The cursor property: the update position never advances past a store
-// change whose effect is not on screen. Over seeded schedules of store
-// changes, the operator's surface reads, typed routine inspections, result
-// and task inspections, saved views, refreshes and typed connection lists,
-// polls that succeed or fail, and every answer held and released in any
-// order, some rejected or unable to reach the host, once everything is
-// answered and four polls from the client's own cursor have taken what
-// snapshots they ask for, the client shows exactly what a snapshot of the
-// host shows at the same sequence: the same tasks, routines and connection
-// rows, and the same results, or the open view's rows of them. Selections
-// are the operator's, so they are not compared.
-//
-// The host reads each answer other than a connection read when it is
-// delivered: an answer read earlier and delivered after a later snapshot
-// applies over it on main too, since only connection reads are ordered.
-func TestTheCursorNeverPassesAChangeNotShown(t *testing.T) {
-	rejected := &protocol.Rejection{Message: "database is locked"}
-	transport := errors.New("connection refused")
-	var waited, holds, losses int
+// Over seeded schedules of store changes to every list a snapshot carries,
+// the operator's surface reads, typed routine inspections, result and task
+// inspections, saved views, typed project and connection lists,
+// refreshes, inspections inside a waited snapshot's window followed by a
+// change to the routine, polls that succeed or fail, and every answer held
+// and released in any order, some rejected or unable to reach the host,
+// each read by the host when it is sent or when it is delivered: once
+// everything is answered and four polls from the client's own cursor have
+// taken what snapshots they ask for, the client is at the host's sequence
+// and shows what a snapshot of the host at that sequence shows, list by
+// list, compared as sets: results, or the open view's rows of them, tasks
+// and their groups, routines and their states, provider questions and
+// their states, saved views, memory, skills, projects, and connection
+// rows. A list an older answer replaced after the snapshot that last
+// replaced it is not compared, since main keeps it too (settleRun). It
+// checks no order, truncation, selection or rendering.
+func TestSeededSchedulesSettleOnTheHostsLists(t *testing.T) {
+	var waited, holds, losses, windows, readAtSend, excluded, seedsExcluding int
 	for seed := range uint64(settleSeeds) {
 		rng := rand.New(rand.NewPCG(seed, 12))
-		now := time.Unix(1_800_000_000, 0)
-		h := &storeHost{sequence: 1, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}, routines: []store.RoutineView{routineView("rt_0", "active")}}
-		m := readsClient()
-		m.socket, m.width = "", 100
-		m.clock = func() time.Time { return now }
-		m.selectedConnectionID = "cn_a"
-		var pending []held
-		var token uint64
-		var log []string
-		// step delivers msg, or runs do, and holds every request the client
-		// sends in reply; a connection read is read at once or on delivery.
-		step := func(name string, do func() (model, tea.Cmd), about string) {
-			log = append(log, name)
-			before := m.reads.token
-			var cmd tea.Cmd
-			m, cmd = do()
-			for _, req := range sentBy(cmd) {
-				pending = append(pending, held{req: req, about: about})
-			}
-			if m.reads.token != before && m.reads.token != token {
-				token = m.reads.token
-				for i := range pending {
-					if pending[i].req.readToken == token && rng.IntN(2) == 0 {
-						read := h.answer(pending[i].req, "")
-						pending[i].read = &read
-					}
-				}
-			}
-		}
-		deliver := func(msg tea.Msg) func() (model, tea.Cmd) {
-			return func() (model, tea.Cmd) {
-				next, cmd := m.Update(msg)
-				return next.(model), cmd
-			}
-		}
-		release := func(i int, outcome error) {
-			p := pending[i]
-			pending = slices.Delete(pending, i, i+1)
-			answer := h.answer(p.req, p.about)
-			if p.read != nil {
-				answer = *p.read
-			}
-			if outcome != nil {
-				answer.err, answer.value = outcome, protocol.Response{}
-			}
-			if p.req.readToken == m.reads.token && m.reads.inFlight {
-				if m.reads.inFlightAsked < m.reads.inFlightSent {
-					waited++
-				}
-			}
-			if answer.err != nil && rejectionOf(answer.err) == nil {
-				losses++
-			}
-			step("the answer to "+p.req.command, deliver(answer), "")
-			if snapshot := answer.value.Snapshot; snapshot != nil && m.sequence < snapshot.Sequence && m.sequence >= 0 && p.req.readToken != 0 {
-				holds++
-			}
-		}
-		step("start", m.snapshot, "")
+		r := newSettleRun(t, settleHost(), func(response) bool { return rng.IntN(2) == 0 })
 		for range 70 {
-			switch event := rng.IntN(20); {
-			case event < 5:
-				log = append(log, h.change(rng))
-			case event < 7:
-				surface := []string{"Results", "Tasks", "Routines", "Connections", "Thread"}[rng.IntN(5)]
-				step("open "+surface, func() (model, tea.Cmd) { return m.gotoSurface(surface) }, "")
-			case event == 7:
-				step("open the summaries view", func() (model, tea.Cmd) { return typeCommand(t, m, "/view-open summaries") }, "")
-			case event == 8:
-				id := fmt.Sprint("rt_", rng.Int64N(h.next+1))
-				if len(h.routines) > 0 && rng.IntN(3) > 0 {
-					id = h.routines[rng.IntN(len(h.routines))].Routine.RoutineID
-				}
-				step("inspect "+id, func() (model, tea.Cmd) { return typeCommand(t, m, "/routine-inspect "+id) }, id)
-			case event == 9:
-				if len(m.results) > 0 {
-					m.selectedResultID = m.results[rng.IntN(len(m.results))].ID
-					step("inspect a result", m.inspectSelectedResult, fmt.Sprint(m.selectedResultID))
-				}
-			case event == 10:
-				if tasks := allBoardTasks(m.board); len(tasks) > 0 {
-					m.selectedTaskID = tasks[rng.IntN(len(tasks))].ID
-					step("inspect a task", m.inspectSelectedTask, fmt.Sprint(m.selectedTaskID))
-				}
-			case event == 11:
-				step("refresh", deliver(ctrlKey('r')), "")
-			case event == 12:
-				step("type /connections", func() (model, tea.Cmd) { return typeCommand(t, m, "/connections") }, "")
-			case event < 15:
-				if rng.IntN(5) == 0 {
-					step("a failed poll", deliver(refused), "")
-				} else {
-					step("an answered poll", deliver(h.poll(m)), "")
-				}
-			default:
-				if len(pending) > 0 {
-					outcome := []error{nil, nil, nil, nil, nil, nil, nil, nil, rejected, transport}[rng.IntN(10)]
-					release(rng.IntN(len(pending)), outcome)
-				}
-			}
-			if rng.IntN(8) == 0 {
-				now = now.Add(idleRefreshInterval)
+			r.event(rng)
+		}
+		r.settle(rng.IntN)
+		if diff := r.differences(); diff != "" {
+			t.Fatalf("seed %d: after settling:\n%s\nschedule:\n%s", seed, diff, strings.Join(r.log, "\n"))
+		}
+		waited, holds, losses, windows, readAtSend = waited+r.waited, holds+r.holds, losses+r.losses, windows+r.windows, readAtSend+r.readAtSend
+		stale := 0
+		for _, p := range settledLists {
+			if r.stale[p] {
+				stale++
 			}
 		}
-		for len(pending) > 0 {
-			release(rng.IntN(len(pending)), nil)
-		}
-		for range 4 {
-			step("a cursor poll", deliver(h.poll(m)), "")
-			for len(pending) > 0 {
-				release(0, nil)
-			}
-		}
-		if m.reads.inFlight || slices.Contains(m.reads.wanted[:], true) {
-			t.Fatalf("seed %d: reads outstanding after settling (reads %+v)\n%s", seed, m.reads, strings.Join(log, "\n"))
-		}
-		want := h.answer(response{command: "snapshot"}, "").value.Snapshot
-		host := model{results: want.Results, board: want.Board, routines: want.Routines, connections: want.Connections}
-		shown := projection(m)
-		if m.view != nil && m.view.KindFilter == "summary" && !slices.Equal(sortedResults(m.results), sortedResults(want.Results)) {
-			host.results = h.summaries()
-		}
-		if m.sequence != want.Sequence || shown != projection(host) {
-			t.Fatalf("seed %d: after settling, the client at %d shows\n%s\nwhile the host at %d shows\n%s\nschedule:\n%s", seed, m.sequence, shown, want.Sequence, projection(host), strings.Join(log, "\n"))
+		if excluded += stale; stale > 0 {
+			seedsExcluding++
 		}
 	}
-	t.Logf("%d seeds: %d answers to reads that waited, %d snapshots that kept the cursor back, %d transport failures", settleSeeds, waited, holds, losses)
-	if waited == 0 || holds == 0 || losses == 0 {
-		t.Fatalf("the schedules never answered a read that waited (%d), kept the cursor back (%d), or lost the host (%d)", waited, holds, losses)
+	t.Logf("%d seeds: %d answers to reads that waited, %d snapshots that kept the cursor back, %d transport failures, %d inspections in a waited snapshot's window, %d requests read when sent; %d lists in %d seeds not compared as stale", settleSeeds, waited, holds, losses, windows, readAtSend, excluded, seedsExcluding)
+	if waited == 0 || holds == 0 || losses == 0 || windows == 0 {
+		t.Fatalf("the schedules never answered a read that waited (%d), kept the cursor back (%d), lost the host (%d), or inspected inside a waited snapshot's window (%d)", waited, holds, losses, windows)
+	}
+}
+
+// Review 13 finding P2 1's schedule through the settle test's harness: an
+// answer read before a store change and delivered between the send and the
+// answer of a snapshot that waited is not excluded as stale, since no
+// snapshot applied before it, so the harness requires the client to end
+// showing the change.
+func TestTheSettleHarnessComparesAnAnswerDeliveredBeforeAWaitedSnapshot(t *testing.T) {
+	h := settleHost()
+	h.next, h.results = 1, []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}
+	first := true
+	r := newSettleRun(t, h, func(req response) bool {
+		read := first && req.command == "list-results"
+		first = first && !read
+		return read
+	})
+	r.release(r.held("snapshot", false), nil)
+	r.step("open Results", func() (model, tea.Cmd) { return r.m.gotoSurface("Results") }, "")
+	r.step("open Connections", func() (model, tea.Cmd) { return r.m.gotoSurface("Connections") }, "")
+	r.release(r.held("list-provider-questions", false), nil)
+	h.sequence, h.next, h.results = 2, 2, append([]store.Result{{ID: 2, Kind: "note", Content: "result 2"}}, h.results...)
+	r.log = append(r.log, "a result created")
+	r.step("an answered poll", r.deliver(h.poll(r.m)), "")
+	r.step("open Results", func() (model, tea.Cmd) { return r.m.gotoSurface("Results") }, "")
+	r.release(r.held("list-results", true), nil)
+	r.release(r.held("list-connections", false), nil)
+	r.release(r.held("list-results", false), nil)
+	r.release(r.held("snapshot", false), nil)
+	r.settle(func(int) int { return 0 })
+	if r.stale[pieceResults] {
+		t.Fatalf("the harness excluded the results as stale\n%s", strings.Join(r.log, "\n"))
+	}
+	if diff := r.differences(); diff != "" {
+		t.Fatalf("after settling:\n%s\nschedule:\n%s", diff, strings.Join(r.log, "\n"))
 	}
 }
 
