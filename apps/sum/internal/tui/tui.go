@@ -449,9 +449,12 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	}
 	replaced := m.replaces(kind, msg)
 	var cmd tea.Cmd
-	if sent == readBackground {
+	switch sent {
+	case readBackground:
 		m = m.applyBackground(msg)
-	} else {
+	case readRetry:
+		m = m.applyRetry(msg)
+	default:
 		m, cmd = m.applyResponse(msg)
 	}
 	m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
@@ -518,10 +521,6 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		m.disconnectSeen = false
 	}
 	m.notice = ""
-	if m.detachedMutation != "" && msg.command == "snapshot" {
-		m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
-		m.detachedMutation = ""
-	}
 	if msg.send {
 		if m.pending != nil {
 			if err := clearPending(m.outbox, m.pending.RequestID); err != nil {
@@ -642,6 +641,10 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence {
 		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured)
+		if m.detachedMutation != "" && msg.command == "snapshot" {
+			m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
+			m.detachedMutation = ""
+		}
 	}
 	m = m.reconcileSelections()
 	if msg.mutation && m.replyTargetMatchesCommand(msg.command) {
@@ -732,8 +735,12 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 		}
 	}
 	var read tea.Cmd
-	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 || (m.reads.recover && !m.reads.pending(readSnapshot)) {
+	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 {
 		m, read = m.snapshot()
+	} else if m.reads.recover && !m.reads.pending(readSnapshot) {
+		// The recovery snapshot failed: ask again, without changing what
+		// a poll with no update leaves alone (applyRetry).
+		m, read = m.want(readSnapshot, "", readRetry)
 	} else if (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList) {
 		// Connection-only upkeep: the list, a background read (rule 7), so
 		// an idle poll changes nothing else the client shows.

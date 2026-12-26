@@ -19,21 +19,26 @@ import (
 //     token matches it is applied (finishRead). Every answer, rejection,
 //     transport failure or timeout frees the slot.
 //  2. A lost host, reconnection or resynchronization discards the answer in
-//     flight without resending it, drops every custody state, and owes a
-//     snapshot (invalidateReads). Until one is applied, each answered poll
-//     asks for one unless one is pending; no other read pays that debt.
+//     flight without resending it, as a failure (rule 6), drops every
+//     custody state, and owes a snapshot (invalidateReads). Until one is
+//     applied, each answered poll asks for one unless one is pending; no
+//     other read pays that debt. A poll with nothing else to read asks
+//     again with a retry (applyRetry): it sets no notice and keeps a saved
+//     view's results.
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set (afterRows).
 //  4. Grants are kept for the grant-list target and shown on its row at the
 //     epoch shown (shownGrants). A grant change the client makes discards a
-//     grant list of it in flight and reads it again (grantChanged).
+//     grant list of its connection in flight, and reads the target's list
+//     again (grantChanged).
 //  5. Otherwise an answered poll with no update reads the list when the
 //     rows failed or idleRefreshInterval has passed, unless a snapshot or
 //     list is wanted or in flight.
 //  6. A failed snapshot or list marks the rows failed until one is applied;
 //     an inspection that fails or is not applied drops its custody state; a
-//     failed grant list of the target drops its grants (readDone).
+//     failed grant list of the target drops its grants (readDone). The
+//     thread marks rows only when it shows some.
 //  7. The reads of rules 3 to 5 are background reads (applyBackground):
 //     they change only rows, custody states and grants. In applyResponse a
 //     list, inspection or grant list that reaches the host leaves the
@@ -65,6 +70,9 @@ type readOrigin int
 const (
 	// readBackground is a read the client sends on its own (rule 7).
 	readBackground readOrigin = iota
+	// readRetry is a recovery snapshot a poll with nothing else to read
+	// asks for again (rule 2, applyRetry).
+	readRetry
 	// readAsked is a read the operator asked for, or a snapshot the
 	// projection calls for.
 	readAsked
@@ -215,9 +223,13 @@ func (m model) finishRead(msg response) (model, bool) {
 
 // invalidateReads runs when the client loses the host, reconnects, or is
 // told to resynchronize (rule 2). The answer to the read in flight is
-// discarded and nothing is sent in its place, every custody state is
-// dropped, and a snapshot is owed until one is applied.
+// discarded, and recorded as failed (rule 6), and nothing is sent in its
+// place; every custody state is dropped, and a snapshot is owed until one
+// is applied.
 func (m model) invalidateReads() model {
+	if m.reads.inFlight && !m.reads.discard {
+		m = m.readDone(m.reads.inFlightKind, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, true, false)
+	}
 	m.reads.discard, m.reads.recover = true, true
 	m.credentialStates = nil
 	return m
@@ -295,20 +307,24 @@ func (m model) applyGrants(connectionID string, grants []store.ConnectionGrant) 
 }
 
 // grantChanged applies the grant a grant or revocation the client made
-// returned. Only the grant-list target's grants are kept, so a grant of any
-// other connection changes nothing, and the returned grant is merged only
-// into a list of the target already shown. A grant list of the target in
-// flight may have been read before the change, so its answer is discarded
-// and the list is wanted again as a background read. A revocation shown is
+// returned. A grant list of its connection in flight may have been read
+// before the change, so its answer is discarded, whichever connection is
+// the grant-list target by then. Only the target's grants are kept, so a
+// grant of any other connection changes nothing more; the returned grant
+// is merged only into a list of the target already shown, and the list is
+// wanted again as a background read. A revocation shown is
 // kept: the host never revokes a grant back, so an unrevoked grant returned
 // after it is the older answer.
 func (m model) grantChanged(grant store.ConnectionGrant) model {
 	id := grant.ConnectionID
-	if id == "" || id != m.reads.grantTarget {
+	if id == "" {
 		return m
 	}
 	if m.reads.inFlight && m.reads.inFlightKind == readGrants && m.reads.inFlightConnection == id {
 		m.reads.discard = true
+	}
+	if id != m.reads.grantTarget {
+		return m
 	}
 	if m.grantsFor == id {
 		grants := slices.Clone(m.connectionGrants)
@@ -344,6 +360,32 @@ func (m model) applyBackground(msg response) model {
 	case "list-connection-grants":
 		m = m.applyGrants(msg.connectionID, msg.value.ConnectionGrants)
 	}
+	return m
+}
+
+// applyRetry applies the answer to a recovery snapshot a poll asked for
+// again (rule 2). Like a poll with no update, it sets and clears no notice
+// and keeps the results a saved view shows; a rejection changes only what
+// readDone records. A snapshot no older than the one shown is otherwise
+// applied as any snapshot, and resolves a mutation whose acknowledgement
+// was lost.
+func (m model) applyRetry(msg response) model {
+	snapshot := msg.value.Snapshot
+	if msg.err != nil {
+		if rejectionOf(msg.err) == nil {
+			m = m.lostHost()
+		}
+		return m
+	}
+	if snapshot == nil || snapshot.Sequence < m.sequence {
+		return m
+	}
+	kept := *snapshot
+	if m.view != nil {
+		kept.Results = nil
+	}
+	m = m.applySnapshot(kept, msg.value.EngineConfigured)
+	m.detachedMutation = ""
 	return m
 }
 

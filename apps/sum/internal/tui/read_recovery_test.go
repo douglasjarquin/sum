@@ -162,10 +162,15 @@ func TestOnlyASnapshotRecoversFromALostHost(t *testing.T) {
 			t.Fatalf("a list resolved the lost acknowledgement: detached %q recover %t", m.detachedMutation, m.reads.recover)
 		}
 		m = update(t, m, emptyPoll())
-		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
-			t.Fatalf("the poll after the list asked for no snapshot (reads %+v)", m.reads)
+		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot || m.reads.inFlightOrigin != readRetry {
+			t.Fatalf("the poll after the list asked for no retry (reads %+v)", m.reads)
 		}
-		resolved(t, h.serve(t, m))
+		// A retry resolves the lost acknowledgement, and like a poll with no
+		// update it leaves the notice as it was.
+		m.notice = "pause rejected"
+		if m = h.serve(t, m); m.detachedMutation != "" || m.reads.recover || m.notice != "pause rejected" || !strings.Contains(headerLine(m), " · connected") {
+			t.Fatalf("the retry: detached %q recover %t notice %q header %q", m.detachedMutation, m.reads.recover, m.notice, headerLine(m))
+		}
 	})
 }
 
