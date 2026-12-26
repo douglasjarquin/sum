@@ -557,10 +557,11 @@ func (m model) lostHost() model {
 // answered records what msg, an answer, says about the host, whatever it
 // answers: one that could not reach the host loses it, and any other, a
 // rejection included, shows it connected. The notice shows the answer's
-// error, or is cleared. The typed reads losses dropped stay named until the
-// host answers, with success or a rejection, a request the operator sent
-// after the latest loss that dropped one (rule 8); a request that could not
-// reach the host was answered by nothing.
+// error, or is cleared, unless the answer is a saved view's read again
+// that succeeded, which leaves it. The typed reads losses dropped stay
+// named until the host answers, with success or a rejection, a request the
+// operator sent after the latest loss that dropped one (rule 8); a request
+// that could not reach the host was answered by nothing.
 func (m model) answered(msg response) model {
 	err := msg.err
 	reached := err == nil || rejectionOf(err) != nil

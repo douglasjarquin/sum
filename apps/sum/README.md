@@ -151,7 +151,7 @@ A snapshot, or a connection read you ask for, is sent as soon as it is asked for
 So it is sent within seven request timeouts, 35 seconds, of which the overdue reads add at most 15; an inspection in flight and its waiting grant list can both go before the snapshot of a refresh asked for meanwhile.
 Any other background read in flight is abandoned for it, its answer ignored, and read again afterwards; it counts as wanted since it was first wanted, so it becomes overdue in its turn.
 When a read that waited is answered, it applies as if it had been sent when it was asked for, so of what that answer replaces, what changed while it waited stays as it was.
-Any answer replaces the notice, and a successful one the focused task group; a snapshot no older than the one shown also replaces the decision page, routines, provider questions, and memory, and the board, results, skills, projects, and saved views it carries.
+Any answer but a successful read of a saved view again (below) replaces the notice, and a successful one the focused task group; a snapshot no older than the one shown also replaces the decision page, routines, provider questions, and memory, and the board, results, skills, projects, and saved views it carries.
 So a task group you focused while any read waited stays, and so do a decision page you turned and the board or a list another answer replaced while a snapshot waited, if it is known to be as new as the snapshot (below).
 A snapshot the TUI applied while another waited does not stay: the host read it first, so the snapshot that waited replaces it.
 A notice another answer set stays, though a rejection of the read that waited replaces an empty notice, and a read that waited and then cannot reach the host shows that loss instead.
