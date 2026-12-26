@@ -33,9 +33,26 @@ type storeHost struct {
 	memory    []store.Memory
 	skills    []store.SkillSource
 	projects  []store.Project
-	// replaced is set when the store is replaced, until a poll reports it.
+	// replaced is set when the store is replaced, until a poll reports it;
+	// history counts the replacements.
 	replaced bool
+	history  int
 }
+
+// storePosition is where a host's store was when it read an answer: its
+// history, which a replacement starts anew, and its sequence in it.
+type storePosition struct {
+	history  int
+	sequence int64
+}
+
+// before reports whether p comes before q: in an earlier history, or
+// earlier in the same one.
+func (p storePosition) before(q storePosition) bool {
+	return p.history < q.history || p.history == q.history && p.sequence < q.sequence
+}
+
+func (h *storeHost) position() storePosition { return storePosition{h.history, h.sequence} }
 
 func (h *storeHost) board() *store.Board {
 	board := &store.Board{}
@@ -261,6 +278,7 @@ func (h *storeHost) changeRoutine(rng *rand.Rand, id string) string {
 // does whose store numbers its sequences anew.
 func (h *storeHost) replace(sequence int64) {
 	h.sequence, h.replaced = sequence, true
+	h.history++
 }
 
 // poll answers a poll from m's cursor: told to resynchronize after the
@@ -280,12 +298,12 @@ func (h *storeHost) poll(m model) pollResponse {
 
 // held is a request the client sent and the host has not answered: about
 // is its subject, and read, if set, the answer the host read when it was
-// sent, at host sequence readAt.
+// sent, at store position readAt.
 type held struct {
 	req    response
 	about  string
 	read   *response
-	readAt int64
+	readAt storePosition
 }
 
 // sentBy runs cmd's host requests, never the poll tick, against the test
@@ -410,8 +428,9 @@ func listsWritten(command string) []piece {
 // sent, if readNow says so, or when its answer is delivered.
 //
 // It also records the one ordering the settle test excludes, which main
-// shares: an answer the host read before the store reached the sequence of
-// the snapshot that last applied, delivered after that snapshot applied.
+// shares: an answer the host read before the store reached the position of
+// the snapshot that last applied, at an earlier sequence or from a store
+// since replaced, delivered after that snapshot applied.
 // Main applies that older answer over the newer snapshot too, and keeps it
 // until the next event takes a snapshot. Such a list is stale from that
 // delivery until the next snapshot that applies and carries it, or the next
@@ -428,11 +447,21 @@ type settleRun struct {
 	pending []held
 	log     []string
 	readNow func(req response) bool
-	// replacedAt is, for each list, the sequence of the last snapshot that
-	// applied carrying it; stale marks a list an older answer wrote after
-	// that.
-	replacedAt map[piece]int64
+	// replacedAt is, for each list, the store position of the last
+	// snapshot that applied carrying it; stale marks a list an older answer
+	// wrote after that.
+	replacedAt map[piece]storePosition
 	stale      map[piece]bool
+	// view names the saved view whose open-view answer was the latest to
+	// write the results, as the client's latest whole write of the results
+	// viewAt; views counts the answers that compared the results with that
+	// view's, and rereads the views the client read again.
+	view          string
+	viewAt        uint64
+	views, reread int
+	// unrecovered is set from a poll that tells the client to
+	// resynchronize until a snapshot sent since applies (see differences).
+	unrecovered bool
 	// waited counts answers to reads that waited; kept and replaced count
 	// the lists written whole while a snapshot waited that it applied over
 	// without and with replacing them; losses counts transport failures,
@@ -444,7 +473,7 @@ type settleRun struct {
 
 // newSettleRun is a run against h whose client has applied h's snapshot.
 func newSettleRun(t *testing.T, h *storeHost, readNow func(req response) bool) *settleRun {
-	r := &settleRun{t: t, h: h, now: time.Unix(1_800_000_000, 0), readNow: readNow, replacedAt: map[piece]int64{}, stale: map[piece]bool{}}
+	r := &settleRun{t: t, h: h, now: time.Unix(1_800_000_000, 0), readNow: readNow, replacedAt: map[piece]storePosition{}, stale: map[piece]bool{}}
 	r.m = readsClient()
 	r.m.socket, r.m.width = "", 100
 	r.m.clock = func() time.Time { return r.now }
@@ -466,10 +495,15 @@ func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) 
 	var cmd tea.Cmd
 	r.m, cmd = do()
 	for _, req := range sentBy(cmd) {
-		p := held{req: req, about: about, readAt: -1}
+		p := held{req: req, about: about}
+		if req.reread {
+			// The client reads again the view whose rows it shows.
+			p.about = r.view
+			r.reread++
+		}
 		if r.readNow(req) {
-			read := r.h.answer(req, about)
-			p.read, p.readAt = &read, r.h.sequence
+			read := r.h.answer(req, p.about)
+			p.read, p.readAt = &read, r.h.position()
 			r.readAtSend++
 		}
 		r.pending = append(r.pending, p)
@@ -484,6 +518,13 @@ func (r *settleRun) deliver(msg tea.Msg) func() (model, tea.Cmd) {
 	}
 }
 
+// poll delivers the host's answer to a poll from the client's cursor.
+func (r *settleRun) poll() func() (model, tea.Cmd) {
+	polled := r.h.poll(r.m)
+	r.unrecovered = r.unrecovered || polled.updates.Resnapshot
+	return r.deliver(polled)
+}
+
 // typed submits text from the composer.
 func (r *settleRun) typed(text string) func() (model, tea.Cmd) {
 	return func() (model, tea.Cmd) { return typeCommand(r.t, r.m, text) }
@@ -491,6 +532,18 @@ func (r *settleRun) typed(text string) func() (model, tea.Cmd) {
 
 // change makes one store change and logs it.
 func (r *settleRun) change(rng *rand.Rand) { r.log = append(r.log, r.h.change(rng)) }
+
+// replace replaces the store with one at a sequence no higher than the
+// old one's, holding what up to three more changes made of the old one's
+// lists, and logs it.
+func (r *settleRun) replace(rng *rand.Rand) {
+	sequence := rng.Int64N(r.h.sequence + 1)
+	for range rng.IntN(3) + 1 {
+		r.h.change(rng)
+	}
+	r.h.replace(sequence)
+	r.log = append(r.log, fmt.Sprintf("the store replaced at %d", sequence))
+}
 
 // held is the index of the first, or with last the last, request of
 // command held.
@@ -519,9 +572,12 @@ func (r *settleRun) release(i int, outcome error) {
 	name := "the answer to " + p.req.command
 	if answer == nil {
 		read := r.h.answer(p.req, p.about)
-		answer, readAt = &read, r.h.sequence
+		answer, readAt = &read, r.h.position()
 	} else {
-		name += fmt.Sprintf(" read at %d", readAt)
+		name += fmt.Sprintf(" read at %d", readAt.sequence)
+		if readAt.history != r.h.history {
+			name += fmt.Sprintf(" of store %d", readAt.history)
+		}
 	}
 	msg := *answer
 	if outcome != nil {
@@ -547,17 +603,30 @@ func (r *settleRun) release(i int, outcome error) {
 	if msg.err != nil && rejectionOf(msg.err) == nil {
 		r.losses++
 	}
-	before := r.m.sequence
+	before, history, results := r.m.sequence, r.m.history, r.m.written.wholeAt[pieceResults]
 	r.step(name, r.deliver(msg), "")
 	if msg.err != nil {
 		return
+	}
+	if msg.command == "open-view" {
+		if r.m.written.wholeAt[pieceResults] == results {
+			// The client's own read again, which replaces nothing once
+			// something else wrote the results after it was sent.
+			return
+		}
+		r.view, r.viewAt = msg.value.View.Name, r.m.written.wholeAt[pieceResults]
 	}
 	if snapshot := msg.value.Snapshot; snapshot != nil {
 		if !answers || snapshot.Sequence < before {
 			return
 		}
-		if r.m.sequence != snapshot.Sequence {
-			r.t.Fatalf("the snapshot at %d that applied left the cursor at %d\n%s", snapshot.Sequence, r.m.sequence, strings.Join(r.log, "\n"))
+		// A snapshot sent before the latest resynchronization leaves the
+		// cursor where the resynchronization put it.
+		if want := map[bool]int64{true: snapshot.Sequence, false: before}[msg.history == history]; r.m.sequence != want {
+			r.t.Fatalf("the snapshot at %d that applied left the cursor at %d, want %d\n%s", snapshot.Sequence, r.m.sequence, want, strings.Join(r.log, "\n"))
+		}
+		if msg.history == history {
+			r.unrecovered = false
 		}
 		for _, list := range writtenWhile {
 			if keeping.has(list) {
@@ -567,12 +636,12 @@ func (r *settleRun) release(i int, outcome error) {
 			}
 		}
 		for _, list := range settledLists {
-			r.replacedAt[list], r.stale[list] = snapshot.Sequence, false
+			r.replacedAt[list], r.stale[list] = storePosition{readAt.history, snapshot.Sequence}, false
 		}
 		return
 	}
 	for _, list := range listsWritten(msg.command) {
-		if readAt < r.replacedAt[list] {
+		if readAt.before(r.replacedAt[list]) {
 			r.stale[list] = true
 		} else if msg.command != "routine-inspect" {
 			r.stale[list] = false
@@ -587,7 +656,7 @@ func (r *settleRun) settle(pick func(n int) int) {
 		r.release(pick(len(r.pending)), nil)
 	}
 	for range 4 {
-		r.step("a cursor poll", r.deliver(r.h.poll(r.m)), "")
+		r.step("a cursor poll", r.poll(), "")
 		for len(r.pending) > 0 {
 			r.release(0, nil)
 		}
@@ -596,11 +665,19 @@ func (r *settleRun) settle(pick func(n int) int) {
 
 // differences is how what the client shows differs from a host snapshot
 // at the same sequence: its sequence, its connection rows, and each list
-// but the stale ones. With the summaries view open the results may be the
-// view's rows of the host's results.
+// but the stale ones. After a resynchronization whose snapshot did not
+// apply, rejected or lost with another answer reaching the host first, it
+// compares nothing until a snapshot applies: like main, the client asks for
+// none until a poll reports an update, and a new store at the client's
+// sequence has none to report. Results the client last wrote whole from a saved
+// view's answer are that view's rows of the host's results, untruncated;
+// any others are the snapshot's, truncated as it is.
 func (r *settleRun) differences() string {
 	if r.m.reads.inFlight || slices.Contains(r.m.reads.wanted[:], true) {
 		return fmt.Sprintf("reads are outstanding after settling (reads %+v)", r.m.reads)
+	}
+	if r.unrecovered {
+		return ""
 	}
 	want := r.h.snapshot()
 	host := shownBy(want)
@@ -616,8 +693,15 @@ func (r *settleRun) differences() string {
 			continue
 		}
 		shown, hosted := shownList(r.m, p), shownList(host, p)
-		if p == pieceResults && shown != hosted && r.m.view != nil && r.m.view.KindFilter == "summary" {
-			hosted = fmt.Sprint(sortedResults(r.h.summaries()))
+		if p == pieceResults {
+			truncated := want.ResultsTruncated
+			if r.viewAt != 0 && r.m.written.wholeAt[pieceResults] == r.viewAt {
+				hosted, truncated = fmt.Sprint(sortedResults(r.h.viewed(r.view))), false
+				r.views++
+			}
+			if r.m.resultsTruncated != truncated {
+				out = append(out, fmt.Sprintf("results truncated: client %t, host %t", r.m.resultsTruncated, truncated))
+			}
 		}
 		if shown != hosted {
 			out = append(out, fmt.Sprintf("%s: client %s, host %s", listNames[p], shown, hosted))
@@ -626,15 +710,15 @@ func (r *settleRun) differences() string {
 	return strings.Join(out, "\n")
 }
 
-// event runs one random event: a store change, an operator read or
-// inspection, a refresh, a typed read, an inspection inside a waited
-// snapshot's window followed by a change to that routine, a poll answered
-// or refused, or the release of a held answer, some rejected or unable to
-// reach the host.
+// event runs one random event: a store change or replacement, an operator
+// read or inspection, a refresh, a typed read, an inspection inside a
+// waited snapshot's window followed by a change to that routine, a poll
+// answered or refused, or the release of a held answer, some rejected or
+// unable to reach the host.
 func (r *settleRun) event(rng *rand.Rand) {
 	rejected := &protocol.Rejection{Message: "database is locked"}
 	transport := errors.New("connection refused")
-	switch event := rng.IntN(22); {
+	switch event := rng.IntN(23); {
 	case event < 5:
 		r.change(rng)
 	case event < 7:
@@ -646,7 +730,8 @@ func (r *settleRun) event(rng *rand.Rand) {
 		}
 		r.step("open "+surface, func() (model, tea.Cmd) { return r.m.gotoSurface(surface) }, "")
 	case event == 7:
-		r.step("open the summaries view", r.typed("/view-open summaries"), "")
+		name := []string{"summaries", "notes"}[rng.IntN(2)]
+		r.step("open the "+name+" view", r.typed("/view-open "+name), name)
 	case event == 8:
 		id := fmt.Sprint("rt_", rng.Int64N(r.h.next+1))
 		if len(r.h.routines) > 0 && rng.IntN(3) > 0 {
@@ -695,8 +780,10 @@ func (r *settleRun) event(rng *rand.Rand) {
 		if rng.IntN(5) == 0 {
 			r.step("a failed poll", r.deliver(refused), "")
 		} else {
-			r.step("an answered poll", r.deliver(r.h.poll(r.m)), "")
+			r.step("an answered poll", r.poll(), "")
 		}
+	case event == 22:
+		r.replace(rng)
 	default:
 		if len(r.pending) > 0 {
 			outcome := []error{nil, nil, nil, nil, nil, nil, nil, nil, rejected, transport}[rng.IntN(10)]
@@ -709,12 +796,16 @@ func (r *settleRun) event(rng *rand.Rand) {
 }
 
 // settleSeeds is how many schedules TestSeededSchedulesSettleOnTheHostsLists
-// runs.
-const settleSeeds = 120
+// runs, and settleEvents how many events each has.
+const (
+	settleSeeds  = 120
+	settleEvents = 70
+)
 
 // Over seeded schedules of store changes to every list a snapshot carries,
-// the operator's surface reads, typed routine inspections, result and task
-// inspections, saved views, typed project and connection lists,
+// store replacements at a sequence no higher than the old one's, the
+// operator's surface reads, typed routine inspections, result and task
+// inspections, two saved views, typed project and connection lists,
 // refreshes, inspections inside a waited snapshot's window followed by a
 // change to the routine, polls that succeed or fail, and every answer held
 // and released in any order, some rejected or unable to reach the host,
@@ -722,18 +813,23 @@ const settleSeeds = 120
 // everything is answered and four polls from the client's own cursor have
 // taken what snapshots they ask for, the client is at the host's sequence
 // and shows what a snapshot of the host at that sequence shows, list by
-// list, compared as sets: results, or the open view's rows of them, tasks
-// and their groups, routines and their states, provider questions and
-// their states, saved views, memory, skills, projects, and connection
-// rows. A list an older answer replaced after the snapshot that last
-// replaced it is not compared, since main keeps it too (settleRun). It
-// checks no order, truncation, selection or rendering.
+// list, compared as sets: results, tasks and their groups, routines and
+// their states, provider questions and their states, saved views, memory,
+// skills, projects, and connection rows. Results the client last wrote from
+// a saved view's answer, the operator's or the client's own read again, are
+// compared with the host's evaluation of that view now, untruncated, and
+// any others with the snapshot's results and its truncation. A list an
+// older answer replaced after the snapshot that last replaced it, read
+// earlier in the store or from a store since replaced, is not compared,
+// since main keeps it too (settleRun), and neither is anything after a
+// resynchronization whose snapshot did not apply (differences). It checks
+// no order, selection or rendering.
 func TestSeededSchedulesSettleOnTheHostsLists(t *testing.T) {
-	var waited, kept, replaced, losses, windows, readAtSend, excluded, seedsExcluding int
+	var waited, kept, replaced, losses, windows, readAtSend, excluded, seedsExcluding, replacements, views, reread, unrecovered int
 	for seed := range uint64(settleSeeds) {
 		rng := rand.New(rand.NewPCG(seed, 12))
 		r := newSettleRun(t, settleHost(), func(response) bool { return rng.IntN(2) == 0 })
-		for range 70 {
+		for range settleEvents {
 			r.event(rng)
 		}
 		r.settle(rng.IntN)
@@ -741,6 +837,10 @@ func TestSeededSchedulesSettleOnTheHostsLists(t *testing.T) {
 			t.Fatalf("seed %d: after settling:\n%s\nschedule:\n%s", seed, diff, strings.Join(r.log, "\n"))
 		}
 		waited, kept, replaced, losses, windows, readAtSend = waited+r.waited, kept+r.kept, replaced+r.replaced, losses+r.losses, windows+r.windows, readAtSend+r.readAtSend
+		replacements, views, reread = replacements+r.h.history, views+r.views, reread+r.reread
+		if r.unrecovered {
+			unrecovered++
+		}
 		stale := 0
 		for _, p := range settledLists {
 			if r.stale[p] {
@@ -751,9 +851,9 @@ func TestSeededSchedulesSettleOnTheHostsLists(t *testing.T) {
 			seedsExcluding++
 		}
 	}
-	t.Logf("%d seeds: %d answers to reads that waited, which kept %d lists written meanwhile and replaced %d; %d transport failures, %d inspections in a waited snapshot's window, %d requests read when sent; %d lists in %d seeds not compared as stale", settleSeeds, waited, kept, replaced, losses, windows, readAtSend, excluded, seedsExcluding)
-	if waited == 0 || kept == 0 || replaced == 0 || losses == 0 || windows == 0 {
-		t.Fatalf("the schedules never answered a read that waited (%d), kept a list written meanwhile (%d), replaced one (%d), lost the host (%d), or inspected inside a waited snapshot's window (%d)", waited, kept, replaced, losses, windows)
+	t.Logf("%d seeds of %d events: %d answers to reads that waited, which kept %d lists written meanwhile and replaced %d; %d transport failures, %d inspections in a waited snapshot's window, %d requests read when sent, %d stores replaced, %d views read again, %d seeds ending on a view compared with the host's; %d lists in %d seeds not compared as stale, and %d seeds not compared after a resynchronization whose snapshot did not apply", settleSeeds, settleEvents, waited, kept, replaced, losses, windows, readAtSend, replacements, reread, views, excluded, seedsExcluding, unrecovered)
+	if waited == 0 || kept == 0 || replaced == 0 || losses == 0 || windows == 0 || replacements == 0 || reread == 0 || views == 0 {
+		t.Fatalf("the schedules never answered a read that waited (%d), kept a list written meanwhile (%d), replaced one (%d), lost the host (%d), inspected inside a waited snapshot's window (%d), replaced the store (%d), read a view again (%d), or ended on a view (%d)", waited, kept, replaced, losses, windows, replacements, reread, views)
 	}
 }
 

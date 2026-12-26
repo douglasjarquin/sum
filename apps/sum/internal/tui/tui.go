@@ -370,7 +370,7 @@ func rejectionOf(err error) *protocol.Rejection {
 	return nil
 }
 
-// applySnapshot installs snapshot, read from store history history, apart
+// applySnapshot installs snapshot, sent in store history history, apart
 // from the pieces k keeps, and applies k's items again on top of its lists
 // (see kept); each piece it installs is a whole write, which supersedes the
 // item writes before it (see landed). The caller reconciles the selections
@@ -388,8 +388,11 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 	if install(pieceDecisionPage) && (len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision) {
 		m.decisionPage = 0
 	}
-	m.sequence = snapshot.Sequence
+	// A snapshot sent before the latest resynchronization numbers its
+	// sequence in a store history since left, so it applies its projection
+	// but says nothing about the update position.
 	if history == m.history {
+		m.sequence = snapshot.Sequence
 		m.known = max(m.known, snapshot.Sequence)
 	}
 	m.threadID = snapshot.ThreadID

@@ -140,3 +140,38 @@ func TestAnAnswerFromAReplacedStoreIsNeverKeptOverASnapshot(t *testing.T) {
 		t.Run(s.name, s.run)
 	}
 }
+
+// Seed 2996 of the settle test with store replacements, reduced: a snapshot
+// in flight when the host tells the client to resynchronize was read from
+// the replaced store, at a sequence the new store reaches only later. Its
+// projection applies, as main applies it, but it leaves the update position
+// where the resynchronization put it, so the new store's snapshot at a
+// lower sequence still applies and the polls follow the new store. Main
+// moves its cursor to the old store's sequence, ignores the new store's
+// snapshot as older, and once the new store reaches that sequence its polls
+// report nothing, so it keeps the replaced store's results.
+func TestASnapshotFromTheReplacedStoreLeavesTheUpdatePosition(t *testing.T) {
+	h := viewHost(6)
+	d := drivenClient(t, h)
+	refresh := sentRequest(t, d.deliver(ctrlKey('r')), "snapshot")
+	old := h.answer(refresh, "")
+	h.replace(2)
+	h.results = []store.Result{{ID: 7, Kind: "note", Content: "result 7"}}
+	h.next = 7
+	if sent := d.deliver(h.poll(d.m)); len(sent) != 0 || !d.m.reads.discard || d.m.sequence != 0 {
+		t.Fatalf("setup: the resynchronization: sent %d, sequence %d (reads %+v)", len(sent), d.m.sequence, d.m.reads)
+	}
+	sent := d.deliver(old)
+	if d.m.sequence != 0 || ids(d.m.results) != ids(old.value.Snapshot.Results) {
+		t.Fatalf("the snapshot from the replaced store: sequence %d results %s", d.m.sequence, ids(d.m.results))
+	}
+	if snapshots := d.answerAll(sent); snapshots != 1 || d.m.sequence != 2 || ids(d.m.results) != "[7]" {
+		t.Fatalf("the new store's snapshot: sequence %d results %s", d.m.sequence, ids(d.m.results))
+	}
+	for range 4 {
+		add(h, "note")
+	}
+	if d.cursorPolls(4); d.m.sequence != 6 || ids(d.m.results) != ids(h.snapshot().Results) {
+		t.Fatalf("after the polls: sequence %d results %s, host %s", d.m.sequence, ids(d.m.results), ids(h.snapshot().Results))
+	}
+}

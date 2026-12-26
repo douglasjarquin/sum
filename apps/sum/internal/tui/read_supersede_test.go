@@ -162,10 +162,11 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 			t.Fatalf("setup: the resynchronization did not discard the snapshot in flight (reads %+v)", m.reads)
 		}
 		// The snapshot was sent before the resynchronization, and the host
-		// read it from the new store.
+		// read it from the new store; sent in the history left, it leaves
+		// the update position where the resynchronization put it.
 		answer := h.answer(t, m)
 		answer.history = sentIn
-		if m = update(t, m, answer); routineStates(m) != "" || m.sequence != 1 {
+		if m = update(t, m, answer); routineStates(m) != "" || m.sequence != 0 {
 			t.Fatalf("a routine from the replaced store came back: sequence %d routines %q", m.sequence, routineStates(m))
 		}
 		if m = h.serve(t, m); routineStates(m) != "" || m.sequence != 1 {
