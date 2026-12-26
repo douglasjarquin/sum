@@ -26,7 +26,8 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 	connection, contradict := readyD2Connection(t, dir, socket)
 	// An inspection read while custody holds the first account epoch's
 	// credential ready, applied only by the last step, after a replacement.
-	earlier := refreshD2Client(t, d2Client(socket, "work", filepath.Join(dir, "outbox"))).request(protocol.Request{Command: "inspect-connection", ConnectionID: connection.ConnectionID}, false)()
+	_, inspect := refreshD2Client(t, d2Client(socket, "work", filepath.Join(dir, "outbox"))).wantRead(readInspection, connection.ConnectionID)
+	earlier := inspect()
 
 	// The fourth review's TUI finding: a client that inspected a connection
 	// while its credential was ready, and then takes a fresh snapshot that
@@ -37,24 +38,27 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 		m.width = 140
 		m.surface = "Connections"
 		m.selectedConnectionID = connection.ConnectionID
-		m = driveD2Response(t, m, m.request(protocol.Request{Command: "inspect-connection", ConnectionID: connection.ConnectionID}, false))
+		m, inspect := m.wantRead(readInspection, connection.ConnectionID)
+		m = driveD2Response(t, m, inspect)
 		if surface := m.View().Content; !strings.Contains(surface, "status active · health ready") || !strings.Contains(surface, "Credential custody state ready") {
 			t.Fatalf("setup: the inspection does not show the ready credential:\n%s", surface)
 		}
 
 		contradict()
 		for _, replace := range []struct {
-			name    string
-			command protocol.Request
+			name string
+			kind readKind
 		}{
-			{"snapshot", protocol.Request{Command: "snapshot", Space: "work"}},
-			{"connection list", protocol.Request{Command: "list-connections"}},
+			{"snapshot", readSnapshot},
+			{"connection list", readList},
 		} {
-			inspected := driveD2Response(t, m, m.request(protocol.Request{Command: "inspect-connection", ConnectionID: connection.ConnectionID}, false))
+			inspected, inspect := m.wantRead(readInspection, connection.ConnectionID)
+			inspected = driveD2Response(t, inspected, inspect)
 			if surface := inspected.View().Content; !strings.Contains(surface, "health unverified") || !strings.Contains(surface, "Credential custody state unverified") {
 				t.Fatalf("setup: a fresh inspection does not show the unverified credential:\n%s", surface)
 			}
-			fresh := driveD2Response(t, m, m.request(replace.command, false))
+			fresh, read := inspected.wantRead(replace.kind, "")
+			fresh = driveD2Response(t, fresh, read)
 			surface := fresh.View().Content
 			if !strings.Contains(surface, "status active · health unverified") {
 				t.Fatalf("the fresh %s does not show the unverified credential:\n%s", replace.name, surface)
@@ -113,7 +117,12 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 			client.width = 140
 			client.surface = "Connections"
 			client.selectedConnectionID = connection.ConnectionID
-			next, _ := client.Update(earlier)
+			// The earlier inspection arrives as the answer to an inspection
+			// in flight, the only answer the client applies.
+			client, _ = client.wantRead(readInspection, connection.ConnectionID)
+			held := earlier.(response)
+			held.readToken = client.reads.token
+			next, _ := client.Update(held)
 			after := next.(model)
 			surface := after.View().Content
 			if shownEpoch := after.selectedConnection().AccountEpoch; shownEpoch != current.AccountEpoch || !strings.Contains(surface, "status "+current.Status+" · health "+current.HealthState) || strings.Contains(surface, "health ready") || strings.Contains(surface, "Credential custody state ready") {

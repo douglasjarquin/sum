@@ -136,7 +136,7 @@ func TestD2DraftSelectionAndReplyTargetSurviveResizeAndHostUpdates(t *testing.T)
 	updated := d2Board()
 	updated.Working[0].Revision++
 	snapshot := store.Snapshot{Sequence: 9, Board: updated, Results: []store.Result{}, Projects: []store.Project{}, SkillSources: []store.SkillSource{}, Views: []store.View{}, Decisions: []store.Decision{{ID: 99, Revision: 1, Name: "new", Content: "do not steal focus"}}, ProviderQuestions: []store.ProviderQuestion{{QuestionID: "pq_new", State: "pending"}}}
-	next, cmd := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &snapshot}})
+	next, cmd := answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: &snapshot}})
 	m = next.(model)
 	if cmd != nil {
 		t.Fatal("snapshot unexpectedly started a command")
@@ -374,6 +374,10 @@ func d2Client(socket, space, outbox string) model {
 	return model{socket: socket, space: space, outbox: outbox, input: input, width: 100, height: 30, surface: "Thread", replyTarget: threadReplyTarget(), taskGroup: store.GroupWaiting}
 }
 
+// driveD2Response delivers cmd's host response, then runs every host
+// request the model sends in reply, as Bubble Tea would. Running them keeps
+// the model's one connection-state read from staying in flight with an
+// answer that is never delivered.
 func driveD2Response(t *testing.T, m model, cmd tea.Cmd) model {
 	t.Helper()
 	if cmd == nil {
@@ -384,13 +388,14 @@ func driveD2Response(t *testing.T, m model, cmd tea.Cmd) model {
 	if !ok {
 		t.Fatalf("host command returned %T", msg)
 	}
-	next, _ := m.Update(response)
-	return next.(model)
+	next, follow := m.Update(response)
+	return settleReads(t, next.(model), follow)
 }
 
 func refreshD2Client(t *testing.T, m model) model {
 	t.Helper()
-	return driveD2Response(t, m, m.snapshot())
+	m, cmd := m.snapshot()
+	return driveD2Response(t, m, cmd)
 }
 
 func submitD2Text(t *testing.T, m model, text string) model {
@@ -498,12 +503,11 @@ func TestD2ReconnectPollReportsSequenceGapAndSnapshotRestoresProjection(t *testi
 	if msg.err != nil || msg.updates == nil || !msg.updates.Resnapshot {
 		t.Fatalf("sequence-ahead cursor did not request resnapshot: %+v %v", msg.updates, msg.err)
 	}
-	next, cmd := m.Update(msg)
-	m = next.(model)
-	if cmd == nil || m.sequence != 0 {
-		t.Fatalf("resnapshot did not reset cursor before restoring: sequence=%d cmd=%v", m.sequence, cmd)
+	m, read := pollReads(t, m, msg)
+	if read == nil || m.sequence != 0 {
+		t.Fatalf("resnapshot did not reset cursor before restoring: sequence=%d read=%v", m.sequence, read != nil)
 	}
-	m = refreshD2Client(t, m)
+	m = settleReads(t, m, read)
 	if m.sequence == 1<<40 || m.disconnectSeen {
 		t.Fatalf("snapshot recovery failed: sequence=%d disconnected=%t", m.sequence, m.disconnectSeen)
 	}
@@ -1052,7 +1056,7 @@ func TestD2KeyboardOnlySubmitInspectAnswerAndResultWorkflow(t *testing.T) {
 		t.Fatal("Enter did not submit the pasted thread draft")
 	}
 	m = driveD2Response(t, m, cmd)
-	for cmd = m.snapshot(); cmd != nil; cmd = nil {
+	if m, cmd = m.snapshot(); cmd != nil {
 		m = driveD2Response(t, m, cmd)
 	}
 	m = refreshD2ClientUntil(t, m, func(candidate model) bool {

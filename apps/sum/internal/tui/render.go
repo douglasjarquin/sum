@@ -1101,16 +1101,18 @@ func (m model) renderConnections(width int) []string {
 	if connection := m.selectedConnection(); connection != nil {
 		lines = append(lines, fmt.Sprintf("Connection detail %s · workspace %s · actions %s · events %s", safeText(connection.ConnectionID), safeText(connection.WorkspaceLabel), safeText(strings.Join(connection.SupportedActions, ",")), safeText(strings.Join(connection.EventCapabilities, ","))))
 		credentialState := m.credentialStates[connection.ConnectionID]
-		if credentialState == "" {
+		if credentialState == "" && m.reads.inspecting(connection.ConnectionID) {
+			credentialState = "unknown (reading)"
+		} else if credentialState == "" {
 			credentialState = "unknown (inspect connection)"
 		}
 		lines = append(lines, "Credential custody state "+safeText(credentialState))
 		if connection.HealthReason != "" {
 			lines = append(lines, "Health reason "+safeText(connection.HealthReason))
 		}
-	}
-	for _, grant := range m.connectionGrants {
-		lines = append(lines, fmt.Sprintf("Grant %s · %s · kind %s · revoked %t", safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind), grant.RevokedAt != 0))
+		for _, grant := range m.shownGrants(*connection) {
+			lines = append(lines, fmt.Sprintf("Grant %s · %s · kind %s · revoked %t", safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind), grant.RevokedAt != 0))
+		}
 	}
 	if m.pendingAuthorization.url != "" {
 		lines = append(lines, "Authorization in progress · attempt "+safeText(m.pendingAuthorization.attemptID))

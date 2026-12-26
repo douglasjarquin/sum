@@ -36,7 +36,15 @@ type response struct {
 	// attempt the request was about, when it named them.
 	connectionID string
 	attemptID    string
+	// readToken identifies the connection-state read this answers (see
+	// sendRead); it is zero for every other request.
+	readToken uint64
 }
+
+// initialSnapshot asks Update for the first snapshot. Init cannot record a
+// read as in flight, so it sends this instead of the read.
+type initialSnapshot struct{}
+
 type pollTick struct{}
 type pollResponse struct {
 	updates *store.Updates
@@ -106,6 +114,7 @@ type model struct {
 	projects                []store.Project
 	connections             []store.Connection
 	connectionGrants        []store.ConnectionGrant
+	grantsFor               string
 	questions               []store.ProviderQuestion
 	routines                []store.RoutineView
 	routine                 *store.RoutineView
@@ -169,6 +178,10 @@ type model struct {
 	// drops it (see applyConnections), and an inspection of another account
 	// epoch than the one shown is not applied (see applyInspection).
 	credentialStates map[string]string
+	// reads tracks the connection-state reads (see reads.go), and clock
+	// gives the time they are sent; nil means time.Now.
+	reads connectionReads
+	clock func() time.Time
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -273,9 +286,6 @@ func (m model) request(req protocol.Request, send bool) tea.Cmd {
 		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects"}
 	}
 }
-func (m model) snapshot() tea.Cmd {
-	return m.request(protocol.Request{Command: "snapshot", Space: m.space}, false)
-}
 func nextPoll() tea.Cmd { return tea.Tick(time.Second, func(time.Time) tea.Msg { return pollTick{} }) }
 func (m model) poll() tea.Cmd {
 	return func() tea.Msg {
@@ -287,7 +297,7 @@ func (m model) poll() tea.Cmd {
 }
 func (m model) Init() tea.Cmd {
 	m.ensureComposer()
-	return tea.Batch(textarea.Blink, m.snapshot(), nextPoll())
+	return tea.Batch(textarea.Blink, func() tea.Msg { return initialSnapshot{} }, nextPoll())
 }
 
 func surfaceForCommand(command string) string {
@@ -366,13 +376,12 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool) mod
 
 // applyConnections replaces the shown connections with a connection list or
 // snapshot. The custody states earlier inspections read describe rows this
-// replaces, so they are dropped with them; the Connections detail then
-// shows the custody state as unknown until the connection is inspected
-// again.
+// replaces, so they are dropped with them, and the inspection and grant-list
+// targets are read again (see afterRows).
 func (m model) applyConnections(connections []store.Connection) model {
 	m.connections = append([]store.Connection{}, connections...)
 	m.credentialStates = nil
-	return m
+	return m.afterRows()
 }
 
 // applyInspection replaces one shown connection's row, and the custody state
@@ -399,16 +408,49 @@ func (m model) applyInspection(connection store.Connection, credentialState stri
 	return m
 }
 
+// handleResponse applies a response. A connection-state read's answer is
+// applied only if it answers the read in flight and nothing has invalidated
+// it; either way it frees the slot for the next wanted read.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	if msg.interactive && (!m.busy || m.busyCommand == "" || m.busyCommand == msg.command) {
 		m.busy = false
 		m.busyCommand = ""
 	}
+	if _, read := connectionRead(msg.command); !read {
+		return m.applyResponse(msg)
+	}
+	sentAt := m.reads.sentAt
+	m, apply := m.finishRead(msg)
+	if !apply {
+		return m.sendRead()
+	}
+	snapshotApplies := msg.err == nil && msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence
+	m, cmd := m.applyResponse(msg)
+	if msg.err != nil && msg.command == "snapshot" {
+		m.reads.owed = true
+	}
+	if snapshotApplies {
+		m.reads.owed = false
+		m.reads.lastSnapshot = sentAt
+	}
+	m, next := m.sendRead()
+	return m, tea.Batch(cmd, next)
+}
+
+// lostHost records that the host could not be reached: the read in flight
+// is discarded and a refresh is owed.
+func (m model) lostHost() model {
+	m.connected = false
+	m.disconnectSeen = true
+	m.reads = m.reads.invalidate()
+	return m
+}
+
+func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	if msg.err != nil {
 		rejection := rejectionOf(msg.err)
 		if rejection == nil {
-			m.connected = false
-			m.disconnectSeen = true
+			m = m.lostHost()
 			if msg.mutation || msg.send {
 				m.detachedMutation = safeText(msg.command) + " was not acknowledged by the host"
 			}
@@ -439,7 +481,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 		if rejection != nil && rejection.Kind == "stale_task_revision" {
 			m.notice = msg.err.Error() + "; task projection is being refreshed"
-			return m, m.snapshot()
+			return m.snapshot()
 		}
 		return m, nil
 	}
@@ -466,7 +508,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.pending = pending
 		if pending != nil {
 			m.notice = lostSendNotice
-			return m, m.snapshot()
+			return m.snapshot()
 		}
 	}
 	if msg.command == "list-projects" {
@@ -514,7 +556,10 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m = m.applyInspection(*msg.value.Connection, msg.value.CredentialState)
 	}
 	if msg.command == "list-connection-grants" {
-		m.connectionGrants = append([]store.ConnectionGrant{}, msg.value.ConnectionGrants...)
+		m = m.applyGrants(msg.connectionID, msg.value.ConnectionGrants)
+	}
+	if (msg.command == "grant-connection" || msg.command == "revoke-connection-grant") && msg.value.ConnectionGrant != nil {
+		m = m.grantChanged(*msg.value.ConnectionGrant)
 	}
 	if msg.command == "list-provider-questions" {
 		m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
@@ -577,7 +622,8 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		if cmd := attachCommand(msg.value.Attach, msg.value.AttachSocket); cmd != nil {
 			attach := tea.ExecProcess(cmd, func(err error) tea.Msg { return attachFinishedMsg{err: err} })
 			if msg.mutation || msg.send {
-				return m, tea.Batch(m.snapshot(), attach)
+				m, read := m.snapshot()
+				return m, tea.Batch(read, attach)
 			}
 			return m, attach
 		}
@@ -611,7 +657,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		})
 	}
 	if msg.mutation || msg.decision || msg.send {
-		return m, m.snapshot()
+		return m.snapshot()
 	}
 	return m, nil
 }
@@ -633,8 +679,7 @@ func (m model) replyTargetMatchesCommand(command string) bool {
 
 func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	if msg.err != nil {
-		m.connected = false
-		m.disconnectSeen = true
+		m = m.lostHost()
 		m.notice = "Disconnected; waiting to reconnect"
 		return m, nextPoll()
 	}
@@ -650,15 +695,21 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 		return m, nextPoll()
 	}
 	if wasDisconnected || msg.updates.Resnapshot {
+		// A read in flight was answered by the host as it was before the
+		// client lost it or it restarted.
+		m.reads = m.reads.invalidate()
 		if msg.updates.Resnapshot {
 			m.sequence = 0
 		}
-		return m, tea.Batch(m.snapshot(), nextPoll())
 	}
-	if len(msg.updates.Items) > 0 {
-		return m, tea.Batch(m.snapshot(), nextPoll())
+	if m.now().Sub(m.reads.lastSnapshot) >= idleRefreshInterval {
+		m.reads.owed = true
 	}
-	return m, nextPoll()
+	var read tea.Cmd
+	if len(msg.updates.Items) > 0 || (m.reads.owed && !m.reads.snapshotPending()) {
+		m, read = m.snapshot()
+	}
+	return m, tea.Batch(read, nextPoll())
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -693,6 +744,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handlePollResponse(msg)
 	case response:
 		return m.handleResponse(msg)
+	case initialSnapshot:
+		return m.snapshot()
 	case tea.KeyPressMsg:
 		return m.handleKeyPress(msg)
 	default:
@@ -780,7 +833,7 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 			m.busyCommand = m.pending.Command
 			return m, m.request(*m.pending, true)
 		}
-		return m, tea.Batch(m.snapshot(), m.surfaceReadCommand())
+		return m.refresh()
 	case "ctrl+x":
 		return m.cancelActiveAttempt()
 	case "ctrl+e":
@@ -899,6 +952,11 @@ func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, t
 	}
 	if clearComposer {
 		m.input.SetValue("")
+	}
+	if kind, read := connectionRead(req.Command); read {
+		// A connection-state read has nothing to acknowledge: it is wanted
+		// until the slot sends it (see wantRead).
+		return m.wantRead(kind, req.ConnectionID)
 	}
 	m.busy = true
 	m.busyCommand = req.Command

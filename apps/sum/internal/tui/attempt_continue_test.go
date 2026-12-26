@@ -77,7 +77,7 @@ func TestAttemptContinueRefusalsKeepTheTypedCommand(t *testing.T) {
 func TestAttemptContinueNamesTheAttemptCurrentAtSubmit(t *testing.T) {
 	// The command was typed while #7 was uncertain; a snapshot settles #7 and leaves #9 uncertain before Enter.
 	m := typeText(t, uncertainDraftModel(t, ""), "/attempt-continue 7")
-	next, _ := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
+	next, _ := answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
 		ThreadID: 1, ThreadRevision: 2, Sequence: 3, Messages: []store.Message{{ID: 1, Text: "Inspect the build"}},
 		Attempts: []store.Attempt{{ID: 7, MessageID: 1, State: "uncertain"}, {ID: 8, MessageID: 1, ParentAttemptID: 7, State: "completed"}, {ID: 9, MessageID: 1, State: "uncertain"}},
 	}}})
@@ -106,7 +106,12 @@ func TestFailedResponsesLeaveNothingThatAKeyCanConfirm(t *testing.T) {
 		pollResponse{err: os.ErrClosed},
 		runeKey('y'),
 	} {
-		next, _ := m.Update(msg)
+		var next tea.Model
+		if failed, ok := msg.(response); ok {
+			next, _ = answerRead(t, m, failed)
+		} else {
+			next, _ = m.Update(msg)
+		}
 		m = next.(model)
 	}
 	if m.pending != nil || m.busy || m.input.Value() != "drafty" {
