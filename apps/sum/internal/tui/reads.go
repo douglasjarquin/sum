@@ -11,62 +11,57 @@ import (
 
 // Connection-state reads.
 //
-// What the client shows of a connection comes from four reads: a snapshot, a
-// connection list, an inspection, and a grant list. The host serves
-// concurrent requests independently, so two of these in flight together can
-// be answered in either order whatever order they were sent in, and the
-// older answer can undo the newer one. The client keeps these rules:
+// What the client shows of a connection comes from four reads: a snapshot,
+// a connection list, an inspection, and a grant list. The host serves
+// concurrent requests independently, so two reads in flight together can be
+// answered in either order. The client keeps these rules:
 //
-//  1. At most one of these reads is in flight, and only the answer to that
-//     one is applied, so answers are applied in the order the host read
-//     them. wantRead is the only way to ask for one, and sendRead the only
-//     place that sends one.
-//  2. An answer to a read sent before the client lost the host, reconnected,
-//     or was told to resynchronize is not applied (see invalidate).
-//  3. What the client wants read is intent, not a queue: each kind of read is
-//     wanted or not, and the operator's latest inspection and grant-list
-//     targets are remembered. Every snapshot or list the client applies
-//     replaces the rows and custody those targets describe, so it makes the
-//     targets wanted again. A target is forgotten only when a snapshot or
-//     list sent after the target was set no longer has its connection; an
-//     earlier one may predate the connection.
-//  4. The grant list shown belongs to the grant-list target: an answer for
-//     any other connection is not applied, and the list is shown only on that
-//     connection's row, filtered to the account epoch shown (see
-//     renderConnections).
+//  1. ask is the only way to want one of these reads, and sendRead the only
+//     place that sends one. At most one is in flight, and handleResponse
+//     applies only the answer whose token matches it (finishRead).
+//  2. invalidate, run when the client loses the host, reconnects, or is told
+//     to resynchronize, discards the answer to the read in flight and owes
+//     the rows.
+//  3. Each kind of read is wanted or not, and the inspection and grant-list
+//     targets are kept with the token of the last read sent before each was
+//     set. Every applied snapshot or list wants a read of each target whose
+//     connection it has, and forgets a target whose connection it lacks only
+//     if it was sent after the target was set (afterRows).
+//  4. A grant list is applied only for the grant-list target (applyGrants),
+//     and shown only on that connection at the account epoch shown
+//     (shownGrants).
 //  5. A grant or revocation the client makes for the grant-list target
-//     discards a grant list in flight, which may have been read before it,
-//     shows the grant it returned, and makes the list wanted again. A grant
-//     returned for another connection changes nothing shown, since only the
-//     target's grants are kept. A revocation already shown is kept over a
-//     returned grant that is not revoked: the host never revokes a grant
-//     back, so that answer is the older one.
-//  6. Connection rows are owed from a lost host, a reconnection, a
-//     resynchronization, or a failed snapshot or list until a snapshot or
-//     list is applied; each answered poll asks for the list while rows are
-//     owed and none is wanted or in flight, so a failed read is asked for
-//     again at the next poll, never in a tight loop.
-//  7. Once the idle interval has passed since the last applied snapshot or
-//     list was sent, the next answered poll asks for the list, so what an
-//     open client that reads successfully shows is re-read at most about
-//     that interval plus one poll after it was read; the targets are re-read
-//     with every applied list. A read that fails marks what it would have
-//     replaced as stale on screen until a read of it is applied, and is not
-//     asked for again until the next poll (rows) or the next applied rows
-//     (inspection and grants).
+//     discards a grant list of it in flight, merges the returned grant into
+//     a list of it already kept, and wants the list again (grantChanged). A
+//     revocation kept is never replaced by an unrevoked answer.
+//  6. The rows are owed after invalidate or a failed snapshot or list, until
+//     one is applied. A poll answered with no update, reconnection, or
+//     resynchronization asks for the list if the rows are owed or the idle
+//     interval has passed since the last applied snapshot or list was sent,
+//     unless a snapshot or list is wanted, or in flight and not discarded.
+//  7. A failed read is never asked for again where it fails (readDone). A
+//     failed snapshot or list marks the rows failed until one is applied. An
+//     inspection that fails or is not applied drops its connection's custody
+//     state, and a failed one of the inspection target marks it failed until
+//     one is applied. A failed grant list of the target drops the grant
+//     lines and marks them failed until one is applied. Changing or
+//     forgetting a target clears its mark.
 //  8. The read in flight always ends: its answer, a rejection, a transport
-//     failure, and the request timeout all reach handleResponse, which frees
-//     the slot. Wanted reads are taken in turn after the kind last sent, so
-//     each is sent within three other reads; mutations never wait for a read.
-//  9. A background read, one the client sends on its own to keep connection
-//     state current (rules 3, 5, 6 and 7), changes only the connection rows,
-//     the custody states, the grant list, and these rules' own records. It
-//     never replaces a view or a filter, moves focus or a selection, sets or
-//     clears a notice or warning, or changes the busy or pending state (see
-//     applyBackground). Every other read is applied as any answer is: the
-//     reads the operator asks for, and the snapshots the client takes at
-//     startup, for a host update, a reconnection, or a resynchronization, and
-//     after its own changes. Only a read the operator typed shows as pending.
+//     failure, or the request timeout reaches handleResponse, which frees
+//     the slot. Wanted kinds are sent in turn after the kind last sent, and
+//     no mutation waits for a read.
+//  9. Each wanted read keeps who asked for it (readOrigin); a kind wanted by
+//     several keeps the highest, and a new target starts again. The answer
+//     to a background read, one the client asks for on its own in rules 3,
+//     5 and 6, goes to applyBackground, which changes only the rows, the
+//     custody states and the grant lines; every other answer goes to
+//     applyResponse.
+//  10. A read the operator typed is pending (typedPending) while it is
+//     wanted or in flight. It is not the busy state, which mutations wait
+//     for. A grant change or invalidate wants it again, still typed.
+//     forget drops it when its target is forgotten or replaced, sets the
+//     notice saying why, even during a background answer, and applies a
+//     dropped one in flight as a background read.
 type readKind int
 
 const (
@@ -95,8 +90,7 @@ const (
 	// readAsked is a read the operator asked for, or a snapshot the
 	// projection calls for.
 	readAsked
-	// readTyped is a read the operator typed, shown as pending until its
-	// answer arrives.
+	// readTyped is a read the operator typed, shown as pending (rule 10).
 	readTyped
 )
 

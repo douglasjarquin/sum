@@ -48,8 +48,9 @@ A list reads custody only for a stored-ready row and reports any other stored he
 A response that reports both a custody state and a health takes them from one observation (`auth.ObserveConnection`): inspect and `connection-health` read the row, read custody once for that row's account epoch, and derive both fields from that one read.
 They read the row again only to confirm its account epoch held; if a replacement landed meanwhile, they observe the newer row instead, and after three replacements in a row they fail rather than report a mix.
 An earlier version read custody twice, once through a second lookup of the row by ID, so one response could name one epoch beside another's custody, or show custody `ready` beside health `expired` when the token expired between the reads.
-Only the TUI keeps what it read, and a custody change that writes no row sends it no update, so it reads the connection list once a minute has passed since the last snapshot or list it applied was sent; its limits are below.
-The TUI drops every custody state an inspection read when a later connection list or snapshot replaces the rows, so the Connections detail never shows an earlier inspection's custody state beside a fresher row, then inspects the connection the operator last inspected again, and it ignores an inspection of an account epoch other than the one shown.
+Only the TUI keeps what it read, and a custody change that writes no row sends it no update; its limits are below.
+The TUI drops every custody state when a snapshot or connection list replaces the rows, and a connection's custody state when an inspection of it fails or describes an account epoch other than the one shown, so the Connections detail never shows an earlier inspection's custody state as current.
+After the rows are replaced it inspects the connection the operator last inspected again.
 How the TUI keeps its reads in the order the host served them is in [Apply a client's reads in the order the server read them](../architecture-patterns/apply-a-clients-reads-in-the-order-the-server-read-them.md).
 The same rule shows an `active` connection whose access token has expired as health `expired` until its renewal.
 The identity check then settles it:
@@ -120,15 +121,16 @@ A renewal tick shares one deadline across all connections, so a tick need not re
 The same holds for a token endpoint that stays down after a refusal, while the refused access token is still valid: one identity and one token request per attempted renewal, no status change.
 Once that token expires, a failed renewal is an ordinary failed refresh, and the connection becomes `expired`, invalidating its pending provider questions.
 
-An open TUI shows the last connection state it read, so it can show `ready` for a connection whose credential is not usable until it reads again.
+An open TUI shows the connection state it last read, so it can show `ready` for a credential that is no longer usable.
 The CLI's `connections list` and `connections inspect` and doctor read custody on each call and are the authoritative view.
 A custody change under a stored-ready connection writes no row and so sends the TUI no update: an expired access token, a failed health write, or a custody read that failed and later succeeded.
-While the TUI's reads succeed it shows such a change with the connection list it reads once a minute has passed since the last snapshot or list it applied was sent, at the next poll after that, a few seconds later if other reads are waiting.
-That bound assumes the reads succeed: a failed snapshot or list puts `Connections as last read` above the rows and is read again at each later poll, a failed inspection or grant list marks the custody line or the grant lines stale until the next applied rows or Enter reads it again, and while the TUI cannot reach the host it reads nothing until it reconnects and takes a snapshot.
+The TUI shows such a change with its next snapshot or connection list; once a minute has passed since the last one it applied was sent, the next poll the host answers reads the list, unless that poll takes a snapshot or rows are already wanted or in flight.
+A failed snapshot or list marks the rows `Connections as last read` until rows are applied, and a failed inspection or grant list removes the custody state or grant lines it would have replaced, so no failed read leaves an earlier answer shown as current.
+A read the TUI sends on its own that cannot reach the host leaves the header connected; a poll, or a request the operator made, that cannot reach the host shows the disconnection.
 Renewal is a timed attempt started on each tick, and neither its settlement nor what the TUI shows is bounded by the tick.
 A recorded health other than `ready` is shown as recorded until a settlement or status change writes a new one.
 `Ctrl+R` or the palette's refresh takes a snapshot; when a saved request is waiting, `Ctrl+R` retries that request instead, while the palette's refresh still takes the snapshot.
-The TUI reads grant lines only for the connection whose grants the operator last asked for, shows them only on that connection at the epoch shown, and reads them again with every snapshot or list it applies; a grant change the TUI makes on any other connection shows nothing until the operator asks for that connection's grants.
+The TUI keeps grant lines only for the connection whose grants the operator last asked for and shows them only on that connection at the epoch shown; a grant change the TUI makes on any other connection shows nothing until the operator asks for that connection's grants.
 
 ## Prevention
 

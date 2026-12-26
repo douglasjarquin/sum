@@ -121,7 +121,7 @@ By the same rule an `active` connection whose access token has expired shows hea
 `sum connections list`, `sum connections inspect`, and `sum doctor` read custody on each call, so they are the authoritative view of whether a credential is usable.
 `connections inspect` reads custody once, for the account epoch of the connection it prints, and prints both the credential state and the health from that one read.
 `connections list` checks custody only for a connection whose recorded health is `ready`, and shows any other recorded health as recorded.
-An open TUI can show a health that is no longer true for about a minute while its reads succeed, and longer while they fail or it cannot reach the host; see the TUI limits below.
+An open TUI can show a health that is no longer true; see the TUI limits below.
 If the check cannot decide, for example because the userinfo request fails or times out, or its answer omits the subject or email and names the connection's account in neither, the credential stays `unverified`.
 An unverified credential is never used for a provider request, but the connection keeps its status, so pending provider questions and action intents are untouched; `connections list` and the TUI show health `unverified` beside the status, `connections inspect` shows the credential as `unverified` and the connection's health as `unverified` with the reason, and `sum doctor` reports the connection degraded.
 The next renewal or `sum connections oauth refresh` checks it again, sending no new token request while its access token is still valid.
@@ -138,34 +138,32 @@ If custody cannot record a refresh's outcome, the connection keeps its status, a
 A restore that preserves an unverified credential keeps an active connection active with health `unverified` and the general identity-pending reason, which replaces a more specific one, and renewal checks it.
 `google.docs.read` sends its requests to the Docs API's published service endpoint `https://docs.googleapis.com` instead.
 
-TUI limits: an open `sum tui` shows the last connection state it read, so it can show `ready` for a connection whose credential is no longer usable until it reads again.
+TUI limits: an open `sum tui` shows the connection state it last read, so it can show `ready` for a credential that is no longer usable.
 `sum connections list`, `sum connections inspect`, and `sum doctor` read custody on each call; use them, not the TUI, to decide whether a credential is usable.
 The TUI takes a snapshot when it starts, when its poll reports a store update, when it reconnects or the host asks it to resynchronize, and after each change, decision, or message it sends that the host accepts.
-Once about a minute has passed since the last snapshot or connection list it applied was sent, its next poll reads the connection list.
-That read, and every other read the TUI sends on its own to keep connection state current, changes only the connection rows, custody states, and grant lines: never a saved view's results, a selection, a notice or warning, or the busy indicator.
-A change to custody alone, such as an access token expiring or a health write failing, sends no store update, so while the TUI's reads succeed it shows that change within about a minute and the next poll, a few seconds more if other reads are waiting.
-That bound holds only for reads that succeed; when one fails the TUI marks what it would have replaced instead of presenting the earlier answer as current.
-A failed snapshot or connection list puts `Connections as last read` above the rows, and each later poll reads the connection list again until one is applied; the rest of a failed snapshot, such as messages and tasks, waits for the next store update, reconnection, or `Ctrl+R`.
-A failed inspection marks the custody line as stale, or shows `unknown (the latest inspection failed · Enter inspects again)` once newer rows have cleared it, and a failed grant list puts `Grants stale` above the grant lines.
-Both are read again with the next connection rows the TUI applies, about a minute later when idle, or at once when you press Enter on the connection; a read that keeps failing is tried again only at that pace.
-While the TUI cannot reach the host it shows the disconnection and reads nothing; when it reconnects it takes a snapshot.
-A typed `/connections` or `/connection-grants` shows `connection read pending` in the header until its answer arrives or the TUI loses the host; it never holds the busy indicator, so a change can be sent meanwhile.
+A change to custody alone, such as an access token expiring, sends no store update, so the TUI shows it only with its next snapshot or connection list; once a minute has passed since the last one it applied was sent, the next poll the host answers reads the list, unless that poll takes a snapshot or a snapshot or list is already wanted or in flight.
+That list, and every other read the TUI sends on its own, never replaces a saved view's results, a selection, or the busy indicator.
+A failed snapshot or connection list puts `Connections as last read` above the rows until a snapshot or list is applied.
+After it, a poll that reports a store update, a reconnection, or a resynchronization takes a snapshot as always, and any other answered poll reads the connection list unless a snapshot or list is already wanted or in flight; the rest of a failed snapshot, such as messages and tasks, waits for the next snapshot.
+A failed inspection, or one the TUI ignores because it describes another account epoch than the one shown, removes the custody state shown for that connection, so its detail shows `unknown`.
+After a failed inspection of the connection you last inspected, the detail reads `unknown (the latest inspection failed · Enter inspects again)` until an inspection of it is applied or you inspect another connection, and `unknown (reading)` while an inspection of it is waiting.
+A failed grant list of the connection whose grants you asked for removes its grant lines and shows `Grants unknown · the latest grant read failed` on it until a grant list of it is applied or you ask for another connection's grants.
+The TUI reads custody and grants again with the next connection rows it applies, or at once when you press Enter on the connection.
+A read the TUI sends on its own that cannot reach the host is marked in the same way but leaves the header connected; a poll, or a request you made, that cannot reach the host shows the disconnection.
+Reads already wanted are still sent while the host is unreachable, and a failed read is asked for again only as this section describes.
+A typed `/connections` or `/connection-grants CONNECTION` shows `connection read pending` in the header until its answer or its failure is applied; it does not hold the busy indicator, so a change can be sent meanwhile.
+If the host is lost, reconnects, or resynchronizes while it is in flight, or a grant change you make for that connection overtakes it, the TUI sends it again and it stays pending.
+If a later snapshot or list no longer has the connection, or you ask for another connection's grants before it is answered, the TUI drops it and the notice says why.
 Renewal is a timed attempt the running host starts on each tick; neither when a renewal settles nor when the TUI shows its result is bounded by the tick.
 The host checks only a recorded `ready` health against custody when it answers a read; any other recorded health is shown as recorded until a sign-in, refresh, or status change writes a new one.
-The TUI sends one connection read at a time (a snapshot, the connection list, an inspection, or a grant list) and applies only the answer to it, so it shows answers in the order the host read them and an older answer never replaces a newer one.
-It discards the answer to a read sent before it lost the host, reconnected, or was asked to resynchronize.
-If a read was in flight when the host was lost, the snapshot after the reconnection can wait up to that read's five-second request timeout.
-Opening or refreshing the Connections surface and `/connections` read the connection list, and Enter on a connection inspects it and reads its grants.
-`Ctrl+R` or the palette's refresh also takes a snapshot; when a saved request is waiting, `Ctrl+R` retries that request instead.
-The TUI remembers the last connection you inspected and the last connection whose grants you asked for, and reads both again after every snapshot or connection list it applies; it forgets one only when a snapshot or list sent after you asked no longer has that connection.
-A snapshot or list clears the custody state an earlier inspection read, so the Connections detail shows the custody state as `unknown (reading)` until the new inspection arrives, and as `unknown (inspect connection)` for a connection you have not inspected.
-The TUI ignores an inspection of an account epoch other than the one it shows; the snapshot that shows the new epoch reads the inspection again.
-Grant lines belong to the connection whose grants you last asked for with Enter or `/connection-grants CONNECTION`, appear only when that connection is focused, and show only its grants of the account epoch shown.
-A grant or revocation made in the TUI for the connection whose grants are shown updates that grant's line at once and reads the list again, and a revocation already shown stays shown if the grant's own creation answer arrives after it.
-The TUI keeps grants for that one connection only, so a grant or revocation made in the TUI for any other connection shows nothing until you press Enter on that connection or run `/connection-grants CONNECTION`.
-A grant or revocation made elsewhere sends a store update, so the TUI shows it after the next poll and the grant read that follows it.
-In a space that has stored nothing yet, connection changes send the TUI no store update, so it shows them with the connection list it reads about a minute after the last.
-Restarting the TUI forgets which connection to read grants for, so it shows no grant lines until you press Enter on a connection or run `/connection-grants CONNECTION`.
+The TUI sends one connection read at a time (a snapshot, the connection list, an inspection, or a grant list) and applies only the answer to it, so an older answer never replaces a newer one.
+It discards the answer to a read sent before it lost the host, reconnected, or was asked to resynchronize; if a read was in flight when the host was lost, the snapshot after the reconnection can wait up to that read's five-second request timeout.
+Opening or refreshing the Connections surface and `/connections` read the connection list, and Enter on a connection inspects it and reads its grants; `Ctrl+R` or the palette's refresh also takes a snapshot, and when a saved request is waiting `Ctrl+R` retries that request instead.
+The TUI remembers the last connection you inspected and the last connection whose grants you asked for, reads both again after every snapshot or list it applies, and forgets one only when a snapshot or list sent after you asked no longer has that connection.
+A snapshot or list clears every custody state, so the detail shows `unknown (reading)` until the new inspection arrives, and `unknown (inspect connection)` for a connection you have not inspected.
+Grant lines belong to the connection whose grants you last asked for, appear only when it is focused, and show only its grants of the account epoch shown.
+A grant or revocation made in the TUI for that connection updates its line at once when the TUI already holds that connection's grants, and reads them again; one made for any other connection shows nothing until you ask for that connection's grants.
+A grant or revocation made elsewhere sends a store update to every space that has stored something, so the TUI shows it after the next poll and the grant read that follows.
 These limits affect only what the TUI displays.
 
 Start Google OAuth with the registered application's exact endpoints and redirect URI.
