@@ -29,7 +29,9 @@ import (
 //     every read the operator or the projection asked for that is not yet
 //     sent (dropAsked). A discarded answer's rows, custody state and grants
 //     are never applied; the rest of it applies as any answer's does
-//     (applyDiscarded). The poll that finds the host again after a loss
+//     (applyDiscarded), though a snapshot sent before a resynchronization
+//     leaves the update position where the resynchronization put it
+//     (applySnapshot). The poll that finds the host again after a loss
 //     asks for a recovery snapshot only if no answer since the loss reached
 //     the host (rule 7); one told to resynchronize always asks, and either
 //     still asks for an update it reports. A recovery snapshot asked for is
@@ -103,15 +105,25 @@ import (
 //     piece is a list or board that, as shown when the answer arrives, is
 //     not known to include the answer's sequence; an item upserted into a
 //     list while it waited is applied again on top of the answer's list
-//     only if the answer's projection is older than the item's read. A
-//     snapshot's pieces supersede the items written before them that are
-//     not known to be as new (landed), and a resynchronization forgets
-//     every item (forget). What is not replaced is never installed, so
-//     selections are reconciled once, against what is shown. Every list or
-//     board not replaced is known to include the answer's sequence, so the
-//     answer sets the update position as any answer does; the notice from
-//     before is put back unless the answer lost the host, or was a
-//     rejection with no notice before it (keepWritten).
+//     only if the answer's projection is known to be older than the item's
+//     read. A write from the store is known to include only the sequence
+//     the client knew when its request was sent, of the store history it
+//     was sent in; a resynchronization starts a new history, so nothing
+//     sent before one is known to include anything of the next, and
+//     nothing is known to be as new as an answer sent before one
+//     (includes). A snapshot's pieces supersede the items written before
+//     them that are not known to be as new (landed). Results a snapshot
+//     would replace that way that are a saved view's rows stay on screen,
+//     and the client reads that view once again after the snapshot applies
+//     (rereadView), at most once for each snapshot that applies; the answer
+//     replaces the results unless something else replaced them first. What
+//     is not replaced is never installed, so selections are reconciled
+//     once, against what is shown. Every list or board not replaced, but
+//     for such a view's rows until they are read again, is known to include
+//     the answer's sequence, so the answer sets the update position as any
+//     answer does; the notice from before is put back unless the answer
+//     lost the host, or was a rejection with no notice before it
+//     (keepWritten).
 type readKind int
 
 const (
@@ -837,26 +849,35 @@ type keep struct {
 }
 
 // kept is what applying msg, the answer to a read that waited for the slot
-// and was asked for at written count asked and sent at sent, keeps (rule 9).
-// Main sent that read when it was asked for, so what was written between
-// that ask and its sending came after its answer there. Of the pieces the
-// answer replaces (answerPieces), and only those:
+// and was asked for at written count asked and sent at sent, keeps (rule 9);
+// discarded says the answer was invalidated. Main sent that read when it
+// was asked for, so what was written between that ask and its sending came
+// after its answer there. Of the pieces the answer replaces (answerPieces),
+// and only those:
 //
 //   - a piece written whole in that time is not replaced, unless that write
 //     is a snapshot's, which the host read before the answer, or the piece
 //     is a list or board not known to be as new as the answer. What a list
 //     or board shows when the answer arrives is its last whole write up to
 //     then, which can come after the send, with every item written into it
-//     after that write, and it is known to include only the lowest sequence
-//     among those writes (knownSince). Below the answer's sequence, it can
-//     lack a change the answer shows, and nothing after the answer would
-//     show it, so the answer's list replaces it, as main's answer, applied
-//     in full, does. A list or board kept is known to include the answer's
-//     sequence, so the update position can be the answer's;
+//     after that write, and it is known to include a position only if each
+//     of those writes is (knownSince, includes). A write or an answer sent
+//     before the latest resynchronization was read from a store since
+//     replaced, or from either, so it compares with no position after.
+//     Short of the answer's position, a list can lack a change the answer
+//     shows, and nothing after the answer would show it, so the answer's
+//     list replaces it, as main's answer, applied in full, does. A list or
+//     board kept is known to include the answer's sequence, so the update
+//     position can be the answer's;
+//   - results that would be replaced so, which are the rows of a saved
+//     view (openView), are kept on screen instead unless the answer was
+//     discarded, and named so the client reads that view again once the
+//     answer applies (rereadView): its answer, sent after this one applied,
+//     is at least as new, and replaces them;
 //   - an item written into a piece no whole write replaced is applied again
-//     on top of the answer's list only if the answer is a snapshot older
-//     than the item's read, known to be read before position item.known:
-//     otherwise the answer, read after the item was, already includes it.
+//     on top of the answer's list only if the answer is a snapshot known to
+//     be older than the item's read: otherwise the answer, read after the
+//     item was, already includes it.
 func (m model) kept(msg response, asked, sent uint64, discarded bool) keep {
 	replaced := answerPieces(msg, m.sequence)
 	var k keep
@@ -947,7 +968,8 @@ func lastWhole(writes []pieceWrite, p piece) int {
 // reconcileSelections derived every selection from it once; this puts back
 // the operator's focused task group, which reconcileSelections writes, and
 // the notice. Every list or board kept is known to include the answer's
-// sequence, so the update position the answer sets stands.
+// sequence, but for a saved view's rows the client reads again, so the
+// update position the answer sets stands.
 //
 // The notice is put back too, unless the answer could not reach the host,
 // whose loss is the latest news, or it is a rejection and the notice before
