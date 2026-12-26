@@ -162,8 +162,8 @@ func TestTheClientAppliesOnlyTheAnswerToTheReadInFlight(t *testing.T) {
 }
 
 // Rule 2: an answer to a read sent before the client lost the host,
-// reconnected, or was told to resynchronize is discarded, frees the slot,
-// and leaves a snapshot owed.
+// reconnected, or was told to resynchronize is discarded and frees the slot,
+// and the poll that finds the host or resynchronizes asks for a snapshot.
 func TestAnAnswerToAReadSentBeforeTheHostChangedIsDiscarded(t *testing.T) {
 	disconnected := errors.New("connection refused")
 	for _, event := range []struct {
@@ -187,8 +187,11 @@ func TestAnAnswerToAReadSentBeforeTheHostChangedIsDiscarded(t *testing.T) {
 			if m.connections[0].HealthState != "unverified" {
 				t.Fatalf("after %s the earlier answer was applied: %+v", event.name, m.connections[0])
 			}
-			if !m.reads.recover {
-				t.Fatalf("after %s no snapshot is owed", event.name)
+			if !m.reads.inFlight {
+				m = update(t, m, emptyPoll())
+			}
+			if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+				t.Fatalf("after %s no snapshot was asked for (reads %+v)", event.name, m.reads)
 			}
 		})
 	}

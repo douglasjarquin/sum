@@ -449,12 +449,9 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	}
 	replaced := m.replaces(kind, msg)
 	var cmd tea.Cmd
-	switch sent {
-	case readBackground:
+	if sent == readBackground {
 		m = m.applyBackground(msg)
-	case readRetry:
-		m = m.applyRetry(msg)
-	default:
+	} else {
 		m, cmd = m.applyResponse(msg)
 	}
 	m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
@@ -471,8 +468,9 @@ func (m model) lostHost() model {
 }
 
 func (m model) applyResponse(msg response) (model, tea.Cmd) {
-	// Only a snapshot recovers from a lost host (see invalidateReads), so the
-	// other connection reads leave the connectivity shown as it is.
+	// A list, inspection or grant list leaves the connectivity shown as it
+	// is, so after a lost host the next poll still sees the loss and asks
+	// for the recovery snapshot (see invalidateReads).
 	kind, read := connectionRead(msg.command)
 	reached := !read || kind == readSnapshot
 	if msg.err != nil {
@@ -737,10 +735,6 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	var read tea.Cmd
 	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 {
 		m, read = m.snapshot()
-	} else if m.reads.recover && !m.reads.pending(readSnapshot) {
-		// The recovery snapshot failed: ask again, without changing what
-		// a poll with no update leaves alone (applyRetry).
-		m, read = m.want(readSnapshot, "", readRetry)
 	} else if (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList) {
 		// Connection-only upkeep: the list, a background read (rule 7), so
 		// an idle poll changes nothing else the client shows.

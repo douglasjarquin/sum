@@ -12,42 +12,58 @@ import (
 
 // These tests follow the schedules of the fourth independent review of the
 // ordered reads, on the model alone, with readHost standing in for the host.
+// The review found its first two schedules in a recovery snapshot retry that
+// is gone; they now state the behavior main has.
 
 // rejectedRecovery loses a pause's acknowledgement and has the host reject
-// the recovery snapshot the reconnection asks for, so a snapshot is still
-// owed.
+// the recovery snapshot the reconnection asks for. The rejection reaches the
+// host, so, as on main, the client shows it connected and owes it nothing
+// more: the acknowledgement stays unknown and the rows are marked failed.
 func rejectedRecovery(t *testing.T, h *readHost, m model) model {
 	t.Helper()
 	m = lostAck(t, m, "cn_a")
 	h.fail["snapshot"] = &protocol.Rejection{Message: "database is locked"}
-	m = h.serve(t, update(t, m, emptyPoll()))
-	if !m.reads.recover || m.detachedMutation == "" || m.notice != "database is locked" {
-		t.Fatalf("setup: the recovery snapshot was not rejected: recover %t detached %q notice %q", m.reads.recover, m.detachedMutation, m.notice)
+	m = update(t, m, emptyPoll())
+	if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+		t.Fatalf("setup: the reconnection asked for no snapshot (reads %+v)", m.reads)
+	}
+	m = h.serve(t, m)
+	if m.detachedMutation == "" || m.notice != "database is locked" || !m.reads.rowsFailed || !strings.Contains(headerLine(m), " · connected") {
+		t.Fatalf("setup: the recovery snapshot was not rejected: detached %q notice %q rows failed %t header %q", m.detachedMutation, m.notice, m.reads.rowsFailed, headerLine(m))
 	}
 	return m
 }
 
-// retry answers the recovery snapshot the next poll with no update asks for
-// again.
-func retry(t *testing.T, h *readHost, m model) model {
+// quietPoll delivers a poll with no update and answers every read the
+// client sends after it. It fails if the client asks for a snapshot: as on
+// main, after a rejected recovery snapshot only an update, another loss or
+// the operator asks for one.
+func quietPoll(t *testing.T, h *readHost, m model) model {
 	t.Helper()
 	m = update(t, m, emptyPoll())
-	if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot || m.reads.inFlightOrigin != readRetry {
-		t.Fatalf("the poll asked for no recovery retry (reads %+v)", m.reads)
+	for range 16 {
+		if m.reads.wanted[readSnapshot] || (m.reads.inFlight && m.reads.inFlightKind == readSnapshot) {
+			t.Fatalf("a poll with no update asked for a snapshot (reads %+v)", m.reads)
+		}
+		if !m.reads.inFlight {
+			return m
+		}
+		m = update(t, m, h.answer(t, m))
 	}
-	return h.serve(t, m)
+	t.Fatalf("the client kept sending reads (reads %+v)", m.reads)
+	return m
 }
 
 func updatePoll(sequence int64) pollResponse {
 	return pollResponse{updates: &store.Updates{Items: []store.Update{{Sequence: sequence, Kind: "results"}}}}
 }
 
-// Review 4 finding P2 1: a recovery retry keeps a saved view the operator
-// opened after the loss, with its results and selection. Newer than the
-// snapshot shown, it leaves the poll cursor and the lost acknowledgement
-// (review 5 finding P2 1), so the next poll's update takes an ordinary
-// snapshot, which replaces the results and resolves it.
-func TestARecoveryRetryKeepsASavedViewOpenedSinceTheLoss(t *testing.T) {
+// Review 4 finding P2 1, the reviewer's TestReviewRetryView, as on main: a
+// poll with no update after a rejected recovery snapshot sends no snapshot,
+// so a saved view the operator opened since keeps its results and
+// selection. The next poll's update takes an ordinary snapshot, which
+// replaces the results and resolves the lost acknowledgement.
+func TestARejectedRecoverySnapshotIsNotSentAgainOverASavedView(t *testing.T) {
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	h.results = []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}
 	m := rejectedRecovery(t, h, readsClientOn(t, h, "cn_a"))
@@ -55,25 +71,27 @@ func TestARecoveryRetryKeepsASavedViewOpenedSinceTheLoss(t *testing.T) {
 	m = update(t, m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}}})
 	m.selectedResultID = 1
 	delete(h.fail, "snapshot")
+	// The poll sampled the host before it committed the note.
 	h.results = []store.Result{{ID: 2, Kind: "note", Content: "a note"}}
 	h.sequence = 2
-	m = retry(t, h, m)
+	m = quietPoll(t, h, m)
 	if m.sequence != 1 || m.detachedMutation == "" {
-		t.Fatalf("the retry kept the view's results at a newer sequence: sequence %d detached %q", m.sequence, m.detachedMutation)
+		t.Fatalf("the quiet poll changed the sequence or the lost acknowledgement: sequence %d detached %q", m.sequence, m.detachedMutation)
 	}
 	if len(m.results) != 1 || m.results[0].ID != 1 || m.view == nil || m.view.KindFilter != "summary" || m.selectedResultID != 1 || strings.Contains(m.View().Content, "a note") {
-		t.Fatalf("the retry replaced the saved view: results %+v view %+v selected %d\n%s", m.results, m.view, m.selectedResultID, m.View().Content)
+		t.Fatalf("the quiet poll replaced the saved view: results %+v view %+v selected %d\n%s", m.results, m.view, m.selectedResultID, m.View().Content)
 	}
 	if m = h.serve(t, update(t, m, h.poll(m))); len(m.results) != 1 || m.results[0].ID != 2 || m.sequence != 2 || m.detachedMutation != "" || !strings.Contains(m.notice, "resynchronized") {
 		t.Fatalf("the snapshot after an update is not ordinary: results %+v sequence %d detached %q notice %q", m.results, m.sequence, m.detachedMutation, m.notice)
 	}
 }
 
-// Review 4 finding P2 2: a recovery retry, rejected or applied, leaves the
-// notice the operator got after the loss. A rejected retry keeps the rows
-// marked and the snapshot owed; an applied one resolves the lost
-// acknowledgement. The snapshot an update asks for stays ordinary.
-func TestARecoveryRetryKeepsTheNoticeTheOperatorGotSinceTheLoss(t *testing.T) {
+// Review 4 finding P2 2, the reviewer's TestReviewRetryWarning, as on main:
+// polls with no update after a rejected recovery snapshot leave the notice
+// the operator got since, whether the connection list they read again is
+// rejected or applied. The rows stay marked until a list is applied, and the
+// acknowledgement stays unknown until an ordinary snapshot resolves it.
+func TestARejectedRecoverySnapshotLeavesTheOperatorsNotice(t *testing.T) {
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	m := rejectedRecovery(t, h, readsClientOn(t, h, "cn_a"))
 	m, _ = typeCommand(t, m, "/connection-pause cn_a")
@@ -81,30 +99,21 @@ func TestARecoveryRetryKeepsTheNoticeTheOperatorGotSinceTheLoss(t *testing.T) {
 	if m.notice != "pause rejected" {
 		t.Fatalf("setup: notice %q", m.notice)
 	}
-	if m = retry(t, h, m); m.notice != "pause rejected" || !m.reads.recover || !m.reads.rowsFailed || m.detachedMutation == "" {
-		t.Fatalf("the rejected retry: notice %q recover %t rows failed %t detached %q", m.notice, m.reads.recover, m.reads.rowsFailed, m.detachedMutation)
+	h.fail["list-connections"] = &protocol.Rejection{Message: "database is locked"}
+	if m = quietPoll(t, h, m); m.notice != "pause rejected" || !m.reads.rowsFailed || m.detachedMutation == "" {
+		t.Fatalf("the quiet poll with a rejected list: notice %q rows failed %t detached %q", m.notice, m.reads.rowsFailed, m.detachedMutation)
 	}
 	if surface := m.View().Content; !strings.Contains(surface, "pause rejected") || !strings.Contains(surface, staleRows) {
-		t.Fatalf("the rejected retry is not shown as the docs say:\n%s", surface)
+		t.Fatalf("the rejected list is not shown as the docs say:\n%s", surface)
 	}
 	delete(h.fail, "snapshot")
-	if m = retry(t, h, m); m.notice != "pause rejected" || m.reads.recover || m.reads.rowsFailed || m.detachedMutation != "" {
-		t.Fatalf("the applied retry: notice %q recover %t rows failed %t detached %q", m.notice, m.reads.recover, m.reads.rowsFailed, m.detachedMutation)
+	delete(h.fail, "list-connections")
+	if m = quietPoll(t, h, m); m.notice != "pause rejected" || m.reads.rowsFailed || m.detachedMutation == "" {
+		t.Fatalf("the quiet poll with an applied list: notice %q rows failed %t detached %q", m.notice, m.reads.rowsFailed, m.detachedMutation)
 	}
 	h.sequence = 2
-	if m = h.serve(t, update(t, m, updatePoll(2))); m.notice != "" {
-		t.Fatalf("the snapshot after an update is not ordinary: notice %q", m.notice)
-	}
-}
-
-// A recovery retry that cannot reach the host shows it offline, as any
-// snapshot does, and leaves the notice as a poll with no update would.
-func TestARecoveryRetryThatCannotReachTheHostShowsItOffline(t *testing.T) {
-	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
-	m := rejectedRecovery(t, h, readsClientOn(t, h, "cn_a"))
-	h.fail["snapshot"] = errors.New("connection refused")
-	if m = retry(t, h, m); !strings.Contains(headerLine(m), "OFFLINE") || m.notice != "database is locked" || !m.reads.recover {
-		t.Fatalf("the unreachable retry: header %q notice %q recover %t", headerLine(m), m.notice, m.reads.recover)
+	if m = h.serve(t, update(t, m, updatePoll(2))); m.detachedMutation != "" || !strings.Contains(m.notice, "resynchronized") {
+		t.Fatalf("the snapshot after an update is not ordinary: detached %q notice %q", m.detachedMutation, m.notice)
 	}
 }
 
@@ -215,8 +224,8 @@ func TestASnapshotOlderThanTheOneShownResolvesNothing(t *testing.T) {
 	m := lostAck(t, readsClientOn(t, h, "cn_a"), "cn_a")
 	h.sequence = 1
 	m, _ = m.snapshot()
-	if m = h.serve(t, m); m.sequence != 9 || m.detachedMutation == "" || !m.reads.recover || strings.Contains(m.notice, "resynchronized") {
-		t.Fatalf("the older snapshot: sequence %d detached %q recover %t notice %q", m.sequence, m.detachedMutation, m.reads.recover, m.notice)
+	if m = h.serve(t, m); m.sequence != 9 || m.detachedMutation == "" || !strings.Contains(headerLine(m), "acknowledgment unknown") || strings.Contains(m.notice, "resynchronized") {
+		t.Fatalf("the older snapshot: sequence %d detached %q notice %q header %q", m.sequence, m.detachedMutation, m.notice, headerLine(m))
 	}
 }
 

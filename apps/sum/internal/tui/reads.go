@@ -19,15 +19,14 @@ import (
 //     token matches it is applied (finishRead). Every answer, rejection,
 //     transport failure or timeout frees the slot.
 //  2. A lost host, reconnection or resynchronization discards the answer in
-//     flight without resending it, as a failure (rule 6), drops every
-//     custody state, and owes a snapshot (invalidateReads). Until one
-//     replaces the rows, each answered poll asks for one unless one is
-//     pending; no other read pays that debt. A poll with nothing else to
-//     read asks again with a retry (applyRetry), which sets no notice. A
-//     retry newer than the snapshot shown applies only the rows and leaves
-//     the poll cursor and a lost acknowledgement, so the next poll's
-//     updates ask for an ordinary snapshot; one at the sequence shown is
-//     applied, except for the results once a saved view has been set.
+//     flight without resending it, as a failure (rule 6), and drops every
+//     custody state (invalidateReads). The poll that finds the host again,
+//     or is told to resynchronize, asks for an ordinary snapshot. A list,
+//     inspection or grant list answered before that poll leaves the host
+//     shown as lost (rule 7), so the poll still asks. If that snapshot
+//     fails, no other is asked for until a poll reports an update, the host
+//     is lost again, or the operator acts; meanwhile only the rows are read
+//     again (rule 5).
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set (afterRows).
@@ -37,9 +36,9 @@ import (
 //     change on the target is merged into the list shown, and that list is
 //     read again; a change on another connection reads no grants
 //     (grantChanged).
-//  5. Otherwise an answered poll with no update reads the list when the
-//     rows failed or idleRefreshInterval has passed, unless a snapshot or
-//     list is wanted or in flight.
+//  5. An answered poll with no update, reconnection or resynchronization
+//     reads the list when the rows failed or idleRefreshInterval has
+//     passed, unless a snapshot or list is wanted or in flight.
 //  6. A failed snapshot or list marks the rows failed until one is applied;
 //     an inspection that fails or is not applied drops its custody state; a
 //     failed grant list of the target drops its grants (readDone). The
@@ -75,9 +74,6 @@ type readOrigin int
 const (
 	// readBackground is a read the client sends on its own (rule 7).
 	readBackground readOrigin = iota
-	// readRetry is a recovery snapshot a poll with nothing else to read
-	// asks for again (rule 2, applyRetry).
-	readRetry
 	// readAsked is a read the operator asked for, or a snapshot the
 	// projection calls for.
 	readAsked
@@ -116,10 +112,7 @@ type connectionReads struct {
 	sentAt             time.Time
 	last               readKind
 
-	// recover is set from a lost host, reconnection or resynchronization
-	// until a snapshot is applied. lastRows is when the last applied
-	// snapshot or list was sent.
-	recover  bool
+	// lastRows is when the last applied snapshot or list was sent.
 	lastRows time.Time
 
 	// rowsFailed and grantsFailed are set when the latest read of the rows
@@ -229,13 +222,12 @@ func (m model) finishRead(msg response) (model, bool) {
 // invalidateReads runs when the client loses the host, reconnects, or is
 // told to resynchronize (rule 2). The answer to the read in flight is
 // discarded, and recorded as failed (rule 6), and nothing is sent in its
-// place; every custody state is dropped, and a snapshot is owed until one
-// is applied.
+// place; every custody state is dropped.
 func (m model) invalidateReads() model {
 	if m.reads.inFlight && !m.reads.discard {
 		m = m.readDone(m.reads.inFlightKind, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, true, false)
 	}
-	m.reads.discard, m.reads.recover = true, true
+	m.reads.discard = true
 	m.credentialStates = nil
 	return m
 }
@@ -368,39 +360,6 @@ func (m model) applyBackground(msg response) model {
 	return m
 }
 
-// applyRetry applies the answer to a recovery snapshot a poll asked for
-// again (rule 2). Like a poll with no update, it sets and clears no notice;
-// a rejection changes only what readDone records. A snapshot newer than the
-// one shown changes only the rows and leaves the poll cursor: an answer to
-// another read the host read before the retry can still land after it, so
-// the next poll reads the updates the retry crossed and takes an ordinary
-// snapshot, which shows them and resolves a mutation whose acknowledgement
-// was lost. A snapshot at the sequence shown crosses no update: it is
-// applied, except for the results once a saved view has been set, and
-// resolves that mutation, which on a quiet host no update would.
-func (m model) applyRetry(msg response) model {
-	snapshot := msg.value.Snapshot
-	if msg.err != nil {
-		if rejectionOf(msg.err) == nil {
-			m = m.lostHost()
-		}
-		return m
-	}
-	if snapshot == nil || snapshot.Sequence < m.sequence {
-		return m
-	}
-	if snapshot.Sequence > m.sequence {
-		return m.applyConnections(snapshot.Connections)
-	}
-	kept := *snapshot
-	if m.view != nil {
-		kept.Results = nil
-	}
-	m = m.applySnapshot(kept, msg.value.EngineConfigured)
-	m.detachedMutation = ""
-	return m
-}
-
 // replaces reports whether msg, the answer to a read of kind, replaces what
 // that read is about when it is applied: the rows, for a connection list or
 // a snapshot no older than the one shown, or one row and its custody state,
@@ -420,7 +379,7 @@ func (m model) replaces(kind readKind, msg response) bool {
 	return false
 }
 
-// readDone keeps the records rules 2, 3 and 6 need after the answer to a
+// readDone keeps the records rules 3, 5 and 6 need after the answer to a
 // read of kind for connectionID, sent as token at sentAt, was applied:
 // failed, or replaced what the read is about (see replaces).
 func (m model) readDone(kind readKind, connectionID string, token uint64, sentAt time.Time, failed, replaced bool) model {
@@ -428,7 +387,6 @@ func (m model) readDone(kind readKind, connectionID string, token uint64, sentAt
 	case readSnapshot, readList:
 		if replaced {
 			m.reads.rowsFailed = false
-			m.reads.recover = m.reads.recover && kind != readSnapshot
 			m.reads.lastRows = sentAt
 			m = m.afterRows(token)
 		} else if failed {

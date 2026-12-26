@@ -90,7 +90,7 @@ func TestTheMutationRecoveryWarningOutlivesTheReadsAfterIt(t *testing.T) {
 func TestOnlyASnapshotRecoversFromALostHost(t *testing.T) {
 	resolved := func(t *testing.T, m model) {
 		t.Helper()
-		if m.detachedMutation != "" || !strings.Contains(m.notice, "authoritative host projection resynchronized") || m.reads.recover {
+		if m.detachedMutation != "" || !strings.Contains(m.notice, "authoritative host projection resynchronized") {
 			t.Fatalf("the snapshot did not resolve the lost acknowledgement: detached %q notice %q", m.detachedMutation, m.notice)
 		}
 		if header := headerLine(m); !strings.Contains(header, " · connected") {
@@ -128,7 +128,7 @@ func TestOnlyASnapshotRecoversFromALostHost(t *testing.T) {
 		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
 			t.Fatalf("the reconnection asked for no snapshot (reads %+v)", m.reads)
 		}
-		if m = h.serve(t, m); m.reads.recover || !strings.Contains(headerLine(m), " · connected") {
+		if m = h.serve(t, m); m.reads.rowsFailed || !strings.Contains(headerLine(m), " · connected") {
 			t.Fatalf("the applied snapshot did not recover: header %q (reads %+v)", headerLine(m), m.reads)
 		}
 	})
@@ -144,32 +144,28 @@ func TestOnlyASnapshotRecoversFromALostHost(t *testing.T) {
 			t.Fatalf("setup: the typed list was not sent after the discarded inspection (reads %+v)", m.reads)
 		}
 		m = update(t, m, h.answer(t, m))
-		if header := headerLine(m); !strings.Contains(header, "OFFLINE") || m.detachedMutation == "" || !m.reads.recover {
-			t.Fatalf("a list answered after the loss recovered: header %q detached %q recover %t", header, m.detachedMutation, m.reads.recover)
+		if header := headerLine(m); !strings.Contains(header, "OFFLINE") || m.detachedMutation == "" {
+			t.Fatalf("a list answered after the loss recovered: header %q detached %q", header, m.detachedMutation)
 		}
 		resolved(t, h.serve(t, update(t, m, emptyPoll())))
 	})
+	// As on main, a rejected recovery snapshot is not asked for again by a
+	// poll with no update, and a list never resolves the acknowledgement;
+	// the operator's refresh does. On Connections the refresh also reads
+	// the list, whose answer then clears the notice, as on main.
 	t.Run("ListAnsweredAfterARejectedRecoverySnapshot", func(t *testing.T) {
 		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
-		m := readsClientOn(t, h, "cn_a")
-		m = lostAck(t, m, "cn_a")
-		h.fail["snapshot"] = &protocol.Rejection{Message: "database is locked"}
-		m = h.serve(t, update(t, m, emptyPoll()))
+		m := rejectedRecovery(t, h, readsClientOn(t, h, "cn_a"))
 		delete(h.fail, "snapshot")
 		m, _ = typeCommand(t, m, "/connections")
-		m = h.serve(t, m)
-		if m.detachedMutation == "" || !m.reads.recover {
-			t.Fatalf("a list resolved the lost acknowledgement: detached %q recover %t", m.detachedMutation, m.reads.recover)
+		if m = h.serve(t, m); m.detachedMutation == "" {
+			t.Fatalf("a list resolved the lost acknowledgement: detached %q", m.detachedMutation)
 		}
-		m = update(t, m, emptyPoll())
-		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot || m.reads.inFlightOrigin != readRetry {
-			t.Fatalf("the poll after the list asked for no retry (reads %+v)", m.reads)
+		if m = quietPoll(t, h, m); m.detachedMutation == "" {
+			t.Fatalf("a poll with no update resolved the lost acknowledgement: detached %q", m.detachedMutation)
 		}
-		// A retry resolves the lost acknowledgement, and like a poll with no
-		// update it leaves the notice as it was.
-		m.notice = "pause rejected"
-		if m = h.serve(t, m); m.detachedMutation != "" || m.reads.recover || m.notice != "pause rejected" || !strings.Contains(headerLine(m), " · connected") {
-			t.Fatalf("the retry: detached %q recover %t notice %q header %q", m.detachedMutation, m.reads.recover, m.notice, headerLine(m))
+		if m = h.serve(t, update(t, m, ctrlKey('r'))); m.detachedMutation != "" || strings.Contains(headerLine(m), "acknowledgment unknown") || !strings.Contains(headerLine(m), " · connected") {
+			t.Fatalf("the refresh did not resolve the lost acknowledgement: detached %q header %q", m.detachedMutation, headerLine(m))
 		}
 	})
 }
