@@ -945,6 +945,7 @@ func (m model) handleSurfaceKey(msg tea.KeyPressMsg) (bool, model, tea.Cmd) {
 				}
 			}
 			m.taskGroup = groups[moveIndex(index, -1, len(groups))]
+			m.written.wrote(pieceTaskGroup)
 			m.scroll = 0
 			if tasks := narrowGroupTasks(m.board, m.taskGroup); len(tasks) > 0 {
 				m.selectedTaskID = tasks[0].ID
@@ -959,6 +960,7 @@ func (m model) handleSurfaceKey(msg tea.KeyPressMsg) (bool, model, tea.Cmd) {
 				}
 			}
 			m.taskGroup = groups[moveIndex(index, 1, len(groups))]
+			m.written.wrote(pieceTaskGroup)
 			m.scroll = 0
 			if tasks := narrowGroupTasks(m.board, m.taskGroup); len(tasks) > 0 {
 				m.selectedTaskID = tasks[0].ID

@@ -213,16 +213,24 @@ func TestTheOperatorsReadTargetsAreReadAgainAfterEverySnapshot(t *testing.T) {
 	if !m.reads.inFlight || m.reads.inFlightKind != readInspection || !m.reads.wanted[readGrants] {
 		t.Fatalf("Enter did not inspect the connection and ask for its grants (reads %+v)", m.reads)
 	}
+	// The grant list, not yet sent, is dropped with the host as failed.
 	m = update(t, m, pollResponse{err: errors.New("connection refused")})
+	if m.reads.wanted[readGrants] || !m.reads.grantsFailed {
+		t.Fatalf("the grant list asked for before the loss was kept (reads %+v)", m.reads)
+	}
 	m = answer(t, m, inspectionAnswer(a, "ready"))
 	if m.credentialStates["cn_a"] != "" {
 		t.Fatal("the inspection sent before the host was lost was applied")
 	}
-	m = answer(t, m, response{command: "list-connection-grants", connectionID: "cn_a", err: errors.New("connection refused")})
 	if m.reads.inFlight {
 		t.Fatalf("a read was sent while the host is lost and nothing asked for it (reads %+v)", m.reads)
 	}
-	m = update(t, m, emptyPoll())
+	// The discarded inspection reached the host, so, as on main, the poll
+	// that finds it takes no snapshot; the next snapshot reads the targets.
+	if m = update(t, m, emptyPoll()); m.reads.inFlight {
+		t.Fatalf("the poll after an answer that reached the host sent a read (reads %+v)", m.reads)
+	}
+	m, _ = m.snapshot()
 	m = answer(t, m, snapshotAnswer(1, a))
 	m = answer(t, m, inspectionAnswer(a, "ready"))
 	m = answer(t, m, grantsAnswer("cn_a", store.ConnectionGrant{GrantID: "cg_1", ConnectionID: "cn_a", AccountEpoch: "ae_1"}))

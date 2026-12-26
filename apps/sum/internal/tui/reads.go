@@ -17,18 +17,22 @@ import (
 //
 //  1. At most one read is in flight (sendRead), and only the answer whose
 //     token matches it is applied (finishRead). Every answer, rejection,
-//     transport failure or timeout frees the slot.
+//     transport failure or timeout frees the slot, and so does abandoning
+//     a background read (rule 9).
 //  2. A lost host, reconnection or resynchronization discards the answer in
 //     flight without resending it, as a failure (rule 6), and drops every
-//     custody state (invalidateReads). A discarded answer's rows, custody
-//     state and grants are never applied; the rest of it applies as any
-//     answer's does (applyDiscarded). The poll that finds the host again
-//     after a loss asks for an ordinary snapshot only if no answer since
-//     the loss reached the host (rule 7); one told to resynchronize always
-//     asks. If the host rejects that snapshot, no other is asked for until
-//     a poll reports an update, the host is lost again, or the operator
-//     acts; meanwhile only the rows are read again (rule 5). If the snapshot
-//     cannot reach the host, the host is lost again.
+//     custody state (invalidateReads). A lost host also drops, as failed,
+//     every read the operator or the projection asked for that is not yet
+//     sent (dropAsked). A discarded
+//     answer's rows, custody state and grants are never applied; the rest
+//     of it applies as any answer's does (applyDiscarded). The poll that
+//     finds the host again after a loss asks for an ordinary snapshot only
+//     if no answer since the loss reached the host (rule 7); one told to
+//     resynchronize always asks. If the host rejects that snapshot, no other
+//     is asked for until a poll reports an update or resynchronization, the
+//     host is lost again, or the operator acts; meanwhile the client itself
+//     reads only the rows again (rule 5). If the snapshot cannot reach the
+//     host, the host is lost again.
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set (afterRows).
@@ -51,7 +55,13 @@ import (
 //     see its answer. Any other answer, applied or discarded, shows the host
 //     connected, or lost if it could not reach it (answered).
 //  8. A typed read is pending (typedPending) until it is answered, fails,
-//     or is dropped: discarded in flight, or forgotten with its target.
+//     or is dropped: discarded in flight, dropped unsent with a lost host,
+//     or forgotten with its target.
+//  9. A read the operator or the projection asks for is sent when asked
+//     unless another such read is in flight: a background read in flight is
+//     abandoned for it and wanted again (sendRead). A read that waited is
+//     applied as if it had been sent when it was asked: what was written
+//     while it waited, apart from connection state, is kept (keepWritten).
 type readKind int
 
 const (
@@ -115,6 +125,12 @@ type connectionReads struct {
 	sentAt             time.Time
 	last               readKind
 
+	// askedAt is written.count when each kind was last asked for by the
+	// operator or the projection, and inFlightKeep the pieces written
+	// between that ask and the sending of the read in flight (rule 9).
+	askedAt      [readKinds]uint64
+	inFlightKeep pieces
+
 	// lastRows is when the last applied snapshot or list was sent.
 	lastRows time.Time
 
@@ -168,47 +184,77 @@ func (m model) want(kind readKind, connectionID string, origin readOrigin) (mode
 		m.reads.grantSince = m.reads.token
 	}
 	m.reads.ask(kind, origin)
+	if origin != readBackground {
+		m.reads.askedAt[kind] = m.written.count
+	}
 	return m.sendRead()
 }
 
 func (m model) snapshot() (model, tea.Cmd) { return m.wantRead(readSnapshot, "") }
 
 // sendRead sends the next wanted read, taking kinds in turn after the one
-// last sent, unless a read is in flight.
+// last sent, unless a read is in flight. A read the operator or the
+// projection asked for goes before any background read, and a background
+// read in flight never delays it: that read is abandoned, so its answer
+// answers nothing, and it is wanted again (rule 9).
 func (m model) sendRead() (model, tea.Cmd) {
 	if m.reads.inFlight {
-		return m, nil
+		if m.reads.inFlightOrigin != readBackground || !m.reads.askedFor() {
+			return m, nil
+		}
+		m.reads.inFlight = false
+		m.reads.ask(m.reads.inFlightKind, readBackground)
 	}
-	for step := readKind(1); step <= readKinds; step++ {
-		kind := (m.reads.last + step) % readKinds
-		if !m.reads.wanted[kind] {
-			continue
-		}
-		origin := m.reads.origin[kind]
-		m.reads.drop(kind)
-		req := protocol.Request{Command: readCommands[kind], Space: m.space}
-		switch kind {
-		case readInspection:
-			req.ConnectionID = m.reads.inspectTarget
-		case readGrants:
-			req.ConnectionID = m.reads.grantTarget
-		}
-		if (kind == readInspection || kind == readGrants) && req.ConnectionID == "" {
-			continue
-		}
-		m.reads.last = kind
-		m.reads.inFlight, m.reads.inFlightKind, m.reads.inFlightConnection, m.reads.inFlightOrigin = true, kind, req.ConnectionID, origin
-		m.reads.token++
-		m.reads.discard = false
-		m.reads.sentAt = m.now()
-		token, send := m.reads.token, m.request(req, false)
-		return m, func() tea.Msg {
-			msg := send().(response)
-			msg.readToken = token
-			return msg
+	for _, background := range []bool{false, true} {
+		for step := readKind(1); step <= readKinds; step++ {
+			kind := (m.reads.last + step) % readKinds
+			if !m.reads.wanted[kind] || (m.reads.origin[kind] == readBackground) != background {
+				continue
+			}
+			origin := m.reads.origin[kind]
+			m.reads.drop(kind)
+			req := protocol.Request{Command: readCommands[kind], Space: m.space, ConnectionID: m.reads.target(kind)}
+			if (kind == readInspection || kind == readGrants) && req.ConnectionID == "" {
+				continue
+			}
+			m.reads.last = kind
+			m.reads.inFlight, m.reads.inFlightKind, m.reads.inFlightConnection, m.reads.inFlightOrigin = true, kind, req.ConnectionID, origin
+			m.reads.inFlightKeep = m.written.since(m.reads.askedAt[kind])
+			m.reads.token++
+			m.reads.discard = false
+			m.reads.sentAt = m.now()
+			token, send := m.reads.token, m.request(req, false)
+			return m, func() tea.Msg {
+				msg := send().(response)
+				msg.readToken = token
+				return msg
+			}
 		}
 	}
 	return m, nil
+}
+
+// askedFor reports whether a read the operator or the projection asked
+// for is wanted.
+func (r connectionReads) askedFor() bool {
+	for kind := range readKinds {
+		if r.wanted[kind] && r.origin[kind] != readBackground {
+			return true
+		}
+	}
+	return false
+}
+
+// target is the connection a read of kind is about: the inspection or
+// grant-list target, or none.
+func (r connectionReads) target(kind readKind) string {
+	switch kind {
+	case readInspection:
+		return r.inspectTarget
+	case readGrants:
+		return r.grantTarget
+	}
+	return ""
 }
 
 // finishRead ends the read in flight with its answer. It reports whether
@@ -232,6 +278,19 @@ func (m model) invalidateReads() model {
 	}
 	m.reads.discard = true
 	m.credentialStates = nil
+	return m
+}
+
+// dropAsked runs when the client loses the host. Every read the operator or
+// the projection asked for that is not yet sent is dropped and recorded as
+// failed (rule 6), so nothing asked for before a loss is sent after it.
+func (m model) dropAsked() model {
+	for kind := range readKinds {
+		if m.reads.wanted[kind] && m.reads.origin[kind] != readBackground {
+			m.reads.drop(kind)
+			m = m.readDone(kind, m.reads.target(kind), 0, time.Time{}, true, false)
+		}
+	}
 	return m
 }
 
@@ -435,4 +494,102 @@ func (m model) shownGrants(connection store.Connection) []store.ConnectionGrant 
 		}
 	}
 	return grants
+}
+
+// piece is a part of what the client shows, outside connection state, that
+// an answer to a read writes and that something else writes too: the
+// operator, or another answer. Applying a snapshot writes every piece but
+// the notice, the focused task group only as reconcileSelections derives
+// it; every answer writes the notice (answered); the operator moves the
+// group and turns the decision page; and each other answer that replaces a
+// list or board a snapshot carries writes its piece (applyResponse).
+type piece int
+
+const (
+	pieceNotice piece = iota
+	pieceTaskGroup
+	pieceDecisionPage
+	pieceResults
+	pieceMemory
+	pieceSkills
+	pieceProjects
+	pieceViews
+	pieceQuestions
+	pieceRoutines
+	pieceBoard
+	pieceKinds
+)
+
+// pieces is a set of pieces.
+type pieces uint
+
+func (set pieces) has(p piece) bool { return set&(1<<p) != 0 }
+
+// written counts the writes of each piece made anywhere but in
+// applySnapshot and reconcileSelections: at[p] is count as of p's last
+// such write.
+type written struct {
+	count uint64
+	at    [pieceKinds]uint64
+}
+
+func (w *written) wrote(p piece) {
+	w.count++
+	w.at[p] = w.count
+}
+
+// since is the set of pieces written after count.
+func (w written) since(count uint64) pieces {
+	var set pieces
+	for p := range pieceKinds {
+		if w.at[p] > count {
+			set |= 1 << p
+		}
+	}
+	return set
+}
+
+// keepWritten runs after the answer to a read that waited for the slot was
+// applied (rule 9). Main sent that read when it was asked for, so what was
+// written while it waited came after its answer there; each piece in set
+// is put back as it was before the answer (before).
+func (m model) keepWritten(before model, set pieces) model {
+	if set == 0 {
+		return m
+	}
+	if set.has(pieceResults) {
+		m.results, m.resultsTruncated = before.results, before.resultsTruncated
+	}
+	if set.has(pieceMemory) {
+		m.memory = before.memory
+	}
+	if set.has(pieceSkills) {
+		m.skills = before.skills
+	}
+	if set.has(pieceProjects) {
+		m.projects = before.projects
+	}
+	if set.has(pieceViews) {
+		m.views = before.views
+	}
+	if set.has(pieceQuestions) {
+		m.questions = before.questions
+	}
+	if set.has(pieceRoutines) {
+		m.routines = before.routines
+	}
+	if set.has(pieceBoard) {
+		m.board = before.board
+	}
+	if set.has(pieceDecisionPage) {
+		m.decisionPage = before.decisionPage
+	}
+	m = m.reconcileSelections()
+	if set.has(pieceTaskGroup) {
+		m.taskGroup = before.taskGroup
+	}
+	if set.has(pieceNotice) {
+		m.notice = before.notice
+	}
+	return m
 }

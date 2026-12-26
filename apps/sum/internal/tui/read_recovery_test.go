@@ -67,19 +67,29 @@ func TestStaleRowsAreMarkedWhereverHealthIsShown(t *testing.T) {
 	}
 }
 
-// Review 3 finding P2 2: the reads that follow a recovery snapshot never
-// replace its mutation warning, even when a typed read's target is gone.
-func TestTheMutationRecoveryWarningOutlivesTheReadsAfterIt(t *testing.T) {
+// Review 3 finding P2 2's schedule, now as on main. A typed grant list sent
+// before the loss is answered after the reconnection asked for the recovery
+// snapshot, which waited behind it. Main sent that snapshot at once, so the
+// grant list's answer, here a rejection, came after the snapshot's there:
+// its notice is the one shown, and the snapshot still resolves the lost
+// acknowledgement.
+func TestARecoverySnapshotThatWaitedKeepsTheNoticeOfTheAnswerBeforeIt(t *testing.T) {
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	m := readsClientOn(t, h, "cn_a")
 	m, _ = typeCommand(t, m, "/connection-grants cn_absent")
 	held := h.answer(t, m)
+	held.err = &protocol.Rejection{Message: "connection not found"}
 	m = lostAck(t, m, "cn_a")
 	m = update(t, m, emptyPoll())
+	if m.reads.inFlightKind != readGrants || !m.reads.wanted[readSnapshot] {
+		t.Fatalf("setup: the recovery snapshot is not waiting behind the grant list (reads %+v)", m.reads)
+	}
 	m = h.serve(t, update(t, m, held))
-	want := "pause-connection was not acknowledged by the host; authoritative host projection resynchronized"
-	if m.notice != want || !strings.Contains(m.View().Content, want) {
-		t.Fatalf("the recovery warning was replaced: notice %q\n%s", m.notice, m.View().Content)
+	if m.detachedMutation != "" || strings.Contains(headerLine(m), "acknowledgment unknown") {
+		t.Fatalf("the recovery snapshot did not resolve the lost acknowledgement: detached %q header %q", m.detachedMutation, headerLine(m))
+	}
+	if want := held.err.Error(); m.notice != want || !strings.Contains(m.View().Content, want) {
+		t.Fatalf("the notice is %q, not the grant list's rejection %q", m.notice, want)
 	}
 }
 
@@ -147,25 +157,36 @@ func TestEveryAnswerButABackgroundReadsSaysWhetherTheHostIsReached(t *testing.T)
 		h.connections = []store.Connection{row("cn_a", "ae_1", "active", "expired")}
 		noRecovery(t, h, update(t, m, held))
 	})
-	t.Run("ListAnsweredWhileOffline", func(t *testing.T) {
+	// Main sent the typed list when it was asked for, before the loss, so
+	// its answer says nothing about the host after it: the list, still
+	// waiting for the slot, is dropped with the host as failed, and the poll
+	// that finds the host takes the recovery snapshot.
+	t.Run("ListAskedForBeforeTheLoss", func(t *testing.T) {
 		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 		m := readsClientOn(t, h, "cn_a")
 		m, _ = m.wantRead(readInspection, "cn_a")
 		held := h.answer(t, m)
 		held.err = errors.New("context deadline exceeded")
 		m, _ = typeCommand(t, m, "/connections")
+		if !m.reads.wanted[readList] || !strings.Contains(headerLine(m), "read pending") {
+			t.Fatalf("setup: the typed list is not waiting (reads %+v)", m.reads)
+		}
 		m = lostAck(t, m, "cn_a")
+		if m.reads.wanted[readList] || strings.Contains(headerLine(m), "read pending") || !m.reads.rowsFailed {
+			t.Fatalf("the typed list asked for before the loss was kept: header %q (reads %+v)", headerLine(m), m.reads)
+		}
 		// The discarded inspection could not reach the host either.
-		if m = update(t, m, held); !strings.Contains(headerLine(m), "OFFLINE") || !m.reads.inFlight || m.reads.inFlightKind != readList {
-			t.Fatalf("setup: header %q, the typed list was not sent after the discarded inspection (reads %+v)", headerLine(m), m.reads)
+		if m = update(t, m, held); !strings.Contains(headerLine(m), "OFFLINE") || m.reads.inFlight {
+			t.Fatalf("a read was sent after the discarded inspection: header %q (reads %+v)", headerLine(m), m.reads)
 		}
 		h.connections = []store.Connection{row("cn_a", "ae_1", "active", "expired")}
-		m = update(t, m, h.answer(t, m))
-		if header := headerLine(m); !strings.Contains(header, " · connected") || m.detachedMutation == "" || m.connections[0].HealthState != "expired" {
-			t.Fatalf("the list answered offline: header %q detached %q connections %+v", header, m.detachedMutation, m.connections)
+		if m = update(t, m, emptyPoll()); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+			t.Fatalf("the reconnection asked for no recovery snapshot (reads %+v)", m.reads)
 		}
-		if m = quietPoll(t, h, m); m.detachedMutation == "" {
-			t.Fatal("a poll with no update resolved the lost acknowledgement")
+		m = h.serve(t, m)
+		resolved(t, m)
+		if m.connections[0].HealthState != "expired" || m.reads.rowsFailed {
+			t.Fatalf("the recovery snapshot did not replace the rows: %+v (reads %+v)", m.connections, m.reads)
 		}
 	})
 	t.Run("BackgroundListHeldAcrossALoss", func(t *testing.T) {
@@ -226,8 +247,9 @@ func TestEveryAnswerButABackgroundReadsSaysWhetherTheHostIsReached(t *testing.T)
 		}
 	})
 	// A read discarded at the reconnection that cannot reach the host loses
-	// it again, as on main; the recovery snapshot, sent after it, then
-	// shows the host reached when it is answered.
+	// it again, as on main. The recovery snapshot waiting behind it was
+	// asked for before that loss, so it is dropped as failed, and the next
+	// poll takes another, which shows the host reached when it is answered.
 	t.Run("DiscardedReadThatCannotReachTheHost", func(t *testing.T) {
 		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 		m := readsClientOn(t, h, "cn_a")
@@ -238,8 +260,14 @@ func TestEveryAnswerButABackgroundReadsSaysWhetherTheHostIsReached(t *testing.T)
 		if m = update(t, m, emptyPoll()); !strings.Contains(headerLine(m), " · connected") {
 			t.Fatalf("setup: the reconnection left the header %q", headerLine(m))
 		}
-		if m = update(t, m, held); !strings.Contains(headerLine(m), "OFFLINE") || !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+		if !m.reads.wanted[readSnapshot] {
+			t.Fatalf("setup: the recovery snapshot is not waiting behind the discarded list (reads %+v)", m.reads)
+		}
+		if m = update(t, m, held); !strings.Contains(headerLine(m), "OFFLINE") || m.reads.inFlight || m.reads.wanted[readSnapshot] || !m.reads.rowsFailed {
 			t.Fatalf("a discarded read that could not reach the host: header %q (reads %+v)", headerLine(m), m.reads)
+		}
+		if m = update(t, m, emptyPoll()); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+			t.Fatalf("the next poll asked for no recovery snapshot (reads %+v)", m.reads)
 		}
 		if m = h.serve(t, m); !strings.Contains(headerLine(m), " · connected") || m.reads.rowsFailed {
 			t.Fatalf("the recovery snapshot: header %q (reads %+v)", headerLine(m), m.reads)
@@ -309,10 +337,11 @@ func TestTheReadPendingIndicatorFitsEightyColumns(t *testing.T) {
 	t.Run("BesideALostAcknowledgement", func(t *testing.T) {
 		for _, space := range []string{"work", "a-space-whose-name-takes-most-of-the-header-line"} {
 			_, m := client(t, space)
-			// A snapshot in flight keeps the typed read wanted across the loss.
+			// A read typed after the loss waits behind the discarded
+			// snapshot still in flight.
 			m, _ = m.snapshot()
-			m, _ = typeCommand(t, m, "/connection-grants "+fullID)
 			m = lostAck(t, m, fullID)
+			m, _ = typeCommand(t, m, "/connection-grants "+fullID)
 			fits(t, m, "OFFLINE · mutation acknowledgment unknown")
 		}
 	})

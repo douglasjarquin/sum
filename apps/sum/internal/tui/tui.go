@@ -183,6 +183,9 @@ type model struct {
 	// gives the time they are sent; nil means time.Now.
 	reads connectionReads
 	clock func() time.Time
+	// written records writes of what an answer to a read that waited would
+	// otherwise undo (see keepWritten).
+	written written
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -433,8 +436,9 @@ func (m model) dropCustody(id string) model {
 // place a read's answer is applied: a background read's only to connection
 // state (see applyBackground), any other as every answer is, and an
 // invalidated one as every answer is apart from connection state (see
-// applyDiscarded). Reads never set the busy state, so their answers never
-// clear it.
+// applyDiscarded); an answer to a read that waited for the slot then keeps
+// what was written while it waited (see keepWritten). Reads never set the
+// busy state, so their answers never clear it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	kind, read := connectionRead(msg.command)
 	if !read {
@@ -444,13 +448,14 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 		return m.applyResponse(msg)
 	}
-	sent, connectionID, token, sentAt, discard := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, m.reads.discard
+	sent, connectionID, token, sentAt, discard, keep := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, m.reads.discard, m.reads.inFlightKeep
 	m, answers := m.finishRead(msg)
 	if !answers {
 		return m.sendRead()
 	}
 	replaced := m.replaces(kind, msg)
 	var cmd tea.Cmd
+	before := m
 	switch {
 	case sent == readBackground:
 		if !discard {
@@ -458,8 +463,10 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 	case discard:
 		m, cmd = m.applyDiscarded(msg)
+		m = m.keepWritten(before, keep)
 	default:
 		m, cmd = m.applyResponse(msg)
+		m = m.keepWritten(before, keep)
 	}
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
@@ -469,11 +476,11 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 }
 
 // lostHost records that the host could not be reached (see
-// invalidateReads).
+// invalidateReads and dropAsked).
 func (m model) lostHost() model {
 	m.connected = false
 	m.disconnectSeen = true
-	return m.invalidateReads()
+	return m.invalidateReads().dropAsked()
 }
 
 // answered records what an answer says about the host, whatever it
@@ -490,6 +497,7 @@ func (m model) answered(err error) model {
 	if err != nil {
 		m.notice = err.Error()
 	}
+	m.written.wrote(pieceNotice)
 	return m
 }
 
@@ -547,15 +555,19 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-projects" {
 		m.projects = msg.value.Projects
+		m.written.wrote(pieceProjects)
 	}
 	if msg.command == "list-skills" {
 		m.skills = msg.value.SkillSources
+		m.written.wrote(pieceSkills)
 	}
 	if msg.command == "list-skill-sources" || msg.command == "edit-skill" {
 		m.skills = msg.value.SkillSources
+		m.written.wrote(pieceSkills)
 	}
 	if msg.command == "list-memory-sources" {
 		m.memory = msg.value.Memories
+		m.written.wrote(pieceMemory)
 	}
 	if msg.command == "inspect-memory" || msg.command == "edit-memory" {
 		m.memoryItem = msg.value.Memory
@@ -563,6 +575,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	if msg.command == "list-results" {
 		m.results = append([]store.Result{}, msg.value.Results...)
 		m.resultsTruncated = false
+		m.written.wrote(pieceResults)
 	}
 	if msg.value.ResultInspection != nil || msg.value.ResultExport != nil {
 		m.resultInspection = msg.value.ResultInspection
@@ -570,6 +583,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-views" {
 		m.views = msg.value.Views
+		m.written.wrote(pieceViews)
 	}
 	if msg.command == "inspect-view" {
 		m.view = msg.value.View
@@ -597,12 +611,14 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-provider-questions" {
 		m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
+		m.written.wrote(pieceQuestions)
 	}
 	if msg.command == "reconcile-action" && msg.value.ActionIntent != nil {
 		m.notice = "Action " + safeText(msg.value.ActionIntent.ActionCallID) + " reconciled as " + safeText(msg.value.ActionIntent.State)
 	}
 	if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
 		m.questions = upsertProviderQuestion(m.questions, *msg.value.ProviderQuestion)
+		m.written.wrote(pieceQuestions)
 	}
 	if msg.value.Skill != nil {
 		m.skill = msg.value.Skill
@@ -616,10 +632,12 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		if msg.command == "open-view" {
 			m.results = msg.value.Results
 			m.resultsTruncated = false
+			m.written.wrote(pieceResults)
 		}
 	}
 	if msg.value.Board != nil {
 		m.board = msg.value.Board
+		m.written.wrote(pieceBoard)
 	}
 	if msg.value.Task != nil {
 		m.task = msg.value.Task
@@ -632,11 +650,13 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "routine-list" {
 		m.routines = append([]store.RoutineView{}, msg.value.RoutineViews...)
+		m.written.wrote(pieceRoutines)
 	}
 	if msg.value.RoutineView != nil {
 		view := *msg.value.RoutineView
 		m.routine = &view
 		m.routines = upsertRoutineView(m.routines, view)
+		m.written.wrote(pieceRoutines)
 	}
 	if msg.command == "routine-preview" {
 		m.routinePreview = append([]store.RoutineFirePreview{}, msg.value.RoutinePreview...)
@@ -845,9 +865,11 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	if len(m.decisions) > 0 && len(m.decisionPages()) > 1 && (key == "down" || key == "up") {
 		if key == "down" && m.decisionPage+1 < len(m.decisionPages()) {
 			m.decisionPage++
+			m.written.wrote(pieceDecisionPage)
 		}
 		if key == "up" && m.decisionPage > 0 {
 			m.decisionPage--
+			m.written.wrote(pieceDecisionPage)
 		}
 		return m, nil
 	}
