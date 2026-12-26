@@ -21,6 +21,8 @@ symptoms:
   - "A list read before a revocation reappeared when the operator asked for that connection again"
   - "Each version of a retried recovery snapshot disturbed something outside connection state: a saved view, a notice, the poll cursor, a later Results or Tasks answer, the focused task group, or a board read since"
   - "A connection read answered after a lost host left the header offline, so the next poll took a recovery snapshot the unordered client never took, which replaced a filtered view's results, moved the focused task group, and cleared a rejection notice"
+  - "A snapshot that waited for the slot, behind a background read or another read, replaced the results of a saved view opened while it waited, moved a task group focused meanwhile, and cleared a later rejection's notice"
+  - "A read asked for before a lost host was sent after it, and its answer ended the recovery without the snapshot the unordered client took"
 root_cause: concurrency
 resolution_type: code_fix
 severity: medium
@@ -50,25 +52,31 @@ The resent list could succeed before the reconnection poll and end the recovery 
 A grant change checked the grant-list target before discarding a list of its connection in flight, so asking for another connection and back let the older list apply, and a read discarded with the host left its predecessor looking current.
 Four versions of a retried recovery snapshot on polls with no update each disturbed something outside connection state, because a snapshot replaces the whole projection, so the retry was removed and recovery after a rejected snapshot is what it was before.
 The last divergence was a rule that a connection read's answer did not count as reaching the host, kept so a list answered after a loss could not end the recovery; it made the client take recovery snapshots the unordered client did not, with the same effects, so every answer but a background read's now counts as it did before.
+That left the slot itself: a read the unordered client sent at once could wait, and then take effect later than it did there.
+A snapshot that waited behind a background read, which the unordered client never sends, or behind another read, replaced what the operator did while it waited, and a read asked for before a loss and sent after it counted as reaching the host after the loss.
 
 ## Solution
 
 `apps/sum/internal/tui/reads.go` states the rules in its doc comment.
 
 - One slot: at most one connection read is in flight, and `handleResponse` applies only the answer whose token matches it.
-- Losing the host, reconnecting, or resynchronizing discards the answer in flight as a failure without resending it and drops every custody state.
+- A wait changes nothing outside connection state: a read the operator or the projection asks for is sent at once unless another such read is in flight, and a background read in flight is abandoned for it and wanted again.
+  A read that waited is applied as if it had been sent when it was asked for: every piece of what the client shows that something else wrote while it waited, the notice, the focused task group, the decision page, or a list or board another answer replaced, stays as it is (`keepWritten`); the rest of the answer applies.
+  What applying a snapshot writes is not recorded, so an older snapshot applied meanwhile does not keep the newer one's projection from applying; its notice, like every answer's, is.
+- Losing the host, reconnecting, or resynchronizing discards the answer in flight as a failure without resending it and drops every custody state; losing the host also drops, as failed, every read asked for and not yet sent, so nothing asked for before a loss is sent after it.
   A discarded answer never applies rows, custody, or grants; the rest of it, and what it says about the host, apply as any answer's do, so a discarded snapshot still applies its projection apart from the rows.
 - Connectivity follows every answer except a background read's, as it did before the reads were ordered: an answer that reaches the host shows it connected, and one that cannot shows it lost.
-  So the poll that finds the host after a loss takes the recovery snapshot only if no answer reached the host in between, and resynchronizing always takes one.
-  Ordering the reads changes which answers are applied to connection state, never when the client counts the host as reachable or when it asks for a snapshot; the slot can only send a snapshot later, once for all asked for while another read was in flight.
-  If the host rejects the recovery snapshot while it stays reachable, the client sends no other snapshot on its own, as before: the projection, the notice and `mutation acknowledgment unknown` wait for an update poll or an operator action that takes a snapshot, such as `Ctrl+R`, and only the connection list is read again.
-  If the recovery snapshot cannot reach the host, that is another loss, and the next poll that finds the host takes another snapshot.
+  So the poll that finds the host after a loss asks for the recovery snapshot only if no answer reached the host in between, and resynchronizing always asks for one, even with no update.
+  Ordering the reads changes which answers are applied to connection state, not when the client counts the host as reachable or when it asks for a snapshot; the slot can only send an asked-for read later, once for all asks made while another read was in flight.
+  If the host rejects the recovery snapshot while it stays reachable, the client asks for no other snapshot on its own, as before, and reads only the connection list again; once nothing the operator asked for is outstanding, the projection, the notice, and `mutation acknowledgment unknown` wait for an update or resynchronizing poll or an operator action that takes a snapshot, such as `Ctrl+R`.
+  Before that, the answer to a request already sent can still change them, as it could before the reads were ordered, but a read that waited behind the rejected snapshot does not replace its notice.
+  If the recovery snapshot cannot reach the host, that is another loss, and the next poll that finds the host asks for another snapshot, unless the answer to a request already sent reaches the host first.
 - Intent, not a queue: the last inspected connection and grant-list connection are read again after every applied snapshot or list, and forgotten only for rows sent after the operator asked.
 - Grants are kept for the grant-list connection and shown only on its row at the epoch shown; a grant change the client makes discards a grant list of its connection in flight, whatever the target is by then; a change on the target is merged into the list shown, if one is, and that list is read again, and a change on another connection asks only for the change's snapshot.
 - The idle list, the list read again after failed rows, and those repeated reads are background reads, which change only rows, custody, and grants, not even the connectivity shown; apart from the snapshots a poll's update, reconnection, or resynchronization asks for, they are the only reads the client sends on its own.
   The failed-rows list repeats only while the rows stay failed and no snapshot or list is wanted or in flight, and each list that applies reads the inspection and grant targets again.
 - A read that does not apply never leaves the earlier answer shown as current: failed rows, including rows a read lost with the host would have replaced, are marked as last read on Connections and above the rows the thread shows; a failed or unapplied inspection, or a failed grant list of the target, including one lost with the host, removes what it would have replaced; a grant list discarded by the client's own grant change keeps what is shown, the merged list or `Grants unknown`, until the read after the change applies or fails.
-- A typed read shows as pending until it is answered, fails, or is dropped, and nothing writes a notice for a dropped read.
+- A typed read shows as pending until it is answered, fails, or is dropped, discarded in flight or unsent with a lost host, and nothing writes a notice for a dropped read.
 
 The TUI tests check these rules together; `TestTUIReportsConnectionHealthFromCustody/ConnectionReadsApplyInHostOrder` replays the reviews' interleavings against one local host with no waits.
 
@@ -83,6 +91,7 @@ Retry a failed read on an existing clock rather than from the failure path, and 
 Keep what an answer says about the connection separate from what it says about the view: ordering reads should change which payloads apply, not when the client counts the server as reachable, because every recovery decision downstream reads that state.
 When a read fails, drop the value it would have replaced rather than flagging it as stale: a flag kept beside a value has to follow every way the value can stay, while an absence cannot be shown as current.
 Record who asked for each read and check it at the one place answers are applied, and say plainly which paths drop an operator's request.
+When a client that once sent requests at once makes one wait, apply the answer as if it had been sent when it was asked for: keep whatever something else wrote while it waited, and never send after a loss what was asked for before it.
 When a repair adds machinery to close one schedule, such as a resend or a notice, look at what it opens before adding more; removing it can be the smaller fix.
 Retry only the narrow read that owns the state that must stay fresh, never one that replaces the whole view from a path that otherwise changes nothing: each way of narrowing what the whole-view read replaced left something else for it to disturb.
 Run an invalidation before any guard about the current target: the target can move away and back while the stale read is in flight.
