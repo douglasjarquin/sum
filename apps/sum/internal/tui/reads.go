@@ -371,13 +371,13 @@ func (m model) applyBackground(msg response) model {
 // applyRetry applies the answer to a recovery snapshot a poll asked for
 // again (rule 2). Like a poll with no update, it sets and clears no notice;
 // a rejection changes only what readDone records. A snapshot newer than the
-// one shown changes only the rows and leaves the poll cursor, so the next
-// poll reads the updates it crossed and takes an ordinary snapshot, which
-// shows them and resolves a mutation whose acknowledgement was lost; an
-// answer to another read sent before the retry can then never replace them
-// without the cursor showing it. A snapshot at the sequence shown crosses
-// no update: it is applied, except for the results once a saved view has
-// been set, and resolves that mutation.
+// one shown changes only the rows and leaves the poll cursor: an answer to
+// another read the host read before the retry can still land after it, so
+// the next poll reads the updates the retry crossed and takes an ordinary
+// snapshot, which shows them and resolves a mutation whose acknowledgement
+// was lost. A snapshot at the sequence shown crosses no update: it is
+// applied, except for the results once a saved view has been set, and
+// resolves that mutation, which on a quiet host no update would.
 func (m model) applyRetry(msg response) model {
 	snapshot := msg.value.Snapshot
 	if msg.err != nil {
