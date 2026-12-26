@@ -15,28 +15,21 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
-// TestTUIConnectionReadsApplyInHostOrder reproduces each interleaving the
-// independent reviews found, against one local host. Every subtest uses
-// its own client model and its own connections, so no subtest depends on
-// another's state. A test decides when the host reads each request by when
-// it runs the request's command, and delivers the responses in the order
-// it chooses; it never waits.
-func TestTUIConnectionReadsApplyInHostOrder(t *testing.T) {
-	dir, h, done := startD2Host(t)
-	defer func() { stopD2Host(t, h, done) }()
-	f := readFixture{dir: dir, socket: filepath.Join(dir, "host.sock")}
-	// A connection change sends a store update only to spaces that exist,
-	// and the first message creates the client's space.
-	if _, err := protocol.Call(context.Background(), f.socket, protocol.Request{Command: "send", Space: "work", RequestID: "create-space", Text: "Read the connections"}); err != nil {
-		t.Fatal(err)
-	}
-
+// connectionReadsApplyInHostOrder reproduces each interleaving the
+// independent reviews found, against the local host f was made for, which
+// TestTUIReportsConnectionHealthFromCustody shares with it so the package
+// starts one host for both. Every subtest uses its own client model and its
+// own connections, so no subtest depends on another's state or on the
+// host's other connections. A test decides when the host reads each request
+// by when it runs the request's command, and delivers the responses in the
+// order it chooses; it never waits.
+func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 	// Reviews 5 and 6: an answer to a read the host served before a custody
 	// change, delivered after the answer to a read it served after the
 	// change, must not bring back the ready credential. Review 5 delivered an
 	// inspection after a fresher snapshot; review 6 let an inspection sent
 	// after a snapshot be read before it.
-	ready := f.connection(t, true)
+	ready := f.ready
 	for _, pair := range []struct {
 		name          string
 		first, second readKind
@@ -174,7 +167,8 @@ func TestTUIConnectionReadsApplyInHostOrder(t *testing.T) {
 	// flight, whose answer the client discards across a reconnection, is
 	// read again after the recovery snapshot, which clears custody states.
 	t.Run("ReadsAnInspectionAgainAfterAReconnectionDiscardsIt", func(t *testing.T) {
-		connection := f.connection(t, true)
+		connection := f.reconnecting
+		f.setCustody(t, connection, auth.StateReady)
 		m := f.client(t, connection)
 		m, snapshot := m.wantRead(readSnapshot, "")
 		m, inspection := m.wantRead(readInspection, connection.ConnectionID)
@@ -218,7 +212,32 @@ func TestTUIConnectionReadsApplyInHostOrder(t *testing.T) {
 	})
 }
 
-type readFixture struct{ dir, socket string }
+type readFixture struct {
+	dir, socket string
+	// ready and reconnecting are active connections with a stored ready
+	// health and a credential in custody; each case that uses one sets its
+	// custody state first.
+	ready, reconnecting store.Connection
+}
+
+// newReadFixture creates the client's space and the activated connections
+// the read-order cases use, on the host in dir. It runs before anything
+// else changes the host's database, since activating a connection opens
+// it. Until a case sets their custody state they read unverified, so they
+// never show a ready health beside the host's other connections.
+func newReadFixture(t *testing.T, dir string) readFixture {
+	t.Helper()
+	f := readFixture{dir: dir, socket: filepath.Join(dir, "host.sock")}
+	// A connection change sends a store update only to spaces that exist,
+	// and the first message creates the client's space.
+	if _, err := protocol.Call(context.Background(), f.socket, protocol.Request{Command: "send", Space: "work", RequestID: "create-space", Text: "Read the connections"}); err != nil {
+		t.Fatal(err)
+	}
+	f.ready, f.reconnecting = f.connection(t, true), f.connection(t, true)
+	f.setCustody(t, f.ready, auth.StateUnverified)
+	f.setCustody(t, f.reconnecting, auth.StateUnverified)
+	return f
+}
 
 // connection registers a Notion connection on its own account. With ready
 // set, its credential custody holds a ready credential and its stored

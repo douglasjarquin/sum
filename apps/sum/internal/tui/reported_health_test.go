@@ -18,10 +18,14 @@ import (
 // one host, so it starts one host rather than one for each step. Each step
 // reads the host through its own client model, so no step sees another's
 // model state; a step runs only if every earlier one passed, since each
-// relies on the custody state the earlier ones left.
+// relies on the custody state the earlier ones left. The read-order cases
+// share the host but not its connections, so they run whatever the steps
+// found.
 func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 	dir, h, done := startD2Host(t)
 	defer func() { stopD2Host(t, h, done) }()
+	reads := newReadFixture(t, dir)
+	defer t.Run("ConnectionReadsApplyInHostOrder", func(t *testing.T) { connectionReadsApplyInHostOrder(t, reads) })
 	socket := filepath.Join(dir, "host.sock")
 	connection, contradict := readyD2Connection(t, dir, socket)
 	// An inspection read while custody holds the first account epoch's
@@ -107,8 +111,9 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 			t.Fatal(err)
 		}
 		m = refreshD2Client(t, m)
+		m.selectedConnectionID = connection.ConnectionID
 		current := m.selectedConnection()
-		if current == nil || current.AccountEpoch == connection.AccountEpoch {
+		if current == nil || current.ConnectionID != connection.ConnectionID || current.AccountEpoch == connection.AccountEpoch {
 			t.Fatalf("setup: the snapshot shows %+v, want the replaced epoch", current)
 		}
 		shown := d2Client(socket, "work", filepath.Join(dir, "outbox"))
