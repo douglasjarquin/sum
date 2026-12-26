@@ -23,6 +23,7 @@ type readHost struct {
 	custody     map[string]string
 	grants      map[string][]store.ConnectionGrant
 	results     []store.Result
+	board       *store.Board
 	// fail makes the host answer every read of a command with an error.
 	fail map[string]error
 }
@@ -46,7 +47,7 @@ func (h *readHost) answer(t *testing.T, m model) response {
 	rows := append([]store.Connection{}, h.connections...)
 	switch kind {
 	case readSnapshot:
-		msg.value.Snapshot = &store.Snapshot{Sequence: h.sequence, Connections: rows, Results: append([]store.Result{}, h.results...)}
+		msg.value.Snapshot = &store.Snapshot{Sequence: h.sequence, Connections: rows, Results: append([]store.Result{}, h.results...), Board: h.board}
 	case readList:
 		msg.value.Connections = rows
 	case readInspection:
