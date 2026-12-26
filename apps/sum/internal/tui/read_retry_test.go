@@ -43,8 +43,10 @@ func updatePoll(sequence int64) pollResponse {
 }
 
 // Review 4 finding P2 1: a recovery retry keeps a saved view the operator
-// opened after the loss, with its results and selection, and still resolves
-// the lost acknowledgement. The snapshot an update asks for stays ordinary.
+// opened after the loss, with its results and selection. Newer than the
+// snapshot shown, it leaves the poll cursor and the lost acknowledgement
+// (review 5 finding P2 1), so the next poll's update takes an ordinary
+// snapshot, which replaces the results and resolves it.
 func TestARecoveryRetryKeepsASavedViewOpenedSinceTheLoss(t *testing.T) {
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	h.results = []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}
@@ -56,15 +58,14 @@ func TestARecoveryRetryKeepsASavedViewOpenedSinceTheLoss(t *testing.T) {
 	h.results = []store.Result{{ID: 2, Kind: "note", Content: "a note"}}
 	h.sequence = 2
 	m = retry(t, h, m)
-	if m.reads.recover || m.detachedMutation != "" || m.sequence != 2 {
-		t.Fatalf("the retry did not recover: recover %t detached %q sequence %d", m.reads.recover, m.detachedMutation, m.sequence)
+	if m.sequence != 1 || m.detachedMutation == "" {
+		t.Fatalf("the retry kept the view's results at a newer sequence: sequence %d detached %q", m.sequence, m.detachedMutation)
 	}
 	if len(m.results) != 1 || m.results[0].ID != 1 || m.view == nil || m.view.KindFilter != "summary" || m.selectedResultID != 1 || strings.Contains(m.View().Content, "a note") {
 		t.Fatalf("the retry replaced the saved view: results %+v view %+v selected %d\n%s", m.results, m.view, m.selectedResultID, m.View().Content)
 	}
-	h.sequence = 3
-	if m = h.serve(t, update(t, m, updatePoll(3))); len(m.results) != 1 || m.results[0].ID != 2 {
-		t.Fatalf("the snapshot after an update is not ordinary: results %+v", m.results)
+	if m = h.serve(t, update(t, m, h.poll(m))); len(m.results) != 1 || m.results[0].ID != 2 || m.sequence != 2 || m.detachedMutation != "" || !strings.Contains(m.notice, "resynchronized") {
+		t.Fatalf("the snapshot after an update is not ordinary: results %+v sequence %d detached %q notice %q", m.results, m.sequence, m.detachedMutation, m.notice)
 	}
 }
 

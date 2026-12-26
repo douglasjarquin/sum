@@ -23,8 +23,10 @@ import (
 //     custody state, and owes a snapshot (invalidateReads). Until one is
 //     applied, each answered poll asks for one unless one is pending; no
 //     other read pays that debt. A poll with nothing else to read asks
-//     again with a retry (applyRetry): it sets no notice and keeps a saved
-//     view's results.
+//     again with a retry (applyRetry): it sets no notice, and once a saved
+//     view has been set it keeps the results; one newer than the snapshot
+//     shown then applies only the rows and leaves the poll cursor, so the
+//     next poll's updates ask for an ordinary snapshot.
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set (afterRows).
@@ -364,11 +366,12 @@ func (m model) applyBackground(msg response) model {
 }
 
 // applyRetry applies the answer to a recovery snapshot a poll asked for
-// again (rule 2). Like a poll with no update, it sets and clears no notice
-// and keeps the results a saved view shows; a rejection changes only what
-// readDone records. A snapshot no older than the one shown is otherwise
-// applied as any snapshot, and resolves a mutation whose acknowledgement
-// was lost.
+// again (rule 2). Like a poll with no update, it sets and clears no notice;
+// a rejection changes only what readDone records. Once a saved view has
+// been opened or inspected, a snapshot newer than the one shown changes only
+// the rows, and one at the same sequence leaves the results. Otherwise a
+// snapshot no older than the one shown is applied as any snapshot, and
+// resolves a mutation whose acknowledgement was lost.
 func (m model) applyRetry(msg response) model {
 	snapshot := msg.value.Snapshot
 	if msg.err != nil {
@@ -379,6 +382,13 @@ func (m model) applyRetry(msg response) model {
 	}
 	if snapshot == nil || snapshot.Sequence < m.sequence {
 		return m
+	}
+	if m.view != nil && snapshot.Sequence > m.sequence {
+		// Keeping the results at a newer sequence would move the poll
+		// cursor past updates whose effect is not shown. Only the rows are
+		// applied; the next poll reads those updates and takes an ordinary
+		// snapshot.
+		return m.applyConnections(snapshot.Connections)
 	}
 	kept := *snapshot
 	if m.view != nil {
