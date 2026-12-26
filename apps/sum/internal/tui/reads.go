@@ -1,12 +1,14 @@
 package tui
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -65,14 +67,20 @@ import (
 //     see its answer. Any other answer, applied or discarded, shows the host
 //     connected, or lost if it could not reach it (answered).
 //  8. A typed read is pending (typedPending) until it is answered, fails,
-//     or is dropped: discarded in flight, whose answer still sets the
-//     notice and whose rows are marked failed, or dropped unsent with a
-//     lost host. One notice names every typed read a loss drops, by command,
-//     unless the loss is a change's lost acknowledgement, whose error is the
-//     notice instead. A read that waited does not put back the notice from
-//     before it over a loss (keepWritten), and a successful answer to a
-//     request sent before the loss does not clear it (answered); an answer
-//     to a request sent after it replaces it as any notice is replaced.
+//     is superseded, or is dropped. The operator supersedes it by asking
+//     for a read of the same kind of another target, such as Enter on
+//     another connection after /connection-grants: that read is not typed,
+//     and the first is never named. A typed read is dropped when it is
+//     discarded in flight, whose answer still sets the notice and whose
+//     rows are marked failed, or when a lost host drops it unsent
+//     (dropAsked). The typed reads dropped unsent are named, by command,
+//     in a footer row of their own (droppedRow), so the notice still shows
+//     what it would without them: a change's error, a loss, or a later
+//     answer's outcome. The row stays until the host answers, with success
+//     or failure, a request the operator sent after the latest loss that
+//     dropped one of them: a change, an action, a surface read, or a typed
+//     connection read. Snapshots and connection reads the client sends on
+//     its own or orders behind another read never remove it (answered).
 //  9. A background read wanted for idleRefreshInterval is overdue: it is
 //     sent before any read the operator or the projection asked for that is
 //     not yet sent, and is not abandoned once sent. An idle list is overdue
@@ -84,10 +92,19 @@ import (
 //     asked-for read waits for the read in flight, at most one waiting read
 //     of each other kind, and at most one overdue read of each background
 //     kind. A read that waited is applied as if it had been sent when it was
-//     asked: a piece last written whole while it waited is kept, an item
-//     upserted into a list is applied again on top of the answer's list,
-//     and the update position advances only as far as everything kept is
-//     known to include (keepWritten).
+//     asked (kept). Of the pieces its answer replaces (answerPieces), one
+//     last written whole while it waited is not replaced, unless that write
+//     was a snapshot's, which the host read before this answer; an item
+//     upserted into a list while it waited is applied again on top of the
+//     answer's list only if the answer's projection is older than the
+//     item's read. A snapshot's pieces supersede the items written before
+//     them that are not known to be as new (landed), and a
+//     resynchronization forgets every item (forget). What is not replaced is
+//     never installed, so selections are reconciled once, against what is
+//     shown. The update position advances no further than the lowest
+//     sequence the pieces not replaced are known to include, and never
+//     moves back; the notice from before is put back unless the answer lost
+//     the host, or was a rejection with no notice before it (keepWritten).
 type readKind int
 
 const (
@@ -173,10 +190,12 @@ type connectionReads struct {
 	// is sent, and owedAt is written.count at that ask (rule 2).
 	owed   bool
 	owedAt uint64
-	// losses counts lost hosts, and dropNotice is the notice the latest
-	// loss that dropped a typed read wrote (rule 8).
-	losses     uint64
-	dropNotice string
+	// losses counts lost hosts; dropped names, by command, the typed reads
+	// losses dropped unsent, and droppedAt is losses at the latest loss that
+	// dropped one (rule 8).
+	losses    uint64
+	dropped   []string
+	droppedAt uint64
 
 	// rowsFailed and grantsFailed are set when the latest read of the rows
 	// or of the grant-list target failed, until one is applied.
@@ -304,7 +323,7 @@ func (m model) sendRead() (model, tea.Cmd) {
 		token, send := m.reads.token, m.request(req, false)
 		return m.pruneWritten(), func() tea.Msg {
 			msg := send().(response)
-			msg.readToken = token
+			msg.readToken, msg.operator = token, origin == readTyped
 			return msg
 		}
 	}
@@ -381,34 +400,57 @@ func (m model) invalidateReads() model {
 // dropAsked runs when the client loses the host. Every read the operator or
 // the projection asked for that is not yet sent is dropped and recorded as
 // failed (rule 6), so nothing asked for before a loss is sent after it. The
-// notice names every typed read dropped (rule 8). A recovery snapshot
-// dropped here stays owed (rule 2).
+// typed reads dropped are added to those named (rule 8). A recovery
+// snapshot dropped here stays owed (rule 2).
 func (m model) dropAsked() model {
-	var typed []string
 	for kind := range readKinds {
 		if m.reads.asked(kind) {
-			if m.reads.origin[kind] == readTyped {
-				typed = append(typed, typedCommands[kind])
+			if command := typedCommands[kind]; m.reads.origin[kind] == readTyped && !slices.Contains(m.reads.dropped, command) {
+				m.reads.dropped = append(slices.Clip(m.reads.dropped), command)
+				m.reads.droppedAt = m.reads.losses
 			}
 			m.reads.drop(kind)
 			m = m.readDone(kind, m.reads.target(kind), 0, time.Time{}, true, false)
 		}
 	}
-	switch len(typed) {
-	case 0:
-		return m
-	case 1:
-		m.notice = typed[0] + " dropped: the host was lost; type it again"
-	default:
-		m.notice = strings.Join(typed, " and ") + " dropped: the host was lost; type them again"
-	}
-	m.reads.dropNotice = m.notice
 	return m
 }
 
 // typedCommands is the command the operator types for a read of each kind,
 // for the kinds the operator can type.
 var typedCommands = [readKinds]string{readList: "/connections", readGrants: "/connection-grants"}
+
+// droppedRow is the footer row that names the typed reads losses dropped
+// (rule 8), shortened to width: first without the advice, then naming only
+// the first read and counting the rest, then only counting them.
+func (r connectionReads) droppedRow(width int) string {
+	names := r.dropped
+	if len(names) == 0 {
+		return ""
+	}
+	again := "type it again"
+	if len(names) > 1 {
+		again = "type them again"
+	}
+	rows := []string{
+		strings.Join(names, " and ") + " dropped: the host was lost; " + again,
+		strings.Join(names, " and ") + " dropped: the host was lost",
+	}
+	if len(names) > 1 {
+		rows = append(rows, fmt.Sprintf("%s and %d more dropped: the host was lost", names[0], len(names)-1))
+	}
+	count := "a typed read"
+	if len(names) > 1 {
+		count = fmt.Sprintf("%d typed reads", len(names))
+	}
+	rows = append(rows, count+" dropped")
+	for _, row := range rows {
+		if lipgloss.Width(row) <= width {
+			return row
+		}
+	}
+	return rows[len(rows)-1]
+}
 
 // pending reports whether a read of one of kinds is wanted, or in flight
 // with an answer that will be applied.
@@ -614,12 +656,11 @@ func (m model) shownGrants(connection store.Connection) []store.ConnectionGrant 
 
 // piece is a part of what the client shows, outside connection state, that
 // an answer to a read writes and that something else writes too: the
-// operator, or another answer. Applying a snapshot writes every piece but
-// the notice, the focused task group only as reconcileSelections derives
-// it; every answer writes the notice (answered); the operator moves the
-// group and turns the decision page; and each other answer that replaces a
-// list or board a snapshot carries, or upserts one routine or provider
-// question into one, writes its piece (applyResponse).
+// operator, or another answer. answerPieces says which an answer to a read
+// writes; the operator moves the focused task group and turns the decision
+// page; and each other answer that replaces a list or board a snapshot
+// carries, or upserts one routine or provider question into one, writes its
+// piece (applyResponse).
 type piece int
 
 const (
@@ -642,16 +683,50 @@ type pieces uint
 
 func (set pieces) has(p piece) bool { return set&(1<<p) != 0 }
 
-// pieceWrite is one write of a piece made anywhere but in applySnapshot
-// and reconcileSelections. A whole write replaces the piece: the operator's
+// answerPieces is the pieces applying msg, the answer to a connection read,
+// replaces, when the update position shown is shown:
+//
+//	answer                                pieces it replaces
+//	any, failed or rejected               notice (answered)
+//	any that succeeds                     notice, task group (reconcileSelections)
+//	a snapshot no older than the one      notice, task group, decision page, memory,
+//	shown, applied or discarded           provider questions, routines, and each of
+//	                                      results, skills, projects, views and board
+//	                                      it carries (applySnapshot)
+//
+// So a connection list, an inspection or a grant list replaces only the
+// notice and the task group, whatever it says.
+func answerPieces(msg response, shown int64) pieces {
+	set := pieces(1 << pieceNotice)
+	if msg.err != nil {
+		return set
+	}
+	set |= 1 << pieceTaskGroup
+	snapshot := msg.value.Snapshot
+	if msg.command != readCommands[readSnapshot] || snapshot == nil || snapshot.Sequence < shown {
+		return set
+	}
+	set |= 1<<pieceDecisionPage | 1<<pieceMemory | 1<<pieceQuestions | 1<<pieceRoutines
+	for p, carried := range map[piece]bool{pieceResults: snapshot.Results != nil, pieceSkills: snapshot.SkillSources != nil, pieceProjects: snapshot.Projects != nil, pieceViews: snapshot.Views != nil, pieceBoard: snapshot.Board != nil} {
+		if carried {
+			set |= 1 << p
+		}
+	}
+	return set
+}
+
+// pieceWrite is one write of a piece made anywhere but in
+// reconcileSelections. A whole write replaces the piece: the operator's
 // group or page, the notice, or a list or board an answer read from the
 // store. An item write upserts one routine or provider question into its
 // list. known is the store sequence a write from the store is known to
-// include.
+// include. slot marks a snapshot's: the host read it before any read that
+// waited for the slot behind it.
 type pieceWrite struct {
 	at       uint64
 	piece    piece
 	known    int64
+	slot     bool
 	routine  *store.RoutineView
 	question *store.ProviderQuestion
 }
@@ -666,9 +741,29 @@ type written struct {
 }
 
 func (w *written) record(write pieceWrite) {
+	if write.piece >= pieceResults && write.whole() {
+		w.landed(write.piece, write.known)
+	}
 	w.count++
 	write.at = w.count
 	w.log = append(slices.Clip(w.log), write)
+}
+
+// landed records that a whole projection of p known to include position is
+// shown: it supersedes every item write of p recorded before it that is not
+// known to have been read at or after position, which is never applied
+// again (see kept).
+func (w *written) landed(p piece, position int64) {
+	w.log = slices.DeleteFunc(slices.Clone(w.log), func(write pieceWrite) bool {
+		return write.piece == p && !write.whole() && write.known < position
+	})
+}
+
+// forget runs when the host tells the client to resynchronize: an item read
+// from the store before is not comparable with any position after, so it is
+// never applied again.
+func (w *written) forget() {
+	w.log = slices.DeleteFunc(slices.Clone(w.log), func(write pieceWrite) bool { return !write.whole() })
 }
 
 // wrote records a whole write of p.
@@ -709,107 +804,87 @@ func (m model) pruneWritten() model {
 	return m
 }
 
-// keepWritten runs after the answer to a read that waited for the slot was
-// applied (rule 9). Main sent that read when it was asked for, so what was
-// written between that ask and its sending came after its answer there.
+// keep is what applying the answer to a read that waited for the slot
+// leaves as something else wrote it (see kept): pieces are not replaced,
+// and items are applied again on top of the answer's lists; known is the
+// lowest store sequence the pieces kept are known to include.
+type keep struct {
+	pieces pieces
+	items  []pieceWrite
+	known  int64
+}
+
+// kept is what applying msg, the answer to a read that waited for the slot
+// and was asked for at written count asked and sent at sent, keeps (rule 9).
+// Main sent that read when it was asked for, so what was written between
+// that ask and its sending came after its answer there. Of the pieces the
+// answer replaces (answerPieces), and only those:
 //
-// A piece last written whole in that time is put back as it was before the
-// answer (before). A piece written only by item writes keeps the answer's
-// list with each item upserted again on top, so the rest of the list is the
-// answer's.
-//
-// What is kept can lack store changes a snapshot read later includes, so
-// the update position advances only to the lowest sequence the writes kept
-// are known to include: the next poll then reports the rest, and the
-// snapshot it asks for shows them and settles an unknown acknowledgement,
-// which this one leaves as it was.
-//
-// The notice is put back too, unless the answer could not reach the host,
-// whose loss or dropped reads are the latest news, or it is a rejection and
-// the notice before it was empty, so a rejected read that waited still
-// shows.
-func (m model) keepWritten(before model, asked, sent uint64, lost, rejected bool) model {
+//   - a piece written whole in that time keeps what is shown, the last
+//     whole write with any item written after it, known to include the
+//     lowest sequence of those, unless that write is a snapshot's: the
+//     host read it before the answer, which replaces it;
+//   - an item written into a piece no whole write replaced is applied again
+//     on top of the answer's list only if the answer's projection is older
+//     than the item's read, known to be read before position item.known:
+//     otherwise the answer, read after the item was, already includes it.
+func (m model) kept(msg response, asked, sent uint64) keep {
+	replaced := answerPieces(msg, m.sequence)
+	k := keep{known: math.MaxInt64}
 	writes := m.written.between(asked, sent)
-	if len(writes) == 0 {
-		return m
-	}
-	var set pieces
-	cursor := int64(math.MaxInt64)
 	for p := range pieceKinds {
-		var own []pieceWrite
-		for _, write := range writes {
-			if write.piece == p {
-				own = append(own, write)
+		last := -1
+		for i, write := range writes {
+			if write.piece == p && write.whole() {
+				last = i
 			}
 		}
-		if len(own) == 0 {
+		if last < 0 || writes[last].slot || !replaced.has(p) {
 			continue
 		}
-		set |= 1 << p
-		last := len(own) - 1
-		for last >= 0 && !own[last].whole() {
-			last--
-		}
-		if last >= 0 {
-			m = m.putBack(before, p)
-			own = own[last:]
-		} else {
-			for _, write := range own {
-				m = m.upsert(write)
-			}
-		}
-		if p >= pieceResults {
-			for _, write := range own {
-				cursor = min(cursor, write.known)
+		k.pieces |= 1 << p
+		for _, write := range writes[last:] {
+			if write.piece == p && p >= pieceResults {
+				k.known = min(k.known, write.known)
 			}
 		}
 	}
-	if cursor = max(before.sequence, cursor); m.sequence > cursor {
+	for _, write := range writes {
+		if replaced.has(write.piece) && !write.whole() && !k.pieces.has(write.piece) && write.known > msg.value.Snapshot.Sequence {
+			k.items = append(k.items, write)
+		}
+	}
+	return k
+}
+
+// keepWritten runs after the answer to a read that waited for the slot was
+// applied keeping k (see kept), with before the model before it. The
+// projection kept was never replaced, so applySnapshot and
+// reconcileSelections derived every selection from it once; this puts back
+// the operator's focused task group, which reconcileSelections writes, and
+// the notice.
+//
+// What is kept can lack store changes a snapshot read later includes, so
+// the answer advances the update position no further than the lowest
+// sequence the pieces kept are known to include, and never moves it back:
+// the next poll then reports the rest, and the snapshot it asks for shows
+// them and settles an unknown acknowledgement, which this one leaves as it
+// was. An item applied again was read after the answer's projection, so it
+// holds nothing back, and the position stays at that projection's, below
+// what the item's read knew.
+//
+// The notice is put back too, unless the answer could not reach the host,
+// whose loss is the latest news, or it is a rejection and the notice before
+// it was empty, so a rejected read that waited still shows.
+func (m model) keepWritten(before model, k keep, lost, rejected bool) model {
+	if cursor := max(before.sequence, k.known); m.sequence > cursor {
 		m.sequence, m.detachedMutation, m.notice = cursor, before.detachedMutation, before.notice
 	}
-	m = m.reconcileSelections()
-	if set.has(pieceTaskGroup) {
+	if k.pieces.has(pieceTaskGroup) {
 		m.taskGroup = before.taskGroup
 	}
-	if set.has(pieceNotice) && !lost && (before.notice != "" || !rejected) {
+	if k.pieces.has(pieceNotice) && !lost && (before.notice != "" || !rejected) {
 		m.notice = before.notice
-	}
-	return m
-}
-
-// putBack puts piece p back as it is in before; keepWritten puts the
-// focused task group and the notice back itself.
-func (m model) putBack(before model, p piece) model {
-	switch p {
-	case pieceDecisionPage:
-		m.decisionPage = before.decisionPage
-	case pieceResults:
-		m.results, m.resultsTruncated = before.results, before.resultsTruncated
-	case pieceMemory:
-		m.memory = before.memory
-	case pieceSkills:
-		m.skills = before.skills
-	case pieceProjects:
-		m.projects = before.projects
-	case pieceViews:
-		m.views = before.views
-	case pieceQuestions:
-		m.questions = before.questions
-	case pieceRoutines:
-		m.routines = before.routines
-	case pieceBoard:
-		m.board = before.board
-	}
-	return m
-}
-
-// upsert applies an item write again.
-func (m model) upsert(write pieceWrite) model {
-	if write.routine != nil {
-		m.routines = upsertRoutineView(m.routines, *write.routine)
-	}
-	if write.question != nil {
-		m.questions = upsertProviderQuestion(m.questions, *write.question)
 	}
 	return m
 }

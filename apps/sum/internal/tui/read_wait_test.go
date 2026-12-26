@@ -377,7 +377,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		SkillSources:      []store.SkillSource{{Name: "later", Root: "/later"}},
 		Views:             []store.View{{Name: "notes", KindFilter: "note"}},
 	}
-	after := before.applySnapshot(snapshot, true)
+	after := before.applySnapshot(snapshot, true, keep{}).reconcileSelections()
 
 	field := func(m model, name string) string {
 		var b strings.Builder
@@ -392,6 +392,10 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		}
 	}
 	for _, name := range changed {
+		// written is the record of writes keepWritten reads.
+		if name == "written" {
+			continue
+		}
 		if !slices.Contains(advance, name) && !slices.Contains(derived, name) && !slices.Contains(kept, name) {
 			t.Errorf("a snapshot writes %s, which is not classified", name)
 		}
@@ -402,14 +406,25 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		}
 	}
 
+	// answerPieces, which decides what a waited snapshot keeps, names every
+	// piece the snapshot writes.
+	answer := response{command: "snapshot", value: protocol.Response{Snapshot: &snapshot}}
+	for _, name := range kept {
+		if !answerPieces(answer, before.sequence).has(keptPiece[name]) {
+			t.Errorf("answerPieces leaves out %s, which a snapshot writes", name)
+		}
+	}
+
 	// Each piece was written whole from an answer that includes the
 	// snapshot's sequence, so the update position advances; the cursor test
 	// checks the other case.
-	asked := after.written.count
+	waited := before
+	asked := waited.written.count
 	for p := range pieceKinds {
-		after.written.read(p, snapshot.Sequence)
+		waited.written.read(p, snapshot.Sequence)
 	}
-	restored := after.keepWritten(before, asked, after.written.count, false, false)
+	k := waited.kept(answer, asked, waited.written.count)
+	restored := waited.applySnapshot(snapshot, true, k).reconcileSelections().keepWritten(before, k, false, false)
 	for _, name := range append(kept, "taskGroup", "notice") {
 		if field(restored, name) != field(before, name) {
 			t.Errorf("keepWritten did not put back %s: %s, was %s", name, field(restored, name), field(before, name))
@@ -428,8 +443,11 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 // and as a whole write otherwise. Each command here is answered with every
 // list a snapshot also carries, so a command that comes to replace another
 // of them unrecorded fails too.
+// keptPiece is the piece of each field a piece is.
+var keptPiece = map[string]piece{"results": pieceResults, "resultsTruncated": pieceResults, "memory": pieceMemory, "skills": pieceSkills, "projects": pieceProjects, "views": pieceViews, "questions": pieceQuestions, "routines": pieceRoutines, "board": pieceBoard, "decisionPage": pieceDecisionPage, "taskGroup": pieceTaskGroup, "notice": pieceNotice}
+
 func TestEveryAnswerThatChangesAKeptFieldRecordsIt(t *testing.T) {
-	piece := map[string]piece{"results": pieceResults, "resultsTruncated": pieceResults, "memory": pieceMemory, "skills": pieceSkills, "projects": pieceProjects, "views": pieceViews, "questions": pieceQuestions, "routines": pieceRoutines, "board": pieceBoard, "decisionPage": pieceDecisionPage}
+	piece := keptPiece
 	items := map[string]bool{"settle-provider-question": true, "routine-inspect": true}
 	writes := map[string]string{"list-projects": "projects", "list-skills": "skills", "list-skill-sources": "skills", "edit-skill": "skills", "list-memory-sources": "memory", "list-results": "results", "list-views": "views", "list-provider-questions": "questions", "settle-provider-question": "questions", "open-view": "results", "routine-list": "routines", "routine-inspect": "routines", "board": "board"}
 	commands := []string{"inspect-task", "inspect-view", "evaluate-view", "query-view", "inspect-result", "list-connections", "inspect-connection", "list-connection-grants", "pause-connection"}

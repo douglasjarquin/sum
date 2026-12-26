@@ -37,12 +37,13 @@ func (m model) View() tea.View {
 		headerCount = 2
 	}
 	composerCount := composerHeight(height)
-	footerCount := 2
+	footerLines := m.renderFooter(width)
+	footerCount := len(footerLines)
 	bodyCount := max(0, height-headerCount-composerCount-footerCount)
 	header := fitLineCount(m.renderHeader(width, height), headerCount, width)
 	body := fitLineCount(m.visibleBody(width, bodyCount), bodyCount, width)
 	composer := fitLineCount(strings.Split(strings.TrimSuffix(m.input.View(), "\n"), "\n"), composerCount, width)
-	footer := fitLineCount(m.renderFooter(width), footerCount, width)
+	footer := fitLineCount(footerLines, footerCount, width)
 	lines := make([]string, 0, height)
 	lines = append(lines, header...)
 	lines = append(lines, body...)
@@ -68,7 +69,11 @@ func (m model) bodyHeight() int {
 	} else if height < 14 {
 		headerCount = 2
 	}
-	return max(0, height-headerCount-composerHeight(height)-2)
+	width := m.width
+	if width <= 0 {
+		width = 80
+	}
+	return max(0, height-headerCount-composerHeight(height)-len(m.renderFooter(width)))
 }
 
 func fitLineCount(lines []string, count, width int) []string {
@@ -281,6 +286,12 @@ func (m model) renderFooter(width int) []string {
 	shortcut := m.ctrlRShortcut()
 	if shortcut != "" && width >= 50 {
 		keys = send + " · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · Esc detach"
+	}
+	// The typed reads a loss dropped are named on a row of their own, so
+	// the notice row keeps whatever an answer, a change's failure, or a
+	// recovery warning wrote (rule 8).
+	if dropped := m.reads.droppedRow(max(1, width-1)); dropped != "" {
+		return []string{notice, dropped, keys}
 	}
 	return []string{notice, keys}
 }

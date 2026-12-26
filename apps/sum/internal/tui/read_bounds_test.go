@@ -104,9 +104,9 @@ func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 			waited: "rt_a=active rt_b=active rt_c=active", waitedAt: 2, final: "rt_a=active rt_b=active rt_c=active",
 		},
 		{
-			// The inspection was read before the change, so its routine is
-			// older than the snapshot's: the cursor stays, and the next
-			// poll's snapshot shows the change.
+			// The inspection was read before the change, and the snapshot
+			// after it, so the snapshot's routine is the newer: it is not
+			// applied again, and the change shows at once.
 			name: "RoutineInspectedBeforeThePoll",
 			host: func(h *readHost) { h.routines = []store.RoutineView{routineView("rt_a", "active")} },
 			commit: func(h *readHost) {
@@ -116,7 +116,7 @@ func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 				return []response{inspect(routineView("rt_a", "active"), known)}
 			},
 			shown:  routines,
-			waited: "rt_a=active rt_b=active", waitedAt: 1, final: "rt_a=paused rt_b=active", snapshots: 1,
+			waited: "rt_a=paused rt_b=active", waitedAt: 2, final: "rt_a=paused rt_b=active",
 		},
 		{
 			// A whole list read before the change and an item read after
@@ -244,7 +244,7 @@ func TestARecoverySnapshotAskedForAgainKeepsWhatWasWrittenSinceTheFirstAsk(t *te
 				m = openSummaries(t, m)
 			case "Focus":
 				m, _ = m.gotoSurface("Tasks")
-				m = update(t, m, response{command: "board", value: protocol.Response{Board: h.board}})
+				m = update(t, m, response{command: "board", known: m.known, value: protocol.Response{Board: h.board}})
 				if m = update(t, m, letter("l")); m.taskGroup != store.GroupBacklog {
 					t.Fatalf("setup: l focused %q", m.taskGroup)
 				}
@@ -456,27 +456,25 @@ func TestAnOverdueReadNeverTakesTheTurnOfAnAskedRead(t *testing.T) {
 }
 
 // Review 11 finding P2 4, both of the reviewer's schedules and two
-// neighbors: a typed read dropped unsent at a loss is named in the notice,
-// one notice for every typed read dropped, short enough for 80 columns
-// whatever the connection's ID. The loss is the latest news: a snapshot
-// that waited and could not reach the host, or a discarded one, does not
-// put back the notice from before it, and a successful answer to a request
-// sent before the loss, the discarded snapshot's or a board's, does not
-// clear it, nor does the reconnection's snapshot that waited behind the
-// discarded one. An answer to a request sent after the loss, here the list
-// typed again, replaces it as any notice is replaced. A typed grant list whose
-// connection a later list lacks is still sent, and its answer, here a
-// refusal, applies as any answer does.
+// neighbors: a typed read dropped unsent at a loss is named on the dropped
+// row, one row for every typed read dropped, short enough for 80 columns
+// whatever the connection's ID, beside whatever notice the answers wrote. No
+// answer to a request sent before the loss, the discarded snapshot's or a
+// board's, removes it, nor does the reconnection's snapshot that waited
+// behind the discarded one, which the client asked for itself. The answer
+// to a request the operator sent after the loss, here the list typed again,
+// removes it. A typed grant list whose connection a later list lacks is
+// still sent, and its answer, here a refusal, applies as any answer does.
 func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 	one := "/connection-grants dropped: the host was lost; type it again"
 	both := "/connections and /connection-grants dropped: the host was lost; type them again"
 	transport := errors.New("connection refused")
-	for _, schedule := range []struct{ name, want string }{
-		{"WaitedSnapshotLost", one},
-		{"BothQueuedBehindASnapshot", both},
-		{"DiscardedSnapshotLost", one},
-		{"DiscardedSnapshotAnsweredAfterTheLoss", both},
-		{"BoardSentBeforeTheLossAnsweredAfterIt", both},
+	for _, schedule := range []struct{ name, want, notice string }{
+		{"WaitedSnapshotLost", one, "connection refused"},
+		{"BothQueuedBehindASnapshot", both, "Disconnected; waiting to reconnect"},
+		{"DiscardedSnapshotLost", one, "connection refused"},
+		{"DiscardedSnapshotAnsweredAfterTheLoss", both, "Disconnected; waiting to reconnect"},
+		{"BoardSentBeforeTheLossAnsweredAfterIt", both, ""},
 	} {
 		t.Run(schedule.name, func(t *testing.T) {
 			h := newReadHost(row("cn_a", "ae_1", "active", "ready"), row(fullID, "ae_1", "active", "ready"))
@@ -520,8 +518,8 @@ func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 				m = update(t, m, refused)
 				m = update(t, m, board)
 			}
-			if m.notice != schedule.want || m.fitNoticeRow() != schedule.want || !strings.Contains(m.View().Content, schedule.want) {
-				t.Fatalf("after the loss: notice %q, row %q\n%s", m.notice, m.fitNoticeRow(), m.View().Content)
+			if m.notice != schedule.notice || m.reads.droppedRow(79) != schedule.want || !strings.Contains(m.View().Content, schedule.want) {
+				t.Fatalf("after the loss: notice %q, dropped row %q\n%s", m.notice, m.reads.droppedRow(79), m.View().Content)
 			}
 			if m.reads.typedPending() || strings.Contains(headerLine(m), "read pending") {
 				t.Fatalf("a dropped read is still pending (reads %+v)", m.reads)
@@ -530,12 +528,12 @@ func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 				if m = update(t, m, emptyPoll()); !m.reads.wanted[readSnapshot] {
 					t.Fatalf("setup: the reconnection took no recovery snapshot (reads %+v)", m.reads)
 				}
-				if m = h.serve(t, m); m.notice != schedule.want {
-					t.Fatalf("an answer from before the loss, or one that waited behind it, replaced the notice: %q", m.notice)
+				if m = h.serve(t, m); m.reads.droppedRow(79) != schedule.want {
+					t.Fatalf("an answer from before the loss, or the snapshot that waited behind it, removed the dropped row: %q", m.reads.droppedRow(79))
 				}
 				m, _ = typeCommand(t, m, "/connections")
-				if m = h.serve(t, m); m.notice != "" {
-					t.Fatalf("the answer to the list typed again did not replace the notice: %q", m.notice)
+				if m = h.serve(t, m); m.reads.droppedRow(79) != "" || strings.Contains(m.View().Content, "dropped") {
+					t.Fatalf("the answer to the list typed again did not remove the dropped row: %q", m.reads.droppedRow(79))
 				}
 			}
 		})
@@ -552,8 +550,8 @@ func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 		m, _ = typeCommand(t, m, "/connections")
 		m, _ = typeCommand(t, m, "/connection-grants "+fullID)
 		m = update(t, m, refused)
-		if m = update(t, m, late); m.notice != both || m.fitNoticeRow() != both {
-			t.Fatalf("the late answer replaced the notice: %q, row %q", m.notice, m.fitNoticeRow())
+		if m = update(t, m, late); m.reads.droppedRow(79) != both {
+			t.Fatalf("the late answer removed the dropped row: %q", m.reads.droppedRow(79))
 		}
 	})
 

@@ -28,6 +28,13 @@ type readHost struct {
 	board       *store.Board
 	routines    []store.RoutineView
 	questions   []store.ProviderQuestion
+	// truncated says the snapshot's results are the newest only; memory,
+	// skills, projects and views are carried by the snapshot when set.
+	truncated bool
+	memory    []store.Memory
+	skills    []store.SkillSource
+	projects  []store.Project
+	views     []store.View
 	// fail makes the host answer every read of a command with an error.
 	fail map[string]error
 }
@@ -43,7 +50,7 @@ func (h *readHost) answer(t *testing.T, m model) response {
 		t.Fatal("no read is in flight")
 	}
 	kind, id := m.reads.inFlightKind, m.reads.inFlightConnection
-	msg := response{command: readCommands[kind], connectionID: id, readToken: m.reads.token, losses: m.reads.losses}
+	msg := response{command: readCommands[kind], connectionID: id, readToken: m.reads.token, losses: m.reads.losses, operator: m.reads.inFlightOrigin == readTyped}
 	if err := h.fail[msg.command]; err != nil {
 		msg.err = err
 		return msg
@@ -51,7 +58,7 @@ func (h *readHost) answer(t *testing.T, m model) response {
 	rows := append([]store.Connection{}, h.connections...)
 	switch kind {
 	case readSnapshot:
-		msg.value.Snapshot = &store.Snapshot{Sequence: h.sequence, Connections: rows, Results: append([]store.Result{}, h.results...), Board: h.board, Routines: append([]store.RoutineView{}, h.routines...), ProviderQuestions: append([]store.ProviderQuestion{}, h.questions...)}
+		msg.value.Snapshot = &store.Snapshot{Sequence: h.sequence, Connections: rows, Results: append([]store.Result{}, h.results...), ResultsTruncated: h.truncated, Board: h.board, Routines: append([]store.RoutineView{}, h.routines...), ProviderQuestions: append([]store.ProviderQuestion{}, h.questions...), Memory: slices.Clone(h.memory), SkillSources: slices.Clone(h.skills), Projects: slices.Clone(h.projects), Views: slices.Clone(h.views)}
 	case readList:
 		msg.value.Connections = rows
 	case readInspection:

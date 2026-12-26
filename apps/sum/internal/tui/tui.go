@@ -45,6 +45,12 @@ type response struct {
 	known int64
 	// losses is the model's count of lost hosts when the request was sent.
 	losses uint64
+	// operator is set for a request the operator made: any request but a
+	// connection-state read, and a read the operator typed (rule 8).
+	operator bool
+	// keep is what applying this answer to a read that waited for the slot
+	// leaves as it is (see kept).
+	keep keep
 }
 
 // initialSnapshot asks Update for the first snapshot. Init cannot record a
@@ -291,11 +297,12 @@ func mutationCommand(command string) bool {
 }
 
 func (m model) request(req protocol.Request, send bool) tea.Cmd {
+	_, read := connectionRead(req.Command)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", known: m.known, losses: m.reads.losses}
+		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", known: m.known, losses: m.reads.losses, operator: !read}
 	}
 }
 func nextPoll() tea.Cmd { return tea.Tick(time.Second, func(time.Time) tea.Msg { return pollTick{} }) }
@@ -351,8 +358,22 @@ func rejectionOf(err error) *protocol.Rejection {
 	return nil
 }
 
-func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool) model {
-	if len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision {
+// applySnapshot installs snapshot, apart from the pieces k keeps, and
+// applies k's items again on top of its lists (see kept); each piece it
+// installs is a whole write, which supersedes the item writes before it
+// (see landed). The caller
+// reconciles the selections once, against the projection this leaves.
+func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, k keep) model {
+	install := func(p piece) bool {
+		if k.pieces.has(p) {
+			return false
+		}
+		if p >= pieceResults {
+			m.written.record(pieceWrite{piece: p, known: snapshot.Sequence, slot: true})
+		}
+		return true
+	}
+	if install(pieceDecisionPage) && (len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision) {
 		m.decisionPage = 0
 	}
 	m.sequence = snapshot.Sequence
@@ -363,28 +384,42 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool) mod
 	m.messages = snapshot.Messages
 	m.attempts = snapshot.Attempts
 	m.decisions = snapshot.Decisions
-	m.memory = snapshot.Memory
+	if install(pieceMemory) {
+		m.memory = snapshot.Memory
+	}
 	m = m.applyConnections(snapshot.Connections)
-	m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
-	m.routines = append([]store.RoutineView{}, snapshot.Routines...)
-	if snapshot.Board != nil {
+	if install(pieceQuestions) {
+		m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
+	}
+	if install(pieceRoutines) {
+		m.routines = append([]store.RoutineView{}, snapshot.Routines...)
+	}
+	if snapshot.Board != nil && install(pieceBoard) {
 		board := *snapshot.Board
 		m.board = &board
 	}
-	if snapshot.Results != nil {
+	if snapshot.Results != nil && install(pieceResults) {
 		m.results = append([]store.Result{}, snapshot.Results...)
 		m.resultsTruncated = snapshot.ResultsTruncated
 	}
-	if snapshot.Projects != nil {
+	if snapshot.Projects != nil && install(pieceProjects) {
 		m.projects = append([]store.Project{}, snapshot.Projects...)
 	}
-	if snapshot.SkillSources != nil {
+	if snapshot.SkillSources != nil && install(pieceSkills) {
 		m.skills = append([]store.SkillSource{}, snapshot.SkillSources...)
 	}
-	if snapshot.Views != nil {
+	if snapshot.Views != nil && install(pieceViews) {
 		m.views = append([]store.View{}, snapshot.Views...)
 	}
-	return m.reconcileSelections()
+	for _, item := range k.items {
+		if item.routine != nil {
+			m.routines = upsertRoutineView(m.routines, *item.routine)
+		}
+		if item.question != nil {
+			m.questions = upsertProviderQuestion(m.questions, *item.question)
+		}
+	}
+	return m
 }
 
 // applyConnections replaces the shown connections with a connection list or
@@ -468,6 +503,9 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	before := m
 	rejected := rejectionOf(msg.err) != nil
 	lost := msg.err != nil && !rejected
+	if sent != readBackground {
+		msg.keep = m.kept(msg, asked, sentCount)
+	}
 	switch {
 	case sent == readBackground:
 		if !discard {
@@ -475,10 +513,10 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 	case discard:
 		m, cmd = m.applyDiscarded(msg)
-		m = m.keepWritten(before, asked, sentCount, lost, rejected)
+		m = m.keepWritten(before, msg.keep, lost, rejected)
 	default:
 		m, cmd = m.applyResponse(msg)
-		m = m.keepWritten(before, asked, sentCount, lost, rejected)
+		m = m.keepWritten(before, msg.keep, lost, rejected)
 	}
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
@@ -499,17 +537,18 @@ func (m model) lostHost() model {
 // answered records what msg, an answer, says about the host, whatever it
 // answers: one that could not reach the host loses it, and any other, a
 // rejection included, shows it connected. The notice shows the answer's
-// error, or is cleared, unless it names the typed reads a loss dropped and
-// msg is a successful answer to a request sent before that loss, which the
-// loss is later news than (rule 8).
+// error, or is cleared. The typed reads losses dropped stay named until the
+// host answers a request the operator sent after the latest loss that
+// dropped one (rule 8).
 func (m model) answered(msg response) model {
 	err := msg.err
-	if err != nil || msg.losses == m.reads.losses || m.notice == "" || m.notice != m.reads.dropNotice {
-		m.notice = ""
-		if err != nil {
-			m.notice = err.Error()
-		}
-		m.written.wrote(pieceNotice)
+	m.notice = ""
+	if err != nil {
+		m.notice = err.Error()
+	}
+	m.written.wrote(pieceNotice)
+	if msg.operator && msg.losses >= m.reads.droppedAt {
+		m.reads.dropped = nil
 	}
 	if err != nil && rejectionOf(err) == nil {
 		m = m.lostHost()
@@ -529,8 +568,6 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		rejection := rejectionOf(msg.err)
 		if rejection == nil {
 			if msg.mutation || msg.send {
-				// The change's own failure stays the notice, over a dropped
-				// read's (see dropAsked).
 				m.detachedMutation = safeText(msg.command) + " was not acknowledged by the host"
 				m.notice = msg.err.Error()
 			}
@@ -692,7 +729,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		m.routineRun = &detail
 	}
 	if msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence {
-		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured)
+		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured, msg.keep)
 		if m.detachedMutation != "" && msg.command == "snapshot" {
 			m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
 			m.detachedMutation = ""
@@ -784,6 +821,7 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 		m = m.invalidateReads()
 		if msg.updates.Resnapshot {
 			m.sequence, m.known = 0, 0
+			m.written.forget()
 		}
 		m.reads.owed, m.reads.owedAt = true, m.written.count
 	}

@@ -286,12 +286,9 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 						want = answered.err.Error()
 					}
 					// An answer that cannot reach the host shows the loss:
-					// its error, or the typed reads it dropped.
+					// its error, beside the typed reads it dropped.
 					if answered.err != nil && rejectionOf(answered.err) == nil {
 						want = answered.err.Error()
-						if strings.Contains(m.notice, "dropped: the host was lost") {
-							want = m.notice
-						}
 					}
 					// Only an answer sets the notice it keeps; behind a
 					// background read none may have come.

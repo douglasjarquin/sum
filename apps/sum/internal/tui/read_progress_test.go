@@ -58,6 +58,9 @@ func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T
 		shown    func(m model) string
 		before   string
 		after    string
+		// read is set when what the answer wrote is not kept, because the
+		// snapshot was read after it: it then shows the change at once.
+		read bool
 	}{
 		{
 			name: "Results",
@@ -103,7 +106,7 @@ func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T
 				}
 				return strings.Join(states, " ")
 			},
-			before: "active", after: "paused",
+			before: "paused", after: "paused", read: true,
 		},
 	} {
 		t.Run(schedule.name, func(t *testing.T) {
@@ -122,14 +125,20 @@ func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T
 			schedule.commit(h)
 			m = h.serve(t, update(t, m, held))
 			settled(t, m)
-			if m.sequence != 2 || schedule.shown(m) != schedule.before || m.detachedMutation == "" {
+			sequence, detached, more := int64(2), true, 1
+			if schedule.read {
+				sequence, detached, more = 3, false, 0
+			}
+			if m.sequence != sequence || schedule.shown(m) != schedule.before || (m.detachedMutation != "") != detached {
 				t.Fatalf("after the waited snapshot: sequence %d shown %q detached %q", m.sequence, schedule.shown(m), m.detachedMutation)
 			}
 			m, snapshots := cursorPolls(t, h, m, 4)
-			if m.sequence != 3 || schedule.shown(m) != schedule.after || snapshots != 1 {
+			if m.sequence != 3 || schedule.shown(m) != schedule.after || snapshots != more {
 				t.Fatalf("after the polls: sequence %d shown %q, %d snapshots", m.sequence, schedule.shown(m), snapshots)
 			}
-			if m.detachedMutation != "" || !strings.Contains(m.notice, "authoritative host projection resynchronized") {
+			// When the snapshot was read after the routine, the routine's
+			// answer, which came later on main, cleared the notice there.
+			if m.detachedMutation != "" || (!schedule.read && !strings.Contains(m.notice, "authoritative host projection resynchronized")) {
 				t.Fatalf("the ordinary snapshot did not settle the acknowledgement: detached %q notice %q", m.detachedMutation, m.notice)
 			}
 		})
@@ -219,8 +228,8 @@ func TestARejectedRecoverySnapshotThatWaitedShowsItsRejection(t *testing.T) {
 }
 
 // Review 10 finding P3 1: a typed read dropped unsent at a loss names
-// itself in the notice, unless the loss is a change's lost
-// acknowledgement, whose failure stays the notice.
+// itself on the dropped row, beside the notice, which a change's lost
+// acknowledgement still writes.
 func TestADroppedTypedReadNamesItself(t *testing.T) {
 	for _, loss := range []string{"Poll", "LostAcknowledgement"} {
 		t.Run(loss, func(t *testing.T) {
@@ -231,12 +240,15 @@ func TestADroppedTypedReadNamesItself(t *testing.T) {
 			if m, _ = typeCommand(t, m, "/connection-grants cn_a"); !m.reads.wanted[readGrants] || !strings.Contains(headerLine(m), "read pending") {
 				t.Fatalf("setup: the grant list is not waiting (reads %+v)", m.reads)
 			}
-			want := "/connection-grants dropped: the host was lost; type it again"
+			want := "Disconnected; waiting to reconnect"
 			if loss == "Poll" {
 				m = update(t, m, refused)
 			} else {
 				m = lostAck(t, m, "cn_a")
 				want = "connection refused"
+			}
+			if dropped := "/connection-grants dropped: the host was lost; type it again"; m.reads.droppedRow(79) != dropped || !strings.Contains(m.View().Content, dropped) {
+				t.Fatalf("after the loss: dropped row %q\n%s", m.reads.droppedRow(79), m.View().Content)
 			}
 			if m.reads.wanted[readGrants] || strings.Contains(headerLine(m), "read pending") || m.notice != want {
 				t.Fatalf("after the loss: notice %q header %q (reads %+v)", m.notice, headerLine(m), m.reads)
