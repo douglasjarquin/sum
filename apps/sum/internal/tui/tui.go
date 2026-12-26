@@ -459,16 +459,19 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	return m, tea.Batch(cmd, next)
 }
 
-// lostHost records that the host could not be reached: the read in flight
-// is discarded and a refresh is owed.
+// lostHost records that the host could not be reached (see
+// invalidateReads).
 func (m model) lostHost() model {
 	m.connected = false
 	m.disconnectSeen = true
-	m.reads = m.reads.invalidate()
-	return m
+	return m.invalidateReads()
 }
 
 func (m model) applyResponse(msg response) (model, tea.Cmd) {
+	// Only a snapshot recovers from a lost host (see invalidateReads), so the
+	// other connection reads leave the connectivity shown as it is.
+	kind, read := connectionRead(msg.command)
+	reached := !read || kind == readSnapshot
 	if msg.err != nil {
 		rejection := rejectionOf(msg.err)
 		if rejection == nil {
@@ -479,9 +482,11 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 			m.notice = msg.err.Error()
 			return m, nil
 		}
-		m.connected = true
-		m.everConnected = true
-		m.disconnectSeen = false
+		if reached {
+			m.connected = true
+			m.everConnected = true
+			m.disconnectSeen = false
+		}
 		m.notice = msg.err.Error()
 		if msg.command == "confirm-connection-identity" && identitySettledElsewhere(msg.err) {
 			// The host no longer holds this identity, so it is off screen.
@@ -507,9 +512,11 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	m.connected = true
-	m.everConnected = true
-	m.disconnectSeen = false
+	if reached {
+		m.connected = true
+		m.everConnected = true
+		m.disconnectSeen = false
+	}
 	m.notice = ""
 	if m.detachedMutation != "" && msg.command == "snapshot" {
 		m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
@@ -719,16 +726,16 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	if wasDisconnected || msg.updates.Resnapshot {
 		// A read in flight was answered by the host as it was before the
 		// client lost it or it restarted.
-		m.reads = m.reads.invalidate()
+		m = m.invalidateReads()
 		if msg.updates.Resnapshot {
 			m.sequence = 0
 		}
 	}
 	var read tea.Cmd
-	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 {
+	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 || (m.reads.recover && !m.reads.pending(readSnapshot)) {
 		m, read = m.snapshot()
-	} else if (m.reads.owed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.rowsPending() {
-		// Connection-only upkeep: the list, a background read (rule 9), so
+	} else if (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList) {
+		// Connection-only upkeep: the list, a background read (rule 7), so
 		// an idle poll changes nothing else the client shows.
 		m.reads.ask(readList, readBackground)
 		m, read = m.sendRead()

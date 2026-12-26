@@ -79,8 +79,8 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 	}
 
 	// Review 6's P3: after a snapshot failed right after a reconnection,
-	// the next poll reads the connection rows again, as the list, and once
-	// they are applied the poll after it asks for nothing.
+	// the next poll asks for the snapshot again, and once one is applied
+	// the poll after it asks for nothing.
 	t.Run("RetriesAFailedReconnectionSnapshotAtTheNextPoll", func(t *testing.T) {
 		connection := f.connection(t, false)
 		m := f.client(t, connection)
@@ -96,8 +96,8 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 		locked.value, locked.err = protocol.Response{}, &protocol.Rejection{Message: "database is locked"}
 		m = deliver(t, m, locked)
 		m, read = pollReads(t, m, m.poll()())
-		if read == nil || !m.reads.inFlight || m.reads.inFlightKind != readList {
-			t.Fatalf("the poll after a failed reconnection snapshot did not read the connection rows (reads %+v)", m.reads)
+		if read == nil || !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+			t.Fatalf("the poll after a failed reconnection snapshot did not ask for it again (reads %+v)", m.reads)
 		}
 		m = settleReads(t, m, read)
 		if row := selectedRow(t, m, connection); !strings.Contains(row, "status "+connection.Status) || strings.Contains(m.View().Content, "Connections as last read") {
@@ -105,6 +105,30 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 		}
 		if _, read = pollReads(t, m, m.poll()()); read != nil {
 			t.Fatal("the poll after an applied snapshot asked for another")
+		}
+	})
+
+	// Review 3 of the ordered reads, P2 5: a custody-only change, which
+	// writes no row and sends no store update, is shown by a successful
+	// inspection of that connection, with no snapshot or list.
+	t.Run("ShowsACustodyOnlyChangeAfterAnInspection", func(t *testing.T) {
+		connection := f.ready
+		f.setCustody(t, connection, auth.StateReady)
+		m := f.client(t, connection)
+		m, inspect := m.wantRead(readInspection, connection.ConnectionID)
+		m = settleReads(t, m, inspect)
+		if row := selectedRow(t, m, connection); !strings.Contains(row, "health ready") || custodyLine(m) != "Credential custody state ready" {
+			t.Fatalf("setup: the ready connection shows %q, %q", row, custodyLine(m))
+		}
+		f.setCustody(t, connection, auth.StateUnverified)
+		lastRows := m.reads.lastRows
+		m, inspect = m.wantRead(readInspection, connection.ConnectionID)
+		m = settleReads(t, m, inspect)
+		if m.reads.lastRows != lastRows {
+			t.Fatal("setup: the inspection read the rows again")
+		}
+		if row := selectedRow(t, m, connection); !strings.Contains(row, "health unverified") || custodyLine(m) != "Credential custody state unverified" {
+			t.Fatalf("the inspection after a custody-only change shows %q, %q", row, custodyLine(m))
 		}
 	})
 

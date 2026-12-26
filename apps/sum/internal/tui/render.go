@@ -185,6 +185,11 @@ func headerFirstLine(width int, space, host, state string) string {
 	if available >= 1 {
 		return prefix + fitHeaderTail(host, available) + suffix
 	}
+	// The state says what the client is waiting for, so the space and host
+	// give way to it first.
+	if room := limit - lipgloss.Width(suffix); room >= 1 {
+		return fitHeaderText(prefix+host, room) + suffix
+	}
 	return fitHeaderText(prefix+host+suffix, limit)
 }
 
@@ -235,7 +240,7 @@ func (m model) renderHeader(width, height int) []string {
 		state += " · host request in flight"
 	}
 	if m.reads.typedPending() {
-		state += " · connection read pending"
+		state += " · read pending"
 	}
 	focus := "composer"
 	if m.bodyFocus {
@@ -511,6 +516,9 @@ func (m model) renderLegacyProjections(width int) []string {
 		for _, line := range strings.Split(strings.TrimSuffix(b.String(), "\n"), "\n") {
 			lines = appendWrapped(lines, line, width)
 		}
+	}
+	if m.reads.rowsFailed && len(m.connections) > 0 {
+		lines = append(lines, staleRows)
 	}
 	for _, connection := range m.connections {
 		lines = append(lines, fmt.Sprintf("Connection %s · %s · %s · health %s · %s", safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.HealthState), safeText(connection.AccountLabel)))
@@ -1089,10 +1097,14 @@ func (m model) renderViews(width int) []string {
 	return lines
 }
 
+// staleRows marks connection rows the latest snapshot or list failed to
+// replace.
+const staleRows = "Connections as last read · the latest read failed"
+
 func (m model) renderConnections(width int) []string {
 	lines := []string{"Connections · Enter inspect · p/u pause/resume · y/n answer focused question · t targeted reply"}
 	if m.reads.rowsFailed {
-		lines = append(lines, "Connections as last read · the latest read failed · read again at the next poll")
+		lines = append(lines, staleRows)
 	}
 	if len(m.connections) == 0 {
 		lines = append(lines, "No connections")
@@ -1112,8 +1124,6 @@ func (m model) renderConnections(width int) []string {
 		case credentialState != "":
 		case m.reads.inspecting(connection.ConnectionID):
 			credentialState = "unknown (reading)"
-		case m.reads.inspectFailed && connection.ConnectionID == m.reads.inspectTarget:
-			credentialState = "unknown (the latest inspection failed · Enter inspects again)"
 		default:
 			credentialState = "unknown (inspect connection)"
 		}

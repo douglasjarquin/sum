@@ -256,14 +256,14 @@ func TestATypedReadShowsAsPendingAndABackgroundReadDoesNot(t *testing.T) {
 	m = h.serve(t, m)
 	for _, typed := range []string{"/connections", "/connection-grants cn_a"} {
 		m, _ = typeCommand(t, m, typed)
-		if header := headerLine(m); !strings.Contains(header, "connection read pending") {
+		if header := headerLine(m); !strings.Contains(header, "read pending") {
 			t.Fatalf("%s shows no pending read: %q", typed, header)
 		}
 		next, cmd := typeCommand(t, m, "/connection-pause cn_a")
 		if cmd == nil || !next.busy {
 			t.Fatalf("a mutation waited for %s", typed)
 		}
-		if m = h.serve(t, m); strings.Contains(headerLine(m), "connection read pending") {
+		if m = h.serve(t, m); strings.Contains(headerLine(m), "read pending") {
 			t.Fatalf("%s still shows pending after its answer: %q", typed, headerLine(m))
 		}
 	}
@@ -275,8 +275,8 @@ func TestATypedReadShowsAsPendingAndABackgroundReadDoesNot(t *testing.T) {
 
 // Review finding P2 5: when the host rejects a read of what is shown, the
 // client never presents the earlier answer as current: it marks the rows as
-// last read, and shows custody and grants as unknown because the latest read
-// failed. It asks for the read again only at the next poll (rows) or the
+// last read, shows custody as unknown, and shows grants as unknown because
+// the latest read failed. It asks for the read again only at the next poll (rows) or the
 // next applied rows (custody and grants), and shows the fresh answer then.
 func TestAFailedReadIsShownStaleUntilARetryApplies(t *testing.T) {
 	locked := &protocol.Rejection{Message: "database is locked"}
@@ -319,13 +319,12 @@ func TestAFailedReadIsShownStaleUntilARetryApplies(t *testing.T) {
 		m = h.serve(t, update(t, m, tea.KeyPressMsg{Code: tea.KeyEnter}))
 		h.fail["inspect-connection"] = locked
 		m = h.serve(t, update(t, m, tea.KeyPressMsg{Code: tea.KeyEnter}))
-		if custody := custodyLine(m); custody != "Credential custody state unknown (the latest inspection failed · Enter inspects again)" {
+		if custody := custodyLine(m); custody != custodyNotRead {
 			t.Fatalf("a rejected inspection leaves the earlier custody shown as current: %q", custody)
 		}
 		m, _ = m.wantRead(readList, "")
-		m = h.serve(t, m)
-		if custody := custodyLine(m); !strings.Contains(custody, "the latest inspection failed") {
-			t.Fatalf("a rejected inspection after new rows is not shown as failed: %q", custody)
+		if m = h.serve(t, m); custodyLine(m) != custodyNotRead {
+			t.Fatalf("a rejected inspection after new rows shows %q", custodyLine(m))
 		}
 		delete(h.fail, "inspect-connection")
 		m, _ = m.wantRead(readList, "")

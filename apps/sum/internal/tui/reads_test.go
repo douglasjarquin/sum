@@ -163,7 +163,7 @@ func TestTheClientAppliesOnlyTheAnswerToTheReadInFlight(t *testing.T) {
 
 // Rule 2: an answer to a read sent before the client lost the host,
 // reconnected, or was told to resynchronize is discarded, frees the slot,
-// and leaves a refresh owed.
+// and leaves a snapshot owed.
 func TestAnAnswerToAReadSentBeforeTheHostChangedIsDiscarded(t *testing.T) {
 	disconnected := errors.New("connection refused")
 	for _, event := range []struct {
@@ -187,8 +187,8 @@ func TestAnAnswerToAReadSentBeforeTheHostChangedIsDiscarded(t *testing.T) {
 			if m.connections[0].HealthState != "unverified" {
 				t.Fatalf("after %s the earlier answer was applied: %+v", event.name, m.connections[0])
 			}
-			if !m.reads.owed {
-				t.Fatalf("after %s no refresh is owed", event.name)
+			if !m.reads.recover {
+				t.Fatalf("after %s no snapshot is owed", event.name)
 			}
 		})
 	}
@@ -312,8 +312,8 @@ func TestAFailedRowReadIsAskedForAgainAtTheNextPollOnly(t *testing.T) {
 			m, _ = m.wantRead(kind, "")
 			token := m.reads.token
 			m = answer(t, m, response{command: readCommands[kind], err: failure})
-			if m.reads.token != token || !m.reads.owed {
-				t.Fatalf("after a %s failed with %v the client sent %d reads, owed %t", readCommands[kind], failure, m.reads.token-token, m.reads.owed)
+			if m.reads.token != token || !m.reads.rowsFailed {
+				t.Fatalf("after a %s failed with %v the client sent %d reads, rows failed %t", readCommands[kind], failure, m.reads.token-token, m.reads.rowsFailed)
 			}
 			if failure.Error() == "connection refused" {
 				m = update(t, m, emptyPoll())
@@ -325,7 +325,7 @@ func TestAFailedRowReadIsAskedForAgainAtTheNextPollOnly(t *testing.T) {
 				t.Fatalf("after a %s failed with %v the next poll asked for no list (reads %+v)", readCommands[kind], failure, m.reads)
 			}
 			m = answer(t, m, response{command: "list-connections", value: protocol.Response{Connections: []store.Connection{}}})
-			if m = update(t, m, emptyPoll()); m.reads.inFlight || m.reads.owed {
+			if m = update(t, m, emptyPoll()); m.reads.inFlight || m.reads.rowsFailed {
 				t.Fatalf("after an applied list the poll asked for another read (reads %+v)", m.reads)
 			}
 		}
