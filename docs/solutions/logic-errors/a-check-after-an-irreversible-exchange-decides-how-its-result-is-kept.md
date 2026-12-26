@@ -123,7 +123,7 @@ Once that token expires, a failed renewal is an ordinary failed refresh, and the
 An open TUI shows the connection state it last read, so it can show `ready` for a credential that is no longer usable; the CLI's `connections list` and `connections inspect` and doctor read custody on each call and are the authoritative view.
 A custody change under a stored-ready connection, such as an expired access token, a failed health write, or a custody read that failed and later succeeded, writes no row and sends the TUI no update.
 The TUI shows it with the next snapshot or connection list it applies, which an answered poll that takes no snapshot reads once a minute has passed since the last one was sent, or with a successful inspection of that connection.
-A failed snapshot or list marks the rows as last read until one is applied, and a failed inspection or grant list removes what it would have replaced.
+A failed snapshot or list, including one discarded with the host, marks the rows as last read until one is applied, on the thread only above rows it shows, and a failed or discarded inspection or grant list removes what it would have replaced.
 Renewal is a timed attempt started on each tick, and neither its settlement nor what the TUI shows is bounded by the tick.
 A recorded health other than `ready` is shown as recorded until a settlement or status change writes a new one.
 

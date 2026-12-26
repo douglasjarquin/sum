@@ -18,6 +18,7 @@ symptoms:
   - "A failed inspection's stale mark disappeared when the operator inspected another connection or an ignored answer arrived, leaving the earlier custody shown as current"
   - "A typed read's pending indication vanished without an answer when a later list retired its target or a grant change reissued it as a background read"
   - "A typed read resent after a lost host returned the header to connected without a recovery snapshot, and a notice for a dropped read replaced the mutation recovery warning"
+  - "A retried recovery snapshot replaced a saved view and a rejection notice the operator got after the loss, and a list read before a revocation reappeared when the operator asked for that connection again"
 root_cause: concurrency
 resolution_type: code_fix
 severity: medium
@@ -44,17 +45,20 @@ It also forgot an operator's target whenever an applied snapshot lacked the conn
 The next version kept the earlier value and added a stale flag bound to the current target, so retargeting or an ignored answer cleared the flag while the value stayed; it also let a typed read's pending state end on paths that never answered it, and its documentation promised more than the code kept.
 The version after that resent a typed read discarded with the host and wrote a notice for each dropped one.
 The resent list could succeed before the reconnection poll and end the recovery without a snapshot, the notices replaced the mutation recovery warning and were cut off at 80 columns, and each fix added sentences the documentation then had to keep true, so both were removed.
+The recovery retry that replaced the resend was an ordinary snapshot on a poll that otherwise changes nothing, so it replaced a saved view and a notice the operator got after the loss.
+A grant change checked the grant-list target before discarding a list of its connection in flight, so asking for another connection and back let the older list apply, and a read discarded with the host left its predecessor looking current.
 
 ## Solution
 
 `apps/sum/internal/tui/reads.go` states the rules in its doc comment.
 
 - One slot: at most one connection read is in flight, and `handleResponse` applies only the answer whose token matches it.
-- Losing the host, reconnecting, or resynchronizing discards the answer in flight without resending it, drops every custody state, and owes a snapshot; each answered poll asks for one until one is applied, and no list, inspection, or grant read pays that debt or shows the host as connected.
+- Losing the host, reconnecting, or resynchronizing discards the answer in flight as a failure without resending it, drops every custody state, and owes a snapshot; each answered poll asks for one until one is applied, and no list, inspection, or grant read pays that debt or shows the host as connected.
+  A poll with no update asks again with a retry that sets no notice and keeps an open saved view's results.
 - Intent, not a queue: the last inspected connection and grant-list connection are read again after every applied snapshot or list, and forgotten only for rows sent after the operator asked.
-- Grants are kept for the grant-list connection and shown only on its row at the epoch shown; a grant change the client makes discards a grant list of it in flight and reads it again.
+- Grants are kept for the grant-list connection and shown only on its row at the epoch shown; a grant change the client makes discards a grant list of its connection in flight, whatever the target is by then, and reads the target's list again.
 - The idle list and those repeated reads are background reads, which change only rows, custody, and grants.
-- A failure never leaves the earlier answer shown as current: failed rows are marked as last read wherever health is shown, and a failed or unapplied inspection or failed grant list removes what it would have replaced.
+- A read that does not apply never leaves the earlier answer shown as current: failed or discarded rows are marked as last read on Connections and above the rows the thread shows, and a failed, discarded or unapplied inspection or grant list removes what it would have replaced.
 - A typed read shows as pending until it is answered, fails, or is dropped, and nothing writes a notice for a dropped read.
 
 The TUI tests check these rules together; `TestTUIReportsConnectionHealthFromCustody/ConnectionReadsApplyInHostOrder` replays the reviews' interleavings against one local host with no waits.
@@ -71,6 +75,8 @@ End a recovery only with the read that proves it: a narrower read that succeeds 
 When a read fails, drop the value it would have replaced rather than flagging it as stale: a flag kept beside a value has to follow every way the value can stay, while an absence cannot be shown as current.
 Record who asked for each read and check it at the one place answers are applied, and say plainly which paths drop an operator's request.
 When a repair adds machinery to close one schedule, such as a resend or a notice, look at what it opens before adding more; removing it can be the smaller fix.
+A retry added to a path that otherwise changes nothing must keep everything that path left alone except what the retry repairs.
+Run an invalidation before any guard about the current target: the target can move away and back while the stale read is in flight.
 Compare intent with reads by send order: only a read sent after the operator asked can show that what they asked about is gone.
 In a test that shares a server's state with other tests, find the row by its identity, never by a substring another row could match.
 Write the invariants down first, test each one, and write the documentation from the code, mapping each sentence to the line that keeps it.
