@@ -145,11 +145,14 @@ func TestAnAnswerFromAReplacedStoreIsNeverKeptOverASnapshot(t *testing.T) {
 // in flight when the host tells the client to resynchronize was read from
 // the replaced store, at a sequence the new store reaches only later. Its
 // projection applies, as main applies it, but it leaves the update position
-// where the resynchronization put it, so the new store's snapshot at a
-// lower sequence still applies and the polls follow the new store. Main
-// moves its cursor to the old store's sequence, ignores the new store's
-// snapshot as older, and once the new store reaches that sequence its polls
-// report nothing, so it keeps the replaced store's results.
+// and what the client knows of the new store where the resynchronization
+// put them, so the new store's snapshot at a lower sequence still applies,
+// a Results list read from the new store while that snapshot waits is
+// known to include nothing the snapshot shows and is replaced by it, and
+// the polls follow the new store. Main moves its cursor to the old store's
+// sequence, ignores the new store's snapshot as older, and once the new
+// store reaches that sequence its polls report nothing, so it keeps the
+// replaced store's results.
 func TestASnapshotFromTheReplacedStoreLeavesTheUpdatePosition(t *testing.T) {
 	h := viewHost(6)
 	d := drivenClient(t, h)
@@ -161,17 +164,58 @@ func TestASnapshotFromTheReplacedStoreLeavesTheUpdatePosition(t *testing.T) {
 	if sent := d.deliver(h.poll(d.m)); len(sent) != 0 || !d.m.reads.discard || d.m.sequence != 0 {
 		t.Fatalf("setup: the resynchronization: sent %d, sequence %d (reads %+v)", len(sent), d.m.sequence, d.m.reads)
 	}
+	// The refresh's list goes first; the new store's snapshot waits.
 	sent := d.deliver(old)
-	if d.m.sequence != 0 || ids(d.m.results) != ids(old.value.Snapshot.Results) {
-		t.Fatalf("the snapshot from the replaced store: sequence %d results %s", d.m.sequence, ids(d.m.results))
+	if d.m.sequence != 0 || d.m.known != 0 || ids(d.m.results) != ids(old.value.Snapshot.Results) || !d.m.reads.wanted[readSnapshot] {
+		t.Fatalf("the snapshot from the replaced store: sequence %d known %d results %s (reads %+v)", d.m.sequence, d.m.known, ids(d.m.results), d.m.reads)
 	}
-	if snapshots := d.answerAll(sent); snapshots != 1 || d.m.sequence != 2 || ids(d.m.results) != "[7]" {
-		t.Fatalf("the new store's snapshot: sequence %d results %s", d.m.sequence, ids(d.m.results))
+	d.answerAll(d.run(d.m.gotoSurface("Results")))
+	add(h, "note")
+	if snapshots := d.answerAll(sent); snapshots != 1 || d.m.sequence != 3 || ids(d.m.results) != "[3 7]" {
+		t.Fatalf("the new store's snapshot: %d snapshots, sequence %d results %s", snapshots, d.m.sequence, ids(d.m.results))
 	}
-	for range 4 {
+	for range 3 {
 		add(h, "note")
 	}
 	if d.cursorPolls(4); d.m.sequence != 6 || ids(d.m.results) != ids(h.snapshot().Results) {
 		t.Fatalf("after the polls: sequence %d results %s, host %s", d.m.sequence, ids(d.m.results), ids(h.snapshot().Results))
+	}
+}
+
+// A snapshot that waited and was sent before a resynchronization may have
+// been read from either store, so nothing is known to be as new as it: like
+// main's, it applies in full, even over a Results list read from the new
+// store at a sequence its own does not reach, and the new store's snapshot
+// that follows shows the new store.
+func TestASnapshotSentBeforeAResynchronizationKeepsNothing(t *testing.T) {
+	h := viewHost(3)
+	d := drivenClient(t, h)
+	sent := d.run(d.m.gotoSurface("Connections"))
+	d.deliver(h.answer(sentRequest(t, sent, "list-provider-questions"), ""))
+	list := sentRequest(t, sent, "list-connections")
+	if sent := d.run(d.m.gotoSurface("Thread")); len(sent) != 0 || !d.m.reads.wanted[readSnapshot] {
+		t.Fatalf("setup: the snapshot did not wait (sent %d)", len(sent))
+	}
+	// Results is read while the snapshot waits, then the snapshot is sent
+	// and read from the old store.
+	d.answerAll(d.run(d.m.gotoSurface("Results")))
+	waited := sentRequest(t, d.deliver(h.answer(list, "")), "snapshot")
+	old := h.answer(waited, "")
+	h.replace(10)
+	h.results = []store.Result{{ID: 11, Kind: "note", Content: "result 11"}}
+	h.next = 11
+	d.deliver(h.poll(d.m))
+	if d.deliver(h.poll(d.m)); d.m.known != 10 || d.m.history != 1 {
+		t.Fatalf("setup: the polls: known %d history %d", d.m.known, d.m.history)
+	}
+	if d.answerAll(d.run(d.m.gotoSurface("Results"))); ids(d.m.results) != "[11]" {
+		t.Fatalf("setup: Results from the new store: %s", ids(d.m.results))
+	}
+	sent = d.deliver(old)
+	if ids(d.m.results) != ids(old.value.Snapshot.Results) || d.m.sequence != 0 {
+		t.Fatalf("the snapshot sent before the resynchronization: sequence %d results %s, want %s", d.m.sequence, ids(d.m.results), ids(old.value.Snapshot.Results))
+	}
+	if d.answerAll(sent); d.m.sequence != 10 || ids(d.m.results) != "[11]" || d.cursorPolls(4) != 0 {
+		t.Fatalf("the new store's snapshot: sequence %d results %s", d.m.sequence, ids(d.m.results))
 	}
 }
