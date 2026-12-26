@@ -820,41 +820,51 @@ type keep struct {
 // that ask and its sending came after its answer there. Of the pieces the
 // answer replaces (answerPieces), and only those:
 //
-//   - a piece written whole in that time keeps what is shown, the last
-//     whole write with any item written after it, known to include the
-//     lowest sequence of those, unless that write is a snapshot's: the
-//     host read it before the answer, which replaces it;
+//   - a piece written whole in that time is not replaced, unless that write
+//     is a snapshot's: the host read it before the answer, which replaces
+//     it. What stays is what is shown when the answer arrives: the piece's
+//     last whole write up to then, which can come after the send, with
+//     every item written into it after that write. It is known to include
+//     the lowest sequence among those writes;
 //   - an item written into a piece no whole write replaced is applied again
-//     on top of the answer's list only if the answer's projection is older
+//     on top of the answer's list only if the answer is a snapshot older
 //     than the item's read, known to be read before position item.known:
 //     otherwise the answer, read after the item was, already includes it.
 func (m model) kept(msg response, asked, sent uint64) keep {
 	replaced := answerPieces(msg, m.sequence)
 	k := keep{known: math.MaxInt64}
-	writes := m.written.between(asked, sent)
+	waited, shown := m.written.between(asked, sent), m.written.between(asked, m.written.count)
 	for p := range pieceKinds {
-		last := -1
-		for i, write := range writes {
-			if write.piece == p && write.whole() {
-				last = i
-			}
-		}
-		if last < 0 || writes[last].slot || !replaced.has(p) {
+		last := lastWhole(waited, p)
+		if last < 0 || waited[last].slot || !replaced.has(p) {
 			continue
 		}
 		k.pieces |= 1 << p
-		for _, write := range writes[last:] {
+		for _, write := range shown[lastWhole(shown, p):] {
 			if write.piece == p && p >= pieceResults {
 				k.known = min(k.known, write.known)
 			}
 		}
 	}
-	for _, write := range writes {
-		if replaced.has(write.piece) && !write.whole() && !k.pieces.has(write.piece) && write.known > msg.value.Snapshot.Sequence {
-			k.items = append(k.items, write)
+	if snapshot := msg.value.Snapshot; snapshot != nil {
+		for _, write := range waited {
+			if replaced.has(write.piece) && !write.whole() && !k.pieces.has(write.piece) && write.known > snapshot.Sequence {
+				k.items = append(k.items, write)
+			}
 		}
 	}
 	return k
+}
+
+// lastWhole is the index of the last whole write of p in writes, or -1.
+func lastWhole(writes []pieceWrite, p piece) int {
+	last := -1
+	for i, write := range writes {
+		if write.piece == p && write.whole() {
+			last = i
+		}
+	}
+	return last
 }
 
 // keepWritten runs after the answer to a read that waited for the slot was
