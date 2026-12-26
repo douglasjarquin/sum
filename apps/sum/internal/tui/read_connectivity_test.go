@@ -1,0 +1,327 @@
+package tui
+
+import (
+	"errors"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
+	"github.com/douglasjarquin/sum/apps/sum/internal/store"
+)
+
+// These tests follow the schedules of the eighth independent review of the
+// ordered reads, on the model alone, with readHost standing in for the host.
+// Ordering the connection reads changes which answers apply to connection
+// state, never when the client counts the host as reached or when it takes
+// a snapshot: each schedule ends as it does on main.
+
+// settled fails if any host request the client sent is unanswered or any
+// read is wanted.
+func settled(t *testing.T, m model) {
+	t.Helper()
+	if m.busy || m.reads.inFlight || slices.Contains(m.reads.wanted[:], true) {
+		t.Fatalf("requests are outstanding: busy %t (reads %+v)", m.busy, m.reads)
+	}
+}
+
+var refused = pollResponse{err: errors.New("connection refused")}
+
+// Review 8 finding P2 1, the reviewer's TestSettledView, as on main: a
+// connection list held across a lost poll and answered after it shows the
+// host reached, so the polls after it take no snapshot and a saved view
+// keeps its filtered results.
+func TestAListAnsweredAfterALossKeepsASavedView(t *testing.T) {
+	summary := store.Result{ID: 1, Kind: "summary", Content: "a summary"}
+	note := store.Result{ID: 2, Kind: "note", Content: "a note"}
+	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+	h.results = []store.Result{summary, note}
+	m := readsClientOn(t, h, "cn_a")
+	m, _ = m.gotoSurface("Connections")
+	held := h.answer(t, m)
+	m = update(t, m, response{command: "list-provider-questions"})
+	m, _ = typeCommand(t, m, "/view-open summaries")
+	m = update(t, m, response{command: "open-view", interactive: true, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}})
+	m = update(t, m, refused)
+	m = update(t, m, held)
+	settled(t, m)
+	m.surface = "Results"
+	filtered := func(m model) bool {
+		return m.view != nil && m.view.KindFilter == "summary" && len(m.results) == 1 && m.results[0].ID == summary.ID && !strings.Contains(m.View().Content, note.Content)
+	}
+	if !filtered(m) || !strings.Contains(headerLine(m), " · connected") {
+		t.Fatalf("after the held list: view %+v results %+v header %q", m.view, m.results, headerLine(m))
+	}
+	for poll := range 3 {
+		if m = quietPoll(t, h, m); !filtered(m) {
+			t.Fatalf("poll %d replaced the view's results: %+v\n%s", poll+1, m.results, m.View().Content)
+		}
+	}
+}
+
+// Review 8 finding P2 1, the reviewer's TestSettledFocus, as on main: a
+// typed list held across a lost poll and answered after it shows the host
+// reached, so the task group the operator moves to stays focused through
+// polls with no update, and the next l moves on from it.
+func TestAListAnsweredAfterALossKeepsTheFocusedTaskGroup(t *testing.T) {
+	waiting := store.WorkTask{ID: 1, Title: "a waiting task", Lifecycle: "waiting", Group: store.GroupWaiting}
+	board := &store.Board{Waiting: []store.WorkTask{waiting}}
+	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+	h.sequence, h.board = 9, board
+	m := readsClientOn(t, h, "cn_a")
+	m.width = 100
+	m, _ = typeCommand(t, m, "/connections")
+	held := h.answer(t, m)
+	m, _ = m.gotoSurface("Tasks")
+	m = update(t, m, response{command: "board", value: protocol.Response{Board: board}})
+	m = update(t, m, refused)
+	m = update(t, m, held)
+	settled(t, m)
+	m = update(t, m, letter("l"))
+	focused := func(m model) bool {
+		return m.taskGroup == store.GroupBacklog && strings.Contains(m.View().Content, "focused group Backlog (0)")
+	}
+	if !focused(m) {
+		t.Fatalf("setup: l did not focus the empty Backlog: group %q\n%s", m.taskGroup, m.View().Content)
+	}
+	for poll := range 3 {
+		if m = quietPoll(t, h, m); !focused(m) {
+			t.Fatalf("poll %d moved the focused group to %q", poll+1, m.taskGroup)
+		}
+	}
+	if m = update(t, m, letter("l")); m.taskGroup != store.GroupQueued {
+		t.Fatalf("the next l focused %q, not Queued", m.taskGroup)
+	}
+}
+
+// Review 8 finding P2 1, the reviewer's TestOfflineFocus, as on main: a
+// typed list sent and answered while the host is lost shows it reached, so
+// with the Tasks board answer still held, the task group the operator moves
+// to stays focused through polls with no update.
+func TestAListAnsweredWhileOfflineKeepsTheFocusedTaskGroup(t *testing.T) {
+	waiting := store.WorkTask{ID: 1, Title: "a waiting task", Lifecycle: "waiting", Group: store.GroupWaiting}
+	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+	h.sequence, h.board = 9, &store.Board{Waiting: []store.WorkTask{waiting}}
+	m := readsClientOn(t, h, "cn_a")
+	m.width = 100
+	m = update(t, m, refused)
+	m, _ = typeCommand(t, m, "/connections")
+	if m = h.serve(t, m); !strings.Contains(headerLine(m), " · connected") {
+		t.Fatalf("a list answered while offline left the header %q", headerLine(m))
+	}
+	settled(t, m)
+	// The board answer this navigation asks for is held through the polls.
+	m, _ = m.gotoSurface("Tasks")
+	if m = update(t, m, letter("l")); m.taskGroup != store.GroupBacklog {
+		t.Fatalf("setup: l focused %q", m.taskGroup)
+	}
+	for poll := range 3 {
+		if m = quietPoll(t, h, m); m.taskGroup != store.GroupBacklog {
+			t.Fatalf("poll %d moved the focused group to %q", poll+1, m.taskGroup)
+		}
+	}
+	if m = update(t, m, letter("l")); m.taskGroup != store.GroupQueued {
+		t.Fatalf("the next l focused %q, not Queued", m.taskGroup)
+	}
+}
+
+// Review 8 finding P2 1, the reviewer's TestOfflineNotice, as on main: the
+// host's rejection of a list typed while it was lost shows the host
+// reached, so its notice stays through polls with no update.
+func TestARejectionWhileOfflineKeepsItsNotice(t *testing.T) {
+	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+	m := readsClientOn(t, h, "cn_a")
+	m = update(t, m, refused)
+	h.fail["list-connections"] = &protocol.Rejection{Message: "database is locked"}
+	m, _ = typeCommand(t, m, "/connections")
+	m = h.serve(t, m)
+	delete(h.fail, "list-connections")
+	settled(t, m)
+	if m.notice != "database is locked" || !strings.Contains(headerLine(m), " · connected") {
+		t.Fatalf("the rejection: notice %q header %q", m.notice, headerLine(m))
+	}
+	for poll := range 3 {
+		if m = quietPoll(t, h, m); m.notice != "database is locked" {
+			t.Fatalf("poll %d replaced the rejection's notice with %q", poll+1, m.notice)
+		}
+	}
+}
+
+// Review 8 finding P2 2, the reviewer's TestTransport, as on main: a
+// recovery snapshot that cannot reach the host is another loss, so the next
+// poll that finds the host takes another snapshot, which resolves the lost
+// acknowledgement with no update or operator action.
+func TestARecoverySnapshotThatCannotReachTheHostIsTakenAgain(t *testing.T) {
+	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+	m := readsClientOn(t, h, "cn_a")
+	m = lostAck(t, m, "cn_a")
+	h.fail["snapshot"] = errors.New("write unix host.sock: use of closed network connection")
+	if m = update(t, m, emptyPoll()); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+		t.Fatalf("setup: the reconnection asked for no snapshot (reads %+v)", m.reads)
+	}
+	if m = h.serve(t, m); !strings.Contains(headerLine(m), "OFFLINE") || m.detachedMutation == "" {
+		t.Fatalf("the failed recovery snapshot: header %q detached %q", headerLine(m), m.detachedMutation)
+	}
+	delete(h.fail, "snapshot")
+	if m = update(t, m, emptyPoll()); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+		t.Fatalf("the next reconnection asked for no snapshot (reads %+v)", m.reads)
+	}
+	m = h.serve(t, m)
+	settled(t, m)
+	if m.detachedMutation != "" || !strings.Contains(m.notice, "authoritative host projection resynchronized") || !strings.Contains(headerLine(m), " · connected") {
+		t.Fatalf("the second recovery snapshot: detached %q notice %q header %q", m.detachedMutation, m.notice, headerLine(m))
+	}
+}
+
+// mainRule is how main decides connectivity, the poll cursor, and which
+// polls take a snapshot, from the answers it receives in order: every
+// answer that reaches the host shows it connected, one that cannot shows
+// it lost, and a poll asks for a snapshot after a loss, on a
+// resynchronization, or on an update.
+type mainRule struct {
+	connected, everConnected, disconnectSeen bool
+	sequence                                 int64
+}
+
+func (r *mainRule) answered(msg response) {
+	if msg.err != nil && rejectionOf(msg.err) == nil {
+		r.connected, r.disconnectSeen = false, true
+		return
+	}
+	r.connected, r.everConnected, r.disconnectSeen = true, true, false
+	if snapshot := msg.value.Snapshot; msg.err == nil && snapshot != nil && snapshot.Sequence >= r.sequence {
+		r.sequence = snapshot.Sequence
+	}
+}
+
+func (r *mainRule) polled(msg pollResponse) (snapshot bool) {
+	if msg.err != nil {
+		r.connected, r.disconnectSeen = false, true
+		return false
+	}
+	lost := r.disconnectSeen || (r.everConnected && !r.connected)
+	r.connected, r.everConnected, r.disconnectSeen = true, true, false
+	if msg.updates.Resnapshot {
+		r.sequence = 0
+	}
+	return lost || msg.updates.Resnapshot || len(msg.updates.Items) > 0
+}
+
+// Over seeded schedules of polls that succeed, report updates, fail, or
+// resynchronize, connection reads held and answered, rejected, or unable to
+// reach the host, operator reads and refreshes, and other answers, the
+// client's connectivity, poll cursor, and snapshot decisions are main's for
+// the same answers in the same order. A background read, which main never
+// sends, is the only answer main's rule does not see. So ordering the reads
+// never adds a snapshot main would not take or skips one main would.
+func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
+	transport := errors.New("connection refused")
+	rejected := &protocol.Rejection{Message: "database is locked"}
+	outcomes := []error{nil, nil, rejected, transport}
+	var asked, sent int
+	for seed := range uint64(300) {
+		rng := rand.New(rand.NewPCG(seed, 8))
+		now := time.Unix(1_800_000_000, 0)
+		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+		h.custody["cn_a"] = "ready"
+		m := readsClient()
+		m.clock = func() time.Time { return now }
+		m.selectedConnectionID = "cn_a"
+		var rule mainRule
+		step := ""
+		check := func(before model, mainAsks bool) {
+			t.Helper()
+			if m.connected != rule.connected || m.everConnected != rule.everConnected || m.disconnectSeen != rule.disconnectSeen || m.sequence != rule.sequence {
+				t.Fatalf("seed %d, %s: client connected %t ever %t lost %t sequence %d, main %+v", seed, step, m.connected, m.everConnected, m.disconnectSeen, m.sequence, rule)
+			}
+			sentSnapshot := m.reads.inFlight && m.reads.inFlightKind == readSnapshot && m.reads.token != before.reads.token
+			if sentSnapshot {
+				sent++
+			}
+			if mainAsks {
+				asked++
+			}
+			// A snapshot already wanted hides whether this step asked again.
+			if before.reads.wanted[readSnapshot] {
+				return
+			}
+			if clientAsks := m.reads.wanted[readSnapshot] || sentSnapshot; clientAsks != mainAsks {
+				t.Fatalf("seed %d, %s: the client asked for a snapshot %t, main %t (reads %+v)", seed, step, clientAsks, mainAsks, m.reads)
+			}
+		}
+		before := m
+		m, _ = m.snapshot()
+		step = "start"
+		check(before, true)
+		for range 40 {
+			before = m
+			mainAsks := false
+			switch event := rng.IntN(12); event {
+			case 0:
+				step = "a failed poll"
+				rule.polled(refused)
+				m = update(t, m, refused)
+			case 1, 2:
+				step = "an answered poll"
+				polled := h.poll(m)
+				mainAsks = rule.polled(polled)
+				m = update(t, m, polled)
+			case 3:
+				step = "a store update"
+				h.sequence++
+				if rng.IntN(8) == 0 {
+					step = "a store reset"
+					h.sequence = 1
+				}
+			case 4:
+				step = "a typed list"
+				m, _ = typeCommand(t, m, "/connections")
+			case 5:
+				step = "Connections opened"
+				m, _ = m.gotoSurface("Connections")
+			case 6:
+				step = "an inspection and grant list"
+				m, _ = m.wantRead(readInspection, "cn_a")
+				m, _ = m.wantRead(readGrants, "cn_a")
+			case 7:
+				step = "a refresh"
+				mainAsks = true
+				m = update(t, m, ctrlKey('r'))
+			case 8:
+				step = "a board answer"
+				msg := response{command: "board", value: protocol.Response{Board: &store.Board{}}, err: outcomes[rng.IntN(len(outcomes))]}
+				rule.answered(msg)
+				m = update(t, m, msg)
+			case 9:
+				step = "a pause answer"
+				msg := response{command: "pause-connection", connectionID: "cn_a", mutation: true, interactive: true, err: outcomes[rng.IntN(len(outcomes))]}
+				rule.answered(msg)
+				mainAsks = msg.err == nil
+				m = update(t, m, msg)
+			case 10, 11:
+				if !m.reads.inFlight {
+					step = "nothing to answer"
+					break
+				}
+				msg := h.answer(t, m)
+				if err := outcomes[rng.IntN(len(outcomes))]; err != nil {
+					msg.err, msg.value = err, protocol.Response{}
+				}
+				step = "an answer to " + msg.command
+				if m.reads.inFlightOrigin != readBackground {
+					rule.answered(msg)
+				}
+				m = update(t, m, msg)
+			}
+			if rng.IntN(6) == 0 {
+				now = now.Add(idleRefreshInterval)
+			}
+			check(before, mainAsks)
+		}
+	}
+	// Main sends a snapshot each time it asks; the client sends one for all
+	// it asked for while a read was in flight.
+	t.Logf("main would send %d snapshots; the client asked at the same steps and sent %d", asked, sent)
+}

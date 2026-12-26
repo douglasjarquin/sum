@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -18,6 +19,25 @@ import (
 
 func letter(text string) tea.KeyPressMsg {
 	return tea.KeyPressMsg{Code: rune(text[0]), Text: text}
+}
+
+// hostRequests runs cmd's host requests, never the poll tick, against the
+// test client's missing socket and returns the command of each.
+func hostRequests(cmd tea.Cmd) []string {
+	if cmd == nil || isPollTick(cmd) {
+		return nil
+	}
+	switch msg := cmd().(type) {
+	case tea.BatchMsg:
+		var commands []string
+		for _, each := range msg {
+			commands = append(commands, hostRequests(each)...)
+		}
+		return commands
+	case response:
+		return []string{msg.command}
+	}
+	return nil
 }
 
 // lostRecovery loses a poll and has the host reject the recovery snapshot
@@ -110,8 +130,15 @@ func TestAfterARejectedRecoverySnapshotQuietPollsChangeOnlyConnectionState(t *te
 	board := &store.Board{Waiting: []store.WorkTask{waiting}}
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	h.sequence, h.results, h.board = 9, []store.Result{summary, note}, board
+	h.custody["cn_a"] = "ready"
 	m := readsClientOn(t, h, "cn_a")
 	m.width = 100
+	now := time.Unix(1_800_000_000, 0)
+	m.clock = func() time.Time { return now }
+	// Inspection and grant targets, so each applied list reads them again.
+	m, _ = m.wantRead(readInspection, "cn_a")
+	m, _ = m.wantRead(readGrants, "cn_a")
+	m = h.serve(t, m)
 	m = rejectedRecovery(t, h, m)
 	rejected := m.reads.token
 	delete(h.fail, "snapshot")
@@ -139,18 +166,34 @@ func TestAfterARejectedRecoverySnapshotQuietPollsChangeOnlyConnectionState(t *te
 			}
 		}
 	}
+	// quiet delivers three polls with no update, a minute apart, so each
+	// reads the rows and then the targets again. After the poll and after
+	// each answer it checks that nothing but connection state changed and
+	// that the only request sent is the read now in flight.
 	quiet := func(t *testing.T, m model, step string) model {
 		t.Helper()
 		for poll := range 3 {
+			now = now.Add(idleRefreshInterval)
 			before := otherThanConnectionState(m)
-			m = update(t, m, emptyPoll())
-			for m.reads.inFlight {
+			msg := tea.Msg(emptyPoll())
+			for reads := 0; ; reads++ {
+				next, cmd := m.Update(msg)
+				m = next.(model)
 				sent(t, m, step)
-				m = update(t, m, h.answer(t, m))
-			}
-			sent(t, m, step)
-			if after := otherThanConnectionState(m); after != before {
-				t.Fatalf("%s: poll %d changed more than connection state:\nbefore %s\nafter  %s", step, poll+1, before, after)
+				if after := otherThanConnectionState(m); after != before {
+					t.Fatalf("%s: poll %d, after %d reads, changed more than connection state:\nbefore %s\nafter  %s", step, poll+1, reads, before, after)
+				}
+				requests := hostRequests(cmd)
+				if len(requests) > 1 || (len(requests) == 1 && (!m.reads.inFlight || requests[0] != readCommands[m.reads.inFlightKind])) {
+					t.Fatalf("%s: poll %d, after %d reads, sent %v, not the read in flight (reads %+v)", step, poll+1, reads, requests, m.reads)
+				}
+				if !m.reads.inFlight {
+					if reads < 3 {
+						t.Fatalf("%s: poll %d read %d times, not the rows and both targets", step, poll+1, reads)
+					}
+					break
+				}
+				msg = h.answer(t, m)
 			}
 			if m.sequence != 9 || m.detachedMutation == "" || !strings.Contains(headerLine(m), "acknowledgment unknown") {
 				t.Fatalf("%s: poll %d: sequence %d detached %q header %q", step, poll+1, m.sequence, m.detachedMutation, headerLine(m))

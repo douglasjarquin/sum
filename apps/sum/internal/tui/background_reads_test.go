@@ -3,6 +3,8 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -96,12 +98,81 @@ func readsClientOn(t *testing.T, h *readHost, focus string) model {
 }
 
 // otherThanConnectionState prints m without what a background read may
-// change, so two models compare by everything else they hold.
+// change, so two models compare by everything else they hold. It prints
+// what every pointer, slice, map and interface holds, not where, so a
+// change made in place to anything the model reaches shows.
 func otherThanConnectionState(m model) string {
 	m.connections, m.credentialStates, m.connectionGrants, m.grantsFor = nil, nil, nil, ""
 	m.reads = connectionReads{}
 	m.clock = nil
-	return fmt.Sprintf("%#v", m)
+	var b strings.Builder
+	printValue(&b, reflect.ValueOf(m), map[uintptr]bool{})
+	return b.String()
+}
+
+// printValue prints v's value into b, following pointers; on reaches the
+// pointers being printed, so a cycle prints once.
+func printValue(b *strings.Builder, v reflect.Value, on map[uintptr]bool) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			b.WriteString("nil")
+			return
+		}
+		if on[v.Pointer()] {
+			b.WriteString("<cycle>")
+			return
+		}
+		on[v.Pointer()] = true
+		b.WriteString("&")
+		printValue(b, v.Elem(), on)
+		delete(on, v.Pointer())
+	case reflect.Interface:
+		if v.IsNil() {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString(v.Elem().Type().String())
+		printValue(b, v.Elem(), on)
+	case reflect.Struct:
+		b.WriteString(v.Type().String() + "{")
+		for i := range v.NumField() {
+			b.WriteString(v.Type().Field(i).Name + ":")
+			printValue(b, v.Field(i), on)
+			b.WriteString(" ")
+		}
+		b.WriteString("}")
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice && v.IsNil() {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString("[")
+		for i := range v.Len() {
+			printValue(b, v.Index(i), on)
+			b.WriteString(" ")
+		}
+		b.WriteString("]")
+	case reflect.Map:
+		if v.IsNil() {
+			b.WriteString("nil")
+			return
+		}
+		var entries []string
+		for iter := v.MapRange(); iter.Next(); {
+			var entry strings.Builder
+			printValue(&entry, iter.Key(), on)
+			entry.WriteString(":")
+			printValue(&entry, iter.Value(), on)
+			entries = append(entries, entry.String())
+		}
+		slices.Sort(entries)
+		b.WriteString("map[" + strings.Join(entries, " ") + "]")
+	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		fmt.Fprintf(b, "%s(nil %t)", v.Kind(), v.IsNil())
+	default:
+		fmt.Fprintf(b, "%#v", v)
+	}
 }
 
 func headerLine(m model) string {
