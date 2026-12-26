@@ -369,12 +369,15 @@ func listsWritten(command string) []piece {
 //
 // It also records the one ordering the settle test excludes, which main
 // shares: an answer the host read before the store reached the sequence of
-// the snapshot that last replaced its list, delivered after that snapshot
-// applied. Main applies that older answer over the newer snapshot too, and
-// keeps it until the next event takes a snapshot that replaces it. Such a
-// list is stale until a snapshot applies and leaves it showing what the
-// snapshot carries. An answer delivered before a snapshot applies is never
-// excluded, whatever the snapshot keeps.
+// the snapshot that last applied, delivered after that snapshot applied.
+// Main applies that older answer over the newer snapshot too, and keeps it
+// until the next event takes a snapshot. Such a list is stale from that
+// delivery until the next snapshot that applies and carries it, or the next
+// answer that replaces it whole and was read at or after that sequence,
+// whatever either leaves shown; only a later older answer makes it stale
+// again. So whether a list is compared never depends on what it shows, and
+// an answer delivered before a snapshot applies is never excluded by that
+// snapshot.
 type settleRun struct {
 	t       *testing.T
 	h       *storeHost
@@ -383,16 +386,18 @@ type settleRun struct {
 	pending []held
 	log     []string
 	readNow func(req response) bool
-	// replacedAt is, for each list, the sequence of the snapshot that last
-	// left it showing what the snapshot carried; stale marks a list an
-	// older answer wrote after that.
+	// replacedAt is, for each list, the sequence of the last snapshot that
+	// applied carrying it; stale marks a list an older answer wrote after
+	// that.
 	replacedAt map[piece]int64
 	stale      map[piece]bool
-	// waited counts answers to reads that waited, holds snapshots that
-	// kept the cursor back, losses transport failures, windows inspections
-	// inside a waited snapshot's window followed by a change to the
-	// routine, and readAtSend requests the host read when sent.
-	waited, holds, losses, windows, readAtSend int
+	// waited counts answers to reads that waited; kept and replaced count
+	// the lists written whole while a snapshot waited that it applied over
+	// without and with replacing them; losses counts transport failures,
+	// windows inspections inside a waited snapshot's window followed by a
+	// change to the routine, and readAtSend requests the host read when
+	// sent.
+	waited, kept, replaced, losses, windows, readAtSend int
 }
 
 // newSettleRun is a run against h whose client has applied h's snapshot.
@@ -482,8 +487,20 @@ func (r *settleRun) release(i int, outcome error) {
 		name += ": " + outcome.Error()
 	}
 	answers := p.req.readToken != 0 && p.req.readToken == r.m.reads.token && r.m.reads.inFlight
+	// writtenWhile are the lists written whole, by anything but a
+	// snapshot, while the read answered waited for the slot, and keeping
+	// those the client keeps of them.
+	var writtenWhile []piece
+	var keeping pieces
 	if answers && r.m.reads.inFlightAsked < r.m.reads.inFlightSent {
 		r.waited++
+		waited := r.m.written.between(r.m.reads.inFlightAsked, r.m.reads.inFlightSent)
+		for _, list := range settledLists {
+			if last := lastWhole(waited, list); last >= 0 && !waited[last].slot {
+				writtenWhile = append(writtenWhile, list)
+			}
+		}
+		keeping = r.m.kept(msg, r.m.reads.inFlightAsked, r.m.reads.inFlightSent).pieces
 	}
 	if msg.err != nil && rejectionOf(msg.err) == nil {
 		r.losses++
@@ -497,19 +514,26 @@ func (r *settleRun) release(i int, outcome error) {
 		if !answers || snapshot.Sequence < before {
 			return
 		}
-		if r.m.sequence < snapshot.Sequence {
-			r.holds++
+		if r.m.sequence != snapshot.Sequence {
+			r.t.Fatalf("the snapshot at %d that applied left the cursor at %d\n%s", snapshot.Sequence, r.m.sequence, strings.Join(r.log, "\n"))
+		}
+		for _, list := range writtenWhile {
+			if keeping.has(list) {
+				r.kept++
+			} else {
+				r.replaced++
+			}
 		}
 		for _, list := range settledLists {
-			if shownList(r.m, list) == shownList(shownBy(snapshot), list) {
-				r.replacedAt[list], r.stale[list] = snapshot.Sequence, false
-			}
+			r.replacedAt[list], r.stale[list] = snapshot.Sequence, false
 		}
 		return
 	}
 	for _, list := range listsWritten(msg.command) {
 		if readAt < r.replacedAt[list] {
 			r.stale[list] = true
+		} else if msg.command != "routine-inspect" {
+			r.stale[list] = false
 		}
 	}
 }
@@ -663,7 +687,7 @@ const settleSeeds = 120
 // replaced it is not compared, since main keeps it too (settleRun). It
 // checks no order, truncation, selection or rendering.
 func TestSeededSchedulesSettleOnTheHostsLists(t *testing.T) {
-	var waited, holds, losses, windows, readAtSend, excluded, seedsExcluding int
+	var waited, kept, replaced, losses, windows, readAtSend, excluded, seedsExcluding int
 	for seed := range uint64(settleSeeds) {
 		rng := rand.New(rand.NewPCG(seed, 12))
 		r := newSettleRun(t, settleHost(), func(response) bool { return rng.IntN(2) == 0 })
@@ -674,7 +698,7 @@ func TestSeededSchedulesSettleOnTheHostsLists(t *testing.T) {
 		if diff := r.differences(); diff != "" {
 			t.Fatalf("seed %d: after settling:\n%s\nschedule:\n%s", seed, diff, strings.Join(r.log, "\n"))
 		}
-		waited, holds, losses, windows, readAtSend = waited+r.waited, holds+r.holds, losses+r.losses, windows+r.windows, readAtSend+r.readAtSend
+		waited, kept, replaced, losses, windows, readAtSend = waited+r.waited, kept+r.kept, replaced+r.replaced, losses+r.losses, windows+r.windows, readAtSend+r.readAtSend
 		stale := 0
 		for _, p := range settledLists {
 			if r.stale[p] {
@@ -685,9 +709,9 @@ func TestSeededSchedulesSettleOnTheHostsLists(t *testing.T) {
 			seedsExcluding++
 		}
 	}
-	t.Logf("%d seeds: %d answers to reads that waited, %d snapshots that kept the cursor back, %d transport failures, %d inspections in a waited snapshot's window, %d requests read when sent; %d lists in %d seeds not compared as stale", settleSeeds, waited, holds, losses, windows, readAtSend, excluded, seedsExcluding)
-	if waited == 0 || holds == 0 || losses == 0 || windows == 0 {
-		t.Fatalf("the schedules never answered a read that waited (%d), kept the cursor back (%d), lost the host (%d), or inspected inside a waited snapshot's window (%d)", waited, holds, losses, windows)
+	t.Logf("%d seeds: %d answers to reads that waited, which kept %d lists written meanwhile and replaced %d; %d transport failures, %d inspections in a waited snapshot's window, %d requests read when sent; %d lists in %d seeds not compared as stale", settleSeeds, waited, kept, replaced, losses, windows, readAtSend, excluded, seedsExcluding)
+	if waited == 0 || kept == 0 || replaced == 0 || losses == 0 || windows == 0 {
+		t.Fatalf("the schedules never answered a read that waited (%d), kept a list written meanwhile (%d), replaced one (%d), lost the host (%d), or inspected inside a waited snapshot's window (%d)", waited, kept, replaced, losses, windows)
 	}
 }
 
@@ -723,6 +747,77 @@ func TestTheSettleHarnessComparesAnAnswerDeliveredBeforeAWaitedSnapshot(t *testi
 	}
 	if diff := r.differences(); diff != "" {
 		t.Fatalf("after settling:\n%s\nschedule:\n%s", diff, strings.Join(r.log, "\n"))
+	}
+}
+
+// Review 14 finding P2's seven steps through the settle test's harness,
+// for Results, Tasks, and a routine inspection over a fresh Routines list:
+// the old answer, delivered after the snapshot that first showed the
+// change, is excluded as stale only until the waited snapshot applies,
+// whatever that snapshot leaves shown, so the harness requires the client
+// to end showing the change.
+func TestTheSettleHarnessComparesAListAfterAWaitedSnapshotApplies(t *testing.T) {
+	for _, kind := range []struct {
+		name, open, old, fresh string
+		change                 func(h *storeHost)
+	}{
+		{"Results", "Results", "list-results", "list-results", func(h *storeHost) {
+			h.results = append([]store.Result{{ID: 2, Kind: "note", Content: "result 2"}}, h.results...)
+		}},
+		{"Tasks", "Tasks", "board", "board", func(h *storeHost) {
+			h.tasks = append(slices.Clone(h.tasks), store.WorkTask{ID: 2, Title: "task 2", Lifecycle: "open", Group: store.GroupWaiting})
+		}},
+		{"Routines", "Routines", "routine-inspect", "routine-list", func(h *storeHost) {
+			h.routines = []store.RoutineView{routineView("rt_0", "paused")}
+		}},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			h := settleHost()
+			h.next, h.results = 1, []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}
+			h.tasks = []store.WorkTask{{ID: 1, Title: "task 1", Lifecycle: "open", Group: store.GroupWaiting}}
+			first := true
+			r := newSettleRun(t, h, func(req response) bool {
+				read := first && req.command == kind.old
+				first = first && !read
+				return read
+			})
+			r.release(r.held("snapshot", false), nil)
+			// 1. Open the surface, or inspect the routine, read at 1, and
+			// hold the answer.
+			if kind.name == "Routines" {
+				r.step("inspect rt_0", r.typed("/routine-inspect rt_0"), "rt_0")
+			} else {
+				r.step("open "+kind.open, func() (model, tea.Cmd) { return r.m.gotoSurface(kind.open) }, "")
+			}
+			// 2. The store changes; the poll's snapshot shows it.
+			h.sequence, h.next = 2, 2
+			kind.change(h)
+			r.log = append(r.log, "the store changed")
+			r.step("an answered poll", r.deliver(h.poll(r.m)), "")
+			r.release(r.held("snapshot", false), nil)
+			// 3. Open Connections, answer its provider questions, hold its
+			// list. 4. Open Thread, whose snapshot waits. 5. Read the
+			// surface again.
+			r.step("open Connections", func() (model, tea.Cmd) { return r.m.gotoSurface("Connections") }, "")
+			r.release(r.held("list-provider-questions", false), nil)
+			r.step("open Thread", func() (model, tea.Cmd) { return r.m.gotoSurface("Thread") }, "")
+			r.step("open "+kind.open, func() (model, tea.Cmd) { return r.m.gotoSurface(kind.open) }, "")
+			r.release(r.held(kind.fresh, true), nil)
+			// 6. Release the list, so the snapshot is sent; deliver the
+			// old answer, then the snapshot's. 7. Settle.
+			r.release(r.held("list-connections", false), nil)
+			r.release(r.held(kind.old, false), nil)
+			r.release(r.held("snapshot", false), nil)
+			r.settle(func(int) int { return 0 })
+			for _, list := range settledLists {
+				if r.stale[list] {
+					t.Fatalf("the harness excluded the %s as stale\n%s", listNames[list], strings.Join(r.log, "\n"))
+				}
+			}
+			if diff := r.differences(); diff != "" {
+				t.Fatalf("after settling:\n%s\nschedule:\n%s", diff, strings.Join(r.log, "\n"))
+			}
+		})
 	}
 }
 
@@ -776,11 +871,13 @@ func TestASnapshotThatWaitedReplacesTheSnapshotBeforeIt(t *testing.T) {
 	}
 }
 
-// A Results list sent before a snapshot and delivered after it is kept by a
-// snapshot that waited meanwhile, and is known to include only the position
-// it was sent at. The cursor stays where the applied snapshot left it, as
-// on main, which never moves it back; the next poll reports the rest.
-func TestAWaitedSnapshotNeverMovesTheCursorBack(t *testing.T) {
+// A Results list sent before a snapshot and delivered after it, while a
+// later snapshot waits, is known to include only the position it was sent
+// at, below the cursor the first snapshot set. The waited snapshot replaces
+// it, so the client shows the host's results at the waited snapshot's
+// sequence, and no poll takes another snapshot; the cursor never moves
+// back.
+func TestAWaitedSnapshotReplacesAListOlderThanTheCursor(t *testing.T) {
 	h := &storeHost{sequence: 1, next: 1, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
 	m := readsClient()
 	m.socket = ""
@@ -816,21 +913,23 @@ func TestAWaitedSnapshotNeverMovesTheCursorBack(t *testing.T) {
 	stale.err, stale.value = nil, protocol.Response{Results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}}
 	deliver(stale)
 	waited := one(deliver(h.answer(held, "")), "snapshot")
-	if deliver(h.answer(waited, "")); m.sequence != 2 || len(m.results) != 1 {
-		t.Fatalf("the snapshot that waited left sequence %d results %v; want the list kept at 2", m.sequence, sortedResults(m.results))
+	if len(m.results) != 1 {
+		t.Fatalf("setup: the late list shows results %v", sortedResults(m.results))
 	}
-	deliver(h.answer(one(deliver(h.poll(m)), "snapshot"), ""))
-	if got := sortedResults(m.results); m.sequence != 3 || !slices.Equal(got, sortedResults(h.results)) {
-		t.Fatalf("the next poll's snapshot shows sequence %d results %v", m.sequence, got)
+	if deliver(h.answer(waited, "")); m.sequence != 3 || !slices.Equal(sortedResults(m.results), sortedResults(h.results)) {
+		t.Fatalf("the snapshot that waited left sequence %d results %v; want the host's at 3", m.sequence, sortedResults(m.results))
+	}
+	if sent := deliver(h.poll(m)); len(sent) != 0 || m.sequence != 3 {
+		t.Fatalf("the next poll sent %d requests at sequence %d", len(sent), m.sequence)
 	}
 }
 
 // A routine inspection sent before a Routines list and delivered after it is
-// applied over that list, and a snapshot that waited meanwhile keeps both.
-// The inspection is known to include only the position it was sent at, so
-// the cursor stays below the list's, and the next poll's snapshot replaces
-// the inspected routine with what the host holds.
-func TestAWaitedSnapshotHoldsTheCursorForAnItemOverAList(t *testing.T) {
+// applied over that list while a snapshot waits. The inspection is known to
+// include only the position it was sent at, below the snapshot's, so the
+// snapshot replaces the list with its own, showing the host's routines at
+// once, and no poll takes another snapshot.
+func TestAWaitedSnapshotReplacesAListWithAnOlderItem(t *testing.T) {
 	h := &storeHost{sequence: 1, next: 1, routines: []store.RoutineView{routineView("rt_a", "active")}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
 	m := readsClient()
 	m.socket = ""
@@ -870,11 +969,10 @@ func TestAWaitedSnapshotHoldsTheCursorForAnItemOverAList(t *testing.T) {
 		t.Fatalf("setup: the late inspection shows %q", got)
 	}
 	waited := one(deliver(h.answer(held, "")), "snapshot")
-	if deliver(h.answer(waited, "")); m.sequence != 2 {
-		t.Fatalf("the snapshot that waited moved the cursor to %d past the inspection read at 1 (routines %q)", m.sequence, routineStates(m))
+	if deliver(h.answer(waited, "")); m.sequence != 3 || routineStates(m) != "rt_a=paused rt_b=active" {
+		t.Fatalf("the snapshot that waited left sequence %d routines %q; want the host's at 3", m.sequence, routineStates(m))
 	}
-	deliver(h.answer(one(deliver(h.poll(m)), "snapshot"), ""))
-	if got := routineStates(m); m.sequence != 3 || got != "rt_a=paused rt_b=active" {
-		t.Fatalf("the next poll's snapshot shows sequence %d routines %q", m.sequence, got)
+	if sent := deliver(h.poll(m)); len(sent) != 0 || m.sequence != 3 {
+		t.Fatalf("the next poll sent %d requests at sequence %d", len(sent), m.sequence)
 	}
 }

@@ -36,11 +36,12 @@ func cursorPolls(t *testing.T, h *readHost, m model, count int) (model, int) {
 
 // Review 10 finding P2 1, the reviewer's TestLostResult, as on main: a
 // snapshot that waited behind the list opening Connections, while the
-// store changed after a results, board or routine answer it keeps, leaves
-// the cursor where that answer was read. The next poll reports the change,
-// and its ordinary snapshot shows it and settles the unknown
-// acknowledgement the waited one left.
-func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T) {
+// store changed after a results, board or routine answer applied meanwhile,
+// replaces what that answer wrote, which is known to include only the
+// sequence it was read at, so it shows the change at once, moves the cursor
+// to it, and settles the unknown acknowledgement; no poll takes another
+// snapshot. The notice an answer set while the snapshot waited stays.
+func TestAWaitedSnapshotShowsAChangeAfterAnAnswerItWouldKeep(t *testing.T) {
 	first, second, third := store.Result{ID: 1, Kind: "note"}, store.Result{ID: 2, Kind: "note"}, store.Result{ID: 3, Kind: "note"}
 	task := func(id int64) store.WorkTask {
 		return store.WorkTask{ID: id, Title: "a task", Lifecycle: "waiting", Group: store.GroupWaiting}
@@ -56,11 +57,7 @@ func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T
 		answered func(h *readHost, known int64) response
 		commit   func(h *readHost)
 		shown    func(m model) string
-		before   string
 		after    string
-		// read is set when what the answer wrote is not kept, because the
-		// snapshot was read after it: it then shows the change at once.
-		read bool
 	}{
 		{
 			name: "Results",
@@ -70,7 +67,7 @@ func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T
 			},
 			commit: func(h *readHost) { h.results = []store.Result{third, second, first} },
 			shown:  func(m model) string { return fmt.Sprint(resultIDs(m.results)) },
-			before: "[2 1]", after: "[3 2 1]",
+			after:  "[3 2 1]",
 		},
 		{
 			name: "Board",
@@ -89,7 +86,7 @@ func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T
 				}
 				return fmt.Sprint(ids)
 			},
-			before: "[1]", after: "[1 2]",
+			after: "[1 2]",
 		},
 		{
 			name: "RoutineUpsert",
@@ -106,7 +103,7 @@ func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T
 				}
 				return strings.Join(states, " ")
 			},
-			before: "paused", after: "paused", read: true,
+			after: "paused",
 		},
 	} {
 		t.Run(schedule.name, func(t *testing.T) {
@@ -125,30 +122,23 @@ func TestAWaitedSnapshotNeverMovesTheCursorPastAChangeItDoesNotShow(t *testing.T
 			schedule.commit(h)
 			m = h.serve(t, update(t, m, held))
 			settled(t, m)
-			sequence, detached, more := int64(2), true, 1
-			if schedule.read {
-				sequence, detached, more = 3, false, 0
-			}
-			if m.sequence != sequence || schedule.shown(m) != schedule.before || (m.detachedMutation != "") != detached {
-				t.Fatalf("after the waited snapshot: sequence %d shown %q detached %q", m.sequence, schedule.shown(m), m.detachedMutation)
+			if m.sequence != 3 || schedule.shown(m) != schedule.after || m.detachedMutation != "" || m.notice != "" {
+				t.Fatalf("after the waited snapshot: sequence %d shown %q detached %q notice %q", m.sequence, schedule.shown(m), m.detachedMutation, m.notice)
 			}
 			m, snapshots := cursorPolls(t, h, m, 4)
-			if m.sequence != 3 || schedule.shown(m) != schedule.after || snapshots != more {
+			if m.sequence != 3 || schedule.shown(m) != schedule.after || snapshots != 0 {
 				t.Fatalf("after the polls: sequence %d shown %q, %d snapshots", m.sequence, schedule.shown(m), snapshots)
-			}
-			// When the snapshot was read after the routine, the routine's
-			// answer, which came later on main, cleared the notice there.
-			if m.detachedMutation != "" || (!schedule.read && !strings.Contains(m.notice, "authoritative host projection resynchronized")) {
-				t.Fatalf("the ordinary snapshot did not settle the acknowledgement: detached %q notice %q", m.detachedMutation, m.notice)
 			}
 		})
 	}
 }
 
 // An answer to a request sent before a resynchronization numbered its
-// sequence in the store the host replaced, so a snapshot that waited after
-// it and keeps it leaves the cursor where the resynchronization put it.
-func TestAWaitedSnapshotAfterAResynchronizationKeepsTheCursorBack(t *testing.T) {
+// sequence in the store the host replaced, so it is known to include no
+// position of the new store, and a snapshot that waited after it replaces
+// what it wrote: the new store's results show at once, at the snapshot's
+// sequence, and no poll takes another snapshot.
+func TestAWaitedSnapshotAfterAResynchronizationReplacesAnOlderAnswer(t *testing.T) {
 	old, added := store.Result{ID: 7, Kind: "note"}, store.Result{ID: 1, Kind: "note"}
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	h.sequence = 5
@@ -161,14 +151,16 @@ func TestAWaitedSnapshotAfterAResynchronizationKeepsTheCursorBack(t *testing.T) 
 	if m = update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{}, Resnapshot: true}}); !m.reads.wanted[readSnapshot] {
 		t.Fatalf("setup: the resynchronization asked for no snapshot (reads %+v)", m.reads)
 	}
-	m = update(t, m, results)
+	if m = update(t, m, results); fmt.Sprint(resultIDs(m.results)) != "[7]" {
+		t.Fatalf("setup: the late list shows results %v", resultIDs(m.results))
+	}
 	m = h.serve(t, update(t, m, held))
-	if m.sequence != 0 || fmt.Sprint(resultIDs(m.results)) != "[7]" {
+	if m.sequence != 2 || fmt.Sprint(resultIDs(m.results)) != "[1]" {
 		t.Fatalf("after the waited snapshot: sequence %d results %v", m.sequence, resultIDs(m.results))
 	}
-	m, _ = cursorPolls(t, h, m, 2)
-	if m.sequence != 2 || fmt.Sprint(resultIDs(m.results)) != "[1]" {
-		t.Fatalf("after the polls: sequence %d results %v", m.sequence, resultIDs(m.results))
+	m, snapshots := cursorPolls(t, h, m, 2)
+	if m.sequence != 2 || fmt.Sprint(resultIDs(m.results)) != "[1]" || snapshots != 0 {
+		t.Fatalf("after the polls: sequence %d results %v, %d snapshots", m.sequence, resultIDs(m.results), snapshots)
 	}
 }
 

@@ -11,10 +11,10 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
-// These tests follow the schedules of the thirteenth independent review of
-// the ordered reads, and neighbors of each, on the model alone, with
-// storeHost standing in for the host and each answer read when the test
-// says.
+// These tests follow the schedules of the thirteenth and fourteenth
+// independent reviews of the ordered reads, and neighbors of each, on the
+// model alone, with storeHost standing in for the host and each answer read
+// when the test says.
 
 // driven is a client a test drives one message at a time, against h.
 type driven struct {
@@ -83,120 +83,216 @@ func sentRequest(t *testing.T, sent []response, command string) response {
 	return sent[index]
 }
 
-// Review 13 finding P2 1, the reviewer's seven-step Results schedule, the
-// same ordering for the board, and an item written into a kept list, as on
-// main: an answer read before a store change and delivered between the
-// send and the answer of a snapshot that waits keeps a piece the snapshot
-// does not replace, because what replaced it last while the snapshot
-// waited was another answer. What stays is what that late answer wrote, so
-// the snapshot holds the cursor where the late answer was read, and the
-// next poll's snapshot shows the change. One more snapshot settles it.
-func TestAWaitedSnapshotHoldsTheCursorForWhatArrivesBeforeIt(t *testing.T) {
-	for _, schedule := range []struct {
-		name string
-		// open is the surface whose read is held and then read again;
-		// command is that read; commit changes the host at sequence 2;
-		// shown is what the client shows of it.
-		open, command string
-		commit        func(h *storeHost)
-		shown         func(m model) string
-	}{
-		{"Results", "Results", "list-results",
-			func(h *storeHost) {
-				h.results = append([]store.Result{{ID: 2, Kind: "note", Content: "result 2"}}, h.results...)
-			},
-			func(m model) string { return fmt.Sprint(sortedResults(m.results)) }},
-		{"Board", "Tasks", "board",
-			func(h *storeHost) {
-				h.tasks = append(slices.Clone(h.tasks), store.WorkTask{ID: 2, Title: "task 2", Lifecycle: "open", Group: store.GroupWaiting})
-			},
-			func(m model) string { return fmt.Sprint(sortedTasks(m.board)) }},
-	} {
-		t.Run(schedule.name, func(t *testing.T) {
-			h := &storeHost{sequence: 1, next: 2, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, tasks: []store.WorkTask{{ID: 1, Title: "task 1", Lifecycle: "open", Group: store.GroupWaiting}}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
-			d := drivenClient(t, h)
-			// 1. Open the surface and hold its answer, read at 1.
-			first := h.answer(sentRequest(t, d.run(d.m.gotoSurface(schedule.open)), schedule.command), "")
-			// 2. Open Connections, answer its provider questions, hold its list.
-			sent := d.run(d.m.gotoSurface("Connections"))
-			list := sentRequest(t, sent, "list-connections")
-			d.deliver(h.answer(sentRequest(t, sent, "list-provider-questions"), ""))
-			// 3. The store changes at 2; the poll's snapshot waits for the slot.
-			h.sequence = 2
-			schedule.commit(h)
-			if sent := d.deliver(h.poll(d.m)); len(sent) != 0 || !d.m.reads.wanted[readSnapshot] {
-				t.Fatalf("setup: the poll's snapshot did not wait (sent %d, reads %+v)", len(sent), d.m.reads)
-			}
-			// 4. Open the surface again and answer it at 2.
-			d.answerAll(d.run(d.m.gotoSurface(schedule.open)))
-			want := schedule.shown(d.m)
-			// 5. Release the list; the snapshot is sent and held.
-			waited := sentRequest(t, d.deliver(h.answer(list, "")), "snapshot")
-			// 6. The first answer, read at 1, arrives, then the snapshot at 2.
-			d.deliver(first)
-			stale := schedule.shown(d.m)
-			if d.deliver(h.answer(waited, "")); d.m.sequence != 1 || schedule.shown(d.m) != stale {
-				t.Fatalf("the snapshot that waited left sequence %d showing %s; want what arrived before it, %s, at 1", d.m.sequence, schedule.shown(d.m), stale)
-			}
-			// 7. Four polls from the client's own cursor.
-			if snapshots := d.cursorPolls(4); d.m.sequence != 2 || schedule.shown(d.m) != want || snapshots != 1 {
-				t.Fatalf("after the polls: sequence %d showing %s, want %s at 2; %d snapshots", d.m.sequence, schedule.shown(d.m), want, snapshots)
-			}
-		})
+// keptSchedule is one schedule of review 14's finding and its neighbors:
+// an answer read before a store change, the old answer, and an answer read
+// after it, the fresh one, both written while a snapshot waits, with the
+// old one delivered after the snapshot is sent.
+type keptSchedule struct {
+	// kind is Results, Tasks or Routines: for Routines the old answer is a
+	// routine inspection and the fresh one the Routines list. view makes
+	// the fresh Results answer the summaries view's.
+	kind string
+	view bool
+	// cursor places the cursor shown when the snapshot arrives against
+	// the sequence the old answer is known to include: Above (the
+	// reviewer's seven steps), Equal, or Below.
+	cursor string
+	// ending is how the snapshot ends: Stale delivers the old answer last
+	// before the snapshot's, Fresh reads the fresh answer again after the
+	// old one, Newer does so after the host has read the snapshot and the
+	// store has changed again, and Rejected and Lost fail the snapshot.
+	ending string
+}
+
+func (s keptSchedule) name() string {
+	name := s.kind
+	if s.view {
+		name += "View"
 	}
+	return name + "/" + s.cursor + "/" + s.ending
+}
 
-	// A routine inspection read at 1 and delivered after the snapshot is
-	// sent is upserted into the Routines list the snapshot keeps; the
-	// snapshot holds the cursor where the inspection was read.
-	t.Run("AnItemOverAKeptList", func(t *testing.T) {
-		h := &storeHost{sequence: 1, next: 1, routines: []store.RoutineView{routineView("rt_a", "active")}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
-		d := drivenClient(t, h)
-		typed, cmd := typeCommand(t, d.m, "/routine-inspect rt_a")
-		inspection := h.answer(sentRequest(t, d.run(typed, cmd), "routine-inspect"), "rt_a")
-		sent := d.run(d.m.gotoSurface("Connections"))
-		list := sentRequest(t, sent, "list-connections")
-		d.deliver(h.answer(sentRequest(t, sent, "list-provider-questions"), ""))
-		h.sequence, h.routines = 2, []store.RoutineView{routineView("rt_a", "paused")}
-		if sent := d.deliver(h.poll(d.m)); len(sent) != 0 {
-			t.Fatalf("setup: the poll's snapshot did not wait (sent %d)", len(sent))
-		}
-		d.answerAll(d.run(d.m.gotoSurface("Routines")))
-		waited := sentRequest(t, d.deliver(h.answer(list, "")), "snapshot")
-		if d.deliver(inspection); routineStates(d.m) != "rt_a=active" {
-			t.Fatalf("setup: the late inspection shows %q", routineStates(d.m))
-		}
-		if d.deliver(h.answer(waited, "")); d.m.sequence != 1 || routineStates(d.m) != "rt_a=active" {
-			t.Fatalf("the snapshot that waited moved the cursor to %d past the inspection read at 1 (routines %q)", d.m.sequence, routineStates(d.m))
-		}
-		if snapshots := d.cursorPolls(4); d.m.sequence != 2 || routineStates(d.m) != "rt_a=paused" || snapshots != 1 {
-			t.Fatalf("after the polls: sequence %d routines %q, %d snapshots", d.m.sequence, routineStates(d.m), snapshots)
-		}
-	})
+// change makes the next store change, at sequence h.sequence+1, to the
+// schedule's kind: a summary result, a waiting task, or rt_a paused at an
+// even sequence and active at an odd one beside a new routine.
+func (s keptSchedule) change(h *storeHost) {
+	h.sequence++
+	id := h.sequence
+	switch s.kind {
+	case "Results":
+		h.results = append([]store.Result{{ID: id, Kind: "summary", Content: fmt.Sprint("result ", id)}}, h.results...)
+	case "Tasks":
+		h.tasks = append(slices.Clone(h.tasks), store.WorkTask{ID: id, Title: fmt.Sprint("task ", id), Lifecycle: "open", Group: store.GroupWaiting})
+	case "Routines":
+		state := map[bool]string{true: "paused", false: "active"}[id%2 == 0]
+		h.routines = append([]store.RoutineView{routineView("rt_a", state)}, append(slices.Clone(h.routines[1:]), routineView(fmt.Sprint("rt_", id), "active"))...)
+	}
+}
 
-	// What stays is what the last whole write shows: an older answer that a
-	// newer one replaced before the snapshot arrived holds nothing back, so
-	// the snapshot moves the cursor to its own position and no poll takes
-	// another.
-	t.Run("AnOlderAnswerReplacedBeforeTheSnapshot", func(t *testing.T) {
-		h := &storeHost{sequence: 1, next: 2, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
-		d := drivenClient(t, h)
-		first := h.answer(sentRequest(t, d.run(d.m.gotoSurface("Results")), "list-results"), "")
+// shown is what the client shows of the schedule's kind.
+func (s keptSchedule) shown(m model) string {
+	switch s.kind {
+	case "Results":
+		return fmt.Sprint(sortedResults(m.results))
+	case "Tasks":
+		return fmt.Sprint(sortedTasks(m.board))
+	}
+	return fmt.Sprint(sortedRoutines(m.routines))
+}
+
+// hosted is what a snapshot of h shows of the schedule's kind, or, with
+// view, what the summaries view shows of h's results.
+func (s keptSchedule) hosted(h *storeHost, view bool) string {
+	if view {
+		return fmt.Sprint(sortedResults(h.summaries()))
+	}
+	return s.shown(shownBy(h.snapshot()))
+}
+
+// old sends the old answer's request, and the host reads it now.
+func (s keptSchedule) old(d *driven) response {
+	if s.kind == "Routines" {
+		typed, cmd := typeCommand(d.t, d.m, "/routine-inspect rt_a")
+		return d.h.answer(sentRequest(d.t, d.run(typed, cmd), "routine-inspect"), "rt_a")
+	}
+	return d.h.answer(sentRequest(d.t, d.run(d.m.gotoSurface(s.kind)), map[string]string{"Results": "list-results", "Tasks": "board"}[s.kind]), "")
+}
+
+// fresh reads the fresh answer and applies it.
+func (s keptSchedule) fresh(d *driven) {
+	if s.view {
+		typed, cmd := typeCommand(d.t, d.m, "/view-open summaries")
+		d.answerAll(d.run(typed, cmd))
+		return
+	}
+	d.answerAll(d.run(d.m.gotoSurface(s.kind)))
+}
+
+// run drives the schedule and checks what the client shows after the
+// snapshot and after four polls from its own cursor.
+func (s keptSchedule) run(t *testing.T) {
+	h := &storeHost{sequence: 1, next: 1, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, tasks: []store.WorkTask{{ID: 1, Title: "task 1", Lifecycle: "open", Group: store.GroupWaiting}}, routines: []store.RoutineView{routineView("rt_a", "active")}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
+	d := drivenClient(t, h)
+	connections := func() response {
 		sent := d.run(d.m.gotoSurface("Connections"))
-		list := sentRequest(t, sent, "list-connections")
 		d.deliver(h.answer(sentRequest(t, sent, "list-provider-questions"), ""))
-		h.sequence, h.results = 2, append([]store.Result{{ID: 2, Kind: "note", Content: "result 2"}}, h.results...)
-		d.deliver(h.poll(d.m))
-		d.answerAll(d.run(d.m.gotoSurface("Results")))
-		waited := sentRequest(t, d.deliver(h.answer(list, "")), "snapshot")
-		d.deliver(first)
-		d.answerAll(d.run(d.m.gotoSurface("Results")))
-		if d.deliver(h.answer(waited, "")); d.m.sequence != 2 || len(d.m.results) != 2 {
-			t.Fatalf("the snapshot that waited left sequence %d results %v", d.m.sequence, sortedResults(d.m.results))
+		return sentRequest(t, sent, "list-connections")
+	}
+	waits := func(sent []response) {
+		t.Helper()
+		if len(sent) != 0 || !d.m.reads.wanted[readSnapshot] {
+			t.Fatalf("setup: the snapshot did not wait (sent %d, reads %+v)", len(sent), d.m.reads)
 		}
-		if snapshots := d.cursorPolls(4); d.m.sequence != 2 || len(d.m.results) != 2 || snapshots != 0 {
-			t.Fatalf("after the polls: sequence %d results %v, %d snapshots", d.m.sequence, sortedResults(d.m.results), snapshots)
+	}
+	var old, list response
+	switch s.cursor {
+	case "Above":
+		// 1. Open the surface, read at 1, and hold the answer. 2. The
+		// store changes; the poll's snapshot shows it. 3. Open
+		// Connections and hold its list. 4. Open Thread: its snapshot
+		// waits. 5. Read the surface again.
+		old = s.old(d)
+		s.change(h)
+		d.answerAll(d.deliver(h.poll(d.m)))
+		list = connections()
+		waits(d.run(d.m.gotoSurface("Thread")))
+		s.fresh(d)
+	case "Equal":
+		old = s.old(d)
+		list = connections()
+		s.change(h)
+		waits(d.deliver(h.poll(d.m)))
+		s.fresh(d)
+	case "Below":
+		list = connections()
+		s.change(h)
+		waits(d.deliver(h.poll(d.m)))
+		old = s.old(d)
+		s.change(h)
+		waits(d.deliver(h.poll(d.m)))
+		s.fresh(d)
+	}
+	// 6. Release the list, so the snapshot is sent; deliver the old answer
+	// and then the snapshot's.
+	waited := sentRequest(t, d.deliver(h.answer(list, "")), "snapshot")
+	answer := h.answer(waited, "")
+	d.deliver(old)
+	stale := s.shown(d.m)
+	switch s.ending {
+	case "Fresh":
+		s.fresh(d)
+	case "Newer":
+		s.change(h)
+		s.fresh(d)
+	default:
+		answer = h.answer(waited, "")
+	}
+	before := d.m.sequence
+	switch s.ending {
+	case "Rejected":
+		answer.err, answer.value = &protocol.Rejection{Message: "database is locked"}, protocol.Response{}
+	case "Lost":
+		answer.err, answer.value = errors.New("connection refused"), protocol.Response{}
+	}
+	d.deliver(answer)
+	// What main shows at the end: the host's list, except after a rejected
+	// snapshot with nothing newer to report, where main keeps the old
+	// answer it applied last too.
+	final, snapshots := s.hosted(h, false), 1
+	switch {
+	case s.ending == "Stale" || s.ending == "Fresh":
+		want := s.hosted(h, s.view && s.ending == "Fresh")
+		if d.m.sequence != h.sequence || s.shown(d.m) != want {
+			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, h.sequence)
 		}
-	})
+		final, snapshots = want, 0
+	case s.ending == "Newer":
+		// The fresh answer, read after the snapshot, stays; the next poll
+		// reports the change it shows, as on main.
+		if want := s.hosted(h, s.view); d.m.sequence != h.sequence-1 || s.shown(d.m) != want {
+			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, h.sequence-1)
+		}
+	case d.m.sequence != before || s.shown(d.m) != stale:
+		t.Fatalf("after the failed snapshot: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), stale, before)
+	case s.ending == "Rejected" && before == h.sequence:
+		final, snapshots = stale, 0
+	}
+	// 7. Four polls from the client's own cursor.
+	if got := d.cursorPolls(4); d.m.sequence != h.sequence || s.shown(d.m) != final || got != snapshots {
+		t.Fatalf("after the polls: sequence %d showing %s, %d snapshots; want %s at %d, %d snapshots", d.m.sequence, s.shown(d.m), got, final, h.sequence, snapshots)
+	}
+}
+
+// Review 14 finding P2, the reviewer's seven steps for Results, Tasks, and
+// an old routine inspection over a fresh Routines list, as on main: an
+// answer read before a store change and delivered after a waited snapshot
+// is sent leaves what is shown known to include only the sequence it was
+// read at. The snapshot replaces it with its own list at once, whether the
+// cursor was above, equal to or below that sequence, and no poll takes
+// another snapshot. Neighbors: a fresh answer read again after the old one
+// is kept and costs no snapshot, and one read after the host read the
+// snapshot shows what is newer at once; a rejected snapshot leaves the old
+// answer, as main does, until a poll reports something newer; a lost one
+// leaves it until the recovery snapshot; and a saved view opened while the
+// snapshot waits stays when it is known to be as new as the snapshot, and
+// is replaced as the Results list is otherwise.
+func TestAWaitedSnapshotKeepsOnlyWhatIsKnownToBeAsNew(t *testing.T) {
+	var schedules []keptSchedule
+	for _, kind := range []string{"Results", "Tasks", "Routines"} {
+		for _, cursor := range []string{"Above", "Equal", "Below"} {
+			for _, ending := range []string{"Stale", "Fresh", "Newer", "Rejected", "Lost"} {
+				schedules = append(schedules, keptSchedule{kind: kind, cursor: cursor, ending: ending})
+			}
+		}
+	}
+	for _, cursor := range []string{"Above", "Equal", "Below"} {
+		for _, ending := range []string{"Stale", "Fresh", "Newer"} {
+			schedules = append(schedules, keptSchedule{kind: "Results", view: true, cursor: cursor, ending: ending})
+		}
+	}
+	for _, schedule := range schedules {
+		t.Run(schedule.name(), schedule.run)
+	}
 }
 
 // answerPieces is the one table of what each answer to a connection read

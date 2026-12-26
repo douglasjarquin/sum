@@ -29,10 +29,9 @@ func question(id, state string) store.ProviderQuestion {
 // neighbors, as on main: an answer that upserts one routine or provider
 // question while a snapshot waits is applied on top of the snapshot's list,
 // so the rest of that list is the snapshot's; an inspection of a result or a
-// task writes no list at all. The update position advances past the
-// snapshot's sequence only as far as every write kept is known to include,
-// so an item or list read before the poll that reported the change holds it
-// back until the next poll's snapshot shows the change.
+// task writes no list at all. A list kept must be known to include the
+// snapshot's sequence, so a list read before the poll that reported the
+// change is replaced by the snapshot's, which shows the change at once.
 func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 	routines := func(m model) string {
 		var out []string
@@ -120,8 +119,9 @@ func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 		},
 		{
 			// A whole list read before the change and an item read after
-			// it: the list is kept with the item on top, and it is known
-			// to include only the list's sequence.
+			// it: the list is known to include only the sequence it was
+			// read at, so the snapshot's replaces it, and the snapshot,
+			// read after the item, already includes the item.
 			name: "ListBeforeThePollThenItem",
 			commit: func(h *readHost) {
 				h.routines = []store.RoutineView{routineView("rt_a", "active"), routineView("rt_b", "active")}
@@ -133,7 +133,7 @@ func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 				return []response{inspect(routineView("rt_a", "active"), known)}
 			},
 			shown:  routines,
-			waited: "rt_a=active", waitedAt: 1, final: "rt_a=active rt_b=active", snapshots: 1,
+			waited: "rt_a=active rt_b=active", waitedAt: 2, final: "rt_a=active rt_b=active",
 		},
 		{
 			name: "ProviderQuestion",
