@@ -377,7 +377,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		SkillSources:      []store.SkillSource{{Name: "later", Root: "/later"}},
 		Views:             []store.View{{Name: "notes", KindFilter: "note"}},
 	}
-	after := before.applySnapshot(snapshot, true, keep{}).reconcileSelections()
+	after := before.applySnapshot(snapshot, true, before.history, keep{}).reconcileSelections()
 
 	field := func(m model, name string) string {
 		var b strings.Builder
@@ -421,10 +421,10 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	waited := before
 	asked := waited.written.count
 	for p := range pieceKinds {
-		waited.written.read(p, snapshot.Sequence)
+		waited.written.record(response{history: waited.history, known: snapshot.Sequence}.read(p))
 	}
 	k := waited.kept(answer, asked, waited.written.count)
-	restored := waited.applySnapshot(snapshot, true, k).reconcileSelections().keepWritten(before, k, false, false)
+	restored := waited.applySnapshot(snapshot, true, waited.history, k).reconcileSelections().keepWritten(before, k, false, false)
 	for _, name := range append(kept, "taskGroup", "notice") {
 		if field(restored, name) != field(before, name) {
 			t.Errorf("keepWritten did not put back %s: %s, was %s", name, field(restored, name), field(before, name))

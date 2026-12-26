@@ -137,30 +137,42 @@ func TestAWaitedSnapshotShowsAChangeAfterAnAnswerItWouldKeep(t *testing.T) {
 // sequence in the store the host replaced, so it is known to include no
 // position of the new store, and a snapshot that waited after it replaces
 // what it wrote: the new store's results show at once, at the snapshot's
-// sequence, and no poll takes another snapshot.
+// sequence, and no poll takes another snapshot. Review 15's regression
+// inserts a poll that rebuilds the client's sequence in the new store before
+// the old answer arrives, so the old answer's sequence and the snapshot's
+// compare as if from one store.
 func TestAWaitedSnapshotAfterAResynchronizationReplacesAnOlderAnswer(t *testing.T) {
-	old, added := store.Result{ID: 7, Kind: "note"}, store.Result{ID: 1, Kind: "note"}
-	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
-	h.sequence = 5
-	h.results = []store.Result{old}
-	m := readsClientOn(t, h, "cn_a")
-	m = heldOpenedList(t, m)
-	held := h.answer(t, m)
-	results := response{command: "list-results", known: m.known, value: protocol.Response{Results: []store.Result{old}}}
-	h.sequence, h.results = 2, []store.Result{added}
-	if m = update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{}, Resnapshot: true}}); !m.reads.wanted[readSnapshot] {
-		t.Fatalf("setup: the resynchronization asked for no snapshot (reads %+v)", m.reads)
-	}
-	if m = update(t, m, results); fmt.Sprint(resultIDs(m.results)) != "[7]" {
-		t.Fatalf("setup: the late list shows results %v", resultIDs(m.results))
-	}
-	m = h.serve(t, update(t, m, held))
-	if m.sequence != 2 || fmt.Sprint(resultIDs(m.results)) != "[1]" {
-		t.Fatalf("after the waited snapshot: sequence %d results %v", m.sequence, resultIDs(m.results))
-	}
-	m, snapshots := cursorPolls(t, h, m, 2)
-	if m.sequence != 2 || fmt.Sprint(resultIDs(m.results)) != "[1]" || snapshots != 0 {
-		t.Fatalf("after the polls: sequence %d results %v, %d snapshots", m.sequence, resultIDs(m.results), snapshots)
+	for _, rebuilt := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Resynchronized", true: "PollRebuildsTheSequence"}[rebuilt], func(t *testing.T) {
+			old, added := store.Result{ID: 7, Kind: "note"}, store.Result{ID: 1, Kind: "note"}
+			h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+			h.sequence = 5
+			h.results = []store.Result{old}
+			m := readsClientOn(t, h, "cn_a")
+			m = heldOpenedList(t, m)
+			held := h.answer(t, m)
+			results := response{command: "list-results", history: m.history, known: m.known, value: protocol.Response{Results: []store.Result{old}}}
+			h.sequence, h.results = 2, []store.Result{added}
+			if m = update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{}, Resnapshot: true}}); !m.reads.wanted[readSnapshot] {
+				t.Fatalf("setup: the resynchronization asked for no snapshot (reads %+v)", m.reads)
+			}
+			if rebuilt {
+				if m = update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{{Sequence: 1}, {Sequence: 2}}}}); m.known != 2 {
+					t.Fatalf("setup: the poll rebuilt known %d", m.known)
+				}
+			}
+			if m = update(t, m, results); fmt.Sprint(resultIDs(m.results)) != "[7]" {
+				t.Fatalf("setup: the late list shows results %v", resultIDs(m.results))
+			}
+			m = h.serve(t, update(t, m, held))
+			if m.sequence != 2 || fmt.Sprint(resultIDs(m.results)) != "[1]" {
+				t.Fatalf("after the waited snapshot: sequence %d results %v", m.sequence, resultIDs(m.results))
+			}
+			m, snapshots := cursorPolls(t, h, m, 2)
+			if m.sequence != 2 || fmt.Sprint(resultIDs(m.results)) != "[1]" || snapshots != 0 {
+				t.Fatalf("after the polls: sequence %d results %v, %d snapshots", m.sequence, resultIDs(m.results), snapshots)
+			}
+		})
 	}
 }
 

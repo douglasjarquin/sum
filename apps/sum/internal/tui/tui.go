@@ -40,9 +40,11 @@ type response struct {
 	// readToken identifies the connection-state read this answers (see
 	// sendRead); it is zero for every other request.
 	readToken uint64
-	// known is the model's known when the request was sent: its answer was
-	// read with at least that sequence in the store.
-	known int64
+	// history and known are the model's when the request was sent: its
+	// answer was read from that store history with at least that sequence in
+	// it.
+	history uint64
+	known   int64
 	// losses is the model's count of lost hosts when the request was sent.
 	losses uint64
 	// operator is set for a request the operator made: any request but a
@@ -199,9 +201,12 @@ type model struct {
 	// written records writes of what an answer to a read that waited would
 	// otherwise undo (see keepWritten).
 	written written
-	// known is the highest store sequence a poll reported or a snapshot
-	// applied, since the last resynchronization.
-	known int64
+	// history counts the resynchronizations: a store sequence is comparable
+	// only with another from the same history, and a resynchronization
+	// starts a new one. known is the highest sequence of this history a poll
+	// reported or a snapshot read from it applied.
+	history uint64
+	known   int64
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -304,7 +309,7 @@ func (m model) request(req protocol.Request, send bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", known: m.known, losses: m.reads.losses, operator: !read}
+		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", history: m.history, known: m.known, losses: m.reads.losses, operator: !read}
 	}
 }
 func nextPoll() tea.Cmd { return tea.Tick(time.Second, func(time.Time) tea.Msg { return pollTick{} }) }
@@ -360,18 +365,18 @@ func rejectionOf(err error) *protocol.Rejection {
 	return nil
 }
 
-// applySnapshot installs snapshot, apart from the pieces k keeps, and
-// applies k's items again on top of its lists (see kept); each piece it
-// installs is a whole write, which supersedes the item writes before it
-// (see landed). The caller
-// reconciles the selections once, against the projection this leaves.
-func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, k keep) model {
+// applySnapshot installs snapshot, read from store history history, apart
+// from the pieces k keeps, and applies k's items again on top of its lists
+// (see kept); each piece it installs is a whole write, which supersedes the
+// item writes before it (see landed). The caller reconciles the selections
+// once, against the projection this leaves.
+func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, history uint64, k keep) model {
 	install := func(p piece) bool {
 		if k.pieces.has(p) {
 			return false
 		}
 		if p >= pieceResults {
-			m.written.record(pieceWrite{piece: p, known: snapshot.Sequence, slot: true})
+			m.written.record(pieceWrite{piece: p, history: history, known: snapshot.Sequence, slot: true})
 		}
 		return true
 	}
@@ -379,7 +384,9 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, k k
 		m.decisionPage = 0
 	}
 	m.sequence = snapshot.Sequence
-	m.known = max(m.known, snapshot.Sequence)
+	if history == m.history {
+		m.known = max(m.known, snapshot.Sequence)
+	}
 	m.threadID = snapshot.ThreadID
 	m.threadRevision = snapshot.ThreadRevision
 	m.engineConfigured = engineConfigured
@@ -564,10 +571,6 @@ func (m model) answered(msg response) model {
 
 func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	m = m.answered(msg)
-	// known is the sequence this answer's lists and board include; a
-	// resynchronization since its request was sent lowers it (see
-	// keepWritten).
-	known := min(msg.known, m.known)
 	if msg.err != nil {
 		rejection := rejectionOf(msg.err)
 		if rejection == nil {
@@ -621,19 +624,19 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-projects" {
 		m.projects = msg.value.Projects
-		m.written.read(pieceProjects, known)
+		m.written.record(msg.read(pieceProjects))
 	}
 	if msg.command == "list-skills" {
 		m.skills = msg.value.SkillSources
-		m.written.read(pieceSkills, known)
+		m.written.record(msg.read(pieceSkills))
 	}
 	if msg.command == "list-skill-sources" || msg.command == "edit-skill" {
 		m.skills = msg.value.SkillSources
-		m.written.read(pieceSkills, known)
+		m.written.record(msg.read(pieceSkills))
 	}
 	if msg.command == "list-memory-sources" {
 		m.memory = msg.value.Memories
-		m.written.read(pieceMemory, known)
+		m.written.record(msg.read(pieceMemory))
 	}
 	if msg.command == "inspect-memory" || msg.command == "edit-memory" {
 		m.memoryItem = msg.value.Memory
@@ -641,7 +644,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	if msg.command == "list-results" {
 		m.results = append([]store.Result{}, msg.value.Results...)
 		m.resultsTruncated = false
-		m.written.read(pieceResults, known)
+		m.written.record(msg.read(pieceResults))
 	}
 	if msg.value.ResultInspection != nil || msg.value.ResultExport != nil {
 		m.resultInspection = msg.value.ResultInspection
@@ -649,7 +652,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-views" {
 		m.views = msg.value.Views
-		m.written.read(pieceViews, known)
+		m.written.record(msg.read(pieceViews))
 	}
 	if msg.command == "inspect-view" {
 		m.view = msg.value.View
@@ -677,7 +680,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-provider-questions" {
 		m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
-		m.written.read(pieceQuestions, known)
+		m.written.record(msg.read(pieceQuestions))
 	}
 	if msg.command == "reconcile-action" && msg.value.ActionIntent != nil {
 		m.notice = "Action " + safeText(msg.value.ActionIntent.ActionCallID) + " reconciled as " + safeText(msg.value.ActionIntent.State)
@@ -685,7 +688,9 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
 		question := *msg.value.ProviderQuestion
 		m.questions = upsertProviderQuestion(m.questions, question)
-		m.written.record(pieceWrite{piece: pieceQuestions, known: known, question: &question})
+		write := msg.read(pieceQuestions)
+		write.question = &question
+		m.written.record(write)
 	}
 	if msg.value.Skill != nil {
 		m.skill = msg.value.Skill
@@ -699,12 +704,12 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		if msg.command == "open-view" {
 			m.results = msg.value.Results
 			m.resultsTruncated = false
-			m.written.read(pieceResults, known)
+			m.written.record(msg.read(pieceResults))
 		}
 	}
 	if msg.value.Board != nil {
 		m.board = msg.value.Board
-		m.written.read(pieceBoard, known)
+		m.written.record(msg.read(pieceBoard))
 	}
 	if msg.value.Task != nil {
 		m.task = msg.value.Task
@@ -717,13 +722,15 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "routine-list" {
 		m.routines = append([]store.RoutineView{}, msg.value.RoutineViews...)
-		m.written.read(pieceRoutines, known)
+		m.written.record(msg.read(pieceRoutines))
 	}
 	if msg.value.RoutineView != nil {
 		view := *msg.value.RoutineView
 		m.routine = &view
 		m.routines = upsertRoutineView(m.routines, view)
-		m.written.record(pieceWrite{piece: pieceRoutines, known: known, routine: &view})
+		write := msg.read(pieceRoutines)
+		write.routine = &view
+		m.written.record(write)
 	}
 	if msg.command == "routine-preview" {
 		m.routinePreview = append([]store.RoutineFirePreview{}, msg.value.RoutinePreview...)
@@ -733,7 +740,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		m.routineRun = &detail
 	}
 	if msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence {
-		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured, msg.keep)
+		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured, msg.history, msg.keep)
 		if m.detachedMutation != "" && msg.command == "snapshot" {
 			m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
 			m.detachedMutation = ""
@@ -824,8 +831,8 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 		// client lost it or it restarted.
 		m = m.invalidateReads()
 		if msg.updates.Resnapshot {
+			m.history++
 			m.sequence, m.known = 0, 0
-			m.written.forget()
 		}
 		m.reads.owed, m.reads.owedAt = true, m.written.count
 	}

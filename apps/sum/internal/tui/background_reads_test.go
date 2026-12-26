@@ -43,14 +43,15 @@ func newReadHost(connections ...store.Connection) *readHost {
 	return &readHost{sequence: 1, connections: connections, custody: map[string]string{}, grants: map[string][]store.ConnectionGrant{}, fail: map[string]error{}}
 }
 
-// answer is the host's answer to the read m has in flight.
+// answer is the host's answer to the read m has in flight, sent in the
+// store history m is in now.
 func (h *readHost) answer(t *testing.T, m model) response {
 	t.Helper()
 	if !m.reads.inFlight {
 		t.Fatal("no read is in flight")
 	}
 	kind, id := m.reads.inFlightKind, m.reads.inFlightConnection
-	msg := response{command: readCommands[kind], connectionID: id, readToken: m.reads.token, losses: m.reads.losses, operator: m.reads.inFlightOrigin == readTyped}
+	msg := response{command: readCommands[kind], connectionID: id, readToken: m.reads.token, history: m.history, losses: m.reads.losses, operator: m.reads.inFlightOrigin == readTyped}
 	if err := h.fail[msg.command]; err != nil {
 		msg.err = err
 		return msg

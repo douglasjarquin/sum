@@ -157,10 +157,15 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 			t.Fatalf("setup: the snapshot was not sent (reads %+v)", m.reads)
 		}
 		h.sequence, h.routines = 1, nil
+		sentIn := m.history
 		if m = update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{}, Resnapshot: true}}); !m.reads.discard {
 			t.Fatalf("setup: the resynchronization did not discard the snapshot in flight (reads %+v)", m.reads)
 		}
-		if m = update(t, m, h.answer(t, m)); routineStates(m) != "" || m.sequence != 1 {
+		// The snapshot was sent before the resynchronization, and the host
+		// read it from the new store.
+		answer := h.answer(t, m)
+		answer.history = sentIn
+		if m = update(t, m, answer); routineStates(m) != "" || m.sequence != 1 {
 			t.Fatalf("a routine from the replaced store came back: sequence %d routines %q", m.sequence, routineStates(m))
 		}
 		if m = h.serve(t, m); routineStates(m) != "" || m.sequence != 1 {

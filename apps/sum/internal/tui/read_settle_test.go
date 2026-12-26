@@ -33,6 +33,8 @@ type storeHost struct {
 	memory    []store.Memory
 	skills    []store.SkillSource
 	projects  []store.Project
+	// replaced is set when the store is replaced, until a poll reports it.
+	replaced bool
 }
 
 func (h *storeHost) board() *store.Board {
@@ -225,8 +227,19 @@ func (h *storeHost) changeRoutine(rng *rand.Rand, id string) string {
 	return "routine " + id + " paused or resumed"
 }
 
+// replace replaces the store with one at sequence, whose next change is
+// sequence+1: the next poll tells the client to resynchronize, as a host
+// does whose store numbers its sequences anew.
+func (h *storeHost) replace(sequence int64) {
+	h.sequence, h.replaced = sequence, true
+}
+
+// poll answers a poll from m's cursor: told to resynchronize after the
+// store was replaced or when the cursor is above the host's sequence, as
+// store.Updates is, and otherwise every update since the cursor.
 func (h *storeHost) poll(m model) pollResponse {
-	if m.sequence > h.sequence {
+	if h.replaced || m.sequence > h.sequence {
+		h.replaced = false
 		return pollResponse{updates: &store.Updates{Items: []store.Update{}, Resnapshot: true}}
 	}
 	items := []store.Update{}

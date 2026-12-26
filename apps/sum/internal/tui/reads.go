@@ -730,12 +730,14 @@ func answerPieces(msg response, shown int64) pieces {
 // reconcileSelections. A whole write replaces the piece: the operator's
 // group or page, the notice, or a list or board an answer read from the
 // store. An item write upserts one routine or provider question into its
-// list. known is the store sequence a write from the store is known to
-// include. slot marks a snapshot's: the host read it before any read that
-// waited for the slot behind it.
+// list. A write from the store was read from store history history and is
+// known to include sequence known of it (includes). slot marks a
+// snapshot's: the host read it before any read that waited for the slot
+// behind it.
 type pieceWrite struct {
 	at       uint64
 	piece    piece
+	history  uint64
 	known    int64
 	slot     bool
 	routine  *store.RoutineView
@@ -743,6 +745,18 @@ type pieceWrite struct {
 }
 
 func (w pieceWrite) whole() bool { return w.routine == nil && w.question == nil }
+
+// includes reports whether w is known to include sequence position of store
+// history history. A sequence says nothing about another history, so a
+// write read before a resynchronization includes nothing read after it.
+func (w pieceWrite) includes(history uint64, position int64) bool {
+	return w.history == history && w.known >= position
+}
+
+// read is a whole write of p from msg, an answer read from the store.
+func (msg response) read(p piece) pieceWrite {
+	return pieceWrite{piece: p, history: msg.history, known: msg.known}
+}
 
 // written counts the writes of pieces, and keeps those a read asked for and
 // not yet answered may still keep (pruneWritten).
@@ -753,36 +767,25 @@ type written struct {
 
 func (w *written) record(write pieceWrite) {
 	if write.piece >= pieceResults && write.whole() {
-		w.landed(write.piece, write.known)
+		w.landed(write)
 	}
 	w.count++
 	write.at = w.count
 	w.log = append(slices.Clip(w.log), write)
 }
 
-// landed records that a whole projection of p known to include position is
-// shown: it supersedes every item write of p recorded before it that is not
-// known to have been read at or after position, which is never applied
-// again (see kept).
-func (w *written) landed(p piece, position int64) {
+// landed records that whole, a whole projection of its piece, is shown: it
+// supersedes every item write of that piece recorded before it that is not
+// known to include what whole does, which is never applied again (see
+// kept).
+func (w *written) landed(whole pieceWrite) {
 	w.log = slices.DeleteFunc(slices.Clone(w.log), func(write pieceWrite) bool {
-		return write.piece == p && !write.whole() && write.known < position
+		return write.piece == whole.piece && !write.whole() && !write.includes(whole.history, whole.known)
 	})
-}
-
-// forget runs when the host tells the client to resynchronize: an item read
-// from the store before is not comparable with any position after, so it is
-// never applied again.
-func (w *written) forget() {
-	w.log = slices.DeleteFunc(slices.Clone(w.log), func(write pieceWrite) bool { return !write.whole() })
 }
 
 // wrote records a whole write of p.
 func (w *written) wrote(p piece) { w.record(pieceWrite{piece: p}) }
-
-// read records a whole write of p from an answer read with at least the
-// store sequence known.
-func (w *written) read(p piece, known int64) { w.record(pieceWrite{piece: p, known: known}) }
 
 // between is the writes made after count after and up to count through.
 func (w written) between(after, through uint64) []pieceWrite {
@@ -848,16 +851,19 @@ func (m model) kept(msg response, asked, sent uint64) keep {
 	replaced := answerPieces(msg, m.sequence)
 	var k keep
 	waited, shown := m.written.between(asked, sent), m.written.between(asked, m.written.count)
+	// A request sent before the latest resynchronization may have been read
+	// from either store, so nothing is known to be as new as its answer.
+	current := msg.history == m.history
 	for p := range pieceKinds {
 		last := lastWhole(waited, p)
-		if last < 0 || waited[last].slot || !replaced.has(p) || p >= pieceResults && !knownSince(shown, p, msg.value.Snapshot.Sequence) {
+		if last < 0 || waited[last].slot || !replaced.has(p) || p >= pieceResults && !(current && knownSince(shown, p, m.history, msg.value.Snapshot.Sequence)) {
 			continue
 		}
 		k.pieces |= 1 << p
 	}
-	if snapshot := msg.value.Snapshot; snapshot != nil {
+	if snapshot := msg.value.Snapshot; snapshot != nil && current {
 		for _, write := range waited {
-			if replaced.has(write.piece) && !write.whole() && !k.pieces.has(write.piece) && write.known > snapshot.Sequence {
+			if replaced.has(write.piece) && !write.whole() && !k.pieces.has(write.piece) && write.includes(m.history, snapshot.Sequence+1) {
 				k.items = append(k.items, write)
 			}
 		}
@@ -866,11 +872,11 @@ func (m model) kept(msg response, asked, sent uint64) keep {
 }
 
 // knownSince reports whether what writes leave shown of p, its last whole
-// write and every item written into it after, is known to include
-// position.
-func knownSince(writes []pieceWrite, p piece, position int64) bool {
+// write and every item written into it after, is known to include position
+// of store history history.
+func knownSince(writes []pieceWrite, p piece, history uint64, position int64) bool {
 	for _, write := range writes[max(lastWhole(writes, p), 0):] {
-		if write.piece == p && write.known < position {
+		if write.piece == p && !write.includes(history, position) {
 			return false
 		}
 	}
