@@ -191,30 +191,36 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 		}
 	})
 
-	// Review 7: an inspection the operator asked for while a snapshot was in
-	// flight, whose answer the client discards across a reconnection, is
-	// read again after the recovery snapshot, which clears custody states.
-	t.Run("ReadsAnInspectionAgainAfterAReconnectionDiscardsIt", func(t *testing.T) {
+	// Reviews 7 and 9: an inspection in flight when the host is lost is
+	// discarded. Its answer, delivered after the poll that finds the host,
+	// shows no custody state, and the recovery snapshot that waited behind
+	// it reads the inspection again, which does.
+	t.Run("ReadsAnInspectionAgainAfterALossDiscardsIt", func(t *testing.T) {
 		connection := f.reconnecting
 		f.setCustody(t, connection, auth.StateReady)
 		m := f.client(t, connection)
-		m, snapshot := m.wantRead(readSnapshot, "")
 		m, inspection := m.wantRead(readInspection, connection.ConnectionID)
-		m = f.failPoll(t, m)
-		next, afterSnapshot := m.Update(snapshot())
-		m = next.(model)
-		if afterSnapshot != nil {
-			inspection = afterSnapshot
+		if inspection == nil {
+			t.Fatal("setup: the inspection was not sent")
 		}
-		var held tea.Msg
-		if inspection != nil {
-			held = inspection()
+		held := inspection()
+		if m = f.failPoll(t, m); !m.reads.inFlight || m.reads.inFlightKind != readInspection || !m.reads.discard {
+			t.Fatalf("the loss did not discard the inspection in flight (reads %+v)", m.reads)
 		}
 		m, recovery := pollReads(t, m, m.poll()())
-		m = deliver(t, m, held)
+		if recovery != nil || !m.reads.wanted[readSnapshot] {
+			t.Fatalf("the recovery snapshot is not waiting behind the discarded inspection (reads %+v)", m.reads)
+		}
+		next, recovery := m.Update(held)
+		if m = next.(model); custodyLine(m) != "Credential custody state unknown (inspect connection)" || m.reads.wanted[readInspection] {
+			t.Fatalf("the discarded inspection was applied or asked for again: custody %q (reads %+v)", custodyLine(m), m.reads)
+		}
+		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+			t.Fatalf("the discarded answer did not send the recovery snapshot (reads %+v)", m.reads)
+		}
 		m = settleReads(t, m, recovery)
 		if custody := custodyLine(m); custody != "Credential custody state ready" {
-			t.Fatalf("after the reconnection the inspection the operator asked for shows %q:\n%s", custody, m.View().Content)
+			t.Fatalf("after the recovery snapshot the inspection the operator asked for shows %q:\n%s", custody, m.View().Content)
 		}
 	})
 
