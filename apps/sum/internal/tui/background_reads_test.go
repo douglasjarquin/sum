@@ -27,6 +27,7 @@ type readHost struct {
 	results     []store.Result
 	board       *store.Board
 	routines    []store.RoutineView
+	questions   []store.ProviderQuestion
 	// fail makes the host answer every read of a command with an error.
 	fail map[string]error
 }
@@ -50,7 +51,7 @@ func (h *readHost) answer(t *testing.T, m model) response {
 	rows := append([]store.Connection{}, h.connections...)
 	switch kind {
 	case readSnapshot:
-		msg.value.Snapshot = &store.Snapshot{Sequence: h.sequence, Connections: rows, Results: append([]store.Result{}, h.results...), Board: h.board, Routines: append([]store.RoutineView{}, h.routines...)}
+		msg.value.Snapshot = &store.Snapshot{Sequence: h.sequence, Connections: rows, Results: append([]store.Result{}, h.results...), Board: h.board, Routines: append([]store.RoutineView{}, h.routines...), ProviderQuestions: append([]store.ProviderQuestion{}, h.questions...)}
 	case readList:
 		msg.value.Connections = rows
 	case readInspection:
@@ -105,6 +106,7 @@ func readsClientOn(t *testing.T, h *readHost, focus string) model {
 func otherThanConnectionState(m model) string {
 	m.connections, m.credentialStates, m.connectionGrants, m.grantsFor = nil, nil, nil, ""
 	m.reads = connectionReads{}
+	m.written.log = nil
 	m.clock = nil
 	var b strings.Builder
 	printValue(&b, reflect.ValueOf(m), map[uintptr]bool{})

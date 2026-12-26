@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -192,71 +191,6 @@ func TestARecoverySnapshotDroppedUnsentIsAskedForAgain(t *testing.T) {
 	}
 }
 
-// Review 10 finding P2 3, the reviewer's TestStarve: a background list is
-// abandoned for an asked-for read at most once, and read again it goes in
-// turn with the asked-for reads, so steady reads cannot keep an expired
-// health off the screen past the idle interval and one more list. In the
-// reviewer's cycle a grant list is typed before each list answer; in the
-// other a grant list is always asked for again before the one in flight is
-// answered. Once the health shows, the next idle list can be abandoned
-// again.
-func TestSteadyReadsCannotKeepTheIdleListAway(t *testing.T) {
-	for _, schedule := range []string{"ReviewersCycle", "AnotherReadAlwaysAsked"} {
-		t.Run(schedule, func(t *testing.T) {
-			now := time.Unix(1_800_000_000, 0)
-			h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
-			m := readsClient()
-			m.width = 100
-			m.clock = func() time.Time { return now }
-			m.selectedConnectionID = "cn_a"
-			m, _ = m.snapshot()
-			m = h.serve(t, m)
-			h.connections = []store.Connection{row("cn_a", "ae_1", "active", "expired")}
-			now = now.Add(idleRefreshInterval)
-			if m = update(t, m, emptyPoll()); !m.reads.inFlight || m.reads.inFlightKind != readList || m.reads.inFlightOrigin != readBackground {
-				t.Fatalf("setup: the idle poll read no list (reads %+v)", m.reads)
-			}
-			expired := func(m model) bool {
-				return m.connections[0].HealthState == "expired" && !m.reads.rowsFailed && strings.Contains(m.View().Content, "expired")
-			}
-			if schedule == "ReviewersCycle" {
-				for cycle := 1; cycle <= 2; cycle++ {
-					list := h.answer(t, m)
-					m, _ = typeCommand(t, m, "/connection-grants cn_a")
-					m = update(t, m, list)
-					if m.reads.inFlight && m.reads.inFlightKind == readGrants {
-						m = update(t, m, h.answer(t, m))
-					}
-					m = update(t, m, emptyPoll())
-					now = now.Add(time.Second)
-					if cycle == 1 && expired(m) {
-						t.Fatal("cycle 1: the abandoned list was applied")
-					}
-				}
-			} else {
-				// A grant list reads no rows, so only the list can show
-				// the health.
-				m, _ = m.wantRead(readGrants, "cn_a")
-				for range 6 {
-					m, _ = m.wantRead(readGrants, "cn_a")
-					m = update(t, m, h.answer(t, m))
-				}
-			}
-			if !expired(m) {
-				t.Fatalf("health %q rows failed %t; the list read again did not apply (reads %+v)", m.connections[0].HealthState, m.reads.rowsFailed, m.reads)
-			}
-			m = h.serve(t, m)
-			now = now.Add(idleRefreshInterval)
-			if m = update(t, m, emptyPoll()); !m.reads.inFlight || m.reads.inFlightKind != readList || m.reads.inFlightOrigin != readBackground {
-				t.Fatalf("the next idle poll read no list (reads %+v)", m.reads)
-			}
-			if m, _ = typeCommand(t, m, "/connection-grants cn_a"); !m.reads.inFlight || m.reads.inFlightKind != readGrants {
-				t.Fatalf("the next idle list was not abandoned for the grant list (reads %+v)", m.reads)
-			}
-		})
-	}
-}
-
 // Review 10 finding P2 4, the reviewer's TestHiddenRejection: a recovery
 // snapshot that waited behind a list the loss discarded, which cleared the
 // notice, shows its rejection, and keeps showing it through quiet polls.
@@ -297,7 +231,7 @@ func TestADroppedTypedReadNamesItself(t *testing.T) {
 			if m, _ = typeCommand(t, m, "/connection-grants cn_a"); !m.reads.wanted[readGrants] || !strings.Contains(headerLine(m), "read pending") {
 				t.Fatalf("setup: the grant list is not waiting (reads %+v)", m.reads)
 			}
-			want := "/connection-grants cn_a dropped: the host was lost; type it again"
+			want := "/connection-grants dropped: the host was lost; type it again"
 			if loss == "Poll" {
 				m = update(t, m, refused)
 			} else {

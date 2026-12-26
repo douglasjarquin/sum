@@ -455,7 +455,8 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 		return m.applyResponse(msg)
 	}
-	sent, connectionID, token, sentAt, discard, keep := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, m.reads.discard, m.reads.inFlightKeep
+	sent, connectionID, token, sentAt, discard := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, m.reads.discard
+	asked, sentCount := m.reads.inFlightAsked, m.reads.inFlightSent
 	m, answers := m.finishRead(msg)
 	if !answers {
 		return m.sendRead()
@@ -463,6 +464,8 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	replaced := m.replaces(kind, msg)
 	var cmd tea.Cmd
 	before := m
+	rejected := rejectionOf(msg.err) != nil
+	lost := msg.err != nil && !rejected
 	switch {
 	case sent == readBackground:
 		if !discard {
@@ -470,10 +473,10 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 	case discard:
 		m, cmd = m.applyDiscarded(msg)
-		m = m.keepWritten(before, keep, rejectionOf(msg.err) != nil)
+		m = m.keepWritten(before, asked, sentCount, lost, rejected)
 	default:
 		m, cmd = m.applyResponse(msg)
-		m = m.keepWritten(before, keep, rejectionOf(msg.err) != nil)
+		m = m.keepWritten(before, asked, sentCount, lost, rejected)
 	}
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
@@ -631,8 +634,9 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		m.notice = "Action " + safeText(msg.value.ActionIntent.ActionCallID) + " reconciled as " + safeText(msg.value.ActionIntent.State)
 	}
 	if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
-		m.questions = upsertProviderQuestion(m.questions, *msg.value.ProviderQuestion)
-		m.written.read(pieceQuestions, known)
+		question := *msg.value.ProviderQuestion
+		m.questions = upsertProviderQuestion(m.questions, question)
+		m.written.record(pieceWrite{piece: pieceQuestions, known: known, question: &question})
 	}
 	if msg.value.Skill != nil {
 		m.skill = msg.value.Skill
@@ -670,7 +674,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		view := *msg.value.RoutineView
 		m.routine = &view
 		m.routines = upsertRoutineView(m.routines, view)
-		m.written.read(pieceRoutines, known)
+		m.written.record(pieceWrite{piece: pieceRoutines, known: known, routine: &view})
 	}
 	if msg.command == "routine-preview" {
 		m.routinePreview = append([]store.RoutineFirePreview{}, msg.value.RoutinePreview...)
@@ -773,23 +777,36 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 		if msg.updates.Resnapshot {
 			m.sequence, m.known = 0, 0
 		}
-		m.reads.owed = true
+		m.reads.owed, m.reads.owedAt = true, m.written.count
 	}
 	for _, item := range msg.updates.Items {
 		m.known = max(m.known, item.Sequence)
 	}
-	// A recovery snapshot a loss dropped unsent is still owed (see
-	// dropAsked), so this poll asks for it even if another answer reached
-	// the host meanwhile. It is never asked for again once sent: a recovery
-	// snapshot the host rejected is not retried on polls with no update.
 	var read tea.Cmd
-	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 || (m.reads.owed && !m.reads.pending(readSnapshot)) {
+	switch {
+	case wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0:
 		m, read = m.snapshot()
-	} else if (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList) {
+	case m.reads.owed && !m.reads.pending(readSnapshot):
+		// A recovery snapshot a loss dropped unsent is still owed (see
+		// dropAsked), so this poll asks for it even if another answer
+		// reached the host meanwhile. It is never asked for again once
+		// sent: a recovery snapshot the host rejected is not retried on
+		// polls with no update.
+		m, read = m.owedSnapshot()
+	case (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList):
 		// Connection-only upkeep: the list, a background read (rule 7), so
-		// an idle poll changes nothing else the client shows.
-		m.reads.ask(readList, readBackground)
+		// an idle poll changes nothing else the client shows. An idle list
+		// refreshes rows read at lastRows, so it counts as wanted since
+		// then and is overdue at once (rule 9); a list of failed rows is
+		// wanted from this poll.
+		since := m.reads.lastRows
+		if m.reads.rowsFailed {
+			since = m.now()
+		}
+		m.reads.ask(readList, readBackground, since)
 		m, read = m.sendRead()
+	default:
+		m = m.pruneWritten()
 	}
 	return m, tea.Batch(read, nextPoll())
 }

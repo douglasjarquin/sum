@@ -240,7 +240,7 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 	outcomes := []error{nil, nil, rejected, transport}
 	summary := store.Result{ID: 1, Kind: "summary", Content: "a summary"}
 	note := store.Result{ID: 2, Kind: "note", Content: "a note"}
-	var asked, sent, waited, abandoned, capped, dropped, reasked int
+	var asked, sent, waited, abandoned, capped, dropped, reasked, overdue, maxAsked, maxOverdue int
 	for seed := range uint64(300) {
 		rng := rand.New(rand.NewPCG(seed, 8))
 		now := time.Unix(1_800_000_000, 0)
@@ -258,8 +258,14 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 		// step of the last loss, viewAt and focusAt the steps of the last
 		// view opened and group focused, and window the steps at which each
 		// read sent was asked for and sent.
-		var askedAt [readKinds]int
-		lostAt, viewAt, focusAt, noticeAt := -1, -1, -1, -1
+		var askedAt, keptFrom [readKinds]int
+		lostAt, viewAt, focusAt, noticeAt, owedAt := -1, -1, -1, -1, -1
+		// sends counts the reads sent; askedFrom and overdueFrom are sends
+		// when each kind came to be asked for or overdue and was not yet
+		// sent.
+		sends := 0
+		var askedFrom, overdueFrom [readKinds]int
+		var overdueSeen [readKinds]bool
 		// readAt is the host's sequence when the results or board an answer
 		// wrote were read, and owed whether a recovery snapshot main sent is
 		// still unsent by the client.
@@ -278,6 +284,14 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 					want := before.notice
 					if rejectionOf(answered.err) != nil && before.notice == "" {
 						want = answered.err.Error()
+					}
+					// An answer that cannot reach the host shows the loss:
+					// its error, or the typed reads it dropped.
+					if answered.err != nil && rejectionOf(answered.err) == nil {
+						want = answered.err.Error()
+						if strings.Contains(m.notice, "dropped: the host was lost") {
+							want = m.notice
+						}
 					}
 					// Only an answer sets the notice it keeps; behind a
 					// background read none may have come.
@@ -314,12 +328,47 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 				abandoned++
 				late = append(late, h.answer(t, before))
 			}
+			// Fairness: an asked-for read waits for at most three turns of
+			// other asked-for reads and one overdue read of each
+			// background kind; an overdue read for at most the other two
+			// background kinds.
+			for kind := range readKinds {
+				if !before.reads.asked(kind) && m.reads.asked(kind) {
+					askedFrom[kind] = sends
+				}
+			}
+			if sentRead {
+				kind := m.reads.inFlightKind
+				if m.reads.inFlightOrigin != readBackground && before.reads.asked(kind) {
+					if ahead := sends - askedFrom[kind]; ahead > 6 {
+						t.Fatalf("seed %d, %s: a %s waited for %d reads", seed, step, readCommands[kind], ahead)
+					} else {
+						maxAsked = max(maxAsked, ahead)
+					}
+				}
+				if m.reads.inFlightOrigin == readBackground && overdueSeen[kind] {
+					overdue++
+					if ahead := sends - overdueFrom[kind]; ahead > 2 {
+						t.Fatalf("seed %d, %s: an overdue %s waited for %d reads", seed, step, readCommands[kind], ahead)
+					} else {
+						maxOverdue = max(maxOverdue, ahead)
+					}
+				}
+				sends++
+			}
+			for kind := range readKinds {
+				if !m.reads.overdue(kind, m.now()) {
+					overdueSeen[kind] = false
+				} else if !overdueSeen[kind] {
+					overdueSeen[kind], overdueFrom[kind] = true, sends
+				}
+			}
 			if sentRead && m.reads.inFlightOrigin != readBackground {
 				kind := m.reads.inFlightKind
 				if askedAt[kind] <= lostAt {
 					t.Fatalf("seed %d, %s: a %s asked for at step %d, before the loss at step %d, was sent after it", seed, step, readCommands[kind], askedAt[kind], lostAt)
 				}
-				window[m.reads.token] = [2]int{askedAt[kind], i}
+				window[m.reads.token] = [2]int{keptFrom[kind], i}
 			}
 			sentSnapshot := sentRead && m.reads.inFlightKind == readSnapshot
 			if sentSnapshot {
@@ -374,11 +423,16 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 				polled := h.poll(m)
 				recovery := rule.disconnectSeen || (rule.everConnected && !rule.connected) || polled.updates.Resnapshot
 				mainAsks = rule.polled(polled)
-				if mainAsks || owed {
-					askedAt[readSnapshot] = i
+				// A recovery snapshot asked for again, when none is
+				// wanted or in flight, keeps what was written since the
+				// poll that first asked for it.
+				if mainAsks {
+					askedAt[readSnapshot], keptFrom[readSnapshot] = i, i
+				} else if owed && !m.reads.pending(readSnapshot) {
+					askedAt[readSnapshot], keptFrom[readSnapshot] = i, owedAt
 				}
 				if recovery {
-					owed = true
+					owed, owedAt = true, i
 				}
 				if polled.updates.Resnapshot {
 					unannounced = false
@@ -394,21 +448,23 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 				}
 			case 4:
 				step = "a typed list"
-				askedAt[readList] = i
+				askedAt[readList], keptFrom[readList] = i, i
 				m, _ = typeCommand(t, m, "/connections")
 			case 5:
 				step = "Connections opened"
-				askedAt[readList] = i
+				askedAt[readList], keptFrom[readList] = i, i
 				m, _ = m.gotoSurface("Connections")
 			case 6:
 				step = "an inspection and grant list"
 				askedAt[readInspection], askedAt[readGrants] = i, i
+				keptFrom[readInspection], keptFrom[readGrants] = i, i
 				m, _ = m.wantRead(readInspection, "cn_a")
 				m, _ = m.wantRead(readGrants, "cn_a")
 			case 7:
 				step = "a refresh"
 				mainAsks = true
 				askedAt[readSnapshot], askedAt[readList] = i, i
+				keptFrom[readSnapshot], keptFrom[readList] = i, i
 				m = update(t, m, ctrlKey('r'))
 			case 8:
 				step = "a board answer"
@@ -425,7 +481,7 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 				rule.answered(msg)
 				lost(i, msg.err)
 				if mainAsks = msg.err == nil; mainAsks {
-					askedAt[readSnapshot] = i
+					askedAt[readSnapshot], keptFrom[readSnapshot] = i, i
 				}
 				m = update(t, m, msg)
 			case 10, 11:
@@ -477,8 +533,8 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 	}
 	// Main sends a snapshot each time it asks; the client sends one for all
 	// it asked for while a read was in flight.
-	t.Logf("main would send %d snapshots; the client asked at the same steps and sent %d; %d answers to reads that waited; %d background reads abandoned; %d cursors kept back; %d recovery snapshots dropped unsent, %d asked for again", asked, sent, waited, abandoned, capped, dropped, reasked)
-	if waited == 0 || abandoned == 0 || capped == 0 || dropped == 0 || reasked == 0 {
-		t.Fatalf("the schedules never answered a read that waited (%d), abandoned a background read (%d), kept a cursor back (%d), dropped a recovery snapshot (%d), or asked for one again (%d)", waited, abandoned, capped, dropped, reasked)
+	t.Logf("main would send %d snapshots; the client asked at the same steps and sent %d; %d answers to reads that waited; %d background reads abandoned; %d cursors kept back; %d recovery snapshots dropped unsent, %d asked for again; %d overdue reads sent; at most %d reads sent while an asked-for read waited, %d while an overdue one did", asked, sent, waited, abandoned, capped, dropped, reasked, overdue, maxAsked, maxOverdue)
+	if waited == 0 || abandoned == 0 || capped == 0 || dropped == 0 || reasked == 0 || overdue == 0 {
+		t.Fatalf("the schedules never answered a read that waited (%d), abandoned a background read (%d), kept a cursor back (%d), dropped a recovery snapshot (%d), asked for one again (%d), or sent an overdue read (%d)", waited, abandoned, capped, dropped, reasked, overdue)
 	}
 }
