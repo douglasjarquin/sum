@@ -42,8 +42,16 @@ func (m model) surfaceRead() (model, tea.Cmd) {
 	case "Routines":
 		return m, req("routine-list")
 	case "Connections":
+		// Reading Connections, on opening it or on a refresh there, never
+		// removes the dropped-reads row (rule 8): neither its list, which
+		// can wait for the slot, nor the provider questions sent with it.
 		m, list := m.wantRead(readList, "")
-		return m, tea.Batch(list, req("list-provider-questions"))
+		questions := req("list-provider-questions")
+		return m, tea.Batch(list, func() tea.Msg {
+			msg := questions().(response)
+			msg.operator = false
+			return msg
+		})
 	case "Results":
 		return m, req("list-results")
 	case "Memory":

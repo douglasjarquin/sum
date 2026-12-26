@@ -538,19 +538,21 @@ func (m model) lostHost() model {
 // answers: one that could not reach the host loses it, and any other, a
 // rejection included, shows it connected. The notice shows the answer's
 // error, or is cleared. The typed reads losses dropped stay named until the
-// host answers a request the operator sent after the latest loss that
-// dropped one (rule 8).
+// host answers, with success or a rejection, a request the operator sent
+// after the latest loss that dropped one (rule 8); a request that could not
+// reach the host was answered by nothing.
 func (m model) answered(msg response) model {
 	err := msg.err
+	reached := err == nil || rejectionOf(err) != nil
 	m.notice = ""
 	if err != nil {
 		m.notice = err.Error()
 	}
 	m.written.wrote(pieceNotice)
-	if msg.operator && msg.losses >= m.reads.droppedAt {
+	if msg.operator && reached && msg.losses >= m.reads.droppedAt {
 		m.reads.dropped = nil
 	}
-	if err != nil && rejectionOf(err) == nil {
+	if !reached {
 		m = m.lostHost()
 	} else {
 		m.connected, m.everConnected, m.disconnectSeen = true, true, false

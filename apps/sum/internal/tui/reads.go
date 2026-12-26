@@ -399,15 +399,18 @@ func (m model) invalidateReads() model {
 
 // dropAsked runs when the client loses the host. Every read the operator or
 // the projection asked for that is not yet sent is dropped and recorded as
-// failed (rule 6), so nothing asked for before a loss is sent after it. The
-// typed reads dropped are added to those named (rule 8). A recovery
-// snapshot dropped here stays owed (rule 2).
+// failed (rule 6), so nothing asked for before a loss is sent after it. A
+// typed read dropped moves the loss the dropped-reads row dates from to this
+// one, even if its command is already named, and is named once (rule 8). A
+// recovery snapshot dropped here stays owed (rule 2).
 func (m model) dropAsked() model {
 	for kind := range readKinds {
 		if m.reads.asked(kind) {
-			if command := typedCommands[kind]; m.reads.origin[kind] == readTyped && !slices.Contains(m.reads.dropped, command) {
-				m.reads.dropped = append(slices.Clip(m.reads.dropped), command)
+			if m.reads.origin[kind] == readTyped {
 				m.reads.droppedAt = m.reads.losses
+				if command := typedCommands[kind]; !slices.Contains(m.reads.dropped, command) {
+					m.reads.dropped = append(slices.Clip(m.reads.dropped), command)
+				}
 			}
 			m.reads.drop(kind)
 			m = m.readDone(kind, m.reads.target(kind), 0, time.Time{}, true, false)
@@ -464,14 +467,15 @@ func (r connectionReads) pending(kinds ...readKind) bool {
 }
 
 // typedPending reports whether a read the operator typed is wanted, or in
-// flight with an answer that will be applied.
+// flight with an answer that will be applied: a grant list in flight applies
+// only while its connection is still the grant-list target (applyGrants).
 func (r connectionReads) typedPending() bool {
 	for kind := range readKinds {
 		if r.wanted[kind] && r.origin[kind] == readTyped {
 			return true
 		}
 	}
-	return r.inFlight && r.inFlightOrigin == readTyped && !r.discard
+	return r.inFlight && r.inFlightOrigin == readTyped && !r.discard && (r.inFlightKind != readGrants || r.inFlightConnection == r.grantTarget)
 }
 
 // inspecting reports whether an inspection of connectionID is wanted or in

@@ -296,7 +296,9 @@ func TestEveryAnswerButABackgroundReadsSaysWhetherTheHostIsReached(t *testing.T)
 
 // Review 3 finding P2 4: at 80 columns, with connection IDs as long as the
 // store makes them, the header shows a typed read as pending beside every
-// other indicator, and replacing that read with Enter writes no notice.
+// other indicator. Replacing that read with Enter on another connection
+// writes no notice, and it no longer shows as pending even while it is in
+// flight: its answer is not applied to the new target (review 13 P2 5).
 func TestTheReadPendingIndicatorFitsEightyColumns(t *testing.T) {
 	second := "cn_0193a5b2-7c4d-7e8f-9a0b-1c2d3e4f5a6c"
 	client := func(t *testing.T, space string) (*readHost, model) {
@@ -326,12 +328,14 @@ func TestTheReadPendingIndicatorFitsEightyColumns(t *testing.T) {
 		fits(t, m, "connected · host request in flight")
 		m.selectedConnectionID = second
 		m = update(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
-		fits(t, m, "host request in flight")
+		if header := headerLine(m); !m.reads.inFlight || m.reads.inFlightConnection != fullID || strings.Contains(header, "read pending") || !strings.Contains(header, "host request in flight") || lipgloss.Width(header) > 80 {
+			t.Fatalf("the replaced read in flight still shows as pending: %q (reads %+v)", header, m.reads)
+		}
 		if m.notice != "" || strings.Contains(m.View().Content, "not answered") {
 			t.Fatalf("replacing the typed read wrote a notice: %q", m.notice)
 		}
-		if m = h.serve(t, update(t, m, held)); strings.Contains(headerLine(m), "read pending") {
-			t.Fatalf("the typed read still shows as pending after its answer: %q", headerLine(m))
+		if m = h.serve(t, update(t, m, held)); strings.Contains(headerLine(m), "read pending") || m.grantsFor != second {
+			t.Fatalf("after the answers: header %q grants for %q", headerLine(m), m.grantsFor)
 		}
 	})
 	t.Run("BesideALostAcknowledgement", func(t *testing.T) {
