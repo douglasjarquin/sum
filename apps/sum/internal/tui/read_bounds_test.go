@@ -461,7 +461,8 @@ func TestAnOverdueReadNeverTakesTheTurnOfAnAskedRead(t *testing.T) {
 // whatever the connection's ID. The loss is the latest news: a snapshot
 // that waited and could not reach the host, or a discarded one, does not
 // put back the notice from before it. A typed grant list whose connection
-// a later list lacks is still sent, so the host's answer names it.
+// a later list lacks is still sent, and its answer, here a refusal,
+// applies as any answer does.
 func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 	one := "/connection-grants dropped: the host was lost; type it again"
 	both := "/connections and /connection-grants dropped: the host was lost; type them again"
