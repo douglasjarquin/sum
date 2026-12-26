@@ -46,7 +46,9 @@ type response struct {
 	// losses is the model's count of lost hosts when the request was sent.
 	losses uint64
 	// operator is set for a request the operator made: any request but a
-	// connection-state read, and a read the operator typed (rule 8).
+	// connection-state read or the provider questions reading the
+	// Connections surface sends (surfaceRead), and a connection-state read
+	// the operator typed (rule 8).
 	operator bool
 	// keep is what applying this answer to a read that waited for the slot
 	// leaves as it is (see kept).

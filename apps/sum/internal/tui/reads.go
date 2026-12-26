@@ -67,20 +67,26 @@ import (
 //     see its answer. Any other answer, applied or discarded, shows the host
 //     connected, or lost if it could not reach it (answered).
 //  8. A typed read is pending (typedPending) until it is answered, fails,
-//     is superseded, or is dropped. The operator supersedes it by asking
-//     for a read of the same kind of another target, such as Enter on
-//     another connection after /connection-grants: that read is not typed,
-//     and the first is never named. A typed read is dropped when it is
-//     discarded in flight, whose answer still sets the notice and whose
-//     rows are marked failed, or when a lost host drops it unsent
-//     (dropAsked). The typed reads dropped unsent are named, by command,
-//     in a footer row of their own (droppedRow), so the notice still shows
-//     what it would without them: a change's error, a loss, or a later
-//     answer's outcome. The row stays until the host answers, with success
-//     or failure, a request the operator sent after the latest loss that
-//     dropped one of them: a change, an action, a surface read, or a typed
-//     connection read. Snapshots and connection reads the client sends on
-//     its own or orders behind another read never remove it (answered).
+//     is superseded, or is dropped. A grant read asked for another
+//     connection supersedes a typed grant read. One not yet sent is
+//     replaced (want): the newer read is pending, and named if dropped,
+//     only if the operator typed it too, so Enter on another connection
+//     leaves nothing pending or named. One already sent stops being
+//     pending, since its answer is not applied to the new target
+//     (applyGrants). A typed read is dropped when it is discarded in
+//     flight, whose answer still sets the notice and whose rows are marked
+//     failed, or when a lost host drops it unsent (dropAsked). The typed
+//     reads dropped unsent are named, by command, in a footer row of their
+//     own (droppedRow), so the notice still shows what it would without
+//     them: a change's error, a loss, or a later answer's outcome. Every
+//     loss that drops a typed read, even one already named, restarts the
+//     row's wait: it stays until the host answers, with success or a
+//     rejection, a request the operator sent after that loss, such as a
+//     change, an action, a surface read, or a typed read. A request that
+//     could not reach the host answers nothing, and snapshots, connection
+//     reads the client sends on its own or orders behind another read, and
+//     whatever reading the Connections surface sends never remove it
+//     (answered, surfaceRead).
 //  9. A background read wanted for idleRefreshInterval is overdue: it is
 //     sent before any read the operator or the projection asked for that is
 //     not yet sent, and is not abandoned once sent. An idle list is overdue
@@ -102,9 +108,10 @@ import (
 //     resynchronization forgets every item (forget). What is not replaced is
 //     never installed, so selections are reconciled once, against what is
 //     shown. The update position advances no further than the lowest
-//     sequence the pieces not replaced are known to include, and never
-//     moves back; the notice from before is put back unless the answer lost
-//     the host, or was a rejection with no notice before it (keepWritten).
+//     sequence the pieces not replaced, as shown when the answer arrives,
+//     are known to include, and never moves back; the notice from before is
+//     put back unless the answer lost the host, or was a rejection with no
+//     notice before it (keepWritten).
 type readKind int
 
 const (
@@ -878,14 +885,15 @@ func lastWhole(writes []pieceWrite, p piece) int {
 // the operator's focused task group, which reconcileSelections writes, and
 // the notice.
 //
-// What is kept can lack store changes a snapshot read later includes, so
-// the answer advances the update position no further than the lowest
-// sequence the pieces kept are known to include, and never moves it back:
-// the next poll then reports the rest, and the snapshot it asks for shows
-// them and settles an unknown acknowledgement, which this one leaves as it
-// was. An item applied again was read after the answer's projection, so it
-// holds nothing back, and the position stays at that projection's, below
-// what the item's read knew.
+// What is kept is what was shown when the answer arrived, an answer that
+// arrived after the read was sent included, and can lack store changes the
+// snapshot includes, so the answer advances the update position no further
+// than the lowest sequence what is kept is known to include, and never
+// moves it back: the next poll then reports the rest, and the snapshot it
+// asks for shows them and settles an unknown acknowledgement, which this
+// one leaves as it was. An item applied again was read after the answer's
+// projection, so it holds nothing back, and the position stays at that
+// projection's, below what the item's read knew.
 //
 // The notice is put back too, unless the answer could not reach the host,
 // whose loss is the latest news, or it is a rejection and the notice before
