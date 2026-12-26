@@ -79,8 +79,8 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 	}
 
 	// Review 6's P3: after a snapshot failed right after a reconnection,
-	// the next poll asks for a snapshot again, and once one is applied the
-	// poll after it asks for none.
+	// the next poll reads the connection rows again, as the list, and once
+	// they are applied the poll after it asks for nothing.
 	t.Run("RetriesAFailedReconnectionSnapshotAtTheNextPoll", func(t *testing.T) {
 		connection := f.connection(t, false)
 		m := f.client(t, connection)
@@ -96,10 +96,13 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 		locked.value, locked.err = protocol.Response{}, &protocol.Rejection{Message: "database is locked"}
 		m = deliver(t, m, locked)
 		m, read = pollReads(t, m, m.poll()())
-		if read == nil {
-			t.Fatal("the poll after a failed reconnection snapshot asked for no snapshot")
+		if read == nil || !m.reads.inFlight || m.reads.inFlightKind != readList {
+			t.Fatalf("the poll after a failed reconnection snapshot did not read the connection rows (reads %+v)", m.reads)
 		}
 		m = settleReads(t, m, read)
+		if row := selectedRow(t, m, connection); !strings.Contains(row, "status "+connection.Status) || strings.Contains(m.View().Content, "Connections as last read") {
+			t.Fatalf("the rows read after the failed snapshot are not shown as current: %q\n%s", row, m.View().Content)
+		}
 		if _, read = pollReads(t, m, m.poll()()); read != nil {
 			t.Fatal("the poll after an applied snapshot asked for another")
 		}

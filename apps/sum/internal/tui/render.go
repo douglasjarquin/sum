@@ -234,6 +234,9 @@ func (m model) renderHeader(width, height int) []string {
 	} else if m.busy {
 		state += " · host request in flight"
 	}
+	if m.reads.typedPending() {
+		state += " · connection read pending"
+	}
 	focus := "composer"
 	if m.bodyFocus {
 		focus = "body"
@@ -1088,12 +1091,16 @@ func (m model) renderViews(width int) []string {
 
 func (m model) renderConnections(width int) []string {
 	lines := []string{"Connections · Enter inspect · p/u pause/resume · y/n answer focused question · t targeted reply"}
+	if m.reads.rowsFailed {
+		lines = append(lines, "Connections as last read · the latest read failed · read again at the next poll")
+	}
 	if len(m.connections) == 0 {
 		lines = append(lines, "No connections")
 	}
+	selected := m.selectedConnection()
 	for _, connection := range m.connections {
 		mark := "  "
-		if connection.ConnectionID == m.selectedConnectionID {
+		if connection.ConnectionID == selected.ConnectionID {
 			mark = "> "
 		}
 		lines = append(lines, fmt.Sprintf("%s%s · %s · status %s · health %s · account %s · epoch %s", mark, safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.HealthState), safeText(connection.AccountLabel), safeText(connection.AccountEpoch)))
@@ -1101,14 +1108,24 @@ func (m model) renderConnections(width int) []string {
 	if connection := m.selectedConnection(); connection != nil {
 		lines = append(lines, fmt.Sprintf("Connection detail %s · workspace %s · actions %s · events %s", safeText(connection.ConnectionID), safeText(connection.WorkspaceLabel), safeText(strings.Join(connection.SupportedActions, ",")), safeText(strings.Join(connection.EventCapabilities, ","))))
 		credentialState := m.credentialStates[connection.ConnectionID]
-		if credentialState == "" && m.reads.inspecting(connection.ConnectionID) {
+		failed := m.reads.inspectFailed && connection.ConnectionID == m.reads.inspectTarget
+		switch {
+		case credentialState != "" && failed:
+			credentialState += " (stale · the latest inspection failed · Enter inspects again)"
+		case credentialState != "":
+		case m.reads.inspecting(connection.ConnectionID):
 			credentialState = "unknown (reading)"
-		} else if credentialState == "" {
+		case failed:
+			credentialState = "unknown (the latest inspection failed · Enter inspects again)"
+		default:
 			credentialState = "unknown (inspect connection)"
 		}
 		lines = append(lines, "Credential custody state "+safeText(credentialState))
 		if connection.HealthReason != "" {
 			lines = append(lines, "Health reason "+safeText(connection.HealthReason))
+		}
+		if m.reads.grantsFailed && connection.ConnectionID == m.reads.grantTarget {
+			lines = append(lines, "Grants stale · the latest grant read failed · Enter reads them again")
 		}
 		for _, grant := range m.shownGrants(*connection) {
 			lines = append(lines, fmt.Sprintf("Grant %s · %s · kind %s · revoked %t", safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind), grant.RevokedAt != 0))

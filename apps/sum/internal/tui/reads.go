@@ -27,28 +27,46 @@ import (
 //     wanted or not, and the operator's latest inspection and grant-list
 //     targets are remembered. Every snapshot or list the client applies
 //     replaces the rows and custody those targets describe, so it makes the
-//     targets wanted again; a target is forgotten only when an applied
-//     snapshot or list no longer has its connection.
+//     targets wanted again. A target is forgotten only when a snapshot or
+//     list sent after the target was set no longer has its connection; an
+//     earlier one may predate the connection.
 //  4. The grant list shown belongs to the grant-list target: an answer for
 //     any other connection is not applied, and the list is shown only on that
 //     connection's row, filtered to the account epoch shown (see
 //     renderConnections).
-//  5. A grant or revocation the client makes discards a grant list of that
-//     connection in flight, which may have been read before it, and makes
-//     the list wanted again.
-//  6. A refresh is owed from a lost host, a reconnection, a resynchronization,
-//     a failed snapshot, or the idle interval until a snapshot is applied;
-//     each answered poll asks for a snapshot while one is owed and none is
-//     wanted or in flight, so a failed snapshot is asked for again at the
-//     next poll, never in a tight loop.
-//  7. The idle interval is measured from when the last applied snapshot was
-//     sent, so what an open, connected client shows is re-read at most about
-//     that interval plus one poll after it was read; the grant-list target is
-//     re-read with every snapshot.
+//  5. A grant or revocation the client makes for the grant-list target
+//     discards a grant list in flight, which may have been read before it,
+//     shows the grant it returned, and makes the list wanted again. A grant
+//     returned for another connection changes nothing shown, since only the
+//     target's grants are kept. A revocation already shown is kept over a
+//     returned grant that is not revoked: the host never revokes a grant
+//     back, so that answer is the older one.
+//  6. Connection rows are owed from a lost host, a reconnection, a
+//     resynchronization, or a failed snapshot or list until a snapshot or
+//     list is applied; each answered poll asks for the list while rows are
+//     owed and none is wanted or in flight, so a failed read is asked for
+//     again at the next poll, never in a tight loop.
+//  7. Once the idle interval has passed since the last applied snapshot or
+//     list was sent, the next answered poll asks for the list, so what an
+//     open client that reads successfully shows is re-read at most about
+//     that interval plus one poll after it was read; the targets are re-read
+//     with every applied list. A read that fails marks what it would have
+//     replaced as stale on screen until a read of it is applied, and is not
+//     asked for again until the next poll (rows) or the next applied rows
+//     (inspection and grants).
 //  8. The read in flight always ends: its answer, a rejection, a transport
 //     failure, and the request timeout all reach handleResponse, which frees
 //     the slot. Wanted reads are taken in turn after the kind last sent, so
 //     each is sent within three other reads; mutations never wait for a read.
+//  9. A background read, one the client sends on its own to keep connection
+//     state current (rules 3, 5, 6 and 7), changes only the connection rows,
+//     the custody states, the grant list, and these rules' own records. It
+//     never replaces a view or a filter, moves focus or a selection, sets or
+//     clears a notice or warning, or changes the busy or pending state (see
+//     applyBackground). Every other read is applied as any answer is: the
+//     reads the operator asks for, and the snapshots the client takes at
+//     startup, for a host update, a reconnection, or a resynchronization, and
+//     after its own changes. Only a read the operator typed shows as pending.
 type readKind int
 
 const (
@@ -67,16 +85,38 @@ func connectionRead(command string) (readKind, bool) {
 	return readKind(index), index >= 0
 }
 
-// idleRefreshInterval is how long after the last applied snapshot was sent
-// a refresh is owed. A snapshot reports each connection's health from its
-// credential custody, which can change with no store update: an access token
-// expires, or the health write that would have said so failed.
+// readOrigin says who asked for a read; a read asked for by more than one
+// keeps the highest origin.
+type readOrigin int
+
+const (
+	// readBackground is a read the client sends on its own (rule 9).
+	readBackground readOrigin = iota
+	// readAsked is a read the operator asked for, or a snapshot the
+	// projection calls for.
+	readAsked
+	// readTyped is a read the operator typed, shown as pending until its
+	// answer arrives.
+	readTyped
+)
+
+// idleRefreshInterval is how long after the last applied snapshot or list
+// was sent the connection list is read again. A row reports each
+// connection's health from its credential custody, which can change with no
+// store update: an access token expires, or the health write that would
+// have said so failed.
 const idleRefreshInterval = time.Minute
 
 type connectionReads struct {
-	wanted        [readKinds]bool
+	wanted [readKinds]bool
+	origin [readKinds]readOrigin
+	// inspectTarget and grantTarget are the operator's targets, and
+	// inspectSince and grantSince the token of the last read sent before
+	// each was set.
 	inspectTarget string
 	grantTarget   string
+	inspectSince  uint64
+	grantSince    uint64
 
 	// inFlight is set while a read is in flight; token identifies it, and its
 	// answer carries the same token. discard is set when an event makes its
@@ -85,15 +125,33 @@ type connectionReads struct {
 	inFlight           bool
 	inFlightKind       readKind
 	inFlightConnection string
+	inFlightOrigin     readOrigin
 	token              uint64
 	discard            bool
 	sentAt             time.Time
 	last               readKind
 
-	// owed is set until a snapshot is applied; lastSnapshot is when the last
-	// applied snapshot was sent.
-	owed         bool
-	lastSnapshot time.Time
+	// owed is set until a snapshot or list is applied; lastRows is when the
+	// last applied one was sent.
+	owed     bool
+	lastRows time.Time
+
+	// rowsFailed, inspectFailed and grantsFailed are set when the latest
+	// read of the rows or of a target failed, until one is applied.
+	rowsFailed    bool
+	inspectFailed bool
+	grantsFailed  bool
+}
+
+// ask records that kind is wanted by origin.
+func (r *connectionReads) ask(kind readKind, origin readOrigin) {
+	r.wanted[kind] = true
+	r.origin[kind] = max(r.origin[kind], origin)
+}
+
+// drop records that kind is no longer wanted.
+func (r *connectionReads) drop(kind readKind) {
+	r.wanted[kind], r.origin[kind] = false, readBackground
 }
 
 func (m model) now() time.Time {
@@ -103,19 +161,28 @@ func (m model) now() time.Time {
 	return time.Now()
 }
 
-// wantRead asks for a connection-state read and sends one if none is in
-// flight. An inspection or grant list makes connectionID that read's target.
+// wantRead asks for a connection-state read the operator or the projection
+// calls for, and sends one if none is in flight. An inspection or grant list
+// makes connectionID that read's target.
 func (m model) wantRead(kind readKind, connectionID string) (model, tea.Cmd) {
+	return m.want(kind, connectionID, readAsked)
+}
+
+func (m model) want(kind readKind, connectionID string, origin readOrigin) (model, tea.Cmd) {
 	switch kind {
 	case readInspection:
-		m.reads.inspectTarget = connectionID
+		if connectionID != m.reads.inspectTarget {
+			m.reads.inspectTarget, m.reads.inspectFailed = connectionID, false
+		}
+		m.reads.inspectSince = m.reads.token
 	case readGrants:
 		if connectionID != m.reads.grantTarget {
-			m.reads.grantTarget = connectionID
+			m.reads.grantTarget, m.reads.grantsFailed = connectionID, false
 			m.connectionGrants, m.grantsFor = nil, ""
 		}
+		m.reads.grantSince = m.reads.token
 	}
-	m.reads.wanted[kind] = true
+	m.reads.ask(kind, origin)
 	return m.sendRead()
 }
 
@@ -132,7 +199,8 @@ func (m model) sendRead() (model, tea.Cmd) {
 		if !m.reads.wanted[kind] {
 			continue
 		}
-		m.reads.wanted[kind] = false
+		origin := m.reads.origin[kind]
+		m.reads.drop(kind)
 		req := protocol.Request{Command: readCommands[kind], Space: m.space}
 		switch kind {
 		case readInspection:
@@ -144,7 +212,7 @@ func (m model) sendRead() (model, tea.Cmd) {
 			continue
 		}
 		m.reads.last = kind
-		m.reads.inFlight, m.reads.inFlightKind, m.reads.inFlightConnection = true, kind, req.ConnectionID
+		m.reads.inFlight, m.reads.inFlightKind, m.reads.inFlightConnection, m.reads.inFlightOrigin = true, kind, req.ConnectionID, origin
 		m.reads.token++
 		m.reads.discard = false
 		m.reads.sentAt = m.now()
@@ -177,10 +245,24 @@ func (r connectionReads) invalidate() connectionReads {
 	return r
 }
 
-// snapshotPending reports whether a snapshot is wanted, or in flight with an
-// answer that will be applied.
-func (r connectionReads) snapshotPending() bool {
-	return r.wanted[readSnapshot] || (r.inFlight && r.inFlightKind == readSnapshot && !r.discard)
+// rowsPending reports whether a snapshot or list is wanted, or in flight
+// with an answer that will be applied.
+func (r connectionReads) rowsPending() bool {
+	if r.wanted[readSnapshot] || r.wanted[readList] {
+		return true
+	}
+	return r.inFlight && (r.inFlightKind == readSnapshot || r.inFlightKind == readList) && !r.discard
+}
+
+// typedPending reports whether a read the operator typed is wanted or in
+// flight.
+func (r connectionReads) typedPending() bool {
+	for kind := range readKinds {
+		if r.wanted[kind] && r.origin[kind] == readTyped {
+			return true
+		}
+	}
+	return r.inFlight && r.inFlightOrigin == readTyped && !r.discard
 }
 
 // inspecting reports whether an inspection of connectionID is wanted or in
@@ -192,24 +274,28 @@ func (r connectionReads) inspecting(connectionID string) bool {
 	return r.wanted[readInspection] || (r.inFlight && r.inFlightKind == readInspection && r.inFlightConnection == connectionID && !r.discard)
 }
 
-// afterRows runs when a snapshot or list replaces the shown rows. It forgets
-// a target whose connection is gone and wants the others read again.
-func (m model) afterRows() model {
+// afterRows runs when a snapshot or list sent as read token replaces the
+// shown rows. It wants every target whose connection is shown read again,
+// and forgets a target whose connection is gone if the rows were read after
+// the target was set.
+func (m model) afterRows(token uint64) model {
 	shown := func(id string) bool {
 		return slices.ContainsFunc(m.connections, func(connection store.Connection) bool { return connection.ConnectionID == id })
 	}
 	if target := m.reads.inspectTarget; target != "" {
 		if shown(target) {
-			m.reads.wanted[readInspection] = true
-		} else {
-			m.reads.inspectTarget, m.reads.wanted[readInspection] = "", false
+			m.reads.ask(readInspection, readBackground)
+		} else if token > m.reads.inspectSince {
+			m.reads.inspectTarget, m.reads.inspectFailed = "", false
+			m.reads.drop(readInspection)
 		}
 	}
 	if target := m.reads.grantTarget; target != "" {
 		if shown(target) {
-			m.reads.wanted[readGrants] = true
-		} else {
-			m.reads.grantTarget, m.reads.wanted[readGrants] = "", false
+			m.reads.ask(readGrants, readBackground)
+		} else if token > m.reads.grantSince {
+			m.reads.grantTarget, m.reads.grantsFailed = "", false
+			m.reads.drop(readGrants)
 			m.connectionGrants, m.grantsFor = nil, ""
 		}
 	}
@@ -224,28 +310,77 @@ func (m model) applyGrants(connectionID string, grants []store.ConnectionGrant) 
 	}
 	m.connectionGrants = append([]store.ConnectionGrant{}, grants...)
 	m.grantsFor = connectionID
+	m.reads.grantsFailed = false
 	return m
 }
 
 // grantChanged applies the grant a grant or revocation the client made
-// returned. A grant list of its connection in flight may have been read
-// before the change, so its answer is discarded and the list is wanted again.
+// returned. Only the grant-list target's grants are kept, so a grant of any
+// other connection changes nothing. A grant list of the target in flight may
+// have been read before the change, so its answer is discarded and the list
+// is wanted again. A revocation shown is kept: the host never revokes a
+// grant back, so an unrevoked grant returned after it is the older answer.
 func (m model) grantChanged(grant store.ConnectionGrant) model {
 	id := grant.ConnectionID
+	if id == "" || id != m.reads.grantTarget {
+		return m
+	}
 	if m.reads.inFlight && m.reads.inFlightKind == readGrants && m.reads.inFlightConnection == id {
 		m.reads.discard = true
 	}
 	if m.grantsFor == id {
 		grants := slices.Clone(m.connectionGrants)
-		if index := slices.IndexFunc(grants, func(shown store.ConnectionGrant) bool { return shown.GrantID == grant.GrantID }); index >= 0 {
-			grants[index] = grant
-		} else {
+		if index := slices.IndexFunc(grants, func(shown store.ConnectionGrant) bool { return shown.GrantID == grant.GrantID }); index < 0 {
 			grants = append(grants, grant)
+		} else if grants[index].RevokedAt == 0 || grant.RevokedAt != 0 {
+			grants[index] = grant
 		}
 		m.connectionGrants = grants
 	}
-	if m.reads.grantTarget == id {
-		m.reads.wanted[readGrants] = true
+	m.reads.ask(readGrants, readBackground)
+	return m
+}
+
+// applyBackground applies the answer to a background read (rule 9): only
+// the connection rows, the custody states and the grant list. A failure sets
+// no notice; readDone marks what it would have replaced as stale.
+func (m model) applyBackground(msg response) model {
+	if msg.err != nil {
+		return m
+	}
+	switch msg.command {
+	case "snapshot":
+		if snapshot := msg.value.Snapshot; snapshot != nil && snapshot.Sequence >= m.sequence {
+			m = m.applyConnections(snapshot.Connections)
+		}
+	case "list-connections":
+		m = m.applyConnections(msg.value.Connections)
+	case "inspect-connection":
+		if msg.value.Connection != nil {
+			m = m.applyInspection(*msg.value.Connection, msg.value.CredentialState)
+		}
+	case "list-connection-grants":
+		m = m.applyGrants(msg.connectionID, msg.value.ConnectionGrants)
+	}
+	return m
+}
+
+// readDone keeps the records rules 3, 6 and 7 need after the answer to a
+// read of kind for connectionID, sent as token at sentAt, was applied:
+// failed, or replaced the rows when rows is set.
+func (m model) readDone(kind readKind, connectionID string, token uint64, sentAt time.Time, failed, rows bool) model {
+	switch {
+	case failed && (kind == readSnapshot || kind == readList):
+		m.reads.rowsFailed, m.reads.owed = true, true
+	case kind == readInspection && connectionID == m.reads.inspectTarget:
+		m.reads.inspectFailed = failed
+	case failed && kind == readGrants && connectionID == m.reads.grantTarget:
+		m.reads.grantsFailed = true
+	}
+	if rows {
+		m.reads.rowsFailed, m.reads.owed = false, false
+		m.reads.lastRows = sentAt
+		m = m.afterRows(token)
 	}
 	return m
 }

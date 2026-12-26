@@ -302,30 +302,38 @@ func TestAGrantChangeTheClientMadeIsNeverUndoneByAnEarlierList(t *testing.T) {
 	}
 }
 
-// Rule 6: a failed snapshot is not asked for again until the next poll, and
-// once a snapshot is applied the polls after it ask for none.
-func TestAFailedSnapshotIsAskedForAgainAtTheNextPollOnly(t *testing.T) {
-	for _, failure := range []error{&protocol.Rejection{Message: "database is locked"}, errors.New("connection refused")} {
-		m := readsClient()
-		m, _ = m.snapshot()
-		token := m.reads.token
-		m = answer(t, m, response{command: "snapshot", err: failure})
-		if m.reads.token != token || !m.reads.owed {
-			t.Fatalf("after %v the client sent %d reads, owed %t", failure, m.reads.token-token, m.reads.owed)
-		}
-		m = update(t, m, emptyPoll())
-		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
-			t.Fatalf("after %v the next poll asked for no snapshot (reads %+v)", failure, m.reads)
-		}
-		m = answer(t, m, snapshotAnswer(1))
-		if m = update(t, m, emptyPoll()); m.reads.inFlight || m.reads.owed {
-			t.Fatalf("after an applied snapshot the poll asked for another (reads %+v)", m.reads)
+// Rule 6: after a failed snapshot or list the rows are not asked for again
+// until the next poll, which asks for the list, and once a list is applied
+// the polls after it ask for none.
+func TestAFailedRowReadIsAskedForAgainAtTheNextPollOnly(t *testing.T) {
+	for _, kind := range []readKind{readSnapshot, readList} {
+		for _, failure := range []error{&protocol.Rejection{Message: "database is locked"}, errors.New("connection refused")} {
+			m := readsClient()
+			m, _ = m.wantRead(kind, "")
+			token := m.reads.token
+			m = answer(t, m, response{command: readCommands[kind], err: failure})
+			if m.reads.token != token || !m.reads.owed {
+				t.Fatalf("after a %s failed with %v the client sent %d reads, owed %t", readCommands[kind], failure, m.reads.token-token, m.reads.owed)
+			}
+			if failure.Error() == "connection refused" {
+				m = update(t, m, emptyPoll())
+				m = answer(t, m, snapshotAnswer(1))
+				continue
+			}
+			m = update(t, m, emptyPoll())
+			if !m.reads.inFlight || m.reads.inFlightKind != readList {
+				t.Fatalf("after a %s failed with %v the next poll asked for no list (reads %+v)", readCommands[kind], failure, m.reads)
+			}
+			m = answer(t, m, response{command: "list-connections", value: protocol.Response{Connections: []store.Connection{}}})
+			if m = update(t, m, emptyPoll()); m.reads.inFlight || m.reads.owed {
+				t.Fatalf("after an applied list the poll asked for another read (reads %+v)", m.reads)
+			}
 		}
 	}
 }
 
-// Rule 7: an idle, connected client reads again once the interval has
-// passed since the last applied snapshot was sent, and the operator's
+// Rule 7: an idle, connected client reads the list again once the interval
+// has passed since the last applied snapshot was sent, and the operator's
 // targets with it.
 func TestAnIdleClientReadsAgainAfterTheInterval(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
@@ -346,13 +354,13 @@ func TestAnIdleClientReadsAgainAfterTheInterval(t *testing.T) {
 	}
 	now = sent.Add(idleRefreshInterval)
 	m = update(t, m, emptyPoll())
-	m = answer(t, m, snapshotAnswer(1, row("cn_a", "ae_1", "active", "expired")))
+	m = answer(t, m, response{command: "list-connections", value: protocol.Response{Connections: []store.Connection{row("cn_a", "ae_1", "active", "expired")}}})
 	if !strings.Contains(m.View().Content, "health expired") {
-		t.Fatalf("the idle snapshot was not applied:\n%s", m.View().Content)
+		t.Fatalf("the idle list was not applied:\n%s", m.View().Content)
 	}
 	m = answer(t, m, inspectionAnswer(row("cn_a", "ae_1", "active", "expired"), "expired"))
 	m = answer(t, m, grantsAnswer("cn_a"))
-	if m.reads.inFlight || m.reads.lastSnapshot != now {
+	if m.reads.inFlight || m.reads.lastRows != now {
 		t.Fatalf("the idle refresh did not settle (reads %+v)", m.reads)
 	}
 }

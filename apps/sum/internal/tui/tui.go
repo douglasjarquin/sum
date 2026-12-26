@@ -376,12 +376,12 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool) mod
 
 // applyConnections replaces the shown connections with a connection list or
 // snapshot. The custody states earlier inspections read describe rows this
-// replaces, so they are dropped with them, and the inspection and grant-list
-// targets are read again (see afterRows).
+// replaces, so they are dropped with them; the inspection and grant-list
+// targets are then read again (see readDone).
 func (m model) applyConnections(connections []store.Connection) model {
 	m.connections = append([]store.Connection{}, connections...)
 	m.credentialStates = nil
-	return m.afterRows()
+	return m
 }
 
 // applyInspection replaces one shown connection's row, and the custody state
@@ -410,29 +410,32 @@ func (m model) applyInspection(connection store.Connection, credentialState stri
 
 // handleResponse applies a response. A connection-state read's answer is
 // applied only if it answers the read in flight and nothing has invalidated
-// it; either way it frees the slot for the next wanted read.
+// it; either way it frees the slot for the next wanted read. This is the one
+// place a read's answer is applied: a background read's only to connection
+// state (see applyBackground), any other as every answer is. Reads never
+// set the busy state, so their answers never clear it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
-	if msg.interactive && (!m.busy || m.busyCommand == "" || m.busyCommand == msg.command) {
-		m.busy = false
-		m.busyCommand = ""
-	}
-	if _, read := connectionRead(msg.command); !read {
+	kind, read := connectionRead(msg.command)
+	if !read {
+		if msg.interactive && (!m.busy || m.busyCommand == "" || m.busyCommand == msg.command) {
+			m.busy = false
+			m.busyCommand = ""
+		}
 		return m.applyResponse(msg)
 	}
-	sentAt := m.reads.sentAt
+	sent, connectionID, token, sentAt := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt
 	m, apply := m.finishRead(msg)
 	if !apply {
 		return m.sendRead()
 	}
-	snapshotApplies := msg.err == nil && msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence
-	m, cmd := m.applyResponse(msg)
-	if msg.err != nil && msg.command == "snapshot" {
-		m.reads.owed = true
+	rows := msg.err == nil && (kind == readList || (msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence))
+	var cmd tea.Cmd
+	if sent == readBackground {
+		m = m.applyBackground(msg)
+	} else {
+		m, cmd = m.applyResponse(msg)
 	}
-	if snapshotApplies {
-		m.reads.owed = false
-		m.reads.lastSnapshot = sentAt
-	}
+	m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, rows)
 	m, next := m.sendRead()
 	return m, tea.Batch(cmd, next)
 }
@@ -702,12 +705,14 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 			m.sequence = 0
 		}
 	}
-	if m.now().Sub(m.reads.lastSnapshot) >= idleRefreshInterval {
-		m.reads.owed = true
-	}
 	var read tea.Cmd
-	if len(msg.updates.Items) > 0 || (m.reads.owed && !m.reads.snapshotPending()) {
+	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 {
 		m, read = m.snapshot()
+	} else if (m.reads.owed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.rowsPending() {
+		// Connection-only upkeep: the list, a background read (rule 9), so
+		// an idle poll changes nothing else the client shows.
+		m.reads.ask(readList, readBackground)
+		m, read = m.sendRead()
 	}
 	return m, tea.Batch(read, nextPoll())
 }
@@ -954,9 +959,10 @@ func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, t
 		m.input.SetValue("")
 	}
 	if kind, read := connectionRead(req.Command); read {
-		// A connection-state read has nothing to acknowledge: it is wanted
-		// until the slot sends it (see wantRead).
-		return m.wantRead(kind, req.ConnectionID)
+		// A connection-state read has nothing to acknowledge and never holds
+		// the busy state, so mutations do not wait for it: it is wanted
+		// until the slot sends it, and the header shows it pending.
+		return m.want(kind, req.ConnectionID, readTyped)
 	}
 	m.busy = true
 	m.busyCommand = req.Command
