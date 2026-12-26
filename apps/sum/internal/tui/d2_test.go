@@ -374,10 +374,10 @@ func d2Client(socket, space, outbox string) model {
 	return model{socket: socket, space: space, outbox: outbox, input: input, width: 100, height: 30, surface: "Thread", replyTarget: threadReplyTarget(), taskGroup: store.GroupWaiting}
 }
 
-// driveD2Response delivers cmd's host response, then runs every host
-// request the model sends in reply, as Bubble Tea would. Running them keeps
-// the model's one connection-state read from staying in flight with an
-// answer that is never delivered.
+// driveD2Response delivers cmd's host response and returns the model as that
+// response alone leaves it: it never runs a host request the model sends in
+// reply, so a test checks the screen before anything that request would
+// change (see dropFollowUps).
 func driveD2Response(t *testing.T, m model, cmd tea.Cmd) model {
 	t.Helper()
 	if cmd == nil {
@@ -388,8 +388,25 @@ func driveD2Response(t *testing.T, m model, cmd tea.Cmd) model {
 	if !ok {
 		t.Fatalf("host command returned %T", msg)
 	}
-	next, follow := m.Update(response)
-	return settleReads(t, next.(model), follow)
+	next, _ := m.Update(response)
+	return dropFollowUps(m, next.(model))
+}
+
+// dropFollowUps abandons the connection-state reads after sent or newly
+// wanted in reply to the response that turned before into after, since the
+// d2 tests never run the requests a model sends in reply. A read sent and
+// never answered would otherwise hold the read slot, and the test's next
+// read would wait behind it forever.
+func dropFollowUps(before, after model) model {
+	if after.reads.inFlight && after.reads.token != before.reads.token {
+		after.reads.inFlight = false
+	}
+	for kind := range readKinds {
+		if after.reads.wanted[kind] && !before.reads.wanted[kind] {
+			after.reads.drop(kind)
+		}
+	}
+	return after
 }
 
 func refreshD2Client(t *testing.T, m model) model {

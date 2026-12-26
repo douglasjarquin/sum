@@ -61,14 +61,26 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 			if surface := inspected.View().Content; !strings.Contains(surface, "health unverified") || !strings.Contains(surface, "Credential custody state unverified") {
 				t.Fatalf("setup: a fresh inspection does not show the unverified credential:\n%s", surface)
 			}
-			fresh, read := inspected.wantRead(replace.kind, "")
-			fresh = driveD2Response(t, fresh, read)
+			// The replacement starts from m, which shows the ready custody,
+			// and the screen is checked as the replacement alone leaves it,
+			// before the inspection it asks for again is answered.
+			fresh, read := m.wantRead(replace.kind, "")
+			next, reinspect := fresh.Update(read())
+			fresh = next.(model)
 			surface := fresh.View().Content
 			if !strings.Contains(surface, "status active · health unverified") {
 				t.Fatalf("the fresh %s does not show the unverified credential:\n%s", replace.name, surface)
 			}
 			if strings.Contains(surface, "health ready") || strings.Contains(surface, "Credential custody state ready") {
 				t.Fatalf("after a fresh %s the surface still shows the earlier inspection's ready credential:\n%s", replace.name, surface)
+			}
+			if custody := custodyLine(fresh); custody != "Credential custody state unknown (reading)" {
+				t.Fatalf("after a fresh %s the custody line is %q, want it read again", replace.name, custody)
+			}
+			// The inspection read again then shows the custody state the
+			// credential now holds.
+			if refreshed := custodyLine(settleReads(t, fresh, reinspect)); refreshed != "Credential custody state unverified" {
+				t.Fatalf("after a fresh %s the inspection read again shows %q", replace.name, refreshed)
 			}
 		}
 	}) {
