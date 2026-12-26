@@ -75,25 +75,42 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 		}
 
 		// A newer write to the same key: the routine inspected again after
-		// the held snapshot applied, read after the store resumed it, stays
-		// shown through the answer that waited.
+		// the held snapshot applied, read after the store resumed and revised
+		// it, stays shown through the answer that waited. Each state differs,
+		// so the first inspection applied again, or the held snapshot's
+		// pause, would show.
 		t.Run(waiting+"/NewerWriteToTheSameKey", func(t *testing.T) {
+			revised := func(state string, revision int64) store.RoutineView {
+				view := routineView("rt_a", state)
+				view.Routine.CurrentRevision = revision
+				return view
+			}
+			shown := func(m model) string {
+				var out []string
+				for _, view := range m.routines {
+					out = append(out, fmt.Sprintf("%s=%s r%d", view.Routine.RoutineID, view.Routine.State, view.Routine.CurrentRevision))
+				}
+				return strings.Join(out, " ")
+			}
+			const newer = "rt_a=enabled r2"
 			h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
-			h.routines = []store.RoutineView{routineView("rt_a", "active")}
+			h.routines = []store.RoutineView{revised("enabled", 1)}
 			m := heldWithAWaitingAnswer(t, h, waiting)
-			m = update(t, m, inspected(m, routineView("rt_a", "active")))
-			h.sequence, h.routines = 2, []store.RoutineView{routineView("rt_a", "paused")}
-			m = update(t, m, h.answer(t, m))
-			h.sequence, h.routines = 3, []store.RoutineView{routineView("rt_a", "active")}
-			if m = update(t, m, inspected(m, routineView("rt_a", "active"))); routineStates(m) != "rt_a=active" {
-				t.Fatalf("setup: the newer inspection: routines %q", routineStates(m))
+			m = update(t, m, inspected(m, revised("enabled", 1)))
+			h.sequence, h.routines = 2, []store.RoutineView{revised("paused", 1)}
+			if m = update(t, m, h.answer(t, m)); shown(m) != "rt_a=paused r1" {
+				t.Fatalf("setup: the held snapshot: routines %q", shown(m))
+			}
+			h.sequence, h.routines = 3, []store.RoutineView{revised("enabled", 2)}
+			if m = update(t, m, inspected(m, revised("enabled", 2))); shown(m) != newer {
+				t.Fatalf("setup: the newer inspection: routines %q", shown(m))
 			}
 			m = h.serve(t, m)
-			if routineStates(m) != "rt_a=active" || m.sequence > 3 {
-				t.Fatalf("the answer that waited replaced the newer inspection: sequence %d routines %q", m.sequence, routineStates(m))
+			if shown(m) != newer || m.sequence > 3 {
+				t.Fatalf("the answer that waited replaced the newer inspection: sequence %d routines %q", m.sequence, shown(m))
 			}
-			if m, _ = cursorPolls(t, h, m, 4); m.sequence != 3 || routineStates(m) != "rt_a=active" {
-				t.Fatalf("after the polls: sequence %d routines %q", m.sequence, routineStates(m))
+			if m, _ = cursorPolls(t, h, m, 4); m.sequence != 3 || shown(m) != newer {
+				t.Fatalf("after the polls: sequence %d routines %q", m.sequence, shown(m))
 			}
 		})
 	}
