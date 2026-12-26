@@ -17,6 +17,7 @@ symptoms:
   - "A rejected grant list left revoked grants shown as current"
   - "A failed inspection's stale mark disappeared when the operator inspected another connection or an ignored answer arrived, leaving the earlier custody shown as current"
   - "A typed read's pending indication vanished without an answer when a later list retired its target or a grant change reissued it as a background read"
+  - "A typed read resent after a lost host returned the header to connected without a recovery snapshot, and a notice for a dropped read replaced the mutation recovery warning"
 root_cause: concurrency
 resolution_type: code_fix
 severity: medium
@@ -41,24 +42,22 @@ The first version of the rules below fixed the ordering but applied every answer
 Its idle snapshot replaced a saved view's filtered results and could move the selected result, and the grant re-read after a recovery snapshot cleared the warning that snapshot had just shown, because an ordinary answer clears the notice.
 It also forgot an operator's target whenever an applied snapshot lacked the connection, even a snapshot the host read before the operator asked, and it kept a rejected grant list's predecessor on screen as if current.
 The next version kept the earlier value and added a stale flag bound to the current target, so retargeting or an ignored answer cleared the flag while the value stayed; it also let a typed read's pending state end on paths that never answered it, and its documentation promised more than the code kept.
+The version after that resent a typed read discarded with the host and wrote a notice for each dropped one.
+The resent list could succeed before the reconnection poll and end the recovery without a snapshot, the notices replaced the mutation recovery warning and were cut off at 80 columns, and each fix added sentences the documentation then had to keep true, so both were removed.
 
 ## Solution
 
-`apps/sum/internal/tui/reads.go` states ten rules in its doc comment; each names the function that keeps it.
+`apps/sum/internal/tui/reads.go` states the rules in its doc comment.
 
-- One slot: `ask` is the only way to want a connection read and `sendRead` the only place that sends one; at most one is in flight, and `handleResponse` applies only the answer whose token matches it (`finishRead`).
-- `invalidate`, run when the client loses the host, reconnects, or is told to resynchronize, discards the answer in flight and owes the rows.
-- Intent, not a queue: each kind is wanted or not, and the inspection and grant-list targets are kept with the token of the last read sent before each was set; `afterRows` wants a read of each target after every applied snapshot or list and forgets a target only for rows sent after it was set.
-- One grant list, tagged with its connection, is applied only for the grant-list target and shown only on that connection at the epoch shown.
-- `grantChanged` discards a grant list of the target in flight, merges the returned grant only into a list of the target already kept, and wants the list again; a kept revocation is never replaced by an unrevoked answer.
-- Rows are owed after `invalidate` or a failed snapshot or list; a poll with no update, reconnection, or resynchronization asks for the list when rows are owed or a minute has passed since the last applied rows were sent, unless rows are wanted or in flight.
-- A failure never asks again where it fails, and never leaves the earlier answer shown as current: failed rows are marked as last read; an inspection that fails or is not applied drops its connection's custody state; a failed grant list drops the grant lines.
-  The target's failure mark clears only when a read of it is applied or the target changes, and it marks an absence, so no other path can expose a stale value.
-- The answer to a background read goes to `applyBackground`, which changes only rows, custody states, and grant lines; every other answer goes to `applyResponse`.
-- A typed read is pending while it is wanted or in flight; a grant change or `invalidate` wants it again, still typed, and `forget` drops it only with a notice, when its target is forgotten or replaced, applying a dropped one in flight as a background read.
+- One slot: at most one connection read is in flight, and `handleResponse` applies only the answer whose token matches it.
+- Losing the host, reconnecting, or resynchronizing discards the answer in flight without resending it, drops every custody state, and owes a snapshot; each answered poll asks for one until one is applied, and no list, inspection, or grant read pays that debt or shows the host as connected.
+- Intent, not a queue: the last inspected connection and grant-list connection are read again after every applied snapshot or list, and forgotten only for rows sent after the operator asked.
+- Grants are kept for the grant-list connection and shown only on its row at the epoch shown; a grant change the client makes discards a grant list of it in flight and reads it again.
+- The idle list and those repeated reads are background reads, which change only rows, custody, and grants.
+- A failure never leaves the earlier answer shown as current: failed rows are marked as last read wherever health is shown, and a failed or unapplied inspection or failed grant list removes what it would have replaced.
+- A typed read shows as pending until it is answered, fails, or is dropped, and nothing writes a notice for a dropped read.
 
-`TestTUIReportsConnectionHealthFromCustody/ConnectionReadsApplyInHostOrder` reproduces each earlier interleaving against one local host with no waits, and its custody steps check the connection's own row by ID because the host's other connections share the screen.
-`reads_test.go` checks each rule on the model alone; `background_reads_test.go` and `read_endings_test.go` replay the first and second reviews' schedules against a model-only host.
+The TUI tests check these rules together; `TestTUIReportsConnectionHealthFromCustody/ConnectionReadsApplyInHostOrder` replays the reviews' interleavings against one local host with no waits.
 
 ## Prevention
 
@@ -68,8 +67,10 @@ Keep what the operator asked for as intent the client re-derives after every eve
 Tag a derived cache with the identity it was read for, and accept and render it only for that identity.
 After a change the client makes, discard any read of the changed thing that may have been served before it.
 Owe a refresh until one is applied, retry it on an existing clock rather than from the failure path, and state the freshness bound the client actually enforces.
+End a recovery only with the read that proves it: a narrower read that succeeds says the server answered, not that the client's whole view is current.
 When a read fails, drop the value it would have replaced rather than flagging it as stale: a flag kept beside a value has to follow every way the value can stay, while an absence cannot be shown as current.
-Record who asked for each read and check it at the one place answers are applied, and account for every path that ends an operator's request: each must answer it, fail it, or say why it was dropped.
+Record who asked for each read and check it at the one place answers are applied, and say plainly which paths drop an operator's request.
+When a repair adds machinery to close one schedule, such as a resend or a notice, look at what it opens before adding more; removing it can be the smaller fix.
 Compare intent with reads by send order: only a read sent after the operator asked can show that what they asked about is gone.
 In a test that shares a server's state with other tests, find the row by its identity, never by a substring another row could match.
 Write the invariants down first, test each one, and write the documentation from the code, mapping each sentence to the line that keeps it.
