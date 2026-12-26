@@ -60,7 +60,7 @@ The last divergence was a rule that a connection read's answer did not count as 
   A discarded answer never applies rows, custody, or grants; the rest of it, and what it says about the host, apply as any answer's do, so a discarded snapshot still applies its projection apart from the rows.
 - Connectivity follows every answer except a background read's, as it did before the reads were ordered: an answer that reaches the host shows it connected, and one that cannot shows it lost.
   So the poll that finds the host after a loss takes the recovery snapshot only if no answer reached the host in between, and resynchronizing always takes one.
-  Ordering the reads changes which answers are applied to connection state, never when the client counts the host as reachable or when it takes a snapshot.
+  Ordering the reads changes which answers are applied to connection state, never when the client counts the host as reachable or when it asks for a snapshot; the slot can only send a snapshot later, once for all asked for while another read was in flight.
   If the host rejects the recovery snapshot while it stays reachable, the client sends no other snapshot on its own, as before: the projection, the notice and `mutation acknowledgment unknown` wait for an update poll or an operator action that takes a snapshot, such as `Ctrl+R`, and only the connection list is read again.
   If the recovery snapshot cannot reach the host, that is another loss, and the next poll that finds the host takes another snapshot.
 - Intent, not a queue: the last inspected connection and grant-list connection are read again after every applied snapshot or list, and forgotten only for rows sent after the operator asked.
