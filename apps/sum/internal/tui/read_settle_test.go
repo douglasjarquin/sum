@@ -427,3 +427,106 @@ func TestASnapshotThatWaitedReplacesTheSnapshotBeforeIt(t *testing.T) {
 		t.Fatalf("the snapshot that waited shows sequence %d results %v; the host at 2 holds %v", m.sequence, got, sortedResults(h.results))
 	}
 }
+
+// A Results list sent before a snapshot and delivered after it is kept by a
+// snapshot that waited meanwhile, and is known to include only the position
+// it was sent at. The cursor stays where the applied snapshot left it, as
+// on main, which never moves it back; the next poll reports the rest.
+func TestAWaitedSnapshotNeverMovesTheCursorBack(t *testing.T) {
+	h := &storeHost{sequence: 1, next: 1, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
+	m := readsClient()
+	m.socket = ""
+	deliver := func(msg tea.Msg) []response {
+		next, cmd := m.Update(msg)
+		m = next.(model)
+		return sentBy(cmd)
+	}
+	one := func(sent []response, command string) response {
+		t.Helper()
+		index := slices.IndexFunc(sent, func(req response) bool { return req.command == command })
+		if index < 0 {
+			t.Fatalf("setup: want a %s request, the client sent %d others", command, len(sent))
+		}
+		return sent[index]
+	}
+	start, cmd := m.snapshot()
+	m = start
+	deliver(h.answer(one(sentBy(cmd), "snapshot"), ""))
+	opened, cmd := m.gotoSurface("Results")
+	m = opened
+	list := one(sentBy(cmd), "list-results")
+	h.sequence, h.results = 2, append([]store.Result{{ID: 2, Kind: "note", Content: "result 2"}}, h.results...)
+	deliver(h.answer(one(deliver(h.poll(m)), "snapshot"), ""))
+	connections, cmd := m.gotoSurface("Connections")
+	m = connections
+	held := one(sentBy(cmd), "list-connections")
+	h.sequence, h.results = 3, append([]store.Result{{ID: 3, Kind: "note", Content: "result 3"}}, h.results...)
+	if sent := deliver(h.poll(m)); sent != nil || m.sequence != 2 {
+		t.Fatalf("setup: the poll's snapshot did not wait (sequence %d, sent %d)", m.sequence, len(sent))
+	}
+	stale := list
+	stale.err, stale.value = nil, protocol.Response{Results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}}
+	deliver(stale)
+	waited := one(deliver(h.answer(held, "")), "snapshot")
+	if deliver(h.answer(waited, "")); m.sequence != 2 || len(m.results) != 1 {
+		t.Fatalf("the snapshot that waited left sequence %d results %v; want the list kept at 2", m.sequence, sortedResults(m.results))
+	}
+	deliver(h.answer(one(deliver(h.poll(m)), "snapshot"), ""))
+	if got := sortedResults(m.results); m.sequence != 3 || !slices.Equal(got, sortedResults(h.results)) {
+		t.Fatalf("the next poll's snapshot shows sequence %d results %v", m.sequence, got)
+	}
+}
+
+// A routine inspection sent before a Routines list and delivered after it is
+// applied over that list, and a snapshot that waited meanwhile keeps both.
+// The inspection is known to include only the position it was sent at, so
+// the cursor stays below the list's, and the next poll's snapshot replaces
+// the inspected routine with what the host holds.
+func TestAWaitedSnapshotHoldsTheCursorForAnItemOverAList(t *testing.T) {
+	h := &storeHost{sequence: 1, next: 1, routines: []store.RoutineView{routineView("rt_a", "active")}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
+	m := readsClient()
+	m.socket = ""
+	deliver := func(msg tea.Msg) []response {
+		next, cmd := m.Update(msg)
+		m = next.(model)
+		return sentBy(cmd)
+	}
+	one := func(sent []response, command string) response {
+		t.Helper()
+		index := slices.IndexFunc(sent, func(req response) bool { return req.command == command })
+		if index < 0 {
+			t.Fatalf("setup: want a %s request, the client sent %d others", command, len(sent))
+		}
+		return sent[index]
+	}
+	start, cmd := m.snapshot()
+	m = start
+	deliver(h.answer(one(sentBy(cmd), "snapshot"), ""))
+	typed, cmd := typeCommand(t, m, "/routine-inspect rt_a")
+	m = typed
+	inspection := h.answer(one(sentBy(cmd), "routine-inspect"), "rt_a")
+	h.sequence, h.routines = 2, []store.RoutineView{routineView("rt_a", "paused")}
+	deliver(h.answer(one(deliver(h.poll(m)), "snapshot"), ""))
+	connections, cmd := m.gotoSurface("Connections")
+	m = connections
+	held := one(sentBy(cmd), "list-connections")
+	h.sequence, h.routines = 3, append(slices.Clone(h.routines), routineView("rt_b", "active"))
+	if sent := deliver(h.poll(m)); sent != nil {
+		t.Fatalf("setup: the poll's snapshot did not wait (sent %d)", len(sent))
+	}
+	routines, cmd := m.gotoSurface("Routines")
+	m = routines
+	deliver(h.answer(one(sentBy(cmd), "routine-list"), ""))
+	deliver(inspection)
+	if got := routineStates(m); got != "rt_a=active rt_b=active" {
+		t.Fatalf("setup: the late inspection shows %q", got)
+	}
+	waited := one(deliver(h.answer(held, "")), "snapshot")
+	if deliver(h.answer(waited, "")); m.sequence != 2 {
+		t.Fatalf("the snapshot that waited moved the cursor to %d past the inspection read at 1 (routines %q)", m.sequence, routineStates(m))
+	}
+	deliver(h.answer(one(deliver(h.poll(m)), "snapshot"), ""))
+	if got := routineStates(m); m.sequence != 3 || got != "rt_a=paused rt_b=active" {
+		t.Fatalf("the next poll's snapshot shows sequence %d routines %q", m.sequence, got)
+	}
+}
