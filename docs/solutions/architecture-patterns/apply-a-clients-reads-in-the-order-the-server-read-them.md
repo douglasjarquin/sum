@@ -31,6 +31,10 @@ symptoms:
   - "A recovery snapshot asked for again after a loss dropped it replaced a saved view opened after the first ask"
   - "Background reads never sent before, the idle list and a grant re-read, waited forever behind steady typed reads"
   - "A typed read dropped at a loss left no notice when a waited snapshot's loss put back the notice from before it, and two dropped reads named only one"
+  - "A connection list that waited put a routine inspected meanwhile back over a newer snapshot, so a routine paused or deleted since showed as it was"
+  - "A snapshot that waited installed a projection it then put back, so a selection moved to a row of the list that never stayed"
+  - "The notice naming a dropped typed read was replaced by a late answer to a request sent before the loss, or replaced a change's failure"
+  - "A snapshot that waited behind another kept a Results list the earlier snapshot had already replaced and still advanced the poll cursor, so a new result never showed"
 root_cause: concurrency
 resolution_type: code_fix
 severity: medium
@@ -67,6 +71,8 @@ Dropping unsent reads at a loss also dropped a queued recovery snapshot that not
 The repairs for those kept whole pieces with one lower bound each, which is sound only for a write that replaces a whole list read at a known position: one routine inspected while a snapshot waited put back a one-row list over the snapshot's complete one, and the bound recorded was the last write's, not the oldest kept.
 A recovery snapshot asked for again recorded a new ask, so it replaced what the operator did after the first one, which the unordered client's snapshot, sent then, had not.
 Letting only a background read already abandoned once go first left a read never sent waiting behind steady typed reads forever, and a loss's notice was put back by the read that waited, so a dropped typed read could leave no notice at all.
+The repairs for those put back, for any answer, every piece written while it waited, so a connection list restored routines over a newer snapshot; they installed a snapshot before putting pieces back, so selections were derived from a projection that never stayed; and they named dropped reads in the notice, where any later answer replaced the names or the names replaced a change's failure.
+A randomized schedule against a model host then found that a snapshot applied while another waited was not logged as a write, so a list read before it was put back over it.
 
 ## Solution
 
@@ -78,13 +84,18 @@ Letting only a background read already abandoned once go first left a read never
   A read the operator or the projection asks for is sent at once unless another such read or an overdue one is in flight; a background read in flight that is not overdue is abandoned for it and wanted again since it was first wanted.
   So an asked-for read waits for the read in flight, at most one overdue read of each of the three background kinds, and at most one waiting read of each other kind: seven 5-second request timeouts, of which overdue reads add 15 seconds.
   An overdue read waits for the read in flight and at most the two other background kinds; a custody-only change shows within the interval, a poll, and those reads.
-- A wait is applied as if the read had been sent when it was asked for (`keepWritten`): what something else wrote between the ask and the send stays.
-  Writes are classified: a whole write replaces a piece, the notice an answer set, the focused task group, the decision page, or a list or board another answer replaced; an item write upserts one routine or provider question into its list.
-  A piece last written whole is put back; a piece written only by item writes keeps the answer's list with each item applied again on top, so the rest of the list is the answer's; inspecting a result or a task writes no list at all.
+- A wait is applied as if the read had been sent when it was asked for (`kept`, `keepWritten`): of what the answer replaces, what something else wrote between the ask and the send stays.
+  One table, `answerPieces`, says what each answer replaces: any answer the notice, a successful one the focused task group, and a snapshot no older than the one shown also the decision page, memory, provider questions, routines, and each list or board it carries; a connection list, inspection, or grant list replaces nothing else, so it keeps nothing else.
+  Writes are classified: a whole write replaces a piece, and an item write upserts one routine or provider question into its list; inspecting a result or a task writes no list at all.
+  A piece last written whole while the read waited is not replaced, unless that write was a snapshot's, which the host read through the slot before the waited read; an item write is applied again on top of the answer's list only if the answer's projection is older than what the item's read is known to include.
+  A snapshot's or a whole list read's piece supersedes the item writes of that piece before it that are not known to be as new, and a resynchronization forgets every item write, so a routine deleted since is never put back.
+  What is not replaced is never installed, so `reconcileSelections` runs once, in `applyResponse`, against the projection that stays; `keepWritten` then puts back only the focused task group, which reconciling writes, and the notice.
   A rejection of the read that waited replaces an empty notice, so a rejected recovery snapshot is not hidden by a list that cleared the notice, and an answer that cannot reach the host leaves the loss's notice instead of putting back the earlier one.
-  Each write from the store records the store sequence the client knew when its request was sent, and the snapshot advances the poll cursor only to the lowest of those among the writes kept; the next poll reports the rest, and its snapshot shows it and settles an unknown acknowledgement the waited one left.
-  What applying a snapshot writes is not recorded, so an older snapshot applied meanwhile does not keep the newer one's projection from applying; its notice, like every answer's, is.
-- Losing the host, reconnecting, or resynchronizing discards the answer in flight as a failure without resending it and drops every custody state; losing the host also drops, as failed, every read asked for and not yet sent, so nothing asked for before a loss is sent after it, and one notice names every typed read dropped this way, by command, unless the loss is a change's lost acknowledgement, whose error is the notice; a successful answer to a request sent before the loss does not clear that notice, since the loss is later news, while an answer to anything sent after it replaces it as any notice is replaced.
+  Each write from the store records the store sequence the client knew when its request was sent, and the snapshot advances the poll cursor no further than the lowest of those among each kept piece's last whole write and the writes after it, and never moves it back; the next poll reports the rest, and its snapshot shows it and settles an unknown acknowledgement the waited one left.
+- Losing the host, reconnecting, or resynchronizing discards the answer in flight as a failure without resending it and drops every custody state; losing the host also drops, as failed, every read asked for and not yet sent, so nothing asked for before a loss is sent after it.
+  The typed reads dropped this way are named, by command, on a footer row of their own, so the notice still shows what it would have: a change's lost acknowledgement, the loss, or a later answer's outcome.
+  The row stays until the host answers, with success or failure, a request the operator sent after the latest loss that dropped one: a change, a message, an action, a surface read, or a typed connection read.
+  Each answer carries the loss count at its send, so a late answer to a request from before the loss, and the client's own snapshots and connection reads, never remove it; at 80 columns it fits beside any notice, and a narrower terminal shortens it in steps that say what they cut.
   A discarded answer never applies rows, custody, or grants; the rest of it, and what it says about the host, apply as any answer's do, so a discarded snapshot still applies its projection apart from the rows.
 - Connectivity follows every answer except a background read's, as it did before the reads were ordered: an answer that reaches the host shows it connected, and one that cannot shows it lost.
   So the poll that finds the host after a loss asks for the recovery snapshot only if no answer reached the host in between, though it still asks for an update it reports, and resynchronizing always asks for one, even with no update.
@@ -98,9 +109,12 @@ Letting only a background read already abandoned once go first left a read never
 - The idle list, the list read again after failed rows, and those repeated reads are background reads, which change only rows, custody, and grants, not even the connectivity shown; apart from the snapshots a poll's update, reconnection, or resynchronization, or a recovery snapshot still owed, asks for, they are the only reads the client sends on its own.
   The failed-rows list repeats only while the rows stay failed and no snapshot or list is wanted or in flight, and each list that applies reads the inspection and grant targets again.
 - A read that does not apply never leaves the earlier answer shown as current: failed rows, including rows a read lost with the host would have replaced, are marked as last read on Connections and above the rows the thread shows; a failed or unapplied inspection, or a failed grant list of the target, including one lost with the host, removes what it would have replaced; a grant list discarded by the client's own grant change keeps what is shown, the merged list or `Grants unknown`, until the read after the change applies or fails.
-- A typed read shows as pending until it is answered, fails, or is dropped: discarded in flight, whose answer sets the notice as any answer's does, unsent with a lost host, named in the loss's notice, or replaced by one typed for another connection.
+- A typed read shows as pending until it is answered, fails, is superseded, or is dropped: discarded in flight, whose answer sets the notice as any answer's does, or unsent with a lost host, then named on the dropped-reads row.
+  The operator supersedes it by asking for the same kind of read of another target, such as `Enter` on another connection's row or a grant read typed for another connection; that read is not typed, and the superseded read is never named.
 
 The TUI tests check these rules together; `TestTUIReportsConnectionHealthFromCustody/ConnectionReadsApplyInHostOrder` replays the reviews' interleavings against one local host with no waits.
+`TestTheCursorNeverPassesAChangeNotShown` runs seeded schedules of store changes, operator reads, polls, and held answers released in any order, and checks that once everything settles the client shows what a host snapshot at its cursor shows.
+Its host reads every answer but a connection read when it is delivered: a surface read the host read before a snapshot and delivered after it still replaces newer data, as it did before the reads were ordered.
 
 ## Prevention
 
@@ -117,10 +131,14 @@ When a client that once sent requests at once makes one wait, apply the answer a
 If keeping an earlier value means the screen lacks a change the answer saw, do not acknowledge that change: hold the cursor at what the kept value is known to include.
 A request dropped unsent is not a request answered: anything that depended on it, such as a recovery, stays owed.
 When one kind of work may preempt another, bound how long the preempted work waits by its age, counting from its first ask and not from its last dispatch, or work never dispatched can starve; and keep the preempting work's turn order untouched by it, so its own wait stays bounded.
-When keeping what was written meanwhile, classify each writer: a whole read at a known position can be kept with that position as its bound, but a write of one item can only be merged into the newer list, with its own position as a bound.
+When keeping what was written meanwhile, classify each writer: a whole read at a known position can be kept with that position as its bound, but a write of one item can only be merged into a list older than its read, with its own position as a bound.
+Log every writer, including the ones through the same ordered slot: a write the server read before the waiting read is older than its answer and must be replaced, and an unlogged one is mistaken for whatever was logged before it.
+Restore only what the answer being applied replaces, from one table per answer kind, and never install what will be put back: state derived from a projection that does not stay is wrong.
 When an ask is repeated on behalf of an earlier one, carry the earlier ask's boundary: a new boundary drops what happened in between.
 A loss is the latest news: nothing restored afterwards may put back what it replaced, and no late answer to a request sent before it may clear what it wrote.
 When a repair adds machinery to close one schedule, such as a resend or a notice, look at what it opens before adding more; removing it can be the smaller fix.
+Give a message that must outlast ordinary notices its own place on screen, ended by an answer to something the operator sent after the event, instead of competing for the notice line.
+Check a whole-screen property with seeded random schedules against a model server; hand-built schedules covered every case reviewers named but not the one an unlogged write opened.
 Retry only the narrow read that owns the state that must stay fresh, never one that replaces the whole view from a path that otherwise changes nothing: each way of narrowing what the whole-view read replaced left something else for it to disturb.
 Run an invalidation before any guard about the current target: the target can move away and back while the stale read is in flight.
 Compare intent with reads by send order: only a read sent after the operator asked can show that what they asked about is gone.
