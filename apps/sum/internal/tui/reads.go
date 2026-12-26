@@ -336,18 +336,15 @@ func (m model) grantChanged(grant store.ConnectionGrant) model {
 	return m
 }
 
-// applyBackground applies the answer to a background read (rule 7): only
-// the connection rows, the custody states and the grant list. A failure sets
-// no notice; readDone records what it leaves unknown.
+// applyBackground applies the answer to a background read (rule 7), a
+// connection list, an inspection or a grant list: only the connection rows,
+// the custody states and the grant list. A failure sets no notice; readDone
+// records what it leaves unknown.
 func (m model) applyBackground(msg response) model {
 	if msg.err != nil {
 		return m
 	}
 	switch msg.command {
-	case "snapshot":
-		if snapshot := msg.value.Snapshot; snapshot != nil && snapshot.Sequence >= m.sequence {
-			m = m.applyConnections(snapshot.Connections)
-		}
 	case "list-connections":
 		m = m.applyConnections(msg.value.Connections)
 	case "inspect-connection":
