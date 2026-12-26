@@ -32,8 +32,10 @@ import (
 //     it was sent after the target was set (afterRows).
 //  4. Grants are kept for the grant-list target and shown on its row at the
 //     epoch shown (shownGrants). A grant change the client makes discards a
-//     grant list of its connection in flight, and reads the target's list
-//     again (grantChanged).
+//     grant list of its connection in flight, which is not a failure. A
+//     change on the target is merged into the list shown, and that list is
+//     read again; a change on another connection reads no grants
+//     (grantChanged).
 //  5. Otherwise an answered poll with no update reads the list when the
 //     rows failed or idleRefreshInterval has passed, unless a snapshot or
 //     list is wanted or in flight.
