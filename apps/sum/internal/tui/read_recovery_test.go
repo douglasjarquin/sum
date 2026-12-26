@@ -115,6 +115,23 @@ func TestOnlyASnapshotRecoversFromALostHost(t *testing.T) {
 		}
 		resolved(t, h.serve(t, m))
 	})
+	t.Run("TypedListHeldAcrossAFailedPoll", func(t *testing.T) {
+		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+		m := readsClientOn(t, h, "cn_a")
+		m, _ = typeCommand(t, m, "/connections")
+		held := h.answer(t, m)
+		m = update(t, m, pollResponse{err: errors.New("connection refused")})
+		if m = update(t, m, held); m.reads.inFlight || !strings.Contains(headerLine(m), "OFFLINE") {
+			t.Fatalf("the typed read discarded with the host: header %q (reads %+v)", headerLine(m), m.reads)
+		}
+		m = update(t, m, emptyPoll())
+		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+			t.Fatalf("the reconnection asked for no snapshot (reads %+v)", m.reads)
+		}
+		if m = h.serve(t, m); m.reads.recover || !strings.Contains(headerLine(m), " · connected") {
+			t.Fatalf("the applied snapshot did not recover: header %q (reads %+v)", headerLine(m), m.reads)
+		}
+	})
 	t.Run("ListAnsweredWhileOffline", func(t *testing.T) {
 		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 		m := readsClientOn(t, h, "cn_a")
