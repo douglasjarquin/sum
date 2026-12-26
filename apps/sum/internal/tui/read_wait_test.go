@@ -67,11 +67,12 @@ func snapshotWentFirst(t *testing.T, m model) {
 	}
 }
 
-// openSummaries opens the summaries view, which shows summary 1 only.
+// openSummaries opens the summaries view, which shows summary 1 only. Its
+// request is sent with the store sequence the client knows.
 func openSummaries(t *testing.T, m model) model {
 	t.Helper()
 	m, _ = typeCommand(t, m, "/view-open summaries")
-	return update(t, m, response{command: "open-view", interactive: true, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{waitSummary}}})
+	return update(t, m, response{command: "open-view", interactive: true, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{waitSummary}}})
 }
 
 // advanceAndPoll moves the host to sequence 2 and delivers the poll that
@@ -333,7 +334,7 @@ func TestAListThatWaitedBehindARejectedRecoverySnapshotKeepsItsNotice(t *testing
 // applySnapshot comes to write that is none of these fails here, and so
 // does a kept field the test no longer sees written.
 func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
-	advance := []string{"sequence", "threadID", "threadRevision", "engineConfigured", "messages", "attempts", "decisions", "connections", "credentialStates"}
+	advance := []string{"sequence", "known", "threadID", "threadRevision", "engineConfigured", "messages", "attempts", "decisions", "connections", "credentialStates"}
 	derived := []string{"activeProject", "selectedTaskID", "taskGroup", "selectedDecisionID", "selectedQuestionID", "selectedResultID", "selectedRoutineID", "selectedViewName", "selectedViewActionIndex", "selectedViewRowKey", "selectedMemoryKey", "selectedSkillName", "selectedConnectionID"}
 	kept := []string{"results", "resultsTruncated", "memory", "skills", "projects", "views", "questions", "routines", "board", "decisionPage"}
 
@@ -402,7 +403,13 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	}
 
 	all := pieces(1<<pieceKinds - 1)
-	restored := after.keepWritten(before, all)
+	// Each piece was written from an answer that includes the snapshot's
+	// sequence, so the update position advances; the cursor test checks the
+	// other case.
+	for p := range pieceKinds {
+		after.written.known[p] = snapshot.Sequence
+	}
+	restored := after.keepWritten(before, all, false)
 	for _, name := range append(kept, "taskGroup", "notice") {
 		if field(restored, name) != field(before, name) {
 			t.Errorf("keepWritten did not put back %s: %s, was %s", name, field(restored, name), field(before, name))

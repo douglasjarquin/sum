@@ -40,6 +40,9 @@ type response struct {
 	// readToken identifies the connection-state read this answers (see
 	// sendRead); it is zero for every other request.
 	readToken uint64
+	// known is the model's known when the request was sent: its answer was
+	// read with at least that sequence in the store.
+	known int64
 }
 
 // initialSnapshot asks Update for the first snapshot. Init cannot record a
@@ -186,6 +189,9 @@ type model struct {
 	// written records writes of what an answer to a read that waited would
 	// otherwise undo (see keepWritten).
 	written written
+	// known is the highest store sequence a poll reported or a snapshot
+	// applied, since the last resynchronization.
+	known int64
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -287,7 +293,7 @@ func (m model) request(req protocol.Request, send bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects"}
+		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", known: m.known}
 	}
 }
 func nextPoll() tea.Cmd { return tea.Tick(time.Second, func(time.Time) tea.Msg { return pollTick{} }) }
@@ -348,6 +354,7 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool) mod
 		m.decisionPage = 0
 	}
 	m.sequence = snapshot.Sequence
+	m.known = max(m.known, snapshot.Sequence)
 	m.threadID = snapshot.ThreadID
 	m.threadRevision = snapshot.ThreadRevision
 	m.engineConfigured = engineConfigured
@@ -463,10 +470,10 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 	case discard:
 		m, cmd = m.applyDiscarded(msg)
-		m = m.keepWritten(before, keep)
+		m = m.keepWritten(before, keep, rejectionOf(msg.err) != nil)
 	default:
 		m, cmd = m.applyResponse(msg)
-		m = m.keepWritten(before, keep)
+		m = m.keepWritten(before, keep, rejectionOf(msg.err) != nil)
 	}
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
@@ -488,26 +495,33 @@ func (m model) lostHost() model {
 // rejection included, shows it connected. The notice shows the answer's
 // error, or is cleared.
 func (m model) answered(err error) model {
-	if err != nil && rejectionOf(err) == nil {
-		m = m.lostHost()
-	} else {
-		m.connected, m.everConnected, m.disconnectSeen = true, true, false
-	}
 	m.notice = ""
 	if err != nil {
 		m.notice = err.Error()
 	}
 	m.written.wrote(pieceNotice)
+	if err != nil && rejectionOf(err) == nil {
+		m = m.lostHost()
+	} else {
+		m.connected, m.everConnected, m.disconnectSeen = true, true, false
+	}
 	return m
 }
 
 func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	m = m.answered(msg.err)
+	// known is the sequence this answer's lists and board include; a
+	// resynchronization since its request was sent lowers it (see
+	// keepWritten).
+	known := min(msg.known, m.known)
 	if msg.err != nil {
 		rejection := rejectionOf(msg.err)
 		if rejection == nil {
 			if msg.mutation || msg.send {
+				// The change's own failure stays the notice, over a dropped
+				// read's (see dropAsked).
 				m.detachedMutation = safeText(msg.command) + " was not acknowledged by the host"
+				m.notice = msg.err.Error()
 			}
 			return m, nil
 		}
@@ -555,19 +569,19 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-projects" {
 		m.projects = msg.value.Projects
-		m.written.wrote(pieceProjects)
+		m.written.read(pieceProjects, known)
 	}
 	if msg.command == "list-skills" {
 		m.skills = msg.value.SkillSources
-		m.written.wrote(pieceSkills)
+		m.written.read(pieceSkills, known)
 	}
 	if msg.command == "list-skill-sources" || msg.command == "edit-skill" {
 		m.skills = msg.value.SkillSources
-		m.written.wrote(pieceSkills)
+		m.written.read(pieceSkills, known)
 	}
 	if msg.command == "list-memory-sources" {
 		m.memory = msg.value.Memories
-		m.written.wrote(pieceMemory)
+		m.written.read(pieceMemory, known)
 	}
 	if msg.command == "inspect-memory" || msg.command == "edit-memory" {
 		m.memoryItem = msg.value.Memory
@@ -575,7 +589,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	if msg.command == "list-results" {
 		m.results = append([]store.Result{}, msg.value.Results...)
 		m.resultsTruncated = false
-		m.written.wrote(pieceResults)
+		m.written.read(pieceResults, known)
 	}
 	if msg.value.ResultInspection != nil || msg.value.ResultExport != nil {
 		m.resultInspection = msg.value.ResultInspection
@@ -583,7 +597,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-views" {
 		m.views = msg.value.Views
-		m.written.wrote(pieceViews)
+		m.written.read(pieceViews, known)
 	}
 	if msg.command == "inspect-view" {
 		m.view = msg.value.View
@@ -611,14 +625,14 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-provider-questions" {
 		m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
-		m.written.wrote(pieceQuestions)
+		m.written.read(pieceQuestions, known)
 	}
 	if msg.command == "reconcile-action" && msg.value.ActionIntent != nil {
 		m.notice = "Action " + safeText(msg.value.ActionIntent.ActionCallID) + " reconciled as " + safeText(msg.value.ActionIntent.State)
 	}
 	if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
 		m.questions = upsertProviderQuestion(m.questions, *msg.value.ProviderQuestion)
-		m.written.wrote(pieceQuestions)
+		m.written.read(pieceQuestions, known)
 	}
 	if msg.value.Skill != nil {
 		m.skill = msg.value.Skill
@@ -632,12 +646,12 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		if msg.command == "open-view" {
 			m.results = msg.value.Results
 			m.resultsTruncated = false
-			m.written.wrote(pieceResults)
+			m.written.read(pieceResults, known)
 		}
 	}
 	if msg.value.Board != nil {
 		m.board = msg.value.Board
-		m.written.wrote(pieceBoard)
+		m.written.read(pieceBoard, known)
 	}
 	if msg.value.Task != nil {
 		m.task = msg.value.Task
@@ -650,13 +664,13 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "routine-list" {
 		m.routines = append([]store.RoutineView{}, msg.value.RoutineViews...)
-		m.written.wrote(pieceRoutines)
+		m.written.read(pieceRoutines, known)
 	}
 	if msg.value.RoutineView != nil {
 		view := *msg.value.RoutineView
 		m.routine = &view
 		m.routines = upsertRoutineView(m.routines, view)
-		m.written.wrote(pieceRoutines)
+		m.written.read(pieceRoutines, known)
 	}
 	if msg.command == "routine-preview" {
 		m.routinePreview = append([]store.RoutineFirePreview{}, msg.value.RoutinePreview...)
@@ -737,8 +751,8 @@ func (m model) replyTargetMatchesCommand(command string) bool {
 
 func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	if msg.err != nil {
-		m = m.lostHost()
 		m.notice = "Disconnected; waiting to reconnect"
+		m = m.lostHost()
 		return m, nextPoll()
 	}
 	wasDisconnected := m.disconnectSeen || (m.everConnected && !m.connected)
@@ -757,11 +771,19 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 		// client lost it or it restarted.
 		m = m.invalidateReads()
 		if msg.updates.Resnapshot {
-			m.sequence = 0
+			m.sequence, m.known = 0, 0
 		}
+		m.reads.owed = true
 	}
+	for _, item := range msg.updates.Items {
+		m.known = max(m.known, item.Sequence)
+	}
+	// A recovery snapshot a loss dropped unsent is still owed (see
+	// dropAsked), so this poll asks for it even if another answer reached
+	// the host meanwhile. It is never asked for again once sent: a recovery
+	// snapshot the host rejected is not retried on polls with no update.
 	var read tea.Cmd
-	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 {
+	if wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0 || (m.reads.owed && !m.reads.pending(readSnapshot)) {
 		m, read = m.snapshot()
 	} else if (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList) {
 		// Connection-only upkeep: the list, a background read (rule 7), so

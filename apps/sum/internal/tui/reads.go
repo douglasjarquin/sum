@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"math"
 	"slices"
 	"time"
 
@@ -15,24 +16,29 @@ import (
 // a connection list, an inspection, and a grant list. The host answers
 // concurrent requests in any order, so:
 //
-//  1. At most one read is in flight (sendRead), and only the answer whose
-//     token matches it is applied (finishRead). Every answer, rejection,
-//     transport failure or timeout frees the slot, and so does abandoning
-//     a background read (rule 9).
+//  1. The client counts at most one read as in flight (sendRead), and
+//     applies only the answer whose token matches it (finishRead). Every
+//     answer, rejection, transport failure or timeout frees the slot, and so
+//     does abandoning a background read (rule 9), whose request still runs
+//     on the host but whose answer is ignored.
 //  2. A lost host, reconnection or resynchronization discards the answer in
 //     flight without resending it, as a failure (rule 6), and drops every
 //     custody state (invalidateReads). A lost host also drops, as failed,
 //     every read the operator or the projection asked for that is not yet
-//     sent (dropAsked). A discarded
-//     answer's rows, custody state and grants are never applied; the rest
-//     of it applies as any answer's does (applyDiscarded). The poll that
-//     finds the host again after a loss asks for an ordinary snapshot only
-//     if no answer since the loss reached the host (rule 7); one told to
-//     resynchronize always asks. If the host rejects that snapshot, no other
-//     is asked for until a poll reports an update or resynchronization, the
-//     host is lost again, or the operator acts; meanwhile the client itself
-//     reads only the rows again (rule 5). If the snapshot cannot reach the
-//     host, the host is lost again.
+//     sent (dropAsked). A discarded answer's rows, custody state and grants
+//     are never applied; the rest of it applies as any answer's does
+//     (applyDiscarded). The poll that finds the host again after a loss
+//     asks for a recovery snapshot only if no answer since the loss reached
+//     the host (rule 7); one told to resynchronize always asks, and either
+//     still asks for an update it reports. A recovery snapshot asked for is
+//     owed until a snapshot is sent: if a loss drops it unsent, the next
+//     answered poll asks again unless a snapshot is wanted or in flight.
+//     That re-asks only for a snapshot never sent: if the host rejects the
+//     recovery snapshot, no other is asked for until a poll reports an
+//     update or resynchronization, the host is lost again, or the operator
+//     acts; meanwhile the client itself reads only connection state again
+//     (rules 3 and 5). If the snapshot cannot reach the host, the host is
+//     lost again.
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set (afterRows).
@@ -56,12 +62,17 @@ import (
 //     connected, or lost if it could not reach it (answered).
 //  8. A typed read is pending (typedPending) until it is answered, fails,
 //     or is dropped: discarded in flight, dropped unsent with a lost host,
-//     or forgotten with its target.
+//     which names it in the notice unless the loss is a change's lost
+//     acknowledgement, or forgotten with its target.
 //  9. A read the operator or the projection asks for is sent when asked
-//     unless another such read is in flight: a background read in flight is
-//     abandoned for it and wanted again (sendRead). A read that waited is
-//     applied as if it had been sent when it was asked: what was written
-//     while it waited, apart from connection state, is kept (keepWritten).
+//     unless another such read is in flight, or a background read already
+//     abandoned once: any other background read in flight is abandoned for
+//     it and wanted again, in turn with the asked-for reads (sendRead).
+//     Kinds take turns, so the read in flight and one waiting read of each
+//     other kind can go first. A read that waited is applied as if it had
+//     been sent when it was asked: what was written while it waited, apart
+//     from connection state, is kept, and the update position advances only
+//     as far as a kept list or board is known to include (keepWritten).
 type readKind int
 
 const (
@@ -134,6 +145,14 @@ type connectionReads struct {
 	// lastRows is when the last applied snapshot or list was sent.
 	lastRows time.Time
 
+	// owed is set when a poll asks for a recovery snapshot, until a snapshot
+	// is sent (rule 2).
+	owed bool
+
+	// abandoned is set for a kind whose background read was abandoned,
+	// until a read of that kind is answered (rule 9).
+	abandoned [readKinds]bool
+
 	// rowsFailed and grantsFailed are set when the latest read of the rows
 	// or of the grant-list target failed, until one is applied.
 	rowsFailed   bool
@@ -195,20 +214,24 @@ func (m model) snapshot() (model, tea.Cmd) { return m.wantRead(readSnapshot, "")
 // sendRead sends the next wanted read, taking kinds in turn after the one
 // last sent, unless a read is in flight. A read the operator or the
 // projection asked for goes before any background read, and a background
-// read in flight never delays it: that read is abandoned, so its answer
-// answers nothing, and it is wanted again (rule 9).
+// read in flight does not delay it: that read is abandoned, so its answer
+// answers nothing, and it is wanted again (rule 9). A kind is abandoned at
+// most once until a read of it is answered: read again, it goes with the
+// asked-for reads and is not abandoned, so steady asked-for reads cannot
+// keep its answer away.
 func (m model) sendRead() (model, tea.Cmd) {
 	if m.reads.inFlight {
-		if m.reads.inFlightOrigin != readBackground || !m.reads.askedFor() {
+		if m.reads.inFlightOrigin != readBackground || m.reads.abandoned[m.reads.inFlightKind] || !m.reads.askedFor() {
 			return m, nil
 		}
 		m.reads.inFlight = false
+		m.reads.abandoned[m.reads.inFlightKind] = true
 		m.reads.ask(m.reads.inFlightKind, readBackground)
 	}
-	for _, background := range []bool{false, true} {
+	for _, first := range []bool{true, false} {
 		for step := readKind(1); step <= readKinds; step++ {
 			kind := (m.reads.last + step) % readKinds
-			if !m.reads.wanted[kind] || (m.reads.origin[kind] == readBackground) != background {
+			if !m.reads.wanted[kind] || (m.reads.origin[kind] != readBackground || m.reads.abandoned[kind]) != first {
 				continue
 			}
 			origin := m.reads.origin[kind]
@@ -218,6 +241,9 @@ func (m model) sendRead() (model, tea.Cmd) {
 				continue
 			}
 			m.reads.last = kind
+			if kind == readSnapshot {
+				m.reads.owed = false
+			}
 			m.reads.inFlight, m.reads.inFlightKind, m.reads.inFlightConnection, m.reads.inFlightOrigin = true, kind, req.ConnectionID, origin
 			m.reads.inFlightKeep = m.written.since(m.reads.askedAt[kind])
 			m.reads.token++
@@ -265,6 +291,7 @@ func (m model) finishRead(msg response) (model, bool) {
 		return m, false
 	}
 	m.reads.inFlight = false
+	m.reads.abandoned[m.reads.inFlightKind] = false
 	return m, true
 }
 
@@ -283,15 +310,28 @@ func (m model) invalidateReads() model {
 
 // dropAsked runs when the client loses the host. Every read the operator or
 // the projection asked for that is not yet sent is dropped and recorded as
-// failed (rule 6), so nothing asked for before a loss is sent after it.
+// failed (rule 6), so nothing asked for before a loss is sent after it. A
+// dropped typed read names itself in the notice (rule 8). A recovery
+// snapshot dropped here stays owed (rule 2).
 func (m model) dropAsked() model {
 	for kind := range readKinds {
 		if m.reads.wanted[kind] && m.reads.origin[kind] != readBackground {
+			if m.reads.origin[kind] == readTyped {
+				m.notice = typedCommand(kind, m.reads.target(kind)) + " dropped: the host was lost; type it again"
+			}
 			m.reads.drop(kind)
 			m = m.readDone(kind, m.reads.target(kind), 0, time.Time{}, true, false)
 		}
 	}
 	return m
+}
+
+// typedCommand is how the operator types a read of kind about connectionID.
+func typedCommand(kind readKind, connectionID string) string {
+	if kind == readGrants {
+		return "/connection-grants " + safeText(connectionID)
+	}
+	return "/connections"
 }
 
 // pending reports whether a read of one of kinds is wanted, or in flight
@@ -531,11 +571,33 @@ func (set pieces) has(p piece) bool { return set&(1<<p) != 0 }
 type written struct {
 	count uint64
 	at    [pieceKinds]uint64
+	// known[p] is the store sequence p's last write is known to include,
+	// for the pieces an answer writes from the store.
+	known [pieceKinds]int64
 }
 
 func (w *written) wrote(p piece) {
 	w.count++
 	w.at[p] = w.count
+}
+
+// read records a write of p from an answer read with at least the store
+// sequence known.
+func (w *written) read(p piece, known int64) {
+	w.wrote(p)
+	w.known[p] = known
+}
+
+// includes is the lowest store sequence the pieces in set that hold store
+// data are known to include, or the highest sequence if set has none.
+func (w written) includes(set pieces) int64 {
+	lowest := int64(math.MaxInt64)
+	for p := pieceResults; p < pieceKinds; p++ {
+		if set.has(p) {
+			lowest = min(lowest, w.known[p])
+		}
+	}
+	return lowest
 }
 
 // since is the set of pieces written after count.
@@ -553,9 +615,21 @@ func (w written) since(count uint64) pieces {
 // applied (rule 9). Main sent that read when it was asked for, so what was
 // written while it waited came after its answer there; each piece in set
 // is put back as it was before the answer (before).
-func (m model) keepWritten(before model, set pieces) model {
+//
+// A list or board put back can lack store changes a snapshot read later
+// includes, so the update position advances only to the lowest sequence
+// the pieces put back are known to include: the next poll then reports the
+// rest, and the snapshot it asks for shows them and settles an unknown
+// acknowledgement, which this one leaves as it was.
+//
+// The notice is put back too, unless the answer is a rejection and the
+// notice before it was empty, so a rejected read that waited still shows.
+func (m model) keepWritten(before model, set pieces, rejected bool) model {
 	if set == 0 {
 		return m
+	}
+	if cursor := max(before.sequence, m.written.includes(set)); m.sequence > cursor {
+		m.sequence, m.detachedMutation, m.notice = cursor, before.detachedMutation, before.notice
 	}
 	if set.has(pieceResults) {
 		m.results, m.resultsTruncated = before.results, before.resultsTruncated
@@ -588,7 +662,7 @@ func (m model) keepWritten(before model, set pieces) model {
 	if set.has(pieceTaskGroup) {
 		m.taskGroup = before.taskGroup
 	}
-	if set.has(pieceNotice) {
+	if set.has(pieceNotice) && (before.notice != "" || !rejected) {
 		m.notice = before.notice
 	}
 	return m

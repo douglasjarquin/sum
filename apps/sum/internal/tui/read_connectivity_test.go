@@ -222,16 +222,25 @@ func (r *mainRule) polled(msg pollResponse) (snapshot bool) {
 // The same schedules check rule 9 against when each read was asked for,
 // sent, and answered: a read asked for before a loss is never sent after
 // it; an answer to a read that waited for the slot leaves the notice as it
-// was, and leaves a view or focused group as the operator left it while the
-// read waited; and an answer to a background read abandoned for another
-// read changes nothing.
+// was when an answer set it meanwhile, unless it is a rejection and no
+// notice was shown, and leaves a view
+// or focused group as the operator left it while the read waited; and an
+// answer to a background read abandoned for another read changes nothing.
+//
+// Two exceptions to main's rule are checked instead of skipped. A snapshot
+// that waited while the store changed after a view or board answer it keeps
+// advances the cursor no further than that answer was read, so the update
+// position never passes a change the client does not show; main's cursor is
+// then taken to be the client's. And a recovery snapshot main sent at once,
+// which the client dropped unsent at a second loss, is asked for again by
+// the next answered poll even when another answer reached the host first.
 func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 	transport := errors.New("connection refused")
 	rejected := &protocol.Rejection{Message: "database is locked"}
 	outcomes := []error{nil, nil, rejected, transport}
 	summary := store.Result{ID: 1, Kind: "summary", Content: "a summary"}
 	note := store.Result{ID: 2, Kind: "note", Content: "a note"}
-	var asked, sent, waited, abandoned int
+	var asked, sent, waited, abandoned, capped, dropped, reasked int
 	for seed := range uint64(300) {
 		rng := rand.New(rand.NewPCG(seed, 8))
 		now := time.Unix(1_800_000_000, 0)
@@ -250,19 +259,44 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 		// view opened and group focused, and window the steps at which each
 		// read sent was asked for and sent.
 		var askedAt [readKinds]int
-		lostAt, viewAt, focusAt := -1, -1, -1
+		lostAt, viewAt, focusAt, noticeAt := -1, -1, -1, -1
+		// readAt is the host's sequence when the results or board an answer
+		// wrote were read, and owed whether a recovery snapshot main sent is
+		// still unsent by the client.
+		// A store reset the host has not yet announced with a
+		// resynchronization (unannounced) numbers its changes again, so
+		// what the client knows of sequences says nothing until then.
+		readAt := map[string]int64{}
+		owed, unannounced := false, false
 		window := map[uint64][2]int{}
 		var late []response
 		check := func(i int, before model, mainAsks bool, answered *response) {
 			t.Helper()
-			if m.connected != rule.connected || m.everConnected != rule.everConnected || m.disconnectSeen != rule.disconnectSeen || m.sequence != rule.sequence {
-				t.Fatalf("seed %d, %s: client connected %t ever %t lost %t sequence %d, main %+v", seed, step, m.connected, m.everConnected, m.disconnectSeen, m.sequence, rule)
-			}
 			if answered != nil && before.reads.inFlightOrigin != readBackground {
 				if steps, ok := window[answered.readToken]; ok && steps[0] < steps[1] {
 					waited++
-					if m.notice != before.notice {
+					want := before.notice
+					if rejectionOf(answered.err) != nil && before.notice == "" {
+						want = answered.err.Error()
+					}
+					// Only an answer sets the notice it keeps; behind a
+					// background read none may have come.
+					if steps[0] < noticeAt && noticeAt <= steps[1] && m.notice != want {
 						t.Fatalf("seed %d, %s: a read that waited changed the notice from %q to %q", seed, step, before.notice, m.notice)
+					}
+					if snapshot := answered.value.Snapshot; snapshot != nil && answered.err == nil {
+						for piece, kept := range map[string]bool{
+							"results": !slices.Equal(resultIDs(m.results), resultIDs(snapshot.Results)),
+							"board":   snapshot.Board != nil && !reflect.DeepEqual(m.board, snapshot.Board),
+						} {
+							if kept && !unannounced && m.sequence > max(before.sequence, readAt[piece]) {
+								t.Fatalf("seed %d, %s: the cursor moved to %d past the %s kept, read at %d", seed, step, m.sequence, piece, readAt[piece])
+							}
+						}
+						if m.sequence < rule.sequence {
+							capped++
+							rule.sequence = m.sequence
+						}
 					}
 					if steps[0] < viewAt && viewAt <= steps[1] && !slices.Equal(resultIDs(m.results), resultIDs(before.results)) {
 						t.Fatalf("seed %d, %s: a read that waited replaced a view opened meanwhile: %v, was %v", seed, step, resultIDs(m.results), resultIDs(before.results))
@@ -271,6 +305,9 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 						t.Fatalf("seed %d, %s: a read that waited moved a group focused meanwhile to %q from %q", seed, step, m.taskGroup, before.taskGroup)
 					}
 				}
+			}
+			if m.connected != rule.connected || m.everConnected != rule.everConnected || m.disconnectSeen != rule.disconnectSeen || m.sequence != rule.sequence {
+				t.Fatalf("seed %d, %s: client connected %t ever %t lost %t sequence %d, main %+v", seed, step, m.connected, m.everConnected, m.disconnectSeen, m.sequence, rule)
 			}
 			sentRead := m.reads.inFlight && m.reads.token != before.reads.token
 			if sentRead && before.reads.inFlight && before.reads.inFlightOrigin == readBackground && answered == nil {
@@ -288,6 +325,10 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 			if sentSnapshot {
 				sent++
 			}
+			owedBefore := owed
+			if sentSnapshot {
+				owed = false
+			}
 			if mainAsks {
 				asked++
 			}
@@ -295,13 +336,20 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 			if before.reads.wanted[readSnapshot] {
 				return
 			}
-			if clientAsks := m.reads.wanted[readSnapshot] || sentSnapshot; clientAsks != mainAsks {
+			clientAsks := m.reads.wanted[readSnapshot] || sentSnapshot
+			if clientAsks && !mainAsks && owedBefore && step == "an answered poll" {
+				reasked++
+			} else if clientAsks != mainAsks {
 				t.Fatalf("seed %d, %s: the client asked for a snapshot %t, main %t (reads %+v)", seed, step, clientAsks, mainAsks, m.reads)
 			}
 		}
 		lost := func(i int, err error) {
+			noticeAt = i
 			if err != nil && rejectionOf(err) == nil {
 				lostAt = i
+				if owed && m.reads.wanted[readSnapshot] {
+					dropped++
+				}
 			}
 		}
 		before := m
@@ -315,15 +363,25 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 			switch event := rng.IntN(15); event {
 			case 0:
 				step = "a failed poll"
+				if owed && m.reads.wanted[readSnapshot] {
+					dropped++
+				}
 				rule.polled(refused)
 				m = update(t, m, refused)
 				lostAt = i
 			case 1, 2:
 				step = "an answered poll"
 				polled := h.poll(m)
+				recovery := rule.disconnectSeen || (rule.everConnected && !rule.connected) || polled.updates.Resnapshot
 				mainAsks = rule.polled(polled)
-				if mainAsks {
+				if mainAsks || owed {
 					askedAt[readSnapshot] = i
+				}
+				if recovery {
+					owed = true
+				}
+				if polled.updates.Resnapshot {
+					unannounced = false
 				}
 				m = update(t, m, polled)
 			case 3:
@@ -331,6 +389,7 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 				h.sequence++
 				if rng.IntN(8) == 0 {
 					step = "a store reset"
+					unannounced = true
 					h.sequence = 1
 				}
 			case 4:
@@ -353,7 +412,10 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 				m = update(t, m, ctrlKey('r'))
 			case 8:
 				step = "a board answer"
-				msg := response{command: "board", value: protocol.Response{Board: &store.Board{}}, err: outcomes[rng.IntN(len(outcomes))]}
+				msg := response{command: "board", known: m.known, value: protocol.Response{Board: &store.Board{}}, err: outcomes[rng.IntN(len(outcomes))]}
+				if msg.err == nil {
+					readAt["board"] = h.sequence
+				}
 				rule.answered(msg)
 				lost(i, msg.err)
 				m = update(t, m, msg)
@@ -384,9 +446,10 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 				m = update(t, m, msg)
 			case 12:
 				step = "a view opened"
-				msg := response{command: "open-view", interactive: true, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}}
+				msg := response{command: "open-view", interactive: true, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}}
 				rule.answered(msg)
-				viewAt = i
+				viewAt, noticeAt = i, i
+				readAt["results"] = h.sequence
 				m = update(t, m, msg)
 			case 13:
 				step = "a group focused"
@@ -414,8 +477,8 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 	}
 	// Main sends a snapshot each time it asks; the client sends one for all
 	// it asked for while a read was in flight.
-	t.Logf("main would send %d snapshots; the client asked at the same steps and sent %d; %d answers to reads that waited; %d background reads abandoned", asked, sent, waited, abandoned)
-	if waited == 0 || abandoned == 0 {
-		t.Fatalf("the schedules never answered a read that waited (%d) or abandoned a background read (%d)", waited, abandoned)
+	t.Logf("main would send %d snapshots; the client asked at the same steps and sent %d; %d answers to reads that waited; %d background reads abandoned; %d cursors kept back; %d recovery snapshots dropped unsent, %d asked for again", asked, sent, waited, abandoned, capped, dropped, reasked)
+	if waited == 0 || abandoned == 0 || capped == 0 || dropped == 0 || reasked == 0 {
+		t.Fatalf("the schedules never answered a read that waited (%d), abandoned a background read (%d), kept a cursor back (%d), dropped a recovery snapshot (%d), or asked for one again (%d)", waited, abandoned, capped, dropped, reasked)
 	}
 }
