@@ -44,7 +44,7 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 		m.selectedConnectionID = connection.ConnectionID
 		m, inspect := m.wantRead(readInspection, connection.ConnectionID)
 		m = driveD2Response(t, m, inspect)
-		if row := selectedRow(t, m, connection); !strings.Contains(row, "status active · health ready") || custodyLine(m) != "Credential custody state ready" {
+		if row := selectedRow(t, m, connection); !strings.Contains(row, "health ready · status active") || custodyLine(m) != "Credential custody state ready" {
 			t.Fatalf("setup: the inspection does not show the ready credential:\n%s", m.View().Content)
 		}
 
@@ -58,7 +58,7 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 		} {
 			inspected, inspect := m.wantRead(readInspection, connection.ConnectionID)
 			inspected = driveD2Response(t, inspected, inspect)
-			if row := selectedRow(t, inspected, connection); !strings.Contains(row, "status active · health unverified") || custodyLine(inspected) != "Credential custody state unverified" {
+			if row := selectedRow(t, inspected, connection); !strings.Contains(row, "health unverified · status active") || custodyLine(inspected) != "Credential custody state unverified" {
 				t.Fatalf("setup: a fresh inspection does not show the unverified credential:\n%s", inspected.View().Content)
 			}
 			// The replacement starts from m, which shows the ready custody,
@@ -68,7 +68,7 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 			next, reinspect := fresh.Update(read())
 			fresh = next.(model)
 			surface := fresh.View().Content
-			if row := selectedRow(t, fresh, connection); !strings.Contains(row, "status active · health unverified") {
+			if row := selectedRow(t, fresh, connection); !strings.Contains(row, "health unverified · status active") {
 				t.Fatalf("the fresh %s does not show the unverified credential on the connection's row: %q\n%s", replace.name, row, surface)
 			}
 			if strings.Contains(surface, "health ready") || strings.Contains(surface, "Credential custody state ready") {
@@ -102,7 +102,7 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 		m.surface = "Connections"
 		m.selectedConnectionID = connection.ConnectionID
 		surface := m.View().Content
-		if row := selectedRow(t, m, connection); !strings.Contains(row, "status active · health unverified") || strings.Contains(surface, "health ready") {
+		if row := selectedRow(t, m, connection); !strings.Contains(row, "health unverified · status active") || strings.Contains(surface, "health ready") {
 			t.Fatalf("connections surface does not show the unverified credential on the connection's row: %q\n%s", row, surface)
 		}
 	}) {
@@ -143,7 +143,7 @@ func TestTUIReportsConnectionHealthFromCustody(t *testing.T) {
 			after := next.(model)
 			surface := after.View().Content
 			row := selectedRow(t, after, connection)
-			if shownEpoch := after.selectedConnection().AccountEpoch; shownEpoch != current.AccountEpoch || !strings.Contains(row, "status "+current.Status+" · health "+current.HealthState) || !strings.HasSuffix(row, "epoch "+current.AccountEpoch) || strings.Contains(surface, "health ready") || strings.Contains(surface, "Credential custody state ready") {
+			if shownEpoch := after.selectedConnection().AccountEpoch; shownEpoch != current.AccountEpoch || !strings.Contains(row, "health "+current.HealthState+" · status "+current.Status) || !strings.HasSuffix(row, "epoch "+current.AccountEpoch) || strings.Contains(surface, "health ready") || strings.Contains(surface, "Credential custody state ready") {
 				t.Fatalf("%s the earlier epoch's inspection replaced the current one (shown epoch %s):\n%s", name, shownEpoch, surface)
 			}
 		}

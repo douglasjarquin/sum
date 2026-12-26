@@ -116,7 +116,7 @@ func TestATypedReadIsPendingUntilAnsweredFailedOrDropped(t *testing.T) {
 			}
 			m = update(t, m, h.answer(t, m))
 		}
-		if !strings.HasSuffix(grantLine(m, grant), "revoked false") {
+		if !strings.HasPrefix(grantLine(m, grant), "Grant live ") {
 			t.Fatalf("the grant list was not read again after the change:\n%s", m.View().Content)
 		}
 	})

@@ -1115,7 +1115,8 @@ func (m model) renderConnections(width int) []string {
 		if connection.ConnectionID == selected.ConnectionID {
 			mark = "> "
 		}
-		lines = append(lines, fmt.Sprintf("%s%s · %s · status %s · health %s · account %s · epoch %s", mark, safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.HealthState), safeText(connection.AccountLabel), safeText(connection.AccountEpoch)))
+		// Health comes right after the ID, so it fits 80 columns.
+		lines = append(lines, fmt.Sprintf("%s%s · health %s · status %s · %s · account %s · epoch %s", mark, safeText(connection.ConnectionID), safeText(connection.HealthState), safeText(connection.Status), safeText(connection.Provider), safeText(connection.AccountLabel), safeText(connection.AccountEpoch)))
 	}
 	if connection := m.selectedConnection(); connection != nil {
 		lines = append(lines, fmt.Sprintf("Connection detail %s · workspace %s · actions %s · events %s", safeText(connection.ConnectionID), safeText(connection.WorkspaceLabel), safeText(strings.Join(connection.SupportedActions, ",")), safeText(strings.Join(connection.EventCapabilities, ","))))
@@ -1135,7 +1136,12 @@ func (m model) renderConnections(width int) []string {
 			lines = append(lines, "Grants unknown · the latest grant read failed · Enter reads them again")
 		}
 		for _, grant := range m.shownGrants(*connection) {
-			lines = append(lines, fmt.Sprintf("Grant %s · %s · kind %s · revoked %t", safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind), grant.RevokedAt != 0))
+			// The state comes first, so it fits 80 columns.
+			state := "live"
+			if grant.RevokedAt != 0 {
+				state = "revoked"
+			}
+			lines = append(lines, fmt.Sprintf("Grant %s · %s · %s · kind %s", state, safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind)))
 		}
 	}
 	if m.pendingAuthorization.url != "" {

@@ -160,7 +160,7 @@ func TestABackgroundReadChangesOnlyConnectionState(t *testing.T) {
 		}
 	}
 	m.selectedConnectionID = "cn_a"
-	if !strings.Contains(m.View().Content, "cn_a · notion · status active · health expired") || !strings.HasSuffix(grantLine(m, grant), "revoked true") {
+	if !strings.Contains(m.View().Content, "cn_a · health expired · status active · notion") || !strings.HasPrefix(grantLine(m, grant), "Grant revoked ") {
 		t.Fatalf("the background reads did not update connection state:\n%s", m.View().Content)
 	}
 }
@@ -216,7 +216,7 @@ func TestAnEarlierRowReadNeverForgetsALaterTarget(t *testing.T) {
 			m, _ = m.snapshot()
 			m = h.serve(t, m)
 			m.selectedConnectionID = "cn_b"
-			if line := grantLine(m, grant); !strings.HasSuffix(line, "revoked false") {
+			if line := grantLine(m, grant); !strings.HasPrefix(line, "Grant live ") {
 				t.Fatalf("the grant asked for is not shown on its connection:\n%s", m.View().Content)
 			}
 		})
@@ -307,7 +307,7 @@ func TestAFailedReadIsShownStaleUntilARetryApplies(t *testing.T) {
 		delete(h.fail, "list-connection-grants")
 		now = now.Add(idleRefreshInterval)
 		m = h.serve(t, update(t, m, emptyPoll()))
-		if line := grantLine(m, grant); !strings.HasSuffix(line, "revoked true") || strings.Contains(m.View().Content, "Grants unknown") {
+		if line := grantLine(m, grant); !strings.HasPrefix(line, "Grant revoked ") || strings.Contains(m.View().Content, "Grants unknown") {
 			t.Fatalf("the grant list read again is not shown as current: %q\n%s", line, m.View().Content)
 		}
 	})
@@ -363,7 +363,7 @@ func TestAGrantChangeOnAnotherConnectionLeavesTheShownGrants(t *testing.T) {
 	other := store.ConnectionGrant{GrantID: "cg_b", ConnectionID: "cn_b", AccountEpoch: "ae_1", RevokedAt: 9}
 	m = update(t, m, response{command: "revoke-connection-grant", mutation: true, interactive: true, value: protocol.Response{ConnectionGrant: &other}})
 	m = h.serve(t, m)
-	if line := grantLine(m, shown); !strings.HasSuffix(line, "revoked false") {
+	if line := grantLine(m, shown); !strings.HasPrefix(line, "Grant live ") {
 		t.Fatalf("a revocation on another connection displaced the shown grants:\n%s", m.View().Content)
 	}
 	m.selectedConnectionID = "cn_b"
@@ -386,11 +386,11 @@ func TestALateGrantAnswerNeverUndoesAShownRevocation(t *testing.T) {
 	h.grants["cn_a"] = []store.ConnectionGrant{revoked}
 	h.sequence = 2
 	m = h.serve(t, update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{{Sequence: 2, Kind: "connections"}}}}))
-	if line := grantLine(m, created); !strings.HasSuffix(line, "revoked true") {
+	if line := grantLine(m, created); !strings.HasPrefix(line, "Grant revoked ") {
 		t.Fatalf("setup: the revocation is shown as %q", line)
 	}
 	m = update(t, m, ack)
-	if line := grantLine(m, created); !strings.HasSuffix(line, "revoked true") {
+	if line := grantLine(m, created); !strings.HasPrefix(line, "Grant revoked ") {
 		t.Fatalf("the late creation answer shows the revoked grant as %q", line)
 	}
 }

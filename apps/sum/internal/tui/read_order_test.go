@@ -147,7 +147,7 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 		next, afterHeld := m.Update(held)
 		m = settleReads(t, next.(model), afterHeld)
 		m = settleReads(t, m, afterRevoke)
-		if line := grantLine(m, grant); !strings.HasSuffix(line, "revoked true") {
+		if line := grantLine(m, grant); !strings.HasPrefix(line, "Grant revoked ") {
 			t.Fatalf("the grant the client revoked is shown as %q", line)
 		}
 	})
@@ -225,7 +225,7 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 		m := f.client(t, connection)
 		m, grants := m.wantRead(readGrants, connection.ConnectionID)
 		m = settleReads(t, m, grants)
-		if line := grantLine(m, grant); !strings.HasSuffix(line, "revoked false") {
+		if line := grantLine(m, grant); !strings.HasPrefix(line, "Grant live ") {
 			t.Fatalf("setup: the grant is shown as %q", line)
 		}
 		if _, err := protocol.Call(context.Background(), f.socket, protocol.Request{Command: "revoke-connection-grant", GrantID: grant.GrantID}); err != nil {
@@ -233,7 +233,7 @@ func connectionReadsApplyInHostOrder(t *testing.T, f readFixture) {
 		}
 		m, read := pollReads(t, m, m.poll()())
 		m = settleReads(t, m, read)
-		if line := grantLine(m, grant); !strings.HasSuffix(line, "revoked true") {
+		if line := grantLine(m, grant); !strings.HasPrefix(line, "Grant revoked ") {
 			t.Fatalf("after the poll the grant revoked elsewhere is shown as %q", line)
 		}
 	})
@@ -433,7 +433,7 @@ func custodyLine(m model) string {
 
 func grantLine(m model, grant store.ConnectionGrant) string {
 	for _, line := range strings.Split(m.View().Content, "\n") {
-		if line = strings.TrimSpace(line); strings.HasPrefix(line, "Grant "+grant.GrantID+" ") {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "Grant ") && strings.Contains(line, " · "+grant.GrantID+" · ") {
 			return line
 		}
 	}

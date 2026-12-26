@@ -254,7 +254,7 @@ func TestAGrantListIsShownOnlyOnItsConnectionAtTheShownEpoch(t *testing.T) {
 		want   []string
 		forbid []string
 	}{
-		{"cn_b", []string{"Grant cg_b "}, []string{"cg_old", "cg_a"}},
+		{"cn_b", []string{"Grant live · cg_b · "}, []string{"cg_old", "cg_a"}},
 		{"cn_a", nil, []string{"cg_b", "cg_old", "cg_a"}},
 	} {
 		m.selectedConnectionID = focus.id

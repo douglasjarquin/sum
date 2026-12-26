@@ -1368,7 +1368,7 @@ func TestD2ConnectionSurfaceShowsAnActiveConnectionsUnverifiedCredential(t *test
 	reason := "oauth credential was renewed but its account could not be verified yet, so it is not used"
 	m := model{width: 120, height: 30, surface: "Connections", connections: []store.Connection{{ConnectionID: "cn_1", Provider: "google", Status: "active", HealthState: "unverified", HealthReason: reason, AccountLabel: "Research"}}, selectedConnectionID: "cn_1", credentialStates: map[string]string{"cn_1": "unverified"}}
 	content := m.View().Content
-	for _, want := range []string{"status active · health unverified", "Credential custody state unverified", "Health reason " + reason} {
+	for _, want := range []string{"health unverified · status active", "Credential custody state unverified", "Health reason " + reason} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("connection surface missing %q:\n%s", want, content)
 		}
