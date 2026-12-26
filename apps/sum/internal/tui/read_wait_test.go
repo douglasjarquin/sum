@@ -423,7 +423,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	for p := range pieceKinds {
 		waited.written.record(response{history: waited.history, known: snapshot.Sequence}.read(p))
 	}
-	k := waited.kept(answer, asked, waited.written.count)
+	k := waited.kept(answer, asked, waited.written.count, false)
 	restored := waited.applySnapshot(snapshot, true, waited.history, k).reconcileSelections().keepWritten(before, k, false, false)
 	for _, name := range append(kept, "taskGroup", "notice") {
 		if field(restored, name) != field(before, name) {

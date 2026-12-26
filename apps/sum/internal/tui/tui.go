@@ -55,6 +55,11 @@ type response struct {
 	// keep is what applying this answer to a read that waited for the slot
 	// leaves as it is (see kept).
 	keep keep
+	// reread marks the client's own read of a saved view again
+	// (rereadView), sent when the latest whole write of the results was
+	// write rereadOf.
+	reread   bool
+	rereadOf uint64
 }
 
 // initialSnapshot asks Update for the first snapshot. Init cannot record a
@@ -513,7 +518,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	rejected := rejectionOf(msg.err) != nil
 	lost := msg.err != nil && !rejected
 	if sent != readBackground {
-		msg.keep = m.kept(msg, asked, sentCount)
+		msg.keep = m.kept(msg, asked, sentCount, discard)
 	}
 	switch {
 	case sent == readBackground:
@@ -526,6 +531,9 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	default:
 		m, cmd = m.applyResponse(msg)
 		m = m.keepWritten(before, msg.keep, lost, rejected)
+		if msg.keep.view != "" {
+			cmd = tea.Batch(cmd, m.rereadView(msg.keep.view))
+		}
 	}
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
@@ -553,11 +561,13 @@ func (m model) lostHost() model {
 func (m model) answered(msg response) model {
 	err := msg.err
 	reached := err == nil || rejectionOf(err) != nil
-	m.notice = ""
-	if err != nil {
-		m.notice = err.Error()
+	if err != nil || !msg.reread {
+		m.notice = ""
+		if err != nil {
+			m.notice = err.Error()
+		}
+		m.written.wrote(pieceNotice)
 	}
-	m.written.wrote(pieceNotice)
 	if msg.operator && reached && msg.losses >= m.reads.droppedAt {
 		m.reads.dropped = nil
 	}
@@ -700,11 +710,15 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		}
 	}
 	if msg.value.View != nil {
-		m.view = msg.value.View
-		if msg.command == "open-view" {
+		if !msg.reread {
+			m.view = msg.value.View
+		}
+		if msg.command == "open-view" && m.rereadStands(msg) {
 			m.results = msg.value.Results
 			m.resultsTruncated = false
-			m.written.record(msg.read(pieceResults))
+			write := msg.read(pieceResults)
+			write.view = msg.value.View.Name
+			m.written.record(write)
 		}
 	}
 	if msg.value.Board != nil {

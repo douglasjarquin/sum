@@ -733,13 +733,15 @@ func answerPieces(msg response, shown int64) pieces {
 // list. A write from the store was read from store history history and is
 // known to include sequence known of it (includes). slot marks a
 // snapshot's: the host read it before any read that waited for the slot
-// behind it.
+// behind it. view names the saved view an open-view answer wrote the
+// results of.
 type pieceWrite struct {
 	at       uint64
 	piece    piece
 	history  uint64
 	known    int64
 	slot     bool
+	view     string
 	routine  *store.RoutineView
 	question *store.ProviderQuestion
 }
@@ -759,10 +761,12 @@ func (msg response) read(p piece) pieceWrite {
 }
 
 // written counts the writes of pieces, and keeps those a read asked for and
-// not yet answered may still keep (pruneWritten).
+// not yet answered may still keep (pruneWritten). wholeAt is the count of
+// each piece's latest whole write.
 type written struct {
-	count uint64
-	log   []pieceWrite
+	count   uint64
+	log     []pieceWrite
+	wholeAt [pieceKinds]uint64
 }
 
 func (w *written) record(write pieceWrite) {
@@ -771,6 +775,9 @@ func (w *written) record(write pieceWrite) {
 	}
 	w.count++
 	write.at = w.count
+	if write.whole() {
+		w.wholeAt[write.piece] = w.count
+	}
 	w.log = append(slices.Clip(w.log), write)
 }
 
@@ -820,10 +827,13 @@ func (m model) pruneWritten() model {
 
 // keep is what applying the answer to a read that waited for the slot
 // leaves as something else wrote it (see kept): pieces are not replaced,
-// and items are applied again on top of the answer's lists.
+// and items are applied again on top of the answer's lists. view names the
+// saved view whose rows are left on screen until it is read again
+// (rereadView).
 type keep struct {
 	pieces pieces
 	items  []pieceWrite
+	view   string
 }
 
 // kept is what applying msg, the answer to a read that waited for the slot
@@ -847,7 +857,7 @@ type keep struct {
 //     on top of the answer's list only if the answer is a snapshot older
 //     than the item's read, known to be read before position item.known:
 //     otherwise the answer, read after the item was, already includes it.
-func (m model) kept(msg response, asked, sent uint64) keep {
+func (m model) kept(msg response, asked, sent uint64, discarded bool) keep {
 	replaced := answerPieces(msg, m.sequence)
 	var k keep
 	waited, shown := m.written.between(asked, sent), m.written.between(asked, m.written.count)
@@ -856,7 +866,13 @@ func (m model) kept(msg response, asked, sent uint64) keep {
 	current := msg.history == m.history
 	for p := range pieceKinds {
 		last := lastWhole(waited, p)
-		if last < 0 || waited[last].slot || !replaced.has(p) || p >= pieceResults && !(current && knownSince(shown, p, m.history, msg.value.Snapshot.Sequence)) {
+		if last < 0 || waited[last].slot || !replaced.has(p) {
+			continue
+		}
+		if p >= pieceResults && !(current && knownSince(shown, p, m.history, msg.value.Snapshot.Sequence)) {
+			if view := openView(shown); p == pieceResults && view != "" && !discarded {
+				k.pieces, k.view = k.pieces|1<<p, view
+			}
 			continue
 		}
 		k.pieces |= 1 << p
@@ -869,6 +885,37 @@ func (m model) kept(msg response, asked, sent uint64) keep {
 		}
 	}
 	return k
+}
+
+// openView is the saved view whose rows writes leave shown as the results,
+// if their last whole write is a view's.
+func openView(writes []pieceWrite) string {
+	if last := lastWhole(writes, pieceResults); last >= 0 {
+		return writes[last].view
+	}
+	return ""
+}
+
+// rereadView reads saved view name again, after a snapshot that waited
+// applied leaving its rows shown, though they are not known to be as new
+// as the snapshot (see kept). The client sends it on its own: it never
+// holds or clears the busy state, never removes the dropped-reads row, and
+// its success leaves the notice and the view shown. Its answer replaces the
+// results only if they did not change since it was sent (rereadStands).
+func (m model) rereadView(name string) tea.Cmd {
+	send, shown := m.request(protocol.Request{Command: "open-view", Space: m.space, Name: name}, false), m.written.wholeAt[pieceResults]
+	return func() tea.Msg {
+		msg := send().(response)
+		msg.interactive, msg.operator, msg.reread, msg.rereadOf = false, false, true, shown
+		return msg
+	}
+}
+
+// rereadStands reports whether msg, an open-view answer, may replace the
+// results: any but the client's own reread, and that one only while the
+// results are those it was sent to read again.
+func (m model) rereadStands(msg response) bool {
+	return !msg.reread || m.written.wholeAt[pieceResults] == msg.rereadOf
 }
 
 // knownSince reports whether what writes leave shown of p, its last whole

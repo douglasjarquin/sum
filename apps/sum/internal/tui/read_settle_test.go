@@ -53,17 +53,36 @@ func (h *storeHost) board() *store.Board {
 }
 
 func (h *storeHost) summaries() []store.Result {
-	return slices.DeleteFunc(slices.Clone(h.results), func(result store.Result) bool { return result.Kind != "summary" })
+	return h.viewed("summaries")
+}
+
+// viewKinds is the kind of result each saved view the host opens shows.
+var viewKinds = map[string]string{"summaries": "summary", "notes": "note"}
+
+// viewed is what saved view name shows of the host's results, oldest
+// first, as store.OpenView answers.
+func (h *storeHost) viewed(name string) []store.Result {
+	shown := slices.DeleteFunc(slices.Clone(h.results), func(result store.Result) bool { return result.Kind != viewKinds[name] })
+	slices.SortFunc(shown, func(a, b store.Result) int { return cmp.Compare(a.ID, b.ID) })
+	return shown
 }
 
 // snapshot is the host's snapshot now. A list the host holds as nil is not
-// carried.
+// carried. As store.Snapshot does, it carries the newest 100 results and
+// says when there are more.
 func (h *storeHost) snapshot() *store.Snapshot {
-	return &store.Snapshot{Sequence: h.sequence, Connections: slices.Clone(h.rows), Results: slices.Clone(h.results), Board: h.board(), Routines: slices.Clone(h.routines), ProviderQuestions: slices.Clone(h.questions), Views: slices.Clone(h.views), Memory: slices.Clone(h.memory), SkillSources: slices.Clone(h.skills), Projects: slices.Clone(h.projects)}
+	results := slices.Clone(h.results)
+	slices.SortFunc(results, func(a, b store.Result) int { return cmp.Compare(b.ID, a.ID) })
+	truncated := len(results) > 100
+	if truncated {
+		results = results[:100]
+	}
+	return &store.Snapshot{Sequence: h.sequence, Connections: slices.Clone(h.rows), Results: results, ResultsTruncated: truncated, Board: h.board(), Routines: slices.Clone(h.routines), ProviderQuestions: slices.Clone(h.questions), Views: slices.Clone(h.views), Memory: slices.Clone(h.memory), SkillSources: slices.Clone(h.skills), Projects: slices.Clone(h.projects)}
 }
 
 // answer is the host's answer, from what it holds now, to req, a request
-// about subject: a routine, result or task ID.
+// about subject: a routine, result or task ID, or the name of the saved
+// view to open, the summaries view when none is named.
 func (h *storeHost) answer(req response, subject string) response {
 	req.err, req.value = nil, protocol.Response{}
 	switch req.command {
@@ -75,9 +94,19 @@ func (h *storeHost) answer(req response, subject string) response {
 		row := h.rows[0]
 		req.value.Connection, req.value.CredentialState = &row, "ready"
 	case "list-results":
-		req.value.Results = slices.Clone(h.results)
+		// As store.ListResults, more than 100 results are refused.
+		if len(h.results) > 100 {
+			req.err = &protocol.Rejection{Message: "result projection exceeds 100 results; narrow it with a view"}
+		} else {
+			req.value.Results = slices.Clone(h.results)
+		}
 	case "open-view":
-		req.value.View, req.value.Results = &store.View{Name: "summaries", KindFilter: "summary"}, h.summaries()
+		name := cmp.Or(subject, "summaries")
+		if shown := h.viewed(name); len(shown) > 100 {
+			req.err = &protocol.Rejection{Message: "view exceeds 100 results; narrow the filter"}
+		} else {
+			req.value.View, req.value.Results = &store.View{Name: name, KindFilter: viewKinds[name]}, shown
+		}
 	case "board":
 		req.value.Board = h.board()
 	case "routine-list":
@@ -513,7 +542,7 @@ func (r *settleRun) release(i int, outcome error) {
 				writtenWhile = append(writtenWhile, list)
 			}
 		}
-		keeping = r.m.kept(msg, r.m.reads.inFlightAsked, r.m.reads.inFlightSent).pieces
+		keeping = r.m.kept(msg, r.m.reads.inFlightAsked, r.m.reads.inFlightSent, r.m.reads.discard).pieces
 	}
 	if msg.err != nil && rejectionOf(msg.err) == nil {
 		r.losses++
