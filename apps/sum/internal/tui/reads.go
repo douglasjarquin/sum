@@ -13,43 +13,33 @@ import (
 //
 // What the client shows of a connection comes from four reads: a snapshot,
 // a connection list, an inspection, and a grant list. The host answers
-// concurrent requests in any order, so the client keeps these rules:
+// concurrent requests in any order, so:
 //
-//  1. ask records a wanted read and sendRead sends it; at most one is in
-//     flight, and handleResponse applies only the answer whose token matches
-//     it (finishRead). The slot frees when the answer, a rejection, a
-//     transport failure or the request timeout arrives.
-//  2. When the client loses the host, reconnects, or is told to
-//     resynchronize, invalidateReads discards the answer to the read in
-//     flight, drops every custody state, and owes a snapshot. Nothing is
-//     sent again in its place. Only an applied snapshot pays that debt; until
-//     then every answered poll asks for one unless one is wanted or in
-//     flight.
-//  3. Each applied snapshot or list wants the last inspected connection and
-//     grant-list connection read again as background reads, and forgets
-//     either target whose connection it lacks if it was sent after the
-//     target was set (afterRows).
-//  4. Grants are kept for the grant-list target only and shown only on its
-//     row at the account epoch shown (shownGrants). A grant or revocation the
-//     client makes for it discards a grant list of it in flight, merges the
-//     returned grant into the kept list, and wants the list again
-//     (grantChanged).
-//  5. Otherwise an answered poll with no update asks for the list as a
-//     background read when the last snapshot or list failed or the idle
-//     interval has passed since the last applied one was sent, unless one
-//     is wanted or in flight.
-//  6. A failed snapshot or list marks the rows as last read until one is
-//     applied. An inspection that fails or is not applied drops its
-//     connection's custody state. A failed grant list of the target drops
-//     its grants and marks them unknown until one is applied.
-//  7. A background read (readBackground) goes to applyBackground, which
-//     changes only the rows, the custody states and the grants. Any other
-//     answer goes to applyResponse. There a list, inspection or grant list
-//     that reaches the host leaves the connectivity shown as it was; one
-//     that cannot reach it shows the host as lost.
-//  8. A read the operator typed is pending (typedPending) until it is
-//     answered, fails, or is dropped: its in-flight answer discarded, or the
-//     wanted read forgotten because its target changed or disappeared.
+//  1. At most one read is in flight (sendRead), and only the answer whose
+//     token matches it is applied (finishRead). Every answer, rejection,
+//     transport failure or timeout frees the slot.
+//  2. A lost host, reconnection or resynchronization discards the answer in
+//     flight without resending it, drops every custody state, and owes a
+//     snapshot (invalidateReads). Until one is applied, each answered poll
+//     asks for one unless one is pending; no other read pays that debt.
+//  3. Each applied snapshot or list reads the inspection and grant-list
+//     targets again, and forgets a target whose connection it lacks only if
+//     it was sent after the target was set (afterRows).
+//  4. Grants are kept for the grant-list target and shown on its row at the
+//     epoch shown (shownGrants). A grant change the client makes discards a
+//     grant list of it in flight and reads it again (grantChanged).
+//  5. Otherwise an answered poll with no update reads the list when the
+//     rows failed or idleRefreshInterval has passed, unless a snapshot or
+//     list is wanted or in flight.
+//  6. A failed snapshot or list marks the rows failed until one is applied;
+//     an inspection that fails or is not applied drops its custody state; a
+//     failed grant list of the target drops its grants (readDone).
+//  7. The reads of rules 3 to 5 are background reads (applyBackground):
+//     they change only rows, custody states and grants. In applyResponse a
+//     list, inspection or grant list that reaches the host leaves the
+//     connectivity shown as it was.
+//  8. A typed read is pending (typedPending) until it is answered, fails,
+//     or is dropped: discarded in flight, or forgotten with its target.
 type readKind int
 
 const (
