@@ -1108,14 +1108,11 @@ func (m model) renderConnections(width int) []string {
 	if connection := m.selectedConnection(); connection != nil {
 		lines = append(lines, fmt.Sprintf("Connection detail %s · workspace %s · actions %s · events %s", safeText(connection.ConnectionID), safeText(connection.WorkspaceLabel), safeText(strings.Join(connection.SupportedActions, ",")), safeText(strings.Join(connection.EventCapabilities, ","))))
 		credentialState := m.credentialStates[connection.ConnectionID]
-		failed := m.reads.inspectFailed && connection.ConnectionID == m.reads.inspectTarget
 		switch {
-		case credentialState != "" && failed:
-			credentialState += " (stale · the latest inspection failed · Enter inspects again)"
 		case credentialState != "":
 		case m.reads.inspecting(connection.ConnectionID):
 			credentialState = "unknown (reading)"
-		case failed:
+		case m.reads.inspectFailed && connection.ConnectionID == m.reads.inspectTarget:
 			credentialState = "unknown (the latest inspection failed · Enter inspects again)"
 		default:
 			credentialState = "unknown (inspect connection)"
@@ -1125,7 +1122,7 @@ func (m model) renderConnections(width int) []string {
 			lines = append(lines, "Health reason "+safeText(connection.HealthReason))
 		}
 		if m.reads.grantsFailed && connection.ConnectionID == m.reads.grantTarget {
-			lines = append(lines, "Grants stale · the latest grant read failed · Enter reads them again")
+			lines = append(lines, "Grants unknown · the latest grant read failed · Enter reads them again")
 		}
 		for _, grant := range m.shownGrants(*connection) {
 			lines = append(lines, fmt.Sprintf("Grant %s · %s · kind %s · revoked %t", safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind), grant.RevokedAt != 0))

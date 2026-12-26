@@ -149,6 +149,7 @@ func TestABackgroundReadChangesOnlyConnectionState(t *testing.T) {
 		{"inspection and grants unreachable", map[string]error{"inspect-connection": errors.New("connection refused"), "list-connection-grants": errors.New("connection refused")}},
 		{"rows rejected", map[string]error{"snapshot": &protocol.Rejection{Message: "database is locked"}, "list-connections": &protocol.Rejection{Message: "database is locked"}}},
 		{"rows unreachable", map[string]error{"snapshot": errors.New("connection refused"), "list-connections": errors.New("connection refused")}},
+		{"answered after the failures", nil},
 	} {
 		h.fail = round.fail
 		now = now.Add(idleRefreshInterval)
@@ -273,9 +274,10 @@ func TestATypedReadShowsAsPendingAndABackgroundReadDoesNot(t *testing.T) {
 }
 
 // Review finding P2 5: when the host rejects a read of what is shown, the
-// client marks it stale instead of presenting the earlier answer as current,
-// asks for it again only at the next applied rows, and shows the fresh
-// answer then.
+// client never presents the earlier answer as current: it marks the rows as
+// last read, and shows custody and grants as unknown because the latest read
+// failed. It asks for the read again only at the next poll (rows) or the
+// next applied rows (custody and grants), and shows the fresh answer then.
 func TestAFailedReadIsShownStaleUntilARetryApplies(t *testing.T) {
 	locked := &protocol.Rejection{Message: "database is locked"}
 	t.Run("Grants", func(t *testing.T) {
@@ -296,7 +298,7 @@ func TestAFailedReadIsShownStaleUntilARetryApplies(t *testing.T) {
 		h.fail["list-connection-grants"] = locked
 		h.sequence = 2
 		m = h.serve(t, update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{{Sequence: 2, Kind: "connections"}}}}))
-		if surface := m.View().Content; !strings.Contains(surface, "Grants stale") {
+		if surface := m.View().Content; !strings.Contains(surface, "Grants unknown · the latest grant read failed") || grantLine(m, grant) != "" {
 			t.Fatalf("a rejected grant list leaves the earlier grants shown as current:\n%s", surface)
 		}
 		if m = update(t, m, emptyPoll()); m.reads.inFlight {
@@ -305,7 +307,7 @@ func TestAFailedReadIsShownStaleUntilARetryApplies(t *testing.T) {
 		delete(h.fail, "list-connection-grants")
 		now = now.Add(idleRefreshInterval)
 		m = h.serve(t, update(t, m, emptyPoll()))
-		if line := grantLine(m, grant); !strings.HasSuffix(line, "revoked true") || strings.Contains(m.View().Content, "Grants stale") {
+		if line := grantLine(m, grant); !strings.HasSuffix(line, "revoked true") || strings.Contains(m.View().Content, "Grants unknown") {
 			t.Fatalf("the grant list read again is not shown as current: %q\n%s", line, m.View().Content)
 		}
 	})
@@ -317,7 +319,7 @@ func TestAFailedReadIsShownStaleUntilARetryApplies(t *testing.T) {
 		m = h.serve(t, update(t, m, tea.KeyPressMsg{Code: tea.KeyEnter}))
 		h.fail["inspect-connection"] = locked
 		m = h.serve(t, update(t, m, tea.KeyPressMsg{Code: tea.KeyEnter}))
-		if custody := custodyLine(m); !strings.Contains(custody, "stale") {
+		if custody := custodyLine(m); custody != "Credential custody state unknown (the latest inspection failed · Enter inspects again)" {
 			t.Fatalf("a rejected inspection leaves the earlier custody shown as current: %q", custody)
 		}
 		m, _ = m.wantRead(readList, "")

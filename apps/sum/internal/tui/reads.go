@@ -172,11 +172,13 @@ func (m model) want(kind readKind, connectionID string, origin readOrigin) (mode
 	switch kind {
 	case readInspection:
 		if connectionID != m.reads.inspectTarget {
+			m = m.forget(kind, "replaced by a read of "+safeText(connectionID))
 			m.reads.inspectTarget, m.reads.inspectFailed = connectionID, false
 		}
 		m.reads.inspectSince = m.reads.token
 	case readGrants:
 		if connectionID != m.reads.grantTarget {
+			m = m.forget(kind, "replaced by a read of "+safeText(connectionID))
 			m.reads.grantTarget, m.reads.grantsFailed = connectionID, false
 			m.connectionGrants, m.grantsFor = nil, ""
 		}
@@ -184,6 +186,43 @@ func (m model) want(kind readKind, connectionID string, origin readOrigin) (mode
 	}
 	m.reads.ask(kind, origin)
 	return m.sendRead()
+}
+
+// forget records that kind is no longer wanted for its target, which is
+// about to change. A read of kind the operator typed, wanted or in flight,
+// will never be answered for them, so the notice says why, and a read in
+// flight is from then on applied as a background read (rule 9).
+func (m model) forget(kind readKind, why string) model {
+	if m.reads.wanted[kind] && m.reads.origin[kind] == readTyped {
+		m.notice = unanswered(kind, m.reads.target(kind), why)
+	}
+	if m.reads.inFlight && !m.reads.discard && m.reads.inFlightKind == kind && m.reads.inFlightOrigin == readTyped {
+		m.notice = unanswered(kind, m.reads.inFlightConnection, why)
+		m.reads.inFlightOrigin = readBackground
+	}
+	m.reads.drop(kind)
+	return m
+}
+
+// unanswered is the notice for a read the operator typed that the client
+// dropped before its answer was applied.
+func unanswered(kind readKind, connectionID, why string) string {
+	command := readCommands[kind]
+	if connectionID != "" {
+		command += " " + safeText(connectionID)
+	}
+	return "Connection read " + command + " was not answered: " + why
+}
+
+// target is the connection a read of kind is about, if any.
+func (r connectionReads) target(kind readKind) string {
+	switch kind {
+	case readInspection:
+		return r.inspectTarget
+	case readGrants:
+		return r.grantTarget
+	}
+	return ""
 }
 
 func (m model) snapshot() (model, tea.Cmd) { return m.wantRead(readSnapshot, "") }
@@ -238,10 +277,14 @@ func (m model) finishRead(msg response) (model, bool) {
 }
 
 // invalidate discards the read in flight and owes a refresh. It runs when
-// the client loses the host, reconnects, or is told to resynchronize.
+// the client loses the host, reconnects, or is told to resynchronize. A
+// read the operator typed that it discards is wanted again, still typed, so
+// it is sent again and ends with its own answer.
 func (r connectionReads) invalidate() connectionReads {
-	r.discard = true
-	r.owed = true
+	if r.inFlight && !r.discard && r.inFlightOrigin == readTyped {
+		r.ask(r.inFlightKind, readTyped)
+	}
+	r.discard, r.owed = true, true
 	return r
 }
 
@@ -282,20 +325,21 @@ func (m model) afterRows(token uint64) model {
 	shown := func(id string) bool {
 		return slices.ContainsFunc(m.connections, func(connection store.Connection) bool { return connection.ConnectionID == id })
 	}
+	const gone = "the connection is no longer listed"
 	if target := m.reads.inspectTarget; target != "" {
 		if shown(target) {
 			m.reads.ask(readInspection, readBackground)
 		} else if token > m.reads.inspectSince {
+			m = m.forget(readInspection, gone)
 			m.reads.inspectTarget, m.reads.inspectFailed = "", false
-			m.reads.drop(readInspection)
 		}
 	}
 	if target := m.reads.grantTarget; target != "" {
 		if shown(target) {
 			m.reads.ask(readGrants, readBackground)
 		} else if token > m.reads.grantSince {
+			m = m.forget(readGrants, gone)
 			m.reads.grantTarget, m.reads.grantsFailed = "", false
-			m.reads.drop(readGrants)
 			m.connectionGrants, m.grantsFor = nil, ""
 		}
 	}
@@ -316,17 +360,20 @@ func (m model) applyGrants(connectionID string, grants []store.ConnectionGrant) 
 
 // grantChanged applies the grant a grant or revocation the client made
 // returned. Only the grant-list target's grants are kept, so a grant of any
-// other connection changes nothing. A grant list of the target in flight may
-// have been read before the change, so its answer is discarded and the list
-// is wanted again. A revocation shown is kept: the host never revokes a
-// grant back, so an unrevoked grant returned after it is the older answer.
+// other connection changes nothing, and the returned grant is merged only
+// into a list of the target already shown. A grant list of the target in
+// flight may have been read before the change, so its answer is discarded
+// and the list is wanted again by whoever wanted the discarded one. A
+// revocation shown is kept: the host never revokes a grant back, so an
+// unrevoked grant returned after it is the older answer.
 func (m model) grantChanged(grant store.ConnectionGrant) model {
 	id := grant.ConnectionID
 	if id == "" || id != m.reads.grantTarget {
 		return m
 	}
-	if m.reads.inFlight && m.reads.inFlightKind == readGrants && m.reads.inFlightConnection == id {
-		m.reads.discard = true
+	origin := readBackground
+	if m.reads.inFlight && m.reads.inFlightKind == readGrants && m.reads.inFlightConnection == id && !m.reads.discard {
+		m.reads.discard, origin = true, m.reads.inFlightOrigin
 	}
 	if m.grantsFor == id {
 		grants := slices.Clone(m.connectionGrants)
@@ -337,7 +384,7 @@ func (m model) grantChanged(grant store.ConnectionGrant) model {
 		}
 		m.connectionGrants = grants
 	}
-	m.reads.ask(readGrants, readBackground)
+	m.reads.ask(readGrants, origin)
 	return m
 }
 
@@ -365,22 +412,53 @@ func (m model) applyBackground(msg response) model {
 	return m
 }
 
+// replaces reports whether msg, the answer to a read of kind, replaces what
+// that read is about when it is applied: the rows, for a connection list or
+// a snapshot no older than the one shown, or one row and its custody state,
+// for an inspection of a shown connection at the account epoch shown.
+func (m model) replaces(kind readKind, msg response) bool {
+	if msg.err != nil {
+		return false
+	}
+	switch kind {
+	case readSnapshot:
+		return msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence
+	case readList:
+		return true
+	case readInspection:
+		return msg.value.Connection != nil && m.shownRow(*msg.value.Connection) >= 0
+	}
+	return false
+}
+
 // readDone keeps the records rules 3, 6 and 7 need after the answer to a
 // read of kind for connectionID, sent as token at sentAt, was applied:
-// failed, or replaced the rows when rows is set.
-func (m model) readDone(kind readKind, connectionID string, token uint64, sentAt time.Time, failed, rows bool) model {
-	switch {
-	case failed && (kind == readSnapshot || kind == readList):
-		m.reads.rowsFailed, m.reads.owed = true, true
-	case kind == readInspection && connectionID == m.reads.inspectTarget:
-		m.reads.inspectFailed = failed
-	case failed && kind == readGrants && connectionID == m.reads.grantTarget:
-		m.reads.grantsFailed = true
-	}
-	if rows {
-		m.reads.rowsFailed, m.reads.owed = false, false
-		m.reads.lastRows = sentAt
-		m = m.afterRows(token)
+// failed, or replaced what the read is about (see replaces).
+func (m model) readDone(kind readKind, connectionID string, token uint64, sentAt time.Time, failed, replaced bool) model {
+	switch kind {
+	case readSnapshot, readList:
+		if replaced {
+			m.reads.rowsFailed, m.reads.owed = false, false
+			m.reads.lastRows = sentAt
+			m = m.afterRows(token)
+		} else if failed {
+			m.reads.rowsFailed, m.reads.owed = true, true
+		}
+	case readInspection:
+		// An inspection that failed or was not applied leaves no custody
+		// state for its connection, so none is shown as current.
+		if !replaced {
+			m = m.dropCustody(connectionID)
+		}
+		if connectionID == m.reads.inspectTarget && (failed || replaced) {
+			m.reads.inspectFailed = failed
+		}
+	case readGrants:
+		// A failed grant list leaves no grant lines for its connection.
+		if failed && connectionID == m.reads.grantTarget {
+			m.reads.grantsFailed = true
+			m.connectionGrants, m.grantsFor = nil, ""
+		}
 	}
 	return m
 }

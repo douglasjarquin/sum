@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -390,8 +391,8 @@ func (m model) applyConnections(connections []store.Connection) model {
 // it describes a credential the shown row is not about.
 func (m model) applyInspection(connection store.Connection, credentialState string) model {
 	id := connection.ConnectionID
-	index := slices.IndexFunc(m.connections, func(shown store.Connection) bool { return shown.ConnectionID == id })
-	if index < 0 || m.connections[index].AccountEpoch != connection.AccountEpoch {
+	index := m.shownRow(connection)
+	if index < 0 {
 		return m
 	}
 	m.connections = slices.Clone(m.connections)
@@ -405,6 +406,24 @@ func (m model) applyInspection(connection store.Connection, credentialState stri
 		states[id] = credentialState
 	}
 	m.credentialStates = states
+	return m
+}
+
+// shownRow is the index of the shown row of connection's connection at its
+// account epoch, or -1 if no such row is shown.
+func (m model) shownRow(connection store.Connection) int {
+	return slices.IndexFunc(m.connections, func(shown store.Connection) bool {
+		return shown.ConnectionID == connection.ConnectionID && shown.AccountEpoch == connection.AccountEpoch
+	})
+}
+
+// dropCustody forgets the custody state shown for connection id, so the
+// Connections detail shows it as unknown instead of as current.
+func (m model) dropCustody(id string) model {
+	if _, ok := m.credentialStates[id]; ok {
+		m.credentialStates = maps.Clone(m.credentialStates)
+		delete(m.credentialStates, id)
+	}
 	return m
 }
 
@@ -428,14 +447,14 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	if !apply {
 		return m.sendRead()
 	}
-	rows := msg.err == nil && (kind == readList || (msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence))
+	replaced := m.replaces(kind, msg)
 	var cmd tea.Cmd
 	if sent == readBackground {
 		m = m.applyBackground(msg)
 	} else {
 		m, cmd = m.applyResponse(msg)
 	}
-	m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, rows)
+	m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
 	m, next := m.sendRead()
 	return m, tea.Batch(cmd, next)
 }
