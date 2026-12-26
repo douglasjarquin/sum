@@ -162,18 +162,22 @@ func TestTheClientAppliesOnlyTheAnswerToTheReadInFlight(t *testing.T) {
 }
 
 // Rule 2: an answer to a read sent before the client lost the host,
-// reconnected, or was told to resynchronize is discarded and frees the slot,
-// and the poll that finds the host or resynchronizes asks for a snapshot.
+// reconnected, or was told to resynchronize is discarded and frees the slot.
+// Its rows are not applied and stay marked failed. The poll that reconnects
+// or resynchronizes asks for a snapshot; after a loss alone, the discarded
+// answer reached the host, so the next poll asks for none, as on main, and
+// reads the rows again.
 func TestAnAnswerToAReadSentBeforeTheHostChangedIsDiscarded(t *testing.T) {
 	disconnected := errors.New("connection refused")
 	for _, event := range []struct {
 		name string
 		msgs []tea.Msg
+		next readKind
 	}{
-		{"a failed poll", []tea.Msg{pollResponse{err: disconnected}}},
-		{"a failed request", []tea.Msg{response{command: "pause-connection", mutation: true, err: disconnected}}},
-		{"a reconnection", []tea.Msg{pollResponse{err: disconnected}, emptyPoll()}},
-		{"a resynchronization", []tea.Msg{pollResponse{updates: &store.Updates{Items: []store.Update{}, Resnapshot: true}}}},
+		{"a failed poll", []tea.Msg{pollResponse{err: disconnected}}, readList},
+		{"a failed request", []tea.Msg{response{command: "pause-connection", mutation: true, err: disconnected}}, readList},
+		{"a reconnection", []tea.Msg{pollResponse{err: disconnected}, emptyPoll()}, readSnapshot},
+		{"a resynchronization", []tea.Msg{pollResponse{updates: &store.Updates{Items: []store.Update{}, Resnapshot: true}}}, readSnapshot},
 	} {
 		t.Run(event.name, func(t *testing.T) {
 			m := readsClient()
@@ -184,14 +188,14 @@ func TestAnAnswerToAReadSentBeforeTheHostChangedIsDiscarded(t *testing.T) {
 				m = update(t, m, msg)
 			}
 			m = answer(t, m, snapshotAnswer(1, row("cn_a", "ae_1", "active", "ready")))
-			if m.connections[0].HealthState != "unverified" {
-				t.Fatalf("after %s the earlier answer was applied: %+v", event.name, m.connections[0])
+			if m.connections[0].HealthState != "unverified" || !m.reads.rowsFailed {
+				t.Fatalf("after %s the earlier answer's rows were applied: %+v (reads %+v)", event.name, m.connections[0], m.reads)
 			}
 			if !m.reads.inFlight {
 				m = update(t, m, emptyPoll())
 			}
-			if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
-				t.Fatalf("after %s no snapshot was asked for (reads %+v)", event.name, m.reads)
+			if !m.reads.inFlight || m.reads.inFlightKind != event.next {
+				t.Fatalf("after %s the next read is not a %s (reads %+v)", event.name, readCommands[event.next], m.reads)
 			}
 		})
 	}

@@ -83,11 +83,13 @@ func TestTheMutationRecoveryWarningOutlivesTheReadsAfterIt(t *testing.T) {
 	}
 }
 
-// Review 3 finding P2 3: after the host is lost, only an applied snapshot
-// recovers. A read discarded with the host is not sent again, and a list
-// answered before the snapshot neither shows the host as connected nor
-// resolves a mutation whose acknowledgement was lost.
-func TestOnlyASnapshotRecoversFromALostHost(t *testing.T) {
+// Review 3 finding P2 3, now as on main: after the host is lost, a read
+// discarded with the host is not sent again, and any answer that reaches the
+// host before the poll that finds it, a connection read's included, shows
+// the host connected, so that poll takes no recovery snapshot and
+// `mutation acknowledgment unknown` stays until a snapshot is applied. A
+// background read, which main never sends, says nothing about the host.
+func TestEveryAnswerButABackgroundReadsSaysWhetherTheHostIsReached(t *testing.T) {
 	resolved := func(t *testing.T, m model) {
 		t.Helper()
 		if m.detachedMutation != "" || !strings.Contains(m.notice, "authoritative host projection resynchronized") {
@@ -97,23 +99,44 @@ func TestOnlyASnapshotRecoversFromALostHost(t *testing.T) {
 			t.Fatalf("the applied snapshot left the header %q", header)
 		}
 	}
+	// noRecovery checks that the client shows the host connected with the
+	// rows marked failed, and that three polls with no update take no
+	// snapshot and read the rows again.
+	noRecovery := func(t *testing.T, h *readHost, m model) model {
+		t.Helper()
+		if header := headerLine(m); !strings.Contains(header, " · connected") || !m.reads.rowsFailed {
+			t.Fatalf("the answer after the loss: header %q rows failed %t", header, m.reads.rowsFailed)
+		}
+		for range 3 {
+			m = quietPoll(t, h, m)
+		}
+		if m.reads.rowsFailed || m.connections[0].HealthState != "expired" {
+			t.Fatalf("the quiet polls did not read the rows again: rows failed %t connections %+v", m.reads.rowsFailed, m.connections)
+		}
+		return m
+	}
 	t.Run("TypedListHeldAcrossTheLoss", func(t *testing.T) {
 		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 		m := readsClientOn(t, h, "cn_a")
 		m, _ = typeCommand(t, m, "/connections")
 		held := h.answer(t, m)
 		m = lostAck(t, m, "cn_a")
-		if m = update(t, m, held); m.reads.inFlight {
-			t.Fatalf("the typed read discarded with the host was sent again (reads %+v)", m.reads)
+		h.connections = []store.Connection{row("cn_a", "ae_1", "active", "expired")}
+		if m = update(t, m, held); m.reads.inFlight || strings.Contains(headerLine(m), "read pending") {
+			t.Fatalf("the typed read discarded with the host was sent again or still pending: header %q (reads %+v)", headerLine(m), m.reads)
 		}
-		if header := headerLine(m); !strings.Contains(header, "OFFLINE") || strings.Contains(header, "read pending") || m.detachedMutation == "" {
-			t.Fatalf("the discarded answer changed the recovery: header %q detached %q", header, m.detachedMutation)
+		if m.connections[0].HealthState != "ready" {
+			t.Fatalf("the discarded list was applied: %+v", m.connections)
 		}
-		m = update(t, m, emptyPoll())
-		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
-			t.Fatalf("the reconnection asked for no snapshot (reads %+v)", m.reads)
+		m = noRecovery(t, h, m)
+		if m.detachedMutation == "" {
+			t.Fatal("a list resolved the lost acknowledgement")
 		}
-		resolved(t, h.serve(t, m))
+		// On Connections the refresh also reads the list, whose answer then
+		// clears the notice, as on main.
+		if m = h.serve(t, update(t, m, ctrlKey('r'))); m.detachedMutation != "" || strings.Contains(headerLine(m), "acknowledgment unknown") {
+			t.Fatalf("the refresh did not resolve the lost acknowledgement: detached %q header %q", m.detachedMutation, headerLine(m))
+		}
 	})
 	t.Run("TypedListHeldAcrossAFailedPoll", func(t *testing.T) {
 		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
@@ -121,33 +144,106 @@ func TestOnlyASnapshotRecoversFromALostHost(t *testing.T) {
 		m, _ = typeCommand(t, m, "/connections")
 		held := h.answer(t, m)
 		m = update(t, m, pollResponse{err: errors.New("connection refused")})
-		if m = update(t, m, held); m.reads.inFlight || !strings.Contains(headerLine(m), "OFFLINE") {
-			t.Fatalf("the typed read discarded with the host: header %q (reads %+v)", headerLine(m), m.reads)
-		}
-		m = update(t, m, emptyPoll())
-		if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
-			t.Fatalf("the reconnection asked for no snapshot (reads %+v)", m.reads)
-		}
-		if m = h.serve(t, m); m.reads.rowsFailed || !strings.Contains(headerLine(m), " · connected") {
-			t.Fatalf("the applied snapshot did not recover: header %q (reads %+v)", headerLine(m), m.reads)
-		}
+		h.connections = []store.Connection{row("cn_a", "ae_1", "active", "expired")}
+		noRecovery(t, h, update(t, m, held))
 	})
 	t.Run("ListAnsweredWhileOffline", func(t *testing.T) {
 		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 		m := readsClientOn(t, h, "cn_a")
 		m, _ = m.wantRead(readInspection, "cn_a")
 		held := h.answer(t, m)
+		held.err = errors.New("context deadline exceeded")
 		m, _ = typeCommand(t, m, "/connections")
 		m = lostAck(t, m, "cn_a")
-		m = update(t, m, held)
-		if !m.reads.inFlight || m.reads.inFlightKind != readList {
-			t.Fatalf("setup: the typed list was not sent after the discarded inspection (reads %+v)", m.reads)
+		// The discarded inspection could not reach the host either.
+		if m = update(t, m, held); !strings.Contains(headerLine(m), "OFFLINE") || !m.reads.inFlight || m.reads.inFlightKind != readList {
+			t.Fatalf("setup: header %q, the typed list was not sent after the discarded inspection (reads %+v)", headerLine(m), m.reads)
 		}
+		h.connections = []store.Connection{row("cn_a", "ae_1", "active", "expired")}
 		m = update(t, m, h.answer(t, m))
-		if header := headerLine(m); !strings.Contains(header, "OFFLINE") || m.detachedMutation == "" {
-			t.Fatalf("a list answered after the loss recovered: header %q detached %q", header, m.detachedMutation)
+		if header := headerLine(m); !strings.Contains(header, " · connected") || m.detachedMutation == "" || m.connections[0].HealthState != "expired" {
+			t.Fatalf("the list answered offline: header %q detached %q connections %+v", header, m.detachedMutation, m.connections)
 		}
-		resolved(t, h.serve(t, update(t, m, emptyPoll())))
+		if m = quietPoll(t, h, m); m.detachedMutation == "" {
+			t.Fatal("a poll with no update resolved the lost acknowledgement")
+		}
+	})
+	t.Run("BackgroundListHeldAcrossALoss", func(t *testing.T) {
+		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+		m := readsClientOn(t, h, "cn_a")
+		h.fail["list-connections"] = &protocol.Rejection{Message: "database is locked"}
+		m, _ = typeCommand(t, m, "/connections")
+		m = h.serve(t, m)
+		delete(h.fail, "list-connections")
+		if m = update(t, m, emptyPoll()); !m.reads.inFlight || m.reads.inFlightKind != readList || m.reads.inFlightOrigin != readBackground {
+			t.Fatalf("setup: the poll did not read the failed rows in the background (reads %+v)", m.reads)
+		}
+		held := h.answer(t, m)
+		m = update(t, m, pollResponse{err: errors.New("connection refused")})
+		if m = update(t, m, held); !strings.Contains(headerLine(m), "OFFLINE") {
+			t.Fatalf("a background answer after the loss showed the host reached: %q", headerLine(m))
+		}
+		if m = update(t, m, emptyPoll()); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+			t.Fatalf("the reconnection asked for no snapshot (reads %+v)", m.reads)
+		}
+		if m = h.serve(t, m); m.reads.rowsFailed || !strings.Contains(headerLine(m), " · connected") {
+			t.Fatalf("the recovery snapshot did not apply: header %q (reads %+v)", headerLine(m), m.reads)
+		}
+	})
+	// A snapshot discarded with the host is applied apart from its rows, as
+	// main applies it, so the poll cursor and the projection are main's and
+	// the next polls take no snapshot.
+	t.Run("SnapshotHeldAcrossALoss", func(t *testing.T) {
+		for _, loss := range []string{"poll", "acknowledgement"} {
+			t.Run(loss, func(t *testing.T) {
+				h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+				h.results = []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}
+				m := readsClientOn(t, h, "cn_a")
+				h.sequence, h.results = 2, append(h.results, store.Result{ID: 2, Kind: "note", Content: "a note"})
+				h.connections = []store.Connection{row("cn_a", "ae_1", "active", "expired")}
+				if m = update(t, m, h.poll(m)); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+					t.Fatalf("setup: the update asked for no snapshot (reads %+v)", m.reads)
+				}
+				held := h.answer(t, m)
+				if loss == "poll" {
+					m = update(t, m, pollResponse{err: errors.New("connection refused")})
+				} else {
+					m = lostAck(t, m, "cn_a")
+				}
+				m = update(t, m, held)
+				if m.sequence != 2 || len(m.results) != 2 || m.connections[0].HealthState != "ready" || !m.reads.rowsFailed || !strings.Contains(headerLine(m), " · connected") {
+					t.Fatalf("the discarded snapshot: sequence %d results %+v connections %+v rows failed %t header %q", m.sequence, m.results, m.connections, m.reads.rowsFailed, headerLine(m))
+				}
+				if loss == "acknowledgement" {
+					resolved(t, m)
+				}
+				for range 2 {
+					if m = quietPoll(t, h, update(t, m, h.poll(m))); m.connections[0].HealthState != "expired" {
+						t.Fatalf("the polls after the discarded snapshot did not read the rows: %+v", m.connections)
+					}
+				}
+			})
+		}
+	})
+	// A read discarded at the reconnection that cannot reach the host loses
+	// it again, as on main; the recovery snapshot, sent after it, then
+	// shows the host reached when it is answered.
+	t.Run("DiscardedReadThatCannotReachTheHost", func(t *testing.T) {
+		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+		m := readsClientOn(t, h, "cn_a")
+		m, _ = typeCommand(t, m, "/connections")
+		held := h.answer(t, m)
+		held.err = errors.New("context deadline exceeded")
+		m = update(t, m, pollResponse{err: errors.New("connection refused")})
+		if m = update(t, m, emptyPoll()); !strings.Contains(headerLine(m), " · connected") {
+			t.Fatalf("setup: the reconnection left the header %q", headerLine(m))
+		}
+		if m = update(t, m, held); !strings.Contains(headerLine(m), "OFFLINE") || !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+			t.Fatalf("a discarded read that could not reach the host: header %q (reads %+v)", headerLine(m), m.reads)
+		}
+		if m = h.serve(t, m); !strings.Contains(headerLine(m), " · connected") || m.reads.rowsFailed {
+			t.Fatalf("the recovery snapshot: header %q (reads %+v)", headerLine(m), m.reads)
+		}
 	})
 	// As on main, a rejected recovery snapshot is not asked for again by a
 	// poll with no update, and a list never resolves the acknowledgement;

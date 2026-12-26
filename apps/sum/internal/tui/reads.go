@@ -20,13 +20,15 @@ import (
 //     transport failure or timeout frees the slot.
 //  2. A lost host, reconnection or resynchronization discards the answer in
 //     flight without resending it, as a failure (rule 6), and drops every
-//     custody state (invalidateReads). The poll that finds the host again,
-//     or is told to resynchronize, asks for an ordinary snapshot. A list,
-//     inspection or grant list answered before that poll leaves the host
-//     shown as lost (rule 7), so the poll still asks. If that snapshot
-//     fails, no other is asked for until a poll reports an update, the host
-//     is lost again, or the operator acts; meanwhile only the rows are read
-//     again (rule 5).
+//     custody state (invalidateReads). A discarded answer's rows, custody
+//     state and grants are never applied; the rest of it applies as any
+//     answer's does (applyDiscarded). The poll that finds the host again
+//     after a loss asks for an ordinary snapshot only if no answer since
+//     the loss reached the host (rule 7); one told to resynchronize always
+//     asks. If the host rejects that snapshot, no other is asked for until
+//     a poll reports an update, the host is lost again, or the operator
+//     acts; meanwhile only the rows are read again (rule 5). If the snapshot
+//     cannot reach the host, the host is lost again.
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set (afterRows).
@@ -44,9 +46,10 @@ import (
 //     failed grant list of the target drops its grants (readDone). The
 //     thread marks rows only when it shows some.
 //  7. The reads of rules 3 to 5 are background reads (applyBackground):
-//     they change only rows, custody states and grants. In applyResponse a
-//     list, inspection or grant list that reaches the host leaves the
-//     connectivity shown as it was.
+//     they change only rows, custody states and grants, never the
+//     connectivity shown, since a client that sent no such read would not
+//     see its answer. Any other answer, applied or discarded, shows the host
+//     connected, or lost if it could not reach it (answered).
 //  8. A typed read is pending (typedPending) until it is answered, fails,
 //     or is dropped: discarded in flight, or forgotten with its target.
 type readKind int
@@ -208,15 +211,15 @@ func (m model) sendRead() (model, tea.Cmd) {
 	return m, nil
 }
 
-// finishRead ends the read in flight with its answer. It reports whether the
-// answer may be applied: only the answer to the read in flight, and only if
-// nothing has invalidated it. Any other answer leaves the slot as it is.
+// finishRead ends the read in flight with its answer. It reports whether
+// msg answers the read in flight; any other answer leaves the slot as it is.
+// The answer may be applied only if nothing has invalidated it (discard).
 func (m model) finishRead(msg response) (model, bool) {
 	if !m.reads.inFlight || msg.readToken != m.reads.token {
 		return m, false
 	}
 	m.reads.inFlight = false
-	return m, !m.reads.discard
+	return m, true
 }
 
 // invalidateReads runs when the client loses the host, reconnects, or is
@@ -355,6 +358,23 @@ func (m model) applyBackground(msg response) model {
 		m = m.applyGrants(msg.connectionID, msg.value.ConnectionGrants)
 	}
 	return m
+}
+
+// applyDiscarded applies an answer rule 2 discarded to a read that is not a
+// background read, as any answer is applied apart from connection state. A
+// list, inspection or grant list reads nothing else, so it says only what
+// any answer says about the host (see answered). A snapshot is applied with
+// the rows shown in place of its own, which stay marked failed.
+func (m model) applyDiscarded(msg response) (model, tea.Cmd) {
+	if msg.command != readCommands[readSnapshot] {
+		return m.answered(msg.err), nil
+	}
+	if snapshot := msg.value.Snapshot; snapshot != nil {
+		kept := *snapshot
+		kept.Connections = m.connections
+		msg.value.Snapshot = &kept
+	}
+	return m.applyResponse(msg)
 }
 
 // replaces reports whether msg, the answer to a read of kind, replaces what

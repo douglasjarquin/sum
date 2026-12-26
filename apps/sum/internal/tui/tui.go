@@ -431,8 +431,10 @@ func (m model) dropCustody(id string) model {
 // applied only if it answers the read in flight and nothing has invalidated
 // it; either way it frees the slot for the next wanted read. This is the one
 // place a read's answer is applied: a background read's only to connection
-// state (see applyBackground), any other as every answer is. Reads never
-// set the busy state, so their answers never clear it.
+// state (see applyBackground), any other as every answer is, and an
+// invalidated one as every answer is apart from connection state (see
+// applyDiscarded). Reads never set the busy state, so their answers never
+// clear it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	kind, read := connectionRead(msg.command)
 	if !read {
@@ -442,19 +444,26 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 		return m.applyResponse(msg)
 	}
-	sent, connectionID, token, sentAt := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt
-	m, apply := m.finishRead(msg)
-	if !apply {
+	sent, connectionID, token, sentAt, discard := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, m.reads.discard
+	m, answers := m.finishRead(msg)
+	if !answers {
 		return m.sendRead()
 	}
 	replaced := m.replaces(kind, msg)
 	var cmd tea.Cmd
-	if sent == readBackground {
-		m = m.applyBackground(msg)
-	} else {
+	switch {
+	case sent == readBackground:
+		if !discard {
+			m = m.applyBackground(msg)
+		}
+	case discard:
+		m, cmd = m.applyDiscarded(msg)
+	default:
 		m, cmd = m.applyResponse(msg)
 	}
-	m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
+	if !discard {
+		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
+	}
 	m, next := m.sendRead()
 	return m, tea.Batch(cmd, next)
 }
@@ -467,28 +476,33 @@ func (m model) lostHost() model {
 	return m.invalidateReads()
 }
 
+// answered records what an answer says about the host, whatever it
+// answers: one that could not reach the host loses it, and any other, a
+// rejection included, shows it connected. The notice shows the answer's
+// error, or is cleared.
+func (m model) answered(err error) model {
+	if err != nil && rejectionOf(err) == nil {
+		m = m.lostHost()
+	} else {
+		m.connected, m.everConnected, m.disconnectSeen = true, true, false
+	}
+	m.notice = ""
+	if err != nil {
+		m.notice = err.Error()
+	}
+	return m
+}
+
 func (m model) applyResponse(msg response) (model, tea.Cmd) {
-	// A list, inspection or grant list leaves the connectivity shown as it
-	// is, so after a lost host the next poll still sees the loss and asks
-	// for the recovery snapshot (see invalidateReads).
-	kind, read := connectionRead(msg.command)
-	reached := !read || kind == readSnapshot
+	m = m.answered(msg.err)
 	if msg.err != nil {
 		rejection := rejectionOf(msg.err)
 		if rejection == nil {
-			m = m.lostHost()
 			if msg.mutation || msg.send {
 				m.detachedMutation = safeText(msg.command) + " was not acknowledged by the host"
 			}
-			m.notice = msg.err.Error()
 			return m, nil
 		}
-		if reached {
-			m.connected = true
-			m.everConnected = true
-			m.disconnectSeen = false
-		}
-		m.notice = msg.err.Error()
 		if msg.command == "confirm-connection-identity" && identitySettledElsewhere(msg.err) {
 			// The host no longer holds this identity, so it is off screen.
 			m.pendingIdentities = dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool {
@@ -513,12 +527,6 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	if reached {
-		m.connected = true
-		m.everConnected = true
-		m.disconnectSeen = false
-	}
-	m.notice = ""
 	if msg.send {
 		if m.pending != nil {
 			if err := clearPending(m.outbox, m.pending.RequestID); err != nil {
