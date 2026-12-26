@@ -20,6 +20,7 @@ symptoms:
   - "A typed read resent after a lost host returned the header to connected without a recovery snapshot, and a notice for a dropped read replaced the mutation recovery warning"
   - "A retried recovery snapshot replaced a saved view and a rejection notice the operator got after the loss, and a list read before a revocation reappeared when the operator asked for that connection again"
   - "A retried recovery snapshot that kept the shown results moved the poll cursor past a new result, which then never appeared"
+  - "Without a saved view, a retried recovery snapshot took its sequence, and a Results or Tasks answer the host read before it replaced the newer list, which no later poll showed again"
 root_cause: concurrency
 resolution_type: code_fix
 severity: medium
@@ -49,6 +50,7 @@ The resent list could succeed before the reconnection poll and end the recovery 
 The recovery retry that replaced the resend was an ordinary snapshot on a poll that otherwise changes nothing, so it replaced a saved view and a notice the operator got after the loss.
 A grant change checked the grant-list target before discarding a list of its connection in flight, so asking for another connection and back let the older list apply, and a read discarded with the host left its predecessor looking current.
 The retry that then kept a saved view's results still took the snapshot's sequence, so the next poll asked only for later updates and a result committed meanwhile never showed.
+Leaving the cursor only when a saved view was set was not enough: without one the retry applied the whole snapshot and took its sequence, and a Results or Tasks answer the host read before the retry and delivered after it replaced the newer list with no update left to ask for it again.
 
 ## Solution
 
@@ -56,11 +58,13 @@ The retry that then kept a saved view's results still took the snapshot's sequen
 
 - One slot: at most one connection read is in flight, and `handleResponse` applies only the answer whose token matches it.
 - Losing the host, reconnecting, or resynchronizing discards the answer in flight as a failure without resending it, drops every custody state, and owes a snapshot; each answered poll asks for one until one is applied, and no list, inspection, or grant read pays that debt or shows the host as connected.
-  A poll with no update asks again with a retry that sets no notice; once a saved view has been set it keeps the results, so a retry newer than the snapshot shown applies only the rows and leaves the poll cursor, and the next poll's updates take an ordinary snapshot.
+  A poll with no update asks again with a retry that sets no notice.
+  A retry newer than the snapshot shown applies only the rows and leaves the poll cursor and a lost acknowledgement, so the next poll's updates take an ordinary snapshot, which shows them and resolves it.
+  A retry at the sequence shown crosses no update, so it is applied, except for the results once a saved view has been set, and resolves the lost acknowledgement, which on a quiet host no update would.
 - Intent, not a queue: the last inspected connection and grant-list connection are read again after every applied snapshot or list, and forgotten only for rows sent after the operator asked.
-- Grants are kept for the grant-list connection and shown only on its row at the epoch shown; a grant change the client makes discards a grant list of its connection in flight, whatever the target is by then; a change on the target is merged into the list shown and that list is read again, and a change on another connection asks only for the change's snapshot.
+- Grants are kept for the grant-list connection and shown only on its row at the epoch shown; a grant change the client makes discards a grant list of its connection in flight, whatever the target is by then; a change on the target is merged into the list shown, if one is, and that list is read again, and a change on another connection asks only for the change's snapshot.
 - The idle list and those repeated reads are background reads, which change only rows, custody, and grants.
-- A read that does not apply never leaves the earlier answer shown as current: failed rows, including rows a read lost with the host would have replaced, are marked as last read on Connections and above the rows the thread shows; a failed or unapplied inspection, or a failed grant list of the target, including one lost with the host, removes what it would have replaced; a grant list discarded by the client's own grant change keeps the merged list until the read after the change applies or fails.
+- A read that does not apply never leaves the earlier answer shown as current: failed rows, including rows a read lost with the host would have replaced, are marked as last read on Connections and above the rows the thread shows; a failed or unapplied inspection, or a failed grant list of the target, including one lost with the host, removes what it would have replaced; a grant list discarded by the client's own grant change keeps what is shown, the merged list or `Grants unknown`, until the read after the change applies or fails.
 - A typed read shows as pending until it is answered, fails, or is dropped, and nothing writes a notice for a dropped read.
 
 The TUI tests check these rules together; `TestTUIReportsConnectionHealthFromCustody/ConnectionReadsApplyInHostOrder` replays the reviews' interleavings against one local host with no waits.
@@ -79,6 +83,7 @@ Record who asked for each read and check it at the one place answers are applied
 When a repair adds machinery to close one schedule, such as a resend or a notice, look at what it opens before adding more; removing it can be the smaller fix.
 A retry added to a path that otherwise changes nothing must keep everything that path left alone except what the retry repairs.
 A read that keeps part of what it shows must not move the update cursor past changes to that part; leave the cursor, and the next poll brings them.
+A read that is not ordered with the client's other reads must not take the update cursor either: an earlier answer to one of them can land after it and undo what it applied, so apply only the state it alone owns and leave the cursor to the ordinary path.
 Run an invalidation before any guard about the current target: the target can move away and back while the stale read is in flight.
 Compare intent with reads by send order: only a read sent after the operator asked can show that what they asked about is gone.
 In a test that shares a server's state with other tests, find the row by its identity, never by a substring another row could match.
