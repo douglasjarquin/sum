@@ -43,6 +43,8 @@ type response struct {
 	// known is the model's known when the request was sent: its answer was
 	// read with at least that sequence in the store.
 	known int64
+	// losses is the model's count of lost hosts when the request was sent.
+	losses uint64
 }
 
 // initialSnapshot asks Update for the first snapshot. Init cannot record a
@@ -293,7 +295,7 @@ func (m model) request(req protocol.Request, send bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", known: m.known}
+		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", known: m.known, losses: m.reads.losses}
 	}
 }
 func nextPoll() tea.Cmd { return tea.Tick(time.Second, func(time.Time) tea.Msg { return pollTick{} }) }
@@ -490,19 +492,25 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 func (m model) lostHost() model {
 	m.connected = false
 	m.disconnectSeen = true
+	m.reads.losses++
 	return m.invalidateReads().dropAsked()
 }
 
-// answered records what an answer says about the host, whatever it
+// answered records what msg, an answer, says about the host, whatever it
 // answers: one that could not reach the host loses it, and any other, a
 // rejection included, shows it connected. The notice shows the answer's
-// error, or is cleared.
-func (m model) answered(err error) model {
-	m.notice = ""
-	if err != nil {
-		m.notice = err.Error()
+// error, or is cleared, unless it names the typed reads a loss dropped and
+// msg is a successful answer to a request sent before that loss, which the
+// loss is later news than (rule 8).
+func (m model) answered(msg response) model {
+	err := msg.err
+	if err != nil || msg.losses == m.reads.losses || m.notice == "" || m.notice != m.reads.dropNotice {
+		m.notice = ""
+		if err != nil {
+			m.notice = err.Error()
+		}
+		m.written.wrote(pieceNotice)
 	}
-	m.written.wrote(pieceNotice)
 	if err != nil && rejectionOf(err) == nil {
 		m = m.lostHost()
 	} else {
@@ -512,7 +520,7 @@ func (m model) answered(err error) model {
 }
 
 func (m model) applyResponse(msg response) (model, tea.Cmd) {
-	m = m.answered(msg.err)
+	m = m.answered(msg)
 	// known is the sequence this answer's lists and board include; a
 	// resynchronization since its request was sent lowers it (see
 	// keepWritten).

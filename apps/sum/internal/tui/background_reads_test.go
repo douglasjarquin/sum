@@ -43,7 +43,7 @@ func (h *readHost) answer(t *testing.T, m model) response {
 		t.Fatal("no read is in flight")
 	}
 	kind, id := m.reads.inFlightKind, m.reads.inFlightConnection
-	msg := response{command: readCommands[kind], connectionID: id, readToken: m.reads.token}
+	msg := response{command: readCommands[kind], connectionID: id, readToken: m.reads.token, losses: m.reads.losses}
 	if err := h.fail[msg.command]; err != nil {
 		msg.err = err
 		return msg

@@ -69,8 +69,10 @@ import (
 //     notice and whose rows are marked failed, or dropped unsent with a
 //     lost host. One notice names every typed read a loss drops, by command,
 //     unless the loss is a change's lost acknowledgement, whose error is the
-//     notice instead; a read that waited does not put back the notice from
-//     before it over a loss (keepWritten).
+//     notice instead. A read that waited does not put back the notice from
+//     before it over a loss (keepWritten), and a successful answer to a
+//     request sent before the loss does not clear it (answered); an answer
+//     to a request sent after it replaces it as any notice is replaced.
 //  9. A background read wanted for idleRefreshInterval is overdue: it is
 //     sent before any read the operator or the projection asked for that is
 //     not yet sent, and is not abandoned once sent. An idle list is overdue
@@ -171,6 +173,10 @@ type connectionReads struct {
 	// is sent, and owedAt is written.count at that ask (rule 2).
 	owed   bool
 	owedAt uint64
+	// losses counts lost hosts, and dropNotice is the notice the latest
+	// loss that dropped a typed read wrote (rule 8).
+	losses     uint64
+	dropNotice string
 
 	// rowsFailed and grantsFailed are set when the latest read of the rows
 	// or of the grant-list target failed, until one is applied.
@@ -390,11 +396,13 @@ func (m model) dropAsked() model {
 	}
 	switch len(typed) {
 	case 0:
+		return m
 	case 1:
 		m.notice = typed[0] + " dropped: the host was lost; type it again"
 	default:
 		m.notice = strings.Join(typed, " and ") + " dropped: the host was lost; type them again"
 	}
+	m.reads.dropNotice = m.notice
 	return m
 }
 
@@ -534,7 +542,7 @@ func (m model) applyBackground(msg response) model {
 // the rows shown in place of its own, which stay marked failed.
 func (m model) applyDiscarded(msg response) (model, tea.Cmd) {
 	if msg.command != readCommands[readSnapshot] {
-		return m.answered(msg.err), nil
+		return m.answered(msg), nil
 	}
 	if snapshot := msg.value.Snapshot; snapshot != nil {
 		kept := *snapshot

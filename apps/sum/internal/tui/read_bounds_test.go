@@ -460,9 +460,13 @@ func TestAnOverdueReadNeverTakesTheTurnOfAnAskedRead(t *testing.T) {
 // one notice for every typed read dropped, short enough for 80 columns
 // whatever the connection's ID. The loss is the latest news: a snapshot
 // that waited and could not reach the host, or a discarded one, does not
-// put back the notice from before it. A typed grant list whose connection
-// a later list lacks is still sent, and its answer, here a refusal,
-// applies as any answer does.
+// put back the notice from before it, and a successful answer to a request
+// sent before the loss, the discarded snapshot's or a board's, does not
+// clear it, nor does the reconnection's snapshot that waited behind the
+// discarded one. An answer to a request sent after the loss, here the list
+// typed again, replaces it as any notice is replaced. A typed grant list whose
+// connection a later list lacks is still sent, and its answer, here a
+// refusal, applies as any answer does.
 func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 	one := "/connection-grants dropped: the host was lost; type it again"
 	both := "/connections and /connection-grants dropped: the host was lost; type them again"
@@ -471,6 +475,8 @@ func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 		{"WaitedSnapshotLost", one},
 		{"BothQueuedBehindASnapshot", both},
 		{"DiscardedSnapshotLost", one},
+		{"DiscardedSnapshotAnsweredAfterTheLoss", both},
+		{"BoardSentBeforeTheLossAnsweredAfterIt", both},
 	} {
 		t.Run(schedule.name, func(t *testing.T) {
 			h := newReadHost(row("cn_a", "ae_1", "active", "ready"), row(fullID, "ae_1", "active", "ready"))
@@ -501,6 +507,18 @@ func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 				}
 				m, _ = typeCommand(t, m, "/connection-grants "+fullID)
 				m = update(t, m, discarded)
+			case "DiscardedSnapshotAnsweredAfterTheLoss":
+				late := h.answer(t, m)
+				m, _ = typeCommand(t, m, "/connections")
+				m, _ = typeCommand(t, m, "/connection-grants "+fullID)
+				m = update(t, m, refused)
+				m = update(t, m, late)
+			case "BoardSentBeforeTheLossAnsweredAfterIt":
+				board := response{command: "board", value: protocol.Response{Board: &store.Board{}}, losses: m.reads.losses}
+				m, _ = typeCommand(t, m, "/connections")
+				m, _ = typeCommand(t, m, "/connection-grants "+fullID)
+				m = update(t, m, refused)
+				m = update(t, m, board)
 			}
 			if m.notice != schedule.want || m.fitNoticeRow() != schedule.want || !strings.Contains(m.View().Content, schedule.want) {
 				t.Fatalf("after the loss: notice %q, row %q\n%s", m.notice, m.fitNoticeRow(), m.View().Content)
@@ -508,8 +526,36 @@ func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 			if m.reads.typedPending() || strings.Contains(headerLine(m), "read pending") {
 				t.Fatalf("a dropped read is still pending (reads %+v)", m.reads)
 			}
+			if schedule.name == "BothQueuedBehindASnapshot" {
+				if m = update(t, m, emptyPoll()); !m.reads.wanted[readSnapshot] {
+					t.Fatalf("setup: the reconnection took no recovery snapshot (reads %+v)", m.reads)
+				}
+				if m = h.serve(t, m); m.notice != schedule.want {
+					t.Fatalf("an answer from before the loss, or one that waited behind it, replaced the notice: %q", m.notice)
+				}
+				m, _ = typeCommand(t, m, "/connections")
+				if m = h.serve(t, m); m.notice != "" {
+					t.Fatalf("the answer to the list typed again did not replace the notice: %q", m.notice)
+				}
+			}
 		})
 	}
+
+	t.Run("SnapshotSentAtOnceAnsweredAfterTheLoss", func(t *testing.T) {
+		h := newReadHost(row("cn_a", "ae_1", "active", "ready"), row(fullID, "ae_1", "active", "ready"))
+		m := readsClientOn(t, h, "cn_a")
+		m.width = 80
+		if m = advanceAndPoll(t, h, m); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+			t.Fatalf("setup: the snapshot was not sent at once (reads %+v)", m.reads)
+		}
+		late := h.answer(t, m)
+		m, _ = typeCommand(t, m, "/connections")
+		m, _ = typeCommand(t, m, "/connection-grants "+fullID)
+		m = update(t, m, refused)
+		if m = update(t, m, late); m.notice != both || m.fitNoticeRow() != both {
+			t.Fatalf("the late answer replaced the notice: %q, row %q", m.notice, m.fitNoticeRow())
+		}
+	})
 
 	t.Run("TypedGrantListOfAConnectionALaterListLacks", func(t *testing.T) {
 		now := time.Unix(1_800_000_000, 0)
