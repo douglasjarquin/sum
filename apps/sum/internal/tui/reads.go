@@ -41,8 +41,9 @@ import (
 //     list owes (resultsAnswer), is owed until a snapshot is sent (owed): a
 //     poll that reports neither an update nor a resynchronization asks for
 //     it again, unless a snapshot is wanted or in flight, with the window of
-//     the first ask (owedSnapshot). Any other snapshot sent meanwhile, such
-//     as one a poll takes for an update it reports, has its own window and
+//     the first ask (owedSnapshot). Any other ask for a snapshot records
+//     its own (want), so a snapshot sent meanwhile, such as one a poll
+//     takes for an update it reports or Ctrl+R's, has its own window and
 //     pays the debt. Once a recovery snapshot was sent, rejected or lost,
 //     quiet polls do not ask for it again.
 //     A snapshot that applies after an answer that wrote a list, board or
