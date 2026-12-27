@@ -84,10 +84,8 @@ func (s inFlight) run(t *testing.T) {
 		t.Fatalf("the snapshot sent %d requests at once", len(sent))
 	}
 	// A snapshot below the 1 the client knew when it sent it starts a new
-	// history and replaces everything.
-	if own := snapshot.value.Snapshot; own.Sequence < 1 {
-		listed = shown(shownBy(own))
-	}
+	// history, and still leaves the list: the host may have read that list
+	// from the new store too.
 	if own := snapshot.value.Snapshot; !d.m.reads.confirm || d.m.sequence != own.Sequence || shown(d.m) != listed {
 		t.Errorf("the snapshot at %d: confirming %t, sequence %d, showing %s; want the list answered meanwhile, %s, at its sequence, confirming", own.Sequence, d.m.reads.confirm, d.m.sequence, shown(d.m), listed)
 	}

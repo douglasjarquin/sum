@@ -402,6 +402,30 @@ func selectionOf(m model, p piece) string {
 	return ""
 }
 
+// selectedShown reports whether m shows, in list p, what before selected
+// there: a selection the client keeps while it is shown.
+func selectedShown(m model, p piece, before model) bool {
+	switch p {
+	case pieceResults:
+		return slices.ContainsFunc(m.results, func(result store.Result) bool { return result.ID == before.selectedResultID })
+	case pieceBoard:
+		return findTask(m.board, before.selectedTaskID) != nil
+	case pieceRoutines:
+		return slices.ContainsFunc(m.routines, func(view store.RoutineView) bool { return view.Routine.RoutineID == before.selectedRoutineID })
+	case pieceQuestions:
+		return slices.ContainsFunc(m.questions, func(q store.ProviderQuestion) bool { return q.QuestionID == before.selectedQuestionID })
+	case pieceViews:
+		return slices.ContainsFunc(m.views, func(view store.View) bool { return view.Name == before.selectedViewName })
+	case pieceMemory:
+		return slices.ContainsFunc(m.effectiveMemorySources(), func(memory store.Memory) bool { return memoryKey(memory) == before.selectedMemoryKey })
+	case pieceSkills:
+		return slices.ContainsFunc(m.effectiveSkillSources(), func(skill store.SkillSource) bool { return skill.Name == before.selectedSkillName })
+	case pieceProjects:
+		return slices.ContainsFunc(m.projects, func(project store.Project) bool { return project.Root == before.activeProject })
+	}
+	return false
+}
+
 // projection is what the client shows as the results: rows, the saved view
 // they were read from, nil for the newest results, and whether they are a
 // truncated projection.
@@ -542,7 +566,10 @@ func listsWritten(command string) []piece {
 // arrives: a Results list applies while the newest results are chosen
 // unless a later list applied, and a read of the chosen view unless a
 // read of a view sent after it was answered while that view was chosen,
-// under any choice. From those, and from
+// under any choice. A snapshot sent after the choice that lacks the view
+// while a read of it the harness holds is unanswered leaves the decision
+// to the next read of it judged: success keeps the view, failure ends the
+// choice with that snapshot's results. From those, and from
 // the snapshots that apply and install their results, it records the
 // projection the client shows, and expects the rows marked as last read
 // once a read of the chosen source failed, a read of the chosen view or a
@@ -558,12 +585,14 @@ func listsWritten(command string) []piece {
 // sent and delivered, never the client's, it judges each answer that
 // writes a list, board or item a snapshot carries, and expects a snapshot
 // that applies after such an answer was delivered while it was in flight
-// to leave that list, and every selection in it, exactly as shown, unless
-// the snapshot starts a new store history, to replace every other list it
-// carries with its own, and to owe a confirmation until a snapshot applies
-// that owes none, which settling must reach. It records the result and the
-// task the operator selected, and expects each still selected after
-// settling unless a projection the harness recorded left it out.
+// to leave that list, and every selection in it, exactly as shown, even
+// when the snapshot starts a new store history, to replace every other
+// list it carries with its own, and to owe a confirmation until a snapshot
+// applies that owes none, which settling must reach. It records the result
+// and the task the operator selected, and expects each still selected
+// after settling unless a projection the harness recorded left it out; and
+// after every step it expects each selection, in every list a snapshot
+// carries, unchanged while what it selects is still shown.
 //
 // Two things the settle test does not compare (differences):
 //
@@ -655,7 +684,10 @@ type settleRun struct {
 	// snapshots sent. requests numbers the requests sent, and chosenAt is
 	// the number of the read the operator's choice of view sent.
 	// pickedResult and pickedTask are the result and the task the operator
-	// last selected, zero once a projection recorded left them out.
+	// last selected, zero once a projection recorded left them out. gone is
+	// a snapshot that lacked the chosen view while a read of it was held,
+	// until the next read of it judged decides.
+	gone                     *store.Snapshot
 	writes                   []listWrite
 	confirm                  bool
 	snapshots                int
@@ -700,7 +732,7 @@ func settleHost() *storeHost {
 // choose records the operator's choice of the results: view, or the
 // newest results when it is empty.
 func (r *settleRun) choose(view string) {
-	r.view, r.marked = view, r.marked && view == r.view
+	r.view, r.marked, r.gone = view, r.marked && view == r.view, nil
 }
 
 // show records rows from source from, truncated or not, as the results the
@@ -729,8 +761,18 @@ func sourceName(from *store.View) string {
 // reply. A /view-open the client sends is the operator choosing that view.
 func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) {
 	r.log = append(r.log, name)
+	before := r.m
 	var cmd tea.Cmd
 	r.m, cmd = do()
+	for _, list := range settledLists {
+		// A task's group follows the task.
+		selection := func(m model) string {
+			return cmp.Or(map[bool]string{true: fmt.Sprint(m.selectedTaskID)}[list == pieceBoard], selectionOf(m, list))
+		}
+		if selectedShown(r.m, list, before) && selection(r.m) != selection(before) {
+			r.t.Fatalf("seed %d: %s moved the selection in the %s from %q, still shown, to %q\n%s", r.seed, name, listNames[list], selection(before), selection(r.m), strings.Join(r.log, "\n"))
+		}
+	}
 	for _, req := range sentBy(cmd) {
 		r.requests++
 		p := held{req: req, about: about, known: r.known, knownFrom: r.knownFrom, history: r.history, order: r.requests, wrote: len(r.writes), tells: r.tells}
@@ -955,7 +997,8 @@ func (r *settleRun) release(i int, outcome error) {
 	}
 	// A snapshot that applies after an answer that wrote a list, board or
 	// item was delivered while it was in flight leaves what that answer
-	// wrote, unless it starts a new history, and owes a confirmation, since
+	// wrote, even one that starts a new history, and owes a confirmation,
+	// since
 	// the host may have read either first; it tells the client of the store
 	// any such answer was read from. Each answered poll asks for the
 	// confirmation until one applies, so only a snapshot sent once a poll
@@ -965,7 +1008,7 @@ func (r *settleRun) release(i int, outcome error) {
 	kept := map[piece]bool{}
 	for _, w := range written {
 		for _, list := range w.lists {
-			kept[list] = applies && !(answers && backwards)
+			kept[list] = applies
 		}
 	}
 	owes := applies && len(written) > 0
@@ -973,11 +1016,22 @@ func (r *settleRun) release(i int, outcome error) {
 		r.tell()
 	}
 	// A snapshot the client sent before the operator chose the view may
-	// predate the view, so only one sent after ends the choice, and only
-	// with the saved views it installs.
-	ends := applies && r.view != "" && p.order > r.chosenAt && !kept[pieceViews] && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == r.view })
-	if ends {
-		r.choose("")
+	// predate the view, so only one sent after says whether it is saved,
+	// and only with the saved views it installs. Lacking it, it ends the
+	// choice, unless a read of the view held is unanswered, newer than every
+	// one judged: that read may have been read after the view was saved
+	// again, so the next one judged decides.
+	if applies && r.view != "" && p.order > r.chosenAt && !kept[pieceViews] {
+		outstanding := slices.ContainsFunc(r.pending, func(q held) bool {
+			return q.req.command == "open-view" && q.about == r.view && !slices.ContainsFunc(r.judged, func(n int) bool { return n >= q.results })
+		})
+		switch r.gone = nil; {
+		case slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == r.view }):
+		case outstanding:
+			r.gone = snapshot
+		default:
+			r.choose("")
+		}
 	}
 	// A snapshot that applies installs its results while the newest
 	// results are chosen, unless it leaves them; one that applies while a
@@ -1043,6 +1097,13 @@ func (r *settleRun) release(i int, outcome error) {
 		return
 	case command == "open-view":
 		r.judged = append(r.judged, p.results)
+		gone := r.gone
+		r.gone = nil
+		if msg.err != nil && gone != nil {
+			r.choose("")
+			r.show(gone.Results, nil, gone.ResultsTruncated)
+			return
+		}
 		if msg.err != nil {
 			r.marked = true
 			return

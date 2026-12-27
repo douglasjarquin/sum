@@ -404,14 +404,13 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 		board := *snapshot.Board
 		m.board = &board
 	}
-	// A chosen view the saved views a snapshot installs lack ends the
-	// choice (handleResponse reports it), but only if the snapshot was sent
-	// after the operator made it: one sent before may have been read before
-	// the view was saved (see results.go). A view still chosen leaves the
-	// results and is read once more (readView), and its rows are no longer
-	// the latest results; otherwise the snapshot's results show.
-	if name := m.choice.name; name != "" && snapshot.Views != nil && !k.has(pieceViews) && resultsRead > m.choice.at && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == name }) {
-		m = m.chooseResults("")
+	// Only a snapshot sent after the operator chose a view says whether it
+	// is still saved: one sent before may have been read before the view
+	// was saved (savedViews). A view still chosen leaves the results and is
+	// read once more (readView), and its rows are no longer the latest
+	// results; otherwise the snapshot's results show.
+	if m.choice.name != "" && snapshot.Views != nil && !k.has(pieceViews) && resultsRead > m.choice.at {
+		m = m.savedViews(snapshot)
 	}
 	if m.choice.name != "" {
 		m.choice.wanted = true
@@ -523,9 +522,8 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	// of its history the client knew when it was sent was read from a
 	// store that replaced it, as if a poll had said so: the answer starts
 	// the new history.
-	backwards := false
 	if snapshot := msg.value.Snapshot; snapshot != nil && msg.history == m.history && snapshot.Sequence < msg.known {
-		m, backwards = m.newHistory(), true
+		m = m.newHistory()
 		msg.history = m.history
 	}
 	replaced := m.replaces(kind, msg)
@@ -534,7 +532,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	rejected := rejectionOf(msg.err) != nil
 	lost := msg.err != nil && !rejected
 	if sent != readBackground {
-		msg.keep = m.kept(asked, sentCount, backwards)
+		msg.keep = m.kept(asked, sentCount)
 	}
 	switch {
 	case sent == readBackground:
@@ -549,7 +547,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m = m.keepWritten(before, msg.keep, lost, rejected)
 	}
 	if name := before.choice.name; name != "" && m.choice.name == "" {
-		m.notice = "View " + safeText(name) + " is no longer saved; showing the newest results"
+		m.notice = viewGone(name)
 	}
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)

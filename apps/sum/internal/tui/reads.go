@@ -121,12 +121,12 @@ import (
 //     does not replace a list, board or item an answer wrote after the
 //     snapshot was sent, nor anything selected in it: the host may have read
 //     that answer after the snapshot, and a confirmation sent after both is
-//     owed (rule 2). A snapshot that starts a new store history replaces
-//     everything, since nothing read from the store it replaced compares
-//     with it. What is not replaced is never installed, so selections are
-//     reconciled once, against what is shown; the notice from before is put
-//     back unless the answer lost the host, or was a rejection with no
-//     notice before it (keepWritten). A store's sequence never goes back,
+//     owed (rule 2), even when the snapshot starts a new store history: the
+//     host may have read that answer from the new store too. What is not
+//     replaced is never installed, so selections are reconciled once,
+//     against what is shown; the notice from before is put back unless the
+//     answer lost the host, or was a rejection with no notice before it
+//     (keepWritten). A store's sequence never goes back,
 //     so a snapshot of the history it was sent in, below the sequence the
 //     client knew when it sent it, was read from a store that replaced
 //     that one: it starts a new history exactly as a resynchronization
@@ -796,15 +796,16 @@ func (m model) pruneWritten() model {
 // kept is the pieces an answer to a read asked for at written count asked
 // and sent at sent leaves as something else wrote them (rule 9): the
 // notice, the task group and the decision page written between the two,
-// since main sent that read when it was asked for, and, unless the answer
-// starts a new store history, each list, board or item written after it
-// was sent, which the host may have read after it. Each place an answer
-// replaces a piece consults this set, so a piece the answer does not
-// replace is unaffected: only a snapshot replaces lists (applySnapshot).
-func (m model) kept(asked, sent uint64, newHistory bool) pieces {
+// since main sent that read when it was asked for, and each list, board or
+// item written after it was sent, which the host may have read after it,
+// even when the answer starts a new store history: the host may have read
+// that list from the new store too. Each place an answer replaces a piece
+// consults this set, so a piece the answer does not replace is unaffected:
+// only a snapshot replaces lists (applySnapshot).
+func (m model) kept(asked, sent uint64) pieces {
 	var k pieces
 	for _, write := range m.written.between(asked, m.written.count) {
-		if write.piece < pieceResults && write.at <= sent || write.piece >= pieceResults && write.at > sent && !newHistory {
+		if write.piece < pieceResults && write.at <= sent || write.piece >= pieceResults && write.at > sent {
 			k |= 1 << write.piece
 		}
 	}

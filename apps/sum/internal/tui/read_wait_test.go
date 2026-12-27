@@ -332,7 +332,7 @@ func TestAListThatWaitedBehindARejectedRecoverySnapshotKeepsItsNotice(t *testing
 // from the rest, or is kept. The operator's decision page, focused group
 // and the notice stay when written while the snapshot waited to be sent;
 // every list, board or item it carries stays when an answer wrote it after
-// the snapshot was sent, and so does every selection in it, unless the
+// the snapshot was sent, and so does every selection in it, even when the
 // snapshot starts a new store history. A field applySnapshot comes to
 // write that is none of these fails here, and so does a kept field the
 // test no longer sees written.
@@ -428,12 +428,9 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	}
 	for name, p := range keptPiece {
 		m, at := written()
-		waited, inFlight := m.kept(at, m.written.count, false), m.kept(at, at, false)
+		waited, inFlight := m.kept(at, m.written.count), m.kept(at, at)
 		if p < pieceResults && (!waited.has(p) || inFlight.has(p)) || p >= pieceResults && (waited.has(p) || !inFlight.has(p)) {
 			t.Errorf("%s: kept while it waited %t, while it was in flight %t", name, waited.has(p), inFlight.has(p))
-		}
-		if m.kept(at, at, true).has(p) {
-			t.Errorf("%s: kept by a snapshot that starts a new history", name)
 		}
 	}
 	apply := func(k pieces) model {
@@ -443,18 +440,17 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	// Every piece written while the snapshot waited to be sent: the
 	// operator's pieces are put back, and every list and board advances.
 	m, at := written()
-	waited := apply(m.kept(at, m.written.count, false))
+	waited := apply(m.kept(at, m.written.count))
 	same("written while it waited", waited, before, operator)
 	same("written while it waited", waited, after, append(slices.Clone(advance), slices.DeleteFunc(slices.Clone(derived), func(name string) bool { return name == "taskGroup" })...))
 	// Every piece written after it was sent: every list, board and item
-	// stays, with every selection in it, and the rest advances.
-	inFlight := apply(m.kept(at, at, false))
+	// stays, with every selection in it, and the rest advances, whether or
+	// not the snapshot starts a new store history.
+	inFlight := apply(m.kept(at, at))
 	ofDecisionsOrRows := []string{"selectedDecisionID", "selectedConnectionID"}
 	inLists := slices.DeleteFunc(slices.Clone(derived), func(name string) bool { return slices.Contains(ofDecisionsOrRows, name) })
 	same("written while it was in flight", inFlight, before, append(slices.Clone(lists), inLists...))
 	same("written while it was in flight", inFlight, after, append(slices.DeleteFunc(slices.Clone(advance), func(name string) bool { return slices.Contains(lists, name) }), ofDecisionsOrRows...))
-	// A snapshot that starts a new store history advances everything.
-	same("a new history", apply(m.kept(at, at, true)), after, append(slices.Clone(advance), derived...))
 }
 
 // Rules 2 and 9 see a piece as written only if the write is recorded:
