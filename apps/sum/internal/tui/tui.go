@@ -869,8 +869,8 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	// one replacement is taken once.
 	replaced := msg.updates.Resnapshot || len(msg.updates.Items) == 0 && m.sequence < m.known
 	if wasDisconnected || replaced {
-		// A read in flight was answered by the host as it was before the
-		// client lost it or it restarted.
+		// A read in flight may have been served by the host as it was before
+		// the client lost it or it restarted, or not served at all.
 		m = m.invalidateReads()
 		if replaced {
 			m = m.newHistory()
