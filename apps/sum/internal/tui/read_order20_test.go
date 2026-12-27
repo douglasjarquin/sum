@@ -168,7 +168,9 @@ func TestAListAnsweredWhileASnapshotIsInFlightAtZeroEndsOnTheHostsStore(t *testi
 // the replaced store applies at or above what the poll told, which hides
 // the telling from the client, as from main. Repair 23's sweep found
 // 407043, where the operator-open check compared a view's rows with a
-// store nothing told the client of.
+// store nothing told the client of. Repair 24's trial sweep found the
+// last three, where the harness took a held connection read for the one
+// in flight after a later one abandoned it.
 func TestSeededSchedulesSweepsFoundSettle(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -182,6 +184,10 @@ func TestSeededSchedulesSweepsFoundSettle(t *testing.T) {
 		// client's own sequence that nothing told it of: the view stays
 		// chosen, and its rows are not compared with the host's.
 		{407043, 17, 95, false, false},
+		// A connection read sent while another is held abandons it, so
+		// only the latest one sent answers (repair 24): Connections
+		// opened, a refresh, and an answered poll's snapshot.
+		{500149, 17, 95, false, false}, {500156, 17, 95, false, false}, {500221, 17, 95, false, false},
 	} {
 		t.Run(fmt.Sprintf("PCG(%d,%d)x%d", c.seed, c.stream, c.events), func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(c.seed, c.stream))
