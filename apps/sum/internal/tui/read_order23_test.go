@@ -142,90 +142,89 @@ func TestTheLastOutstandingReadOfAViewDecidesASnapshotLackingIt(t *testing.T) {
 }
 
 // pairedReads is a snapshot lacking the chosen view while two reads of it
-// of the same choice are outstanding: the operator's open, B, and the
-// client's own read, C, sent after it when the snapshot applies. The host
-// is at 3 with summary 1 and notes 2 and 3; at 4 the view is removed and a
-// cursor poll applies a snapshot lacking it.
+// are outstanding: the client's own read A, sent when a poll's snapshot at
+// 4 applied, and the operator's open B, typed again after it. The host is
+// at 3 with summary 1 and notes 2 and 3; at 5 the view is removed and a
+// cursor poll applies a snapshot lacking it, which sends no read while A
+// and B are out.
 //
-// bFails reads B before the view is saved again, so it is not found;
-// otherwise both are read after. cFails rejects C. cFirst delivers C
-// before B.
+// aFails reads A while the view is removed, so it is not found, and bFails
+// B; otherwise each is read after the view is saved again. aFirst delivers
+// A before B. lastLocked rejects the one read the client then sends alone.
 //
-// The latest read sent, C, decides once it is answered: a success keeps
-// the view, a failure ends the choice with the snapshot's results and the
-// notice, and B, answered after it, changes nothing. B answered first
-// decides only by succeeding; its failure waits for C.
+// Neither A nor B was alone, so neither ends the choice, whatever it
+// answers, and once both are answered the client sends exactly one read of
+// its own, alone: read once the view is saved again, it keeps the view,
+// showing its rows, marked only when it was rejected.
 type pairedReads struct {
-	bFails, cFails, cFirst bool
+	aFails, bFails, aFirst, lastLocked bool
 }
 
 func (s pairedReads) run(t *testing.T) {
 	h := viewHost(3)
 	d := drivenClient(t, h)
 	typed, cmd := typeCommand(t, d.m, "/view-open summaries")
+	d.answerAll(d.run(typed, cmd))
+	add(h, "note")
+	own := sentRequest(t, d.deliver(h.answer(sentRequest(t, d.deliver(h.poll(d.m)), "snapshot"), "")), "open-view")
+	typed, cmd = typeCommand(t, d.m, "/view-open summaries")
 	open := sentRequest(t, d.run(typed, cmd), "open-view")
-	h.sequence, h.next = 4, 4
+	add(h, "note")
 	h.views = withoutSummaries()
-	snapshot := h.answer(sentRequest(t, d.deliver(h.poll(d.m)), "snapshot"), "")
-	newest := ids(snapshot.value.Snapshot.Results)
-	own := sentRequest(t, d.deliver(snapshot), "open-view")
-	if d.m.choice.name != "summaries" {
-		t.Fatalf("setup: chosen %q", d.m.choice.name)
+	if sent := d.deliver(h.answer(sentRequest(t, d.deliver(h.poll(d.m)), "snapshot"), "")); len(rereads(sent)) != 0 || d.m.choice.name != "summaries" {
+		t.Fatalf("setup: chosen %q, %d reads of the view sent while two are out", d.m.choice.name, len(rereads(sent)))
 	}
-	if !s.bFails {
-		h.views = openable()
+	read := func(req response, fails bool) response {
+		h.views = map[bool][]store.View{true: withoutSummaries(), false: openable()}[fails]
+		return h.answer(req, "summaries")
 	}
-	answers := []response{h.answer(open, "summaries")}
-	h.views = openable()
-	answers = append(answers, h.answer(own, "summaries"))
-	if s.cFails {
-		answers[1] = failedList(answers[1], locked)
-	}
-	if s.cFirst {
+	answers := []response{read(open, s.bFails), read(own, s.aFails)}
+	if s.aFirst {
 		answers[0], answers[1] = answers[1], answers[0]
 	}
-	ended := func(when string) {
-		if d.m.choice.name != "" || ids(d.m.results) != newest || !strings.Contains(d.m.notice, "View summaries is no longer saved") {
-			t.Fatalf("%s: chosen %q results %s notice %q; want the snapshot's %s and the notice", when, d.m.choice.name, ids(d.m.results), d.m.notice, newest)
+	h.views = openable()
+	var more []response
+	for i, answer := range answers {
+		more = append(more, d.deliverAnswering(answer)...)
+		selectionShown(t, []string{"the first answer", "the second answer"}[i], d.m)
+		if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+			t.Fatalf("answer %d of two that overlapped: chosen %q notice %q; want summaries kept", i+1, d.m.choice.name, d.m.notice)
 		}
 	}
-	d.answerAll(d.deliver(answers[0]))
-	selectionShown(t, "the first answer", d.m)
-	switch {
-	case s.cFirst && s.cFails:
-		ended("the latest read failed")
-	case !s.cFirst && d.m.choice.name != "summaries":
-		t.Fatalf("the operator's answer with the client's later read outstanding: chosen %q notice %q; want summaries kept", d.m.choice.name, d.m.notice)
+	if len(more) != 1 || !more[0].own {
+		t.Fatalf("both answered: %d more reads of the view, want the client's one read alone", len(more))
 	}
-	d.answerAll(d.deliver(answers[1]))
-	selectionShown(t, "the second answer", d.m)
-	switch {
-	case s.cFirst && s.cFails:
-		// The operator's answer, of a view no longer chosen, replaces the
-		// notice as any answer does, and changes no results.
-		if d.m.choice.name != "" || ids(d.m.results) != newest {
-			t.Fatalf("the operator's answer after the choice ended: chosen %q results %s; want the snapshot's %s", d.m.choice.name, ids(d.m.results), newest)
-		}
-		return
-	case s.cFails && s.bFails:
-		ended("the latest read failed after the operator's")
-		return
+	last := h.answer(more[0], "summaries")
+	if s.lastLocked {
+		last = failedList(last, locked)
 	}
-	if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "no longer saved") {
-		t.Fatalf("a success decided: chosen %q results %s notice %q; want summaries [1]", d.m.choice.name, ids(d.m.results), d.m.notice)
+	if sent := d.deliverAnswering(last); len(sent) != 0 {
+		t.Fatalf("the read alone sent %d more reads of the view", len(sent))
 	}
-	if d.m.choice.stale != s.cFails {
-		t.Fatalf("a success decided: marked %t, want %t", d.m.choice.stale, s.cFails)
+	if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || d.m.resultsFrom == nil || strings.Contains(d.m.notice, "no longer saved") {
+		t.Fatalf("the read alone: chosen %q results %s from %+v notice %q; want summaries [1]", d.m.choice.name, ids(d.m.results), d.m.resultsFrom, d.m.notice)
 	}
+	if d.m.choice.stale != s.lastLocked {
+		t.Fatalf("the read alone: marked %t, want %t", d.m.choice.stale, s.lastLocked)
+	}
+	selectionShown(t, "the read alone", d.m)
 }
 
-// Review 23 finding P2 1's neighbors: two reads of one choice outstanding,
-// each failing or succeeding, in both answer orders.
+// Review 23 finding P2 1's neighbors, as review 24 finding P2 2 asks: two
+// reads of the view outstanding, each failing or succeeding, in both
+// answer orders, then the one read alone accepted or rejected.
 func TestAnyReadOfTheChoiceSucceedingKeepsAViewASnapshotLacked(t *testing.T) {
 	t.Parallel()
-	for _, s := range []pairedReads{{}, {cFirst: true}, {bFails: true}, {bFails: true, cFirst: true}, {cFails: true}, {cFails: true, cFirst: true}, {bFails: true, cFails: true}, {bFails: true, cFails: true, cFirst: true}} {
-		name := map[bool]string{true: "OperatorFails", false: "OperatorSucceeds"}[s.bFails] + map[bool]string{true: "/OwnFails", false: "/OwnSucceeds"}[s.cFails] + map[bool]string{true: "/OwnFirst", false: "/OperatorFirst"}[s.cFirst]
-		t.Run(name, s.run)
+	for _, aFails := range []bool{false, true} {
+		for _, bFails := range []bool{false, true} {
+			for _, aFirst := range []bool{false, true} {
+				for _, lastLocked := range []bool{false, true} {
+					s := pairedReads{aFails: aFails, bFails: bFails, aFirst: aFirst, lastLocked: lastLocked}
+					name := map[bool]string{true: "OwnFails", false: "OwnSucceeds"}[aFails] + map[bool]string{true: "/OperatorFails", false: "/OperatorSucceeds"}[bFails] + map[bool]string{true: "/OwnFirst", false: "/OperatorFirst"}[aFirst] + map[bool]string{true: "/AloneRejected", false: "/AloneAccepted"}[lastLocked]
+					t.Run(name, s.run)
+				}
+			}
+		}
 	}
 }
 
@@ -279,27 +278,29 @@ func TestAReadOfAPreviousChoiceNeverDecidesTheCurrentOne(t *testing.T) {
 	}
 }
 
-// Review 23 finding P2 3: the newest results show with summary 1 selected,
-// the operator types /view-open summaries, held, and the store is replaced
-// at 4 without the view and with only note 2. The snapshot a poll takes
-// lacks the view, and the client's own read it sends is held. Whichever
-// read fails last ends the choice with the snapshot's [2], and the
-// selection follows it: after every answer, the selected result is shown.
+// Review 23 finding P2 3, under review 24's rule: the newest results show
+// with summary 1 selected, the operator types /view-open summaries, held,
+// and the store is replaced at 4 without the view and with only note 2; the
+// snapshot a poll takes lacks the view and sends no read while the open is
+// out. The read that ends the choice is the one alone, and the selection
+// follows the newest [2] it shows: after every answer, the selected result
+// is shown, and exactly one answer ends the choice.
 //
-// OwnInFlight has the view chosen and shown already, summary 1 selected,
-// with the client's own read in flight when the operator types /view-open
-// summaries again, so the snapshot sends no read after the typed one, and
-// the typed open's failure is the latest read's: it ends the choice on the
-// typed answer's path, and the client's own later failure changes nothing.
+// Typed: the operator's open was alone, so its failure ends the choice, on
+// the typed answer's path. OwnInFlight: the view is chosen and shown
+// already, summary 1 selected, with the client's own read in flight when
+// the operator types /view-open summaries again; neither of those two was
+// alone, so their failures, in either order, end nothing, and the client's
+// one read alone after them ends the choice on its own read's path.
 func TestAFailedTypedOpenThatEndsTheChoiceKeepsTheSelectionShown(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"TypedFirst", "OwnFirst", "OwnInFlight"} {
+	for _, mode := range []string{"Typed", "OwnInFlight/TypedFirst", "OwnInFlight/OwnFirst"} {
 		t.Run(mode, func(t *testing.T) {
 			h := viewHost(2)
 			h.sequence, h.next = 3, 3
 			d := drivenClient(t, h)
 			var held []response
-			if mode == "OwnInFlight" {
+			if mode != "Typed" {
 				typed, cmd := typeCommand(t, d.m, "/view-open summaries")
 				d.answerAll(d.run(typed, cmd))
 				h.sequence, h.next = 4, 4
@@ -307,28 +308,28 @@ func TestAFailedTypedOpenThatEndsTheChoiceKeepsTheSelectionShown(t *testing.T) {
 			}
 			d.m.selectedResultID = 1
 			typed, cmd := typeCommand(t, d.m, "/view-open summaries")
-			open := sentRequest(t, d.run(typed, cmd), "open-view")
+			held = append([]response{sentRequest(t, d.run(typed, cmd), "open-view")}, held...)
 			h.replace(h.sequence+1, false)
 			h.results = slices.DeleteFunc(slices.Clone(h.results), func(result store.Result) bool { return result.ID != 2 })
 			h.views = withoutSummaries()
-			held = append(held, rereads(d.deliver(h.answer(sentRequest(t, d.deliver(h.poll(d.m)), "snapshot"), "")))...)
+			if sent := rereads(d.deliver(h.answer(sentRequest(t, d.deliver(h.poll(d.m)), "snapshot"), ""))); len(sent) != 0 {
+				t.Fatalf("setup: the snapshot sent %d reads of the view while one is out", len(sent))
+			}
 			selectionShown(t, "the snapshot", d.m)
-			if len(held) != 1 {
-				t.Fatalf("setup: %d reads of the view held, want one", len(held))
+			if mode == "OwnInFlight/OwnFirst" {
+				held[0], held[1] = held[1], held[0]
 			}
-			answers := []response{h.answer(open, "summaries"), h.answer(held[0], "summaries")}
-			if mode == "OwnFirst" {
-				answers[0], answers[1] = answers[1], answers[0]
-			}
-			for i, answer := range answers {
-				d.answerAll(d.deliver(answer))
-				selectionShown(t, []string{"the first failure", "the second failure"}[i], d.m)
-				if mode == "OwnInFlight" && i == 0 && d.m.choice.name != "" {
-					t.Fatalf("the typed open, the latest read, failed: chosen %q; want the choice ended", d.m.choice.name)
+			ended := 0
+			for len(held) > 0 {
+				chosen := d.m.choice.name
+				held = append(held[1:], rereads(d.deliver(h.answer(held[0], "summaries")))...)
+				selectionShown(t, "a failure", d.m)
+				if chosen != "" && d.m.choice.name == "" {
+					ended++
 				}
 			}
-			if d.m.choice.name != "" || ids(d.m.results) != "[2]" || d.m.selectedResultID != 2 {
-				t.Fatalf("both failed: chosen %q results %s selected %d; want the newest [2] selecting 2", d.m.choice.name, ids(d.m.results), d.m.selectedResultID)
+			if ended != 1 || d.m.choice.name != "" || ids(d.m.results) != "[2]" || d.m.selectedResultID != 2 || d.m.notice != viewGone("summaries") {
+				t.Fatalf("every read failed: ended %d times, chosen %q results %s selected %d notice %q; want it ended once, the newest [2] selecting 2", ended, d.m.choice.name, ids(d.m.results), d.m.selectedResultID, d.m.notice)
 			}
 		})
 	}

@@ -627,34 +627,38 @@ func TestOpeningResultsLeavesTheView(t *testing.T) {
 	})
 }
 
-// Reads of one chosen view apply in the order they were sent. The operator
-// opens the summaries view again, the host reads that open at once, and a
-// summary is added; a snapshot applies, so the client reads the view on its
-// own and that read answers first, with the new summary. The operator's
-// open, read earlier, then answers, succeeding or failing: it changes
-// nothing, so the rows keep the new summary, unmarked.
+// Reads of one chosen view apply in the order they were sent. A snapshot
+// applies, so the client reads the summaries view on its own, and the host
+// reads that at once; a summary is added and the operator opens the view
+// again, which answers first, with the new summary. The client's own read,
+// sent earlier, then answers, succeeding or failing: it changes nothing,
+// so the rows keep the new summary, unmarked. (The client's own read never
+// goes out while the operator's is unanswered, so only the operator's can
+// be the later one.)
 func TestAViewReadSentEarlierAndAnsweredLaterChangesNothing(t *testing.T) {
 	for _, failed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "Succeeded", true: "Rejected"}[failed], func(t *testing.T) {
 			h := viewHost(2)
 			r := startViewRun(t, h, "note", false)
 			r.answerViews(r.release())
-			typed, cmd := typeCommand(t, r.m, "/view-open summaries")
-			early := h.answer(sentRequest(t, r.run(typed, cmd), "open-view"), "summaries")
-			if failed {
-				early.err, early.value = &protocol.Rejection{Message: "database is locked"}, protocol.Response{}
-			}
-			add(h, "summary")
+			add(h, "note")
 			own := rereads(r.deliver(h.answer(sentRequest(t, r.deliver(h.poll(r.m)), "snapshot"), "")))
 			if len(own) != 1 || !own[0].own {
 				t.Fatalf("the snapshot sent %d reads of the view", len(own))
 			}
-			if sent := r.deliver(h.answer(own[0], "summaries")); len(sent) != 0 || ids(r.m.results) != "[1 4]" {
-				t.Fatalf("the client's own read: sent %d, results %s", len(sent), ids(r.m.results))
+			early := h.answer(own[0], "summaries")
+			if failed {
+				early.err, early.value = &protocol.Rejection{Message: "database is locked"}, protocol.Response{}
+			}
+			add(h, "summary")
+			want := ids(h.viewed("summaries"))
+			typed, cmd := typeCommand(t, r.m, "/view-open summaries")
+			if sent := r.deliver(h.answer(sentRequest(t, r.run(typed, cmd), "open-view"), "summaries")); len(sent) != 0 || ids(r.m.results) != want {
+				t.Fatalf("the operator's open: sent %d, results %s, want %s", len(sent), ids(r.m.results), want)
 			}
 			r.answerAll(r.deliver(early))
-			if ids(r.m.results) != "[1 4]" || r.marked() || r.m.choice.name != "summaries" {
-				t.Fatalf("the earlier open answered late: results %s, marked %t, choice %+v", ids(r.m.results), r.marked(), r.m.choice)
+			if ids(r.m.results) != want || r.marked() || r.m.choice.name != "summaries" {
+				t.Fatalf("the client's earlier read answered late: results %s, marked %t, choice %+v", ids(r.m.results), r.marked(), r.m.choice)
 			}
 		})
 	}
@@ -708,8 +712,9 @@ func TestAViewReadSentBeforeALossStillShowsTheView(t *testing.T) {
 //     reading nothing.
 //   - Another view opened is the one read again.
 //   - A view the store no longer has, here after a replacement only the
-//     snapshot reveals, is reported, and the snapshot's results show under
-//     no view.
+//     snapshot reveals, is reported once the one read of it that snapshot
+//     sends, alone, is not found, and the snapshot's results show under no
+//     view.
 func TestAViewReadAgainIsBounded(t *testing.T) {
 	t.Parallel()
 	t.Run("RejectedUntilTheNextSnapshot", func(t *testing.T) {
@@ -762,7 +767,7 @@ func TestAViewReadAgainIsBounded(t *testing.T) {
 		reread := rereads(r.release())
 		for range 2 {
 			add(h, "summary")
-			if replies := r.answerAllAndCollect(r.deliver(h.poll(r.m))); len(rereads(replies)) != 0 || !r.m.choice.wanted || !r.m.choice.reading {
+			if replies := r.answerAllAndCollect(r.deliver(h.poll(r.m))); len(rereads(replies)) != 0 || !r.m.choice.wanted || r.m.choice.out == 0 {
 				t.Fatalf("a snapshot applied with a read in flight read the view again (%d, choice %+v)", len(rereads(replies)), r.m.choice)
 			}
 		}
@@ -839,11 +844,15 @@ func TestAViewReadAgainIsBounded(t *testing.T) {
 		// waited snapshot was sent, without the summaries view.
 		h.replace(1, false)
 		h.results, h.views = []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, []store.View{{Name: "notes", KindFilter: "note", Revision: 1}}
-		sent := r.release()
-		if len(rereads(sent)) != 0 || ids(r.m.results) != "[1]" || r.m.results[0].Kind != "note" || r.m.choice.name != "" || r.m.resultsFrom != nil || !strings.Contains(r.m.notice, "View summaries is no longer saved") || r.m.sequence != 1 || r.m.history != 1 {
-			t.Fatalf("the snapshot without the view: %d views read again, results %+v from %+v notice %q sequence %d history %d", len(rereads(sent)), r.m.results, r.m.resultsFrom, r.m.notice, r.m.sequence, r.m.history)
+		sent := rereads(r.release())
+		if len(sent) != 1 || r.m.choice.name != "summaries" || r.m.sequence != 1 || r.m.history != 1 {
+			t.Fatalf("the snapshot without the view: %d views read again, chosen %q sequence %d history %d", len(sent), r.m.choice.name, r.m.sequence, r.m.history)
 		}
-		if r.answerAll(sent); r.cursorPolls(4) != 0 || ids(r.m.results) != "[1]" {
+		more := r.deliver(h.answer(sent[0], "summaries"))
+		if len(more) != 0 || ids(r.m.results) != "[1]" || r.m.results[0].Kind != "note" || r.m.choice.name != "" || r.m.resultsFrom != nil || !strings.Contains(r.m.notice, "View summaries is no longer saved") {
+			t.Fatalf("the read alone, not found: %d sent, results %+v from %+v notice %q", len(more), r.m.results, r.m.resultsFrom, r.m.notice)
+		}
+		if r.cursorPolls(4) != 0 || ids(r.m.results) != "[1]" {
 			t.Fatalf("after the polls: results %s", ids(r.m.results))
 		}
 		r.heads("after the polls", "")
@@ -875,8 +884,7 @@ func chosen(m model, msg response) (model, response) {
 	if msg.command == "open-view" {
 		name = msg.value.View.Name
 	}
-	m = m.chooseResults(name)
-	m.choice.sent++
+	m, _ = m.chooseResults(name).readResults(protocol.Request{Command: msg.command, Name: name})
 	return m, answering(m, msg)
 }
 

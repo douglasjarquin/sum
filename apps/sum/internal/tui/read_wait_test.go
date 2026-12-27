@@ -335,9 +335,10 @@ func TestAListThatWaitedBehindARejectedRecoverySnapshotKeepsItsNotice(t *testing
 // the snapshot was sent, and so does every selection in it, even when the
 // snapshot starts a new store history. A field applySnapshot comes to
 // write that is none of these fails here, and so does a kept field the
-// test no longer sees written.
+// test no longer sees written. The choice of results records the newest
+// results a snapshot installs (results.go), so it goes with them.
 func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
-	advance := []string{"sequence", "known", "threadID", "threadRevision", "engineConfigured", "messages", "attempts", "decisions", "connections", "credentialStates", "results", "resultsTruncated", "memory", "skills", "projects", "views", "questions", "routines", "board"}
+	advance := []string{"sequence", "known", "threadID", "threadRevision", "engineConfigured", "messages", "attempts", "decisions", "connections", "credentialStates", "results", "resultsTruncated", "choice", "memory", "skills", "projects", "views", "questions", "routines", "board"}
 	derived := []string{"activeProject", "selectedTaskID", "taskGroup", "selectedDecisionID", "selectedQuestionID", "selectedResultID", "selectedRoutineID", "selectedViewName", "selectedViewActionIndex", "selectedViewRowKey", "selectedMemoryKey", "selectedSkillName", "selectedConnectionID"}
 	kept := []string{"decisionPage"}
 
@@ -380,7 +381,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		SkillSources:      []store.SkillSource{{Name: "later", Root: "/later"}},
 		Views:             []store.View{{Name: "notes", KindFilter: "note"}},
 	}
-	after := before.applySnapshot(snapshot, true, before.history, 0, 0).reconcileSelections()
+	after := before.applySnapshot(snapshot, true, before.history, 0).reconcileSelections()
 
 	field := func(m model, name string) string {
 		var b strings.Builder
@@ -409,7 +410,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		}
 	}
 
-	lists := []string{"results", "resultsTruncated", "memory", "skills", "projects", "views", "questions", "routines", "board"}
+	lists := []string{"results", "resultsTruncated", "choice", "memory", "skills", "projects", "views", "questions", "routines", "board"}
 	operator := append(slices.Clone(kept), "taskGroup", "notice")
 	same := func(when string, got model, want model, names []string) {
 		t.Helper()
@@ -435,7 +436,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	}
 	apply := func(k pieces) model {
 		m, _ := written()
-		return m.applySnapshot(snapshot, true, m.history, 0, k).reconcileSelections().keepWritten(before, k, false, false)
+		return m.applySnapshot(snapshot, true, m.history, k).reconcileSelections().keepWritten(before, k, false, false)
 	}
 	// Every piece written while the snapshot waited to be sent: the
 	// operator's pieces are put back, and every list and board advances.

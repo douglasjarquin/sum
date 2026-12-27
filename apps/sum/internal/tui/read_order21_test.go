@@ -356,10 +356,13 @@ func TestASnapshotSentBeforeAViewWasChosenNeverEndsIt(t *testing.T) {
 }
 
 // The neighbor of finding P2 3 that must still end the choice: the view is
-// removed after the operator chose it, and the snapshot the next poll takes,
-// sent after the choice, lacks it. The newest results show and the notice
-// says the view is no longer saved; the same when the view's answer is held
-// until after that snapshot.
+// removed after the operator chose it, and the snapshot the next poll takes
+// lacks it. The client's own read of the view, sent alone, is not found,
+// which ends the choice: the newest results show and the notice says the
+// view is no longer saved. When the view's answer, read before the removal,
+// is held until after that snapshot, the snapshot leaves the choice, the
+// answer shows its rows, and the own read sent alone after it ends the
+// choice the same way.
 func TestASnapshotSentAfterAViewWasChosenAndRemovedEndsIt(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		t.Run(map[bool]string{false: "Answered", true: "AnswerHeld"}[held], func(t *testing.T) {
@@ -374,15 +377,21 @@ func TestASnapshotSentAfterAViewWasChosenAndRemovedEndsIt(t *testing.T) {
 			h.sequence, h.next = 4, 4
 			h.views = slices.DeleteFunc(openable(), func(view store.View) bool { return view.Name == "summaries" })
 			d.answerAll(d.deliver(h.poll(d.m)))
-			if d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || !strings.Contains(d.m.notice, "View summaries is no longer saved") {
-				t.Fatalf("the newer snapshot: chosen %q results %s notice %q; want the newest results and the notice", d.m.choice.name, ids(d.m.results), d.m.notice)
-			}
-			if held {
-				d.answerAll(d.deliver(answer))
-				if d.m.choice.name != "" || ids(d.m.results) != ids(h.results) {
-					t.Fatalf("the held answer: chosen %q results %s", d.m.choice.name, ids(d.m.results))
+			ended := func(when string) {
+				t.Helper()
+				if d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || !strings.Contains(d.m.notice, "View summaries is no longer saved") {
+					t.Fatalf("%s: chosen %q results %s notice %q; want the newest results and the notice", when, d.m.choice.name, ids(d.m.results), d.m.notice)
 				}
 			}
+			if !held {
+				ended("the newer snapshot and the read alone")
+				return
+			}
+			if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+				t.Fatalf("the newer snapshot with the open outstanding: chosen %q notice %q; want summaries kept", d.m.choice.name, d.m.notice)
+			}
+			d.answerAll(d.deliver(answer))
+			ended("the held answer and the read alone")
 		})
 	}
 }

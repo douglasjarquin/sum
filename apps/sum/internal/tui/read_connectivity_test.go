@@ -25,7 +25,7 @@ import (
 // read is wanted.
 func settled(t *testing.T, m model) {
 	t.Helper()
-	if m.busy || m.reads.inFlight || slices.Contains(m.reads.wanted[:], true) || m.choice.reading || m.choice.wanted {
+	if m.busy || m.reads.inFlight || slices.Contains(m.reads.wanted[:], true) || m.choice.out > 0 || m.choice.wanted {
 		t.Fatalf("requests are outstanding: busy %t (reads %+v, view %+v)", m.busy, m.reads, m.choice)
 	}
 }
@@ -372,7 +372,7 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 									if opened {
 										reread++
 									}
-									if !slices.Equal(resultIDs(m.results), resultIDs(before.results)) || m.choice.name != "summaries" || !m.choice.wanted && !m.choice.reading {
+									if !slices.Equal(resultIDs(m.results), resultIDs(before.results)) || m.choice.name != "summaries" || !m.choice.wanted && m.choice.out == 0 {
 										t.Fatalf("seed %d, %s: a snapshot at %d that waited replaced the view the results show, or left it unread: %v, was %v (view %+v)", seed, step, snapshot.Sequence, resultIDs(m.results), resultIDs(before.results), m.choice)
 									}
 								case opened && !slices.Equal(resultIDs(m.results), resultIDs(before.results)):

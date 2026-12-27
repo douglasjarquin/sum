@@ -108,13 +108,10 @@ func (h *readHost) serveCounting(t *testing.T, m model) (model, int) {
 		default:
 			return m, snapshots
 		}
-		reading, viewAnswer := m.choice.reading, len(views) > 0 || !m.reads.inFlight
 		next, cmd := m.Update(msg)
 		m = next.(model)
-		if m.choice.reading && (!reading || viewAnswer) {
-			for _, req := range rereads(sentBy(cmd)) {
-				views = append(views, viewRead{req, m.choice.name})
-			}
+		for _, req := range rereads(sentBy(cmd)) {
+			views = append(views, viewRead{req, m.choice.name})
 		}
 	}
 	t.Fatalf("the client kept sending reads (reads %+v, view %+v)", m.reads, m.choice)

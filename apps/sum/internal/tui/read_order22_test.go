@@ -102,7 +102,8 @@ func TestABackwardsSnapshotLeavesAListAnsweredAfterItWasSent(t *testing.T) {
 //     is delivered.
 //   - Without it, the summaries view is saved at first, removed at 4, and
 //     saved again in a store replaced at 4 before the host reads the open.
-//   - openFirst delivers the open before the snapshot at 4.
+//   - openFirst delivers the open before the snapshot at 4, which applies
+//     with nothing outstanding and, as every snapshot, leaves the choice.
 //   - removed leaves the view removed, so the open fails.
 //   - rejected rejects the open after the snapshot at 5, which lists the
 //     view, settled the decision: the rows are marked, and the choice stays.
@@ -110,8 +111,9 @@ func TestABackwardsSnapshotLeavesAListAnsweredAfterItWasSent(t *testing.T) {
 //     and settled the decision: the rows are marked, and the choice stays.
 //
 // The client's own read of the view that a snapshot applying while the view
-// is chosen sends is held until both answers are delivered, so the
-// operator's open is the answer that decides.
+// is chosen wants, sent once no read of the view is outstanding, is held
+// until both answers are delivered, then read from the host's store: alone,
+// it would end the choice only if the view were gone.
 type outstandingView struct {
 	savedLater, openFirst, removed, rejected, ownRejected bool
 }
@@ -174,12 +176,6 @@ func (s outstandingView) run(t *testing.T) {
 		if d.m.choice.name != "" || ids(d.m.results) != "[1 2]" || !strings.Contains(d.m.notice, "View summaries is no longer saved") {
 			t.Fatalf("the failed open: chosen %q results %s notice %q; want the newest results and the notice", d.m.choice.name, ids(d.m.results), d.m.notice)
 		}
-	case s.openFirst:
-		// With nothing outstanding when the snapshot sent after the choice
-		// applies, it ends the choice, as before.
-		if d.m.choice.name != "" || ids(d.m.results) != "[1 2]" || !strings.Contains(d.m.notice, "View summaries is no longer saved") {
-			t.Fatalf("the snapshot after the open: chosen %q results %s notice %q; want the newest results and the notice", d.m.choice.name, ids(d.m.results), d.m.notice)
-		}
 	default:
 		if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "no longer saved") {
 			t.Fatalf("both answers: chosen %q results %s notice %q; want summaries [1], no notice", d.m.choice.name, ids(d.m.results), d.m.notice)
@@ -194,8 +190,7 @@ func (s outstandingView) run(t *testing.T) {
 
 // Review 22 finding P2 2, both reviewer schedules, both delivery orders, and
 // the removal that the failed open then confirms: a snapshot that lacks the
-// chosen view does not end the choice while a read of the view is
-// outstanding; that read's answer decides.
+// chosen view never ends the choice; a read of the view alone decides.
 func TestAViewReadOutstandingDecidesASnapshotLackingIt(t *testing.T) {
 	t.Parallel()
 	for _, s := range []outstandingView{{savedLater: true}, {}, {savedLater: true, openFirst: true}, {openFirst: true}, {removed: true}, {savedLater: true, rejected: true}, {ownRejected: true}} {
@@ -254,10 +249,10 @@ func TestTheClientsOwnViewReadDecidesASnapshotLackingIt(t *testing.T) {
 	}
 }
 
-// Opening Results while a snapshot that lacked the chosen view waits on
-// the view's reads is the operator's new choice: the newest results show,
-// and the reads' failures, of a view no longer chosen, change no results
-// and say nothing of the view.
+// Opening Results while a read of the chosen view is outstanding, after a
+// snapshot that lacked the view, is the operator's new choice: the newest
+// results show, and the read's failure, of a view no longer chosen,
+// changes no results, says nothing of the view and wants no more read.
 func TestOpeningResultsEndsAnOutstandingDecision(t *testing.T) {
 	t.Parallel()
 	h := viewHost(3)
@@ -266,13 +261,13 @@ func TestOpeningResultsEndsAnOutstandingDecision(t *testing.T) {
 	open := sentRequest(t, d.run(typed, cmd), "open-view")
 	h.sequence, h.next = 4, 4
 	h.views = slices.DeleteFunc(openable(), func(view store.View) bool { return view.Name == "summaries" })
-	own := sentRequest(t, d.deliver(h.answer(sentRequest(t, d.deliver(h.poll(d.m)), "snapshot"), "")), "open-view")
-	if d.m.choice.name != "summaries" {
-		t.Fatalf("setup: chosen %q", d.m.choice.name)
+	if sent := d.deliver(h.answer(sentRequest(t, d.deliver(h.poll(d.m)), "snapshot"), "")); len(rereads(sent)) != 0 || d.m.choice.name != "summaries" {
+		t.Fatalf("setup: chosen %q, %d reads of the view sent while the operator's is out", d.m.choice.name, len(rereads(sent)))
 	}
 	d.answerAll(d.run(d.m.gotoSurface("Results")))
-	d.answerAll(d.deliver(h.answer(open, "summaries")))
-	d.answerAll(d.deliver(h.answer(own, "summaries")))
+	if sent := d.deliver(h.answer(open, "summaries")); len(rereads(sent)) != 0 {
+		t.Fatalf("the failed read of the view no longer chosen sent %d more reads of it", len(rereads(sent)))
+	}
 	if d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || d.m.choice.stale || strings.Contains(d.m.notice, "no longer saved") {
 		t.Fatalf("the failed read of the view no longer chosen: chosen %q results %s marked %t notice %q; want the newest results, unmarked, no view notice", d.m.choice.name, ids(d.m.results), d.m.choice.stale, d.m.notice)
 	}

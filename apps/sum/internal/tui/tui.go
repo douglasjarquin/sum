@@ -376,11 +376,11 @@ func rejectionOf(err error) *protocol.Rejection {
 	return nil
 }
 
-// applySnapshot installs snapshot, sent in store history history after
-// resultsRead reads of results, apart from the decision page and each list,
-// board or item k keeps (see kept). The caller reconciles the selections
-// once, against the projection this leaves.
-func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, history uint64, resultsRead uint64, k pieces) model {
+// applySnapshot installs snapshot, sent in store history history, apart
+// from the decision page and each list, board or item k keeps (see kept).
+// The caller reconciles the selections once, against the projection this
+// leaves.
+func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, history uint64, k pieces) model {
 	if !k.has(pieceDecisionPage) && (len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision) {
 		m.decisionPage = 0
 	}
@@ -404,18 +404,18 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 		board := *snapshot.Board
 		m.board = &board
 	}
-	// Only a snapshot sent after the operator chose a view says whether it
-	// is still saved: one sent before may have been read before the view
-	// was saved (savedViews). A view still chosen leaves the results and is
-	// read once more (readView), and its rows are no longer the latest
-	// results; otherwise the snapshot's results show.
-	if m.choice.name != "" && snapshot.Views != nil && !k.has(pieceViews) && resultsRead > m.choice.at {
-		m = m.savedViews(snapshot)
-	}
-	if m.choice.name != "" {
+	// A chosen view leaves the results, whatever saved views the snapshot
+	// installs, and is read once more (readView): its results are kept as
+	// the newest, no longer the rows shown. Otherwise they show (see
+	// results.go).
+	switch {
+	case m.choice.name != "":
 		m.choice.wanted = true
 		m.choice.latest = m.choice.latest && snapshot.Results == nil
-	} else if snapshot.Results != nil && !k.has(pieceResults) {
+		if snapshot.Results != nil && !k.has(pieceResults) {
+			m.choice.newest, m.choice.newestTruncated = snapshot.Results, snapshot.ResultsTruncated
+		}
+	case snapshot.Results != nil && !k.has(pieceResults):
 		m = m.showResults(snapshot.Results, snapshot.ResultsTruncated, nil)
 	}
 	if snapshot.Projects != nil && !k.has(pieceProjects) {
@@ -510,7 +510,11 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 			m.busy = false
 			m.busyCommand = ""
 		}
-		return m.applyResponse(msg)
+		m, cmd := m.applyResponse(msg)
+		// The client's own read of a view waits for every read of a view
+		// to be answered (results.go rule 3).
+		m, view := m.readView()
+		return m, tea.Batch(cmd, view)
 	}
 	sent, connectionID, token, sentAt, discard := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, m.reads.discard
 	asked, sentCount := m.reads.inFlightAsked, m.reads.inFlightSent
@@ -545,12 +549,6 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	default:
 		m, cmd = m.applyResponse(msg)
 		m = m.keepWritten(before, msg.keep, lost, rejected)
-	}
-	// A snapshot that ends the choice of a saved view shows that notice
-	// over any other, even one kept from while it waited (results.go rule
-	// 2).
-	if name := before.choice.name; name != "" && m.choice.name == "" {
-		m.notice = viewGone(name)
 	}
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
@@ -610,6 +608,10 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	m = m.answered(msg)
 	if resultsRequest(msg.command) {
 		m = m.resultsAnswer(msg)
+		if msg.err != nil {
+			// Every failure returns before reconcileSelections.
+			m = m.reconcileResult()
+		}
 	}
 	if msg.err != nil {
 		rejection := rejectionOf(msg.err)
@@ -766,7 +768,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		m.routineRun = &detail
 	}
 	if msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence {
-		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured, msg.history, msg.resultsRead, msg.keep)
+		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured, msg.history, msg.keep)
 		if m.detachedMutation != "" && msg.command == "snapshot" {
 			m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
 			m.detachedMutation = ""
