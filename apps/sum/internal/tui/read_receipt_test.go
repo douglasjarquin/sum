@@ -96,7 +96,7 @@ type keptSchedule struct {
 	kind string
 	view bool
 	// cursor places the cursor shown when the snapshot arrives against
-	// the sequence the old answer is known to include: Above (the
+	// the sequence the old answer was sent knowing: Above (the
 	// reviewer's seven steps), Equal, or Below.
 	cursor string
 	// ending is how the snapshot ends: Stale delivers the old answer last
@@ -244,32 +244,25 @@ func (s keptSchedule) run(t *testing.T) {
 	// instead); except after a rejected snapshot with nothing newer to
 	// report, where main keeps the old answer it applied last too.
 	final, snapshots := s.hosted(h, s.view && (s.ending == "Fresh" || s.ending == "Newer")), 1
-	// A fresh answer sent after the snapshot, knowing exactly its sequence,
-	// may have been read before or after it, so the snapshot sets the
-	// cursor one below its sequence, and the next poll reports that update
-	// and takes a snapshot, unless the results are a view's, which the
-	// snapshot does not install.
-	unsure := !s.view && (s.ending == "Fresh" || s.ending == "Newer")
+	// The old answer, and any fresh one, was delivered while the snapshot
+	// was in flight, so the host may have read either first: the snapshot
+	// shows its own list at its own sequence, as main's, applied last,
+	// does, and owes one more, which the next poll takes, unless the
+	// answers wrote nothing a snapshot carries: a read of the view, a
+	// Results list answering an earlier choice, and the old Results list,
+	// sent before the fresh one that applied, change no results.
+	owes := !s.view && (s.kind != "Results" || s.ending != "Stale")
 	switch {
-	case s.ending == "Stale" || s.ending == "Fresh":
-		want, cursor := s.hosted(h, s.view), h.sequence
-		if unsure {
-			cursor = h.sequence - 1
+	case s.ending == "Stale" || s.ending == "Fresh" || s.ending == "Newer":
+		snapshot := answer.value.Snapshot
+		want := s.shown(shownBy(snapshot))
+		if s.view {
+			want = s.hosted(h, true)
 		}
-		if d.m.sequence != cursor || s.shown(d.m) != want {
-			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, cursor)
+		if d.m.sequence != snapshot.Sequence || s.shown(d.m) != want || d.m.reads.owed != owes {
+			t.Fatalf("after the snapshot that waited: sequence %d showing %s owed %t; want %s at %d owed %t", d.m.sequence, s.shown(d.m), d.m.reads.owed, want, snapshot.Sequence, owes)
 		}
-		final, snapshots = want, map[bool]int{true: 1}[unsure]
-	case s.ending == "Newer":
-		// The fresh answer, read after the snapshot, stays; the next poll
-		// reports the change it shows, as on main.
-		cursor := h.sequence - 1
-		if unsure {
-			cursor = h.sequence - 2
-		}
-		if want := s.hosted(h, s.view); d.m.sequence != cursor || s.shown(d.m) != want {
-			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, cursor)
-		}
+		final, snapshots = s.hosted(h, s.view), map[bool]int{true: 1}[owes || s.ending == "Newer"]
 	case d.m.sequence != before || s.shown(d.m) != stale:
 		t.Fatalf("after the failed snapshot: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), stale, before)
 	case s.ending == "Rejected" && before == h.sequence:
@@ -286,18 +279,17 @@ func (s keptSchedule) run(t *testing.T) {
 // answer read before a store change and delivered after a waited snapshot
 // is sent leaves what is shown known to include only the sequence it was
 // read at. The snapshot replaces it with its own list at once, whether the
-// cursor was above, equal to or below that sequence, and no poll takes
-// another snapshot. Neighbors: a fresh answer read again after the old one
-// is kept, and one read after the host read the snapshot shows what is
-// newer at once; sent after the snapshot knowing exactly its sequence,
-// either sets the cursor one below that sequence, whatever the cursor
-// was, so a poll takes one more snapshot, which for the one read after
-// the host read the snapshot it takes anyway (review 19 finding P2 1); a rejected snapshot leaves the old
-// answer, as main does, until a poll reports something newer; a lost one
-// leaves it until the recovery snapshot; and a saved view opened while the
-// snapshot waits stays: the old Results list answers an earlier choice of
-// results and changes nothing, and the snapshot leaves the view, which is
-// read again.
+// cursor was above, equal to or below that sequence. Neighbors: a fresh
+// answer read again after the old one, and one read after the host read
+// the snapshot, are replaced too, since neither is known to be newer. Each
+// was delivered while the snapshot was in flight, so the host may have
+// read either first: the snapshot owes one more, which the next poll takes
+// and which shows the host's list (review 20 finding P2 1). A rejected
+// snapshot leaves the old answer, as main does, until a poll reports
+// something newer; a lost one leaves it until the recovery snapshot; and a
+// saved view opened while the snapshot waits stays: the old Results list
+// answers an earlier choice of results and changes nothing, and the
+// snapshot leaves the view, which is read again, and owes nothing.
 func TestAWaitedSnapshotKeepsOnlyWhatIsKnownToBeAsNew(t *testing.T) {
 	var schedules []keptSchedule
 	for _, kind := range []string{"Results", "Tasks", "Routines"} {

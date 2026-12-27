@@ -27,11 +27,13 @@ import (
 //     was chosen, whichever choice either was sent under, since a choice
 //     keeps both bounds; any other answer changes no results. A snapshot
 //     that applies installs its results, with their truncation, only while
-//     the newest results are chosen, even over rows a waited snapshot would
-//     otherwise keep when the rows are not the newest results the client last
-//     received (latest). A snapshot that lists the saved views without the
-//     chosen one ends the choice: its results show, and the notice says the
-//     view is no longer saved.
+//     the newest results are chosen. A snapshot that lists the saved views
+//     without the chosen one ends the choice, unless it was sent before a
+//     read of a view answered while that view was chosen, which the host may
+//     have read after the view was saved (applySnapshot): its results show,
+//     and the notice says the view is no longer saved. A read of a view
+//     writes nothing a snapshot carries, so a snapshot in flight owes no
+//     more for it (owesSnapshot).
 //  3. While a view is chosen, every snapshot that applies leaves the results,
 //     and the client reads the view once more on its own (readView): one read
 //     per applied snapshot, at most one in flight, and snapshots that apply
@@ -55,8 +57,8 @@ import (
 //     until it is sent, so the next answered poll sends it even after an
 //     answer reached the host meanwhile, unless a snapshot is already sent:
 //     one only wanted, which a loss can drop, does not count. It shows the
-//     newest results, with their truncation. The marker clears when rows of the chosen source show
-//     (showResults) or the operator chooses again.
+//     newest results, with their truncation. The marker clears when rows of
+//     the chosen source show (showResults) or the operator chooses again.
 type resultsChoice struct {
 	// name is the saved view chosen, or empty for the newest results.
 	name string
@@ -145,7 +147,6 @@ func (m model) resultsAnswer(msg response) model {
 			c.stale = true
 		} else if msg.value.View != nil {
 			m = m.showResults(msg.value.Results, false, msg.value.View)
-			m.written.record(msg.read(pieceResults))
 		}
 		return m
 	}
@@ -154,7 +155,7 @@ func (m model) resultsAnswer(msg response) model {
 	case msg.err == nil:
 		c.listed = msg.resultsRead
 		m = m.showResults(msg.value.Results, false, nil)
-		m.written.record(msg.read(pieceResults))
+		m.written.wrote(pieceResults)
 	case !c.latest:
 		c.stale = true
 		// Only a snapshot sent, whose answer applies even if a loss

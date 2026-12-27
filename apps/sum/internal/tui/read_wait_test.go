@@ -328,15 +328,16 @@ func TestAListThatWaitedBehindARejectedRecoverySnapshotKeepsItsNotice(t *testing
 }
 
 // Rule 9's classification of what a snapshot writes: each field either
-// advances with every snapshot, is a selection reconcileSelections derives
-// from the rest, or is a piece something else writes too, which keepWritten
-// puts back when that write came while the snapshot waited. A field
-// applySnapshot comes to write that is none of these fails here, and so
-// does a kept field the test no longer sees written.
+// advances with every snapshot, every list and board it carries included,
+// is a selection reconcileSelections derives from the rest, or is the
+// operator's decision page, which keepWritten leaves when it was turned
+// while the snapshot waited. A field applySnapshot comes to write that is
+// none of these fails here, and so does a kept field the test no longer
+// sees written.
 func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
-	advance := []string{"sequence", "known", "threadID", "threadRevision", "engineConfigured", "messages", "attempts", "decisions", "connections", "credentialStates"}
+	advance := []string{"sequence", "known", "threadID", "threadRevision", "engineConfigured", "messages", "attempts", "decisions", "connections", "credentialStates", "results", "resultsTruncated", "memory", "skills", "projects", "views", "questions", "routines", "board"}
 	derived := []string{"activeProject", "selectedTaskID", "taskGroup", "selectedDecisionID", "selectedQuestionID", "selectedResultID", "selectedRoutineID", "selectedViewName", "selectedViewActionIndex", "selectedViewRowKey", "selectedMemoryKey", "selectedSkillName", "selectedConnectionID"}
-	kept := []string{"results", "resultsTruncated", "memory", "skills", "projects", "views", "questions", "routines", "board", "decisionPage"}
+	kept := []string{"decisionPage"}
 
 	before := readsClient()
 	before.width = 100
@@ -377,7 +378,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		SkillSources:      []store.SkillSource{{Name: "later", Root: "/later"}},
 		Views:             []store.View{{Name: "notes", KindFilter: "note"}},
 	}
-	after := before.applySnapshot(snapshot, true, before.history, keep{}).reconcileSelections()
+	after := before.applySnapshot(snapshot, true, before.history, 0, 0).reconcileSelections()
 
 	field := func(m model, name string) string {
 		var b strings.Builder
@@ -392,7 +393,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		}
 	}
 	for _, name := range changed {
-		// written is the record of writes keepWritten reads.
+		// written is the record of writes kept reads.
 		if name == "written" {
 			continue
 		}
@@ -409,22 +410,21 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	// answerPieces, which decides what a waited snapshot keeps, names every
 	// piece the snapshot writes.
 	answer := response{command: "snapshot", value: protocol.Response{Snapshot: &snapshot}}
-	for _, name := range kept {
-		if !answerPieces(answer, before.sequence).has(keptPiece[name]) {
+	for name, p := range keptPiece {
+		if !answerPieces(answer, before.sequence).has(p) {
 			t.Errorf("answerPieces leaves out %s, which a snapshot writes", name)
 		}
 	}
 
-	// Each piece was written whole, while the snapshot waited, from an
-	// answer known to include a later sequence than the snapshot's, so the
-	// update position advances; the cursor tests check the other cases.
+	// Each piece was written while the snapshot waited: the operator's
+	// pieces are put back, and every list and board advances.
 	waited := before
 	asked := waited.written.count
 	for p := range pieceKinds {
-		waited.written.record(response{history: waited.history, known: snapshot.Sequence + 1}.read(p))
+		waited.written.wrote(p)
 	}
 	k := waited.kept(answer, asked, waited.written.count)
-	restored := waited.applySnapshot(snapshot, true, waited.history, k).reconcileSelections().keepWritten(before, k, false, false)
+	restored := waited.applySnapshot(snapshot, true, waited.history, 0, k).reconcileSelections().keepWritten(before, k, false, false)
 	for _, name := range append(kept, "taskGroup", "notice") {
 		if field(restored, name) != field(before, name) {
 			t.Errorf("keepWritten did not put back %s: %s, was %s", name, field(restored, name), field(before, name))
@@ -437,20 +437,22 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	}
 }
 
-// Rule 9 sees a kept piece as written while a read waited only if the
-// write is recorded: every answer that changes a kept field records its
-// piece, as an item write when it upserts one routine or provider question
-// and as a whole write otherwise. Each command here is answered with every
-// list a snapshot also carries, so a command that comes to replace another
-// of them unrecorded fails too.
+// Rules 2 and 9 see a piece as written only if the write is recorded:
+// every answer that changes a field a snapshot carries records its piece,
+// which a snapshot in flight then owes one more for (owesSnapshot). Each
+// command here is answered with every list a snapshot also carries, so a
+// command that comes to replace another of them unrecorded fails too. The
+// one exception is a read of a saved view, which changes the results and
+// records nothing: a snapshot never replaces a view's rows (results.go
+// rule 2), so recording it would only cost a snapshot.
 // keptPiece is the piece of each field a piece is.
 var keptPiece = map[string]piece{"results": pieceResults, "resultsTruncated": pieceResults, "memory": pieceMemory, "skills": pieceSkills, "projects": pieceProjects, "views": pieceViews, "questions": pieceQuestions, "routines": pieceRoutines, "board": pieceBoard, "decisionPage": pieceDecisionPage, "taskGroup": pieceTaskGroup, "notice": pieceNotice}
 
 func TestEveryAnswerThatChangesAKeptFieldRecordsIt(t *testing.T) {
 	piece := keptPiece
-	items := map[string]bool{"settle-provider-question": true, "routine-inspect": true}
-	writes := map[string]string{"list-projects": "projects", "list-skills": "skills", "list-skill-sources": "skills", "edit-skill": "skills", "list-memory-sources": "memory", "list-results": "results", "list-views": "views", "list-provider-questions": "questions", "settle-provider-question": "questions", "open-view": "results", "routine-list": "routines", "routine-inspect": "routines", "board": "board"}
-	commands := []string{"inspect-task", "inspect-view", "evaluate-view", "query-view", "inspect-result", "list-connections", "inspect-connection", "list-connection-grants", "pause-connection"}
+	writes := map[string]string{"list-projects": "projects", "list-skills": "skills", "list-skill-sources": "skills", "edit-skill": "skills", "list-memory-sources": "memory", "list-results": "results", "list-views": "views", "list-provider-questions": "questions", "settle-provider-question": "questions", "routine-list": "routines", "routine-inspect": "routines", "board": "board"}
+	unrecorded := map[string]string{"open-view": "results"}
+	commands := []string{"open-view", "inspect-task", "inspect-view", "evaluate-view", "query-view", "inspect-result", "list-connections", "inspect-connection", "list-connection-grants", "pause-connection"}
 	for command := range writes {
 		commands = append(commands, command)
 	}
@@ -488,20 +490,16 @@ func TestEveryAnswerThatChangesAKeptFieldRecordsIt(t *testing.T) {
 			}
 			after, _ := before.applyResponse(msg)
 			var recorded pieces
-			class := ""
 			for _, write := range after.written.between(before.written.count, after.written.count) {
 				recorded |= 1 << write.piece
-				if name, ok := writes[command]; ok && class == "" && write.piece == piece[name] {
-					class = map[bool]string{true: "whole", false: "item"}[write.whole()]
-				}
-			}
-			if _, ok := writes[command]; ok && class != map[bool]string{true: "item", false: "whole"}[items[command]] {
-				t.Errorf("%s recorded its write as %q", command, class)
 			}
 			for name, p := range piece {
-				if field(before, name) != field(after, name) && !recorded.has(p) {
+				if field(before, name) != field(after, name) && !recorded.has(p) && unrecorded[command] != name && piece[unrecorded[command]] != p {
 					t.Errorf("%s changed %s without recording it", command, name)
 				}
+			}
+			if name, ok := unrecorded[command]; ok && (field(before, name) == field(after, name) || recorded.has(piece[name])) {
+				t.Errorf("%s changed %s %t and recorded it %t; want changed and unrecorded", command, name, field(before, name) != field(after, name), recorded.has(piece[name]))
 			}
 			if name, ok := writes[command]; ok && field(before, name) == field(after, name) {
 				t.Errorf("setup: %s did not change %s", command, name)

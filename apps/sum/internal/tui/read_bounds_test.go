@@ -27,11 +27,11 @@ func question(id, state string) store.ProviderQuestion {
 
 // Review 11 finding P2 1, the reviewer's two-routine schedule and its
 // neighbors, as on main: an answer that upserts one routine or provider
-// question while a snapshot waits is applied on top of the snapshot's list,
-// so the rest of that list is the snapshot's; an inspection of a result or a
-// task writes no list at all. A list kept must be known to include the
-// snapshot's sequence, so a list read before the poll that reported the
-// change is replaced by the snapshot's, which shows the change at once.
+// question while a snapshot waits is in the snapshot's list, which the host
+// read after it, and the rest of that list is the snapshot's; an inspection
+// of a result or a task writes no list at all. Every list is replaced by
+// the snapshot's, so a list read before the poll that reported the change
+// shows the change at once.
 func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 	routines := func(m model) string {
 		var out []string
@@ -104,8 +104,8 @@ func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 		},
 		{
 			// The inspection was read before the change, and the snapshot
-			// after it, so the snapshot's routine is the newer: it is not
-			// applied again, and the change shows at once.
+			// after it, so the snapshot's routine is the newer, and the
+			// change shows at once.
 			name: "RoutineInspectedBeforeThePoll",
 			host: func(h *readHost) { h.routines = []store.RoutineView{routineView("rt_a", "active")} },
 			commit: func(h *readHost) {
@@ -119,8 +119,7 @@ func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 		},
 		{
 			// A whole list read before the change and an item read after
-			// it: the list is known to include only the sequence it was
-			// read at, so the snapshot's replaces it, and the snapshot,
+			// it: the snapshot's list replaces both, and the snapshot,
 			// read after the item, already includes the item.
 			name: "ListBeforeThePollThenItem",
 			commit: func(h *readHost) {

@@ -52,9 +52,9 @@ type response struct {
 	// Connections surface sends (surfaceRead), and a connection-state read
 	// the operator typed (rule 8).
 	operator bool
-	// keep is what applying this answer to a read that waited for the slot
-	// leaves as it is (see kept).
-	keep keep
+	// keep is the pieces applying this answer to a read that waited for
+	// the slot leaves as they are (see kept).
+	keep pieces
 	// resultsRead numbers a read of results among those sent, name is the
 	// saved view an open-view reads, and own marks the client's own read
 	// of the chosen view (see results.go).
@@ -376,22 +376,12 @@ func rejectionOf(err error) *protocol.Rejection {
 	return nil
 }
 
-// applySnapshot installs snapshot, sent in store history history, apart
-// from the pieces k keeps, and applies k's items again on top of its lists
-// (see kept); each piece it installs is a whole write, which supersedes the
-// item writes before it (see landed). The caller reconciles the selections
-// once, against the projection this leaves.
-func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, history uint64, k keep) model {
-	install := func(p piece) bool {
-		if k.pieces.has(p) {
-			return false
-		}
-		if p >= pieceResults {
-			m.written.record(pieceWrite{piece: p, history: history, known: snapshot.Sequence, slot: true})
-		}
-		return true
-	}
-	if install(pieceDecisionPage) && (len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision) {
+// applySnapshot installs snapshot, sent in store history history after
+// resultsRead reads of results, apart from the decision page if k keeps it
+// (see kept). The caller reconciles the selections once, against the
+// projection this leaves.
+func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, history uint64, resultsRead uint64, k pieces) model {
+	if !k.has(pieceDecisionPage) && (len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision) {
 		m.decisionPage = 0
 	}
 	m.threadID = snapshot.ThreadID
@@ -400,69 +390,43 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 	m.messages = snapshot.Messages
 	m.attempts = snapshot.Attempts
 	m.decisions = snapshot.Decisions
-	if install(pieceMemory) {
-		m.memory = snapshot.Memory
-	}
+	m.memory = snapshot.Memory
 	m = m.applyConnections(snapshot.Connections)
-	if install(pieceQuestions) {
-		m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
-	}
-	if install(pieceRoutines) {
-		m.routines = append([]store.RoutineView{}, snapshot.Routines...)
-	}
-	if snapshot.Board != nil && install(pieceBoard) {
+	m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
+	m.routines = append([]store.RoutineView{}, snapshot.Routines...)
+	if snapshot.Board != nil {
 		board := *snapshot.Board
 		m.board = &board
 	}
 	// A chosen view the store no longer has ends the choice
-	// (handleResponse reports it). A view still chosen leaves the results
+	// (handleResponse reports it), unless the snapshot was sent before a
+	// read of a view answered while it was chosen, which the host may have
+	// read after the view was saved. A view still chosen leaves the results
 	// and is read once more (readView), and its rows are no longer the
-	// latest results; otherwise the snapshot's results show, even when it
-	// would keep the results, over rows that are not the latest.
-	if name := m.choice.name; name != "" && snapshot.Views != nil && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == name }) {
+	// latest results; otherwise the snapshot's results show.
+	if name := m.choice.name; name != "" && snapshot.Views != nil && resultsRead >= m.choice.answered && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == name }) {
 		m = m.chooseResults("")
 	}
 	if m.choice.name != "" {
 		m.choice.wanted = true
 		m.choice.latest = m.choice.latest && snapshot.Results == nil
-		k.pieces &^= 1 << pieceResults
 	} else if snapshot.Results != nil {
-		if !m.choice.latest {
-			k.pieces &^= 1 << pieceResults
-		}
-		if install(pieceResults) {
-			m = m.showResults(snapshot.Results, snapshot.ResultsTruncated, nil)
-		}
+		m = m.showResults(snapshot.Results, snapshot.ResultsTruncated, nil)
 	}
-	if snapshot.Projects != nil && install(pieceProjects) {
+	if snapshot.Projects != nil {
 		m.projects = append([]store.Project{}, snapshot.Projects...)
 	}
-	if snapshot.SkillSources != nil && install(pieceSkills) {
+	if snapshot.SkillSources != nil {
 		m.skills = append([]store.SkillSource{}, snapshot.SkillSources...)
 	}
-	if snapshot.Views != nil && install(pieceViews) {
+	if snapshot.Views != nil {
 		m.views = append([]store.View{}, snapshot.Views...)
-	}
-	for _, item := range k.items {
-		if item.routine != nil {
-			m.routines = upsertRoutineView(m.routines, *item.routine)
-		}
-		if item.question != nil {
-			m.questions = upsertProviderQuestion(m.questions, *item.question)
-		}
 	}
 	// A snapshot sent before the latest resynchronization numbers its
 	// sequence in a store history since left, so it applies its projection
-	// but says nothing about the update position. One that leaves shown a
-	// list the host may have read before it, from another store at its
-	// sequence, sets the position one below its sequence, so the next poll
-	// reports that update and takes a snapshot the host reads after both
-	// (see kept).
+	// but says nothing about the update position.
 	if history == m.history {
 		m.sequence = snapshot.Sequence
-		if k.pieces&k.unsure != 0 {
-			m.sequence = max(snapshot.Sequence-1, 0)
-		}
 		m.known = max(m.known, snapshot.Sequence)
 	}
 	return m
@@ -527,8 +491,10 @@ func (m model) dropCustody(id string) model {
 // state (see applyBackground), any other as every answer is, and an
 // invalidated one as every answer is apart from connection state (see
 // applyDiscarded); an answer to a read that waited for the slot then keeps
-// what was written while it waited (see keepWritten). Reads never set the
-// busy state, so their answers never clear it.
+// what was written while it waited (see keepWritten), and a snapshot that
+// applies owes one more if a list, board or item was answered while it was
+// in flight (see owesSnapshot). Reads never set the busy state, so their
+// answers never clear it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	if msg.own {
 		return m.viewAnswer(msg)
@@ -556,6 +522,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		msg.history = m.history
 	}
 	replaced := m.replaces(kind, msg)
+	owes := kind == readSnapshot && replaced && m.written.owesSnapshot(sentCount)
 	var cmd tea.Cmd
 	before := m
 	rejected := rejectionOf(msg.err) != nil
@@ -580,6 +547,9 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	}
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
+	}
+	if owes && !m.reads.owed {
+		m.reads.owed, m.reads.owedAt = true, m.written.count
 	}
 	m, next := m.sendRead()
 	m, view := m.readView()
@@ -687,19 +657,19 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-projects" {
 		m.projects = msg.value.Projects
-		m.written.record(msg.read(pieceProjects))
+		m.written.wrote(pieceProjects)
 	}
 	if msg.command == "list-skills" {
 		m.skills = msg.value.SkillSources
-		m.written.record(msg.read(pieceSkills))
+		m.written.wrote(pieceSkills)
 	}
 	if msg.command == "list-skill-sources" || msg.command == "edit-skill" {
 		m.skills = msg.value.SkillSources
-		m.written.record(msg.read(pieceSkills))
+		m.written.wrote(pieceSkills)
 	}
 	if msg.command == "list-memory-sources" {
 		m.memory = msg.value.Memories
-		m.written.record(msg.read(pieceMemory))
+		m.written.wrote(pieceMemory)
 	}
 	if msg.command == "inspect-memory" || msg.command == "edit-memory" {
 		m.memoryItem = msg.value.Memory
@@ -710,7 +680,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-views" {
 		m.views = msg.value.Views
-		m.written.record(msg.read(pieceViews))
+		m.written.wrote(pieceViews)
 	}
 	if msg.command == "inspect-view" {
 		m.view = msg.value.View
@@ -738,7 +708,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-provider-questions" {
 		m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
-		m.written.record(msg.read(pieceQuestions))
+		m.written.wrote(pieceQuestions)
 	}
 	if msg.command == "reconcile-action" && msg.value.ActionIntent != nil {
 		m.notice = "Action " + safeText(msg.value.ActionIntent.ActionCallID) + " reconciled as " + safeText(msg.value.ActionIntent.State)
@@ -746,9 +716,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
 		question := *msg.value.ProviderQuestion
 		m.questions = upsertProviderQuestion(m.questions, question)
-		write := msg.read(pieceQuestions)
-		write.question = &question
-		m.written.record(write)
+		m.written.wrote(pieceQuestions)
 	}
 	if msg.value.Skill != nil {
 		m.skill = msg.value.Skill
@@ -762,7 +730,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.value.Board != nil {
 		m.board = msg.value.Board
-		m.written.record(msg.read(pieceBoard))
+		m.written.wrote(pieceBoard)
 	}
 	if msg.value.Task != nil {
 		m.task = msg.value.Task
@@ -775,15 +743,13 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "routine-list" {
 		m.routines = append([]store.RoutineView{}, msg.value.RoutineViews...)
-		m.written.record(msg.read(pieceRoutines))
+		m.written.wrote(pieceRoutines)
 	}
 	if msg.value.RoutineView != nil {
 		view := *msg.value.RoutineView
 		m.routine = &view
 		m.routines = upsertRoutineView(m.routines, view)
-		write := msg.read(pieceRoutines)
-		write.routine = &view
-		m.written.record(write)
+		m.written.wrote(pieceRoutines)
 	}
 	if msg.command == "routine-preview" {
 		m.routinePreview = append([]store.RoutineFirePreview{}, msg.value.RoutinePreview...)
@@ -793,7 +759,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		m.routineRun = &detail
 	}
 	if msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence {
-		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured, msg.history, msg.keep)
+		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured, msg.history, msg.resultsRead, msg.keep)
 		if m.detachedMutation != "" && msg.command == "snapshot" {
 			m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
 			m.detachedMutation = ""
@@ -882,13 +848,13 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	// time, so a poll that finds no update after a cursor below a sequence
 	// the client learned in the same store history was answered by a store
 	// whose latest is that cursor: one that replaced the store the client
-	// learned of, as if the poll had said so. A snapshot can leave the
-	// cursor below what the client knew, when a poll reported updates while
-	// it was in flight, or one below its own sequence, when it kept a list
-	// it is unsure of (see kept), but the store still has them, so the next
-	// poll reports them and this does not apply unless that store was
-	// replaced; the new history starts knowing
-	// nothing, so one replacement is taken once.
+	// learned of, as if the poll had said so. The cursor never goes back in
+	// a store history, so it is at least the one this poll asked from. A
+	// snapshot can leave it below what the client knew, when a poll
+	// reported updates while it was in flight, but the store still has
+	// them, so the next poll reports them and this does not apply unless
+	// that store was replaced; the new history starts knowing nothing, so
+	// one replacement is taken once.
 	replaced := msg.updates.Resnapshot || len(msg.updates.Items) == 0 && m.sequence < m.known
 	if wasDisconnected || replaced {
 		// A read in flight was answered by the host as it was before the

@@ -30,8 +30,8 @@ func cursorPolls(t *testing.T, h *readHost, m model, count int) (model, int) {
 // Review 10 finding P2 1, the reviewer's TestLostResult, as on main: a
 // snapshot that waited behind the list opening Connections, while the
 // store changed after a results, board or routine answer applied meanwhile,
-// replaces what that answer wrote, which is known to include only the
-// sequence it was read at, so it shows the change at once, moves the cursor
+// replaces what that answer wrote, as it replaces every list, so it shows
+// the change at once, moves the cursor
 // to it, and settles the unknown acknowledgement; no poll takes another
 // snapshot. The notice an answer set while the snapshot waited stays.
 func TestAWaitedSnapshotShowsAChangeAfterAnAnswerItWouldKeep(t *testing.T) {
@@ -127,9 +127,8 @@ func TestAWaitedSnapshotShowsAChangeAfterAnAnswerItWouldKeep(t *testing.T) {
 }
 
 // An answer to a request sent before a resynchronization numbered its
-// sequence in the store the host replaced, so it is known to include no
-// position of the new store, and a snapshot that waited after it replaces
-// what it wrote: the new store's results show at once, at the snapshot's
+// sequence in the store the host replaced, and a snapshot that waited
+// after it replaces what it wrote, as it replaces every list: the new store's results show at once, at the snapshot's
 // sequence, and no poll takes another snapshot. Review 15's regression
 // inserts a poll that rebuilds the client's sequence in the new store before
 // the old answer arrives, so the old answer's sequence and the snapshot's

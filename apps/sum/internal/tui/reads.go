@@ -37,8 +37,13 @@ import (
 //     still asks for an update it reports. A recovery snapshot asked for is
 //     owed until a snapshot is sent, not until one is applied: if a loss
 //     drops it unsent, the next answered poll asks again unless a snapshot
-//     is wanted or in flight, and that snapshot keeps what was written since
-//     the first ask, as main's, sent then, would have (owedSnapshot). A
+//     is wanted or in flight, and that snapshot keeps the notice, task group
+//     and decision page written since the first ask, as main's, sent then,
+//     would have (owedSnapshot). A snapshot that applies after an answer
+//     that wrote a list, board or item a snapshot carries was delivered
+//     while it was in flight owes one the same way (owesSnapshot): the host
+//     may have read either first, from the snapshot's store or another, and
+//     no poll would tell. A
 //     failed Results list that leaves rows other than the latest newest
 //     results owes one the same way unless a snapshot is already sent, not
 //     only wanted (resultsAnswer). That re-asks only for a snapshot never
@@ -103,41 +108,25 @@ import (
 //     asked-for read waits for the read in flight, at most one waiting read
 //     of each other kind, and at most one overdue read of each background
 //     kind. A read that waited is applied as if it had been sent when it was
-//     asked (kept). Of the pieces its answer replaces (answerPieces), one
-//     last written whole while it waited is not replaced, unless that write
-//     was a snapshot's, which the host read before this answer, or the
-//     piece is a list or board that, as shown when the answer arrives, is
-//     not known to include a later sequence than the answer's or, for a
-//     write made after the answer's read was sent, the answer's own (see
-//     kept); an item upserted into a
-//     list while it waited is applied again on top of the answer's list
-//     only if the answer's projection is known to be older than the item's
-//     read. A write from the store is known to include only the sequence
-//     the client knew when its request was sent, of the store history it
-//     was sent in; a resynchronization starts a new history, so nothing
-//     sent before one is known to include anything of the next, and
-//     nothing is known to be as new as an answer sent before one
-//     (includes). A store's sequence never goes back, so a snapshot of the
-//     history it was sent in, below the sequence the client knew when it
-//     sent it, was read from a store that replaced that one: it starts a
-//     new history exactly as a resynchronization does, before it is kept
-//     or applied (handleResponse). A store replaced with no poll saying so
-//     is still taken for the one it replaced when its snapshot is not below
-//     what the client knew when it sent the snapshot, so a list known to
-//     include only the snapshot's sequence may have been read from either
-//     store, before or after the snapshot: one written before the send is
-//     replaced, and one written after it is kept, but the snapshot then
-//     sets the update position one below its sequence, so the next poll
-//     takes a snapshot the host reads after both (applySnapshot). A
-//     snapshot's pieces supersede the items
-//     written before them that are not known to be as new (landed). What
-//     is not replaced is never installed, so selections are reconciled
-//     once, against what is shown. Every list or board not replaced is
-//     known to include the answer's sequence, so the answer sets the update
-//     position as any answer does, one below for such a list; the notice
-//     from before is put back
-//     unless the answer lost the host, or was a rejection with no notice
-//     before it (keepWritten).
+//     asked (kept): of the pieces its answer replaces (answerPieces), the
+//     notice, the focused task group and the decision page, if written
+//     since it was asked and before it was sent, are not replaced, since
+//     main's answer, sent then, came before them. What is not replaced is
+//     never installed, so selections are reconciled once, against what is
+//     shown; the notice from before is put back unless the answer lost the
+//     host, or was a rejection with no notice before it (keepWritten).
+//     Every list and board it carries is replaced: the host read it after
+//     every answer delivered before it was sent, so from the same store it
+//     is at least as new as any of them, and from a store that replaced
+//     that one it is the one to show. A store's sequence never goes back,
+//     so a snapshot of the history it was sent in, below the sequence the
+//     client knew when it sent it, was read from a store that replaced
+//     that one: it starts a new history exactly as a resynchronization
+//     does, before it is applied (handleResponse). Any snapshot that
+//     applies sets the update position to its own sequence, unless it was
+//     sent in a history since left (applySnapshot); one that applies after
+//     an answer that wrote a list, board or item was delivered while it
+//     was in flight owes one more (rule 2).
 //  10. While the operator has chosen a saved view as the results, a
 //     snapshot leaves them, and the client reads the view once more on its
 //     own (results.go): that read is not a connection read, takes no part
@@ -760,70 +749,25 @@ func answerPieces(msg response, shown int64) pieces {
 }
 
 // pieceWrite is one write of a piece made anywhere but in
-// reconcileSelections. A whole write replaces the piece: the operator's
-// group or page, the notice, or a list or board an answer read from the
-// store. An item write upserts one routine or provider question into its
-// list. A write from the store was read from store history history and is
-// known to include sequence known of it (includes). slot marks a
-// snapshot's: the host read it before any read that waited for the slot
-// behind it.
+// reconcileSelections and applySnapshot: the operator's group or page, the
+// notice, or a list, board or item an answer read from the store.
 type pieceWrite struct {
-	at       uint64
-	piece    piece
-	history  uint64
-	known    int64
-	slot     bool
-	routine  *store.RoutineView
-	question *store.ProviderQuestion
-}
-
-func (w pieceWrite) whole() bool { return w.routine == nil && w.question == nil }
-
-// includes reports whether w is known to include sequence position of store
-// history history. A sequence says nothing about another history, so a
-// write read before a resynchronization includes nothing read after it.
-func (w pieceWrite) includes(history uint64, position int64) bool {
-	return w.history == history && w.known >= position
-}
-
-// read is a whole write of p from msg, an answer read from the store.
-func (msg response) read(p piece) pieceWrite {
-	return pieceWrite{piece: p, history: msg.history, known: msg.known}
+	at    uint64
+	piece piece
 }
 
 // written counts the writes of pieces, and keeps those a read asked for and
-// not yet answered may still keep (pruneWritten). wholeAt is the count of
-// each piece's latest whole write.
+// not yet answered may still keep or owe for (pruneWritten).
 type written struct {
-	count   uint64
-	log     []pieceWrite
-	wholeAt [pieceKinds]uint64
+	count uint64
+	log   []pieceWrite
 }
 
-func (w *written) record(write pieceWrite) {
-	if write.piece >= pieceResults && write.whole() {
-		w.landed(write)
-	}
+// wrote records a write of p.
+func (w *written) wrote(p piece) {
 	w.count++
-	write.at = w.count
-	if write.whole() {
-		w.wholeAt[write.piece] = w.count
-	}
-	w.log = append(slices.Clip(w.log), write)
+	w.log = append(slices.Clip(w.log), pieceWrite{at: w.count, piece: p})
 }
-
-// landed records that whole, a whole projection of its piece, is shown: it
-// supersedes every item write of that piece recorded before it that is not
-// known to include what whole does, which is never applied again (see
-// kept).
-func (w *written) landed(whole pieceWrite) {
-	w.log = slices.DeleteFunc(slices.Clone(w.log), func(write pieceWrite) bool {
-		return write.piece == whole.piece && !write.whole() && !write.includes(whole.history, whole.known)
-	})
-}
-
-// wrote records a whole write of p.
-func (w *written) wrote(p piece) { w.record(pieceWrite{piece: p}) }
 
 // between is the writes made after count after and up to count through.
 func (w written) between(after, through uint64) []pieceWrite {
@@ -837,11 +781,11 @@ func (w written) between(after, through uint64) []pieceWrite {
 }
 
 // pruneWritten forgets the writes no read asked for and not yet answered
-// can keep: those made before the oldest such read was asked for, or before
-// an owed recovery snapshot was (rule 2), and every whole write of a piece
+// can keep or owe for: those made before the oldest such read was asked
+// for, or before an owed snapshot was (rule 2), and every write of a piece
 // followed by another, unless the read in flight was sent between the two.
-// Of the whole writes of a piece, kept reads only the last one up to the
-// sending of the read it keeps for, and the last one shown.
+// Of the writes of a piece, kept and owesSnapshot read only whether one
+// was made before and after the sending of the read in flight.
 func (m model) pruneWritten() model {
 	oldest := m.written.count
 	for kind := range readKinds {
@@ -858,140 +802,60 @@ func (m model) pruneWritten() model {
 	}
 	var last, lastSent [pieceKinds]uint64
 	for _, write := range m.written.log {
-		if write.whole() {
-			last[write.piece] = write.at
-			if write.at <= sent {
-				lastSent[write.piece] = write.at
-			}
+		last[write.piece] = write.at
+		if write.at <= sent {
+			lastSent[write.piece] = write.at
 		}
 	}
 	m.written.log = slices.DeleteFunc(slices.Clone(m.written.log), func(write pieceWrite) bool {
-		return write.at <= oldest || write.whole() && write.at != last[write.piece] && write.at != lastSent[write.piece]
+		return write.at <= oldest || write.at != last[write.piece] && write.at != lastSent[write.piece]
 	})
 	return m
 }
 
-// keep is what applying the answer to a read that waited for the slot
-// leaves as something else wrote it (see kept): pieces are not replaced,
-// and items are applied again on top of the answer's lists. A piece kept
-// in unsure sets the update position one below the answer's sequence.
-type keep struct {
-	pieces pieces
-	items  []pieceWrite
-	unsure pieces
+// kept is the pieces applying msg, the answer to a read that waited for
+// the slot and was asked for at written count asked and sent at sent,
+// leaves as something else wrote them (rule 9): of those it replaces
+// (answerPieces), the notice, the task group and the decision page written
+// in that time. Main sent that read when it was asked for, so those writes
+// came after its answer there. Every list and board it replaces: the host
+// read it after each one written in that time.
+func (m model) kept(msg response, asked, sent uint64) pieces {
+	var k pieces
+	for _, write := range m.written.between(asked, sent) {
+		if write.piece < pieceResults {
+			k |= 1 << write.piece
+		}
+	}
+	return k & answerPieces(msg, m.sequence)
 }
 
-// kept is what applying msg, the answer to a read that waited for the slot
-// and was asked for at written count asked and sent at sent, keeps (rule 9).
-// Main sent that read when it was asked for, so what was written between
-// that ask and its sending came after its answer there. Of the pieces the answer replaces (answerPieces),
-// and only those:
-//
-//   - a piece written whole in that time is not replaced, unless that write
-//     is a snapshot's, which the host read before the answer, or the piece
-//     is a list or board not known to be as new as the answer. What a list
-//     or board shows when the answer arrives is its last whole write up to
-//     then, which can come after the send, with every item written into it
-//     after that write, and it is known to be as new only if each of those
-//     writes is known to include the answer's sequence, and each made
-//     before the send, which the host read before the answer, a later one
-//     (knownSince, includes). A write or an answer sent before the latest
-//     resynchronization was read from a store since replaced, or from
-//     either, so it compares with no position after. Short of that, a list
-//     can lack a change the answer shows, and nothing after the answer
-//     would show it, so the answer's list replaces it, as main's answer,
-//     applied in full, does;
-//   - a write of such a piece made after the send may have been read
-//     before or after the answer, from the store the answer read or, at
-//     the answer's own sequence, from one that replaced it or that it
-//     replaced, and no poll would tell. Unless it is known to include a
-//     later sequence, whose updates the next poll reports, the answer sets
-//     the update position one below its sequence (unsure), so the next
-//     poll reports that update and takes a snapshot the host reads after
-//     both, and every poll does until one applies;
-//   - an item written into a piece no whole write replaced is applied again
-//     on top of the answer's list only if the answer is a snapshot known to
-//     be older than the item's read: otherwise the answer, read after the
-//     item was, already includes it.
-func (m model) kept(msg response, asked, sent uint64) keep {
-	replaced := answerPieces(msg, m.sequence)
-	var k keep
-	waited, shown := m.written.between(asked, sent), m.written.between(asked, m.written.count)
-	// A request sent before the latest resynchronization may have been read
-	// from either store, so nothing is known to be as new as its answer.
-	current := msg.history == m.history
-	for p := range pieceKinds {
-		last := lastWhole(waited, p)
-		if last < 0 || waited[last].slot || !replaced.has(p) {
-			continue
-		}
-		if p < pieceResults {
-			k.pieces |= 1 << p
-			continue
-		}
-		known, later := knownSince(shown, p, m.history, msg.value.Snapshot.Sequence, sent)
-		if !current || !known {
-			continue
-		}
-		k.pieces |= 1 << p
-		if !later {
-			k.unsure |= 1 << p
-		}
-	}
-	if snapshot := msg.value.Snapshot; snapshot != nil && current {
-		for _, write := range waited {
-			if replaced.has(write.piece) && !write.whole() && !k.pieces.has(write.piece) && write.includes(m.history, snapshot.Sequence+1) {
-				k.items = append(k.items, write)
-			}
-		}
-	}
-	return k
-}
-
-// knownSince reports whether what writes leave shown of p, its last whole
-// write and every item written into it after, is known to be as new as
-// position of store history history: each write is known to include a
-// later position, or, made after written count sent, position itself; and
-// whether each is known to include a later position.
-func knownSince(writes []pieceWrite, p piece, history uint64, position int64, sent uint64) (known, later bool) {
-	known, later = true, true
-	for _, write := range writes[max(lastWhole(writes, p), 0):] {
-		if write.piece == p {
-			after := write.includes(history, position+1)
-			known = known && (after || write.at > sent && write.includes(history, position))
-			later = later && after
-		}
-	}
-	return known, later
-}
-
-// lastWhole is the index of the last whole write of p in writes, or -1.
-func lastWhole(writes []pieceWrite, p piece) int {
-	last := -1
-	for i, write := range writes {
-		if write.piece == p && write.whole() {
-			last = i
-		}
-	}
-	return last
+// owesSnapshot reports whether an answer wrote a list, board or item a
+// snapshot carries after written count sent, when a snapshot was sent
+// (rule 2). The host may have read it before or after that snapshot, from
+// the snapshot's store or one that replaced it or that it replaced, at any
+// sequence, and no poll would tell, so the snapshot, applied, owes one more
+// that the host reads after both. A read of a saved view, which a snapshot
+// never replaces (results.go), is not such an answer.
+func (w written) owesSnapshot(sent uint64) bool {
+	return slices.ContainsFunc(w.between(sent, w.count), func(write pieceWrite) bool { return write.piece >= pieceResults })
 }
 
 // keepWritten runs after the answer to a read that waited for the slot was
 // applied keeping k (see kept), with before the model before it. The
-// projection kept was never replaced, so applySnapshot and
-// reconcileSelections derived every selection from it once; this puts back
-// the operator's focused task group, which reconcileSelections writes, and
-// the notice. Every list or board kept is known to include the answer's
-// sequence, so the update position the answer sets stands.
+// decision page kept was never replaced, so applySnapshot and
+// reconcileSelections derived every selection from what is shown once;
+// this puts back the operator's focused task group, which
+// reconcileSelections writes, and the notice.
 //
 // The notice is put back too, unless the answer could not reach the host,
 // whose loss is the latest news, or it is a rejection and the notice before
 // it was empty, so a rejected read that waited still shows.
-func (m model) keepWritten(before model, k keep, lost, rejected bool) model {
-	if k.pieces.has(pieceTaskGroup) {
+func (m model) keepWritten(before model, k pieces, lost, rejected bool) model {
+	if k.has(pieceTaskGroup) {
 		m.taskGroup = before.taskGroup
 	}
-	if k.pieces.has(pieceNotice) && !lost && (before.notice != "" || !rejected) {
+	if k.has(pieceNotice) && !lost && (before.notice != "" || !rejected) {
 		m.notice = before.notice
 	}
 	return m

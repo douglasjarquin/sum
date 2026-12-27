@@ -39,8 +39,10 @@ func inspected(m model, routine store.RoutineView) response {
 // is read after. The answer that waited never applies that inspection
 // again: a connection list replaces no routine, and a snapshot read after
 // the inspection already includes it. So the pause or deletion stays shown
-// at the update position the snapshot read, and no poll takes another
-// snapshot.
+// at the update position the snapshot read. The inspection was answered
+// while the snapshot was in flight, so the snapshot owes one more: the
+// second snapshot, sent after it, pays it, and behind the connection list
+// the next poll takes it; either shows the same.
 func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 	for _, waiting := range []string{"ConnectionList", "SecondSnapshot"} {
 		for _, change := range []struct {
@@ -68,7 +70,7 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 				m, snapshots := cursorPolls(t, h, m, 4)
 				m.surface = "Routines"
 				shown := m.View().Content
-				if m.sequence != 2 || routineStates(m) != change.want || snapshots != 0 || strings.Contains(shown, "active") != false || (change.want == "") == strings.Contains(shown, "rt_a") {
+				if m.sequence != 2 || routineStates(m) != change.want || snapshots != map[string]int{"ConnectionList": 1}[waiting] || strings.Contains(shown, "active") != false || (change.want == "") == strings.Contains(shown, "rt_a") {
 					t.Fatalf("after the polls: sequence %d routines %q, %d snapshots\n%s", m.sequence, routineStates(m), snapshots, shown)
 				}
 			})
@@ -115,11 +117,12 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 		})
 	}
 
-	// An item read after the projection an answer that waited carries is
-	// applied again on top of it, and the update position stays at that
-	// projection's, below what the item's read knew. The host reads in
-	// order, so this needs an answer older than the item, as the host here
-	// gives on purpose.
+	// An item delivered before a snapshot that waited was sent is replaced
+	// by the snapshot's list, as main, which applies answers in the order
+	// they arrive, replaces it too: the host reads in order, so the
+	// snapshot, read after the item, includes it. Here the host answers
+	// with an older projection on purpose, and the next poll reports what
+	// is newer.
 	t.Run("AProjectionOlderThanTheItem", func(t *testing.T) {
 		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 		h.routines = []store.RoutineView{routineView("rt_a", "active")}
@@ -133,7 +136,7 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 		m = update(t, m, inspected(m, routineView("rt_a", "resumed")))
 		m = update(t, m, held)
 		h.sequence, h.routines = 2, []store.RoutineView{routineView("rt_a", "paused"), routineView("rt_b", "active")}
-		if m = update(t, m, h.answer(t, m)); m.sequence != 2 || routineStates(m) != "rt_a=resumed rt_b=active" {
+		if m = update(t, m, h.answer(t, m)); m.sequence != 2 || routineStates(m) != "rt_a=paused rt_b=active" || m.reads.owed {
 			t.Fatalf("the older projection: sequence %d routines %q", m.sequence, routineStates(m))
 		}
 		h.sequence = 3
@@ -200,17 +203,17 @@ func heldWithAWaitingAnswer(t *testing.T, h *readHost, waiting string) model {
 }
 
 // Review 12 finding P2 2, the reviewer's DelayedView with a selection, and
-// the same for every selection reconcileSelections derives from a piece a
-// snapshot that waited can keep, as on main: the snapshot that waited is
-// applied with what is kept in place, and the selections are reconciled
-// once, against that, so a selection still shown stays selected. Each kept
-// list puts the selected item second, so a selection reconciled against
-// the snapshot's list first would fall back to the first. Since review 19,
-// a list the host read before the snapshot is kept only if known to
-// include a later sequence, so each list is read while the snapshot waits
-// and again, knowing its sequence, once it is sent, which the host may
-// read after it; the snapshot then leaves the cursor, and the next poll
-// takes the snapshot that shows the host's lists.
+// the same for every selection reconcileSelections derives from a list or
+// board: since review 20 a snapshot that waited replaces every list and
+// board it carries, and the selections are reconciled once, against that.
+// The reviewer's schedule shows a Results list the host could not have
+// read before the snapshot, which shows the host's newer results instead,
+// so the selection falls to the first of them, and the snapshot owes
+// nothing more. For every other selection the host's list holds the item
+// the operator selects second, after one the client never showed, so the
+// selection stays; the list is read while the snapshot waits and again
+// while it is in flight, so the snapshot owes one more, which the next poll
+// takes and which keeps the selection too.
 func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 	t.Run("ReviewersDelayedView", func(t *testing.T) {
 		summaries := []store.Result{{ID: 1, Kind: "summary", Content: "the first summary"}, {ID: 2, Kind: "summary", Content: "the second summary"}}
@@ -229,24 +232,19 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		}
 		m, _ = typeCommand(t, m, "/view-open summaries")
 		m = update(t, m, answering(m, response{command: "open-view", interactive: true, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: summaries}}))
-		list := func() {
-			t.Helper()
-			opened, _ := m.gotoSurface("Results")
-			m = update(t, opened, answering(opened, response{command: "list-results", known: opened.known, value: protocol.Response{Results: summaries}}))
-		}
-		list()
+		opened, _ := m.gotoSurface("Results")
+		m = update(t, opened, answering(opened, response{command: "list-results", known: opened.known, value: protocol.Response{Results: summaries}}))
 		if m = update(t, m, letter("j")); m.selectedResultID != 2 {
 			t.Fatalf("setup: j selected %d", m.selectedResultID)
 		}
 		m = update(t, m, held)
-		list()
 		m = h.serve(t, m)
-		if m.selectedResultID != 2 || !slices.Equal(resultIDs(m.results), []int64{1, 2}) || m.resultsTruncated || m.sequence != 1 {
-			t.Fatalf("the snapshot that waited: selected %d results %v truncated %t sequence %d", m.selectedResultID, resultIDs(m.results), m.resultsTruncated, m.sequence)
+		if m.selectedResultID != 102 || !slices.Equal(resultIDs(m.results), resultIDs(notes)) || !m.resultsTruncated || m.sequence != 2 || m.reads.owed {
+			t.Fatalf("the snapshot that waited: selected %d results %v truncated %t sequence %d owed %t", m.selectedResultID, resultIDs(m.results), m.resultsTruncated, m.sequence, m.reads.owed)
 		}
-		m, _ = cursorPolls(t, h, m, 4)
-		if m.sequence != 2 || !slices.Equal(resultIDs(m.results), resultIDs(notes)) || !m.resultsTruncated {
-			t.Fatalf("after the polls: sequence %d selected %d results %v truncated %t", m.sequence, m.selectedResultID, resultIDs(m.results), m.resultsTruncated)
+		m, snapshots := cursorPolls(t, h, m, 4)
+		if m.sequence != 2 || !slices.Equal(resultIDs(m.results), resultIDs(notes)) || !m.resultsTruncated || snapshots != 0 {
+			t.Fatalf("after the polls: sequence %d selected %d results %v truncated %t, %d snapshots", m.sequence, m.selectedResultID, resultIDs(m.results), m.resultsTruncated, snapshots)
 		}
 	})
 
@@ -268,7 +266,7 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 	}{
 		{
 			name: "Results",
-			host: func(h *readHost) { h.results = []store.Result{{ID: 9, Kind: "note"}} },
+			host: func(h *readHost) { h.results = []store.Result{{ID: 9, Kind: "note"}, {ID: 1}, {ID: 2}} },
 			kept: func(known int64) response {
 				return response{command: "list-results", known: known, value: protocol.Response{Results: []store.Result{{ID: 1}, {ID: 2}}}}
 			},
@@ -279,7 +277,9 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		{
 			// Below 120 columns the focused group follows the selected task.
 			name: "TasksAndTheirGroup",
-			host: func(h *readHost) { h.board = &store.Board{Waiting: []store.WorkTask{task(9, store.GroupWaiting)}} },
+			host: func(h *readHost) {
+				h.board = &store.Board{Waiting: []store.WorkTask{task(9, store.GroupWaiting), task(1, store.GroupWaiting)}, Backlog: []store.WorkTask{task(2, store.GroupBacklog)}}
+			},
 			kept: func(known int64) response {
 				return response{command: "board", known: known, value: protocol.Response{Board: &store.Board{Waiting: []store.WorkTask{task(1, store.GroupWaiting)}, Backlog: []store.WorkTask{task(2, store.GroupBacklog)}}}}
 			},
@@ -289,7 +289,7 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		},
 		{
 			name: "Routines",
-			host: func(h *readHost) { h.routines = []store.RoutineView{routine("rt_9")} },
+			host: func(h *readHost) { h.routines = []store.RoutineView{routine("rt_9"), routine("rt_1"), routine("rt_2")} },
 			kept: func(known int64) response {
 				return response{command: "routine-list", known: known, value: protocol.Response{RoutineViews: []store.RoutineView{routine("rt_1"), routine("rt_2")}}}
 			},
@@ -299,7 +299,9 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		},
 		{
 			name: "ProviderQuestions",
-			host: func(h *readHost) { h.questions = []store.ProviderQuestion{question("pq_9", "pending")} },
+			host: func(h *readHost) {
+				h.questions = []store.ProviderQuestion{question("pq_9", "pending"), question("pq_1", "pending"), question("pq_2", "pending")}
+			},
 			kept: func(known int64) response {
 				return response{command: "list-provider-questions", known: known, value: protocol.Response{ProviderQuestions: []store.ProviderQuestion{question("pq_1", "pending"), question("pq_2", "pending")}}}
 			},
@@ -310,7 +312,7 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		{
 			// The view's action follows the selected view.
 			name: "ViewsAndTheirAction",
-			host: func(h *readHost) { h.views = []store.View{{Name: "other"}} },
+			host: func(h *readHost) { h.views = []store.View{{Name: "other"}, {Name: "first"}, twoActions} },
 			kept: func(known int64) response {
 				return response{command: "list-views", known: known, value: protocol.Response{Views: []store.View{{Name: "first"}, twoActions}}}
 			},
@@ -320,7 +322,9 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		},
 		{
 			name: "Memory",
-			host: func(h *readHost) { h.memory = []store.Memory{{Name: "other", Scope: "global"}} },
+			host: func(h *readHost) {
+				h.memory = []store.Memory{{Name: "other", Scope: "global"}, {Name: "first", Scope: "global"}, {Name: "chosen", Scope: "global"}}
+			},
 			kept: func(known int64) response {
 				return response{command: "list-memory-sources", known: known, value: protocol.Response{Memories: []store.Memory{{Name: "first", Scope: "global"}, {Name: "chosen", Scope: "global"}}}}
 			},
@@ -333,7 +337,9 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		},
 		{
 			name: "Skills",
-			host: func(h *readHost) { h.skills = []store.SkillSource{{Name: "other", Root: "/other"}} },
+			host: func(h *readHost) {
+				h.skills = []store.SkillSource{{Name: "other", Root: "/other"}, {Name: "first", Root: "/first"}, {Name: "chosen", Root: "/chosen"}}
+			},
 			kept: func(known int64) response {
 				return response{command: "list-skill-sources", known: known, value: protocol.Response{SkillSources: []store.SkillSource{{Name: "first", Root: "/first"}, {Name: "chosen", Root: "/chosen"}}}}
 			},
@@ -343,7 +349,9 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		},
 		{
 			name: "Projects",
-			host: func(h *readHost) { h.projects = []store.Project{{Name: "other", Root: "/other"}} },
+			host: func(h *readHost) {
+				h.projects = []store.Project{{Name: "other", Root: "/other"}, {Name: "first", Root: "/first"}, {Name: "chosen", Root: "/chosen"}}
+			},
 			kept: func(known int64) response {
 				return response{command: "list-projects", known: known, value: protocol.Response{Projects: []store.Project{{Name: "first", Root: "/first"}, {Name: "chosen", Root: "/chosen"}}}}
 			},
@@ -372,8 +380,11 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 			}
 			m = h.serve(t, m)
 			settled(t, m)
-			if got := schedule.field(m); got != schedule.want {
-				t.Fatalf("the snapshot that waited changed the selection to %q from %q", got, schedule.want)
+			if got := schedule.field(m); got != schedule.want || !m.reads.owed {
+				t.Fatalf("the snapshot that waited changed the selection to %q from %q, owing %t", got, schedule.want, m.reads.owed)
+			}
+			if m, snapshots := cursorPolls(t, h, m, 4); schedule.field(m) != schedule.want || snapshots != 1 {
+				t.Fatalf("after the polls: selection %q, %d snapshots; want %q, 1", schedule.field(m), snapshots, schedule.want)
 			}
 		})
 	}

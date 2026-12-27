@@ -11,7 +11,7 @@ import (
 // These tests follow review 15's first finding and its neighbors: a store
 // sequence is comparable only within one store history, and a
 // resynchronization starts a new one, so an answer read from the replaced
-// store is never known to be as new as a snapshot of the new one.
+// store never stays over a snapshot of the new one.
 
 // historySchedule is one schedule of the finding: an answer read from the
 // store at sequence 10, delivered after the host replaced its store and
@@ -97,19 +97,19 @@ func (s historySchedule) run(t *testing.T) {
 	answer := h.answer(waited, "")
 	want, snapshots, cursor := s.shown(shownBy(h.snapshot())), 0, answer.value.Snapshot.Sequence
 	if s.fresh {
-		// The surface read after the snapshot was sent knew only the
-		// snapshot's sequence, so the host may have read either first:
-		// the snapshot sets the cursor one below its sequence, and the
-		// next poll reports that update.
-		cursor = answer.value.Snapshot.Sequence - 1
 		// The host read the snapshot; the store changes, and the surface
-		// read from it now shows the change too.
+		// read from it now shows the change too. It is answered while the
+		// snapshot is in flight, knowing only the snapshot's sequence, so
+		// the host may have read either first: the snapshot shows its own
+		// list, as main's, applied last, does, and owes one more, which the
+		// next poll takes.
+		want = s.shown(shownBy(answer.value.Snapshot))
 		h.sequence++
 		h.next = h.sequence
 		h.results = append([]store.Result{{ID: h.sequence, Kind: "note", Content: fmt.Sprint("result ", h.sequence)}}, h.results...)
 		h.tasks = append(slices.Clone(h.tasks), store.WorkTask{ID: h.sequence, Title: fmt.Sprint("task ", h.sequence), Lifecycle: "open", Group: store.GroupWaiting})
 		d.answerAll(d.run(d.m.gotoSurface(s.kind)))
-		want, snapshots = s.shown(shownBy(h.snapshot())), 1
+		snapshots = 1
 	}
 	d.answerAll(d.deliver(answer))
 	if d.m.sequence != cursor || s.shown(d.m) != want {
@@ -129,8 +129,9 @@ func (s historySchedule) run(t *testing.T) {
 // empty store at 0 with no poll, after two replacements in a row, for a
 // board, and for a routine inspected in the old store over a Routines list
 // read from the new one. Each ends where main ends after four polls, with
-// no extra snapshot. A surface read from the new store after the old answer
-// is as new as the snapshot and stays, at no cost.
+// no extra snapshot. A surface read from the new store after the old answer,
+// while the snapshot is in flight, is replaced by it too, as on main, and
+// the snapshot owes one more, which shows the surface's change.
 func TestAnAnswerFromAReplacedStoreIsNeverKeptOverASnapshot(t *testing.T) {
 	for _, s := range []historySchedule{
 		{name: "Results/At2/Rebuilt", kind: "Results", replacement: 2, rebuild: true},
@@ -155,7 +156,7 @@ func TestAnAnswerFromAReplacedStoreIsNeverKeptOverASnapshot(t *testing.T) {
 // and what the client knows of the new store where the resynchronization
 // put them, so the new store's snapshot at a lower sequence still applies,
 // a Results list read from the new store while that snapshot waits is
-// known to include nothing the snapshot shows and is replaced by it, and
+// replaced by it, and
 // the polls follow the new store. Main moves its cursor to the old store's
 // sequence, ignores the new store's snapshot as older, and once the new
 // store reaches that sequence its polls report nothing, so it keeps the
@@ -190,8 +191,7 @@ func TestASnapshotFromTheReplacedStoreLeavesTheUpdatePosition(t *testing.T) {
 }
 
 // A snapshot that waited and was sent before a resynchronization may have
-// been read from either store, so nothing is known to be as new as it: like
-// main's, it applies in full, even over a Results list read from the new
+// been read from either store: like main's, it applies in full, even over a Results list read from the new
 // store at a sequence its own does not reach, and the new store's snapshot
 // that follows shows the new store.
 func TestASnapshotSentBeforeAResynchronizationKeepsNothing(t *testing.T) {
@@ -242,8 +242,7 @@ func TestASnapshotSentBeforeAResynchronizationKeepsNothing(t *testing.T) {
 // next poll from 10 is told to resynchronize, ends too, with no extra
 // snapshot. A snapshot at the sequence the client knew, here a store
 // replaced at 10 itself, contradicts nothing, but the host read it after
-// the list the client read at 10, which is not known to include anything
-// later, so the snapshot's list shows at once, with no extra snapshot,
+// the list the client read at 10, so the snapshot's list shows at once, with no extra snapshot,
 // where main keeps the replaced store's list until the store changes
 // (review 19 finding P2 1). One above it is an ordinary snapshot.
 func TestASnapshotBelowWhatTheClientKnewStartsANewHistory(t *testing.T) {
