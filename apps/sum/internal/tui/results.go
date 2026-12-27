@@ -59,8 +59,10 @@ import (
 //     such causes, sent once no read of a view, the operator's or its own, is
 //     unanswered, so it is alone unless the operator types /view-open while
 //     it is out. A loss drops neither the read wanted nor one sent, whose
-//     answer applies as rule 2 says. Ctrl+R reads it through the snapshot it
-//     takes. Its answer goes to the results and their selection (viewAnswer),
+//     answer applies as rule 2 says. Ctrl+R, which does nothing while the
+//     busy state is held, reads it only through the snapshot it asks for,
+//     once that snapshot is sent and applies. Its answer goes to the
+//     results and their selection (viewAnswer),
 //     not to connectivity, the notice, the busy state, the dropped-reads row
 //     or another read, unless, alone and not found, it ends the choice (rule
 //     2): then the notice says so, and that write is recorded as an answer's,

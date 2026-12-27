@@ -490,18 +490,21 @@ func (m model) dropCustody(id string) model {
 	return m
 }
 
-// handleResponse applies a response. A connection-state read's answer is
-// applied only if it answers the read in flight and nothing has invalidated
-// it; either way it frees the slot for the next wanted read. This is the one
-// place a read's answer is applied: a background read's only to connection
-// state (see applyBackground), any other as every answer is, and an
-// invalidated one as every answer is apart from connection state (see
-// applyDiscarded); an answer then keeps what was written while it waited
-// for the slot, and a snapshot each list, board or item an answer wrote
-// while it was in flight, which it then owes a confirmation for (see kept
-// and owesSnapshot); an answer delivered then that wrote none, such as a
-// Results list ignored while a view is chosen, is owed nothing. Reads never set the busy state, so their answers never
-// clear it.
+// handleResponse applies a response. A connection-state read's answer
+// frees the slot for the next wanted read only if its token matches the
+// read in flight (finishRead); any other is not applied and leaves the slot
+// as it is. This is the one place a read's answer is applied: a background
+// read's only to connection state (see applyBackground), and not at all
+// when it was discarded; any other as every answer is, apart from
+// connection state when it was discarded (see applyDiscarded); an answer
+// then keeps what was written while it waited for the slot, and a snapshot
+// that applies leaves each list, board or item an answer wrote while it
+// was in flight, which it then owes a confirmation for (see kept and
+// owesSnapshot); a snapshot that does not apply owes none, nor does one
+// when the answers delivered while it was in flight wrote nothing it
+// carries, such as a Results list ignored while a view is chosen.
+// Connection-state reads never set the busy state, so their answers never
+// clear it; a typed /view-open, which is not one, sets it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	if msg.own {
 		return m.viewAnswer(msg)

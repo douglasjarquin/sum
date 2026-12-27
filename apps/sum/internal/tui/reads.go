@@ -22,10 +22,11 @@ import (
 // for orderings those tests do not exercise.
 //
 //  1. One read counts as in flight (sendRead), and only the answer whose
-//     token matches it applies (finishRead). An answer, rejection,
-//     transport failure or timeout frees the slot, and so does abandoning a
-//     background read (rule 9), whose request still runs on the host but
-//     whose answer is ignored.
+//     token matches it frees the slot (finishRead), whether it carries
+//     the host's answer, a rejection, a transport failure or a timeout;
+//     it is applied apart from its connection state when it was discarded
+//     (rule 2). Abandoning a background read (rule 9) frees the slot too;
+//     its request may still run on the host, and its answer is ignored.
 //  2. A lost host, reconnection or resynchronization discards the answer in
 //     flight as a failure, without resending it (rule 6), and drops custody
 //     states
@@ -56,10 +57,13 @@ import (
 //     wrote can be older than the host's, or read from a replaced store. The
 //     confirmation goes before the list of rule 5, so while the host
 //     rejects it the rows can stay failed.
-//  3. Each applied snapshot or list reads the inspection and grant-list
-//     targets again, and forgets a target whose connection it lacks only
-//     when it was sent after the target was set and no read the operator or the
-//     projection asked for of that target is waiting (afterRows).
+//  3. Each snapshot or list whose rows apply wants a background read of
+//     each inspection and grant-list target whose connection it shows,
+//     sent, if still wanted, for the target current when its turn comes
+//     (rule 9), and kept across a loss (dropAsked). It forgets a target
+//     whose connection it lacks only when it was sent after the target
+//     was set and no read the operator or the projection asked for of that
+//     target is waiting, and otherwise keeps it unread (afterRows).
 //  4. Grants are kept for the grant-list target and shown on its row at the
 //     epoch shown (shownGrants). A grant change the client makes discards a
 //     grant list of its connection in flight, which is not a failure. A
@@ -80,12 +84,15 @@ import (
 //     or lost if they could not reach it (answered), apart from the client's
 //     own reads of a saved view (rule 10).
 //  8. A typed read is pending (typedPending) until its answer arrives,
-//     with success or failure, its answer is discarded in flight, it is
-//     superseded, or a lost host drops it before it is sent. A grant read
-//     asked for another connection supersedes a typed grant read: one not
-//     yet sent is replaced (want), and the newer read is pending, and named
-//     if a loss drops it unsent, only if the operator typed it too; one
-//     already sent stops being pending (applyGrants). Only the typed reads
+//     with success or failure, its answer is discarded in flight (rule 2,
+//     or for a grant list the client's own grant change on its connection,
+//     grantChanged), or a lost host drops it before it is sent. A grant
+//     read asked for another connection supersedes a typed grant read: one
+//     not yet sent is replaced (want), and the newer read is pending, and
+//     named if a loss drops it unsent, only if the operator typed it too;
+//     one already sent is pending only while its connection is the
+//     grant-list target (applyGrants), so asking for its connection again
+//     before its answer arrives makes it pending again. Only the typed reads
 //     a lost host drops unsent (dropAsked) are named, by command, in a
 //     footer row of their own (droppedRow); one whose answer is discarded
 //     in flight (invalidateReads) is not. A loss that drops a typed read
@@ -100,16 +107,20 @@ import (
 //     are not yet sent, and is not abandoned once sent; an idle list is
 //     overdue when wanted. Another read asked for is sent when asked unless
 //     another such read or an overdue one is in flight; a background read in
-//     flight that is not overdue is abandoned for it and wanted again since
-//     it was first wanted (sendRead). Asked-for kinds take turns, which
-//     overdue reads do not move. Each kind has one wanted bit, so asks for
-//     a snapshot, or for the same connection read, made while it waits
-//     share one request, sent when its turn comes unless a lost host drops
-//     it first (dropAsked). The request carries no store position, so the
-//     host reads the store when it serves it, which can be later than the
-//     send. The send is the boundary only for the client's own writes: the
-//     latest ask sets the window that send closes, apart from the re-ask of
-//     an owed snapshot (want, owedSnapshot).
+//     flight that is not overdue is abandoned for it, and its kind is
+//     wanted again since it was first wanted, sent, if still wanted, for the
+//     target current when its turn comes (sendRead). Asked-for kinds take
+//     turns after the last kind sent that was not overdue (last). Each kind
+//     has one wanted bit and one target, so asks for a snapshot, or for the
+//     same kind of connection read, made while it waits share one request,
+//     sent when its turn comes, an inspection or grant list for the
+//     connection asked for last, unless a lost host drops it first; a lost
+//     host drops only reads with an asked-for origin (dropAsked). The
+//     request carries no store position, so the host reads the store when
+//     it serves it, which can be later than the send. The send is the
+//     boundary only for the client's own writes: the latest ask sets the
+//     window that send closes, apart from the re-ask of an owed snapshot
+//     (want, owedSnapshot).
 //     A read that waited is applied as if it had been sent when last asked
 //     for (kept, keepWritten), from the log of the pieces answers and the
 //     operator wrote (written). For the notice, the focused task group and
@@ -193,7 +204,8 @@ type connectionReads struct {
 	// inFlight is set while a read is in flight; token identifies it, and its
 	// answer carries the same token. discard is set when an event makes its
 	// answer unusable. sentAt is when it was sent, and last the kind of the
-	// last read sent.
+	// last read sent that was not overdue, after which asked-for kinds take
+	// turns (rule 9).
 	inFlight           bool
 	inFlightKind       readKind
 	inFlightConnection string
@@ -211,7 +223,10 @@ type connectionReads struct {
 	inFlightAsked uint64
 	inFlightSent  uint64
 
-	// wantedAt is when each kind became wanted, and inFlightWantedAt that
+	// wantedAt is the earliest time each kind counts as wanted since, given
+	// by its asks: an ask's own time, the send of the last applied snapshot
+	// or list for an idle list (handlePollResponse), or the time an
+	// abandoned read was first wanted (sendRead). inFlightWantedAt is that
 	// time for the read in flight; a background read wanted for
 	// idleRefreshInterval is overdue (rule 9).
 	wantedAt         [readKinds]time.Time
@@ -237,8 +252,10 @@ type connectionReads struct {
 	dropped   []string
 	droppedAt uint64
 
-	// rowsFailed and grantsFailed are set when the latest read of the rows
-	// or of the grant-list target failed, until one is applied.
+	// rowsFailed is set when the latest read of the rows failed, until one
+	// is applied; grantsFailed when the latest grant list of the grant-list
+	// target failed, until one is applied or the target changes or is
+	// forgotten (want, afterRows).
 	rowsFailed   bool
 	grantsFailed bool
 }
@@ -313,8 +330,9 @@ func (m model) snapshot() (model, tea.Cmd) { return m.wantRead(readSnapshot, "")
 
 // owedSnapshot asks for a snapshot owed and not yet sent: a recovery
 // snapshot a loss dropped unsent, or the one a failed Results list owes
-// (rule 2). Main sent it when it was first asked for, so this re-ask keeps
-// what was written since that first ask, not since this one. Only this
+// (rule 2). Main sent a recovery snapshot when it was first asked for, so
+// this re-ask keeps what was written since the first ask of the debt, not
+// since this one, and the failed list's debt does the same. Only this
 // re-ask uses that window: another snapshot sent meanwhile, such as one a
 // poll takes for an update it reports, has its own and pays the debt. A
 // confirmation alone is asked for now.
@@ -330,10 +348,12 @@ func (m model) owedSnapshot() (model, tea.Cmd) {
 // sendRead sends the next wanted read unless a read is in flight (rule 9):
 // first an overdue background read, the one wanted longest; then a read the
 // operator or the projection asked for, taking kinds in turn after the last
-// one sent; then any other background read, in the same turn. A background
+// kind sent that was not overdue; then any other background read, in the
+// same turn. A background
 // read in flight that is not overdue does not delay an asked-for read: it is
-// abandoned, so its answer answers nothing, and it is wanted again since
-// when it was first wanted, so it becomes overdue in its turn.
+// abandoned, so its answer answers nothing, and its kind is wanted again
+// since when it was first wanted, so it becomes overdue in its turn, for
+// the target current when it is sent.
 func (m model) sendRead() (model, tea.Cmd) {
 	now := m.now()
 	if m.reads.inFlight {
@@ -421,8 +441,11 @@ func (r connectionReads) target(kind readKind) string {
 }
 
 // finishRead ends the read in flight with its answer. It reports whether
-// msg answers the read in flight; any other answer leaves the slot as it is.
-// The answer may be applied only if nothing has invalidated it (discard).
+// msg answers the read in flight, by its token: only such an answer frees
+// the slot, and any other leaves the slot as it is. Such an answer frees it
+// even when discarded (discard); then nothing of a background read's
+// answer is applied, and of any other everything but its connection state
+// (applyDiscarded).
 func (m model) finishRead(msg response) (model, bool) {
 	if !m.reads.inFlight || msg.readToken != m.reads.token {
 		return m, false
@@ -448,7 +471,9 @@ func (m model) invalidateReads() model {
 
 // dropAsked runs when the client loses the host. Every read the operator or
 // the projection asked for that is not yet sent is dropped and recorded as
-// failed (rule 6), so nothing asked for before a loss is sent after it. A
+// failed (rule 6), so no read asked for before a loss is sent after it; a
+// background read wanted and not yet sent is kept, and can be sent before a
+// poll finds the host, and the targets stay (rule 3). A
 // typed read dropped moves the loss the dropped-reads row dates from to this
 // one, even if its command is already named, and is named once (rule 8). A
 // recovery snapshot dropped here stays owed (rule 2).
@@ -516,8 +541,10 @@ func (r connectionReads) pending(kinds ...readKind) bool {
 }
 
 // typedPending reports whether a read the operator typed is wanted, or in
-// flight with an answer that will be applied: a grant list in flight applies
-// only while its connection is still the grant-list target (applyGrants).
+// flight with an answer that would apply if it arrived now: not discarded,
+// and for a grant list only while its connection is the grant-list target
+// (applyGrants), which can move away and back while it is in flight, so
+// the read can stop and start being pending again.
 func (r connectionReads) typedPending() bool {
 	for kind := range readKinds {
 		if r.wanted[kind] && r.origin[kind] == readTyped {
@@ -537,9 +564,12 @@ func (r connectionReads) inspecting(connectionID string) bool {
 }
 
 // afterRows runs when a snapshot or list sent as read token replaces the
-// shown rows. It wants every target whose connection is shown read again,
-// and forgets a target whose connection is gone if the rows were read after
-// the target was set.
+// shown rows. It wants a background read of every target whose connection
+// is shown, sent for the target current when its turn comes. It forgets a
+// target whose connection is gone if the rows were sent after the target
+// was set and no read of it the operator or the projection asked for is
+// waiting, and otherwise keeps it without reading it; forgetting the
+// grant-list target also ends Grants unknown (grantsFailed).
 func (m model) afterRows(token uint64) model {
 	shown := func(id string) bool {
 		return slices.ContainsFunc(m.connections, func(connection store.Connection) bool { return connection.ConnectionID == id })
@@ -579,7 +609,8 @@ func (m model) applyGrants(connectionID string, grants []store.ConnectionGrant) 
 // grantChanged applies the grant a grant or revocation the client made
 // returned. A grant list of its connection in flight may have been read
 // before the change, so its answer is discarded, whichever connection is
-// the grant-list target by then. Only the target's grants are kept, so a
+// the grant-list target by then; a typed one stops being pending (rule 8).
+// Only the target's grants are kept, so a
 // grant of any other connection changes nothing more; the returned grant
 // is merged only into a list of the target already shown, and the list is
 // wanted again as a background read. A revocation shown is
