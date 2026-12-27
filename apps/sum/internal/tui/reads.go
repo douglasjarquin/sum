@@ -111,19 +111,32 @@ import (
 //     was sent in; a resynchronization starts a new history, so nothing
 //     sent before one is known to include anything of the next, and
 //     nothing is known to be as new as an answer sent before one
-//     (includes). A snapshot's pieces supersede the items written before
-//     them that are not known to be as new (landed). Results a snapshot
-//     would replace that way that are a saved view's rows stay on screen,
-//     and the client reads that view once again after the snapshot applies
-//     (rereadView), at most once for each snapshot that applies; the answer
-//     replaces the results unless something else replaced them first. What
+//     (includes). A store's sequence never goes back, so a snapshot of the
+//     history it was sent in, below the sequence the client knew when it
+//     sent it, was read from a store that replaced that one: it starts a
+//     new history exactly as a resynchronization does, before it is kept
+//     or applied (handleResponse). A snapshot's pieces supersede the items
+//     written before them that are not known to be as new (landed). What
 //     is not replaced is never installed, so selections are reconciled
-//     once, against what is shown. Every list or board not replaced, but
-//     for such a view's rows until they are read again, is known to include
-//     the answer's sequence, so the answer sets the update position as any
-//     answer does; the notice from before is put back unless the answer
-//     lost the host, or was a rejection with no notice before it
-//     (keepWritten).
+//     once, against what is shown. Every list or board not replaced is
+//     known to include the answer's sequence, so the answer sets the update
+//     position as any answer does; the notice from before is put back
+//     unless the answer lost the host, or was a rejection with no notice
+//     before it (keepWritten).
+//  10. While the results are a saved view's rows, because opening that view
+//     was the operator's latest choice of results, a snapshot never
+//     replaces them: every snapshot that applies leaves them, and the
+//     client reads the view once more (readView). At most one such read is
+//     in flight; a snapshot that applies meanwhile asks for exactly one more
+//     after it. Its answer installs the view's rows, untruncated, and its
+//     name, filter and revision, unless something else wrote the results
+//     since it was sent (rereadStands); a rejection sets the notice, keeps
+//     the rows, and is not sent again until another snapshot applies; a
+//     failure to reach the host is a loss like any other, and the read is
+//     sent again once an answer shows the host reachable. Opening the
+//     Results list or another view ends it. A snapshot that lists the saved
+//     views without this one ends it too: its results show, and the notice
+//     says the view is no longer saved.
 type readKind int
 
 const (
@@ -745,15 +758,13 @@ func answerPieces(msg response, shown int64) pieces {
 // list. A write from the store was read from store history history and is
 // known to include sequence known of it (includes). slot marks a
 // snapshot's: the host read it before any read that waited for the slot
-// behind it. view names the saved view an open-view answer wrote the
-// results of.
+// behind it.
 type pieceWrite struct {
 	at       uint64
 	piece    piece
 	history  uint64
 	known    int64
 	slot     bool
-	view     string
 	routine  *store.RoutineView
 	question *store.ProviderQuestion
 }
@@ -839,20 +850,16 @@ func (m model) pruneWritten() model {
 
 // keep is what applying the answer to a read that waited for the slot
 // leaves as something else wrote it (see kept): pieces are not replaced,
-// and items are applied again on top of the answer's lists. view names the
-// saved view whose rows are left on screen until it is read again
-// (rereadView).
+// and items are applied again on top of the answer's lists.
 type keep struct {
 	pieces pieces
 	items  []pieceWrite
-	view   string
 }
 
 // kept is what applying msg, the answer to a read that waited for the slot
-// and was asked for at written count asked and sent at sent, keeps (rule 9);
-// discarded says the answer was invalidated. Main sent that read when it
-// was asked for, so what was written between that ask and its sending came
-// after its answer there. Of the pieces the answer replaces (answerPieces),
+// and was asked for at written count asked and sent at sent, keeps (rule 9).
+// Main sent that read when it was asked for, so what was written between
+// that ask and its sending came after its answer there. Of the pieces the answer replaces (answerPieces),
 // and only those:
 //
 //   - a piece written whole in that time is not replaced, unless that write
@@ -869,16 +876,11 @@ type keep struct {
 //     list replaces it, as main's answer, applied in full, does. A list or
 //     board kept is known to include the answer's sequence, so the update
 //     position can be the answer's;
-//   - results that would be replaced so, which are the rows of a saved
-//     view (openView), are kept on screen instead unless the answer was
-//     discarded, and named so the client reads that view again once the
-//     answer applies (rereadView): its answer, sent after this one applied,
-//     is at least as new, and replaces them;
 //   - an item written into a piece no whole write replaced is applied again
 //     on top of the answer's list only if the answer is a snapshot known to
 //     be older than the item's read: otherwise the answer, read after the
 //     item was, already includes it.
-func (m model) kept(msg response, asked, sent uint64, discarded bool) keep {
+func (m model) kept(msg response, asked, sent uint64) keep {
 	replaced := answerPieces(msg, m.sequence)
 	var k keep
 	waited, shown := m.written.between(asked, sent), m.written.between(asked, m.written.count)
@@ -891,9 +893,6 @@ func (m model) kept(msg response, asked, sent uint64, discarded bool) keep {
 			continue
 		}
 		if p >= pieceResults && !(current && knownSince(shown, p, m.history, msg.value.Snapshot.Sequence)) {
-			if view := openView(shown); p == pieceResults && view != "" && !discarded {
-				k.pieces, k.view = k.pieces|1<<p, view
-			}
 			continue
 		}
 		k.pieces |= 1 << p
@@ -908,24 +907,38 @@ func (m model) kept(msg response, asked, sent uint64, discarded bool) keep {
 	return k
 }
 
-// openView is the saved view whose rows writes leave shown as the results,
-// if their last whole write is a view's.
-func openView(writes []pieceWrite) string {
-	if last := lastWhole(writes, pieceResults); last >= 0 {
-		return writes[last].view
-	}
-	return ""
+// viewSource is the saved view whose rows the results show, when the
+// operator's latest choice of results was a view: an open-view answer
+// wrote them, and no Results list or other view did since. wanted is set
+// when a snapshot applied since the client last sent a read of it, or that
+// read could not reach the host, and reading while that read is in
+// flight.
+type viewSource struct {
+	name            string
+	wanted, reading bool
 }
 
-// rereadView reads saved view name again, after a snapshot that waited
-// applied leaving its rows shown, though they are not known to be as new
-// as the snapshot (see kept). The client sends it on its own: it never
-// holds or clears the busy state, never removes the dropped-reads row, and
-// its success leaves the notice and the view shown. Its answer replaces the
-// results only if they did not change since it was sent (rereadStands).
-func (m model) rereadView(name string) tea.Cmd {
-	send, shown := m.request(protocol.Request{Command: "open-view", Space: m.space, Name: name}, false), m.written.wholeAt[pieceResults]
-	return func() tea.Msg {
+// readView reads the saved view the results show once more after a
+// snapshot applied (rule 10), which leaves its rows in place (applySnapshot): the
+// rows can lack a change the snapshot includes, and filtering the
+// snapshot's newest results cannot find them. At most one such read is in
+// flight; a snapshot applied meanwhile sends one more when it answers.
+// The client sends it on its own: it never holds or clears the busy state,
+// never removes the dropped-reads row, and its success leaves the notice.
+// Its answer applies in full only if the results did not change since it
+// was sent (rereadStands); a rejection shows its error and leaves the rows.
+// A failure to reach the host loses the host, as any answer's does, and
+// leaves the read wanted: the rows are behind a snapshot that applied, so
+// the read is sent once an answer shows the host reachable again, and
+// never while it is not.
+func (m model) readView() (model, tea.Cmd) {
+	view := &m.resultsView
+	if view.name == "" || !view.wanted || view.reading || !m.connected {
+		return m, nil
+	}
+	view.wanted, view.reading = false, true
+	send, shown := m.request(protocol.Request{Command: "open-view", Space: m.space, Name: view.name}, false), m.written.wholeAt[pieceResults]
+	return m, func() tea.Msg {
 		msg := send().(response)
 		msg.interactive, msg.operator, msg.reread, msg.rereadOf = false, false, true, shown
 		return msg
