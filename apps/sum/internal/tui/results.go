@@ -16,71 +16,54 @@ import (
 //     rows were read from, at the revision and with the filter it had then,
 //     or nil for the newest results. showResults is the one place either is
 //     written, and the results heading, on Thread and on Results, comes from
-//     resultsFrom alone, never from a view inspected or evaluated.
+//     resultsFrom, not from a view inspected or evaluated.
 //  2. Which results show is the operator's choice, made when the operator
 //     asks (chooseResults): opening the Results surface or typing /results
 //     chooses the newest results, and /view-open NAME chooses that view,
-//     whatever the host answers. An answer is judged by the source it read
-//     against the source chosen when it arrives (resultsAnswer): a Results
-//     list applies while the newest results are chosen, unless a list sent
-//     after it already applied, and a read of the chosen view applies unless
-//     a read of a view sent after it was already answered while that view was
-//     chosen, whichever choice either was sent under, since a choice keeps
-//     both bounds; any other answer replaces no rows and no marker, though a
-//     read of the chosen view not found still wants a read (below). A
-//     snapshot that applies installs its results, with their truncation, only
-//     while the newest results are chosen, and never over a Results list
+//     whatever the host answers. An answer applies when it read the source
+//     chosen when it arrives and no read of that source sent after it was
+//     answered first (resultsAnswer): for a Results list, a list sent after
+//     it already applied; for a read of the chosen view, a read of a view
+//     sent after it already answered while that view was chosen, whichever
+//     choice either was sent under, since a choice keeps both bounds. A
+//     snapshot that applies installs its results, with their truncation,
+//     only while the newest results are chosen and no Results list was
 //     written after it was sent (kept), even one that starts a new store
-//     history; while a view is chosen they are kept as the newest results the
-//     client last received (newest). The client cannot know in which order
-//     the host read a snapshot and reads of a view that overlapped it, so no
-//     snapshot ends the choice, whatever saved views it installs, and only a
-//     read of the chosen view that was alone says the view is gone: one sent
-//     while no other read of a view was unanswered, and answered before
-//     another was sent (alone). Not found, it ends the choice: the newest
-//     results show, and the notice says the view is not saved (endView). Any
-//     other read of it not found, even one sent before a read already
-//     answered, leaves the choice in doubt, so the client reads the view once
-//     more on its own (rule 3), alone, and that answer decides: it can show
-//     the rows, mark them, or end the choice. A success of a read of the
-//     chosen view that applies shows its rows and keeps it; any other failure
-//     of one marks the rows (rule 4). A read of a view writes nothing a
-//     snapshot carries, so a snapshot in flight owes no confirmation for it
+//     history; while a view is chosen they are kept aside as the newest
+//     results the client last received (newest). A snapshot does not end
+//     the choice, since the client cannot know in which order the host read
+//     it and the reads of the view around it. A read of the chosen view that
+//     was alone, sent while no other read of a view was unanswered and
+//     answered before another was sent (alone), and is answered not found,
+//     ends the choice: the newest results show, and the notice says the
+//     view is not saved (endView). Another not-found answer to a read of
+//     the chosen view, even one sent before a read already answered, wants
+//     the client's own read (rule 3), whose answer can show the rows, mark
+//     them, or end the choice. A read of a view writes nothing a snapshot
+//     carries, so a snapshot in flight owes no confirmation for it
 //     (owesSnapshot).
-//  3. While a view is chosen, every snapshot that applies leaves the results,
-//     and the client reads the view once more on its own (readView), as it
-//     does after a read of it not found that was not alone (rule 2): one
-//     read for any number of snapshots and such answers, sent only once no
-//     read of a view, the operator's or its own, is unanswered, so it is
-//     alone unless the operator types /view-open while it is out. A loss
-//     drops neither the read wanted nor one sent: the one wanted is sent
-//     after their answers, even when the recovery snapshot was rejected
-//     meanwhile. Nothing else sends it; Ctrl+R reads it through the
-//     snapshot it takes. Its answer is the client's own, as a background
-//     connection read's is: success or failure, it never changes
-//     connectivity, the notice, the busy state, the dropped-reads row, any
-//     other read, or any selection but the results' (viewAnswer), except
-//     that, alone and not found, it ends the choice (rule 2): the notice
-//     says so, replacing any other, a rejected recovery snapshot's
-//     included, and no more read is wanted. A loss does not discard a read
-//     in flight: its answer still applies as rule 2 says, so a success
-//     installs the rows the host read of the chosen view unless a later
-//     read of a view was already answered.
-//  4. A failed read of the chosen source marks the rows shown (stale) on both
-//     surfaces until rows of it show: a read of the chosen view that applies
-//     and failed, refused, unable to reach the host, or not found, unless it
-//     ends the choice (rule 2), or a Results list that failed while the rows
-//     are not the newest results the client last received, a view's or those
-//     of a list or snapshot older than the last snapshot applied, whose
-//     results a chosen view left. Such a list is followed by one snapshot the
-//     client asks for itself, owed as a recovery snapshot is until it is
-//     sent, so the next answered poll sends it even after an answer reached
-//     the host meanwhile, unless a snapshot is already sent: one only wanted,
-//     which a loss can drop, does not count. It shows the newest results,
-//     with their truncation. The marker clears when rows of the chosen source
-//     show (showResults) or the operator chooses another source; choosing the
-//     same source again, a view or the newest results, keeps it until that
-//     read's rows show (chooseResults).
+//  3. While a view is chosen, each snapshot that applies leaves the results
+//     and wants the client's own read of the view (readView), as a
+//     not-found answer that was not alone does (rule 2): one read for any
+//     number of such causes, sent once no read of a view, the operator's or
+//     its own, is unanswered. A loss drops neither the read wanted nor one
+//     sent, whose answer applies as rule 2 says. Ctrl+R reads it through the
+//     snapshot it takes. Its answer goes to the results and their selection
+//     (viewAnswer), not to connectivity, the notice, the busy state, the
+//     dropped-reads row or another read, unless, alone and not found, it
+//     ends the choice (rule 2): then the notice says so, and that write is
+//     recorded as an answer's, so a read that waited across it keeps the
+//     notice field (reads.go rule 9).
+//  4. A failed read of the chosen source that applies marks the rows shown
+//     (stale) on both surfaces: a read of the chosen view refused, unable to
+//     reach the host, or not found without ending the choice, or a Results
+//     list that failed while the rows are not the newest results the client
+//     last received (latest). Such a list owes one snapshot as a recovery
+//     snapshot is owed, until one is sent, unless a snapshot is in flight
+//     (reads.go rule 2). The marker clears when rows of the chosen source
+//     show (showResults) or the operator chooses another source; choosing
+//     the same source again keeps it until that read's rows show
+//     (chooseResults).
 type resultsChoice struct {
 	// name is the saved view chosen, or empty for the newest results.
 	name string
@@ -151,11 +134,12 @@ func (m model) readView() (model, tea.Cmd) {
 }
 
 // viewAnswer applies the answer to the client's own read of the chosen
-// view (rule 3): only to the results and their selection, unless, alone
-// and not found, it ends the choice, which also sets the notice (rule 2),
-// and then sends the read wanted meanwhile, if a view is still chosen.
-// The notice it sets is recorded, as answered records an operator's, so a
-// read that waited keeps it (reads.go rule 9).
+// view (rule 3): to the results and their selection, unless, alone and not
+// found, it ends the choice, which also sets the notice (rule 2), and then
+// sends the read wanted meanwhile, if a view is still chosen. That notice
+// write is recorded, as answered records an operator answer's, so a read
+// that waited across it keeps the notice field as it stands at delivery
+// (reads.go rule 9), whatever the client shows there by then.
 func (m model) viewAnswer(msg response) (model, tea.Cmd) {
 	chosen := m.choice.name
 	if m = m.resultsAnswer(msg); m.choice.name != chosen {

@@ -245,8 +245,8 @@ func owesBoard(steps []int, window [2]int) bool {
 // The same schedules check rule 9 against when each read was asked for,
 // sent, and answered: a read asked for before a loss is never sent after
 // it; an answer to a read that waited for the slot leaves the notice as it
-// was when an answer set it meanwhile, unless it is a rejection and no
-// notice was shown, and leaves a focused group as the operator left it
+// stands at delivery when an answer set it meanwhile, unless it is a
+// rejection and no notice was shown, and leaves a focused group as the operator left it
 // while the read waited; it leaves a view opened meanwhile as well, and a
 // snapshot that applies while the results are a view's leaves the view's
 // rows and has the client read the view again, where main replaces them

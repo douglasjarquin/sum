@@ -16,58 +16,45 @@ import (
 //
 // What the client shows of a connection comes from four reads: a snapshot,
 // a connection list, an inspection, and a grant list. The host answers
-// concurrent requests in any order, so:
+// concurrent requests in any order, so the client orders them. These rules
+// say what the code does; the architecture note on ordered reads in
+// docs/solutions names the tests that exercise each, and no rule is claimed
+// for orderings those tests do not exercise.
 //
-//  1. The client counts at most one read as in flight (sendRead), and
-//     applies only the answer whose token matches it (finishRead). Every
-//     answer, rejection, transport failure or timeout frees the slot, and so
-//     does abandoning a background read (rule 9), whose request still runs
-//     on the host but whose answer is ignored.
+//  1. One read counts as in flight (sendRead), and only the answer whose
+//     token matches it applies (finishRead). An answer, rejection,
+//     transport failure or timeout frees the slot, and so does abandoning a
+//     background read (rule 9), whose request still runs on the host but
+//     whose answer is ignored.
 //  2. A lost host, reconnection or resynchronization discards the answer in
-//     flight without resending it, as a failure (rule 6), and drops every
-//     custody state (invalidateReads). A lost host also drops, as failed,
-//     every read the operator or the projection asked for that is not yet
-//     sent (dropAsked). A discarded answer's rows, custody state and grants
-//     are never applied; the rest of it applies as any answer's does
-//     (applyDiscarded), though a snapshot sent before a resynchronization
-//     leaves the update position where the resynchronization put it
-//     (applySnapshot). The poll that finds the host again after a loss
-//     asks for a recovery snapshot only if no answer since the loss reached
-//     the host (rule 7); one told to resynchronize always asks, and either
-//     still asks for an update it reports. A recovery snapshot asked for is
-//     owed until a snapshot is sent, not until one is applied: if a loss
-//     drops it unsent, the next answered poll asks again unless a snapshot
-//     is wanted or in flight, and that snapshot keeps the notice, task group
-//     and decision page written since the first ask, as main's, sent then,
-//     would have (owedSnapshot). A snapshot that applies after an answer
-//     that wrote a list, board or item a snapshot carries was delivered
-//     while it was in flight owes a confirmation (confirm): the host may
-//     have read either first, from the snapshot's store or another, and no
-//     poll would tell, so it leaves what that answer wrote (rule 9). The
-//     confirmation is owed until a snapshot applies that was sent after
-//     every such answer, not merely until one is sent: each answered poll
-//     asks for it while no snapshot is wanted or in flight, so a host that
-//     keeps rejecting it is asked once per answered poll, and nothing is
-//     owed twice. It goes before the list of rule 5, so while the host
-//     rejects it the rows stay failed and a custody-only change waits for a
-//     snapshot to apply or a read the operator asks for; a rejection that
-//     waited behind an answer that set a notice leaves that notice (rule 9).
-//     A failed Results list that leaves rows other than the
-//     latest newest results owes a snapshot as a recovery snapshot is owed,
-//     until one is sent, unless a snapshot is already sent, not only wanted
-//     (resultsAnswer). Those two re-ask only for a snapshot never sent: if
-//     the host rejects the recovery snapshot, no other is asked for until a
-//     poll reports an update or resynchronization, the host is lost again,
-//     the operator acts, a Results list fails and owes one, even a list
-//     sent before the recovery, or a confirmation is owed; meanwhile the
-//     client itself reads only connection state again (rules 3 and 5), and
-//     the chosen view (rule 10). If the snapshot cannot reach the host, the
-//     host is lost again. A confirmation differs because what it confirms
-//     is shown on the client's own word: until one applies, a list, board
-//     or item the host may since have changed stays shown.
+//     flight as a failure (rule 6) and drops custody states
+//     (invalidateReads); a lost host also drops, as failed, the reads the
+//     operator or the projection asked for that are not yet sent
+//     (dropAsked). A discarded answer's rows, custody state and grants are
+//     not applied; the rest of it applies (applyDiscarded), though a
+//     snapshot sent before a resynchronization leaves the update position
+//     (applySnapshot).
+//     The poll that finds the host after a loss asks for a recovery
+//     snapshot when no answer since the loss reached the host (rule 7); one
+//     told to resynchronize asks too, and either takes a snapshot for an
+//     update it reports. A recovery snapshot, or the one a failed Results
+//     list owes (resultsAnswer), is owed until a snapshot is sent (owed): a
+//     poll that reports neither an update nor a resynchronization asks for
+//     it again, unless a snapshot is wanted or in flight, with the window of
+//     the first ask (owedSnapshot). Any other snapshot sent meanwhile, such
+//     as one a poll takes for an update it reports, has its own window and
+//     pays the debt. Once a recovery snapshot was sent, rejected or lost,
+//     quiet polls do not ask for it again.
+//     A snapshot that applies after an answer that wrote a list, board or
+//     item a snapshot carries was delivered while it was in flight leaves
+//     what that answer wrote (rule 9) and owes a confirmation (confirm):
+//     each answered poll asks for a snapshot while none is wanted or in
+//     flight, until one applies that owes none. The confirmation goes
+//     before the list of rule 5, so while the host rejects it the rows can
+//     stay failed.
 //  3. Each applied snapshot or list reads the inspection and grant-list
-//     targets again, and forgets a target whose connection it lacks only if
-//     it was sent after the target was set and no read the operator or the
+//     targets again, and forgets a target whose connection it lacks when it
+//     was sent after the target was set and no read the operator or the
 //     projection asked for of that target is waiting (afterRows).
 //  4. Grants are kept for the grant-list target and shown on its row at the
 //     epoch shown (shownGrants). A grant change the client makes discards a
@@ -78,72 +65,59 @@ import (
 //  5. An answered poll with no update, reconnection or resynchronization
 //     reads the list when the rows failed or idleRefreshInterval has
 //     passed, unless a snapshot or list is wanted or in flight or a snapshot
-//     is owed (rule 2), which that poll asks for instead.
+//     or confirmation is owed, which that poll asks for instead.
 //  6. A failed snapshot or list marks the rows failed until one is applied;
 //     an inspection that fails or is not applied drops its custody state; a
 //     failed grant list of the target drops its grants (readDone). The
 //     thread marks rows only when it shows some.
 //  7. The reads of rules 3 to 5 are background reads (applyBackground):
-//     they change only rows, custody states and grants, never the
-//     connectivity shown, since a client that sent no such read would not
-//     see its answer. Any other answer, applied or discarded, shows the host
-//     connected, or lost if it could not reach it (answered).
+//     they change rows, custody states and grants, and not the connectivity
+//     shown. Other answers, applied or discarded, show the host connected,
+//     or lost if they could not reach it (answered), apart from the client's
+//     own reads of a saved view (rule 10).
 //  8. A typed read is pending (typedPending) until it is answered, fails,
 //     is superseded, or is dropped. A grant read asked for another
-//     connection supersedes a typed grant read. One not yet sent is
-//     replaced (want): the newer read is pending, and named if dropped,
-//     only if the operator typed it too, so Enter on another connection
-//     leaves nothing pending or named. One already sent stops being
-//     pending, since its answer is not applied to the new target
-//     (applyGrants). A typed read is dropped when it is discarded in
-//     flight, whose answer still sets the notice and whose rows are marked
-//     failed, or when a lost host drops it unsent (dropAsked). The typed
-//     reads dropped unsent are named, by command, in a footer row of their
-//     own (droppedRow), so the notice still shows what it would without
-//     them: a change's error, a loss, or a later answer's outcome. Every
-//     loss that drops a typed read, even one already named, restarts the
-//     row's wait: it stays until the host answers, with success or a
-//     rejection, a request the operator sent after that loss, such as a
-//     change, an action, a surface read, or a typed read. A request that
-//     could not reach the host answers nothing, and snapshots, connection
-//     reads the client sends on its own or orders behind another read, and
-//     whatever reading the Connections surface sends never remove it
-//     (answered, surfaceRead).
-//  9. A background read wanted for idleRefreshInterval is overdue: it is sent
-//     before any read the operator or the projection asked for that is not
-//     yet sent, and is not abandoned once sent. An idle list is overdue when
-//     wanted, since the rows it refreshes are that old. Any other read asked
-//     for is sent when asked unless another such read or an overdue one is in
-//     flight: a background read in flight that is not overdue is abandoned
-//     for it and wanted again since it was first wanted (sendRead). Asked-for
-//     kinds take turns, which overdue reads do not move, so an asked-for read
-//     waits for the read in flight, at most one waiting read of each other
-//     kind, and at most one overdue read of each background kind. A read that
-//     waited is applied as if it had been sent when it was asked (kept): the
-//     notice an answer set, the focused task group and the decision page, if
-//     written since it was asked and before it was sent, are not replaced,
-//     since main's answer, sent then, came before them; a message the client
-//     shows on its own is not an answer's notice and is replaced. A snapshot
-//     does not replace a list, board or item an answer wrote after the
-//     snapshot was sent, nor anything selected in it: the host may have read
-//     that answer after the snapshot, and a confirmation sent after both is
-//     owed (rule 2), even when the snapshot starts a new store history: the
-//     host may have read that answer from the new store too. What is not
-//     replaced is never installed, so selections are reconciled once, against
-//     what is shown; the notice from before is put back unless the answer
-//     lost the host, or was a rejection with no notice before it
-//     (keepWritten). A store's sequence never goes back, so a snapshot of the
-//     history it was sent in, below the sequence the client knew when it sent
-//     it, was read from a store that replaced that one: it starts a new
-//     history exactly as a resynchronization does, before it is applied
-//     (handleResponse). Any snapshot that applies sets the update position to
-//     its own sequence, unless it was sent in a history since left
-//     (applySnapshot).
+//     connection supersedes a typed grant read: one not yet sent is
+//     replaced (want), and the newer read is pending only if the operator
+//     typed it too; one already sent stops being pending (applyGrants). A
+//     typed read is dropped when it is discarded in flight or when a lost
+//     host drops it unsent (dropAsked); those dropped unsent are named, by
+//     command, in a footer row of their own (droppedRow). A loss that drops
+//     a typed read restarts the row's wait: it stays until the host
+//     answers, with success or a rejection, a request the operator sent
+//     after that loss (answered, surfaceRead).
+//  9. A background read wanted for idleRefreshInterval is overdue: it is
+//     sent before the reads the operator or the projection asked for that
+//     are not yet sent, and is not abandoned once sent; an idle list is
+//     overdue when wanted. Another read asked for is sent when asked unless
+//     another such read or an overdue one is in flight; a background read in
+//     flight that is not overdue is abandoned for it and wanted again since
+//     it was first wanted (sendRead). Asked-for kinds take turns, which
+//     overdue reads do not move.
+//     A read that waited is applied as if it had been sent when last asked
+//     for (kept, keepWritten), from the log of the pieces answers and the
+//     operator wrote (written). For the notice, the focused task group and
+//     the decision page, a recorded write between the read's last ask and
+//     its send keeps the piece as it stands at delivery, whoever wrote the
+//     value in it then. A message the client shows on its own is not
+//     recorded, so after such a write it stays too and can hide a
+//     rejection, and with no recorded write in that window the answer
+//     replaces it. The notice is not put back when the answer could not
+//     reach the host, or when it is a rejection and the notice at delivery
+//     is empty. A snapshot replaces each list, board or item written before
+//     it was sent, and leaves, with their selections, those an answer wrote
+//     after it was sent, even when it starts a new store history, owing the
+//     confirmation of rule 2. What is not replaced is not installed, so
+//     selections are reconciled once, against what is shown.
+//     A snapshot of the history it was sent in, below the sequence the
+//     client knew when it sent it, starts a new history as a
+//     resynchronization does, before it is applied (handleResponse). A
+//     snapshot that applies sets the update position to its own sequence,
+//     unless it was sent in a history since left (applySnapshot).
 //  10. While the operator has chosen a saved view as the results, a
 //     snapshot leaves them, and the client reads the view once more on its
 //     own (results.go): that read is not a connection read, takes no part
-//     in the slot, and, like a background read, never changes connectivity
-//     or any other read.
+//     in the slot, and does not change connectivity or another read.
 type readKind int
 
 const (
@@ -210,8 +184,8 @@ type connectionReads struct {
 
 	// askedAt is written.count when each kind was last asked for by the
 	// operator or the projection, and inFlightAsked and inFlightSent the
-	// counts when the read in flight was asked for and sent: what was
-	// written between the two is kept (rule 9).
+	// counts when the read in flight was asked for and sent: the writes
+	// recorded between the two decide what its answer keeps (rule 9).
 	askedAt       [readKinds]uint64
 	inFlightAsked uint64
 	inFlightSent  uint64
@@ -227,9 +201,10 @@ type connectionReads struct {
 
 	// owed is set when a poll asks for a recovery snapshot, or a failed
 	// Results list owes one, until a snapshot is sent, and owedAt is
-	// written.count at that ask. confirm is set while the last snapshot
-	// applied was sent before a list, board or item it left shown, until
-	// one sent after them applies (rule 2).
+	// written.count at that ask, which only owedSnapshot uses. confirm is
+	// set while the last snapshot applied left shown a list, board or item
+	// an answer wrote while it was in flight, until a snapshot applies that
+	// owes none (rule 2).
 	owed    bool
 	owedAt  uint64
 	confirm bool
@@ -316,9 +291,11 @@ func (m model) snapshot() (model, tea.Cmd) { return m.wantRead(readSnapshot, "")
 
 // owedSnapshot asks for a snapshot owed and not yet sent: a recovery
 // snapshot a loss dropped unsent, or the one a failed Results list owes
-// (rule 2). Main sent it when the poll first asked for it, so it keeps what
-// was written since that ask, not since this one. A confirmation alone is
-// asked for now.
+// (rule 2). Main sent it when it was first asked for, so this re-ask keeps
+// what was written since that first ask, not since this one. Only this
+// re-ask uses that window: another snapshot sent meanwhile, such as one a
+// poll takes for an update it reports, has its own and pays the debt. A
+// confirmation alone is asked for now.
 func (m model) owedSnapshot() (model, tea.Cmd) {
 	if !m.reads.owed {
 		return m.snapshot()
@@ -801,14 +778,15 @@ func (m model) pruneWritten() model {
 }
 
 // kept is the pieces an answer to a read asked for at written count asked
-// and sent at sent leaves as something else wrote them (rule 9): the
-// notice, the task group and the decision page written between the two,
+// and sent at sent does not replace (rule 9): the notice, the task group
+// and the decision page when a write of them was recorded between the two,
 // since main sent that read when it was asked for, and each list, board or
-// item written after it was sent, which the host may have read after it,
-// even when the answer starts a new store history: the host may have read
-// that list from the new store too. Each place an answer replaces a piece
-// consults this set, so a piece the answer does not replace is unaffected:
-// only a snapshot replaces lists (applySnapshot).
+// item an answer wrote after it was sent, which the host may have read
+// after it, even when the answer starts a new store history: the host may
+// have read that list from the new store too. A piece kept stays as it
+// stands at delivery, whoever wrote its value by then (keepWritten). Each
+// place an answer replaces a piece consults this set; only a snapshot
+// replaces lists (applySnapshot).
 func (m model) kept(asked, sent uint64) pieces {
 	var k pieces
 	for _, write := range m.written.between(asked, m.written.count) {
@@ -824,22 +802,25 @@ func (m model) kept(asked, sent uint64) pieces {
 // (rule 2). The host may have read it before or after that snapshot, from
 // the snapshot's store or one that replaced it or that it replaced, at any
 // sequence, and no poll would tell, so the snapshot, applied, owes a
-// confirmation the host reads after both. A read of a saved view, which a
-// snapshot never replaces (results.go), is not such an answer.
+// confirmation the host reads after both. A read of a saved view, whose
+// rows a snapshot does not replace while it is chosen (results.go), is not
+// such an answer.
 func (w written) owesSnapshot(sent uint64) bool {
 	return slices.ContainsFunc(w.between(sent, w.count), func(write pieceWrite) bool { return write.piece >= pieceResults })
 }
 
 // keepWritten runs after the answer to a read was applied keeping k (see
-// kept), with before the model before it. The decision page and the lists
-// kept were never replaced, so applySnapshot and
-// reconcileSelections derived every selection from what is shown once;
-// this puts back the operator's focused task group, which
-// reconcileSelections writes, and the notice.
+// kept), with before the model just before delivery. The decision page and
+// the lists kept were not replaced, so applySnapshot and
+// reconcileSelections derived the selections once, from what is shown;
+// this puts back the focused task group, which reconcileSelections writes,
+// and the notice, as they stood at delivery. The record says only that a
+// piece was written in the window, not who wrote the value it holds now, so
+// a message the client showed on its own after that write is put back too.
 //
-// The notice is put back too, unless the answer could not reach the host,
-// whose loss is the latest news, or it is a rejection and the notice before
-// it was empty, so a rejected read that waited still shows.
+// The notice is not put back when the answer could not reach the host,
+// whose loss is the latest news, or when it is a rejection and the notice
+// before it was empty, so that rejection shows.
 func (m model) keepWritten(before model, k pieces, lost, rejected bool) model {
 	if k.has(pieceTaskGroup) {
 		m.taskGroup = before.taskGroup

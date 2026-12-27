@@ -884,10 +884,11 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	case (m.reads.owed || m.reads.confirm) && !m.reads.pending(readSnapshot):
 		// A recovery snapshot a loss dropped unsent is still owed (see
 		// dropAsked), so this poll asks for it even if another answer
-		// reached the host meanwhile. It is never asked for again once
-		// sent: a recovery snapshot the host rejected is not retried on
-		// polls with no update. A confirmation is asked for until one
-		// applies (rule 2).
+		// reached the host meanwhile, with the window of its first ask.
+		// Once one is sent, polls with no update do not ask for it again: a
+		// recovery snapshot the host rejected is not retried on them. A
+		// confirmation is asked for until a snapshot applies that owes none
+		// (rule 2).
 		m, read = m.owedSnapshot()
 	case (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList):
 		// Connection-only upkeep: the list, a background read (rule 7), so
