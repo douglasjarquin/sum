@@ -28,31 +28,57 @@ func (m model) gotoSurface(surface string) (model, tea.Cmd) {
 	m.scroll = 0
 	m.bodyFocus = true
 	m.input.Blur()
-	return m, m.surfaceReadCommand()
+	if surface == "Results" {
+		// Opening Results chooses the newest results (see results.go).
+		m = m.chooseResults("")
+	}
+	return m.surfaceRead()
 }
 
-func (m model) surfaceReadCommand() tea.Cmd {
+// surfaceRead reads what the open surface shows: on Results, the newest
+// results while they are chosen; a saved view chosen is read again after
+// the snapshot a refresh takes (readView).
+func (m model) surfaceRead() (model, tea.Cmd) {
 	req := func(command string) tea.Cmd {
 		return m.request(protocol.Request{Command: command, Space: m.space}, false)
 	}
 	switch m.surface {
 	case "Tasks", "Usage":
-		return req("board")
+		return m, req("board")
 	case "Routines":
-		return req("routine-list")
+		return m, req("routine-list")
 	case "Connections":
-		return tea.Batch(req("list-connections"), req("list-provider-questions"))
+		// Reading Connections, on opening it or on a refresh there, never
+		// removes the dropped-reads row (rule 8): neither its list, which
+		// can wait for the slot, nor the provider questions sent with it.
+		m, list := m.wantRead(readList, "")
+		questions := req("list-provider-questions")
+		return m, tea.Batch(list, func() tea.Msg {
+			msg := questions().(response)
+			msg.operator = false
+			return msg
+		})
 	case "Results":
-		return req("list-results")
+		if m.choice.name != "" {
+			return m, nil
+		}
+		return m.readResults(protocol.Request{Command: "list-results", Space: m.space})
 	case "Memory":
-		return m.request(protocol.Request{Command: "list-memory-sources", Space: m.space, ProjectRoot: m.activeProject}, false)
+		return m, m.request(protocol.Request{Command: "list-memory-sources", Space: m.space, ProjectRoot: m.activeProject}, false)
 	case "Skills":
-		return m.request(protocol.Request{Command: "list-skill-sources", Space: m.space, ProjectRoot: m.activeProject}, false)
+		return m, m.request(protocol.Request{Command: "list-skill-sources", Space: m.space, ProjectRoot: m.activeProject}, false)
 	case "Views":
-		return req("list-views")
+		return m, req("list-views")
 	default:
 		return m.snapshot()
 	}
+}
+
+// refresh takes a snapshot and reads the open surface.
+func (m model) refresh() (model, tea.Cmd) {
+	m, snapshot := m.snapshot()
+	m, surface := m.surfaceRead()
+	return m, tea.Batch(snapshot, surface)
 }
 
 func memoryKey(memory store.Memory) string {
@@ -312,20 +338,7 @@ func (m model) reconcileSelections() model {
 	} else {
 		m.selectedQuestionID = ""
 	}
-	if len(m.results) > 0 {
-		found := false
-		for _, result := range m.results {
-			if result.ID == m.selectedResultID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			m.selectedResultID = m.results[0].ID
-		}
-	} else {
-		m.selectedResultID = 0
-	}
+	m = m.reconcileResult()
 	if len(m.routines) > 0 {
 		found := false
 		for _, routine := range m.routines {
@@ -758,8 +771,9 @@ func (m model) inspectSelectedConnection() (model, tea.Cmd) {
 		m.notice = "No connection is focused"
 		return m, nil
 	}
-	inspect := m.request(protocol.Request{Command: "inspect-connection", Space: m.space, ConnectionID: connection.ConnectionID}, false)
-	grants := m.request(protocol.Request{Command: "list-connection-grants", Space: m.space, ConnectionID: connection.ConnectionID}, false)
+	id := connection.ConnectionID
+	m, inspect := m.wantRead(readInspection, id)
+	m, grants := m.wantRead(readGrants, id)
 	return m, tea.Batch(inspect, grants)
 }
 
@@ -935,6 +949,7 @@ func (m model) handleSurfaceKey(msg tea.KeyPressMsg) (bool, model, tea.Cmd) {
 				}
 			}
 			m.taskGroup = groups[moveIndex(index, -1, len(groups))]
+			m.written.wrote(pieceTaskGroup)
 			m.scroll = 0
 			if tasks := narrowGroupTasks(m.board, m.taskGroup); len(tasks) > 0 {
 				m.selectedTaskID = tasks[0].ID
@@ -949,6 +964,7 @@ func (m model) handleSurfaceKey(msg tea.KeyPressMsg) (bool, model, tea.Cmd) {
 				}
 			}
 			m.taskGroup = groups[moveIndex(index, 1, len(groups))]
+			m.written.wrote(pieceTaskGroup)
 			m.scroll = 0
 			if tasks := narrowGroupTasks(m.board, m.taskGroup); len(tasks) > 0 {
 				m.selectedTaskID = tasks[0].ID

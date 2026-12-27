@@ -37,12 +37,13 @@ func (m model) View() tea.View {
 		headerCount = 2
 	}
 	composerCount := composerHeight(height)
-	footerCount := 2
+	footerLines := m.renderFooter(width)
+	footerCount := len(footerLines)
 	bodyCount := max(0, height-headerCount-composerCount-footerCount)
 	header := fitLineCount(m.renderHeader(width, height), headerCount, width)
 	body := fitLineCount(m.visibleBody(width, bodyCount), bodyCount, width)
 	composer := fitLineCount(strings.Split(strings.TrimSuffix(m.input.View(), "\n"), "\n"), composerCount, width)
-	footer := fitLineCount(m.renderFooter(width), footerCount, width)
+	footer := fitLineCount(footerLines, footerCount, width)
 	lines := make([]string, 0, height)
 	lines = append(lines, header...)
 	lines = append(lines, body...)
@@ -68,7 +69,11 @@ func (m model) bodyHeight() int {
 	} else if height < 14 {
 		headerCount = 2
 	}
-	return max(0, height-headerCount-composerHeight(height)-2)
+	width := m.width
+	if width <= 0 {
+		width = 80
+	}
+	return max(0, height-headerCount-composerHeight(height)-len(m.renderFooter(width)))
 }
 
 func fitLineCount(lines []string, count, width int) []string {
@@ -185,6 +190,11 @@ func headerFirstLine(width int, space, host, state string) string {
 	if available >= 1 {
 		return prefix + fitHeaderTail(host, available) + suffix
 	}
+	// The state says what the client is waiting for, so the space and host
+	// give way to it first.
+	if room := limit - lipgloss.Width(suffix); room >= 1 {
+		return fitHeaderText(prefix+host, room) + suffix
+	}
 	return fitHeaderText(prefix+host+suffix, limit)
 }
 
@@ -234,6 +244,9 @@ func (m model) renderHeader(width, height int) []string {
 	} else if m.busy {
 		state += " · host request in flight"
 	}
+	if m.reads.typedPending() {
+		state += " · read pending"
+	}
 	focus := "composer"
 	if m.bodyFocus {
 		focus = "body"
@@ -273,6 +286,12 @@ func (m model) renderFooter(width int) []string {
 	shortcut := m.ctrlRShortcut()
 	if shortcut != "" && width >= 50 {
 		keys = send + " · " + shortcut + " · Ctrl+J newline · Ctrl+P palette · Tab focus · Ctrl+O surface · /help · Esc detach"
+	}
+	// The typed reads a loss dropped are named on a row of their own, so
+	// the notice row keeps whatever an answer, a change's failure, or a
+	// recovery warning wrote (rule 8).
+	if dropped := m.reads.droppedRow(max(1, width-1)); dropped != "" {
+		return []string{notice, dropped, keys}
 	}
 	return []string{notice, keys}
 }
@@ -461,8 +480,8 @@ func (m model) renderLegacyProjections(width int) []string {
 		lines = append(lines, fmt.Sprintf("Skill %s · content version %s", safeText(m.skill.Source.Name), safeText(m.skill.Version)))
 		lines = appendWrapped(lines, safeText(m.skill.Content), width)
 	}
-	if m.view != nil {
-		lines = append(lines, fmt.Sprintf("View %s (revision %d)", safeText(m.view.Name), m.view.Revision))
+	lines = append(lines, m.resultsHeading()...)
+	if m.resultsFrom != nil {
 		for _, result := range m.results {
 			lines = append(lines, fmt.Sprintf("Result %d · %s · origin %s", result.ID, safeText(result.Kind), safeText(result.Origin)))
 			lines = appendWrapped(lines, safeText(result.Content), width)
@@ -508,6 +527,9 @@ func (m model) renderLegacyProjections(width int) []string {
 		for _, line := range strings.Split(strings.TrimSuffix(b.String(), "\n"), "\n") {
 			lines = appendWrapped(lines, line, width)
 		}
+	}
+	if m.reads.rowsFailed && len(m.connections) > 0 {
+		lines = append(lines, staleRows)
 	}
 	for _, connection := range m.connections {
 		lines = append(lines, fmt.Sprintf("Connection %s · %s · %s · health %s · %s", safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.HealthState), safeText(connection.AccountLabel)))
@@ -921,7 +943,7 @@ func resultArtifactLocation(artifactHost string) string {
 }
 
 func (m model) renderResults(width int) []string {
-	lines := []string{"Results · Enter inspect · e export"}
+	lines := append([]string{"Results · Enter inspect · e export"}, m.resultsHeading()...)
 	if m.resultsTruncated {
 		lines = append(lines, "Result projection is explicitly truncated; narrow history with a saved view")
 	}
@@ -1086,31 +1108,52 @@ func (m model) renderViews(width int) []string {
 	return lines
 }
 
+// staleRows marks connection rows the latest snapshot or list failed to
+// replace.
+const staleRows = "Connections as last read · the latest read failed"
+
 func (m model) renderConnections(width int) []string {
 	lines := []string{"Connections · Enter inspect · p/u pause/resume · y/n answer focused question · t targeted reply"}
+	if m.reads.rowsFailed {
+		lines = append(lines, staleRows)
+	}
 	if len(m.connections) == 0 {
 		lines = append(lines, "No connections")
 	}
+	selected := m.selectedConnection()
 	for _, connection := range m.connections {
 		mark := "  "
-		if connection.ConnectionID == m.selectedConnectionID {
+		if connection.ConnectionID == selected.ConnectionID {
 			mark = "> "
 		}
-		lines = append(lines, fmt.Sprintf("%s%s · %s · status %s · health %s · account %s · epoch %s", mark, safeText(connection.ConnectionID), safeText(connection.Provider), safeText(connection.Status), safeText(connection.HealthState), safeText(connection.AccountLabel), safeText(connection.AccountEpoch)))
+		// Health comes right after the ID, so it fits 80 columns.
+		lines = append(lines, fmt.Sprintf("%s%s · health %s · status %s · %s · account %s · epoch %s", mark, safeText(connection.ConnectionID), safeText(connection.HealthState), safeText(connection.Status), safeText(connection.Provider), safeText(connection.AccountLabel), safeText(connection.AccountEpoch)))
 	}
 	if connection := m.selectedConnection(); connection != nil {
 		lines = append(lines, fmt.Sprintf("Connection detail %s · workspace %s · actions %s · events %s", safeText(connection.ConnectionID), safeText(connection.WorkspaceLabel), safeText(strings.Join(connection.SupportedActions, ",")), safeText(strings.Join(connection.EventCapabilities, ","))))
 		credentialState := m.credentialStates[connection.ConnectionID]
-		if credentialState == "" {
+		switch {
+		case credentialState != "":
+		case m.reads.inspecting(connection.ConnectionID):
+			credentialState = "unknown (reading)"
+		default:
 			credentialState = "unknown (inspect connection)"
 		}
 		lines = append(lines, "Credential custody state "+safeText(credentialState))
 		if connection.HealthReason != "" {
 			lines = append(lines, "Health reason "+safeText(connection.HealthReason))
 		}
-	}
-	for _, grant := range m.connectionGrants {
-		lines = append(lines, fmt.Sprintf("Grant %s · %s · kind %s · revoked %t", safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind), grant.RevokedAt != 0))
+		if m.reads.grantsFailed && connection.ConnectionID == m.reads.grantTarget {
+			lines = append(lines, "Grants unknown · the latest grant read failed · Enter reads them again")
+		}
+		for _, grant := range m.shownGrants(*connection) {
+			// The state comes first, so it fits 80 columns.
+			state := "live"
+			if grant.RevokedAt != 0 {
+				state = "revoked"
+			}
+			lines = append(lines, fmt.Sprintf("Grant %s · %s · %s · kind %s", state, safeText(grant.GrantID), safeText(grant.ActionID), safeText(grant.GrantKind)))
+		}
 	}
 	if m.pendingAuthorization.url != "" {
 		lines = append(lines, "Authorization in progress · attempt "+safeText(m.pendingAuthorization.attemptID))

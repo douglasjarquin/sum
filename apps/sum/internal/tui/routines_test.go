@@ -76,7 +76,7 @@ func TestRoutineProjectionAndDetailRendering(t *testing.T) {
 		Runs:        []store.RoutineRun{{RunID: 8, State: "completed", CurrentStepIndex: 1, StartedAt: 1767229201000, FinishedAt: 1767229202000}},
 	}
 	m := model{}
-	next, _ := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, Routines: []store.RoutineView{view}}}})
+	next, _ := answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, Routines: []store.RoutineView{view}}}})
 	m = next.(model)
 	if len(m.routines) != 1 || m.routines[0].Routine.RoutineID != "rt_1" {
 		t.Fatalf("routine snapshot projection: %+v", m.routines)

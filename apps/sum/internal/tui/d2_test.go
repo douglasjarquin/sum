@@ -136,7 +136,7 @@ func TestD2DraftSelectionAndReplyTargetSurviveResizeAndHostUpdates(t *testing.T)
 	updated := d2Board()
 	updated.Working[0].Revision++
 	snapshot := store.Snapshot{Sequence: 9, Board: updated, Results: []store.Result{}, Projects: []store.Project{}, SkillSources: []store.SkillSource{}, Views: []store.View{}, Decisions: []store.Decision{{ID: 99, Revision: 1, Name: "new", Content: "do not steal focus"}}, ProviderQuestions: []store.ProviderQuestion{{QuestionID: "pq_new", State: "pending"}}}
-	next, cmd := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &snapshot}})
+	next, cmd := answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: &snapshot}})
 	m = next.(model)
 	if cmd != nil {
 		t.Fatal("snapshot unexpectedly started a command")
@@ -374,6 +374,10 @@ func d2Client(socket, space, outbox string) model {
 	return model{socket: socket, space: space, outbox: outbox, input: input, width: 100, height: 30, surface: "Thread", replyTarget: threadReplyTarget(), taskGroup: store.GroupWaiting}
 }
 
+// driveD2Response delivers cmd's host response and returns the model as that
+// response alone leaves it: it never runs a host request the model sends in
+// reply, so a test checks the screen before anything that request would
+// change (see dropFollowUps).
 func driveD2Response(t *testing.T, m model, cmd tea.Cmd) model {
 	t.Helper()
 	if cmd == nil {
@@ -385,12 +389,30 @@ func driveD2Response(t *testing.T, m model, cmd tea.Cmd) model {
 		t.Fatalf("host command returned %T", msg)
 	}
 	next, _ := m.Update(response)
-	return next.(model)
+	return dropFollowUps(m, next.(model))
+}
+
+// dropFollowUps abandons the connection-state reads after sent or newly
+// wanted in reply to the response that turned before into after, since the
+// d2 tests never run the requests a model sends in reply. A read sent and
+// never answered would otherwise hold the read slot, and the test's next
+// read would wait behind it forever.
+func dropFollowUps(before, after model) model {
+	if after.reads.inFlight && after.reads.token != before.reads.token {
+		after.reads.inFlight = false
+	}
+	for kind := range readKinds {
+		if after.reads.wanted[kind] && !before.reads.wanted[kind] {
+			after.reads.drop(kind)
+		}
+	}
+	return after
 }
 
 func refreshD2Client(t *testing.T, m model) model {
 	t.Helper()
-	return driveD2Response(t, m, m.snapshot())
+	m, cmd := m.snapshot()
+	return driveD2Response(t, m, cmd)
 }
 
 func submitD2Text(t *testing.T, m model, text string) model {
@@ -498,12 +520,11 @@ func TestD2ReconnectPollReportsSequenceGapAndSnapshotRestoresProjection(t *testi
 	if msg.err != nil || msg.updates == nil || !msg.updates.Resnapshot {
 		t.Fatalf("sequence-ahead cursor did not request resnapshot: %+v %v", msg.updates, msg.err)
 	}
-	next, cmd := m.Update(msg)
-	m = next.(model)
-	if cmd == nil || m.sequence != 0 {
-		t.Fatalf("resnapshot did not reset cursor before restoring: sequence=%d cmd=%v", m.sequence, cmd)
+	m, read := pollReads(t, m, msg)
+	if read == nil || m.sequence != 0 {
+		t.Fatalf("resnapshot did not reset cursor before restoring: sequence=%d read=%v", m.sequence, read != nil)
 	}
-	m = refreshD2Client(t, m)
+	m = settleReads(t, m, read)
 	if m.sequence == 1<<40 || m.disconnectSeen {
 		t.Fatalf("snapshot recovery failed: sequence=%d disconnected=%t", m.sequence, m.disconnectSeen)
 	}
@@ -1052,7 +1073,7 @@ func TestD2KeyboardOnlySubmitInspectAnswerAndResultWorkflow(t *testing.T) {
 		t.Fatal("Enter did not submit the pasted thread draft")
 	}
 	m = driveD2Response(t, m, cmd)
-	for cmd = m.snapshot(); cmd != nil; cmd = nil {
+	if m, cmd = m.snapshot(); cmd != nil {
 		m = driveD2Response(t, m, cmd)
 	}
 	m = refreshD2ClientUntil(t, m, func(candidate model) bool {
@@ -1347,7 +1368,7 @@ func TestD2ConnectionSurfaceShowsAnActiveConnectionsUnverifiedCredential(t *test
 	reason := "oauth credential was renewed but its account could not be verified yet, so it is not used"
 	m := model{width: 120, height: 30, surface: "Connections", connections: []store.Connection{{ConnectionID: "cn_1", Provider: "google", Status: "active", HealthState: "unverified", HealthReason: reason, AccountLabel: "Research"}}, selectedConnectionID: "cn_1", credentialStates: map[string]string{"cn_1": "unverified"}}
 	content := m.View().Content
-	for _, want := range []string{"status active · health unverified", "Credential custody state unverified", "Health reason " + reason} {
+	for _, want := range []string{"health unverified · status active", "Credential custody state unverified", "Health reason " + reason} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("connection surface missing %q:\n%s", want, content)
 		}

@@ -25,7 +25,8 @@ func TestApprovedSecondClientResynchronizes(t *testing.T) {
 	defer func() { h.Close(); <-done }()
 	socket := filepath.Join(dir, "host.sock")
 	m := model{socket: socket, space: "work"}
-	initial := m.snapshot()().(response)
+	m, read := m.snapshot()
+	initial := read().(response)
 	next, _ := m.Update(initial)
 	m = next.(model)
 	_, err = protocol.Call(context.Background(), socket, protocol.Request{Command: "send", Space: "work", RequestID: "send-1", Text: "Inspect the build"})

@@ -102,7 +102,7 @@ func TestReconnectSnapshotShowsIdleRetry(t *testing.T) {
 		t.Fatalf("retry hint stayed visible while busy: %q", rendered)
 	}
 	m.busy = false
-	next, cmd = m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
+	next, cmd = answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{
 		ThreadID: 1, ThreadRevision: 2, Sequence: 1,
 		Messages: []store.Message{{ID: 1, Text: "Remember the disconnect"}},
 		Attempts: []store.Attempt{{ID: 1, MessageID: 1, State: "pending"}},

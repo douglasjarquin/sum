@@ -53,7 +53,7 @@ func TestConnectionCommandsParseExactProviderQuestionSettlement(t *testing.T) {
 func TestConnectionSnapshotAndQuestionRenderWithoutReceiptLoss(t *testing.T) {
 	m := model{width: 100, height: 40}
 	question := store.ProviderQuestion{QuestionID: "pq_1", ConnectionID: "cn_1", State: "pending", ProviderAction: "notion.confirm_write", Target: jsontext.Value(`{"page_id":"page-1"}`), Choices: []string{"allow", "decline"}, PriorCompletedStepReceipts: jsontext.Value(`[{"step":"write","state":"confirmed"}]`), ContinuationRef: "continuation-1", CreatedAt: time.Now().UnixMilli()}
-	next, _ := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, Connections: []store.Connection{{ConnectionID: "cn_1", Provider: "notion", Status: "active", HealthState: "ready", AccountLabel: "Research"}}, ProviderQuestions: []store.ProviderQuestion{question}}}})
+	next, _ := answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, Connections: []store.Connection{{ConnectionID: "cn_1", Provider: "notion", Status: "active", HealthState: "ready", AccountLabel: "Research"}}, ProviderQuestions: []store.ProviderQuestion{question}}}})
 	m = next.(model)
 	rendered := m.View().Content
 	for _, want := range []string{"Connection cn_1 · notion · active · health ready · Research", "Provider question pq_1 · pending · notion.confirm_write", "choices allow,decline", `Target {"page_id":"page-1"}`, `Prior completed steps [{"step":"write","state":"confirmed"}]`, "Continuation continuation-1"} {
@@ -77,7 +77,7 @@ func TestProviderQuestionProjectionKeepsNewerSettlementAndEpochDistinctRows(t *t
 	pendingNewEpoch := pendingOldEpoch
 	pendingNewEpoch.QuestionID = "pq_new"
 	pendingNewEpoch.AccountEpoch = "ae_new"
-	next, _ := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, ProviderQuestions: []store.ProviderQuestion{pendingOldEpoch, pendingNewEpoch, pendingNewEpoch}}}})
+	next, _ := answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, ProviderQuestions: []store.ProviderQuestion{pendingOldEpoch, pendingNewEpoch, pendingNewEpoch}}}})
 	m = next.(model)
 	if len(m.questions) != 2 {
 		t.Fatalf("projection duplicated exact question identity: %+v", m.questions)
@@ -89,7 +89,7 @@ func TestProviderQuestionProjectionKeepsNewerSettlementAndEpochDistinctRows(t *t
 	next, _ = m.Update(response{command: "settle-provider-question", value: protocol.Response{ProviderQuestion: &settledNew}})
 	m = next.(model)
 	staleSnapshot := &store.Snapshot{Sequence: 2, ProviderQuestions: []store.ProviderQuestion{pendingOldEpoch, pendingNewEpoch}}
-	next, _ = m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: staleSnapshot}})
+	next, _ = answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: staleSnapshot}})
 	m = next.(model)
 	if len(m.questions) != 2 {
 		t.Fatalf("projection lost epoch-distinct questions: %+v", m.questions)
@@ -106,7 +106,7 @@ func TestProviderQuestionProjectionKeepsNewerSettlementAndEpochDistinctRows(t *t
 func TestRenderedProviderQuestionContainsExactAnswerCommandIdentity(t *testing.T) {
 	m := model{width: 140, height: 40}
 	question := store.ProviderQuestion{QuestionID: "pq_render", ConnectionID: "cn_1", AccountEpoch: "ae_1", State: "pending", ProviderRequestID: "provider-request-render", ProviderRequestVersion: 9, ProviderAction: "notion.confirm_write", Choices: []string{"allow", "decline"}, Target: jsontext.Value(`{}`), ExpiresAt: 1735689600000}
-	next, _ := m.Update(response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, ProviderQuestions: []store.ProviderQuestion{question}}}})
+	next, _ := answerRead(t, m, response{command: "snapshot", value: protocol.Response{Snapshot: &store.Snapshot{Sequence: 1, ProviderQuestions: []store.ProviderQuestion{question}}}})
 	m = next.(model)
 	content := m.View().Content
 	if !strings.Contains(content, "Provider request provider-request-render · version 9 · expires 2025-01-01T00:00:00Z UTC (1735689600000)") {

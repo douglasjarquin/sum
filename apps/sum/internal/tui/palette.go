@@ -33,7 +33,7 @@ func (m model) paletteActions() []paletteAction {
 	}
 	actions = append(actions,
 		paletteAction{id: "refresh", title: "Refresh host projection", detail: "snapshot and open surface", run: func(m model) (model, tea.Cmd) {
-			return m, tea.Batch(m.snapshot(), m.surfaceReadCommand())
+			return m.refresh()
 		}},
 		paletteAction{id: "editor", title: "Edit draft in external editor", detail: "$VISUAL or $EDITOR", run: func(m model) (model, tea.Cmd) {
 			return m.openComposerEditor()
@@ -45,7 +45,7 @@ func (m model) paletteActions() []paletteAction {
 		actions = append(actions, paletteAction{id: "project." + name, title: "Select project " + name, detail: root, run: func(m model) (model, tea.Cmd) {
 			m.activeProject = root
 			m = m.reconcileSelections()
-			return m, m.surfaceReadCommand()
+			return m.surfaceRead()
 		}})
 	}
 	switch m.surface {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,7 +37,37 @@ type response struct {
 	// attempt the request was about, when it named them.
 	connectionID string
 	attemptID    string
+	// readToken identifies the connection-state read this answers (see
+	// sendRead); it is zero for every other request.
+	readToken uint64
+	// history and known are the model's when the request was sent. The host
+	// reads the answer when it serves the request, which can be later: from
+	// that store history at that sequence or later, or from a store that
+	// replaced it (handleResponse).
+	history uint64
+	known   int64
+	// losses is the model's count of lost hosts when the request was sent.
+	losses uint64
+	// operator is set for a request the operator made: any request but a
+	// connection-state read or the provider questions reading the
+	// Connections surface sends (surfaceRead), and a connection-state read
+	// the operator typed (rule 8).
+	operator bool
+	// keep is the pieces applying this answer to a read that waited for
+	// the slot leaves as they are (see kept).
+	keep pieces
+	// resultsRead numbers a read of results among those sent, name is the
+	// saved view an open-view reads, and own marks the client's own read
+	// of the chosen view (see results.go).
+	resultsRead uint64
+	name        string
+	own         bool
 }
+
+// initialSnapshot asks Update for the first snapshot. Init cannot record a
+// read as in flight, so it sends this instead of the read.
+type initialSnapshot struct{}
+
 type pollTick struct{}
 type pollResponse struct {
 	updates *store.Updates
@@ -106,6 +137,7 @@ type model struct {
 	projects                []store.Project
 	connections             []store.Connection
 	connectionGrants        []store.ConnectionGrant
+	grantsFor               string
 	questions               []store.ProviderQuestion
 	routines                []store.RoutineView
 	routine                 *store.RoutineView
@@ -169,6 +201,24 @@ type model struct {
 	// drops it (see applyConnections), and an inspection of another account
 	// epoch than the one shown is not applied (see applyInspection).
 	credentialStates map[string]string
+	// reads tracks the connection-state reads (see reads.go), and clock
+	// gives the time they are sent; nil means time.Now.
+	reads connectionReads
+	clock func() time.Time
+	// written records writes of what an answer to a read that waited would
+	// otherwise undo (see keepWritten).
+	written written
+	// history counts the resynchronizations: a store sequence is comparable
+	// only with another from the same history, and a resynchronization
+	// starts a new one. known is the highest sequence of this history a poll
+	// reported or a snapshot read from it applied.
+	history uint64
+	known   int64
+	// resultsFrom is the saved view the results were read from, or nil for
+	// the newest results, and choice the operator's choice of results (see
+	// results.go).
+	resultsFrom *store.View
+	choice      resultsChoice
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -266,15 +316,13 @@ func mutationCommand(command string) bool {
 }
 
 func (m model) request(req protocol.Request, send bool) tea.Cmd {
+	_, read := connectionRead(req.Command)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects"}
+		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", history: m.history, known: m.known, losses: m.reads.losses, operator: !read, resultsRead: m.choice.sent, name: req.Name}
 	}
-}
-func (m model) snapshot() tea.Cmd {
-	return m.request(protocol.Request{Command: "snapshot", Space: m.space}, false)
 }
 func nextPoll() tea.Cmd { return tea.Tick(time.Second, func(time.Time) tea.Msg { return pollTick{} }) }
 func (m model) poll() tea.Cmd {
@@ -287,7 +335,7 @@ func (m model) poll() tea.Cmd {
 }
 func (m model) Init() tea.Cmd {
 	m.ensureComposer()
-	return tea.Batch(textarea.Blink, m.snapshot(), nextPoll())
+	return tea.Batch(textarea.Blink, func() tea.Msg { return initialSnapshot{} }, nextPoll())
 }
 
 func surfaceForCommand(command string) string {
@@ -329,46 +377,71 @@ func rejectionOf(err error) *protocol.Rejection {
 	return nil
 }
 
-func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool) model {
-	if len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision {
+// applySnapshot installs snapshot, sent in store history history, apart
+// from the decision page and each list, board or item k keeps (see kept).
+// The caller reconciles the selections once, against the projection this
+// leaves.
+func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, history uint64, k pieces) model {
+	if !k.has(pieceDecisionPage) && (len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision) {
 		m.decisionPage = 0
 	}
-	m.sequence = snapshot.Sequence
 	m.threadID = snapshot.ThreadID
 	m.threadRevision = snapshot.ThreadRevision
 	m.engineConfigured = engineConfigured
 	m.messages = snapshot.Messages
 	m.attempts = snapshot.Attempts
 	m.decisions = snapshot.Decisions
-	m.memory = snapshot.Memory
 	m = m.applyConnections(snapshot.Connections)
-	m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
-	m.routines = append([]store.RoutineView{}, snapshot.Routines...)
-	if snapshot.Board != nil {
+	if !k.has(pieceMemory) {
+		m.memory = snapshot.Memory
+	}
+	if !k.has(pieceQuestions) {
+		m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
+	}
+	if !k.has(pieceRoutines) {
+		m.routines = append([]store.RoutineView{}, snapshot.Routines...)
+	}
+	if snapshot.Board != nil && !k.has(pieceBoard) {
 		board := *snapshot.Board
 		m.board = &board
 	}
-	if snapshot.Results != nil {
-		m.results = append([]store.Result{}, snapshot.Results...)
-		m.resultsTruncated = snapshot.ResultsTruncated
+	// A chosen view leaves the results, whatever saved views the snapshot
+	// installs, and is read once more (readView): its results are kept as
+	// the newest, no longer the rows shown, unless a Results list written
+	// after its send is kept instead. Otherwise they show (see results.go).
+	switch {
+	case m.choice.name != "":
+		m.choice.wanted = true
+		m.choice.latest = m.choice.latest && snapshot.Results == nil
+		if snapshot.Results != nil && !k.has(pieceResults) {
+			m.choice.newest, m.choice.newestTruncated = snapshot.Results, snapshot.ResultsTruncated
+		}
+	case snapshot.Results != nil && !k.has(pieceResults):
+		m = m.showResults(snapshot.Results, snapshot.ResultsTruncated, nil)
 	}
-	if snapshot.Projects != nil {
+	if snapshot.Projects != nil && !k.has(pieceProjects) {
 		m.projects = append([]store.Project{}, snapshot.Projects...)
 	}
-	if snapshot.SkillSources != nil {
+	if snapshot.SkillSources != nil && !k.has(pieceSkills) {
 		m.skills = append([]store.SkillSource{}, snapshot.SkillSources...)
 	}
-	if snapshot.Views != nil {
+	if snapshot.Views != nil && !k.has(pieceViews) {
 		m.views = append([]store.View{}, snapshot.Views...)
 	}
-	return m.reconcileSelections()
+	// A snapshot sent before the latest resynchronization numbers its
+	// sequence in a store history since left, so it applies its projection
+	// but says nothing about the update position.
+	if history == m.history {
+		m.sequence = snapshot.Sequence
+		m.known = max(m.known, snapshot.Sequence)
+	}
+	return m
 }
 
 // applyConnections replaces the shown connections with a connection list or
 // snapshot. The custody states earlier inspections read describe rows this
-// replaces, so they are dropped with them; the Connections detail then
-// shows the custody state as unknown until the connection is inspected
-// again.
+// replaces, so they are dropped with them; the inspection and grant-list
+// targets are then read again (see readDone).
 func (m model) applyConnections(connections []store.Connection) model {
 	m.connections = append([]store.Connection{}, connections...)
 	m.credentialStates = nil
@@ -381,8 +454,8 @@ func (m model) applyConnections(connections []store.Connection) model {
 // it describes a credential the shown row is not about.
 func (m model) applyInspection(connection store.Connection, credentialState string) model {
 	id := connection.ConnectionID
-	index := slices.IndexFunc(m.connections, func(shown store.Connection) bool { return shown.ConnectionID == id })
-	if index < 0 || m.connections[index].AccountEpoch != connection.AccountEpoch {
+	index := m.shownRow(connection)
+	if index < 0 {
 		return m
 	}
 	m.connections = slices.Clone(m.connections)
@@ -399,26 +472,162 @@ func (m model) applyInspection(connection store.Connection, credentialState stri
 	return m
 }
 
+// shownRow is the index of the shown row of connection's connection at its
+// account epoch, or -1 if no such row is shown.
+func (m model) shownRow(connection store.Connection) int {
+	return slices.IndexFunc(m.connections, func(shown store.Connection) bool {
+		return shown.ConnectionID == connection.ConnectionID && shown.AccountEpoch == connection.AccountEpoch
+	})
+}
+
+// dropCustody forgets the custody state shown for connection id, so the
+// Connections detail shows it as unknown instead of as current.
+func (m model) dropCustody(id string) model {
+	if _, ok := m.credentialStates[id]; ok {
+		m.credentialStates = maps.Clone(m.credentialStates)
+		delete(m.credentialStates, id)
+	}
+	return m
+}
+
+// handleResponse applies a response. A connection-state read's answer
+// frees the slot for the next wanted read only if its token matches the
+// read in flight (finishRead); any other is not applied and leaves the slot
+// as it is. This is the one place a read's answer is applied: a background
+// read's only to connection state (see applyBackground), and not at all
+// when it was discarded; any other as every answer is, apart from
+// connection state when it was discarded (see applyDiscarded); an answer
+// then keeps what was written while it waited for the slot, and a snapshot
+// that applies leaves each list, board or item an answer wrote while it
+// was in flight, which it then owes a confirmation for (see kept and
+// owesSnapshot); a snapshot that does not apply owes none, nor does one
+// when the answers delivered while it was in flight wrote nothing it
+// carries, such as a Results list ignored while a view is chosen.
+// Connection-state reads never set the busy state, so their answers never
+// clear it; a typed /view-open, which is not one, sets it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
-	if msg.interactive && (!m.busy || m.busyCommand == "" || m.busyCommand == msg.command) {
-		m.busy = false
-		m.busyCommand = ""
+	if msg.own {
+		return m.viewAnswer(msg)
+	}
+	kind, read := connectionRead(msg.command)
+	if !read {
+		if msg.interactive && (!m.busy || m.busyCommand == "" || m.busyCommand == msg.command) {
+			m.busy = false
+			m.busyCommand = ""
+		}
+		m, cmd := m.applyResponse(msg)
+		// The client's own read of a view waits for every read of a view
+		// to be answered (results.go rule 3).
+		m, view := m.readView()
+		return m, tea.Batch(cmd, view)
+	}
+	sent, connectionID, token, sentAt, discard := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, m.reads.discard
+	asked, sentCount := m.reads.inFlightAsked, m.reads.inFlightSent
+	m, answers := m.finishRead(msg)
+	if !answers {
+		return m.sendRead()
+	}
+	// A store's sequence never goes back, so a snapshot below a sequence
+	// of its history the client knew when it was sent was read from a
+	// store that replaced it, as if a poll had said so: the answer starts
+	// the new history.
+	if snapshot := msg.value.Snapshot; snapshot != nil && msg.history == m.history && snapshot.Sequence < msg.known {
+		m = m.newHistory()
+		msg.history = m.history
+	}
+	replaced := m.replaces(kind, msg)
+	var cmd tea.Cmd
+	before := m
+	rejected := rejectionOf(msg.err) != nil
+	lost := msg.err != nil && !rejected
+	if sent != readBackground {
+		msg.keep = m.kept(asked, sentCount)
+	}
+	switch {
+	case sent == readBackground:
+		if !discard {
+			m = m.applyBackground(msg)
+		}
+	case discard:
+		m, cmd = m.applyDiscarded(msg)
+		m = m.keepWritten(before, msg.keep, lost, rejected)
+	default:
+		m, cmd = m.applyResponse(msg)
+		m = m.keepWritten(before, msg.keep, lost, rejected)
+	}
+	if !discard {
+		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
+	}
+	if kind == readSnapshot && replaced {
+		m.reads.confirm = m.written.owesSnapshot(sentCount)
+	}
+	m, next := m.sendRead()
+	m, view := m.readView()
+	return m, tea.Batch(cmd, next, view)
+}
+
+// newHistory starts a new store history at sequence 0: the store was
+// replaced, so no sequence read before compares with one read after.
+func (m model) newHistory() model {
+	m.history++
+	m.sequence, m.known = 0, 0
+	return m
+}
+
+// lostHost records that the host could not be reached (see
+// invalidateReads and dropAsked).
+func (m model) lostHost() model {
+	m.connected = false
+	m.disconnectSeen = true
+	m.reads.losses++
+	return m.invalidateReads().dropAsked()
+}
+
+// answered records what msg, an answer, says about the host, whatever it
+// answers: one that could not reach the host loses it, and any other, a
+// rejection included, shows it connected. The notice shows the answer's
+// error, or is cleared. The typed reads losses dropped unsent stay named
+// until the host answers, with success or a rejection, a request the
+// operator sent after the latest loss that dropped one unsent (rule 8); a
+// loss that only discarded one in flight does not count, and a request
+// that could not reach the host was answered by nothing.
+func (m model) answered(msg response) model {
+	err := msg.err
+	reached := err == nil || rejectionOf(err) != nil
+	m.notice = ""
+	if err != nil {
+		m.notice = err.Error()
+	}
+	m.written.wrote(pieceNotice)
+	if msg.operator && reached && msg.losses >= m.reads.droppedAt {
+		m.reads.dropped = nil
+	}
+	if !reached {
+		m = m.lostHost()
+	} else {
+		m.connected, m.everConnected, m.disconnectSeen = true, true, false
+	}
+	return m
+}
+
+func (m model) applyResponse(msg response) (model, tea.Cmd) {
+	m = m.answered(msg)
+	if resultsRequest(msg.command) {
+		m = m.resultsAnswer(msg)
+		if msg.err != nil {
+			// Every failure returns before reconcileSelections.
+			m = m.reconcileResult()
+		}
 	}
 	if msg.err != nil {
 		rejection := rejectionOf(msg.err)
 		if rejection == nil {
-			m.connected = false
-			m.disconnectSeen = true
 			if msg.mutation || msg.send {
 				m.detachedMutation = safeText(msg.command) + " was not acknowledged by the host"
+				m.notice = msg.err.Error()
 			}
-			m.notice = msg.err.Error()
 			return m, nil
 		}
-		m.connected = true
-		m.everConnected = true
-		m.disconnectSeen = false
-		m.notice = msg.err.Error()
 		if msg.command == "confirm-connection-identity" && identitySettledElsewhere(msg.err) {
 			// The host no longer holds this identity, so it is off screen.
 			m.pendingIdentities = dropPendingIdentities(m.pendingIdentities, func(pending pendingIdentity) bool {
@@ -439,17 +648,9 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		}
 		if rejection != nil && rejection.Kind == "stale_task_revision" {
 			m.notice = msg.err.Error() + "; task projection is being refreshed"
-			return m, m.snapshot()
+			return m.snapshot()
 		}
 		return m, nil
-	}
-	m.connected = true
-	m.everConnected = true
-	m.disconnectSeen = false
-	m.notice = ""
-	if m.detachedMutation != "" && msg.command == "snapshot" {
-		m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
-		m.detachedMutation = ""
 	}
 	if msg.send {
 		if m.pending != nil {
@@ -466,27 +667,27 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.pending = pending
 		if pending != nil {
 			m.notice = lostSendNotice
-			return m, m.snapshot()
+			return m.snapshot()
 		}
 	}
 	if msg.command == "list-projects" {
 		m.projects = msg.value.Projects
+		m.written.wrote(pieceProjects)
 	}
 	if msg.command == "list-skills" {
 		m.skills = msg.value.SkillSources
+		m.written.wrote(pieceSkills)
 	}
 	if msg.command == "list-skill-sources" || msg.command == "edit-skill" {
 		m.skills = msg.value.SkillSources
+		m.written.wrote(pieceSkills)
 	}
 	if msg.command == "list-memory-sources" {
 		m.memory = msg.value.Memories
+		m.written.wrote(pieceMemory)
 	}
 	if msg.command == "inspect-memory" || msg.command == "edit-memory" {
 		m.memoryItem = msg.value.Memory
-	}
-	if msg.command == "list-results" {
-		m.results = append([]store.Result{}, msg.value.Results...)
-		m.resultsTruncated = false
 	}
 	if msg.value.ResultInspection != nil || msg.value.ResultExport != nil {
 		m.resultInspection = msg.value.ResultInspection
@@ -494,6 +695,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "list-views" {
 		m.views = msg.value.Views
+		m.written.wrote(pieceViews)
 	}
 	if msg.command == "inspect-view" {
 		m.view = msg.value.View
@@ -514,16 +716,22 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m = m.applyInspection(*msg.value.Connection, msg.value.CredentialState)
 	}
 	if msg.command == "list-connection-grants" {
-		m.connectionGrants = append([]store.ConnectionGrant{}, msg.value.ConnectionGrants...)
+		m = m.applyGrants(msg.connectionID, msg.value.ConnectionGrants)
+	}
+	if (msg.command == "grant-connection" || msg.command == "revoke-connection-grant") && msg.value.ConnectionGrant != nil {
+		m = m.grantChanged(*msg.value.ConnectionGrant)
 	}
 	if msg.command == "list-provider-questions" {
 		m.questions = projectAuthoritativeQuestions(m.questions, msg.value.ProviderQuestions)
+		m.written.wrote(pieceQuestions)
 	}
 	if msg.command == "reconcile-action" && msg.value.ActionIntent != nil {
 		m.notice = "Action " + safeText(msg.value.ActionIntent.ActionCallID) + " reconciled as " + safeText(msg.value.ActionIntent.State)
 	}
 	if msg.command == "settle-provider-question" && msg.value.ProviderQuestion != nil {
-		m.questions = upsertProviderQuestion(m.questions, *msg.value.ProviderQuestion)
+		question := *msg.value.ProviderQuestion
+		m.questions = upsertProviderQuestion(m.questions, question)
+		m.written.wrote(pieceQuestions)
 	}
 	if msg.value.Skill != nil {
 		m.skill = msg.value.Skill
@@ -532,15 +740,12 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 			return m.openEditorWithNotice(editorTarget{kind: editorTargetSkill, name: msg.value.Skill.Source.Name, root: msg.value.Skill.Source.Root, expectedRevision: msg.value.Skill.Source.Revision, expectedVersion: msg.value.Skill.Version, original: msg.value.Skill.Content})
 		}
 	}
-	if msg.value.View != nil {
-		m.view = msg.value.View
-		if msg.command == "open-view" {
-			m.results = msg.value.Results
-			m.resultsTruncated = false
-		}
+	if view := msg.value.View; view != nil {
+		m.view = view
 	}
 	if msg.value.Board != nil {
 		m.board = msg.value.Board
+		m.written.wrote(pieceBoard)
 	}
 	if msg.value.Task != nil {
 		m.task = msg.value.Task
@@ -553,11 +758,13 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	}
 	if msg.command == "routine-list" {
 		m.routines = append([]store.RoutineView{}, msg.value.RoutineViews...)
+		m.written.wrote(pieceRoutines)
 	}
 	if msg.value.RoutineView != nil {
 		view := *msg.value.RoutineView
 		m.routine = &view
 		m.routines = upsertRoutineView(m.routines, view)
+		m.written.wrote(pieceRoutines)
 	}
 	if msg.command == "routine-preview" {
 		m.routinePreview = append([]store.RoutineFirePreview{}, msg.value.RoutinePreview...)
@@ -567,7 +774,11 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m.routineRun = &detail
 	}
 	if msg.value.Snapshot != nil && msg.value.Snapshot.Sequence >= m.sequence {
-		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured)
+		m = m.applySnapshot(*msg.value.Snapshot, msg.value.EngineConfigured, msg.history, msg.keep)
+		if m.detachedMutation != "" && msg.command == "snapshot" {
+			m.notice = m.detachedMutation + "; authoritative host projection resynchronized"
+			m.detachedMutation = ""
+		}
 	}
 	m = m.reconcileSelections()
 	if msg.mutation && m.replyTargetMatchesCommand(msg.command) {
@@ -577,7 +788,8 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		if cmd := attachCommand(msg.value.Attach, msg.value.AttachSocket); cmd != nil {
 			attach := tea.ExecProcess(cmd, func(err error) tea.Msg { return attachFinishedMsg{err: err} })
 			if msg.mutation || msg.send {
-				return m, tea.Batch(m.snapshot(), attach)
+				m, read := m.snapshot()
+				return m, tea.Batch(read, attach)
 			}
 			return m, attach
 		}
@@ -611,7 +823,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		})
 	}
 	if msg.mutation || msg.decision || msg.send {
-		return m, m.snapshot()
+		return m.snapshot()
 	}
 	return m, nil
 }
@@ -633,10 +845,8 @@ func (m model) replyTargetMatchesCommand(command string) bool {
 
 func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	if msg.err != nil {
-		m.connected = false
-		m.disconnectSeen = true
 		m.notice = "Disconnected; waiting to reconnect"
-		return m, nextPoll()
+		return m.lostHost().pruneWritten(), nextPoll()
 	}
 	wasDisconnected := m.disconnectSeen || (m.everConnected && !m.connected)
 	m.connected = true
@@ -649,16 +859,59 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 		m.notice = "Invalid update response"
 		return m, nextPoll()
 	}
-	if wasDisconnected || msg.updates.Resnapshot {
-		if msg.updates.Resnapshot {
-			m.sequence = 0
+	// A store's sequence never goes back, and polls are answered one at a
+	// time, so a poll that finds no update after a cursor below a sequence
+	// the client learned in the same store history was answered by a store
+	// whose latest is that cursor: one that replaced the store the client
+	// learned of, as if the poll had said so. The cursor never goes back in
+	// a store history, so it is at least the one this poll asked from. A
+	// snapshot can leave it below what the client knew, when a poll
+	// reported updates while it was in flight, but the store still has
+	// them, so the next poll reports them and this does not apply unless
+	// that store was replaced; the new history starts knowing nothing, so
+	// one replacement is taken once.
+	replaced := msg.updates.Resnapshot || len(msg.updates.Items) == 0 && m.sequence < m.known
+	if wasDisconnected || replaced {
+		// A read in flight may have been served by the host as it was before
+		// the client lost it or it restarted, or not served at all.
+		m = m.invalidateReads()
+		if replaced {
+			m = m.newHistory()
 		}
-		return m, tea.Batch(m.snapshot(), nextPoll())
+		m.reads.owed, m.reads.owedAt = true, m.written.count
 	}
-	if len(msg.updates.Items) > 0 {
-		return m, tea.Batch(m.snapshot(), nextPoll())
+	for _, item := range msg.updates.Items {
+		m.known = max(m.known, item.Sequence)
 	}
-	return m, nextPoll()
+	var read tea.Cmd
+	switch {
+	case wasDisconnected || replaced || len(msg.updates.Items) > 0:
+		m, read = m.snapshot()
+	case (m.reads.owed || m.reads.confirm) && !m.reads.pending(readSnapshot):
+		// A recovery snapshot a loss dropped unsent is still owed (see
+		// dropAsked), so this poll asks for it even if another answer
+		// reached the host meanwhile, with the window of its first ask.
+		// Once one is sent, polls with no update do not ask for it again: a
+		// recovery snapshot the host rejected is not retried on them. A
+		// confirmation is asked for until a snapshot applies that owes none
+		// (rule 2).
+		m, read = m.owedSnapshot()
+	case (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList):
+		// Connection-only upkeep: the list, a background read (rule 7), so
+		// an idle poll changes nothing else the client shows. An idle list
+		// refreshes rows read at lastRows, so it counts as wanted since
+		// then and is overdue at once (rule 9); a list of failed rows is
+		// wanted from this poll.
+		since := m.reads.lastRows
+		if m.reads.rowsFailed {
+			since = m.now()
+		}
+		m.reads.ask(readList, readBackground, since)
+		m, read = m.sendRead()
+	default:
+		m = m.pruneWritten()
+	}
+	return m, tea.Batch(read, nextPoll())
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -693,6 +946,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handlePollResponse(msg)
 	case response:
 		return m.handleResponse(msg)
+	case initialSnapshot:
+		return m.snapshot()
 	case tea.KeyPressMsg:
 		return m.handleKeyPress(msg)
 	default:
@@ -752,9 +1007,11 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 	if len(m.decisions) > 0 && len(m.decisionPages()) > 1 && (key == "down" || key == "up") {
 		if key == "down" && m.decisionPage+1 < len(m.decisionPages()) {
 			m.decisionPage++
+			m.written.wrote(pieceDecisionPage)
 		}
 		if key == "up" && m.decisionPage > 0 {
 			m.decisionPage--
+			m.written.wrote(pieceDecisionPage)
 		}
 		return m, nil
 	}
@@ -780,7 +1037,7 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 			m.busyCommand = m.pending.Command
 			return m, m.request(*m.pending, true)
 		}
-		return m, tea.Batch(m.snapshot(), m.surfaceReadCommand())
+		return m.refresh()
 	case "ctrl+x":
 		return m.cancelActiveAttempt()
 	case "ctrl+e":
@@ -900,8 +1157,17 @@ func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, t
 	if clearComposer {
 		m.input.SetValue("")
 	}
+	if kind, read := connectionRead(req.Command); read {
+		// A connection-state read has nothing to acknowledge and never holds
+		// the busy state, so mutations do not wait for it: it is wanted
+		// until the slot sends it, and the header shows it pending.
+		return m.want(kind, req.ConnectionID, readTyped)
+	}
 	m.busy = true
 	m.busyCommand = req.Command
+	if resultsRequest(req.Command) {
+		return m.chooseResults(req.Name).readResults(req)
+	}
 	return m, m.request(req, false)
 }
 
