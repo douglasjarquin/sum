@@ -155,7 +155,7 @@ Such a snapshot's answer counts what you changed from the latest of those asks (
 When a read other than a background read waits for the slot and is answered, it leaves the focused task group and the decision page as they stand when it arrives if you changed them after it was last asked for and before it was sent.
 It leaves the notice as it stands when it arrives if any answer set the notice since the read was last asked for and before it was sent, even an answer that cleared it, whoever wrote what the notice shows by then.
 So a message the TUI shows on its own after such an answer, such as `No memory is focused` or `Unknown /view- command; nothing was sent`, stays too, and can hide that the read that waited was rejected.
-If no answer set the notice in that time, the read's answer replaces such a message, as any answer does.
+If no answer set the notice in that time, the read's answer replaces such a message, as other answers that set the notice do.
 Two exceptions: such a read that cannot reach the host shows the loss, and a rejected one shows its rejection when the notice is empty.
 A snapshot that applies replaces the boards and lists it carries, including one another answer wrote while the snapshot waited to be sent, apart from the results while you have a saved view chosen and what another answer wrote after the snapshot was sent.
 When an answer that writes a board, a list, or one routine or provider question arrives while a snapshot is in flight, the host may have read either first, so that snapshot leaves what the answer wrote and owes a confirmation: another snapshot, which each answered poll asks for while no snapshot is waiting or in flight, until a snapshot applies that owes none.
