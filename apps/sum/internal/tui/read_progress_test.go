@@ -19,16 +19,9 @@ func cursorPolls(t *testing.T, h *readHost, m model, count int) (model, int) {
 	t.Helper()
 	snapshots := 0
 	for range count {
-		m = update(t, m, h.poll(m))
-		for range 16 {
-			if !m.reads.inFlight {
-				break
-			}
-			if m.reads.inFlightKind == readSnapshot {
-				snapshots++
-			}
-			m = update(t, m, h.answer(t, m))
-		}
+		var answered int
+		m, answered = h.serveCounting(t, update(t, m, h.poll(m)))
+		snapshots += answered
 	}
 	settled(t, m)
 	return m, snapshots

@@ -77,17 +77,66 @@ func (h *readHost) answer(t *testing.T, m model) response {
 	return msg
 }
 
-// serve answers every read m sends until none is in flight.
+// serve answers every read m sends until none is in flight, and every read
+// of the saved view its results show that the client sends meanwhile
+// (readView), from what the host holds when it answers.
 func (h *readHost) serve(t *testing.T, m model) model {
 	t.Helper()
-	for range 16 {
-		if !m.reads.inFlight {
-			return m
-		}
-		m = update(t, m, h.answer(t, m))
-	}
-	t.Fatalf("the client kept sending reads (reads %+v)", m.reads)
+	m, _ = h.serveCounting(t, m)
 	return m
+}
+
+// serveCounting is serve, and counts the snapshots it answers.
+func (h *readHost) serveCounting(t *testing.T, m model) (model, int) {
+	t.Helper()
+	snapshots := 0
+	type viewRead struct {
+		req  response
+		name string
+	}
+	var views []viewRead
+	for range 16 {
+		var msg tea.Msg
+		switch {
+		case m.reads.inFlight:
+			if m.reads.inFlightKind == readSnapshot {
+				snapshots++
+			}
+			msg = h.answer(t, m)
+		case len(views) > 0:
+			msg, views = h.view(views[0].req, views[0].name), views[1:]
+		default:
+			return m, snapshots
+		}
+		reading, viewAnswer := m.resultsView.reading, len(views) > 0 || !m.reads.inFlight
+		next, cmd := m.Update(msg)
+		m = next.(model)
+		if m.resultsView.reading && (!reading || viewAnswer) {
+			for _, req := range rereads(sentBy(cmd)) {
+				views = append(views, viewRead{req, m.resultsView.name})
+			}
+		}
+	}
+	t.Fatalf("the client kept sending reads (reads %+v, view %+v)", m.reads, m.resultsView)
+	return m, snapshots
+}
+
+// view is the host's answer to req, a read of saved view name: the view,
+// its filter from the views the host holds or, for the summaries and notes
+// views, from their kinds, and its results, oldest first.
+func (h *readHost) view(req response, name string) response {
+	if err := h.fail["open-view"]; err != nil {
+		req.err = err
+		return req
+	}
+	view := store.View{Name: name, KindFilter: viewKinds[name]}
+	if i := slices.IndexFunc(h.views, func(saved store.View) bool { return saved.Name == name }); i >= 0 {
+		view = h.views[i]
+	}
+	shown := slices.DeleteFunc(slices.Clone(h.results), func(result store.Result) bool { return result.Kind != view.KindFilter })
+	slices.SortFunc(shown, func(a, b store.Result) int { return int(a.ID - b.ID) })
+	req.err, req.value = nil, protocol.Response{View: &view, Results: shown}
+	return req
 }
 
 // typeCommand submits text from the composer.

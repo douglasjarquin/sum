@@ -576,3 +576,26 @@ func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 		}
 	})
 }
+
+// Review 16 limit P3 1: with the host offline, a failed poll and the
+// operator opening Results, whose list cannot reach the host either,
+// alternated 1,000 times with no read in flight or owed, keep at most the
+// writes since the last failed poll, which nothing can keep anyway.
+func TestTheWriteLogStaysBoundedWhileOffline(t *testing.T) {
+	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+	m := readsClientOn(t, h, "cn_a")
+	unreachable := response{command: "list-results", interactive: true, err: errors.New("connection refused")}
+	most := 0
+	for range 1000 {
+		m = update(t, m, refused)
+		m, _ = m.gotoSurface("Results")
+		m = update(t, m, unreachable)
+		if m.reads.inFlight || m.reads.owed || slices.Contains(m.reads.wanted[:], true) {
+			t.Fatalf("setup: a read is in flight, owed or wanted (reads %+v)", m.reads)
+		}
+		most = max(most, len(m.written.log))
+	}
+	if most > 2 {
+		t.Fatalf("the write log grew to %d writes", most)
+	}
+}

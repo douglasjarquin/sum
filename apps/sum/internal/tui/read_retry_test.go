@@ -62,7 +62,9 @@ func updatePoll(sequence int64) pollResponse {
 // poll with no update after a rejected recovery snapshot sends no snapshot,
 // so a saved view the operator opened since keeps its results and
 // selection. The next poll's update takes an ordinary snapshot, which
-// replaces the results and resolves the lost acknowledgement.
+// resolves the lost acknowledgement; it leaves the view's rows, and the
+// client reads the view again, which shows the summary committed since
+// (main replaces the view with the snapshot's results instead).
 func TestARejectedRecoverySnapshotIsNotSentAgainOverASavedView(t *testing.T) {
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	h.results = []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}
@@ -71,8 +73,9 @@ func TestARejectedRecoverySnapshotIsNotSentAgainOverASavedView(t *testing.T) {
 	m = update(t, m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}}})
 	m.selectedResultID = 1
 	delete(h.fail, "snapshot")
-	// The poll sampled the host before it committed the note.
-	h.results = []store.Result{{ID: 2, Kind: "note", Content: "a note"}}
+	// The poll sampled the host before it committed the note and a
+	// summary.
+	h.results = []store.Result{{ID: 2, Kind: "note", Content: "a note"}, {ID: 3, Kind: "summary", Content: "a new summary"}}
 	h.sequence = 2
 	m = quietPoll(t, h, m)
 	if m.sequence != 1 || m.detachedMutation == "" {
@@ -81,7 +84,7 @@ func TestARejectedRecoverySnapshotIsNotSentAgainOverASavedView(t *testing.T) {
 	if len(m.results) != 1 || m.results[0].ID != 1 || m.view == nil || m.view.KindFilter != "summary" || m.selectedResultID != 1 || strings.Contains(m.View().Content, "a note") {
 		t.Fatalf("the quiet poll replaced the saved view: results %+v view %+v selected %d\n%s", m.results, m.view, m.selectedResultID, m.View().Content)
 	}
-	if m = h.serve(t, update(t, m, h.poll(m))); len(m.results) != 1 || m.results[0].ID != 2 || m.sequence != 2 || m.detachedMutation != "" || !strings.Contains(m.notice, "resynchronized") {
+	if m = h.serve(t, update(t, m, h.poll(m))); len(m.results) != 1 || m.results[0].ID != 3 || m.view == nil || m.view.Name != "summaries" || m.sequence != 2 || m.detachedMutation != "" || !strings.Contains(m.notice, "resynchronized") {
 		t.Fatalf("the snapshot after an update is not ordinary: results %+v sequence %d detached %q notice %q", m.results, m.sequence, m.detachedMutation, m.notice)
 	}
 }

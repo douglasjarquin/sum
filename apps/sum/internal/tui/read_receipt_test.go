@@ -56,7 +56,9 @@ func (d *driven) answerAll(sent []response) int {
 		if sent[0].command == "snapshot" {
 			snapshots++
 		}
-		sent = append(sent[1:], d.deliver(d.h.answer(sent[0], ""))...)
+		// The client's own read of a view reads the view its results show.
+		subject := map[bool]string{true: d.m.resultsView.name}[sent[0].reread]
+		sent = append(sent[1:], d.deliver(d.h.answer(sent[0], subject))...)
 	}
 	d.t.Fatal("the client kept sending requests")
 	return snapshots
@@ -171,7 +173,7 @@ func (s keptSchedule) fresh(d *driven) {
 // run drives the schedule and checks what the client shows after the
 // snapshot and after four polls from its own cursor.
 func (s keptSchedule) run(t *testing.T) {
-	h := &storeHost{sequence: 1, next: 1, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, tasks: []store.WorkTask{{ID: 1, Title: "task 1", Lifecycle: "open", Group: store.GroupWaiting}}, routines: []store.RoutineView{routineView("rt_a", "active")}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
+	h := &storeHost{sequence: 1, next: 1, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, tasks: []store.WorkTask{{ID: 1, Title: "task 1", Lifecycle: "open", Group: store.GroupWaiting}}, routines: []store.RoutineView{routineView("rt_a", "active")}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}, views: openable()}
 	d := drivenClient(t, h)
 	connections := func() response {
 		sent := d.run(d.m.gotoSurface("Connections"))
@@ -234,11 +236,14 @@ func (s keptSchedule) run(t *testing.T) {
 	case "Lost":
 		answer.err, answer.value = errors.New("connection refused"), protocol.Response{}
 	}
-	d.deliver(answer)
-	// What main shows at the end: the host's list, except after a rejected
-	// snapshot with nothing newer to report, where main keeps the old
-	// answer it applied last too.
-	final, snapshots := s.hosted(h, false), 1
+	d.answerAll(d.deliver(answer))
+	// What the client shows at the end: the host's list, or, while the
+	// operator's latest choice of results is the summaries view, the host's
+	// evaluation of that view, which each snapshot reads again (main
+	// replaces the view with the snapshot's results instead); except after
+	// a rejected snapshot with nothing newer to report, where main keeps
+	// the old answer it applied last too.
+	final, snapshots := s.hosted(h, s.view && (s.ending == "Fresh" || s.ending == "Newer")), 1
 	switch {
 	case s.ending == "Stale" || s.ending == "Fresh":
 		want := s.hosted(h, s.view && s.ending == "Fresh")

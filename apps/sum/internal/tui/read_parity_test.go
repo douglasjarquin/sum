@@ -145,7 +145,8 @@ func TestAfterARejectedRecoverySnapshotQuietPollsChangeOnlyConnectionState(t *te
 	// What the host would send in a snapshot now differs from what the
 	// client shows, so a snapshot read by a quiet poll would show.
 	h.connections = []store.Connection{row("cn_a", "ae_1", "active", "reauth_required")}
-	h.results = []store.Result{note}
+	added := store.Result{ID: 3, Kind: "summary", Content: "a new summary"}
+	h.results = []store.Result{note, added}
 	h.board = &store.Board{Backlog: []store.WorkTask{{ID: 2, Title: "a backlog task", Lifecycle: "backlog", Group: store.GroupBacklog}}}
 
 	// sent checks that, since the rejected snapshot, the client has asked
@@ -248,11 +249,13 @@ func TestAfterARejectedRecoverySnapshotQuietPollsChangeOnlyConnectionState(t *te
 	}
 
 	// The operator's refresh is what takes the snapshot, and resolves the
-	// acknowledgement.
+	// acknowledgement. The snapshot leaves the saved view's rows, and the
+	// client reads the view again, which shows the summary committed since
+	// (main shows the snapshot's results instead).
 	if m = update(t, m, ctrlKey('r')); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
 		t.Fatalf("Ctrl+R sent no snapshot (reads %+v)", m.reads)
 	}
-	if m = h.serve(t, m); m.detachedMutation != "" || m.sequence != 9 || len(m.results) != 1 || m.results[0].ID != note.ID {
+	if m = h.serve(t, m); m.detachedMutation != "" || m.sequence != 9 || len(m.results) != 1 || m.results[0].ID != added.ID || m.view == nil || m.view.Name != "summaries" {
 		t.Fatalf("the refresh: detached %q sequence %d results %+v", m.detachedMutation, m.sequence, m.results)
 	}
 }

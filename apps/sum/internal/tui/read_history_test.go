@@ -28,8 +28,9 @@ type historySchedule struct {
 	// rebuild takes a poll from the new store's start before the old
 	// answer arrives, so the client knows the new store's sequence again.
 	rebuild bool
-	// twice replaces the store a second time before the client polls from
-	// the new start.
+	// twice replaces the store a second time, with a gap in its updates so
+	// the poll from the new start finds out, before the client polls from
+	// the new start; a poll then cannot rebuild the client's sequence.
 	twice bool
 	// fresh reads the surface again from the new store after the old answer
 	// arrives, at a newer store than the snapshot, which then reads it.
@@ -62,20 +63,21 @@ func (s historySchedule) run(t *testing.T) {
 	sent := d.run(d.m.gotoSurface("Connections"))
 	d.deliver(h.answer(sentRequest(t, sent, "list-provider-questions"), ""))
 	list := sentRequest(t, sent, "list-connections")
-	// 3. Replace the store; the poll from 10 is told to resynchronize, and
-	// its snapshot waits behind the list.
-	resynchronize := func(sequence int64) {
+	// 3. Replace the store; the poll from 10, above the new store's
+	// sequence, is told to resynchronize, and its snapshot waits behind the
+	// list.
+	resynchronize := func(sequence int64, gapped bool) {
 		t.Helper()
-		h.replace(sequence)
+		h.replace(sequence, gapped)
 		s.store(h, sequence, "paused")
 		if sent := d.deliver(h.poll(d.m)); len(sent) != 0 || !d.m.reads.wanted[readSnapshot] || d.m.sequence != 0 || d.m.known != 0 {
 			t.Fatalf("setup: the resynchronization: sent %d, sequence %d known %d (reads %+v)", len(sent), d.m.sequence, d.m.known, d.m.reads)
 		}
 	}
 	if s.twice {
-		resynchronize(5)
+		resynchronize(5, false)
 	}
-	resynchronize(s.replacement)
+	resynchronize(s.replacement, s.twice)
 	// 4. A poll from the new store's start before the old answer arrives.
 	if s.rebuild {
 		if d.deliver(h.poll(d.m)); d.m.known != s.replacement {
@@ -129,7 +131,7 @@ func TestAnAnswerFromAReplacedStoreIsNeverKeptOverASnapshot(t *testing.T) {
 		{name: "Results/At2/Rebuilt", kind: "Results", replacement: 2, rebuild: true},
 		{name: "Results/At1/Rebuilt", kind: "Results", replacement: 1, rebuild: true},
 		{name: "Results/At0/Empty", kind: "Results", replacement: 0},
-		{name: "Results/At2/Twice", kind: "Results", replacement: 2, rebuild: true, twice: true},
+		{name: "Results/At2/Twice", kind: "Results", replacement: 2, twice: true},
 		{name: "Tasks/At2/Rebuilt", kind: "Tasks", replacement: 2, rebuild: true},
 		{name: "Tasks/At0/Empty", kind: "Tasks", replacement: 0},
 		{name: "Routines/At2/Rebuilt", kind: "Routines", replacement: 2, rebuild: true},
@@ -158,7 +160,7 @@ func TestASnapshotFromTheReplacedStoreLeavesTheUpdatePosition(t *testing.T) {
 	d := drivenClient(t, h)
 	refresh := sentRequest(t, d.deliver(ctrlKey('r')), "snapshot")
 	old := h.answer(refresh, "")
-	h.replace(2)
+	h.replace(2, false)
 	h.results = []store.Result{{ID: 7, Kind: "note", Content: "result 7"}}
 	h.next = 7
 	if sent := d.deliver(h.poll(d.m)); len(sent) != 0 || !d.m.reads.discard || d.m.sequence != 0 {
@@ -201,10 +203,12 @@ func TestASnapshotSentBeforeAResynchronizationKeepsNothing(t *testing.T) {
 	d.answerAll(d.run(d.m.gotoSurface("Results")))
 	waited := sentRequest(t, d.deliver(h.answer(list, "")), "snapshot")
 	old := h.answer(waited, "")
-	h.replace(10)
-	h.results = []store.Result{{ID: 11, Kind: "note", Content: "result 11"}}
-	h.next = 11
+	// The store is replaced at 2, below the client's cursor, so the poll is
+	// told to resynchronize; the new store then reaches 10, and the poll
+	// from its start reports every update.
+	h.replace(2, false)
 	d.deliver(h.poll(d.m))
+	h.sequence, h.results, h.next = 10, []store.Result{{ID: 11, Kind: "note", Content: "result 11"}}, 11
 	if d.deliver(h.poll(d.m)); d.m.known != 10 || d.m.history != 1 {
 		t.Fatalf("setup: the polls: known %d history %d", d.m.known, d.m.history)
 	}
@@ -217,5 +221,93 @@ func TestASnapshotSentBeforeAResynchronizationKeepsNothing(t *testing.T) {
 	}
 	if d.answerAll(sent); d.m.sequence != 10 || ids(d.m.results) != "[11]" || d.cursorPolls(4) != 0 {
 		t.Fatalf("the new store's snapshot: sequence %d results %s", d.m.sequence, ids(d.m.results))
+	}
+}
+
+// Review 16 finding P2 1, the reviewer's five steps and neighbors: a store
+// replaced with no poll saying so. The client knows sequence 10 from a poll
+// whose snapshot waits behind the list opening Connections, and reads the
+// surface, or inspects routine rt_a, from the store at 10. The store is then
+// replaced at 2, with every update up to 2, so a poll from the client's
+// cursor at 1 would report an update, not a resynchronization. The waited
+// snapshot, sent knowing 10, answers 2: a store's sequence never goes back,
+// so the client starts a new store history, as if a poll had said so,
+// keeps nothing read before, replays no inspection, and takes the
+// snapshot's position. It ends on the new store's list where main, whose
+// next poll from 10 is told to resynchronize, ends too, with no extra
+// snapshot. A snapshot at the sequence the client knew, here a store
+// replaced at 10 itself, contradicts nothing: like main, the client cannot
+// tell and keeps the list it read, known to be as new, until the store
+// changes. One above it is an ordinary snapshot.
+func TestASnapshotBelowWhatTheClientKnewStartsANewHistory(t *testing.T) {
+	for _, c := range []struct {
+		name, kind  string
+		replacement int64
+	}{
+		{"Results", "Results", 2},
+		{"Routines", "Routines", 2},
+		{"Tasks", "Tasks", 2},
+		{"Results/AtTheKnownSequence", "Results", 10},
+		{"Results/AboveTheKnownSequence", "Results", 12},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := &storeHost{sequence: 1, next: 1, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
+			s := historySchedule{kind: c.kind}
+			s.store(h, 1, "active")
+			d := drivenClient(t, h)
+			// 1. Open Connections, answer everything but the list.
+			sent := d.run(d.m.gotoSurface("Connections"))
+			d.deliver(h.answer(sentRequest(t, sent, "list-provider-questions"), ""))
+			list := sentRequest(t, sent, "list-connections")
+			// 2. The store reaches 10; the poll reports 2 to 10, and its
+			// snapshot waits.
+			h.sequence, h.next = 10, 10
+			s.store(h, 10, "active")
+			if sent := d.deliver(h.poll(d.m)); len(sent) != 0 || d.m.sequence != 1 || d.m.known != 10 || !d.m.reads.wanted[readSnapshot] {
+				t.Fatalf("setup: the poll: sent %d, sequence %d known %d", len(sent), d.m.sequence, d.m.known)
+			}
+			// 3. Read the surface, or inspect rt_a, from the store at 10.
+			if c.kind == "Routines" {
+				typed, cmd := typeCommand(t, d.m, "/routine-inspect rt_a")
+				d.answerAll(d.run(typed, cmd))
+			} else {
+				d.answerAll(d.run(d.m.gotoSurface(c.kind)))
+			}
+			if s.shown(d.m) != s.shown(shownBy(h.snapshot())) {
+				t.Fatalf("setup: the surface shows %s", s.shown(d.m))
+			}
+			// 4. Replace the store, or let it reach 12, then release the
+			// list and answer everything against the new store.
+			old := s.shown(d.m)
+			switch {
+			case c.replacement > 10:
+				h.sequence, h.next = c.replacement, c.replacement
+				s.store(h, c.replacement, "active")
+			default:
+				h.replace(c.replacement, false)
+				s.store(h, 20, "paused")
+				h.routines = []store.RoutineView{}
+			}
+			if poll := h.poll(d.m); poll.updates.Resnapshot {
+				t.Fatal("setup: a poll would have told the client to resynchronize")
+			}
+			snapshots := d.answerAll(d.deliver(h.answer(list, "")))
+			want, history := s.shown(shownBy(h.snapshot())), uint64(0)
+			if c.replacement < 10 {
+				history = 1
+			}
+			if c.replacement == 10 {
+				// The shared limit: nothing contradicts the list read from
+				// the replaced store, so it stays.
+				want = old
+			}
+			if snapshots != 1 || d.m.sequence != c.replacement || d.m.known != c.replacement || d.m.history != history || s.shown(d.m) != want {
+				t.Fatalf("after the snapshot: %d snapshots, sequence %d known %d history %d showing %s; want %s at %d, history %d", snapshots, d.m.sequence, d.m.known, d.m.history, s.shown(d.m), want, c.replacement, history)
+			}
+			// 5. Four polls from the client's own cursor take no snapshot.
+			if got := d.cursorPolls(4); got != 0 || d.m.sequence != c.replacement || s.shown(d.m) != want {
+				t.Fatalf("after the polls: %d snapshots, sequence %d showing %s; want %s", got, d.m.sequence, s.shown(d.m), want)
+			}
+		})
 	}
 }

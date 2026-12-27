@@ -388,22 +388,24 @@ func TestADiscardedInspectionLeavesNoCustodyShown(t *testing.T) {
 }
 
 // Review 3 finding P2 7, as on main: the snapshot an update poll asks for
-// is an ordinary snapshot, not a background read. It replaces the results
-// a saved view shows, and when it cannot reach the host the header shows
-// the host offline.
+// is an ordinary snapshot, not a background read, and when it cannot reach
+// the host the header shows the host offline. It leaves the rows of a
+// saved view the operator opened, and the client reads the view again,
+// whose answer shows the host's evaluation of it (main replaces the view
+// with the snapshot's results instead).
 func TestASnapshotAfterAnUpdateIsAnOrdinarySnapshot(t *testing.T) {
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	m := readsClientOn(t, h, "cn_a")
 	m.surface = "Results"
 	m = update(t, m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 1, Kind: "summary", Content: "summary A"}}}})
-	h.results = []store.Result{{ID: 2, Kind: "note", Content: "note B"}}
+	h.results = []store.Result{{ID: 2, Kind: "note", Content: "note B"}, {ID: 3, Kind: "summary", Content: "summary C"}}
 	h.sequence = 2
 	m = update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{{Sequence: 2, Kind: "results"}}}})
 	if !m.reads.inFlight || m.reads.inFlightKind != readSnapshot || m.reads.inFlightOrigin == readBackground {
 		t.Fatalf("the update asked for no ordinary snapshot (reads %+v)", m.reads)
 	}
 	m = h.serve(t, m)
-	if m.view == nil || m.view.KindFilter != "summary" || len(m.results) != 1 || m.results[0].ID != 2 {
+	if m.view == nil || m.view.KindFilter != "summary" || len(m.results) != 1 || m.results[0].ID != 3 {
 		t.Fatalf("the snapshot after the update: view %+v results %+v", m.view, m.results)
 	}
 	h.fail["snapshot"] = errors.New("connection refused")
