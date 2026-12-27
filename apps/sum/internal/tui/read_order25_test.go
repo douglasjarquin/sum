@@ -30,6 +30,23 @@ func (d *driven) refresh() []response {
 	return d.deliver(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
 }
 
+// untilSnapshot answers each connection read sent, starting from sent,
+// until the snapshot waiting for the slot is sent, and returns it.
+func (d *driven) untilSnapshot(sent []response) response {
+	d.t.Helper()
+	for range 4 {
+		if slices.ContainsFunc(sent, func(req response) bool { return req.command == "snapshot" }) {
+			break
+		}
+		index := slices.IndexFunc(sent, func(req response) bool { return req.readToken != 0 })
+		if index < 0 {
+			d.t.Fatalf("setup: the client sent %+v; want the next connection read", sent)
+		}
+		sent = d.deliver(d.h.answer(sent[index], ""))
+	}
+	return sentRequest(d.t, sent, "snapshot")
+}
+
 // unreachable is the answer of a request that could not reach the host.
 var unreachable = errors.New("dial unix host.sock: connect: connection refused")
 
@@ -109,17 +126,7 @@ func (s waitedEnd) run(t *testing.T) {
 	endedView(t, "the client's own read alone, not found", d, newest)
 	// Overdue background reads, the inspection's grant list with it, go
 	// first; then the snapshot is sent.
-	sent := d.deliver(h.answer(background, ""))
-	for range 4 {
-		if slices.ContainsFunc(sent, func(req response) bool { return req.command == "snapshot" }) {
-			break
-		}
-		if len(sent) != 1 || sent[0].readToken == 0 {
-			t.Fatalf("setup: after the background read the client sent %+v; want the next connection read", sent)
-		}
-		sent = d.deliver(h.answer(sent[0], ""))
-	}
-	waited := sentRequest(t, sent, "snapshot")
+	waited := d.untilSnapshot(d.deliver(h.answer(background, "")))
 	answer := h.answer(waited, "")
 	want := viewGone("summaries")
 	switch s.answer {
@@ -158,6 +165,29 @@ func TestAWaitedSnapshotKeepsTheNoticeOfAChoiceTheClientsReadEnded(t *testing.T)
 	}
 }
 
+// The neighbor outside the record: a message the client shows on its own
+// while a snapshot waits, not an answer's notice, is replaced by that
+// snapshot's answer, as any answer replaces it.
+func TestAWaitedSnapshotReplacesAMessageTheClientShowedOnItsOwn(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_800_000_000, 0)
+	h := viewHost(2)
+	d := clockedDriven(t, h, &now)
+	now = now.Add(idleRefreshInterval)
+	background := sentRequest(t, d.deliver(h.poll(d.m)), "list-connections")
+	if sent := d.refresh(); slices.ContainsFunc(sent, func(req response) bool { return req.command == "snapshot" }) {
+		t.Fatalf("setup: the snapshot Ctrl+R asked for was sent at once")
+	}
+	if d.run(d.m.inspectSelectedMemory()); d.m.notice != "No memory is focused" {
+		t.Fatalf("setup: notice %q; want the client's own message", d.m.notice)
+	}
+	waited := d.untilSnapshot(d.deliver(h.answer(background, "")))
+	d.deliver(h.answer(waited, ""))
+	if d.m.notice != "" {
+		t.Fatalf("the waited snapshot: notice %q; want the client's own message replaced", d.m.notice)
+	}
+}
+
 // The client's own read that ends the choice records the notice it writes,
 // once, and no list or results piece, so a snapshot in flight owes no
 // confirmation for it; the operator's typed open that ends it records the
@@ -191,6 +221,73 @@ func TestAReadThatEndsTheChoiceRecordsTheNoticeOnce(t *testing.T) {
 			writes := d.m.written.between(before, d.m.written.count)
 			if len(writes) != 1 || writes[0].piece != pieceNotice || d.m.written.owesSnapshot(before) {
 				t.Fatalf("the read that ended the choice recorded %+v (owes a confirmation %t); want the notice once", writes, d.m.written.owesSnapshot(before))
+			}
+		})
+	}
+}
+
+// Review 25 finding P2 2's schedule: summaries is opened and shown, the
+// host advances, and the poll's snapshot applies, so the client's own read
+// A is sent alone and held. A is read while summaries is absent, and the
+// view is saved again at the same sequence. The operator types /view-open
+// summaries, B, which is answered first, a success. Then A's earlier
+// answer arrives: not found, found, or refused (locked).
+//
+// An earlier answer replaces no rows and no marker, but a not-found one,
+// for the view chosen now, still leaves the choice in doubt: it asks for
+// the one read alone, whose answer, here refused, marks the rows. Found or
+// refused, A changes nothing and sends nothing.
+func TestAnEarlierNotFoundAnswerAsksForTheOneReadAlone(t *testing.T) {
+	t.Parallel()
+	for _, earlier := range []string{"NotFound", "Found", "Refused"} {
+		t.Run(earlier, func(t *testing.T) {
+			missing := earlier == "NotFound"
+			h := viewHost(2)
+			d := drivenClient(t, h)
+			typed, cmd := typeCommand(t, d.m, "/view-open summaries")
+			d.answerAll(d.run(typed, cmd))
+			add(h, "note")
+			owns := d.deliverAnswering(h.poll(d.m))
+			if len(owns) != 1 {
+				t.Fatalf("setup: the snapshot sent %d reads of the view; want the client's own", len(owns))
+			}
+			if missing {
+				h.views = withoutSummaries()
+			}
+			early := h.answer(owns[0], "summaries")
+			if earlier == "Refused" {
+				early = failedList(early, locked)
+			}
+			h.views = openable()
+			typed, cmd = typeCommand(t, d.m, "/view-open summaries")
+			if more := d.deliverAnswering(h.answer(sentRequest(t, d.run(typed, cmd), "open-view"), "summaries")); len(more) != 0 {
+				t.Fatalf("the operator's open sent %d reads of the view while A was out", len(more))
+			}
+			if c := d.m.choice; c.out != 1 || c.wanted || c.stale {
+				t.Fatalf("after the operator's open: out %d wanted %t marked %t; want A out, nothing wanted, unmarked", c.out, c.wanted, c.stale)
+			}
+			keptView(t, "after the operator's open", d)
+			// Every request the earlier answer sends, with no poll or
+			// snapshot between.
+			more := d.deliver(early)
+			keptView(t, "after the earlier answer", d)
+			if !missing {
+				if len(more) != 0 {
+					t.Fatalf("the earlier answer, %s, sent %d requests", earlier, len(more))
+				}
+				d.cursorPolls(5)
+				keptView(t, "after five quiet polls", d)
+				return
+			}
+			if len(more) != 1 || !more[0].own || more[0].command != "open-view" || d.m.choice.alone != d.m.choice.sent {
+				t.Fatalf("the earlier answer, not found, sent %+v; want only the one read alone", more)
+			}
+			if sent := d.deliverAnswering(failedList(h.answer(more[0], "summaries"), locked)); len(sent) != 0 {
+				t.Fatalf("the refused read alone sent %d more reads of the view", len(sent))
+			}
+			d.cursorPolls(5)
+			if d.m.choice.name != "summaries" || ids(d.m.results) != ids(h.viewed("summaries")) || !d.m.choice.stale {
+				t.Fatalf("after the refused read and five quiet polls: chosen %q results %s marked %t; want summaries %s marked as last read", d.m.choice.name, ids(d.m.results), d.m.choice.stale, ids(h.viewed("summaries")))
 			}
 		})
 	}
