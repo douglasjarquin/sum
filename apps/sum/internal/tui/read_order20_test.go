@@ -166,7 +166,9 @@ func TestAListAnsweredWhileASnapshotIsInFlightAtZeroEndsOnTheHostsStore(t *testi
 // nothing asks again and settling ends with the operator's refresh, which
 // is then compared with the host; in the other three a snapshot read from
 // the replaced store applies at or above what the poll told, which hides
-// the telling from the client, as from main.
+// the telling from the client, as from main. Repair 23's sweep found
+// 407043, where the operator-open check compared a view's rows with a
+// store nothing told the client of.
 func TestSeededSchedulesSweepsFoundSettle(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -176,6 +178,10 @@ func TestSeededSchedulesSweepsFoundSettle(t *testing.T) {
 	}{
 		{25297, 17, 95, false, true}, {25203, 18, 115, false, false}, {15890, 17, 95, false, false}, {21120, 18, 115, false, false},
 		{117881, 17, 95, true, false}, {111871, 18, 115, false, true}, {121277, 18, 115, false, true}, {105805, 18, 115, false, true},
+		// The operator's successful open, in a store replaced at the
+		// client's own sequence that nothing told it of: the view stays
+		// chosen, and its rows are not compared with the host's.
+		{407043, 17, 95, false, false},
 	} {
 		t.Run(fmt.Sprintf("PCG(%d,%d)x%d", c.seed, c.stream, c.events), func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(c.seed, c.stream))

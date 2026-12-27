@@ -624,9 +624,10 @@ func listsWritten(command string) []piece {
 // of the active project, a task anywhere on the board. Independently of how it judges the answers, it records the
 // operator's latest choice and, when that choice was a view whose read
 // succeeded, expects the client to end with that view chosen, unmarked,
-// showing the host's rows of it, if the host has saved the view ever since
-// it read that, every read of the view sent after it succeeded, and no
-// snapshot sent after it that lacks the view applied.
+// showing rows of it, the host's unless the comparison with the host is
+// skipped (below), if the host has saved the view ever since it read that,
+// every read of the view sent after it succeeded, and no snapshot sent
+// after it that lacks the view applied.
 //
 // Two things the settle test does not compare (differences):
 //
@@ -1327,15 +1328,20 @@ func (r *settleRun) differences() string {
 	}
 	// The operator's latest choice was a view whose read succeeded; if the
 	// host has saved it ever since it read that, and every read of it sent
-	// after succeeded, the view is chosen and shows its rows, unmarked.
-	if view := r.opened; view != "" && view == r.chosen && r.lost[view] == r.openedLost && !slices.ContainsFunc(r.failedViews[view], func(n int) bool { return n > r.openedOrder }) {
+	// after succeeded, the view is chosen and shows its rows, unmarked, and
+	// they are the host's unless nothing told the client of its store.
+	opened := r.opened != "" && r.opened == r.chosen && r.lost[r.opened] == r.openedLost && !slices.ContainsFunc(r.failedViews[r.opened], func(n int) bool { return n > r.openedOrder })
+	if view := r.opened; opened {
 		r.operatorOpens++
-		if r.m.choice.name != view || r.m.choice.stale || r.m.resultsFrom == nil || r.m.resultsFrom.Name != view || fmt.Sprint(sortedResults(r.m.results)) != fmt.Sprint(sortedResults(r.h.viewed(view))) {
-			out = append(out, fmt.Sprintf("the operator's open of the %s view succeeded and the host still saves it; the client chose %q, marked %t, showing %v from %+v, where the view shows %v", view, r.m.choice.name, r.m.choice.stale, sortedResults(r.m.results), r.m.resultsFrom, sortedResults(r.h.viewed(view))))
+		if r.m.choice.name != view || r.m.choice.stale || r.m.resultsFrom == nil || r.m.resultsFrom.Name != view {
+			out = append(out, fmt.Sprintf("the operator's open of the %s view succeeded and the host still saves it; the client chose %q, marked %t, showing rows from %+v", view, r.m.choice.name, r.m.choice.stale, r.m.resultsFrom))
 		}
 	}
 	if r.seen != r.h.history && r.toldIn != r.h.history {
 		return strings.Join(out, "\n")
+	}
+	if view := r.opened; opened && fmt.Sprint(sortedResults(r.m.results)) != fmt.Sprint(sortedResults(r.h.viewed(view))) {
+		out = append(out, fmt.Sprintf("the operator's open of the %s view succeeded and the host still saves it; the client shows %v, where the view shows %v", view, sortedResults(r.m.results), sortedResults(r.h.viewed(view))))
 	}
 	if r.seen != r.h.history {
 		out = append(out, fmt.Sprintf("told of store %d, the client never applied a snapshot of it", r.h.history))
