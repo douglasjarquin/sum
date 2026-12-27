@@ -38,13 +38,15 @@ import (
 //     owed until a snapshot is sent, not until one is applied: if a loss
 //     drops it unsent, the next answered poll asks again unless a snapshot
 //     is wanted or in flight, and that snapshot keeps what was written since
-//     the first ask, as main's, sent then, would have (owedSnapshot). That
-//     re-asks only for a snapshot never sent: if the host rejects the
-//     recovery snapshot, no other is asked for until a poll reports an
-//     update or resynchronization, the host is lost again, or the operator
-//     acts; meanwhile the client itself reads only connection state again
-//     (rules 3 and 5). If the snapshot cannot reach the host, the host is
-//     lost again.
+//     the first ask, as main's, sent then, would have (owedSnapshot). A
+//     failed Results list that leaves rows other than the latest newest
+//     results owes one the same way (resultsAnswer). That re-asks only for
+//     a snapshot never sent: if the host rejects the recovery snapshot, no
+//     other is asked for until a poll reports an update or
+//     resynchronization, the host is lost again, or the operator acts;
+//     meanwhile the client itself reads only connection state again (rules
+//     3 and 5). If the snapshot cannot reach the host, the host is lost
+//     again.
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set and no read the operator or the
@@ -213,8 +215,9 @@ type connectionReads struct {
 	// lastRows is when the last applied snapshot or list was sent.
 	lastRows time.Time
 
-	// owed is set when a poll asks for a recovery snapshot, until a snapshot
-	// is sent, and owedAt is written.count at that ask (rule 2).
+	// owed is set when a poll asks for a recovery snapshot, or a failed
+	// Results list owes one, until a snapshot is sent, and owedAt is
+	// written.count at that ask (rule 2).
 	owed   bool
 	owedAt uint64
 	// losses counts lost hosts; dropped names, by command, the typed reads
@@ -298,7 +301,8 @@ func (m model) want(kind readKind, connectionID string, origin readOrigin) (mode
 
 func (m model) snapshot() (model, tea.Cmd) { return m.wantRead(readSnapshot, "") }
 
-// owedSnapshot asks again for a recovery snapshot a loss dropped unsent
+// owedSnapshot asks for a snapshot owed and not yet sent: a recovery
+// snapshot a loss dropped unsent, or the one a failed Results list owes
 // (rule 2). Main sent it when the poll first asked for it, so it keeps what
 // was written since that ask, not since this one.
 func (m model) owedSnapshot() (model, tea.Cmd) {

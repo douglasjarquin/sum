@@ -62,7 +62,7 @@ func (m model) surfaceRead() (model, tea.Cmd) {
 		if m.choice.name != "" {
 			return m, nil
 		}
-		return m, req("list-results")
+		return m.readResults(protocol.Request{Command: "list-results", Space: m.space})
 	case "Memory":
 		return m, m.request(protocol.Request{Command: "list-memory-sources", Space: m.space, ProjectRoot: m.activeProject}, false)
 	case "Skills":
@@ -338,20 +338,7 @@ func (m model) reconcileSelections() model {
 	} else {
 		m.selectedQuestionID = ""
 	}
-	if len(m.results) > 0 {
-		found := false
-		for _, result := range m.results {
-			if result.ID == m.selectedResultID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			m.selectedResultID = m.results[0].ID
-		}
-	} else {
-		m.selectedResultID = 0
-	}
+	m = m.reconcileResult()
 	if len(m.routines) > 0 {
 		found := false
 		for _, routine := range m.routines {

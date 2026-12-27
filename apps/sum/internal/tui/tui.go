@@ -55,11 +55,12 @@ type response struct {
 	// keep is what applying this answer to a read that waited for the slot
 	// leaves as it is (see kept).
 	keep keep
-	// choice and viewRead are the model's choice of results and its count
-	// of saved-view reads when the request was sent, and own marks the
-	// client's own read of the chosen view (see results.go).
-	choice, viewRead uint64
-	own              bool
+	// resultsRead numbers a read of results among those sent, name is the
+	// saved view an open-view reads, and own marks the client's own read
+	// of the chosen view (see results.go).
+	resultsRead uint64
+	name        string
+	own         bool
 }
 
 // initialSnapshot asks Update for the first snapshot. Init cannot record a
@@ -319,7 +320,7 @@ func (m model) request(req protocol.Request, send bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", history: m.history, known: m.known, losses: m.reads.losses, operator: !read, choice: m.choice.count, viewRead: m.choice.sent}
+		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", history: m.history, known: m.known, losses: m.reads.losses, operator: !read, resultsRead: m.choice.sent, name: req.Name}
 	}
 }
 func nextPoll() tea.Cmd { return tea.Tick(time.Second, func(time.Time) tea.Msg { return pollTick{} }) }
@@ -422,15 +423,17 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 	}
 	// A chosen view the store no longer has ends the choice
 	// (handleResponse reports it). A view still chosen leaves the results
-	// and is read once more (readView); otherwise the snapshot's results
-	// show, over a view's rows even when it would keep the results.
+	// and is read once more (readView), and its rows are no longer the
+	// latest results; otherwise the snapshot's results show, even when it
+	// would keep the results, over rows that are not the latest.
 	if name := m.choice.name; name != "" && snapshot.Views != nil && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == name }) {
 		m = m.chooseResults("")
 	}
 	if m.choice.name != "" {
 		m.choice.wanted = true
+		m.choice.latest = m.choice.latest && snapshot.Results == nil
 	} else if snapshot.Results != nil {
-		if m.resultsFrom != nil {
+		if !m.choice.latest {
 			k.pieces &^= 1 << pieceResults
 		}
 		if install(pieceResults) {
@@ -867,11 +870,21 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 		m.notice = "Invalid update response"
 		return m, nextPoll()
 	}
-	if wasDisconnected || msg.updates.Resnapshot {
+	// A store's sequence never goes back, and polls are answered one at a
+	// time, so a poll that finds no update after a cursor below a sequence
+	// the client learned in the same store history was answered by a store
+	// whose latest is that cursor: one that replaced the store the client
+	// learned of, as if the poll had said so. A snapshot can leave the
+	// cursor below what the client knew, when a poll reported updates while
+	// it was in flight, but the store still has them, so the next poll
+	// reports them and this does not apply; the new history starts knowing
+	// nothing, so one replacement is taken once.
+	replaced := msg.updates.Resnapshot || len(msg.updates.Items) == 0 && m.sequence < m.known
+	if wasDisconnected || replaced {
 		// A read in flight was answered by the host as it was before the
 		// client lost it or it restarted.
 		m = m.invalidateReads()
-		if msg.updates.Resnapshot {
+		if replaced {
 			m = m.newHistory()
 		}
 		m.reads.owed, m.reads.owedAt = true, m.written.count
@@ -881,7 +894,7 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	}
 	var read tea.Cmd
 	switch {
-	case wasDisconnected || msg.updates.Resnapshot || len(msg.updates.Items) > 0:
+	case wasDisconnected || replaced || len(msg.updates.Items) > 0:
 		m, read = m.snapshot()
 	case m.reads.owed && !m.reads.pending(readSnapshot):
 		// A recovery snapshot a loss dropped unsent is still owed (see
@@ -1151,9 +1164,6 @@ func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, t
 	if clearComposer {
 		m.input.SetValue("")
 	}
-	if resultsRequest(req.Command) {
-		m = m.chooseResults(req.Name)
-	}
 	if kind, read := connectionRead(req.Command); read {
 		// A connection-state read has nothing to acknowledge and never holds
 		// the busy state, so mutations do not wait for it: it is wanted
@@ -1162,6 +1172,9 @@ func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, t
 	}
 	m.busy = true
 	m.busyCommand = req.Command
+	if resultsRequest(req.Command) {
+		return m.chooseResults(req.Name).readResults(req)
+	}
 	return m, m.request(req, false)
 }
 

@@ -183,7 +183,10 @@ func TestARecoverySnapshotThatCannotReachTheHostIsTakenAgain(t *testing.T) {
 // resynchronization, or on an update.
 type mainRule struct {
 	connected, everConnected, disconnectSeen bool
-	sequence                                 int64
+	sequence, known                          int64
+	// replaced counts the polls the client's one exception to main's
+	// cursor resynchronized (polled).
+	replaced int
 }
 
 func (r *mainRule) answered(msg response) {
@@ -193,10 +196,13 @@ func (r *mainRule) answered(msg response) {
 	}
 	r.connected, r.everConnected, r.disconnectSeen = true, true, false
 	if snapshot := msg.value.Snapshot; msg.err == nil && snapshot != nil && snapshot.Sequence >= r.sequence {
-		r.sequence = snapshot.Sequence
+		r.sequence, r.known = snapshot.Sequence, max(r.known, snapshot.Sequence)
 	}
 }
 
+// polled is main's rule for an answered poll, but for the client's one
+// exception: a poll that finds no update after a cursor below a sequence
+// an earlier poll reported resynchronizes, as one told to would.
 func (r *mainRule) polled(msg pollResponse) (snapshot bool) {
 	if msg.err != nil {
 		r.connected, r.disconnectSeen = false, true
@@ -204,10 +210,17 @@ func (r *mainRule) polled(msg pollResponse) (snapshot bool) {
 	}
 	lost := r.disconnectSeen || (r.everConnected && !r.connected)
 	r.connected, r.everConnected, r.disconnectSeen = true, true, false
-	if msg.updates.Resnapshot {
-		r.sequence = 0
+	empty := len(msg.updates.Items) == 0
+	if empty && !msg.updates.Resnapshot && r.sequence < r.known {
+		r.replaced++
+	} else if !msg.updates.Resnapshot {
+		for _, item := range msg.updates.Items {
+			r.known = max(r.known, item.Sequence)
+		}
+		return lost || !empty
 	}
-	return lost || msg.updates.Resnapshot || len(msg.updates.Items) > 0
+	r.sequence, r.known = 0, 0
+	return true
 }
 
 // Over seeded schedules of polls that succeed, report updates, fail, or
@@ -231,17 +244,19 @@ func (r *mainRule) polled(msg pollResponse) (snapshot bool) {
 // at or after its sequence; and an answer to a background read abandoned
 // for another read changes nothing.
 //
-// One exception to main's rule is checked instead of skipped: a recovery
+// Two exceptions to main's rule are checked instead of skipped: a recovery
 // snapshot main sent at once, which the client dropped unsent at a second
 // loss, is asked for again by the next answered poll even when another
-// answer reached the host first.
+// answer reached the host first; and a poll that finds no update after a
+// cursor below a sequence an earlier poll reported, which only a store
+// reset the host did not announce answers, resynchronizes (mainRule).
 func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 	transport := errors.New("connection refused")
 	rejected := &protocol.Rejection{Message: "database is locked"}
 	outcomes := []error{nil, nil, rejected, transport}
 	summary := store.Result{ID: 1, Kind: "summary", Content: "a summary"}
 	note := store.Result{ID: 2, Kind: "note", Content: "a note"}
-	var asked, sent, waited, abandoned, reread, dropped, reasked, overdue, maxAsked, maxOverdue int
+	var asked, sent, waited, abandoned, reread, dropped, reasked, overdue, maxAsked, maxOverdue, replaced int
 	for seed := range uint64(300) {
 		rng := rand.New(rand.NewPCG(seed, 8))
 		now := time.Unix(1_800_000_000, 0)
@@ -434,8 +449,12 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 			case 1, 2:
 				step = "an answered poll"
 				polled := h.poll(m)
-				recovery := rule.disconnectSeen || (rule.everConnected && !rule.connected) || polled.updates.Resnapshot
+				recovery, replacedBefore := rule.disconnectSeen || (rule.everConnected && !rule.connected) || polled.updates.Resnapshot, rule.replaced
 				mainAsks = rule.polled(polled)
+				if rule.replaced != replacedBefore {
+					recovery, unannounced = true, false
+					replaced++
+				}
 				// A recovery snapshot asked for again, when none is
 				// wanted or in flight, keeps what was written since the
 				// poll that first asked for it.
@@ -547,8 +566,8 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 	}
 	// Main sends a snapshot each time it asks; the client sends one for all
 	// it asked for while a read was in flight.
-	t.Logf("main would send %d snapshots; the client asked at the same steps and sent %d; %d answers to reads that waited; %d background reads abandoned; %d views opened while a snapshot waited left shown to be read again; %d recovery snapshots dropped unsent, %d asked for again; %d overdue reads sent; at most %d reads sent while an asked-for read waited, %d while an overdue one did", asked, sent, waited, abandoned, reread, dropped, reasked, overdue, maxAsked, maxOverdue)
-	if waited == 0 || abandoned == 0 || reread == 0 || dropped == 0 || reasked == 0 || overdue == 0 {
-		t.Fatalf("the schedules never answered a read that waited (%d), abandoned a background read (%d), left a view opened while a snapshot waited to be read again (%d), dropped a recovery snapshot (%d), asked for one again (%d), or sent an overdue read (%d)", waited, abandoned, reread, dropped, reasked, overdue)
+	t.Logf("main would send %d snapshots; the client asked at the same steps and sent %d; %d answers to reads that waited; %d background reads abandoned; %d views opened while a snapshot waited left shown to be read again; %d recovery snapshots dropped unsent, %d asked for again; %d overdue reads sent; at most %d reads sent while an asked-for read waited, %d while an overdue one did; %d unannounced resets found by an empty poll", asked, sent, waited, abandoned, reread, dropped, reasked, overdue, maxAsked, maxOverdue, replaced)
+	if waited == 0 || abandoned == 0 || reread == 0 || dropped == 0 || reasked == 0 || overdue == 0 || replaced == 0 {
+		t.Fatalf("the schedules never answered a read that waited (%d), abandoned a background read (%d), left a view opened while a snapshot waited to be read again (%d), dropped a recovery snapshot (%d), asked for one again (%d), sent an overdue read (%d), or found a reset by an empty poll (%d)", waited, abandoned, reread, dropped, reasked, overdue, replaced)
 	}
 }

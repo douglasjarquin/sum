@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
@@ -17,60 +18,80 @@ import (
 //     resultsFrom alone, never from a view inspected or evaluated.
 //  2. Which results show is the operator's choice, made when the operator
 //     asks (chooseResults): opening the Results surface or typing /results
-//     chooses the newest results, and /view-open NAME chooses that view. A
-//     choice ends the one before it whatever the host answers, and only an
-//     answer to the current choice writes the results (resultsAnswer), so a
-//     late, failed or rejected answer to an earlier choice changes none. A
-//     snapshot that applies installs its results, with their truncation,
-//     only while the newest results are chosen, even over a view's rows a
-//     waited snapshot would otherwise keep. A snapshot that lists the saved
-//     views without the chosen one ends the choice: its results show, and
-//     the notice says the view is no longer saved.
+//     chooses the newest results, and /view-open NAME chooses that view,
+//     whatever the host answers. An answer is judged by the source it read
+//     against the source chosen when it arrives (resultsAnswer): a Results
+//     list applies while the newest results are chosen, unless a list sent
+//     after it already applied, and a read of the chosen view applies unless
+//     a read of it sent after it was already answered, whichever choice
+//     either was sent under; any other answer changes no results. A snapshot
+//     that applies installs its results, with their truncation, only while
+//     the newest results are chosen, even over rows a waited snapshot would
+//     otherwise keep when the rows are not the newest results the client last
+//     received (latest). A snapshot that lists the saved views without the
+//     chosen one ends the choice: its results show, and the notice says the
+//     view is no longer saved.
 //  3. While a view is chosen, every snapshot that applies leaves the results,
-//     and the client reads the view once more on its own (readView): one
-//     read per applied snapshot, at most one in flight, and snapshots that
-//     apply while one is in flight send exactly one more after its answer.
-//     Nothing else sends it; Ctrl+R reads it through the snapshot it takes.
-//     Its answer is the client's own, as a background connection read's is:
-//     success or failure, it never changes connectivity, the notice, the
-//     busy state, the dropped-reads row, or any other read (viewAnswer).
-//     Answers to reads of the chosen view, the operator's or the client's,
-//     apply in the order they were sent: one sent before a read already
-//     answered changes nothing. A success installs the view's rows,
-//     untruncated, with their source; a failure, rejected or unable to reach
-//     the host, leaves the rows and marks them as last read (stale) until a
-//     read of the view succeeds or the operator chooses again. A loss does
-//     not discard a read in flight: its answer still installs the rows the
-//     host read of the chosen view, newer than those shown.
+//     and the client reads the view once more on its own (readView): one read
+//     per applied snapshot, at most one in flight, and snapshots that apply
+//     while one is in flight send exactly one more after its answer. A loss
+//     drops neither: the one more is sent after the answer even when the
+//     recovery snapshot was rejected meanwhile, and its failure marks the
+//     rows as any failed read of the view does (rule 4). Nothing else sends
+//     it; Ctrl+R reads it through the snapshot it takes. Its answer is the
+//     client's own, as a background connection read's is: success or failure,
+//     it never changes connectivity, the notice, the busy state, the
+//     dropped-reads row, any other read, or any selection but the results'
+//     (viewAnswer). A loss does not discard a read in flight: its answer
+//     still installs the rows the host read of the chosen view.
+//  4. A failed read of the chosen source marks the rows shown (stale) on both
+//     surfaces until rows of it show: a read of the chosen view that was
+//     rejected or could not reach the host, or a Results list that failed
+//     while the rows are not the newest results the client last received, a
+//     view's or those of a list or snapshot older than the last snapshot
+//     applied, whose results a chosen view left. Such a list is followed by
+//     one snapshot the client asks for itself, owed as a recovery snapshot is
+//     until it is sent, so the next answered poll sends it even after an
+//     answer reached the host meanwhile; it shows the newest results, with
+//     their truncation. The marker clears when rows of the chosen source show
+//     (showResults) or the operator chooses again.
 type resultsChoice struct {
-	// count numbers the choices, and name is the saved view chosen, or
-	// empty for the newest results.
-	count uint64
-	name  string
-	// sent numbers the reads of chosen views sent; answered is the number
-	// of the latest read of this choice's view answered.
-	sent, answered uint64
+	// name is the saved view chosen, or empty for the newest results.
+	name string
+	// sent numbers the reads of results sent, Results lists and reads of
+	// saved views; answered is the number of the latest read of the chosen
+	// view answered since it was chosen, and listed that of the latest
+	// Results list applied.
+	sent, answered, listed uint64
 	// wanted is set when a snapshot applied since the client last sent its
 	// own read of the view, reading while that read is in flight, whatever
-	// choice it was sent for, and stale while the latest answered read of
-	// the view failed.
+	// view it reads, and stale while a failed read of the chosen source
+	// marks the rows (rule 4).
 	wanted, reading, stale bool
+	// latest is set while the rows shown are the newest results the client
+	// last received: those of the last snapshot applied, or of a Results
+	// list applied since (rule 4). It is about the rows, so a choice keeps
+	// it.
+	latest bool
 }
 
 // chooseResults records the operator's choice of results: the saved view
-// name, or the newest results when name is empty. A view chosen is read
-// by the request about to be sent, numbered as the next read.
+// name, or the newest results when name is empty.
 func (m model) chooseResults(name string) model {
 	c := m.choice
-	m.choice = resultsChoice{count: c.count + 1, name: name, sent: c.sent, reading: c.reading}
-	if name != "" {
-		m.choice.sent++
-	}
+	m.choice = resultsChoice{name: name, sent: c.sent, listed: c.listed, reading: c.reading, latest: c.latest}
 	return m
 }
 
 // resultsRequest is a request for the results the operator chooses.
 func resultsRequest(command string) bool { return command == "list-results" || command == "open-view" }
+
+// readResults sends req, a Results list or a read of a saved view,
+// numbered as the next read of results.
+func (m model) readResults(req protocol.Request) (model, tea.Cmd) {
+	m.choice.sent++
+	return m, m.request(req, false)
+}
 
 // readView sends the client's own read of the chosen view once a snapshot
 // applied, unless one is in flight (rule 3).
@@ -80,8 +101,7 @@ func (m model) readView() (model, tea.Cmd) {
 		return m, nil
 	}
 	c.wanted, c.reading = false, true
-	c.sent++
-	send := m.request(protocol.Request{Command: "open-view", Space: m.space, Name: c.name}, false)
+	m, send := m.readResults(protocol.Request{Command: "open-view", Space: m.space, Name: c.name})
 	return m, func() tea.Msg {
 		msg := send().(response)
 		msg.interactive, msg.operator, msg.own = false, false, true
@@ -90,55 +110,82 @@ func (m model) readView() (model, tea.Cmd) {
 }
 
 // viewAnswer applies the answer to the client's own read of the chosen
-// view (rule 3): only to the results, and then sends the read a snapshot
-// asked for meanwhile.
+// view (rule 3): only to the results and their selection, and then sends
+// the read a snapshot asked for meanwhile.
 func (m model) viewAnswer(msg response) (model, tea.Cmd) {
 	m.choice.reading = false
-	before := m.written.wholeAt[pieceResults]
-	if m = m.resultsAnswer(msg); m.written.wholeAt[pieceResults] != before {
-		m = m.reconcileSelections()
-	}
-	return m.readView()
+	return m.resultsAnswer(msg).reconcileResult().readView()
 }
 
-// resultsAnswer applies msg, a Results list or a read of a saved view, only
-// if it answers the current choice and, for a view, was sent after every
-// read of it already answered (rules 2 and 3).
+// reconcileResult keeps the selected result among the results shown, or
+// selects the first.
+func (m model) reconcileResult() model {
+	if !slices.ContainsFunc(m.results, func(result store.Result) bool { return result.ID == m.selectedResultID }) {
+		m.selectedResultID = 0
+		if len(m.results) > 0 {
+			m.selectedResultID = m.results[0].ID
+		}
+	}
+	return m
+}
+
+// resultsAnswer applies msg, a Results list or a read of a saved view, if
+// it reads the source chosen now and no read of that source sent after it
+// was answered first (rules 2 and 4).
 func (m model) resultsAnswer(msg response) model {
 	c := &m.choice
-	view := msg.command == "open-view"
-	if msg.choice != c.count || view && msg.viewRead <= c.answered {
+	if msg.command == "open-view" {
+		if msg.name != c.name || msg.resultsRead <= c.answered {
+			return m
+		}
+		c.answered = msg.resultsRead
+		if msg.err != nil {
+			c.stale = true
+		} else if msg.value.View != nil {
+			m = m.showResults(msg.value.Results, false, msg.value.View)
+			m.written.record(msg.read(pieceResults))
+		}
 		return m
 	}
-	if view {
-		c.answered = msg.viewRead
-		c.stale = msg.err != nil
-	}
-	if msg.err == nil && (!view || msg.value.View != nil) {
-		m = m.showResults(msg.value.Results, false, msg.value.View)
+	switch {
+	case c.name != "" || msg.resultsRead < c.listed:
+	case msg.err == nil:
+		c.listed = msg.resultsRead
+		m = m.showResults(msg.value.Results, false, nil)
 		m.written.record(msg.read(pieceResults))
+	case !c.latest:
+		c.stale = true
+		if !m.reads.pending(readSnapshot) && !m.reads.owed {
+			m.reads.owed, m.reads.owedAt = true, m.written.count
+		}
 	}
 	return m
 }
 
 // showResults is the one place the results and their source are written:
 // rows, whether they are a truncated projection, and the saved view they
-// were read from, nil for the newest results (rule 1).
+// were read from, nil for the newest results (rule 1). Rows of the chosen
+// source clear the marker, and the newest results are the latest (rule 4).
 func (m model) showResults(results []store.Result, truncated bool, from *store.View) model {
 	m.results, m.resultsTruncated, m.resultsFrom = append([]store.Result{}, results...), truncated, nil
+	m.choice.latest = from == nil
 	if from != nil {
 		source := *from
 		m.resultsFrom = &source
 	}
+	if from == nil && m.choice.name == "" || from != nil && from.Name == m.choice.name {
+		m.choice.stale = false
+	}
 	return m
 }
 
-// staleView marks results shown while the chosen view's latest read failed.
-const staleView = "Saved view not read · rows as last read · Ctrl+R reads it again"
+// staleView marks the results shown while rows of the chosen source are
+// not, after a failed read of it (rule 4).
+const staleView = "Chosen results not read · rows as last read · Ctrl+R reads them again"
 
 // resultsHeading is what heads the results on Thread and Results: the view
-// they were read from, with its revision and filter, and whether the
-// chosen view's latest read failed.
+// they were read from, with its revision and filter, and whether rows of
+// the chosen source are not shown after a failed read of it.
 func (m model) resultsHeading() []string {
 	var lines []string
 	if from := m.resultsFrom; from != nil {

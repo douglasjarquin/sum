@@ -865,19 +865,24 @@ func (d *driven) answerAllAndCollect(sent []response) []response {
 }
 
 // chosen makes the operator's choice that msg, a made-up answer to a
-// Results list or a /view-open, answers, and returns msg carrying it.
+// Results list or a /view-open, answers, numbers its read as sent, and
+// returns msg carrying it.
 func chosen(m model, msg response) (model, response) {
 	name := ""
 	if msg.command == "open-view" {
 		name = msg.value.View.Name
 	}
 	m = m.chooseResults(name)
+	m.choice.sent++
 	return m, answering(m, msg)
 }
 
 // answering is msg, a made-up answer to the Results list or /view-open m
-// last sent, carrying the choice it answers.
+// last sent, carrying the number of that read and the view it reads.
 func answering(m model, msg response) response {
-	msg.choice, msg.viewRead = m.choice.count, m.choice.sent
+	msg.resultsRead = m.choice.sent
+	if msg.command == "open-view" && msg.value.View != nil {
+		msg.name = msg.value.View.Name
+	}
 	return msg
 }

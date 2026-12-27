@@ -347,7 +347,7 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 	before.decisionPage = 2
 	before.connections = []store.Connection{row("cn_a", "ae_1", "active", "ready")}
 	before.credentialStates = map[string]string{"cn_a": "ready"}
-	before.results = []store.Result{waitSummary}
+	before = before.showResults([]store.Result{waitSummary}, false, nil)
 	before.memory = []store.Memory{{Name: "earlier", Scope: "global"}}
 	before.skills = []store.SkillSource{{Name: "earlier", Root: "/earlier"}}
 	before.projects = []store.Project{{Name: "earlier", Root: "/earlier"}}
