@@ -326,6 +326,7 @@ func clockedClient(t *testing.T, h *readHost, now *time.Time) model {
 // wanted, plus the read in flight, any other overdue read wanted no later,
 // and its own.
 func TestAnOverdueBackgroundReadTakesTheNextTurn(t *testing.T) {
+	t.Parallel()
 	interval := int(idleRefreshInterval / time.Second)
 	for _, schedule := range []struct {
 		name string
@@ -594,6 +595,7 @@ func TestEveryDroppedTypedReadIsNamed(t *testing.T) {
 // alternated 1,000 times with no read in flight or owed, keep at most the
 // writes since the last failed poll, which nothing can keep anyway.
 func TestTheWriteLogStaysBoundedWhileOffline(t *testing.T) {
+	t.Parallel()
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	m := readsClientOn(t, h, "cn_a")
 	unreachable := response{command: "list-results", interactive: true, err: errors.New("connection refused")}
@@ -620,6 +622,7 @@ func TestTheWriteLogStaysBoundedWhileOffline(t *testing.T) {
 // list. The log keeps, of the notices written since, only the latest,
 // which is all a snapshot sent later keeps.
 func TestTheWriteLogStaysBoundedWhileARecoverySnapshotIsOwed(t *testing.T) {
+	t.Parallel()
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	m := readsClientOn(t, h, "cn_a")
 	m, _ = m.gotoSurface("Connections")

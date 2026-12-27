@@ -100,6 +100,7 @@ func TestARecoverySnapshotThatWaitedKeepsTheNoticeOfTheAnswerBeforeIt(t *testing
 // `mutation acknowledgment unknown` stays until a snapshot is applied. A
 // background read, which main never sends, says nothing about the host.
 func TestEveryAnswerButABackgroundReadsSaysWhetherTheHostIsReached(t *testing.T) {
+	t.Parallel()
 	resolved := func(t *testing.T, m model) {
 		t.Helper()
 		if m.detachedMutation != "" || !strings.Contains(m.notice, "authoritative host projection resynchronized") {

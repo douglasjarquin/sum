@@ -124,6 +124,7 @@ func TestARejectedRecoverySnapshotLeavesTheBoardTheOperatorRead(t *testing.T) {
 // the sequence stays where it was, until an update or the operator's
 // refresh asks for a snapshot.
 func TestAfterARejectedRecoverySnapshotQuietPollsChangeOnlyConnectionState(t *testing.T) {
+	t.Parallel()
 	summary := store.Result{ID: 1, Kind: "summary", Content: "a summary"}
 	note := store.Result{ID: 2, Kind: "note", Content: "a note"}
 	waiting := store.WorkTask{ID: 1, Title: "a waiting task", Lifecycle: "waiting", Group: store.GroupWaiting}

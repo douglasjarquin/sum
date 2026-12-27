@@ -377,9 +377,9 @@ func rejectionOf(err error) *protocol.Rejection {
 }
 
 // applySnapshot installs snapshot, sent in store history history after
-// resultsRead reads of results, apart from the decision page if k keeps it
-// (see kept). The caller reconciles the selections once, against the
-// projection this leaves.
+// resultsRead reads of results, apart from the decision page and each list,
+// board or item k keeps (see kept). The caller reconciles the selections
+// once, against the projection this leaves.
 func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, history uint64, resultsRead uint64, k pieces) model {
 	if !k.has(pieceDecisionPage) && (len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision) {
 		m.decisionPage = 0
@@ -390,36 +390,42 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 	m.messages = snapshot.Messages
 	m.attempts = snapshot.Attempts
 	m.decisions = snapshot.Decisions
-	m.memory = snapshot.Memory
 	m = m.applyConnections(snapshot.Connections)
-	m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
-	m.routines = append([]store.RoutineView{}, snapshot.Routines...)
-	if snapshot.Board != nil {
+	if !k.has(pieceMemory) {
+		m.memory = snapshot.Memory
+	}
+	if !k.has(pieceQuestions) {
+		m.questions = projectAuthoritativeQuestions(m.questions, snapshot.ProviderQuestions)
+	}
+	if !k.has(pieceRoutines) {
+		m.routines = append([]store.RoutineView{}, snapshot.Routines...)
+	}
+	if snapshot.Board != nil && !k.has(pieceBoard) {
 		board := *snapshot.Board
 		m.board = &board
 	}
-	// A chosen view the store no longer has ends the choice
-	// (handleResponse reports it), unless the snapshot was sent before a
-	// read of a view answered while it was chosen, which the host may have
-	// read after the view was saved. A view still chosen leaves the results
-	// and is read once more (readView), and its rows are no longer the
-	// latest results; otherwise the snapshot's results show.
-	if name := m.choice.name; name != "" && snapshot.Views != nil && resultsRead >= m.choice.answered && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == name }) {
+	// A chosen view the saved views a snapshot installs lack ends the
+	// choice (handleResponse reports it), but only if the snapshot was sent
+	// after the operator made it: one sent before may have been read before
+	// the view was saved (see results.go). A view still chosen leaves the
+	// results and is read once more (readView), and its rows are no longer
+	// the latest results; otherwise the snapshot's results show.
+	if name := m.choice.name; name != "" && snapshot.Views != nil && !k.has(pieceViews) && resultsRead > m.choice.at && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == name }) {
 		m = m.chooseResults("")
 	}
 	if m.choice.name != "" {
 		m.choice.wanted = true
 		m.choice.latest = m.choice.latest && snapshot.Results == nil
-	} else if snapshot.Results != nil {
+	} else if snapshot.Results != nil && !k.has(pieceResults) {
 		m = m.showResults(snapshot.Results, snapshot.ResultsTruncated, nil)
 	}
-	if snapshot.Projects != nil {
+	if snapshot.Projects != nil && !k.has(pieceProjects) {
 		m.projects = append([]store.Project{}, snapshot.Projects...)
 	}
-	if snapshot.SkillSources != nil {
+	if snapshot.SkillSources != nil && !k.has(pieceSkills) {
 		m.skills = append([]store.SkillSource{}, snapshot.SkillSources...)
 	}
-	if snapshot.Views != nil {
+	if snapshot.Views != nil && !k.has(pieceViews) {
 		m.views = append([]store.View{}, snapshot.Views...)
 	}
 	// A snapshot sent before the latest resynchronization numbers its
@@ -490,11 +496,11 @@ func (m model) dropCustody(id string) model {
 // place a read's answer is applied: a background read's only to connection
 // state (see applyBackground), any other as every answer is, and an
 // invalidated one as every answer is apart from connection state (see
-// applyDiscarded); an answer to a read that waited for the slot then keeps
-// what was written while it waited (see keepWritten), and a snapshot that
-// applies owes one more if a list, board or item was answered while it was
-// in flight (see owesSnapshot). Reads never set the busy state, so their
-// answers never clear it.
+// applyDiscarded); an answer then keeps what was written while it waited
+// for the slot, and a snapshot each list, board or item answered while it
+// was in flight, which it then owes a confirmation for (see kept and
+// owesSnapshot). Reads never set the busy state, so their answers never
+// clear it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	if msg.own {
 		return m.viewAnswer(msg)
@@ -517,18 +523,18 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	// of its history the client knew when it was sent was read from a
 	// store that replaced it, as if a poll had said so: the answer starts
 	// the new history.
+	backwards := false
 	if snapshot := msg.value.Snapshot; snapshot != nil && msg.history == m.history && snapshot.Sequence < msg.known {
-		m = m.newHistory()
+		m, backwards = m.newHistory(), true
 		msg.history = m.history
 	}
 	replaced := m.replaces(kind, msg)
-	owes := kind == readSnapshot && replaced && m.written.owesSnapshot(sentCount)
 	var cmd tea.Cmd
 	before := m
 	rejected := rejectionOf(msg.err) != nil
 	lost := msg.err != nil && !rejected
 	if sent != readBackground {
-		msg.keep = m.kept(msg, asked, sentCount)
+		msg.keep = m.kept(asked, sentCount, backwards)
 	}
 	switch {
 	case sent == readBackground:
@@ -548,8 +554,8 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	if !discard {
 		m = m.readDone(kind, connectionID, token, sentAt, msg.err != nil, replaced)
 	}
-	if owes && !m.reads.owed {
-		m.reads.owed, m.reads.owedAt = true, m.written.count
+	if kind == readSnapshot && replaced {
+		m.reads.confirm = m.written.owesSnapshot(sentCount)
 	}
 	m, next := m.sendRead()
 	m, view := m.readView()
@@ -872,12 +878,13 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	switch {
 	case wasDisconnected || replaced || len(msg.updates.Items) > 0:
 		m, read = m.snapshot()
-	case m.reads.owed && !m.reads.pending(readSnapshot):
+	case (m.reads.owed || m.reads.confirm) && !m.reads.pending(readSnapshot):
 		// A recovery snapshot a loss dropped unsent is still owed (see
 		// dropAsked), so this poll asks for it even if another answer
 		// reached the host meanwhile. It is never asked for again once
 		// sent: a recovery snapshot the host rejected is not retried on
-		// polls with no update.
+		// polls with no update. A confirmation is asked for until one
+		// applies (rule 2).
 		m, read = m.owedSnapshot()
 	case (m.reads.rowsFailed || m.now().Sub(m.reads.lastRows) >= idleRefreshInterval) && !m.reads.pending(readSnapshot, readList):
 		// Connection-only upkeep: the list, a background read (rule 7), so

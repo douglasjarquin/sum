@@ -41,19 +41,26 @@ import (
 //     and decision page written since the first ask, as main's, sent then,
 //     would have (owedSnapshot). A snapshot that applies after an answer
 //     that wrote a list, board or item a snapshot carries was delivered
-//     while it was in flight owes one the same way (owesSnapshot): the host
-//     may have read either first, from the snapshot's store or another, and
-//     no poll would tell. A
-//     failed Results list that leaves rows other than the latest newest
-//     results owes one the same way unless a snapshot is already sent, not
-//     only wanted (resultsAnswer). That re-asks only for a snapshot never
-//     sent: if the host rejects the recovery snapshot, no other is asked
-//     for until a poll reports an update or resynchronization, the host is
-//     lost again, the operator acts, or a Results list fails and owes one,
-//     even a list sent before the recovery; meanwhile the client itself
-//     reads only connection state again (rules 3 and 5), and the chosen
-//     view (rule 10). If the snapshot cannot reach the host, the host is
-//     lost again.
+//     while it was in flight owes a confirmation (confirm): the host may
+//     have read either first, from the snapshot's store or another, and no
+//     poll would tell, so it leaves what that answer wrote (rule 9). The
+//     confirmation is owed until a snapshot applies that was sent after
+//     every such answer, not merely until one is sent: each answered poll
+//     asks for it while no snapshot is wanted or in flight, so a host that
+//     keeps rejecting it is asked once per answered poll, and nothing is
+//     owed twice. A failed Results list that leaves rows other than the
+//     latest newest results owes a snapshot as a recovery snapshot is owed,
+//     until one is sent, unless a snapshot is already sent, not only wanted
+//     (resultsAnswer). Those two re-ask only for a snapshot never sent: if
+//     the host rejects the recovery snapshot, no other is asked for until a
+//     poll reports an update or resynchronization, the host is lost again,
+//     the operator acts, a Results list fails and owes one, even a list
+//     sent before the recovery, or a confirmation is owed; meanwhile the
+//     client itself reads only connection state again (rules 3 and 5), and
+//     the chosen view (rule 10). If the snapshot cannot reach the host, the
+//     host is lost again. A confirmation differs because what it confirms
+//     is shown on the client's own word: until one applies, a list, board
+//     or item the host may since have changed stays shown.
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set and no read the operator or the
@@ -108,25 +115,24 @@ import (
 //     asked-for read waits for the read in flight, at most one waiting read
 //     of each other kind, and at most one overdue read of each background
 //     kind. A read that waited is applied as if it had been sent when it was
-//     asked (kept): of the pieces its answer replaces (answerPieces), the
-//     notice, the focused task group and the decision page, if written
-//     since it was asked and before it was sent, are not replaced, since
-//     main's answer, sent then, came before them. What is not replaced is
-//     never installed, so selections are reconciled once, against what is
-//     shown; the notice from before is put back unless the answer lost the
-//     host, or was a rejection with no notice before it (keepWritten).
-//     Every list and board it carries is replaced: the host read it after
-//     every answer delivered before it was sent, so from the same store it
-//     is at least as new as any of them, and from a store that replaced
-//     that one it is the one to show. A store's sequence never goes back,
+//     asked (kept): the notice, the focused task group and the decision
+//     page, if written since it was asked and before it was sent, are not
+//     replaced, since main's answer, sent then, came before them. A snapshot
+//     does not replace a list, board or item an answer wrote after the
+//     snapshot was sent, nor anything selected in it: the host may have read
+//     that answer after the snapshot, and a confirmation sent after both is
+//     owed (rule 2). A snapshot that starts a new store history replaces
+//     everything, since nothing read from the store it replaced compares
+//     with it. What is not replaced is never installed, so selections are
+//     reconciled once, against what is shown; the notice from before is put
+//     back unless the answer lost the host, or was a rejection with no
+//     notice before it (keepWritten). A store's sequence never goes back,
 //     so a snapshot of the history it was sent in, below the sequence the
 //     client knew when it sent it, was read from a store that replaced
 //     that one: it starts a new history exactly as a resynchronization
 //     does, before it is applied (handleResponse). Any snapshot that
 //     applies sets the update position to its own sequence, unless it was
-//     sent in a history since left (applySnapshot); one that applies after
-//     an answer that wrote a list, board or item was delivered while it
-//     was in flight owes one more (rule 2).
+//     sent in a history since left (applySnapshot).
 //  10. While the operator has chosen a saved view as the results, a
 //     snapshot leaves them, and the client reads the view once more on its
 //     own (results.go): that read is not a connection read, takes no part
@@ -215,9 +221,12 @@ type connectionReads struct {
 
 	// owed is set when a poll asks for a recovery snapshot, or a failed
 	// Results list owes one, until a snapshot is sent, and owedAt is
-	// written.count at that ask (rule 2).
-	owed   bool
-	owedAt uint64
+	// written.count at that ask. confirm is set while the last snapshot
+	// applied was sent before a list, board or item it left shown, until
+	// one sent after them applies (rule 2).
+	owed    bool
+	owedAt  uint64
+	confirm bool
 	// losses counts lost hosts; dropped names, by command, the typed reads
 	// losses dropped unsent, and droppedAt is losses at the latest loss that
 	// dropped one (rule 8).
@@ -302,8 +311,12 @@ func (m model) snapshot() (model, tea.Cmd) { return m.wantRead(readSnapshot, "")
 // owedSnapshot asks for a snapshot owed and not yet sent: a recovery
 // snapshot a loss dropped unsent, or the one a failed Results list owes
 // (rule 2). Main sent it when the poll first asked for it, so it keeps what
-// was written since that ask, not since this one.
+// was written since that ask, not since this one. A confirmation alone is
+// asked for now.
 func (m model) owedSnapshot() (model, tea.Cmd) {
+	if !m.reads.owed {
+		return m.snapshot()
+	}
 	m.reads.ask(readSnapshot, readAsked, m.now())
 	m.reads.askedAt[readSnapshot] = m.reads.owedAt
 	return m.sendRead()
@@ -688,12 +701,11 @@ func (m model) shownGrants(connection store.Connection) []store.ConnectionGrant 
 }
 
 // piece is a part of what the client shows, outside connection state, that
-// an answer to a read writes and that something else writes too: the
-// operator, or another answer. answerPieces says which an answer to a read
-// writes; the operator moves the focused task group and turns the decision
-// page; and each other answer that replaces a list or board a snapshot
-// carries, or upserts one routine or provider question into one, writes its
-// piece (applyResponse).
+// an answer to a read replaces and that something else writes too: the
+// operator moves the focused task group and turns the decision page, any
+// answer sets the notice, and each other answer that replaces a list or
+// board a snapshot carries, or upserts one routine or provider question
+// into one, writes its piece (applyResponse).
 type piece int
 
 const (
@@ -715,38 +727,6 @@ const (
 type pieces uint
 
 func (set pieces) has(p piece) bool { return set&(1<<p) != 0 }
-
-// answerPieces is the pieces applying msg, the answer to a connection read,
-// replaces, when the update position shown is shown:
-//
-//	answer                                pieces it replaces
-//	any, failed or rejected               notice (answered)
-//	any that succeeds                     notice, task group (reconcileSelections)
-//	a snapshot no older than the one      notice, task group, decision page, memory,
-//	shown, applied or discarded           provider questions, routines, and each of
-//	                                      results, skills, projects, views and board
-//	                                      it carries (applySnapshot)
-//
-// So a connection list, an inspection or a grant list replaces only the
-// notice and the task group, whatever it says.
-func answerPieces(msg response, shown int64) pieces {
-	set := pieces(1 << pieceNotice)
-	if msg.err != nil {
-		return set
-	}
-	set |= 1 << pieceTaskGroup
-	snapshot := msg.value.Snapshot
-	if msg.command != readCommands[readSnapshot] || snapshot == nil || snapshot.Sequence < shown {
-		return set
-	}
-	set |= 1<<pieceDecisionPage | 1<<pieceMemory | 1<<pieceQuestions | 1<<pieceRoutines
-	for p, carried := range map[piece]bool{pieceResults: snapshot.Results != nil, pieceSkills: snapshot.SkillSources != nil, pieceProjects: snapshot.Projects != nil, pieceViews: snapshot.Views != nil, pieceBoard: snapshot.Board != nil} {
-		if carried {
-			set |= 1 << p
-		}
-	}
-	return set
-}
 
 // pieceWrite is one write of a piece made anywhere but in
 // reconcileSelections and applySnapshot: the operator's group or page, the
@@ -813,37 +793,38 @@ func (m model) pruneWritten() model {
 	return m
 }
 
-// kept is the pieces applying msg, the answer to a read that waited for
-// the slot and was asked for at written count asked and sent at sent,
-// leaves as something else wrote them (rule 9): of those it replaces
-// (answerPieces), the notice, the task group and the decision page written
-// in that time. Main sent that read when it was asked for, so those writes
-// came after its answer there. Every list and board it replaces: the host
-// read it after each one written in that time.
-func (m model) kept(msg response, asked, sent uint64) pieces {
+// kept is the pieces an answer to a read asked for at written count asked
+// and sent at sent leaves as something else wrote them (rule 9): the
+// notice, the task group and the decision page written between the two,
+// since main sent that read when it was asked for, and, unless the answer
+// starts a new store history, each list, board or item written after it
+// was sent, which the host may have read after it. Each place an answer
+// replaces a piece consults this set, so a piece the answer does not
+// replace is unaffected: only a snapshot replaces lists (applySnapshot).
+func (m model) kept(asked, sent uint64, newHistory bool) pieces {
 	var k pieces
-	for _, write := range m.written.between(asked, sent) {
-		if write.piece < pieceResults {
+	for _, write := range m.written.between(asked, m.written.count) {
+		if write.piece < pieceResults && write.at <= sent || write.piece >= pieceResults && write.at > sent && !newHistory {
 			k |= 1 << write.piece
 		}
 	}
-	return k & answerPieces(msg, m.sequence)
+	return k
 }
 
 // owesSnapshot reports whether an answer wrote a list, board or item a
 // snapshot carries after written count sent, when a snapshot was sent
 // (rule 2). The host may have read it before or after that snapshot, from
 // the snapshot's store or one that replaced it or that it replaced, at any
-// sequence, and no poll would tell, so the snapshot, applied, owes one more
-// that the host reads after both. A read of a saved view, which a snapshot
-// never replaces (results.go), is not such an answer.
+// sequence, and no poll would tell, so the snapshot, applied, owes a
+// confirmation the host reads after both. A read of a saved view, which a
+// snapshot never replaces (results.go), is not such an answer.
 func (w written) owesSnapshot(sent uint64) bool {
 	return slices.ContainsFunc(w.between(sent, w.count), func(write pieceWrite) bool { return write.piece >= pieceResults })
 }
 
-// keepWritten runs after the answer to a read that waited for the slot was
-// applied keeping k (see kept), with before the model before it. The
-// decision page kept was never replaced, so applySnapshot and
+// keepWritten runs after the answer to a read was applied keeping k (see
+// kept), with before the model before it. The decision page and the lists
+// kept were never replaced, so applySnapshot and
 // reconcileSelections derived every selection from what is shown once;
 // this puts back the operator's focused task group, which
 // reconcileSelections writes, and the notice.

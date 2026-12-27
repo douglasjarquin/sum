@@ -2,10 +2,12 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -225,8 +227,8 @@ func (r *mainRule) polled(msg pollResponse) (snapshot bool) {
 }
 
 // owesBoard is whether a snapshot sent at the second step window holds owes
-// one more, as rule 2 says: a board answer was written at one of steps
-// after it was sent.
+// a confirmation, as rule 2 says: a board answer was written at one of
+// steps after it was sent.
 func owesBoard(steps []int, window [2]int) bool {
 	return slices.ContainsFunc(steps, func(step int) bool { return step > window[1] })
 }
@@ -248,8 +250,9 @@ func owesBoard(steps []int, window [2]int) bool {
 // while the read waited; it leaves a view opened meanwhile as well, and a
 // snapshot that applies while the results are a view's leaves the view's
 // rows and has the client read the view again, where main replaces them
-// with the snapshot's results; a snapshot that applies keeps no results or
-// board an answer wrote; and an answer to a background read abandoned
+// with the snapshot's results; a snapshot that applies keeps a board an
+// answer wrote after it was sent, unless it starts a new history, and
+// otherwise shows its own; and an answer to a background read abandoned
 // for another read changes nothing.
 //
 // Three exceptions to main's rule are checked instead of skipped: a
@@ -259,321 +262,357 @@ func owesBoard(steps []int, window [2]int) bool {
 // a cursor below a sequence an earlier poll reported, which only a store
 // reset the host did not announce answers, resynchronizes (mainRule); and a
 // snapshot that applies after a board answer was written while it was in
-// flight owes one more, which the next answered poll takes unless a
-// snapshot is sent first, and main does not (owesBoard).
+// flight owes a confirmation, which each answered poll asks for while no
+// snapshot is wanted or in flight, until a snapshot that applies owes none,
+// and main does not (owesBoard).
 func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
+	t.Parallel()
 	transport := errors.New("connection refused")
 	rejected := &protocol.Rejection{Message: "database is locked"}
 	outcomes := []error{nil, nil, rejected, transport}
 	summary := store.Result{ID: 1, Kind: "summary", Content: "a summary"}
 	note := store.Result{ID: 2, Kind: "note", Content: "a note"}
 	var asked, sent, waited, abandoned, reread, dropped, reasked, overdue, maxAsked, maxOverdue, replaced, confirmed int
-	for seed := range uint64(300) {
-		rng := rand.New(rand.NewPCG(seed, 8))
-		now := time.Unix(1_800_000_000, 0)
-		h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
-		h.custody["cn_a"] = "ready"
-		h.results = []store.Result{summary, note}
-		h.board = &store.Board{Waiting: []store.WorkTask{{ID: 1, Title: "a waiting task", Lifecycle: "waiting", Group: store.GroupWaiting}}}
-		m := readsClient()
-		m.width = 100
-		m.clock = func() time.Time { return now }
-		m.selectedConnectionID = "cn_a"
-		var rule mainRule
-		step := ""
-		// askedAt is the step of each kind's last ordinary ask, lostAt the
-		// step of the last loss, viewAt and focusAt the steps of the last
-		// view opened and group focused, and window the steps at which each
-		// read sent was asked for and sent.
-		var askedAt, keptFrom [readKinds]int
-		lostAt, viewAt, focusAt, noticeAt, owedAt := -1, -1, -1, -1, -1
-		// viewShown is set once a view is opened: its rows are the results
-		// shown from then on, since nothing here writes them otherwise.
-		viewShown := false
-		// sends counts the reads sent; askedFrom and overdueFrom are sends
-		// when each kind came to be asked for or overdue and was not yet
-		// sent.
-		sends := 0
-		var askedFrom, overdueFrom [readKinds]int
-		var overdueSeen [readKinds]bool
-		// owed is whether a recovery snapshot main sent, or one a snapshot
-		// owes for a board written while it was in flight, is still unsent
-		// by the client.
-		owed := false
-		// boards are the steps a board answer wrote the board at.
-		var boards []int
-		window := map[uint64][2]int{}
-		var late []response
-		check := func(i int, before model, mainAsks bool, answered *response) {
-			t.Helper()
-			if answered != nil && before.reads.inFlightOrigin != readBackground {
-				if steps, ok := window[answered.readToken]; ok && steps[0] < steps[1] {
-					waited++
-					want := before.notice
-					if rejectionOf(answered.err) != nil && before.notice == "" {
-						want = answered.err.Error()
+	var mu sync.Mutex
+	merge := func(c [12]int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for i, total := range []*int{&asked, &sent, &waited, &abandoned, &reread, &dropped, &reasked, &overdue, &maxAsked, &maxOverdue, &replaced, &confirmed} {
+			if i == 8 || i == 9 {
+				*total = max(*total, c[i])
+			} else {
+				*total += c[i]
+			}
+		}
+	}
+	// The seeds run in parallel chunks, each counting on its own.
+	t.Run("Seeds", func(t *testing.T) {
+		for chunk := range uint64(seedChunks) {
+			t.Run(fmt.Sprint(chunk), func(t *testing.T) {
+				t.Parallel()
+				var asked, sent, waited, abandoned, reread, dropped, reasked, overdue, maxAsked, maxOverdue, replaced, confirmed int
+				defer func() {
+					merge([12]int{asked, sent, waited, abandoned, reread, dropped, reasked, overdue, maxAsked, maxOverdue, replaced, confirmed})
+				}()
+				for seed := chunk; seed < 300; seed += seedChunks {
+					rng := rand.New(rand.NewPCG(seed, 8))
+					now := time.Unix(1_800_000_000, 0)
+					h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+					h.custody["cn_a"] = "ready"
+					h.results = []store.Result{summary, note}
+					h.board = &store.Board{Waiting: []store.WorkTask{{ID: 1, Title: "a waiting task", Lifecycle: "waiting", Group: store.GroupWaiting}}}
+					m := readsClient()
+					m.width = 100
+					m.clock = func() time.Time { return now }
+					m.selectedConnectionID = "cn_a"
+					var rule mainRule
+					step := ""
+					// askedAt is the step of each kind's last ordinary ask, lostAt the
+					// step of the last loss, viewAt and focusAt the steps of the last
+					// view opened and group focused, and window the steps at which each
+					// read sent was asked for and sent.
+					var askedAt, keptFrom [readKinds]int
+					lostAt, viewAt, focusAt, noticeAt, owedAt := -1, -1, -1, -1, -1
+					// viewShown is set once a view is opened: its rows are the results
+					// shown from then on, since nothing here writes them otherwise.
+					viewShown := false
+					// sends counts the reads sent; askedFrom and overdueFrom are sends
+					// when each kind came to be asked for or overdue and was not yet
+					// sent.
+					sends := 0
+					var askedFrom, overdueFrom [readKinds]int
+					var overdueSeen [readKinds]bool
+					// owed is whether a recovery snapshot main sent is still unsent by
+					// the client, and confirm whether the last snapshot that applied
+					// left a board written while it was in flight, until one that
+					// applies leaves none; keepsBoard is whether the answer being
+					// applied leaves the board shown.
+					owed, confirm, keepsBoard := false, false, false
+					// boards are the steps a board answer wrote the board at.
+					var boards []int
+					window := map[uint64][2]int{}
+					var late []response
+					check := func(i int, before model, mainAsks bool, answered *response) {
+						t.Helper()
+						if answered != nil && before.reads.inFlightOrigin != readBackground {
+							if steps, ok := window[answered.readToken]; ok && steps[0] < steps[1] {
+								waited++
+								want := before.notice
+								if rejectionOf(answered.err) != nil && before.notice == "" {
+									want = answered.err.Error()
+								}
+								// An answer that cannot reach the host shows the loss:
+								// its error, beside the typed reads it dropped.
+								if answered.err != nil && rejectionOf(answered.err) == nil {
+									want = answered.err.Error()
+								}
+								// Only an answer sets the notice it keeps; behind a
+								// background read none may have come.
+								if steps[0] < noticeAt && noticeAt <= steps[1] && m.notice != want {
+									t.Fatalf("seed %d, %s: a read that waited changed the notice from %q to %q", seed, step, before.notice, m.notice)
+								}
+								snapshot := answered.value.Snapshot
+								applies := snapshot != nil && answered.err == nil && snapshot.Sequence >= before.sequence
+								// Results that are a saved view's rows, the
+								// operator's latest choice of results, stay when a
+								// snapshot applies, discarded or not, and the view is
+								// read again; nothing else writes the results here.
+								opened := steps[0] < viewAt && viewAt <= steps[1]
+								rereads := applies && viewShown
+								if applies {
+									if !rereads && !slices.Equal(resultIDs(m.results), resultIDs(snapshot.Results)) {
+										t.Fatalf("seed %d, %s: the snapshot at %d kept the results", seed, step, m.sequence)
+									}
+									if want := map[bool]*store.Board{true: before.board, false: snapshot.Board}[keepsBoard]; snapshot.Board != nil && !reflect.DeepEqual(m.board, want) {
+										t.Fatalf("seed %d, %s: the snapshot at %d showed the board %+v, want %+v (keeping %t)", seed, step, m.sequence, m.board, want, keepsBoard)
+									}
+								}
+								switch {
+								case rereads:
+									if opened {
+										reread++
+									}
+									if !slices.Equal(resultIDs(m.results), resultIDs(before.results)) || m.choice.name != "summaries" || !m.choice.wanted && !m.choice.reading {
+										t.Fatalf("seed %d, %s: a snapshot at %d that waited replaced the view the results show, or left it unread: %v, was %v (view %+v)", seed, step, snapshot.Sequence, resultIDs(m.results), resultIDs(before.results), m.choice)
+									}
+								case opened && !slices.Equal(resultIDs(m.results), resultIDs(before.results)):
+									t.Fatalf("seed %d, %s: a read that waited replaced a view opened meanwhile: %v, was %v", seed, step, resultIDs(m.results), resultIDs(before.results))
+								}
+								if steps[0] < focusAt && focusAt <= steps[1] && m.taskGroup != before.taskGroup {
+									t.Fatalf("seed %d, %s: a read that waited moved a group focused meanwhile to %q from %q", seed, step, m.taskGroup, before.taskGroup)
+								}
+							}
+						}
+						if m.connected != rule.connected || m.everConnected != rule.everConnected || m.disconnectSeen != rule.disconnectSeen || m.sequence != rule.sequence {
+							t.Fatalf("seed %d, %s: client connected %t ever %t lost %t sequence %d, main %+v", seed, step, m.connected, m.everConnected, m.disconnectSeen, m.sequence, rule)
+						}
+						sentRead := m.reads.inFlight && m.reads.token != before.reads.token
+						if sentRead && before.reads.inFlight && before.reads.inFlightOrigin == readBackground && answered == nil {
+							abandoned++
+							late = append(late, h.answer(t, before))
+						}
+						// Fairness: an asked-for read waits for at most three turns of
+						// other asked-for reads and one overdue read of each
+						// background kind; an overdue read for at most the other two
+						// background kinds.
+						for kind := range readKinds {
+							if !before.reads.asked(kind) && m.reads.asked(kind) {
+								askedFrom[kind] = sends
+							}
+						}
+						if sentRead {
+							kind := m.reads.inFlightKind
+							if m.reads.inFlightOrigin != readBackground && before.reads.asked(kind) {
+								if ahead := sends - askedFrom[kind]; ahead > 6 {
+									t.Fatalf("seed %d, %s: a %s waited for %d reads", seed, step, readCommands[kind], ahead)
+								} else {
+									maxAsked = max(maxAsked, ahead)
+								}
+							}
+							if m.reads.inFlightOrigin == readBackground && overdueSeen[kind] {
+								overdue++
+								if ahead := sends - overdueFrom[kind]; ahead > 2 {
+									t.Fatalf("seed %d, %s: an overdue %s waited for %d reads", seed, step, readCommands[kind], ahead)
+								} else {
+									maxOverdue = max(maxOverdue, ahead)
+								}
+							}
+							sends++
+						}
+						for kind := range readKinds {
+							if !m.reads.overdue(kind, m.now()) {
+								overdueSeen[kind] = false
+							} else if !overdueSeen[kind] {
+								overdueSeen[kind], overdueFrom[kind] = true, sends
+							}
+						}
+						if sentRead && m.reads.inFlightOrigin != readBackground {
+							kind := m.reads.inFlightKind
+							if askedAt[kind] <= lostAt {
+								t.Fatalf("seed %d, %s: a %s asked for at step %d, before the loss at step %d, was sent after it", seed, step, readCommands[kind], askedAt[kind], lostAt)
+							}
+							window[m.reads.token] = [2]int{keptFrom[kind], i}
+						}
+						sentSnapshot := sentRead && m.reads.inFlightKind == readSnapshot
+						if sentSnapshot {
+							sent++
+						}
+						owedBefore := owed || confirm
+						if sentSnapshot {
+							owed = false
+						}
+						if mainAsks {
+							asked++
+						}
+						// A snapshot already wanted hides whether this step asked again.
+						if before.reads.wanted[readSnapshot] {
+							return
+						}
+						clientAsks := m.reads.wanted[readSnapshot] || sentSnapshot
+						if clientAsks && !mainAsks && owedBefore && step == "an answered poll" {
+							reasked++
+						} else if clientAsks != mainAsks {
+							t.Fatalf("seed %d, %s: the client asked for a snapshot %t, main %t (reads %+v)", seed, step, clientAsks, mainAsks, m.reads)
+						}
 					}
-					// An answer that cannot reach the host shows the loss:
-					// its error, beside the typed reads it dropped.
-					if answered.err != nil && rejectionOf(answered.err) == nil {
-						want = answered.err.Error()
-					}
-					// Only an answer sets the notice it keeps; behind a
-					// background read none may have come.
-					if steps[0] < noticeAt && noticeAt <= steps[1] && m.notice != want {
-						t.Fatalf("seed %d, %s: a read that waited changed the notice from %q to %q", seed, step, before.notice, m.notice)
-					}
-					snapshot := answered.value.Snapshot
-					applies := snapshot != nil && answered.err == nil && snapshot.Sequence >= before.sequence
-					// Results that are a saved view's rows, the
-					// operator's latest choice of results, stay when a
-					// snapshot applies, discarded or not, and the view is
-					// read again; nothing else writes the results here.
-					opened := steps[0] < viewAt && viewAt <= steps[1]
-					rereads := applies && viewShown
-					if applies {
-						for piece, kept := range map[string]bool{
-							"results": !rereads && !slices.Equal(resultIDs(m.results), resultIDs(snapshot.Results)),
-							"board":   snapshot.Board != nil && !reflect.DeepEqual(m.board, snapshot.Board),
-						} {
-							if kept {
-								t.Fatalf("seed %d, %s: the snapshot at %d kept the %s an answer wrote", seed, step, m.sequence, piece)
+					lost := func(i int, err error) {
+						noticeAt = i
+						if err != nil && rejectionOf(err) == nil {
+							lostAt = i
+							if owed && m.reads.wanted[readSnapshot] {
+								dropped++
 							}
 						}
 					}
-					switch {
-					case rereads:
-						if opened {
-							reread++
+					before := m
+					m, _ = m.snapshot()
+					step = "start"
+					check(0, before, true, nil)
+					for i := 1; i <= 40; i++ {
+						before = m
+						mainAsks := false
+						var answered *response
+						switch event := rng.IntN(15); event {
+						case 0:
+							step = "a failed poll"
+							if owed && m.reads.wanted[readSnapshot] {
+								dropped++
+							}
+							rule.polled(refused)
+							m = update(t, m, refused)
+							lostAt = i
+						case 1, 2:
+							step = "an answered poll"
+							polled := h.poll(m)
+							recovery, replacedBefore := rule.disconnectSeen || (rule.everConnected && !rule.connected) || polled.updates.Resnapshot, rule.replaced
+							mainAsks = rule.polled(polled)
+							if rule.replaced != replacedBefore {
+								recovery = true
+								replaced++
+							}
+							// A recovery snapshot asked for again, when none is
+							// wanted or in flight, keeps what was written since the
+							// poll that first asked for it.
+							if mainAsks {
+								askedAt[readSnapshot], keptFrom[readSnapshot] = i, i
+							} else if (owed || confirm) && !m.reads.pending(readSnapshot) {
+								askedAt[readSnapshot], keptFrom[readSnapshot] = i, i
+								if owed {
+									keptFrom[readSnapshot] = owedAt
+								}
+							}
+							if recovery {
+								owed, owedAt = true, i
+							}
+							m = update(t, m, polled)
+						case 3:
+							step = "a store update"
+							h.sequence++
+							if rng.IntN(8) == 0 {
+								step = "a store reset"
+								h.sequence = 1
+							}
+						case 4:
+							step = "a typed list"
+							askedAt[readList], keptFrom[readList] = i, i
+							m, _ = typeCommand(t, m, "/connections")
+						case 5:
+							step = "Connections opened"
+							askedAt[readList], keptFrom[readList] = i, i
+							m, _ = m.gotoSurface("Connections")
+						case 6:
+							step = "an inspection and grant list"
+							askedAt[readInspection], askedAt[readGrants] = i, i
+							keptFrom[readInspection], keptFrom[readGrants] = i, i
+							m, _ = m.wantRead(readInspection, "cn_a")
+							m, _ = m.wantRead(readGrants, "cn_a")
+						case 7:
+							step = "a refresh"
+							mainAsks = true
+							askedAt[readSnapshot], askedAt[readList] = i, i
+							keptFrom[readSnapshot], keptFrom[readList] = i, i
+							m = update(t, m, ctrlKey('r'))
+						case 8:
+							step = "a board answer"
+							msg := response{command: "board", known: m.known, value: protocol.Response{Board: &store.Board{}}, err: outcomes[rng.IntN(len(outcomes))]}
+							rule.answered(msg)
+							lost(i, msg.err)
+							if msg.err == nil {
+								boards = append(boards, i)
+							}
+							m = update(t, m, msg)
+						case 9:
+							step = "a pause answer"
+							msg := response{command: "pause-connection", connectionID: "cn_a", mutation: true, interactive: true, err: outcomes[rng.IntN(len(outcomes))]}
+							rule.answered(msg)
+							lost(i, msg.err)
+							if mainAsks = msg.err == nil; mainAsks {
+								askedAt[readSnapshot], keptFrom[readSnapshot] = i, i
+							}
+							m = update(t, m, msg)
+						case 10, 11:
+							if !m.reads.inFlight {
+								step = "nothing to answer"
+								break
+							}
+							msg := h.answer(t, m)
+							if err := outcomes[rng.IntN(len(outcomes))]; err != nil {
+								msg.err, msg.value = err, protocol.Response{}
+							}
+							step = "an answer to " + msg.command
+							// A snapshot below what the client knew when it sent it
+							// starts a new history, applies, and keeps nothing.
+							snapshot := msg.value.Snapshot
+							backwards := msg.command == "snapshot" && msg.err == nil && msg.history == m.history && snapshot.Sequence < msg.known
+							applies := msg.command == "snapshot" && msg.err == nil && (snapshot.Sequence >= m.sequence || backwards)
+							owes := applies && owesBoard(boards, window[msg.readToken])
+							keepsBoard = owes && !backwards
+							if m.reads.inFlightOrigin != readBackground {
+								rule.answered(msg)
+								lost(i, msg.err)
+							}
+							if applies {
+								confirm = owes
+								if owes {
+									confirmed++
+								}
+							}
+							answered = &msg
+							m = update(t, m, msg)
+						case 12:
+							step = "a view opened"
+							var msg response
+							m, msg = chosen(m, response{command: "open-view", interactive: true, history: m.history, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}})
+							rule.answered(msg)
+							viewAt, noticeAt, viewShown = i, i, true
+							m = update(t, m, msg)
+						case 13:
+							step = "a group focused"
+							focusAt = i
+							m.surface = "Tasks"
+							m = update(t, m, letter("l"))
+							m.surface = "Connections"
+						case 14:
+							if len(late) == 0 {
+								step = "no abandoned read"
+								break
+							}
+							step = "an answer to an abandoned " + late[0].command
+							m = update(t, m, late[0])
+							late = late[1:]
+							if !reflect.DeepEqual(m.reads, before.reads) || otherThanConnectionState(m) != otherThanConnectionState(before) || !reflect.DeepEqual(m.connections, before.connections) {
+								t.Fatalf("seed %d, %s changed the client (reads %+v)", seed, step, m.reads)
+							}
 						}
-						if !slices.Equal(resultIDs(m.results), resultIDs(before.results)) || m.choice.name != "summaries" || !m.choice.wanted && !m.choice.reading {
-							t.Fatalf("seed %d, %s: a snapshot at %d that waited replaced the view the results show, or left it unread: %v, was %v (view %+v)", seed, step, snapshot.Sequence, resultIDs(m.results), resultIDs(before.results), m.choice)
+						if rng.IntN(6) == 0 {
+							now = now.Add(idleRefreshInterval)
 						}
-					case opened && !slices.Equal(resultIDs(m.results), resultIDs(before.results)):
-						t.Fatalf("seed %d, %s: a read that waited replaced a view opened meanwhile: %v, was %v", seed, step, resultIDs(m.results), resultIDs(before.results))
-					}
-					if steps[0] < focusAt && focusAt <= steps[1] && m.taskGroup != before.taskGroup {
-						t.Fatalf("seed %d, %s: a read that waited moved a group focused meanwhile to %q from %q", seed, step, m.taskGroup, before.taskGroup)
+						check(i, before, mainAsks, answered)
 					}
 				}
-			}
-			if m.connected != rule.connected || m.everConnected != rule.everConnected || m.disconnectSeen != rule.disconnectSeen || m.sequence != rule.sequence {
-				t.Fatalf("seed %d, %s: client connected %t ever %t lost %t sequence %d, main %+v", seed, step, m.connected, m.everConnected, m.disconnectSeen, m.sequence, rule)
-			}
-			sentRead := m.reads.inFlight && m.reads.token != before.reads.token
-			if sentRead && before.reads.inFlight && before.reads.inFlightOrigin == readBackground && answered == nil {
-				abandoned++
-				late = append(late, h.answer(t, before))
-			}
-			// Fairness: an asked-for read waits for at most three turns of
-			// other asked-for reads and one overdue read of each
-			// background kind; an overdue read for at most the other two
-			// background kinds.
-			for kind := range readKinds {
-				if !before.reads.asked(kind) && m.reads.asked(kind) {
-					askedFrom[kind] = sends
-				}
-			}
-			if sentRead {
-				kind := m.reads.inFlightKind
-				if m.reads.inFlightOrigin != readBackground && before.reads.asked(kind) {
-					if ahead := sends - askedFrom[kind]; ahead > 6 {
-						t.Fatalf("seed %d, %s: a %s waited for %d reads", seed, step, readCommands[kind], ahead)
-					} else {
-						maxAsked = max(maxAsked, ahead)
-					}
-				}
-				if m.reads.inFlightOrigin == readBackground && overdueSeen[kind] {
-					overdue++
-					if ahead := sends - overdueFrom[kind]; ahead > 2 {
-						t.Fatalf("seed %d, %s: an overdue %s waited for %d reads", seed, step, readCommands[kind], ahead)
-					} else {
-						maxOverdue = max(maxOverdue, ahead)
-					}
-				}
-				sends++
-			}
-			for kind := range readKinds {
-				if !m.reads.overdue(kind, m.now()) {
-					overdueSeen[kind] = false
-				} else if !overdueSeen[kind] {
-					overdueSeen[kind], overdueFrom[kind] = true, sends
-				}
-			}
-			if sentRead && m.reads.inFlightOrigin != readBackground {
-				kind := m.reads.inFlightKind
-				if askedAt[kind] <= lostAt {
-					t.Fatalf("seed %d, %s: a %s asked for at step %d, before the loss at step %d, was sent after it", seed, step, readCommands[kind], askedAt[kind], lostAt)
-				}
-				window[m.reads.token] = [2]int{keptFrom[kind], i}
-			}
-			sentSnapshot := sentRead && m.reads.inFlightKind == readSnapshot
-			if sentSnapshot {
-				sent++
-			}
-			owedBefore := owed
-			if sentSnapshot {
-				owed = false
-			}
-			if mainAsks {
-				asked++
-			}
-			// A snapshot already wanted hides whether this step asked again.
-			if before.reads.wanted[readSnapshot] {
-				return
-			}
-			clientAsks := m.reads.wanted[readSnapshot] || sentSnapshot
-			if clientAsks && !mainAsks && owedBefore && step == "an answered poll" {
-				reasked++
-			} else if clientAsks != mainAsks {
-				t.Fatalf("seed %d, %s: the client asked for a snapshot %t, main %t (reads %+v)", seed, step, clientAsks, mainAsks, m.reads)
-			}
+			})
 		}
-		lost := func(i int, err error) {
-			noticeAt = i
-			if err != nil && rejectionOf(err) == nil {
-				lostAt = i
-				if owed && m.reads.wanted[readSnapshot] {
-					dropped++
-				}
-			}
-		}
-		before := m
-		m, _ = m.snapshot()
-		step = "start"
-		check(0, before, true, nil)
-		for i := 1; i <= 40; i++ {
-			before = m
-			mainAsks := false
-			var answered *response
-			switch event := rng.IntN(15); event {
-			case 0:
-				step = "a failed poll"
-				if owed && m.reads.wanted[readSnapshot] {
-					dropped++
-				}
-				rule.polled(refused)
-				m = update(t, m, refused)
-				lostAt = i
-			case 1, 2:
-				step = "an answered poll"
-				polled := h.poll(m)
-				recovery, replacedBefore := rule.disconnectSeen || (rule.everConnected && !rule.connected) || polled.updates.Resnapshot, rule.replaced
-				mainAsks = rule.polled(polled)
-				if rule.replaced != replacedBefore {
-					recovery = true
-					replaced++
-				}
-				// A recovery snapshot asked for again, when none is
-				// wanted or in flight, keeps what was written since the
-				// poll that first asked for it.
-				if mainAsks {
-					askedAt[readSnapshot], keptFrom[readSnapshot] = i, i
-				} else if owed && !m.reads.pending(readSnapshot) {
-					askedAt[readSnapshot], keptFrom[readSnapshot] = i, owedAt
-				}
-				if recovery {
-					owed, owedAt = true, i
-				}
-				m = update(t, m, polled)
-			case 3:
-				step = "a store update"
-				h.sequence++
-				if rng.IntN(8) == 0 {
-					step = "a store reset"
-					h.sequence = 1
-				}
-			case 4:
-				step = "a typed list"
-				askedAt[readList], keptFrom[readList] = i, i
-				m, _ = typeCommand(t, m, "/connections")
-			case 5:
-				step = "Connections opened"
-				askedAt[readList], keptFrom[readList] = i, i
-				m, _ = m.gotoSurface("Connections")
-			case 6:
-				step = "an inspection and grant list"
-				askedAt[readInspection], askedAt[readGrants] = i, i
-				keptFrom[readInspection], keptFrom[readGrants] = i, i
-				m, _ = m.wantRead(readInspection, "cn_a")
-				m, _ = m.wantRead(readGrants, "cn_a")
-			case 7:
-				step = "a refresh"
-				mainAsks = true
-				askedAt[readSnapshot], askedAt[readList] = i, i
-				keptFrom[readSnapshot], keptFrom[readList] = i, i
-				m = update(t, m, ctrlKey('r'))
-			case 8:
-				step = "a board answer"
-				msg := response{command: "board", known: m.known, value: protocol.Response{Board: &store.Board{}}, err: outcomes[rng.IntN(len(outcomes))]}
-				rule.answered(msg)
-				lost(i, msg.err)
-				if msg.err == nil {
-					boards = append(boards, i)
-				}
-				m = update(t, m, msg)
-			case 9:
-				step = "a pause answer"
-				msg := response{command: "pause-connection", connectionID: "cn_a", mutation: true, interactive: true, err: outcomes[rng.IntN(len(outcomes))]}
-				rule.answered(msg)
-				lost(i, msg.err)
-				if mainAsks = msg.err == nil; mainAsks {
-					askedAt[readSnapshot], keptFrom[readSnapshot] = i, i
-				}
-				m = update(t, m, msg)
-			case 10, 11:
-				if !m.reads.inFlight {
-					step = "nothing to answer"
-					break
-				}
-				msg := h.answer(t, m)
-				if err := outcomes[rng.IntN(len(outcomes))]; err != nil {
-					msg.err, msg.value = err, protocol.Response{}
-				}
-				step = "an answer to " + msg.command
-				applies := msg.command == "snapshot" && msg.err == nil && msg.value.Snapshot.Sequence >= m.sequence
-				owes := applies && owesBoard(boards, window[msg.readToken])
-				if m.reads.inFlightOrigin != readBackground {
-					rule.answered(msg)
-					lost(i, msg.err)
-				}
-				if owes && !owed {
-					owed, owedAt = true, i
-					confirmed++
-				}
-				answered = &msg
-				m = update(t, m, msg)
-			case 12:
-				step = "a view opened"
-				var msg response
-				m, msg = chosen(m, response{command: "open-view", interactive: true, history: m.history, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}})
-				rule.answered(msg)
-				viewAt, noticeAt, viewShown = i, i, true
-				m = update(t, m, msg)
-			case 13:
-				step = "a group focused"
-				focusAt = i
-				m.surface = "Tasks"
-				m = update(t, m, letter("l"))
-				m.surface = "Connections"
-			case 14:
-				if len(late) == 0 {
-					step = "no abandoned read"
-					break
-				}
-				step = "an answer to an abandoned " + late[0].command
-				m = update(t, m, late[0])
-				late = late[1:]
-				if !reflect.DeepEqual(m.reads, before.reads) || otherThanConnectionState(m) != otherThanConnectionState(before) || !reflect.DeepEqual(m.connections, before.connections) {
-					t.Fatalf("seed %d, %s changed the client (reads %+v)", seed, step, m.reads)
-				}
-			}
-			if rng.IntN(6) == 0 {
-				now = now.Add(idleRefreshInterval)
-			}
-			check(i, before, mainAsks, answered)
-		}
-	}
+	})
 	// Main sends a snapshot each time it asks; the client sends one for all
 	// it asked for while a read was in flight.
 	t.Logf("main would send %d snapshots; the client asked at the same steps and sent %d; %d answers to reads that waited; %d background reads abandoned; %d views opened while a snapshot waited left shown to be read again; %d recovery snapshots dropped unsent, %d asked for again; %d overdue reads sent; at most %d reads sent while an asked-for read waited, %d while an overdue one did; %d unannounced resets found by an empty poll; %d snapshots that owed one more for a board written while they were in flight", asked, sent, waited, abandoned, reread, dropped, reasked, overdue, maxAsked, maxOverdue, replaced, confirmed)

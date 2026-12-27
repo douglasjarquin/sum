@@ -24,12 +24,11 @@ import (
 // item 23. The second surface read and the snapshot sent are read by the
 // host in order: the surface first, from the old store, or the snapshot
 // first, from the old store, the surface then from the new one. The queued
-// snapshot, sent after the first one applied, pays the one more that
+// snapshot, sent after the first one applied, is the confirmation that
 // snapshot owes for the surface answered while it was in flight, and is
-// rejected, so it is not sent again. Five cursor polls end where the host
-// is, but where the host read the snapshot first from the store replaced
-// at its own sequence: nothing tells the client, which keeps the replaced
-// store's item, as main does.
+// rejected; the confirmation stays owed until one applies, so five cursor
+// polls end where the host is, even where the host read the snapshot first
+// from the store replaced at its own sequence, which no poll reports.
 type sameSequence struct {
 	kind          string
 	replacement   int64
@@ -86,9 +85,6 @@ func (s sameSequence) run(t *testing.T) {
 	d.answerAll(d.deliver(failedList(h.answer(queued, ""), locked)))
 	d.cursorPolls(5)
 	want := (keptSchedule{kind: s.kind}).hosted(h, false)
-	if s.snapshotFirst && s.replacement == 10 {
-		want = shown(shownBy(snapshot.value.Snapshot))
-	}
 	if d.m.sequence != h.sequence || shown(d.m) != want {
 		t.Fatalf("after five polls: sequence %d showing %s; want %s at %d", d.m.sequence, shown(d.m), want, h.sequence)
 	}
@@ -98,12 +94,10 @@ func (s sameSequence) run(t *testing.T) {
 // 10, the surface read first) and neighbors: for Results and Tasks, a
 // store replaced at the snapshot's own sequence, 10, or below it, at 3,
 // with the second surface read and the snapshot read by the host in
-// either order, and the snapshot that pays the one more rejected. After
-// five polls the client ends where main ends: the host's store at its
-// sequence, but for the replacement at 10 with the snapshot read first,
-// where both keep the replaced store's item. Without the rejection that
-// case ends on the host's store too
-// (TestAListAnsweredWhileASnapshotIsInFlightEndsOnTheHostsStore).
+// either order, and the first confirmation rejected. After five polls the
+// client ends on the host's store at its sequence, also for the replacement
+// at 10 with the snapshot read first, where main keeps the replaced store's
+// item.
 func TestASnapshotAndAListAtItsSequenceEndOnTheHostsStore(t *testing.T) {
 	for _, kind := range []string{"Results", "Tasks"} {
 		for _, replacement := range []int64{10, 3} {
@@ -167,6 +161,7 @@ func TestASnapshotReadAfterAListAtItsSequenceShowsAtOnce(t *testing.T) {
 // when the list is rejected, whose answer shows the newest results and
 // discharges the debt, so no poll takes another.
 func TestAFailedListsSnapshotIsOwedUntilOneIsSent(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name     string
 		refusals int
@@ -286,10 +281,11 @@ func TestAViewReadSentBeforeANewerAnswerChangesNothingAcrossChoices(t *testing.T
 // Review 19 finding P2 1's schedule through the settle test's harness: the
 // Results list read at 10 is delivered while the waited snapshot, read from
 // the store that replaced it at 10, is in flight. The harness requires the
-// snapshot to set the cursor to its own sequence and, from its own record
-// of that delivery, to owe one more, which the queued snapshot, sent as it
-// applies, pays; the queued one is rejected and not sent again, and the
-// client ends showing the replacing store's result.
+// snapshot to set the cursor to its own sequence, to leave the list, and,
+// from its own record of that delivery, to owe a confirmation. The queued
+// snapshot, sent as it applies, is rejected, so the confirmation is still
+// owed; the next answered poll asks for it again, and the client ends
+// showing the replacing store's result with nothing owed.
 func TestTheSettleHarnessComparesAListKeptAtTheSnapshotsSequence(t *testing.T) {
 	h := settleHost()
 	h.next, h.results = 1, []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}
@@ -310,10 +306,13 @@ func TestTheSettleHarnessComparesAListKeptAtTheSnapshotsSequence(t *testing.T) {
 	h.sequence, h.next, h.results = 10, 10, []store.Result{{ID: 23, Kind: "note", Content: "result 23"}}
 	r.log = append(r.log, "the store replaced at 10")
 	r.release(r.held("snapshot", false), nil)
-	if r.confirmed != 1 || r.confirm {
-		t.Fatalf("the harness expected %d snapshots to owe one more, still owed %t; want 1, paid by the queued snapshot\n%s", r.confirmed, r.confirm, strings.Join(r.log, "\n"))
+	if r.confirmed != 1 || !r.confirm || ids(r.m.results) != "[10]" {
+		t.Fatalf("the harness expected %d snapshots to owe a confirmation, owed %t, results %s; want 1, owed, [10] kept\n%s", r.confirmed, r.confirm, ids(r.m.results), strings.Join(r.log, "\n"))
 	}
 	r.release(r.held("snapshot", false), locked)
+	if !r.confirm || !r.m.reads.confirm {
+		t.Fatalf("a rejected confirmation stopped being owed (harness %t, client %t)", r.confirm, r.m.reads.confirm)
+	}
 	r.settle(func(int) int { return 0 })
 	if r.stale[pieceResults] {
 		t.Fatalf("the harness excluded the results as stale\n%s", strings.Join(r.log, "\n"))

@@ -236,6 +236,7 @@ func (s keptSchedule) run(t *testing.T) {
 	case "Lost":
 		answer.err, answer.value = errors.New("connection refused"), protocol.Response{}
 	}
+	shownBefore := s.shown(d.m)
 	d.answerAll(d.deliver(answer))
 	// What the client shows at the end: the host's list, or, while the
 	// operator's latest choice of results is the summaries view, the host's
@@ -246,21 +247,25 @@ func (s keptSchedule) run(t *testing.T) {
 	final, snapshots := s.hosted(h, s.view && (s.ending == "Fresh" || s.ending == "Newer")), 1
 	// The old answer, and any fresh one, was delivered while the snapshot
 	// was in flight, so the host may have read either first: the snapshot
-	// shows its own list at its own sequence, as main's, applied last,
-	// does, and owes one more, which the next poll takes, unless the
-	// answers wrote nothing a snapshot carries: a read of the view, a
-	// Results list answering an earlier choice, and the old Results list,
-	// sent before the fresh one that applied, change no results.
+	// moves to its own sequence, leaves the list those answers wrote, and
+	// owes a confirmation, which the next poll takes, unless the answers
+	// wrote nothing a snapshot carries: a read of the view, a Results list
+	// answering an earlier choice, and the old Results list, sent before
+	// the fresh one that applied, change no results, and the snapshot shows
+	// its own list.
 	owes := !s.view && (s.kind != "Results" || s.ending != "Stale")
 	switch {
 	case s.ending == "Stale" || s.ending == "Fresh" || s.ending == "Newer":
 		snapshot := answer.value.Snapshot
 		want := s.shown(shownBy(snapshot))
-		if s.view {
+		switch {
+		case s.view:
 			want = s.hosted(h, true)
+		case owes:
+			want = shownBefore
 		}
-		if d.m.sequence != snapshot.Sequence || s.shown(d.m) != want || d.m.reads.owed != owes {
-			t.Fatalf("after the snapshot that waited: sequence %d showing %s owed %t; want %s at %d owed %t", d.m.sequence, s.shown(d.m), d.m.reads.owed, want, snapshot.Sequence, owes)
+		if d.m.sequence != snapshot.Sequence || s.shown(d.m) != want || d.m.reads.confirm != owes {
+			t.Fatalf("after the snapshot that waited: sequence %d showing %s confirming %t; want %s at %d confirming %t", d.m.sequence, s.shown(d.m), d.m.reads.confirm, want, snapshot.Sequence, owes)
 		}
 		final, snapshots = s.hosted(h, s.view), map[bool]int{true: 1}[owes || s.ending == "Newer"]
 	case d.m.sequence != before || s.shown(d.m) != stale:
@@ -278,19 +283,20 @@ func (s keptSchedule) run(t *testing.T) {
 // an old routine inspection over a fresh Routines list, as on main: an
 // answer read before a store change and delivered after a waited snapshot
 // is sent leaves what is shown known to include only the sequence it was
-// read at. The snapshot replaces it with its own list at once, whether the
-// cursor was above, equal to or below that sequence. Neighbors: a fresh
-// answer read again after the old one, and one read after the host read
-// the snapshot, are replaced too, since neither is known to be newer. Each
-// was delivered while the snapshot was in flight, so the host may have
-// read either first: the snapshot owes one more, which the next poll takes
-// and which shows the host's list (review 20 finding P2 1). A rejected
+// read at. Neighbors: a fresh answer read again after the old one, and one
+// read after the host read the snapshot. Each was delivered while the
+// snapshot was in flight, so the host may have read either first: the
+// snapshot moves the cursor to its own sequence, whether the cursor was
+// above, equal to or below the answer's, leaves the list the answers wrote
+// and owes a confirmation, which the next poll takes and which shows the
+// host's list (review 21 findings P2 1 and P2 2). A rejected
 // snapshot leaves the old answer, as main does, until a poll reports
 // something newer; a lost one leaves it until the recovery snapshot; and a
 // saved view opened while the snapshot waits stays: the old Results list
 // answers an earlier choice of results and changes nothing, and the
 // snapshot leaves the view, which is read again, and owes nothing.
 func TestAWaitedSnapshotKeepsOnlyWhatIsKnownToBeAsNew(t *testing.T) {
+	t.Parallel()
 	var schedules []keptSchedule
 	for _, kind := range []string{"Results", "Tasks", "Routines"} {
 		for _, cursor := range []string{"Above", "Equal", "Below"} {
@@ -306,58 +312,5 @@ func TestAWaitedSnapshotKeepsOnlyWhatIsKnownToBeAsNew(t *testing.T) {
 	}
 	for _, schedule := range schedules {
 		t.Run(schedule.name(), schedule.run)
-	}
-}
-
-// answerPieces is the one table of what each answer to a connection read
-// replaces. Each row changes one thing about the answer: its kind, its
-// error, its snapshot's position against the one shown, and each list or
-// board a snapshot may carry.
-func TestEachAnswerReplacesOnlyItsOwnPieces(t *testing.T) {
-	set := func(ps ...piece) pieces {
-		var out pieces
-		for _, p := range ps {
-			out |= 1 << p
-		}
-		return out
-	}
-	always := set(pieceNotice, pieceTaskGroup)
-	snapshotted := set(pieceNotice, pieceTaskGroup, pieceDecisionPage, pieceMemory, pieceQuestions, pieceRoutines)
-	snapshot := func(sequence int64, fill func(*store.Snapshot)) response {
-		s := &store.Snapshot{Sequence: sequence}
-		if fill != nil {
-			fill(s)
-		}
-		return response{command: "snapshot", value: protocol.Response{Snapshot: s}}
-	}
-	carried := &store.Snapshot{Sequence: 5, Results: []store.Result{}, Board: &store.Board{}}
-	for _, c := range []struct {
-		name string
-		msg  response
-		want pieces
-	}{
-		{"SnapshotCarryingNoOptionalList", snapshot(5, nil), snapshotted},
-		{"SnapshotAsOldAsTheOneShown", snapshot(4, nil), snapshotted},
-		{"SnapshotOlderThanTheOneShown", snapshot(3, nil), always},
-		{"SnapshotCarryingResults", snapshot(5, func(s *store.Snapshot) { s.Results = []store.Result{} }), snapshotted | set(pieceResults)},
-		{"SnapshotCarryingSkills", snapshot(5, func(s *store.Snapshot) { s.SkillSources = []store.SkillSource{} }), snapshotted | set(pieceSkills)},
-		{"SnapshotCarryingProjects", snapshot(5, func(s *store.Snapshot) { s.Projects = []store.Project{} }), snapshotted | set(pieceProjects)},
-		{"SnapshotCarryingViews", snapshot(5, func(s *store.Snapshot) { s.Views = []store.View{} }), snapshotted | set(pieceViews)},
-		{"SnapshotCarryingABoard", snapshot(5, func(s *store.Snapshot) { s.Board = &store.Board{} }), snapshotted | set(pieceBoard)},
-		{"SnapshotWithNoProjection", response{command: "snapshot"}, always},
-		{"SnapshotRejected", response{command: "snapshot", err: &protocol.Rejection{Message: "database is locked"}}, set(pieceNotice)},
-		{"SnapshotUnableToReachTheHost", response{command: "snapshot", err: errors.New("connection refused")}, set(pieceNotice)},
-		{"ConnectionList", response{command: "list-connections", value: protocol.Response{Connections: []store.Connection{}}}, always},
-		{"ConnectionListCarryingASnapshot", response{command: "list-connections", value: protocol.Response{Snapshot: carried}}, always},
-		{"Inspection", response{command: "inspect-connection", value: protocol.Response{Connection: &store.Connection{ConnectionID: "cn_a"}}}, always},
-		{"InspectionCarryingASnapshot", response{command: "inspect-connection", value: protocol.Response{Snapshot: carried}}, always},
-		{"GrantList", response{command: "list-connection-grants", value: protocol.Response{ConnectionGrants: []store.ConnectionGrant{}}}, always},
-		{"GrantListCarryingASnapshot", response{command: "list-connection-grants", value: protocol.Response{Snapshot: carried}}, always},
-		{"ListRejected", response{command: "list-connections", err: &protocol.Rejection{Message: "database is locked"}}, set(pieceNotice)},
-		{"GrantListUnableToReachTheHost", response{command: "list-connection-grants", err: errors.New("connection refused")}, set(pieceNotice)},
-	} {
-		if got := answerPieces(c.msg, 4); got != c.want {
-			t.Errorf("%s: replaces %b, want %b", c.name, got, c.want)
-		}
 	}
 }

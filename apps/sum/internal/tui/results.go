@@ -27,13 +27,15 @@ import (
 //     was chosen, whichever choice either was sent under, since a choice
 //     keeps both bounds; any other answer changes no results. A snapshot
 //     that applies installs its results, with their truncation, only while
-//     the newest results are chosen. A snapshot that lists the saved views
-//     without the chosen one ends the choice, unless it was sent before a
-//     read of a view answered while that view was chosen, which the host may
-//     have read after the view was saved (applySnapshot): its results show,
+//     the newest results are chosen, and not over a Results list written
+//     after it was sent (kept). A snapshot that installs saved views without
+//     the chosen one ends the choice only if the client sent it after the
+//     operator made that choice (at): one sent before may have been read
+//     before the view was saved, so it never ends the choice nor says the
+//     view is gone. One sent after does (applySnapshot): its results show,
 //     and the notice says the view is no longer saved. A read of a view
 //     writes nothing a snapshot carries, so a snapshot in flight owes no
-//     more for it (owesSnapshot).
+//     confirmation for it (owesSnapshot).
 //  3. While a view is chosen, every snapshot that applies leaves the results,
 //     and the client reads the view once more on its own (readView): one read
 //     per applied snapshot, at most one in flight, and snapshots that apply
@@ -58,15 +60,18 @@ import (
 //     answer reached the host meanwhile, unless a snapshot is already sent:
 //     one only wanted, which a loss can drop, does not count. It shows the
 //     newest results, with their truncation. The marker clears when rows of
-//     the chosen source show (showResults) or the operator chooses again.
+//     the chosen source show (showResults) or the operator chooses another
+//     source; choosing the same source again, a view or the newest results,
+//     keeps it until that read's rows show (chooseResults).
 type resultsChoice struct {
 	// name is the saved view chosen, or empty for the newest results.
 	name string
 	// sent numbers the reads of results sent, Results lists and reads of
 	// saved views; answered is the number of the latest read of a view
 	// answered while that view was chosen, whichever choice, and listed
-	// that of the latest Results list applied. A choice keeps all three.
-	sent, answered, listed uint64
+	// that of the latest Results list applied. A choice keeps all three,
+	// and at is sent when the operator made it.
+	sent, answered, listed, at uint64
 	// wanted is set when a snapshot applied since the client last sent its
 	// own read of the view, reading while that read is in flight, whatever
 	// view it reads, and stale while a failed read of the chosen source
@@ -80,10 +85,11 @@ type resultsChoice struct {
 }
 
 // chooseResults records the operator's choice of results: the saved view
-// name, or the newest results when name is empty.
+// name, or the newest results when name is empty. Choosing the source
+// chosen already keeps the marker of a failed read of it (rule 4).
 func (m model) chooseResults(name string) model {
 	c := m.choice
-	m.choice = resultsChoice{name: name, sent: c.sent, answered: c.answered, listed: c.listed, reading: c.reading, latest: c.latest}
+	m.choice = resultsChoice{name: name, sent: c.sent, answered: c.answered, listed: c.listed, at: c.sent, reading: c.reading, latest: c.latest, stale: c.stale && name == c.name}
 	return m
 }
 

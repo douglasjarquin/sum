@@ -141,6 +141,7 @@ func (r *viewRun) answerViews(sent []response) int {
 // to be as new, because the client had polled for the note before it
 // opened, which is read again all the same, at the cost of one read.
 func TestASnapshotLeavesASavedViewAndReadsItAgain(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name     string
 		n        int64
@@ -548,6 +549,7 @@ func TestTheResultsHeadingNamesTheViewTheRowsCameFrom(t *testing.T) {
 // across the refused list, and the operator's /view-open of notes held
 // across a Results list that succeeds, both answered late, change nothing.
 func TestOpeningResultsLeavesTheView(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name    string
 		n       int64
@@ -709,6 +711,7 @@ func TestAViewReadSentBeforeALossStillShowsTheView(t *testing.T) {
 //     snapshot reveals, is reported, and the snapshot's results show under
 //     no view.
 func TestAViewReadAgainIsBounded(t *testing.T) {
+	t.Parallel()
 	t.Run("RejectedUntilTheNextSnapshot", func(t *testing.T) {
 		h := viewHost(2)
 		r := startViewRun(t, h, "note", false)

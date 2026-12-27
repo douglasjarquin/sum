@@ -100,16 +100,15 @@ func (s historySchedule) run(t *testing.T) {
 		// The host read the snapshot; the store changes, and the surface
 		// read from it now shows the change too. It is answered while the
 		// snapshot is in flight, knowing only the snapshot's sequence, so
-		// the host may have read either first: the snapshot shows its own
-		// list, as main's, applied last, does, and owes one more, which the
-		// next poll takes.
-		want = s.shown(shownBy(answer.value.Snapshot))
+		// the host may have read either first: the snapshot leaves the
+		// surface's list and owes a confirmation, which the next poll
+		// takes.
 		h.sequence++
 		h.next = h.sequence
 		h.results = append([]store.Result{{ID: h.sequence, Kind: "note", Content: fmt.Sprint("result ", h.sequence)}}, h.results...)
 		h.tasks = append(slices.Clone(h.tasks), store.WorkTask{ID: h.sequence, Title: fmt.Sprint("task ", h.sequence), Lifecycle: "open", Group: store.GroupWaiting})
 		d.answerAll(d.run(d.m.gotoSurface(s.kind)))
-		snapshots = 1
+		want, snapshots = s.shown(d.m), 1
 	}
 	d.answerAll(d.deliver(answer))
 	if d.m.sequence != cursor || s.shown(d.m) != want {
@@ -130,8 +129,9 @@ func (s historySchedule) run(t *testing.T) {
 // board, and for a routine inspected in the old store over a Routines list
 // read from the new one. Each ends where main ends after four polls, with
 // no extra snapshot. A surface read from the new store after the old answer,
-// while the snapshot is in flight, is replaced by it too, as on main, and
-// the snapshot owes one more, which shows the surface's change.
+// while the snapshot is in flight, stays, since the host may have read it
+// after the snapshot, and the snapshot owes a confirmation, which shows the
+// surface's change.
 func TestAnAnswerFromAReplacedStoreIsNeverKeptOverASnapshot(t *testing.T) {
 	for _, s := range []historySchedule{
 		{name: "Results/At2/Rebuilt", kind: "Results", replacement: 2, rebuild: true},
@@ -191,10 +191,12 @@ func TestASnapshotFromTheReplacedStoreLeavesTheUpdatePosition(t *testing.T) {
 }
 
 // A snapshot that waited and was sent before a resynchronization may have
-// been read from either store: like main's, it applies in full, even over a Results list read from the new
-// store at a sequence its own does not reach, and the new store's snapshot
-// that follows shows the new store.
-func TestASnapshotSentBeforeAResynchronizationKeepsNothing(t *testing.T) {
+// been read from either store: it applies, but it leaves a Results list
+// read from the new store after it was sent, which the host may have read
+// after it, and owes a confirmation. The new store's snapshot that follows,
+// sent after that list, shows the new store and confirms it. Main applies
+// the older snapshot over the list until that snapshot.
+func TestASnapshotSentBeforeAResynchronizationLeavesANewerList(t *testing.T) {
 	h := viewHost(3)
 	d := drivenClient(t, h)
 	sent := d.run(d.m.gotoSurface("Connections"))
@@ -221,11 +223,11 @@ func TestASnapshotSentBeforeAResynchronizationKeepsNothing(t *testing.T) {
 		t.Fatalf("setup: Results from the new store: %s", ids(d.m.results))
 	}
 	sent = d.deliver(old)
-	if ids(d.m.results) != ids(old.value.Snapshot.Results) || d.m.sequence != 0 {
-		t.Fatalf("the snapshot sent before the resynchronization: sequence %d results %s, want %s", d.m.sequence, ids(d.m.results), ids(old.value.Snapshot.Results))
+	if ids(d.m.results) != "[11]" || d.m.sequence != 0 || !d.m.reads.confirm {
+		t.Fatalf("the snapshot sent before the resynchronization: sequence %d results %s confirming %t, want [11] at 0, confirming", d.m.sequence, ids(d.m.results), d.m.reads.confirm)
 	}
-	if d.answerAll(sent); d.m.sequence != 10 || ids(d.m.results) != "[11]" || d.cursorPolls(4) != 0 {
-		t.Fatalf("the new store's snapshot: sequence %d results %s", d.m.sequence, ids(d.m.results))
+	if d.answerAll(sent); d.m.sequence != 10 || ids(d.m.results) != "[11]" || d.m.reads.confirm || d.cursorPolls(4) != 0 {
+		t.Fatalf("the new store's snapshot: sequence %d results %s confirming %t", d.m.sequence, ids(d.m.results), d.m.reads.confirm)
 	}
 }
 

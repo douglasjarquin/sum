@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -353,9 +354,9 @@ func (h *storeHost) poll(m model) pollResponse {
 // tracks the client to have known of its store when it sent the request,
 // knownFrom the host's store that knowledge came from;
 // results numbers a Results list or a read of a saved view among those
-// sent, whose about is the view it reads, empty for a list, and sentAfter
-// how many were sent before it. wrote and tells are the run's counts when
-// it was sent (settleRun).
+// sent, whose about is the view it reads, empty for a list, and order
+// numbers it among every request sent. wrote and tells are the run's
+// counts when it was sent (settleRun).
 type held struct {
 	req       response
 	about     string
@@ -365,9 +366,40 @@ type held struct {
 	knownFrom int
 	history   int
 	results   int
-	sentAfter int
+	order     int
 	wrote     int
 	tells     int
+}
+
+// listWrite is an answer that wrote lists a snapshot carries, read from
+// the host's store history.
+type listWrite struct {
+	lists   []piece
+	history int
+}
+
+// selectionOf is what m selects in list p: the operator's selection, which
+// a snapshot that leaves p must leave too.
+func selectionOf(m model, p piece) string {
+	switch p {
+	case pieceResults:
+		return fmt.Sprint(m.selectedResultID)
+	case pieceBoard:
+		return fmt.Sprint(m.selectedTaskID, m.taskGroup)
+	case pieceRoutines:
+		return m.selectedRoutineID
+	case pieceQuestions:
+		return m.selectedQuestionID
+	case pieceViews:
+		return m.selectedViewName
+	case pieceMemory:
+		return m.selectedMemoryKey
+	case pieceSkills:
+		return m.selectedSkillName
+	case pieceProjects:
+		return m.activeProject
+	}
+	return ""
 }
 
 // projection is what the client shows as the results: rows, the saved view
@@ -504,7 +536,8 @@ func listsWritten(command string) []piece {
 // results the operator chose: opening Results chooses the newest results,
 // and a /view-open the client sends chooses that view, whatever the host
 // answers to either; a snapshot that applies without the chosen view ends
-// the choice. It numbers the reads of results as they are sent, and judges
+// the choice, but only one the client sent after the operator made that
+// choice. It numbers the reads of results as they are sent, and judges
 // each answer by the source it read against the source chosen when it
 // arrives: a Results list applies while the newest results are chosen
 // unless a later list applied, and a read of the chosen view unless a
@@ -515,7 +548,7 @@ func listsWritten(command string) []piece {
 // once a read of the chosen source failed, a read of the chosen view or a
 // Results list while the rows are not the newest results the client last
 // received, until rows of the chosen source show or the operator chooses
-// again. It fails a run when the operator
+// another source. It fails a run when the operator
 // opens Results or types /view-open with nothing outstanding and no read
 // is sent, or when a read of a view names another view than the one the
 // operator typed or chose. It tracks what the client knows of its store
@@ -525,8 +558,12 @@ func listsWritten(command string) []piece {
 // sent and delivered, never the client's, it judges each answer that
 // writes a list, board or item a snapshot carries, and expects a snapshot
 // that applies after such an answer was delivered while it was in flight
-// to owe one more: a snapshot sent after that delivery, which settling
-// must reach. A snapshot that applies replaces every list it carries.
+// to leave that list, and every selection in it, exactly as shown, unless
+// the snapshot starts a new store history, to replace every other list it
+// carries with its own, and to owe a confirmation until a snapshot applies
+// that owes none, which settling must reach. It records the result and the
+// task the operator selected, and expects each still selected after
+// settling unless a projection the harness recorded left it out.
 //
 // Two things the settle test does not compare (differences):
 //
@@ -547,17 +584,19 @@ func listsWritten(command string) []piece {
 //     the newest results are chosen.
 //   - The host's lists and connection rows once the client never applied,
 //     as of its own store history, a snapshot the host read from its
-//     current store, and nothing told it of that store, or the snapshot it
-//     sent once told failed: a store replaced at the client's own sequence
-//     reports nothing to its polls, nor to main's, and nothing asks again
-//     for a snapshot rejected or lost after a poll or an answer told the
-//     client of a replaced store. Told means a poll from the current
-//     store resynchronized or reported an update, or a snapshot applied
-//     owing one more for an answer read from that store and delivered
-//     while it was in flight; once told and not refused, the client must
-//     end on a snapshot of the current store. The results are still
-//     compared with the projection recorded, as are the cursor, the choice,
-//     the marker, and both surfaces.
+//     current store, and nothing told it of that store, or a poll told it
+//     and the snapshot it sent then failed with no confirmation owed: a
+//     store replaced at the client's own sequence reports nothing to its
+//     polls, nor to main's, and nothing asks again for a resynchronization
+//     snapshot rejected or lost once no poll reports anything new. Told
+//     means a poll from the current store resynchronized or reported an
+//     update, or a snapshot applied owing a confirmation for an answer
+//     read from that store and delivered while it was in flight; a
+//     confirmation is asked for until one applies, so its failure never
+//     forgets the telling, and once told the client must end on a snapshot
+//     of the current store. The results are still compared with the
+//     projection recorded, as are the cursor, the choice, the marker, and
+//     both surfaces.
 //
 // The results are always compared with the projection the harness recorded
 // as applied: rows, source and truncation; while the rows are marked as
@@ -595,7 +634,8 @@ type settleRun struct {
 	// failViews fails every read of the view the client sends on its own,
 	// with failure.
 	view                     string
-	sent, listed             int
+	sent, listed, requests   int
+	chosenAt                 int
 	judged                   []int
 	shown                    projection
 	marked, failViews        bool
@@ -603,23 +643,34 @@ type settleRun struct {
 	failure                  error
 	views, reread, inspected int
 	failed, refusedLists     int
-	reopened                 int
+	reopened, refreshed      int
 	// seen is the store history of the last snapshot the client applied
 	// in its own current history, and seed the run's seed.
 	seen int
 	seed uint64
-	// writes is the host's store each answer that wrote a list, board or
-	// item a snapshot carries was read from, in delivery order; confirm is
-	// set when a snapshot applied after such an answer was delivered while
-	// it was in flight, until the client sends a snapshot; snapshots counts
-	// the snapshots sent.
-	writes    []int
-	confirm   bool
-	snapshots int
+	// writes are the answers that wrote a list, board or item a snapshot
+	// carries, in delivery order; confirm is set while the last snapshot
+	// that applied did so after such an answer was delivered while it was
+	// in flight, until one applies after none was; snapshots counts the
+	// snapshots sent. requests numbers the requests sent, and chosenAt is
+	// the number of the read the operator's choice of view sent.
+	// pickedResult and pickedTask are the result and the task the operator
+	// last selected, zero once a projection recorded left them out.
+	writes                   []listWrite
+	confirm                  bool
+	snapshots                int
+	pickedResult, pickedTask int64
 	// toldIn is the host's store that something last told the client of,
 	// -1 when nothing did or a snapshot sent since failed, and tells how
 	// many times something did.
 	toldIn, tells int
+	// lostTelling counts the snapshots sent once a poll told the client of
+	// a store, with no confirmation owed, that failed: nothing asks again
+	// (rule 2's recovery limit), so after settling the operator refreshes,
+	// as Ctrl+R is the remedy for a failed read.
+	lostTelling int
+	// hidden counts the tellings a snapshot of a replaced store hid.
+	hidden int
 	// waited counts answers to reads that waited, losses transport
 	// failures, windows inspections inside a waited snapshot's window
 	// followed by a change to the routine, readAtSend requests the host
@@ -649,7 +700,7 @@ func settleHost() *storeHost {
 // choose records the operator's choice of the results: view, or the
 // newest results when it is empty.
 func (r *settleRun) choose(view string) {
-	r.view, r.marked = view, false
+	r.view, r.marked = view, r.marked && view == r.view
 }
 
 // show records rows from source from, truncated or not, as the results the
@@ -657,6 +708,9 @@ func (r *settleRun) choose(view string) {
 // results are the latest.
 func (r *settleRun) show(rows []store.Result, from *store.View, truncated bool) {
 	r.shown, r.latest = projection{rows: slices.Clone(rows), from: from, truncated: truncated}, from == nil
+	if !slices.ContainsFunc(rows, func(result store.Result) bool { return result.ID == r.pickedResult }) {
+		r.pickedResult = 0
+	}
 	if sourceName(from) == r.view {
 		r.marked = false
 	}
@@ -678,9 +732,9 @@ func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) 
 	var cmd tea.Cmd
 	r.m, cmd = do()
 	for _, req := range sentBy(cmd) {
-		p := held{req: req, about: about, known: r.known, knownFrom: r.knownFrom, history: r.history, sentAfter: r.sent, wrote: len(r.writes), tells: r.tells}
+		r.requests++
+		p := held{req: req, about: about, known: r.known, knownFrom: r.knownFrom, history: r.history, order: r.requests, wrote: len(r.writes), tells: r.tells}
 		if req.command == "snapshot" {
-			r.confirm = false
 			r.snapshots++
 		}
 		switch {
@@ -690,6 +744,7 @@ func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) 
 			r.reread++
 		case req.command == "open-view":
 			r.choose(about)
+			r.chosenAt = p.order
 		case req.command == "list-results":
 			p.about = ""
 		}
@@ -885,51 +940,90 @@ func (r *settleRun) release(i int, outcome error) {
 		r.history, r.known = r.history+1, 0
 	}
 	if applies && current && snapshot.Sequence >= r.known {
+		// A snapshot read from a store since replaced, at or above what a
+		// poll told the client of the current one, looks to the client, as
+		// to main, like that store's: the current store's polls from its
+		// sequence report nothing until the store passes it, so the telling
+		// is hidden.
+		if readAt.history != r.h.history && r.toldIn == r.h.history {
+			r.toldIn = -1
+			r.hidden++
+		}
 		r.seen, r.known, r.knownFrom = readAt.history, snapshot.Sequence, readAt.history
 	} else if applies && current {
 		r.seen = readAt.history
 	}
 	// A snapshot that applies after an answer that wrote a list, board or
-	// item was delivered while it was in flight owes one more, since the
-	// host may have read either first; it tells the client of the store
-	// any such answer was read from. A snapshot sent once told that fails
-	// forgets the telling: nothing asks again.
+	// item was delivered while it was in flight leaves what that answer
+	// wrote, unless it starts a new history, and owes a confirmation, since
+	// the host may have read either first; it tells the client of the store
+	// any such answer was read from. Each answered poll asks for the
+	// confirmation until one applies, so only a snapshot sent once a poll
+	// told the client of a store, with no confirmation owed, forgets the
+	// telling when it fails: nothing asks again.
 	written := r.writes[min(p.wrote, len(r.writes)):]
+	kept := map[piece]bool{}
+	for _, w := range written {
+		for _, list := range w.lists {
+			kept[list] = applies && !(answers && backwards)
+		}
+	}
 	owes := applies && len(written) > 0
-	if owes && slices.Contains(written, r.h.history) {
+	if owes && slices.ContainsFunc(written, func(w listWrite) bool { return w.history == r.h.history }) {
 		r.tell()
 	}
-	if p.req.command == "snapshot" && msg.err != nil && p.tells == r.tells {
-		r.toldIn = -1
-	}
-	// A snapshot sent before a read of the chosen view was answered while
-	// it was chosen may predate the view, so only one sent after ends it.
-	ends := applies && r.view != "" && p.sentAfter >= slices.Max(append([]int{0}, r.judged...)) && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == r.view })
+	// A snapshot the client sent before the operator chose the view may
+	// predate the view, so only one sent after ends the choice, and only
+	// with the saved views it installs.
+	ends := applies && r.view != "" && p.order > r.chosenAt && !kept[pieceViews] && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == r.view })
 	if ends {
 		r.choose("")
 	}
 	// A snapshot that applies installs its results while the newest
-	// results are chosen; one that applies while a view is chosen leaves
-	// rows that are not the latest.
-	installs := applies && r.view == "" && snapshot.Results != nil
+	// results are chosen, unless it leaves them; one that applies while a
+	// view is chosen leaves rows that are not the latest.
+	installs := applies && r.view == "" && snapshot.Results != nil && !kept[pieceResults]
 	switch {
 	case installs:
 		r.show(snapshot.Results, nil, snapshot.ResultsTruncated)
 	case applies && r.view != "" && snapshot.Results != nil:
 		r.latest = false
 	}
-	snapshots := r.snapshots
+	shownBefore, selectedBefore := map[piece]string{}, map[piece]string{}
+	for _, list := range settledLists {
+		shownBefore[list], selectedBefore[list] = shownList(r.m, list), selectionOf(r.m, list)
+	}
 	r.step(name, r.deliver(msg), "")
-	if owes {
-		// The client owes the snapshot until it sends one, which settling
-		// must reach; one sent as this answer freed the slot pays it.
-		r.confirmed++
-		if r.snapshots == snapshots {
-			if !r.m.reads.owed {
-				r.t.Fatalf("seed %d: the snapshot at %d that applied after %d answers delivered while it was in flight owes nothing\n%s", r.seed, snapshot.Sequence, len(written), strings.Join(r.log, "\n"))
-			}
-			r.confirm = true
+	if p.req.command == "snapshot" && answers && msg.err != nil && p.tells == r.tells && !r.confirm && r.tells > 0 {
+		r.lostTelling++
+	}
+	if applies {
+		if owes {
+			r.confirmed++
 		}
+		r.confirm = owes
+		if r.m.reads.confirm != owes {
+			r.t.Fatalf("seed %d: the snapshot at %d that applied after %d answers delivered while it was in flight owes a confirmation %t, want %t\n%s", r.seed, snapshot.Sequence, len(written), r.m.reads.confirm, owes, strings.Join(r.log, "\n"))
+		}
+		for _, list := range settledLists {
+			switch {
+			case kept[list]:
+				// The projects choose which memory and skills show.
+				dependent := (list == pieceMemory || list == pieceSkills) && !kept[pieceProjects]
+				if shownList(r.m, list) != shownBefore[list] || !dependent && selectionOf(r.m, list) != selectedBefore[list] {
+					r.t.Fatalf("seed %d: the snapshot at %d replaced the %s written after it was sent: %s selecting %q, was %s selecting %q\n%s", r.seed, snapshot.Sequence, listNames[list], shownList(r.m, list), selectionOf(r.m, list), shownBefore[list], selectedBefore[list], strings.Join(r.log, "\n"))
+				}
+			case list == pieceQuestions, list == pieceResults && !installs:
+			case shownList(r.m, list) != shownList(shownBy(snapshot), list):
+				r.t.Fatalf("seed %d: the snapshot at %d left the %s: %s, want its own %s\n%s", r.seed, snapshot.Sequence, listNames[list], shownList(r.m, list), shownList(shownBy(snapshot), list), strings.Join(r.log, "\n"))
+			}
+		}
+		if !kept[pieceBoard] && findTask(snapshot.Board, r.pickedTask) == nil {
+			r.pickedTask = 0
+		}
+	}
+	if msg.err == nil && msg.value.Board != nil && findTask(msg.value.Board, r.pickedTask) == nil {
+		r.pickedTask = 0
 	}
 	// A Results list applies while the newest results are chosen, unless a
 	// later list applied; failed while the rows are not the newest results
@@ -973,6 +1067,9 @@ func (r *settleRun) release(i int, outcome error) {
 			r.t.Fatalf("seed %d: the snapshot at %d that applied left the cursor at %d, want %d\n%s", r.seed, snapshot.Sequence, r.m.sequence, want, strings.Join(r.log, "\n"))
 		}
 		for _, list := range settledLists {
+			if kept[list] {
+				continue
+			}
 			r.replacedAt[list] = storePosition{readAt.history, snapshot.Sequence}
 			if list != pieceResults || installs {
 				r.stale[list], r.readAt[list] = false, readAt
@@ -982,8 +1079,8 @@ func (r *settleRun) release(i int, outcome error) {
 		return
 	}
 	// A read of a view writes nothing a snapshot carries.
-	if msg.command != "open-view" && len(listsWritten(msg.command)) > 0 {
-		r.writes = append(r.writes, readAt.history)
+	if lists := listsWritten(msg.command); msg.command != "open-view" && len(lists) > 0 {
+		r.writes = append(r.writes, listWrite{lists: lists, history: readAt.history})
 	}
 	for _, list := range listsWritten(msg.command) {
 		older := readAt.before(r.replacedAt[list])
@@ -1015,13 +1112,25 @@ func (r *settleRun) reopen() {
 }
 
 // settle answers everything held, in the order pick chooses, then takes
-// four polls from the client's own cursor, answering what each sends.
+// four polls from the client's own cursor, answering what each sends, the
+// host accepting every request, so a confirmation still owed applies. A
+// client told of a store it never applied a snapshot of, whose snapshot
+// sent once told failed with nothing asking again (lostTelling), is
+// refreshed with Ctrl+R, the operator's remedy for a failed read, and
+// settled again; nothing skips the comparison with the host's lists.
 func (r *settleRun) settle(pick func(n int) int) {
 	for len(r.pending) > 0 {
 		r.release(pick(len(r.pending)), nil)
 	}
 	for range 4 {
 		r.step("a cursor poll", r.poll(), "")
+		for len(r.pending) > 0 {
+			r.release(0, nil)
+		}
+	}
+	if r.seen != r.h.history && r.toldIn == r.h.history && r.lostTelling > 0 {
+		r.refreshed++
+		r.step("the operator refreshes", r.deliver(ctrlKey('r')), "")
 		for len(r.pending) > 0 {
 			r.release(0, nil)
 		}
@@ -1060,8 +1169,14 @@ func (r *settleRun) differences() string {
 		out = append(out, fmt.Sprintf("the results come from %+v, unmarked; the operator chose %q", shown.from, r.view))
 	}
 	out = append(out, r.rendered()...)
-	if r.confirm {
-		out = append(out, "the client never sent the snapshot it owes")
+	if r.confirm || r.m.reads.confirm {
+		out = append(out, fmt.Sprintf("a confirmation is still owed after settling (harness %t, client %t)", r.confirm, r.m.reads.confirm))
+	}
+	if r.pickedResult != 0 && r.m.selectedResultID != r.pickedResult {
+		out = append(out, fmt.Sprintf("the operator selected result %d, still shown; the client selects %d", r.pickedResult, r.m.selectedResultID))
+	}
+	if r.pickedTask != 0 && r.m.selectedTaskID != r.pickedTask {
+		out = append(out, fmt.Sprintf("the operator selected task %d, still shown; the client selects %d", r.pickedTask, r.m.selectedTaskID))
 	}
 	if r.seen != r.h.history && r.toldIn != r.h.history {
 		return strings.Join(out, "\n")
@@ -1230,11 +1345,14 @@ func (r *settleRun) event(rng *rand.Rand) {
 	case event == 9:
 		if len(r.m.results) > 0 {
 			r.m.selectedResultID = r.m.results[rng.IntN(len(r.m.results))].ID
+			r.pickedResult = r.m.selectedResultID
 			r.step("inspect a result", r.m.inspectSelectedResult, fmt.Sprint(r.m.selectedResultID))
 		}
 	case event == 10:
 		if tasks := allBoardTasks(r.m.board); len(tasks) > 0 {
 			r.m.selectedTaskID = tasks[rng.IntN(len(tasks))].ID
+			r.m = r.m.reconcileSelections()
+			r.pickedTask = r.m.selectedTaskID
 			r.step("inspect a task", r.m.inspectSelectedTask, fmt.Sprint(r.m.selectedTaskID))
 		}
 	case event == 11:
@@ -1293,7 +1411,11 @@ func (r *settleRun) event(rng *rand.Rand) {
 
 // settleSeeds is how many schedules TestSeededSchedulesSettleOnTheHostsLists
 // runs, and settleEvents how many events each has.
+//
+// seedChunks is how many parallel subtests the seeded tests split their
+// seeds into, each taking every seedChunks-th seed.
 const (
+	seedChunks   = 4
 	settleSeeds  = 120
 	settleEvents = 70
 )
@@ -1341,51 +1463,69 @@ func newSeededRun(t *testing.T, seed uint64, rng *rand.Rand) *settleRun {
 // read's. What settleRun lists is not compared. It checks no order,
 // selection or rendering beyond the results' heading.
 func TestSeededSchedulesSettleOnTheHostsLists(t *testing.T) {
-	var waited, losses, windows, readAtSend, excluded, seedsExcluding, routinesExcluded, replacements, views, reread, unseen, refused, marked, backwards, confirmed, told, inspected, failed, refusedLists, reopened int
-	for seed := range uint64(settleSeeds) {
-		rng := rand.New(rand.NewPCG(seed, 12))
-		r := newSeededRun(t, seed, rng)
-		for range settleEvents {
-			r.event(rng)
-		}
-		r.settle(rng.IntN)
-		if diff := r.differences(); diff != "" {
-			t.Fatalf("seed %d: after settling:\n%s\nschedule:\n%s", seed, diff, strings.Join(r.log, "\n"))
-		}
-		if seed%3 == 0 {
-			r.reopen()
-			if diff := r.differences(); diff != "" {
-				t.Fatalf("seed %d: after opening Results twice and settling:\n%s\nschedule:\n%s", seed, diff, strings.Join(r.log, "\n"))
-			}
-		}
-		waited, losses, windows, readAtSend = waited+r.waited, losses+r.losses, windows+r.windows, readAtSend+r.readAtSend
-		replacements, views, reread, backwards, confirmed = replacements+r.h.history, views+r.views, reread+r.reread, backwards+r.backwards, confirmed+r.confirmed
-		inspected, failed, refusedLists, reopened = inspected+r.inspected, failed+r.failed, refusedLists+r.refusedLists, reopened+r.reopened
-		if r.seen != r.h.history && r.toldIn == r.h.history {
-			told++
-		} else if r.seen != r.h.history {
-			unseen++
-			if r.tells > 0 && r.toldIn < 0 {
-				refused++
-			}
-			continue
-		}
-		if r.marked {
-			marked++
-		}
-		stale := len(r.staleRoutines)
-		for _, p := range settledLists {
-			if r.stale[p] && (p != pieceResults || r.view == "") {
-				excluded++
-				stale++
-			}
-		}
-		routinesExcluded += len(r.staleRoutines)
-		if stale > 0 {
-			seedsExcluding++
+	t.Parallel()
+	var waited, losses, windows, readAtSend, excluded, seedsExcluding, routinesExcluded, replacements, views, reread, unseen, refreshed, hidden, marked, backwards, confirmed, told, inspected, failed, refusedLists, reopened int
+	var mu sync.Mutex
+	merge := func(c [21]int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for i, total := range []*int{&waited, &losses, &windows, &readAtSend, &excluded, &seedsExcluding, &routinesExcluded, &replacements, &views, &reread, &unseen, &refreshed, &hidden, &marked, &backwards, &confirmed, &told, &inspected, &failed, &refusedLists, &reopened} {
+			*total += c[i]
 		}
 	}
-	t.Logf("%d seeds of %d events: %d answers to reads that waited; %d transport failures, %d inspections in a waited snapshot's window, %d requests read when sent, %d stores replaced, %d snapshots below what the client knew, %d Results lists refused, %d views inspected or evaluated, %d views read again, %d of them failed, %d seeds ending on a view compared with the host's; %d lists and %d routines in %d seeds not compared as stale; %d snapshots that owed one more, each sent before settling ended; %d seeds compared on a store the client was told of but never applied a snapshot of, all failing; %d seeds ending marked as last read; %d seeds whose host lists and connection rows were not compared, never having applied a snapshot of the current store, nothing having told them of it or, for %d, a snapshot sent since having failed (their cursor, results, choice, marker and both surfaces were); and %d settled runs extended by opening Results twice", settleSeeds, settleEvents, waited, losses, windows, readAtSend, replacements, backwards, refusedLists, inspected, reread, failed, views, excluded, routinesExcluded, seedsExcluding, confirmed, told, marked, unseen, refused, reopened)
+	// The seeds run in parallel chunks, each counting on its own.
+	t.Run("Seeds", func(t *testing.T) {
+		for chunk := range uint64(seedChunks) {
+			t.Run(fmt.Sprint(chunk), func(t *testing.T) {
+				t.Parallel()
+				var waited, losses, windows, readAtSend, excluded, seedsExcluding, routinesExcluded, replacements, views, reread, unseen, refreshed, hidden, marked, backwards, confirmed, told, inspected, failed, refusedLists, reopened int
+				defer func() {
+					merge([21]int{waited, losses, windows, readAtSend, excluded, seedsExcluding, routinesExcluded, replacements, views, reread, unseen, refreshed, hidden, marked, backwards, confirmed, told, inspected, failed, refusedLists, reopened})
+				}()
+				for seed := chunk; seed < settleSeeds; seed += seedChunks {
+					rng := rand.New(rand.NewPCG(seed, 12))
+					r := newSeededRun(t, seed, rng)
+					for range settleEvents {
+						r.event(rng)
+					}
+					r.settle(rng.IntN)
+					if diff := r.differences(); diff != "" {
+						t.Fatalf("seed %d: after settling:\n%s\nschedule:\n%s", seed, diff, strings.Join(r.log, "\n"))
+					}
+					if seed%3 == 0 {
+						r.reopen()
+						if diff := r.differences(); diff != "" {
+							t.Fatalf("seed %d: after opening Results twice and settling:\n%s\nschedule:\n%s", seed, diff, strings.Join(r.log, "\n"))
+						}
+					}
+					waited, losses, windows, readAtSend = waited+r.waited, losses+r.losses, windows+r.windows, readAtSend+r.readAtSend
+					replacements, views, reread, backwards, confirmed = replacements+r.h.history, views+r.views, reread+r.reread, backwards+r.backwards, confirmed+r.confirmed
+					inspected, failed, refusedLists, reopened, refreshed, hidden = inspected+r.inspected, failed+r.failed, refusedLists+r.refusedLists, reopened+r.reopened, refreshed+r.refreshed, hidden+r.hidden
+					if r.seen != r.h.history && r.toldIn == r.h.history {
+						told++
+					} else if r.seen != r.h.history {
+						unseen++
+						continue
+					}
+					if r.marked {
+						marked++
+					}
+					stale := len(r.staleRoutines)
+					for _, p := range settledLists {
+						if r.stale[p] && (p != pieceResults || r.view == "") {
+							excluded++
+							stale++
+						}
+					}
+					routinesExcluded += len(r.staleRoutines)
+					if stale > 0 {
+						seedsExcluding++
+					}
+				}
+			})
+		}
+	})
+	t.Logf("%d seeds of %d events: %d answers to reads that waited; %d transport failures, %d inspections in a waited snapshot's window, %d requests read when sent, %d stores replaced, %d snapshots below what the client knew, %d Results lists refused, %d views inspected or evaluated, %d views read again, %d of them failed, %d seeds ending on a view compared with the host's; %d lists and %d routines in %d seeds not compared as stale; %d snapshots that owed one more, each sent before settling ended; %d seeds compared on a store the client was told of but never applied a snapshot of, all failing; %d seeds ending marked as last read; %d seeds whose host lists and connection rows were not compared, never having applied a snapshot of the current store and nothing having told them of it, or, %d times, a snapshot of a replaced store at or above what a poll told them having hidden the telling (their cursor, results, choice, marker and both surfaces were); %d seeds refreshed by the operator after a snapshot sent once a poll told of the store failed, then compared; and %d settled runs extended by opening Results twice", settleSeeds, settleEvents, waited, losses, windows, readAtSend, replacements, backwards, refusedLists, inspected, reread, failed, views, excluded, routinesExcluded, seedsExcluding, confirmed, told, marked, unseen, hidden, refreshed, reopened)
 	if waited == 0 || losses == 0 || windows == 0 || replacements == 0 || backwards == 0 || reread == 0 || views == 0 || refusedLists == 0 || inspected == 0 || failed == 0 || marked == 0 || confirmed == 0 {
 		t.Fatalf("the schedules never answered a read that waited (%d), lost the host (%d), inspected inside a waited snapshot's window (%d), replaced the store (%d), applied a snapshot below what the client knew (%d), read a view again (%d), ended on a view (%d), refused a Results list (%d), inspected a view (%d), failed a read of the view (%d), ended marked (%d), or applied a snapshot that owed one more (%d)", waited, losses, windows, replacements, backwards, reread, views, refusedLists, inspected, failed, marked, confirmed)
 	}
@@ -1499,9 +1639,10 @@ func TestTheSettleHarnessComparesAListAfterAWaitedSnapshotApplies(t *testing.T) 
 
 // Seed 1947's schedule, reduced: a snapshot the host read before a result
 // was created lands after the Results list that shows it, and the snapshot
-// a poll asked for meanwhile waited for the slot behind it. The waited
-// snapshot replaces what the first one installed, since the host read the
-// first one before it, so the new result shows and the cursor reaches it.
+// a poll asked for meanwhile waited for the slot behind it. The first
+// snapshot leaves the list, which the host may have read after it, and the
+// waited snapshot, sent after both, replaces everything, so the new result
+// shows throughout and the cursor reaches it.
 func TestASnapshotThatWaitedReplacesTheSnapshotBeforeIt(t *testing.T) {
 	h := &storeHost{sequence: 1, next: 1, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
 	m := readsClient()
@@ -1532,17 +1673,17 @@ func TestASnapshotThatWaitedReplacesTheSnapshotBeforeIt(t *testing.T) {
 	m = opened
 	deliver(h.answer(send(cmd, "list-results"), ""))
 	cmd = deliver(first)
-	if m.sequence != 1 || len(m.results) != 1 {
-		t.Fatalf("setup: the first snapshot shows sequence %d results %v", m.sequence, sortedResults(m.results))
+	if m.sequence != 1 || len(m.results) != 2 || !m.reads.confirm {
+		t.Fatalf("setup: the first snapshot shows sequence %d results %v confirming %t", m.sequence, sortedResults(m.results), m.reads.confirm)
 	}
 	// Ctrl+R asked for the connection list too, which goes first.
 	cmd = deliver(h.answer(send(cmd, "list-connections"), ""))
 	waited := send(cmd, "snapshot")
-	if m.sequence != 1 || len(m.results) != 1 {
+	if m.sequence != 1 || len(m.results) != 2 {
 		t.Fatalf("setup: the first snapshot shows sequence %d results %v", m.sequence, sortedResults(m.results))
 	}
 	deliver(h.answer(waited, ""))
-	if got := sortedResults(m.results); m.sequence != 2 || !slices.Equal(got, sortedResults(h.results)) {
+	if got := sortedResults(m.results); m.sequence != 2 || !slices.Equal(got, sortedResults(h.results)) || m.reads.confirm {
 		t.Fatalf("the snapshot that waited shows sequence %d results %v; the host at 2 holds %v", m.sequence, got, sortedResults(h.results))
 	}
 }

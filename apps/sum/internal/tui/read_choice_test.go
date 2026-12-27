@@ -181,6 +181,7 @@ func firstResults(results []store.Result) string {
 //     snapshot rejected, the view's rows stay marked on both surfaces at
 //     80 columns until a snapshot shows the newest.
 func TestChoosingTheNewestResultsEndsWithThem(t *testing.T) {
+	t.Parallel()
 	t.Run("OlderNewestRowsUnderAView", olderNewestRowsUnderAView)
 	t.Run("LatestRowsNeedNoSnapshot", latestRowsNeedNoSnapshot)
 	t.Run("WaitedSnapshotOverKeptViewRows", waitedSnapshotOverKeptViewRows)
@@ -298,11 +299,12 @@ func TestChoosingTheNewestResultsEndsWithThem(t *testing.T) {
 // 10 with result 10, a poll reports it, and its snapshot waits behind the
 // held one; Results is read at 10. The store is replaced by one at 3
 // holding result 23, with every update up to 3, and nothing says so. The
-// held snapshot is read now, at 3, and applies, replacing the list read at
-// 10 with result 23; the poll's snapshot is rejected. The next poll, from
-// 3, finds no update after it, so the store's latest is 3, below the 10
-// the client learned of its own history: that store was replaced. The
-// client resynchronizes and still shows result 23, as main does.
+// held snapshot is read now, at 3, and applies, leaving the list read at
+// 10 while it was in flight and owing a confirmation; the poll's snapshot
+// is rejected. The next poll, from 3, finds no update after it, so the
+// store's latest is 3, below the 10 the client learned of its own history:
+// that store was replaced. The client resynchronizes and shows result 23,
+// as main does.
 func TestAnEmptyPollBelowWhatTheClientLearnedReportsAReplacement(t *testing.T) {
 	h := &storeHost{sequence: 1, next: 1, results: []store.Result{{ID: 1, Kind: "note", Content: "result 1"}}, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
 	d := drivenClient(t, h)
@@ -322,8 +324,8 @@ func TestAnEmptyPollBelowWhatTheClientLearnedReportsAReplacement(t *testing.T) {
 	h.replace(3, false)
 	h.results = []store.Result{{ID: 23, Kind: "note", Content: "result 23"}}
 	queued := sentRequest(t, d.deliver(h.answer(held, "")), "snapshot")
-	if d.m.sequence != 3 || ids(d.m.results) != "[23]" {
-		t.Fatalf("setup: the held snapshot left sequence %d results %s", d.m.sequence, ids(d.m.results))
+	if d.m.sequence != 3 || ids(d.m.results) != "[10]" || !d.m.reads.confirm {
+		t.Fatalf("setup: the held snapshot left sequence %d results %s confirming %t", d.m.sequence, ids(d.m.results), d.m.reads.confirm)
 	}
 	d.answerAll(d.deliver(failedList(h.answer(queued, ""), locked)))
 	history := d.m.history

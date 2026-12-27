@@ -25,8 +25,10 @@ import (
 // contiguous one at replacement with item 23. The host reads the snapshot
 // before the replacement and the surface after it (SnapshotReadFirst, the
 // reviewer's order), or the surface before and the snapshot after
-// (SurfaceReadFirst); the surface's answer is delivered first. Five cursor
-// polls end where the host is, taking one snapshot.
+// (SurfaceReadFirst); the surface's answer is delivered first. The snapshot
+// moves to its own sequence, leaves the surface's list and owes a
+// confirmation. Five cursor polls end where the host is, taking one
+// snapshot.
 type inFlight struct {
 	kind          string
 	first         bool
@@ -77,11 +79,17 @@ func (s inFlight) run(t *testing.T) {
 	if sent := d.deliver(answer); len(sent) != 0 {
 		t.Fatalf("setup: the surface's answer sent %d requests", len(sent))
 	}
+	listed := shown(d.m)
 	if sent := d.deliver(snapshot); len(sent) != 0 {
 		t.Fatalf("the snapshot sent %d requests at once", len(sent))
 	}
-	if own := snapshot.value.Snapshot; !d.m.reads.owed || d.m.sequence != own.Sequence || shown(d.m) != shown(shownBy(own)) {
-		t.Errorf("the snapshot at %d: owes %t, sequence %d, showing %s; want its own list at its sequence, owing one more", own.Sequence, d.m.reads.owed, d.m.sequence, shown(d.m))
+	// A snapshot below the 1 the client knew when it sent it starts a new
+	// history and replaces everything.
+	if own := snapshot.value.Snapshot; own.Sequence < 1 {
+		listed = shown(shownBy(own))
+	}
+	if own := snapshot.value.Snapshot; !d.m.reads.confirm || d.m.sequence != own.Sequence || shown(d.m) != listed {
+		t.Errorf("the snapshot at %d: confirming %t, sequence %d, showing %s; want the list answered meanwhile, %s, at its sequence, confirming", own.Sequence, d.m.reads.confirm, d.m.sequence, shown(d.m), listed)
 	}
 	if snapshots := d.cursorPolls(5); snapshots != 1 {
 		t.Errorf("five polls took %d snapshots, want 1", snapshots)
@@ -95,10 +103,11 @@ func (s inFlight) run(t *testing.T) {
 // and without the first read, replaced at 10, the snapshot read first) and
 // neighbors: for Results and Tasks, a store replaced at the snapshot's
 // sequence, below it, or at zero, the host reading the snapshot and the
-// surface in either order. The snapshot shows its own list at its own
-// sequence and owes one more, which the next poll takes and which shows the
-// host's store.
+// surface in either order. The snapshot moves to its own sequence, leaves
+// the list answered while it was in flight and owes a confirmation, which
+// the next poll takes and which shows the host's store.
 func TestAListAnsweredWhileASnapshotIsInFlightEndsOnTheHostsStore(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"Results", "Tasks"} {
 		for _, first := range []bool{true, false} {
 			for _, replacement := range []int64{10, 3, 0} {
@@ -153,13 +162,22 @@ func TestAListAnsweredWhileASnapshotIsInFlightAtZeroEndsOnTheHostsStore(t *testi
 }
 
 // Review 20 finding P2 2's seed and the seeds earlier sweeps failed, each
-// with its stream and length, through the settle test's harness.
+// with its stream and length, through the settle test's harness. Repair
+// 21's sweep found the last four: in 117881 a snapshot sent once a poll
+// told the client of a replaced store fails with no confirmation owed, so
+// nothing asks again and settling ends with the operator's refresh, which
+// is then compared with the host; in the other three a snapshot read from
+// the replaced store applies at or above what the poll told, which hides
+// the telling from the client, as from main.
 func TestSeededSchedulesSweepsFoundSettle(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
-		seed, stream uint64
-		events       int
+		seed, stream      uint64
+		events            int
+		refreshed, hidden bool
 	}{
-		{25297, 17, 95}, {25203, 18, 115}, {15890, 17, 95}, {21120, 18, 115},
+		{25297, 17, 95, false, true}, {25203, 18, 115, false, false}, {15890, 17, 95, false, false}, {21120, 18, 115, false, false},
+		{117881, 17, 95, true, false}, {111871, 18, 115, false, true}, {121277, 18, 115, false, true}, {105805, 18, 115, false, true},
 	} {
 		t.Run(fmt.Sprintf("PCG(%d,%d)x%d", c.seed, c.stream, c.events), func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(c.seed, c.stream))
@@ -170,6 +188,9 @@ func TestSeededSchedulesSweepsFoundSettle(t *testing.T) {
 			r.settle(rng.IntN)
 			if diff := r.differences(); diff != "" {
 				t.Fatalf("after settling:\n%s\nschedule:\n%s", diff, strings.Join(r.log, "\n"))
+			}
+			if (r.refreshed > 0) != c.refreshed || (r.hidden > 0) != c.hidden {
+				t.Fatalf("refreshed %d times, %d tellings hidden; want refreshed %t, hidden %t\nschedule:\n%s", r.refreshed, r.hidden, c.refreshed, c.hidden, strings.Join(r.log, "\n"))
 			}
 		})
 	}
@@ -240,7 +261,7 @@ func TestAPollHeldAcrossASnapshotsDeliveryTakesNoReplacement(t *testing.T) {
 				d.answerAll(d.run(d.m.gotoSurface("Results")))
 			}
 			d.answerAll(d.deliver(snapshot))
-			history, owed := d.m.history, d.m.reads.owed
+			history, owed := d.m.history, d.m.reads.confirm
 			if d.m.credentialStates["cn_a"] != "ready" {
 				t.Fatalf("setup: custody after the snapshot %v", d.m.credentialStates)
 			}
@@ -257,33 +278,37 @@ func TestAPollHeldAcrossASnapshotsDeliveryTakesNoReplacement(t *testing.T) {
 	}
 }
 
-// Review 20 finding P2 4: in one unchanged store at 1, Results is read
-// while Thread's snapshot waits and again while it is in flight, and each
-// snapshot the client sends after it is rejected. The snapshot it owes is
-// sent once: five answered polls take one snapshot, the notice shows its
-// rejection, and the cursor stays at 1.
-func TestARejectedConfirmationIsNotSentAgain(t *testing.T) {
+// Review 20 finding P2 4, under review 21's guarantee: in one unchanged
+// store at 1, Results is read while Thread's snapshot waits and again while
+// it is in flight, and each snapshot the client sends after it is rejected.
+// The confirmation is owed until one applies: each of five answered polls
+// asks for it once, never while one is in flight, the notice shows the
+// rejection and the cursor stays at 1. The next accepted one ends it, and
+// further polls take none.
+func TestARejectedConfirmationIsAskedForOncePerAnsweredPoll(t *testing.T) {
 	h := &storeHost{rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
 	sameSequence{kind: "Results"}.store(h, 1, 1)
 	d := drivenClient(t, h)
 	held := heldThread(t, d, "Results")
 	d.answerAll(d.run(d.m.gotoSurface("Results")))
 	d.answerAll(d.deliver(h.answer(held, "")))
-	snapshots := 0
-	for range 5 {
+	for poll := range 5 {
 		sent := d.deliver(h.poll(d.m))
-		for len(sent) > 0 {
-			answer := h.answer(sent[0], "")
-			if sent[0].command == "snapshot" {
-				snapshots++
-				answer = failedList(answer, locked)
-			}
-			sent = append(sent[1:], d.deliver(answer)...)
+		if len(sent) != 1 || sent[0].command != "snapshot" {
+			t.Fatalf("poll %d sent %d requests, want the one snapshot owed", poll, len(sent))
+		}
+		if again := d.deliver(h.poll(d.m)); len(again) != 0 {
+			t.Fatalf("a poll while the confirmation was in flight sent %d requests", len(again))
+		}
+		if more := d.deliver(failedList(h.answer(sent[0], ""), locked)); len(more) != 0 {
+			t.Fatalf("the rejection sent %d requests", len(more))
 		}
 	}
-	settled(t, d.m)
-	if snapshots != 1 || d.m.sequence != 1 || !strings.Contains(d.m.notice, "database is locked") {
-		t.Fatalf("five polls sent %d snapshots, cursor %d, notice %q; want 1 rejected, cursor 1", snapshots, d.m.sequence, d.m.notice)
+	if !d.m.reads.confirm || d.m.sequence != 1 || !strings.Contains(d.m.notice, "database is locked") {
+		t.Fatalf("after five rejections: confirming %t, cursor %d, notice %q", d.m.reads.confirm, d.m.sequence, d.m.notice)
+	}
+	if snapshots := d.cursorPolls(1) + d.cursorPolls(4); snapshots != 1 || d.m.reads.confirm || d.m.notice != "" {
+		t.Fatalf("after the host accepts: %d snapshots, confirming %t, notice %q; want 1", snapshots, d.m.reads.confirm, d.m.notice)
 	}
 }
 

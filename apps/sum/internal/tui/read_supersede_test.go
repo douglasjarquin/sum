@@ -36,13 +36,13 @@ func inspected(m model, routine store.RoutineView) response {
 // variant, with the answer that waited being the list opening Connections
 // or a second snapshot, as on main: a routine inspected while a snapshot is
 // held is read before the store pauses or deletes it, and the held snapshot
-// is read after. The answer that waited never applies that inspection
-// again: a connection list replaces no routine, and a snapshot read after
-// the inspection already includes it. So the pause or deletion stays shown
-// at the update position the snapshot read. The inspection was answered
-// while the snapshot was in flight, so the snapshot owes one more: the
-// second snapshot, sent after it, pays it, and behind the connection list
-// the next poll takes it; either shows the same.
+// is read after. The inspection was answered while the snapshot was in
+// flight, so the host may have read it after the snapshot: the snapshot
+// moves to its own update position, leaves the inspected routine shown and
+// owes a confirmation. The second snapshot, sent after the inspection,
+// confirms it, and behind the connection list the next poll takes one;
+// either shows the pause or deletion, and the answer that waited never
+// applies the inspection again.
 func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 	for _, waiting := range []string{"ConnectionList", "SecondSnapshot"} {
 		for _, change := range []struct {
@@ -59,18 +59,21 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 				m := heldWithAWaitingAnswer(t, h, waiting)
 				m = update(t, m, inspected(m, routineView("rt_a", "active")))
 				h.sequence, h.routines = 2, change.commit
-				if m = update(t, m, h.answer(t, m)); m.sequence != 2 || routineStates(m) != change.want {
-					t.Fatalf("setup: the held snapshot: sequence %d routines %q", m.sequence, routineStates(m))
+				if m = update(t, m, h.answer(t, m)); m.sequence != 2 || routineStates(m) != "rt_a=active" || !m.reads.confirm {
+					t.Fatalf("setup: the held snapshot: sequence %d routines %q confirming %t", m.sequence, routineStates(m), m.reads.confirm)
 				}
 				m = h.serve(t, m)
 				settled(t, m)
-				if m.sequence != 2 || routineStates(m) != change.want {
+				if waiting == "ConnectionList" {
+					m, _ = cursorPolls(t, h, m, 1)
+				}
+				if m.sequence != 2 || routineStates(m) != change.want || m.reads.confirm {
 					t.Fatalf("the answer that waited put the inspection back: sequence %d routines %q, want %q", m.sequence, routineStates(m), change.want)
 				}
 				m, snapshots := cursorPolls(t, h, m, 4)
 				m.surface = "Routines"
 				shown := m.View().Content
-				if m.sequence != 2 || routineStates(m) != change.want || snapshots != map[string]int{"ConnectionList": 1}[waiting] || strings.Contains(shown, "active") != false || (change.want == "") == strings.Contains(shown, "rt_a") {
+				if m.sequence != 2 || routineStates(m) != change.want || snapshots != 0 || strings.Contains(shown, "active") != false || (change.want == "") == strings.Contains(shown, "rt_a") {
 					t.Fatalf("after the polls: sequence %d routines %q, %d snapshots\n%s", m.sequence, routineStates(m), snapshots, shown)
 				}
 			})
@@ -100,8 +103,8 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 			m := heldWithAWaitingAnswer(t, h, waiting)
 			m = update(t, m, inspected(m, revised("enabled", 1)))
 			h.sequence, h.routines = 2, []store.RoutineView{revised("paused", 1)}
-			if m = update(t, m, h.answer(t, m)); shown(m) != "rt_a=paused r1" {
-				t.Fatalf("setup: the held snapshot: routines %q", shown(m))
+			if m = update(t, m, h.answer(t, m)); shown(m) != "rt_a=enabled r1" || !m.reads.confirm {
+				t.Fatalf("setup: the held snapshot: routines %q confirming %t", shown(m), m.reads.confirm)
 			}
 			h.sequence, h.routines = 3, []store.RoutineView{revised("enabled", 2)}
 			if m = update(t, m, inspected(m, revised("enabled", 2))); shown(m) != newer {
@@ -136,7 +139,7 @@ func TestAWaitedAnswerRestoresOnlyWhatItReplaces(t *testing.T) {
 		m = update(t, m, inspected(m, routineView("rt_a", "resumed")))
 		m = update(t, m, held)
 		h.sequence, h.routines = 2, []store.RoutineView{routineView("rt_a", "paused"), routineView("rt_b", "active")}
-		if m = update(t, m, h.answer(t, m)); m.sequence != 2 || routineStates(m) != "rt_a=paused rt_b=active" || m.reads.owed {
+		if m = update(t, m, h.answer(t, m)); m.sequence != 2 || routineStates(m) != "rt_a=paused rt_b=active" || m.reads.confirm {
 			t.Fatalf("the older projection: sequence %d routines %q", m.sequence, routineStates(m))
 		}
 		h.sequence = 3
@@ -204,16 +207,17 @@ func heldWithAWaitingAnswer(t *testing.T, h *readHost, waiting string) model {
 
 // Review 12 finding P2 2, the reviewer's DelayedView with a selection, and
 // the same for every selection reconcileSelections derives from a list or
-// board: since review 20 a snapshot that waited replaces every list and
-// board it carries, and the selections are reconciled once, against that.
+// board: a snapshot that waited replaces every list and board it carries
+// that no answer wrote after it was sent, and the selections are reconciled
+// once, against what it leaves.
 // The reviewer's schedule shows a Results list the host could not have
 // read before the snapshot, which shows the host's newer results instead,
 // so the selection falls to the first of them, and the snapshot owes
 // nothing more. For every other selection the host's list holds the item
-// the operator selects second, after one the client never showed, so the
-// selection stays; the list is read while the snapshot waits and again
-// while it is in flight, so the snapshot owes one more, which the next poll
-// takes and which keeps the selection too.
+// the operator selects second, after one the client never showed; the
+// list is read while the snapshot waits and again while it is in flight,
+// so the snapshot leaves it, with the selection, and owes a confirmation,
+// which the next poll takes and which keeps the selection too.
 func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 	t.Run("ReviewersDelayedView", func(t *testing.T) {
 		summaries := []store.Result{{ID: 1, Kind: "summary", Content: "the first summary"}, {ID: 2, Kind: "summary", Content: "the second summary"}}
@@ -239,8 +243,8 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		}
 		m = update(t, m, held)
 		m = h.serve(t, m)
-		if m.selectedResultID != 102 || !slices.Equal(resultIDs(m.results), resultIDs(notes)) || !m.resultsTruncated || m.sequence != 2 || m.reads.owed {
-			t.Fatalf("the snapshot that waited: selected %d results %v truncated %t sequence %d owed %t", m.selectedResultID, resultIDs(m.results), m.resultsTruncated, m.sequence, m.reads.owed)
+		if m.selectedResultID != 102 || !slices.Equal(resultIDs(m.results), resultIDs(notes)) || !m.resultsTruncated || m.sequence != 2 || m.reads.confirm {
+			t.Fatalf("the snapshot that waited: selected %d results %v truncated %t sequence %d confirming %t", m.selectedResultID, resultIDs(m.results), m.resultsTruncated, m.sequence, m.reads.confirm)
 		}
 		m, snapshots := cursorPolls(t, h, m, 4)
 		if m.sequence != 2 || !slices.Equal(resultIDs(m.results), resultIDs(notes)) || !m.resultsTruncated || snapshots != 0 {
@@ -380,8 +384,8 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 			}
 			m = h.serve(t, m)
 			settled(t, m)
-			if got := schedule.field(m); got != schedule.want || !m.reads.owed {
-				t.Fatalf("the snapshot that waited changed the selection to %q from %q, owing %t", got, schedule.want, m.reads.owed)
+			if got := schedule.field(m); got != schedule.want || !m.reads.confirm {
+				t.Fatalf("the snapshot that waited changed the selection to %q from %q, confirming %t", got, schedule.want, m.reads.confirm)
 			}
 			if m, snapshots := cursorPolls(t, h, m, 4); schedule.field(m) != schedule.want || snapshots != 1 {
 				t.Fatalf("after the polls: selection %q, %d snapshots; want %q, 1", schedule.field(m), snapshots, schedule.want)
@@ -400,6 +404,7 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 // A read the operator replaces with a newer one of another connection ends
 // without being named.
 func TestTheDroppedReadsStayNamedUntilTheOperatorIsAnswered(t *testing.T) {
+	t.Parallel()
 	grants := "/connection-grants dropped: the host was lost; type it again"
 	both := "/connections and /connection-grants dropped: the host was lost; type them again"
 	transport := errors.New("connection refused")

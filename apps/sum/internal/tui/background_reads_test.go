@@ -244,6 +244,7 @@ func headerLine(m model) string {
 // and grants and nothing else: not a saved view's results, a selection,
 // a notice, a warning, the busy state, or focus.
 func TestABackgroundReadChangesOnlyConnectionState(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0)
 	a, b := row("cn_a", "ae_1", "active", "ready"), row("cn_b", "ae_1", "active", "ready")
 	grant := store.ConnectionGrant{GrantID: "cg_a", ConnectionID: "cn_a", AccountEpoch: "ae_1"}
