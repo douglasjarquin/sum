@@ -150,8 +150,14 @@ func (m model) readView() (model, tea.Cmd) {
 // view (rule 3): only to the results and their selection, unless, alone
 // and not found, it ends the choice, which also sets the notice (rule 2),
 // and then sends the read wanted meanwhile, if a view is still chosen.
+// The notice it sets is recorded, as answered records an operator's, so a
+// read that waited keeps it (reads.go rule 9).
 func (m model) viewAnswer(msg response) (model, tea.Cmd) {
-	return m.resultsAnswer(msg).reconcileResult().readView()
+	chosen := m.choice.name
+	if m = m.resultsAnswer(msg); m.choice.name != chosen {
+		m.written.wrote(pieceNotice)
+	}
+	return m.reconcileResult().readView()
 }
 
 // reconcileResult keeps the selected result among the results shown, or

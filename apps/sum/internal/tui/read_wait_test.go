@@ -461,16 +461,20 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 // command that comes to replace another of them unrecorded fails too. The
 // one exception is a read of a saved view, which changes the results and
 // records nothing: a snapshot never replaces a view's rows (results.go
-// rule 2), so recording it would only cost a snapshot.
+// rule 2), so recording it would only cost a snapshot. The client's own
+// read of the chosen view, alone and answered not saved, ends the choice
+// and writes the notice, which it records as an operator's answer does
+// (ownRemoval); it records no list, so it owes no confirmation.
 // keptPiece is the piece of each field a piece is.
 var keptPiece = map[string]piece{"results": pieceResults, "resultsTruncated": pieceResults, "memory": pieceMemory, "skills": pieceSkills, "projects": pieceProjects, "views": pieceViews, "questions": pieceQuestions, "routines": pieceRoutines, "board": pieceBoard, "decisionPage": pieceDecisionPage, "taskGroup": pieceTaskGroup, "notice": pieceNotice}
 
 func TestEveryAnswerThatChangesAKeptFieldRecordsIt(t *testing.T) {
 	t.Parallel()
+	const ownRemoval = "open-view/OwnNotSaved"
 	piece := keptPiece
 	writes := map[string]string{"list-projects": "projects", "list-skills": "skills", "list-skill-sources": "skills", "edit-skill": "skills", "list-memory-sources": "memory", "list-results": "results", "list-views": "views", "list-provider-questions": "questions", "settle-provider-question": "questions", "routine-list": "routines", "routine-inspect": "routines", "board": "board"}
-	unrecorded := map[string]string{"open-view": "results"}
-	commands := []string{"open-view", "inspect-task", "inspect-view", "evaluate-view", "query-view", "inspect-result", "list-connections", "inspect-connection", "list-connection-grants", "pause-connection"}
+	unrecorded := map[string]string{"open-view": "results", ownRemoval: "results"}
+	commands := []string{ownRemoval, "open-view", "inspect-task", "inspect-view", "evaluate-view", "query-view", "inspect-result", "list-connections", "inspect-connection", "list-connection-grants", "pause-connection"}
 	for command := range writes {
 		commands = append(commands, command)
 	}
@@ -502,11 +506,29 @@ func TestEveryAnswerThatChangesAKeptFieldRecordsIt(t *testing.T) {
 			before := readsClientOn(t, h, "cn_a")
 			// A list asked for is in flight, so every write is kept for it.
 			before.reads.inFlight, before.reads.inFlightKind, before.reads.inFlightOrigin, before.reads.inFlightAsked = true, readList, readAsked, before.written.count
-			msg := response{command: command, connectionID: "cn_a", value: value, mutation: mutationCommand(command)}
-			if resultsRequest(command) {
+			own := command == ownRemoval
+			sent := map[bool]string{true: "open-view", false: command}[own]
+			msg := response{command: sent, connectionID: "cn_a", value: value, mutation: mutationCommand(sent)}
+			if resultsRequest(sent) {
 				before, msg = chosen(before, msg)
 			}
-			after, _ := before.applyResponse(msg)
+			if own {
+				// The view shows, and the client's own read of it is out,
+				// alone, and answered not saved.
+				before, _ = before.applyResponse(msg)
+				before, _ = before.readResults(protocol.Request{Command: "open-view", Name: msg.name})
+				msg = answering(before, msg)
+				msg.own, msg.err, msg.value = true, &protocol.Rejection{Message: notSaved}, protocol.Response{}
+			}
+			var after model
+			if !own {
+				after, _ = before.applyResponse(msg)
+			} else {
+				after, _ = before.handleResponse(msg)
+				if after.choice.name != "" || after.written.owesSnapshot(before.written.count) {
+					t.Fatalf("setup: chosen %q, owes a confirmation %t; want the choice ended owing none", after.choice.name, after.written.owesSnapshot(before.written.count))
+				}
+			}
 			var recorded pieces
 			for _, write := range after.written.between(before.written.count, after.written.count) {
 				recorded |= 1 << write.piece
