@@ -37,7 +37,7 @@ import (
 //     a read of the chosen view that was alone says the view is gone: one
 //     sent while no other read of a view was unanswered, and answered
 //     before another was sent (alone). Not found, it ends the choice: the
-//     newest results show, and the notice says the view is no longer saved
+//     newest results show, and the notice says the view is not saved
 //     (endView). Any other read of it not found leaves the choice in doubt, so the
 //     client reads the view once more on its own (rule 3), alone, and that
 //     answer decides. A success of a read of the chosen view shows its rows
@@ -235,9 +235,9 @@ func (m model) endView() model {
 	return m.showResults(m.choice.newest, m.choice.newestTruncated, nil)
 }
 
-// viewGone is the notice that the chosen view name is no longer saved.
+// viewGone is the notice that the chosen view name is not saved.
 func viewGone(name string) string {
-	return "View " + safeText(name) + " is no longer saved; showing the newest results"
+	return "View " + safeText(name) + " is not saved; showing the newest results"
 }
 
 // showResults is the one place the results and their source are written:

@@ -22,7 +22,7 @@ import (
 func keptView(t *testing.T, when string, d *driven) {
 	t.Helper()
 	want := ids(d.h.viewed("summaries"))
-	if d.m.choice.name != "summaries" || ids(d.m.results) != want || d.m.resultsFrom == nil || d.m.resultsFrom.Name != "summaries" || d.m.choice.stale || strings.Contains(d.m.notice, "no longer saved") {
+	if d.m.choice.name != "summaries" || ids(d.m.results) != want || d.m.resultsFrom == nil || d.m.resultsFrom.Name != "summaries" || d.m.choice.stale || strings.Contains(d.m.notice, "is not saved") {
 		t.Fatalf("%s: chosen %q results %s from %+v marked %t notice %q; want summaries %s, unmarked, no notice", when, d.m.choice.name, ids(d.m.results), d.m.resultsFrom, d.m.choice.stale, d.m.notice, want)
 	}
 	selectionShown(t, when, d.m)
@@ -339,7 +339,8 @@ func TestARemovedViewEndsAfterTheOneReadAlone(t *testing.T) {
 }
 
 // A typed open of a view the host never saved is alone, so its failure
-// ends the choice at once, with the newest results and the notice.
+// ends the choice at once, with the newest results and the notice, which
+// says it is not saved, true of a view never saved as of one removed.
 func TestATypedOpenOfAnUnsavedViewEndsTheChoice(t *testing.T) {
 	t.Parallel()
 	h := viewHost(2)

@@ -158,7 +158,7 @@ func (s outstandingView) run(t *testing.T) {
 			answered(d.deliver(h.poll(d.m)))
 		}
 	}
-	if s.rejected && (d.m.choice.name != "summaries" || !d.m.choice.stale || strings.Contains(d.m.notice, "no longer saved")) {
+	if s.rejected && (d.m.choice.name != "summaries" || !d.m.choice.stale || strings.Contains(d.m.notice, "is not saved")) {
 		t.Fatalf("the rejected open: chosen %q marked %t notice %q; want summaries kept and marked", d.m.choice.name, d.m.choice.stale, d.m.notice)
 	}
 	for _, req := range own {
@@ -168,16 +168,16 @@ func (s outstandingView) run(t *testing.T) {
 		}
 		d.answerAll(d.deliver(answer))
 	}
-	if s.ownRejected && (d.m.choice.name != "summaries" || !d.m.choice.stale || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "no longer saved")) {
+	if s.ownRejected && (d.m.choice.name != "summaries" || !d.m.choice.stale || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "is not saved")) {
 		t.Fatalf("the rejected read of the view after the open: chosen %q marked %t results %s notice %q; want summaries [1] kept and marked", d.m.choice.name, d.m.choice.stale, ids(d.m.results), d.m.notice)
 	}
 	switch {
 	case s.removed:
-		if d.m.choice.name != "" || ids(d.m.results) != "[1 2]" || !strings.Contains(d.m.notice, "View summaries is no longer saved") {
+		if d.m.choice.name != "" || ids(d.m.results) != "[1 2]" || !strings.Contains(d.m.notice, "View summaries is not saved") {
 			t.Fatalf("the failed open: chosen %q results %s notice %q; want the newest results and the notice", d.m.choice.name, ids(d.m.results), d.m.notice)
 		}
 	default:
-		if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "no longer saved") {
+		if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "is not saved") {
 			t.Fatalf("both answers: chosen %q results %s notice %q; want summaries [1], no notice", d.m.choice.name, ids(d.m.results), d.m.notice)
 		}
 	}
@@ -232,7 +232,7 @@ func TestTheClientsOwnViewReadDecidesASnapshotLackingIt(t *testing.T) {
 			if more := d.deliver(h.answer(sentRequest(t, again, "snapshot"), "")); len(rereads(more)) != 0 {
 				t.Fatalf("setup: the snapshot sent %d reads of the view while the client's read is in flight", len(rereads(more)))
 			}
-			if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+			if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "is not saved") {
 				t.Fatalf("the snapshot lacking the view: chosen %q notice %q; want summaries kept until the read answers", d.m.choice.name, d.m.notice)
 			}
 			if restored {
@@ -242,7 +242,7 @@ func TestTheClientsOwnViewReadDecidesASnapshotLackingIt(t *testing.T) {
 			switch {
 			case restored && (d.m.choice.name != "summaries" || ids(d.m.results) != "[1]"):
 				t.Fatalf("the read of the restored view: chosen %q results %s; want summaries [1]", d.m.choice.name, ids(d.m.results))
-			case !restored && (d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || !strings.Contains(d.m.notice, "View summaries is no longer saved")):
+			case !restored && (d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || !strings.Contains(d.m.notice, "View summaries is not saved")):
 				t.Fatalf("the failed read: chosen %q results %s notice %q; want the newest results and the notice", d.m.choice.name, ids(d.m.results), d.m.notice)
 			}
 		})
@@ -268,7 +268,7 @@ func TestOpeningResultsEndsAnOutstandingDecision(t *testing.T) {
 	if sent := d.deliver(h.answer(open, "summaries")); len(rereads(sent)) != 0 {
 		t.Fatalf("the failed read of the view no longer chosen sent %d more reads of it", len(rereads(sent)))
 	}
-	if d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || d.m.choice.stale || strings.Contains(d.m.notice, "no longer saved") {
+	if d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || d.m.choice.stale || strings.Contains(d.m.notice, "is not saved") {
 		t.Fatalf("the failed read of the view no longer chosen: chosen %q results %s marked %t notice %q; want the newest results, unmarked, no view notice", d.m.choice.name, ids(d.m.results), d.m.choice.stale, d.m.notice)
 	}
 }

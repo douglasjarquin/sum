@@ -327,7 +327,7 @@ func (s olderView) run(t *testing.T) {
 	}
 	for _, answer := range answers {
 		d.answerAll(d.deliver(answer))
-		if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+		if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "is not saved") {
 			t.Fatalf("the %s: chosen %q notice %q; want summaries chosen, no notice", answer.command, d.m.choice.name, d.m.notice)
 		}
 	}
@@ -338,7 +338,7 @@ func (s olderView) run(t *testing.T) {
 		t.Fatalf("both answers: results %s, want the view's [1]", ids(d.m.results))
 	}
 	d.cursorPolls(5)
-	if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "no longer saved") {
+	if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "is not saved") {
 		t.Fatalf("after five polls: chosen %q results %s notice %q; want summaries [1]", d.m.choice.name, ids(d.m.results), d.m.notice)
 	}
 }
@@ -359,7 +359,7 @@ func TestASnapshotSentBeforeAViewWasChosenNeverEndsIt(t *testing.T) {
 // removed after the operator chose it, and the snapshot the next poll takes
 // lacks it. The client's own read of the view, sent alone, is not found,
 // which ends the choice: the newest results show and the notice says the
-// view is no longer saved. When the view's answer, read before the removal,
+// view is not saved. When the view's answer, read before the removal,
 // is held until after that snapshot, the snapshot leaves the choice, the
 // answer shows its rows, and the own read sent alone after it ends the
 // choice the same way.
@@ -379,7 +379,7 @@ func TestASnapshotSentAfterAViewWasChosenAndRemovedEndsIt(t *testing.T) {
 			d.answerAll(d.deliver(h.poll(d.m)))
 			ended := func(when string) {
 				t.Helper()
-				if d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || !strings.Contains(d.m.notice, "View summaries is no longer saved") {
+				if d.m.choice.name != "" || ids(d.m.results) != ids(h.results) || !strings.Contains(d.m.notice, "View summaries is not saved") {
 					t.Fatalf("%s: chosen %q results %s notice %q; want the newest results and the notice", when, d.m.choice.name, ids(d.m.results), d.m.notice)
 				}
 			}
@@ -387,7 +387,7 @@ func TestASnapshotSentAfterAViewWasChosenAndRemovedEndsIt(t *testing.T) {
 				ended("the newer snapshot and the read alone")
 				return
 			}
-			if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+			if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "is not saved") {
 				t.Fatalf("the newer snapshot with the open outstanding: chosen %q notice %q; want summaries kept", d.m.choice.name, d.m.notice)
 			}
 			d.answerAll(d.deliver(answer))

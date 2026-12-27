@@ -340,7 +340,7 @@ func TestAnOlderSnapshotLackingAViewOpenedSinceKeepsIt(t *testing.T) {
 	r := &viewRun{driven: d}
 	r.open("summaries")
 	d.answerAll(d.deliver(snapshot))
-	if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "no longer saved") {
+	if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "is not saved") {
 		t.Fatalf("the older snapshot: chosen %q results %s notice %q; want summaries [1] and no notice", d.m.choice.name, ids(d.m.results), d.m.notice)
 	}
 	d.cursorPolls(5)

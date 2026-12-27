@@ -90,21 +90,21 @@ func (s laterRead) run(t *testing.T) {
 		held = append(held, rereads(d.deliver(failed))...)
 	} else {
 		held = append(held, rereads(d.deliver(failed))...)
-		if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+		if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "is not saved") {
 			t.Fatalf("the older read's failure with the operator's later read outstanding: chosen %q notice %q; want summaries kept", d.m.choice.name, d.m.notice)
 		}
 		restore()
 		held = append(held, rereads(d.deliver(h.answer(open, "summaries")))...)
 	}
 	want := ids(h.viewed("summaries"))
-	if d.m.choice.name != "summaries" || ids(d.m.results) != want || d.m.resultsFrom == nil || d.m.resultsFrom.Name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+	if d.m.choice.name != "summaries" || ids(d.m.results) != want || d.m.resultsFrom == nil || d.m.resultsFrom.Name != "summaries" || strings.Contains(d.m.notice, "is not saved") {
 		t.Fatalf("the operator's successful open: chosen %q results %s from %+v notice %q; want summaries %s, no notice", d.m.choice.name, ids(d.m.results), d.m.resultsFrom, d.m.notice, want)
 	}
 	for _, req := range held {
 		d.answerAll(d.deliver(h.answer(req, "summaries")))
 	}
 	d.cursorPolls(5)
-	if d.m.choice.name != "summaries" || ids(d.m.results) != want || d.m.choice.stale || strings.Contains(d.m.notice, "no longer saved") {
+	if d.m.choice.name != "summaries" || ids(d.m.results) != want || d.m.choice.stale || strings.Contains(d.m.notice, "is not saved") {
 		t.Fatalf("after five polls: chosen %q results %s marked %t notice %q; want summaries %s, unmarked, no notice", d.m.choice.name, ids(d.m.results), d.m.choice.stale, d.m.notice, want)
 	}
 	selectionShown(t, "after five polls", d.m)
@@ -187,7 +187,7 @@ func (s pairedReads) run(t *testing.T) {
 	for i, answer := range answers {
 		more = append(more, d.deliverAnswering(answer)...)
 		selectionShown(t, []string{"the first answer", "the second answer"}[i], d.m)
-		if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+		if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "is not saved") {
 			t.Fatalf("answer %d of two that overlapped: chosen %q notice %q; want summaries kept", i+1, d.m.choice.name, d.m.notice)
 		}
 	}
@@ -201,7 +201,7 @@ func (s pairedReads) run(t *testing.T) {
 	if sent := d.deliverAnswering(last); len(sent) != 0 {
 		t.Fatalf("the read alone sent %d more reads of the view", len(sent))
 	}
-	if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || d.m.resultsFrom == nil || strings.Contains(d.m.notice, "no longer saved") {
+	if d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || d.m.resultsFrom == nil || strings.Contains(d.m.notice, "is not saved") {
 		t.Fatalf("the read alone: chosen %q results %s from %+v notice %q; want summaries [1]", d.m.choice.name, ids(d.m.results), d.m.resultsFrom, d.m.notice)
 	}
 	if d.m.choice.stale != s.lastLocked {
@@ -257,7 +257,7 @@ func TestAReadOfAPreviousChoiceNeverDecidesTheCurrentOne(t *testing.T) {
 			newest := ids(snapshot.value.Snapshot.Results)
 			d.deliver(snapshot)
 			held := rereads(d.deliver(prior))
-			if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "no longer saved") {
+			if d.m.choice.name != "summaries" || strings.Contains(d.m.notice, "is not saved") {
 				t.Fatalf("the previous choice's read: chosen %q notice %q; want summaries kept", d.m.choice.name, d.m.notice)
 			}
 			if !priorSucceeds {
@@ -269,9 +269,9 @@ func TestAReadOfAPreviousChoiceNeverDecidesTheCurrentOne(t *testing.T) {
 			}
 			selectionShown(t, "the current choice's reads", d.m)
 			switch {
-			case priorSucceeds && (d.m.choice.name != "" || ids(d.m.results) != newest || !strings.Contains(d.m.notice, "View summaries is no longer saved")):
+			case priorSucceeds && (d.m.choice.name != "" || ids(d.m.results) != newest || !strings.Contains(d.m.notice, "View summaries is not saved")):
 				t.Fatalf("the current choice's failed reads: chosen %q results %s notice %q; want the snapshot's %s and the notice", d.m.choice.name, ids(d.m.results), d.m.notice, newest)
-			case !priorSucceeds && (d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "no longer saved")):
+			case !priorSucceeds && (d.m.choice.name != "summaries" || ids(d.m.results) != "[1]" || strings.Contains(d.m.notice, "is not saved")):
 				t.Fatalf("the current choice's success: chosen %q results %s notice %q; want summaries [1]", d.m.choice.name, ids(d.m.results), d.m.notice)
 			}
 		})

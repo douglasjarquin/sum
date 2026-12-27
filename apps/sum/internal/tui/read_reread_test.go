@@ -849,7 +849,7 @@ func TestAViewReadAgainIsBounded(t *testing.T) {
 			t.Fatalf("the snapshot without the view: %d views read again, chosen %q sequence %d history %d", len(sent), r.m.choice.name, r.m.sequence, r.m.history)
 		}
 		more := r.deliver(h.answer(sent[0], "summaries"))
-		if len(more) != 0 || ids(r.m.results) != "[1]" || r.m.results[0].Kind != "note" || r.m.choice.name != "" || r.m.resultsFrom != nil || !strings.Contains(r.m.notice, "View summaries is no longer saved") {
+		if len(more) != 0 || ids(r.m.results) != "[1]" || r.m.results[0].Kind != "note" || r.m.choice.name != "" || r.m.resultsFrom != nil || !strings.Contains(r.m.notice, "View summaries is not saved") {
 			t.Fatalf("the read alone, not found: %d sent, results %+v from %+v notice %q", len(more), r.m.results, r.m.resultsFrom, r.m.notice)
 		}
 		if r.cursorPolls(4) != 0 || ids(r.m.results) != "[1]" {
