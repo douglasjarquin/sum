@@ -213,11 +213,15 @@ func TestAnItemWriteKeepsTheRestOfAWaitedSnapshot(t *testing.T) {
 // again keeps what was written since the poll first asked for it, as main's
 // snapshot, sent at that first ask, would have been answered before it. In
 // ViewBeforeTheSecondLoss the view is opened while the snapshot still
-// waits. A recovery snapshot asked for again that the host rejects is not
-// sent again on quiet polls.
+// waits. In FocusThenRefusedList the summaries view opens before the
+// focus, and a Results list fails after it over the view's rows, which
+// owes a snapshot already owed: the
+// one snapshot still keeps what was written since the first ask (review 19
+// finding P2 2's neighbor). A recovery snapshot asked for again that the
+// host rejects is not sent again on quiet polls.
 func TestARecoverySnapshotAskedForAgainKeepsWhatWasWrittenSinceTheFirstAsk(t *testing.T) {
 	want := "database is locked"
-	for _, schedule := range []string{"View", "ViewBeforeTheSecondLoss", "Focus", "Notice", "Rejected"} {
+	for _, schedule := range []string{"View", "ViewBeforeTheSecondLoss", "Focus", "FocusThenRefusedList", "Notice", "Rejected"} {
 		t.Run(schedule, func(t *testing.T) {
 			h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 			h.results = []store.Result{waitSummary, waitNote}
@@ -242,11 +246,20 @@ func TestARecoverySnapshotAskedForAgainKeepsWhatWasWrittenSinceTheFirstAsk(t *te
 			switch schedule {
 			case "View":
 				m = openSummaries(t, m)
-			case "Focus":
+			case "Focus", "FocusThenRefusedList":
+				if schedule == "FocusThenRefusedList" {
+					m = openSummaries(t, m)
+				}
 				m, _ = m.gotoSurface("Tasks")
 				m = update(t, m, response{command: "board", known: m.known, value: protocol.Response{Board: h.board}})
 				if m = update(t, m, letter("l")); m.taskGroup != store.GroupBacklog {
 					t.Fatalf("setup: l focused %q", m.taskGroup)
+				}
+				if schedule == "FocusThenRefusedList" {
+					opened, _ := m.gotoSurface("Results")
+					if m = update(t, opened, answering(opened, response{command: "list-results", interactive: true, err: &protocol.Rejection{Message: want}})); !m.choice.stale || !m.reads.owed {
+						t.Fatalf("setup: the refused list left stale %t owed %t", m.choice.stale, m.reads.owed)
+					}
 				}
 			case "Notice":
 				m = update(t, m, response{command: "list-results", interactive: true, err: &protocol.Rejection{Message: want}})
@@ -278,7 +291,7 @@ func TestARecoverySnapshotAskedForAgainKeepsWhatWasWrittenSinceTheFirstAsk(t *te
 				if !slices.Equal(resultIDs(m.results), []int64{1}) || strings.Contains(m.View().Content, waitNote.Content) {
 					t.Fatalf("the recovery snapshot replaced the view's results: %v", resultIDs(m.results))
 				}
-			case "Focus":
+			case "Focus", "FocusThenRefusedList":
 				if m.taskGroup != store.GroupBacklog {
 					t.Fatalf("the recovery snapshot moved the focused group to %q", m.taskGroup)
 				}

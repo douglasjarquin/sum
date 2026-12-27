@@ -95,8 +95,13 @@ func (s historySchedule) run(t *testing.T) {
 	d.deliver(old)
 	waited := sentRequest(t, d.deliver(h.answer(list, "")), "snapshot")
 	answer := h.answer(waited, "")
-	want, snapshots := s.shown(shownBy(h.snapshot())), 0
+	want, snapshots, cursor := s.shown(shownBy(h.snapshot())), 0, answer.value.Snapshot.Sequence
 	if s.fresh {
+		// The surface read after the snapshot was sent knew only the
+		// snapshot's sequence, so the host may have read either first:
+		// the snapshot sets the cursor one below its sequence, and the
+		// next poll reports that update.
+		cursor = answer.value.Snapshot.Sequence - 1
 		// The host read the snapshot; the store changes, and the surface
 		// read from it now shows the change too.
 		h.sequence++
@@ -107,8 +112,8 @@ func (s historySchedule) run(t *testing.T) {
 		want, snapshots = s.shown(shownBy(h.snapshot())), 1
 	}
 	d.answerAll(d.deliver(answer))
-	if d.m.sequence != answer.value.Snapshot.Sequence || s.shown(d.m) != want {
-		t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, answer.value.Snapshot.Sequence)
+	if d.m.sequence != cursor || s.shown(d.m) != want {
+		t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, cursor)
 	}
 	// 6. Four polls from the client's own cursor end where main ends.
 	if got := d.cursorPolls(4); d.m.sequence != h.sequence || s.shown(d.m) != s.shown(shownBy(h.snapshot())) || got != snapshots {
@@ -236,9 +241,11 @@ func TestASnapshotSentBeforeAResynchronizationKeepsNothing(t *testing.T) {
 // snapshot's position. It ends on the new store's list where main, whose
 // next poll from 10 is told to resynchronize, ends too, with no extra
 // snapshot. A snapshot at the sequence the client knew, here a store
-// replaced at 10 itself, contradicts nothing: like main, the client cannot
-// tell and keeps the list it read, known to be as new, until the store
-// changes. One above it is an ordinary snapshot.
+// replaced at 10 itself, contradicts nothing, but the host read it after
+// the list the client read at 10, which is not known to include anything
+// later, so the snapshot's list shows at once, with no extra snapshot,
+// where main keeps the replaced store's list until the store changes
+// (review 19 finding P2 1). One above it is an ordinary snapshot.
 func TestASnapshotBelowWhatTheClientKnewStartsANewHistory(t *testing.T) {
 	for _, c := range []struct {
 		name, kind  string
@@ -278,7 +285,6 @@ func TestASnapshotBelowWhatTheClientKnewStartsANewHistory(t *testing.T) {
 			}
 			// 4. Replace the store, or let it reach 12, then release the
 			// list and answer everything against the new store.
-			old := s.shown(d.m)
 			switch {
 			case c.replacement > 10:
 				h.sequence, h.next = c.replacement, c.replacement
@@ -295,11 +301,6 @@ func TestASnapshotBelowWhatTheClientKnewStartsANewHistory(t *testing.T) {
 			want, history := s.shown(shownBy(h.snapshot())), uint64(0)
 			if c.replacement < 10 {
 				history = 1
-			}
-			if c.replacement == 10 {
-				// The shared limit: nothing contradicts the list read from
-				// the replaced store, so it stays.
-				want = old
 			}
 			if snapshots != 1 || d.m.sequence != c.replacement || d.m.known != c.replacement || d.m.history != history || s.shown(d.m) != want {
 				t.Fatalf("after the snapshot: %d snapshots, sequence %d known %d history %d showing %s; want %s at %d, history %d", snapshots, d.m.sequence, d.m.known, d.m.history, s.shown(d.m), want, c.replacement, history)

@@ -40,13 +40,15 @@ import (
 //     is wanted or in flight, and that snapshot keeps what was written since
 //     the first ask, as main's, sent then, would have (owedSnapshot). A
 //     failed Results list that leaves rows other than the latest newest
-//     results owes one the same way (resultsAnswer). That re-asks only for
-//     a snapshot never sent: if the host rejects the recovery snapshot, no
-//     other is asked for until a poll reports an update or
-//     resynchronization, the host is lost again, or the operator acts;
-//     meanwhile the client itself reads only connection state again (rules
-//     3 and 5). If the snapshot cannot reach the host, the host is lost
-//     again.
+//     results owes one the same way unless a snapshot is already sent, not
+//     only wanted (resultsAnswer). That re-asks only for a snapshot never
+//     sent: if the host rejects the recovery snapshot, no other is asked
+//     for until a poll reports an update or resynchronization, the host is
+//     lost again, the operator acts, or a Results list fails and owes one,
+//     even a list sent before the recovery; meanwhile the client itself
+//     reads only connection state again (rules 3 and 5), and the chosen
+//     view (rule 10). If the snapshot cannot reach the host, the host is
+//     lost again.
 //  3. Each applied snapshot or list reads the inspection and grant-list
 //     targets again, and forgets a target whose connection it lacks only if
 //     it was sent after the target was set and no read the operator or the
@@ -105,7 +107,9 @@ import (
 //     last written whole while it waited is not replaced, unless that write
 //     was a snapshot's, which the host read before this answer, or the
 //     piece is a list or board that, as shown when the answer arrives, is
-//     not known to include the answer's sequence; an item upserted into a
+//     not known to include a later sequence than the answer's or, for a
+//     write made after the answer's read was sent, the answer's own (see
+//     kept); an item upserted into a
 //     list while it waited is applied again on top of the answer's list
 //     only if the answer's projection is known to be older than the item's
 //     read. A write from the store is known to include only the sequence
@@ -119,14 +123,19 @@ import (
 //     new history exactly as a resynchronization does, before it is kept
 //     or applied (handleResponse). A store replaced with no poll saying so
 //     is still taken for the one it replaced when its snapshot is not below
-//     what the client knew when it sent the snapshot: a list sent knowing
-//     at least the snapshot's sequence is kept, read from either store, as
-//     main shows it too. A snapshot's pieces supersede the items
+//     what the client knew when it sent the snapshot, so a list known to
+//     include only the snapshot's sequence may have been read from either
+//     store, before or after the snapshot: one written before the send is
+//     replaced, and one written after it is kept, but the snapshot then
+//     sets the update position one below its sequence, so the next poll
+//     takes a snapshot the host reads after both (applySnapshot). A
+//     snapshot's pieces supersede the items
 //     written before them that are not known to be as new (landed). What
 //     is not replaced is never installed, so selections are reconciled
 //     once, against what is shown. Every list or board not replaced is
 //     known to include the answer's sequence, so the answer sets the update
-//     position as any answer does; the notice from before is put back
+//     position as any answer does, one below for such a list; the notice
+//     from before is put back
 //     unless the answer lost the host, or was a rejection with no notice
 //     before it (keepWritten).
 //  10. While the operator has chosen a saved view as the results, a
@@ -864,10 +873,12 @@ func (m model) pruneWritten() model {
 
 // keep is what applying the answer to a read that waited for the slot
 // leaves as something else wrote it (see kept): pieces are not replaced,
-// and items are applied again on top of the answer's lists.
+// and items are applied again on top of the answer's lists. A piece kept
+// in unsure sets the update position one below the answer's sequence.
 type keep struct {
 	pieces pieces
 	items  []pieceWrite
+	unsure pieces
 }
 
 // kept is what applying msg, the answer to a read that waited for the slot
@@ -881,15 +892,23 @@ type keep struct {
 //     is a list or board not known to be as new as the answer. What a list
 //     or board shows when the answer arrives is its last whole write up to
 //     then, which can come after the send, with every item written into it
-//     after that write, and it is known to include a position only if each
-//     of those writes is (knownSince, includes). A write or an answer sent
-//     before the latest resynchronization was read from a store since
-//     replaced, or from either, so it compares with no position after.
-//     Short of the answer's position, a list can lack a change the answer
-//     shows, and nothing after the answer would show it, so the answer's
-//     list replaces it, as main's answer, applied in full, does. A list or
-//     board kept is known to include the answer's sequence, so the update
-//     position can be the answer's;
+//     after that write, and it is known to be as new only if each of those
+//     writes is known to include the answer's sequence, and each made
+//     before the send, which the host read before the answer, a later one
+//     (knownSince, includes). A write or an answer sent before the latest
+//     resynchronization was read from a store since replaced, or from
+//     either, so it compares with no position after. Short of that, a list
+//     can lack a change the answer shows, and nothing after the answer
+//     would show it, so the answer's list replaces it, as main's answer,
+//     applied in full, does;
+//   - a write of such a piece made after the send may have been read
+//     before or after the answer, from the store the answer read or, at
+//     the answer's own sequence, from one that replaced it or that it
+//     replaced, and no poll would tell. Unless it is known to include a
+//     later sequence, whose updates the next poll reports, the answer sets
+//     the update position one below its sequence (unsure), so the next
+//     poll reports that update and takes a snapshot the host reads after
+//     both, and every poll does until one applies;
 //   - an item written into a piece no whole write replaced is applied again
 //     on top of the answer's list only if the answer is a snapshot known to
 //     be older than the item's read: otherwise the answer, read after the
@@ -906,10 +925,18 @@ func (m model) kept(msg response, asked, sent uint64) keep {
 		if last < 0 || waited[last].slot || !replaced.has(p) {
 			continue
 		}
-		if p >= pieceResults && !(current && knownSince(shown, p, m.history, msg.value.Snapshot.Sequence)) {
+		if p < pieceResults {
+			k.pieces |= 1 << p
+			continue
+		}
+		known, later := knownSince(shown, p, m.history, msg.value.Snapshot.Sequence, sent)
+		if !current || !known {
 			continue
 		}
 		k.pieces |= 1 << p
+		if !later {
+			k.unsure |= 1 << p
+		}
 	}
 	if snapshot := msg.value.Snapshot; snapshot != nil && current {
 		for _, write := range waited {
@@ -922,15 +949,20 @@ func (m model) kept(msg response, asked, sent uint64) keep {
 }
 
 // knownSince reports whether what writes leave shown of p, its last whole
-// write and every item written into it after, is known to include position
-// of store history history.
-func knownSince(writes []pieceWrite, p piece, history uint64, position int64) bool {
+// write and every item written into it after, is known to be as new as
+// position of store history history: each write is known to include a
+// later position, or, made after written count sent, position itself; and
+// whether each is known to include a later position.
+func knownSince(writes []pieceWrite, p piece, history uint64, position int64, sent uint64) (known, later bool) {
+	known, later = true, true
 	for _, write := range writes[max(lastWhole(writes, p), 0):] {
-		if write.piece == p && !write.includes(history, position) {
-			return false
+		if write.piece == p {
+			after := write.includes(history, position+1)
+			known = known && (after || write.at > sent && write.includes(history, position))
+			later = later && after
 		}
 	}
-	return true
+	return known, later
 }
 
 // lastWhole is the index of the last whole write of p in writes, or -1.

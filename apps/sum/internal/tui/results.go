@@ -23,8 +23,9 @@ import (
 //     against the source chosen when it arrives (resultsAnswer): a Results
 //     list applies while the newest results are chosen, unless a list sent
 //     after it already applied, and a read of the chosen view applies unless
-//     a read of it sent after it was already answered, whichever choice
-//     either was sent under; any other answer changes no results. A snapshot
+//     a read of a view sent after it was already answered while that view
+//     was chosen, whichever choice either was sent under, since a choice
+//     keeps both bounds; any other answer changes no results. A snapshot
 //     that applies installs its results, with their truncation, only while
 //     the newest results are chosen, even over rows a waited snapshot would
 //     otherwise keep when the rows are not the newest results the client last
@@ -52,16 +53,17 @@ import (
 //     applied, whose results a chosen view left. Such a list is followed by
 //     one snapshot the client asks for itself, owed as a recovery snapshot is
 //     until it is sent, so the next answered poll sends it even after an
-//     answer reached the host meanwhile; it shows the newest results, with
-//     their truncation. The marker clears when rows of the chosen source show
+//     answer reached the host meanwhile, unless a snapshot is already sent:
+//     one only wanted, which a loss can drop, does not count. It shows the
+//     newest results, with their truncation. The marker clears when rows of the chosen source show
 //     (showResults) or the operator chooses again.
 type resultsChoice struct {
 	// name is the saved view chosen, or empty for the newest results.
 	name string
 	// sent numbers the reads of results sent, Results lists and reads of
-	// saved views; answered is the number of the latest read of the chosen
-	// view answered since it was chosen, and listed that of the latest
-	// Results list applied.
+	// saved views; answered is the number of the latest read of a view
+	// answered while that view was chosen, whichever choice, and listed
+	// that of the latest Results list applied. A choice keeps all three.
 	sent, answered, listed uint64
 	// wanted is set when a snapshot applied since the client last sent its
 	// own read of the view, reading while that read is in flight, whatever
@@ -79,7 +81,7 @@ type resultsChoice struct {
 // name, or the newest results when name is empty.
 func (m model) chooseResults(name string) model {
 	c := m.choice
-	m.choice = resultsChoice{name: name, sent: c.sent, listed: c.listed, reading: c.reading, latest: c.latest}
+	m.choice = resultsChoice{name: name, sent: c.sent, answered: c.answered, listed: c.listed, reading: c.reading, latest: c.latest}
 	return m
 }
 
@@ -155,7 +157,10 @@ func (m model) resultsAnswer(msg response) model {
 		m.written.record(msg.read(pieceResults))
 	case !c.latest:
 		c.stale = true
-		if !m.reads.pending(readSnapshot) && !m.reads.owed {
+		// Only a snapshot sent, whose answer applies even if a loss
+		// discards it, discharges the debt: one only wanted may be dropped
+		// unsent, and the debt stays until one is sent (rule 2).
+		if !(m.reads.inFlight && m.reads.inFlightKind == readSnapshot) && !m.reads.owed {
 			m.reads.owed, m.reads.owedAt = true, m.written.count
 		}
 	}

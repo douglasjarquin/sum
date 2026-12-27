@@ -415,13 +415,13 @@ func TestEveryFieldASnapshotWritesAdvancesIsDerivedOrIsKept(t *testing.T) {
 		}
 	}
 
-	// Each piece was written whole from an answer that includes the
-	// snapshot's sequence, so the update position advances; the cursor test
-	// checks the other case.
+	// Each piece was written whole, while the snapshot waited, from an
+	// answer known to include a later sequence than the snapshot's, so the
+	// update position advances; the cursor tests check the other cases.
 	waited := before
 	asked := waited.written.count
 	for p := range pieceKinds {
-		waited.written.record(response{history: waited.history, known: snapshot.Sequence}.read(p))
+		waited.written.record(response{history: waited.history, known: snapshot.Sequence + 1}.read(p))
 	}
 	k := waited.kept(answer, asked, waited.written.count)
 	restored := waited.applySnapshot(snapshot, true, waited.history, k).reconcileSelections().keepWritten(before, k, false, false)

@@ -205,7 +205,12 @@ func heldWithAWaitingAnswer(t *testing.T, h *readHost, waiting string) model {
 // applied with what is kept in place, and the selections are reconciled
 // once, against that, so a selection still shown stays selected. Each kept
 // list puts the selected item second, so a selection reconciled against
-// the snapshot's list first would fall back to the first.
+// the snapshot's list first would fall back to the first. Since review 19,
+// a list the host read before the snapshot is kept only if known to
+// include a later sequence, so each list is read while the snapshot waits
+// and again, knowing its sequence, once it is sent, which the host may
+// read after it; the snapshot then leaves the cursor, and the next poll
+// takes the snapshot that shows the host's lists.
 func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 	t.Run("ReviewersDelayedView", func(t *testing.T) {
 		summaries := []store.Result{{ID: 1, Kind: "summary", Content: "the first summary"}, {ID: 2, Kind: "summary", Content: "the second summary"}}
@@ -224,18 +229,24 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 		}
 		m, _ = typeCommand(t, m, "/view-open summaries")
 		m = update(t, m, answering(m, response{command: "open-view", interactive: true, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: summaries}}))
-		m, _ = m.gotoSurface("Results")
-		m = update(t, m, answering(m, response{command: "list-results", known: m.known, value: protocol.Response{Results: summaries}}))
+		list := func() {
+			t.Helper()
+			opened, _ := m.gotoSurface("Results")
+			m = update(t, opened, answering(opened, response{command: "list-results", known: opened.known, value: protocol.Response{Results: summaries}}))
+		}
+		list()
 		if m = update(t, m, letter("j")); m.selectedResultID != 2 {
 			t.Fatalf("setup: j selected %d", m.selectedResultID)
 		}
-		m = h.serve(t, update(t, m, held))
-		if m.selectedResultID != 2 || !slices.Equal(resultIDs(m.results), []int64{1, 2}) || m.resultsTruncated {
-			t.Fatalf("the snapshot that waited: selected %d results %v truncated %t", m.selectedResultID, resultIDs(m.results), m.resultsTruncated)
+		m = update(t, m, held)
+		list()
+		m = h.serve(t, m)
+		if m.selectedResultID != 2 || !slices.Equal(resultIDs(m.results), []int64{1, 2}) || m.resultsTruncated || m.sequence != 1 {
+			t.Fatalf("the snapshot that waited: selected %d results %v truncated %t sequence %d", m.selectedResultID, resultIDs(m.results), m.resultsTruncated, m.sequence)
 		}
 		m, _ = cursorPolls(t, h, m, 4)
-		if m.sequence != 2 || m.selectedResultID != 2 || !slices.Equal(resultIDs(m.results), []int64{1, 2}) {
-			t.Fatalf("after the polls: sequence %d selected %d results %v", m.sequence, m.selectedResultID, resultIDs(m.results))
+		if m.sequence != 2 || !slices.Equal(resultIDs(m.results), resultIDs(notes)) || !m.resultsTruncated {
+			t.Fatalf("after the polls: sequence %d selected %d results %v truncated %t", m.sequence, m.selectedResultID, resultIDs(m.results), m.resultsTruncated)
 		}
 	})
 
@@ -355,7 +366,11 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 			if got := schedule.field(m); got != schedule.want {
 				t.Fatalf("setup: selected %q", got)
 			}
-			m = h.serve(t, update(t, m, held))
+			m = update(t, m, held)
+			if m = update(t, m, schedule.kept(m.known)); !m.reads.inFlight || m.reads.inFlightKind != readSnapshot {
+				t.Fatalf("setup: the snapshot is not in flight (reads %+v)", m.reads)
+			}
+			m = h.serve(t, m)
 			settled(t, m)
 			if got := schedule.field(m); got != schedule.want {
 				t.Fatalf("the snapshot that waited changed the selection to %q from %q", got, schedule.want)

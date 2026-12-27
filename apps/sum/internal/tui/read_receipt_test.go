@@ -244,18 +244,31 @@ func (s keptSchedule) run(t *testing.T) {
 	// instead); except after a rejected snapshot with nothing newer to
 	// report, where main keeps the old answer it applied last too.
 	final, snapshots := s.hosted(h, s.view && (s.ending == "Fresh" || s.ending == "Newer")), 1
+	// A fresh answer sent after the snapshot, knowing exactly its sequence,
+	// may have been read before or after it, so the snapshot sets the
+	// cursor one below its sequence, and the next poll reports that update
+	// and takes a snapshot, unless the results are a view's, which the
+	// snapshot does not install.
+	unsure := !s.view && (s.ending == "Fresh" || s.ending == "Newer")
 	switch {
 	case s.ending == "Stale" || s.ending == "Fresh":
-		want := s.hosted(h, s.view)
-		if d.m.sequence != h.sequence || s.shown(d.m) != want {
-			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, h.sequence)
+		want, cursor := s.hosted(h, s.view), h.sequence
+		if unsure {
+			cursor = h.sequence - 1
 		}
-		final, snapshots = want, 0
+		if d.m.sequence != cursor || s.shown(d.m) != want {
+			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, cursor)
+		}
+		final, snapshots = want, map[bool]int{true: 1}[unsure]
 	case s.ending == "Newer":
 		// The fresh answer, read after the snapshot, stays; the next poll
 		// reports the change it shows, as on main.
-		if want := s.hosted(h, s.view); d.m.sequence != h.sequence-1 || s.shown(d.m) != want {
-			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, h.sequence-1)
+		cursor := h.sequence - 1
+		if unsure {
+			cursor = h.sequence - 2
+		}
+		if want := s.hosted(h, s.view); d.m.sequence != cursor || s.shown(d.m) != want {
+			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, cursor)
 		}
 	case d.m.sequence != before || s.shown(d.m) != stale:
 		t.Fatalf("after the failed snapshot: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), stale, before)
@@ -275,8 +288,11 @@ func (s keptSchedule) run(t *testing.T) {
 // read at. The snapshot replaces it with its own list at once, whether the
 // cursor was above, equal to or below that sequence, and no poll takes
 // another snapshot. Neighbors: a fresh answer read again after the old one
-// is kept and costs no snapshot, and one read after the host read the
-// snapshot shows what is newer at once; a rejected snapshot leaves the old
+// is kept, and one read after the host read the snapshot shows what is
+// newer at once; sent after the snapshot knowing exactly its sequence,
+// either sets the cursor one below that sequence, whatever the cursor
+// was, so a poll takes one more snapshot, which for the one read after
+// the host read the snapshot it takes anyway (review 19 finding P2 1); a rejected snapshot leaves the old
 // answer, as main does, until a poll reports something newer; a lost one
 // leaves it until the recovery snapshot; and a saved view opened while the
 // snapshot waits stays: the old Results list answers an earlier choice of

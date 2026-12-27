@@ -441,7 +441,7 @@ func waitedSnapshotOverKeptViewRows(t *testing.T) {
 	r := startViewRun(t, h, "note", true)
 	list := sentRequest(t, r.run(r.m.gotoSurface("Results")), "list-results")
 	r.answerAll(r.deliver(failedList(h.answer(list, ""), locked)))
-	if !r.marked() || r.m.reads.owed || !r.m.reads.wanted[readSnapshot] {
+	if !r.marked() || !r.m.reads.owed || !r.m.reads.wanted[readSnapshot] {
 		t.Fatalf("setup: the rejected list: marked %t owed %t reads %+v", r.marked(), r.m.reads.owed, r.m.reads)
 	}
 	r.answerAll(r.release())

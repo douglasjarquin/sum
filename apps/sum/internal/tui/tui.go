@@ -394,13 +394,6 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 	if install(pieceDecisionPage) && (len(m.decisions) == 0 || len(snapshot.Decisions) == 0 || m.decisions[0].ID != snapshot.Decisions[0].ID || m.decisions[0].Revision != snapshot.Decisions[0].Revision) {
 		m.decisionPage = 0
 	}
-	// A snapshot sent before the latest resynchronization numbers its
-	// sequence in a store history since left, so it applies its projection
-	// but says nothing about the update position.
-	if history == m.history {
-		m.sequence = snapshot.Sequence
-		m.known = max(m.known, snapshot.Sequence)
-	}
 	m.threadID = snapshot.ThreadID
 	m.threadRevision = snapshot.ThreadRevision
 	m.engineConfigured = engineConfigured
@@ -432,6 +425,7 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 	if m.choice.name != "" {
 		m.choice.wanted = true
 		m.choice.latest = m.choice.latest && snapshot.Results == nil
+		k.pieces &^= 1 << pieceResults
 	} else if snapshot.Results != nil {
 		if !m.choice.latest {
 			k.pieces &^= 1 << pieceResults
@@ -456,6 +450,20 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 		if item.question != nil {
 			m.questions = upsertProviderQuestion(m.questions, *item.question)
 		}
+	}
+	// A snapshot sent before the latest resynchronization numbers its
+	// sequence in a store history since left, so it applies its projection
+	// but says nothing about the update position. One that leaves shown a
+	// list the host may have read before it, from another store at its
+	// sequence, sets the position one below its sequence, so the next poll
+	// reports that update and takes a snapshot the host reads after both
+	// (see kept).
+	if history == m.history {
+		m.sequence = snapshot.Sequence
+		if k.pieces&k.unsure != 0 {
+			m.sequence = max(snapshot.Sequence-1, 0)
+		}
+		m.known = max(m.known, snapshot.Sequence)
 	}
 	return m
 }
@@ -876,8 +884,10 @@ func (m model) handlePollResponse(msg pollResponse) (model, tea.Cmd) {
 	// whose latest is that cursor: one that replaced the store the client
 	// learned of, as if the poll had said so. A snapshot can leave the
 	// cursor below what the client knew, when a poll reported updates while
-	// it was in flight, but the store still has them, so the next poll
-	// reports them and this does not apply; the new history starts knowing
+	// it was in flight, or one below its own sequence, when it kept a list
+	// it is unsure of (see kept), but the store still has them, so the next
+	// poll reports them and this does not apply unless that store was
+	// replaced; the new history starts knowing
 	// nothing, so one replacement is taken once.
 	replaced := msg.updates.Resnapshot || len(msg.updates.Items) == 0 && m.sequence < m.known
 	if wasDisconnected || replaced {
