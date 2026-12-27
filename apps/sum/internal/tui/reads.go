@@ -48,7 +48,11 @@ import (
 //     every such answer, not merely until one is sent: each answered poll
 //     asks for it while no snapshot is wanted or in flight, so a host that
 //     keeps rejecting it is asked once per answered poll, and nothing is
-//     owed twice. A failed Results list that leaves rows other than the
+//     owed twice. It goes before the list of rule 5, so while the host
+//     rejects it the rows stay failed and a custody-only change waits for a
+//     snapshot to apply or a read the operator asks for; a rejection that
+//     waited behind an answer that set a notice leaves that notice (rule 9).
+//     A failed Results list that leaves rows other than the
 //     latest newest results owes a snapshot as a recovery snapshot is owed,
 //     until one is sent, unless a snapshot is already sent, not only wanted
 //     (resultsAnswer). Those two re-ask only for a snapshot never sent: if
@@ -73,7 +77,8 @@ import (
 //     (grantChanged).
 //  5. An answered poll with no update, reconnection or resynchronization
 //     reads the list when the rows failed or idleRefreshInterval has
-//     passed, unless a snapshot or list is wanted or in flight.
+//     passed, unless a snapshot or list is wanted or in flight or a snapshot
+//     is owed (rule 2), which that poll asks for instead.
 //  6. A failed snapshot or list marks the rows failed until one is applied;
 //     an inspection that fails or is not applied drops its custody state; a
 //     failed grant list of the target drops its grants (readDone). The
