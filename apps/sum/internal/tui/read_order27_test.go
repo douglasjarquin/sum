@@ -222,16 +222,16 @@ func TestASelectionInAListASnapshotLeavesStaysOnlyWhileShownUnderTheActiveProjec
 }
 
 // Review 27 finding P3 (the reviewer's TestShared27Fold): asks for a
-// snapshot made while it waits are sent as one request, which reads the
-// store as it is when sent, and its window starts at the latest ask. At
-// width 100, Waiting holds task 1 and Backlog task 2 at 1; the Connections
-// list is held; Thread asks for a snapshot twice, with the operator focusing
-// Backlog, which selects task 2, before the second ask (Between) or after it
-// (After); another writer then moves task 2 to Waiting at 2, and the list
-// is answered. One snapshot is sent, after the list, and shows sequence 2;
-// a group focused after the latest ask stays, one focused before it follows
-// task 2 to Waiting, as an ordinary snapshot does. Main sends a snapshot
-// at each ask.
+// snapshot made while it waits are sent as one request, which the host reads
+// when it serves it (here at once, at 2), and its window starts at the
+// latest ask. At width 100, Waiting holds task 1 and Backlog task 2 at 1;
+// the Connections list is held; Thread asks for a snapshot twice, with the
+// operator focusing Backlog, which selects task 2, before the second ask
+// (Between) or after it (After); another writer then moves task 2 to Waiting
+// at 2, and the list is answered. One snapshot is sent, after the list, and,
+// served at once, shows sequence 2; a group focused after the latest ask
+// stays, one focused before it follows task 2 to Waiting, as an ordinary
+// snapshot does. Main sends a snapshot at each ask.
 func TestAsksForASnapshotWhileItWaitsAreSentAsOne(t *testing.T) {
 	t.Parallel()
 	for _, after := range []bool{false, true} {
@@ -269,7 +269,7 @@ func TestAsksForASnapshotWhileItWaitsAreSentAsOne(t *testing.T) {
 				t.Fatalf("the list's answer sent %d snapshots, want the one both asks share", len(snapshots))
 			}
 			if d.answerAll(released); d.m.sequence != 2 {
-				t.Fatalf("the snapshot shows sequence %d, want the store when it was sent, 2", d.m.sequence)
+				t.Fatalf("the snapshot shows sequence %d, want the store when the host served it, 2", d.m.sequence)
 			}
 			want := map[bool]string{false: store.GroupWaiting, true: store.GroupBacklog}[after]
 			if d.m.taskGroup != want || d.m.selectedTaskID != 2 {
