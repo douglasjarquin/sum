@@ -24,29 +24,35 @@ import (
 //     chosen when it arrives and no later read of that source took effect
 //     first, and the two sources keep different bounds (resultsAnswer): a
 //     Results list applies unless a list sent after it already applied
-//     (listed), so a later list that was refused or failed, answered but not
-//     applied, does not stop it; a read of the chosen view applies unless a
-//     read of a view sent after it was already answered, success or failure,
-//     while that view was chosen (answered), whichever choice either was sent
-//     under, since a choice keeps both bounds. So a list that succeeds, read
-//     by the host before a newer snapshot and delivered after it while the
-//     newest results are chosen, replaces the snapshot's results unless a
-//     later list applied. Any other answer replaces no rows and no marker. A
-//     snapshot that applies installs its results, with their truncation, only
-//     while the newest results are chosen and no Results list was written
-//     after it was sent (kept), even one that starts a new store history;
-//     while a view is chosen they are kept aside as the newest results the
-//     client last received (newest). A snapshot does not end the choice,
-//     since the client cannot know in which order the host read it and the
-//     reads of the view around it. A read of the chosen view that was alone,
-//     sent while no other read of a view was unanswered and answered before
-//     another was sent (alone), and is answered not found, ends the choice:
-//     the newest results show, and the notice says the view is not saved
-//     (endView). Another not-found answer to a read of the chosen view, even
-//     one sent before a read already answered, wants the client's own read
-//     (rule 3), whose answer can show the rows, mark them, or end the choice.
-//     A read of a view writes nothing a snapshot carries, so a snapshot in
-//     flight owes no confirmation for it (owesSnapshot).
+//     (listed), so a later list that was refused or failed, answered but
+//     not applied, does not stop it; a read of the chosen view applies
+//     unless a read of a view sent after it was already answered, success
+//     or failure, while that view was chosen (answered), whichever choice
+//     either was sent under, since a choice keeps both bounds. So a list
+//     that succeeds, read by the host before a newer snapshot and
+//     delivered after it while the newest results are chosen, replaces the
+//     snapshot's results unless a later list applied. Any other answer
+//     replaces no rows and no marker. A snapshot that applies installs its
+//     results, with their truncation, only while the newest results are
+//     chosen and no Results list was written after it was sent (kept),
+//     even one that starts a new store history; while a view is chosen
+//     they are kept aside as the newest results the client keeps (newest),
+//     again unless such a list was written, whose results then stay the
+//     newest kept, which can be older than the snapshot received. A
+//     snapshot does not end the choice, since the client cannot know in
+//     which order the host read it and the reads of the view around it. A
+//     read of the chosen view that was alone, sent while no other read of
+//     a view was unanswered and answered before another was sent (alone),
+//     and is answered not found, ends the choice: the newest results the
+//     client kept show, which can be older than the last snapshot received
+//     until a snapshot or list applies, and the notice says the view is
+//     not saved (endView). Another not-found answer to a read of the
+//     chosen view, even one sent before a read already answered, wants the
+//     client's own read (rule 3), whose answer can show the rows, mark
+//     them, or end the choice. A read of a view writes nothing a snapshot
+//     carries, nor does an answer ignored here, such as a list delivered
+//     while a view is chosen, so a snapshot in flight owes no confirmation
+//     for either (owesSnapshot).
 //  3. While a view is chosen, each snapshot that applies leaves the results
 //     and wants the client's own read of the view (readView), as a not-found
 //     answer that was not alone does (rule 2): one read for any number of
@@ -64,7 +70,7 @@ import (
 //     (stale) on both surfaces: a read of the chosen view refused, unable to
 //     reach the host, or not found without ending the choice, or a Results
 //     list that failed while the rows are not the newest results the client
-//     last received (latest). Such a list owes one snapshot as a recovery
+//     keeps (latest). Such a list owes one snapshot as a recovery
 //     snapshot is owed, until one is sent, unless a snapshot is in flight
 //     (reads.go rule 2). The marker clears when rows of the chosen source
 //     show (showResults) or the operator chooses another source; choosing
@@ -87,8 +93,10 @@ type resultsChoice struct {
 	// wanted (rule 3), and stale while a failed read of the chosen source
 	// marks the rows (rule 4).
 	wanted, stale bool
-	// newest are the newest results the client last received, with their
-	// truncation, and latest is set while they are the rows shown (rule 4).
+	// newest are the newest results the client keeps, with their
+	// truncation: the last a Results list or snapshot installed or put aside,
+	// which a snapshot that left a list written after its send does not
+	// replace (rule 2). latest is set while they are the rows shown (rule 4).
 	// They are about the rows, so, like every count above, a choice keeps
 	// them.
 	newest          []store.Result
@@ -224,7 +232,7 @@ func (m model) resultsAnswer(msg response) model {
 }
 
 // endView ends the choice of a saved view a read alone found gone (rule
-// 2): the notice says so, and the newest results show.
+// 2): the notice says so, and the newest results the client kept show.
 func (m model) endView() model {
 	m.notice = viewGone(m.choice.name)
 	m = m.chooseResults("")

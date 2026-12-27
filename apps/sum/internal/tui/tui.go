@@ -40,9 +40,10 @@ type response struct {
 	// readToken identifies the connection-state read this answers (see
 	// sendRead); it is zero for every other request.
 	readToken uint64
-	// history and known are the model's when the request was sent: its
-	// answer was read from that store history with at least that sequence in
-	// it.
+	// history and known are the model's when the request was sent. The host
+	// reads the answer when it serves the request, which can be later: from
+	// that store history at that sequence or later, or from a store that
+	// replaced it (handleResponse).
 	history uint64
 	known   int64
 	// losses is the model's count of lost hosts when the request was sent.
@@ -406,8 +407,8 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 	}
 	// A chosen view leaves the results, whatever saved views the snapshot
 	// installs, and is read once more (readView): its results are kept as
-	// the newest, no longer the rows shown. Otherwise they show (see
-	// results.go).
+	// the newest, no longer the rows shown, unless a Results list written
+	// after its send is kept instead. Otherwise they show (see results.go).
 	switch {
 	case m.choice.name != "":
 		m.choice.wanted = true
@@ -496,9 +497,10 @@ func (m model) dropCustody(id string) model {
 // state (see applyBackground), any other as every answer is, and an
 // invalidated one as every answer is apart from connection state (see
 // applyDiscarded); an answer then keeps what was written while it waited
-// for the slot, and a snapshot each list, board or item answered while it
-// was in flight, which it then owes a confirmation for (see kept and
-// owesSnapshot). Reads never set the busy state, so their answers never
+// for the slot, and a snapshot each list, board or item an answer wrote
+// while it was in flight, which it then owes a confirmation for (see kept
+// and owesSnapshot); an answer delivered then that wrote none, such as a
+// Results list ignored while a view is chosen, is owed nothing. Reads never set the busy state, so their answers never
 // clear it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
 	if msg.own {
@@ -581,9 +583,10 @@ func (m model) lostHost() model {
 // answered records what msg, an answer, says about the host, whatever it
 // answers: one that could not reach the host loses it, and any other, a
 // rejection included, shows it connected. The notice shows the answer's
-// error, or is cleared. The typed reads losses dropped stay
-// named until the host answers, with success or a rejection, a request the
-// operator sent after the latest loss that dropped one (rule 8); a request
+// error, or is cleared. The typed reads losses dropped unsent stay named
+// until the host answers, with success or a rejection, a request the
+// operator sent after the latest loss that dropped one unsent (rule 8); a
+// loss that only discarded one in flight does not count, and a request
 // that could not reach the host was answered by nothing.
 func (m model) answered(msg response) model {
 	err := msg.err

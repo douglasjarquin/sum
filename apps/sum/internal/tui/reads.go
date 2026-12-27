@@ -79,20 +79,22 @@ import (
 //     shown. Other answers, applied or discarded, show the host connected,
 //     or lost if they could not reach it (answered), apart from the client's
 //     own reads of a saved view (rule 10).
-//  8. A typed read is pending (typedPending) until it is answered, fails,
-//     is superseded, or is dropped. A grant read asked for another
-//     connection supersedes a typed grant read: one not yet sent is
-//     replaced (want), and the newer read is pending, and named if a loss
-//     drops it, only if the operator typed it too; one already sent stops
-//     being pending (applyGrants). A
-//     typed read is dropped when it is discarded in flight or when a lost
-//     host drops it unsent (dropAsked); those dropped unsent are named, by
-//     command, in a footer row of their own (droppedRow). A loss that drops
-//     a typed read restarts the row's wait: it stays until the host
-//     answers, with success or a rejection, a request the operator sent
-//     after that loss (answered, surfaceRead); snapshots, connection reads
-//     the operator did not type, and the reads opening Connections do not
-//     end it.
+//  8. A typed read is pending (typedPending) until its answer arrives,
+//     with success or failure, its answer is discarded in flight, it is
+//     superseded, or a lost host drops it before it is sent. A grant read
+//     asked for another connection supersedes a typed grant read: one not
+//     yet sent is replaced (want), and the newer read is pending, and named
+//     if a loss drops it unsent, only if the operator typed it too; one
+//     already sent stops being pending (applyGrants). Only the typed reads
+//     a lost host drops unsent (dropAsked) are named, by command, in a
+//     footer row of their own (droppedRow); one whose answer is discarded
+//     in flight (invalidateReads) is not. A loss that drops a typed read
+//     unsent restarts the row's wait: it stays until the host answers, with
+//     success or a rejection, a request the operator sent after that loss
+//     (answered, surfaceRead). A loss that only discards a typed read in
+//     flight does not restart it, so an answer to a request sent before that
+//     loss can end the row. Snapshots, connection reads the operator did not
+//     type, and the reads opening Connections do not end it.
 //  9. A background read wanted for idleRefreshInterval is overdue: it is
 //     sent before the reads the operator or the projection asked for that
 //     are not yet sent, and is not abandoned once sent; an idle list is
@@ -101,10 +103,13 @@ import (
 //     flight that is not overdue is abandoned for it and wanted again since
 //     it was first wanted (sendRead). Asked-for kinds take turns, which
 //     overdue reads do not move. Each kind has one wanted bit, so asks for
-//     a snapshot, or for the same connection read, made while it waits are
-//     one request, read by the host when it is sent; the latest ask sets
-//     its window, apart from the re-ask of an owed snapshot (want,
-//     owedSnapshot).
+//     a snapshot, or for the same connection read, made while it waits
+//     share one request, sent when its turn comes unless a lost host drops
+//     it first (dropAsked). The request carries no store position, so the
+//     host reads the store when it serves it, which can be later than the
+//     send. The send is the boundary only for the client's own writes: the
+//     latest ask sets the window that send closes, apart from the re-ask of
+//     an owed snapshot (want, owedSnapshot).
 //     A read that waited is applied as if it had been sent when last asked
 //     for (kept, keepWritten), from the log of the pieces answers and the
 //     operator wrote (written). For the notice, the focused task group and
@@ -117,11 +122,14 @@ import (
 //     reach the host, or when it is a rejection and the notice at delivery
 //     is empty. A snapshot replaces each list, board or item written before
 //     it was sent, and leaves those an answer wrote after it was sent, even
-//     when it starts a new store history, owing the confirmation of rule 2. What is not replaced is not installed, so
-//     selections are reconciled once, against what is shown: a selection
-//     in a list the snapshot leaves stays while its row is shown, and
-//     memory and skills show only the rows of the active project, which a
-//     snapshot that replaces the projects can change.
+//     when it starts a new store history, owing the confirmation of rule 2.
+//     What is not replaced is not installed, so selections are reconciled
+//     once, against what is shown: a selection in a list the snapshot
+//     leaves stays while its row is shown, for a task anywhere on the board.
+//     Memory and skills hide the project-scoped rows of projects other than
+//     the active one, keep shared rows, and show every row the client has
+//     while no project is active, so a snapshot that replaces the projects
+//     can hide or show rows of a list it leaves.
 //     A snapshot of the history it was sent in, below the sequence the
 //     client knew when it sent it, starts a new history as a
 //     resynchronization does, before it is applied (handleResponse). A
@@ -217,13 +225,14 @@ type connectionReads struct {
 	// written.count at that ask, which only owedSnapshot uses. confirm is
 	// set while the last snapshot applied left shown a list, board or item
 	// an answer wrote while it was in flight, until a snapshot applies that
-	// owes none (rule 2).
+	// owes none (rule 2); an answer that wrote none owes nothing.
 	owed    bool
 	owedAt  uint64
 	confirm bool
 	// losses counts lost hosts; dropped names, by command, the typed reads
 	// losses dropped unsent, and droppedAt is losses at the latest loss that
-	// dropped one (rule 8).
+	// dropped one unsent, which discarding one in flight does not move (rule
+	// 8).
 	losses    uint64
 	dropped   []string
 	droppedAt uint64
@@ -425,7 +434,9 @@ func (m model) finishRead(msg response) (model, bool) {
 // invalidateReads runs when the client loses the host, reconnects, or is
 // told to resynchronize (rule 2). The answer to the read in flight is
 // discarded, and recorded as failed (rule 6), and nothing is sent in its
-// place; every custody state is dropped.
+// place; every custody state is dropped. A typed read discarded here ends
+// without being named, and leaves the loss the dropped-reads row dates
+// from (rule 8).
 func (m model) invalidateReads() model {
 	if m.reads.inFlight && !m.reads.discard {
 		m = m.readDone(m.reads.inFlightKind, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, true, false)
@@ -698,9 +709,10 @@ func (m model) shownGrants(connection store.Connection) []store.ConnectionGrant 
 
 // piece is a part of what the client shows, outside connection state, that
 // an answer to a read replaces and that something else writes too: the
-// operator moves the focused task group and turns the decision page, any
-// answer sets the notice, as does the client's own read of a saved view that
-// ends the choice (viewAnswer), and each other answer that replaces a list
+// operator moves the focused task group and turns the decision page, each
+// answer but a background read's and the client's own read of a saved view
+// sets the notice, as does that own read when it ends the choice
+// (viewAnswer), and each other answer that replaces a list
 // or board a snapshot carries, or upserts one routine or provider question
 // into one, writes its piece (applyResponse).
 type piece int
