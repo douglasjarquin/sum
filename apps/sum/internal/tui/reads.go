@@ -116,9 +116,8 @@ import (
 //     replaces it. The notice is not put back when the answer could not
 //     reach the host, or when it is a rejection and the notice at delivery
 //     is empty. A snapshot replaces each list, board or item written before
-//     it was sent, and leaves, with their selections, those an answer wrote
-//     after it was sent, even when it starts a new store history, owing the
-//     confirmation of rule 2. What is not replaced is not installed, so
+//     it was sent, and leaves those an answer wrote after it was sent, even
+//     when it starts a new store history, owing the confirmation of rule 2. What is not replaced is not installed, so
 //     selections are reconciled once, against what is shown: a selection
 //     in a list the snapshot leaves stays while its row is shown, and
 //     memory and skills show only the rows of the active project, which a
