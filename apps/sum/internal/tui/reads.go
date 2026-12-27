@@ -115,7 +115,11 @@ import (
 //     history it was sent in, below the sequence the client knew when it
 //     sent it, was read from a store that replaced that one: it starts a
 //     new history exactly as a resynchronization does, before it is kept
-//     or applied (handleResponse). A snapshot's pieces supersede the items
+//     or applied (handleResponse). A store replaced with no poll saying so
+//     is still taken for the one it replaced when its snapshot is not below
+//     what the client knew when it sent the snapshot: a list sent knowing
+//     at least the snapshot's sequence is kept, read from either store, as
+//     main shows it too. A snapshot's pieces supersede the items
 //     written before them that are not known to be as new (landed). What
 //     is not replaced is never installed, so selections are reconciled
 //     once, against what is shown. Every list or board not replaced is
@@ -123,20 +127,11 @@ import (
 //     position as any answer does; the notice from before is put back
 //     unless the answer lost the host, or was a rejection with no notice
 //     before it (keepWritten).
-//  10. While the results are a saved view's rows, because opening that view
-//     was the operator's latest choice of results, a snapshot never
-//     replaces them: every snapshot that applies leaves them, and the
-//     client reads the view once more (readView). At most one such read is
-//     in flight; a snapshot that applies meanwhile asks for exactly one more
-//     after it. Its answer installs the view's rows, untruncated, and its
-//     name, filter and revision, unless something else wrote the results
-//     since it was sent (rereadStands); a rejection sets the notice, keeps
-//     the rows, and is not sent again until another snapshot applies; a
-//     failure to reach the host is a loss like any other, and the read is
-//     sent again once an answer shows the host reachable. Opening the
-//     Results list or another view ends it. A snapshot that lists the saved
-//     views without this one ends it too: its results show, and the notice
-//     says the view is no longer saved.
+//  10. While the operator has chosen a saved view as the results, a
+//     snapshot leaves them, and the client reads the view once more on its
+//     own (results.go): that read is not a connection read, takes no part
+//     in the slot, and, like a background read, never changes connectivity
+//     or any other read.
 type readKind int
 
 const (
@@ -922,51 +917,6 @@ func (m model) kept(msg response, asked, sent uint64) keep {
 	return k
 }
 
-// viewSource is the saved view whose rows the results show, when the
-// operator's latest choice of results was a view: an open-view answer
-// wrote them, and no Results list or other view did since. wanted is set
-// when a snapshot applied since the client last sent a read of it, or that
-// read could not reach the host, and reading while that read is in
-// flight.
-type viewSource struct {
-	name            string
-	wanted, reading bool
-}
-
-// readView reads the saved view the results show once more after a
-// snapshot applied (rule 10), which leaves its rows in place (applySnapshot): the
-// rows can lack a change the snapshot includes, and filtering the
-// snapshot's newest results cannot find them. At most one such read is in
-// flight; a snapshot applied meanwhile sends one more when it answers.
-// The client sends it on its own: it never holds or clears the busy state,
-// never removes the dropped-reads row, and its success leaves the notice.
-// Its answer applies in full only if the results did not change since it
-// was sent (rereadStands); a rejection shows its error and leaves the rows.
-// A failure to reach the host loses the host, as any answer's does, and
-// leaves the read wanted: the rows are behind a snapshot that applied, so
-// the read is sent once an answer shows the host reachable again, and
-// never while it is not.
-func (m model) readView() (model, tea.Cmd) {
-	view := &m.resultsView
-	if view.name == "" || !view.wanted || view.reading || !m.connected {
-		return m, nil
-	}
-	view.wanted, view.reading = false, true
-	send, shown := m.request(protocol.Request{Command: "open-view", Space: m.space, Name: view.name}, false), m.written.wholeAt[pieceResults]
-	return m, func() tea.Msg {
-		msg := send().(response)
-		msg.interactive, msg.operator, msg.reread, msg.rereadOf = false, false, true, shown
-		return msg
-	}
-}
-
-// rereadStands reports whether msg, an open-view answer, may replace the
-// results: any but the client's own reread, and that one only while the
-// results are those it was sent to read again.
-func (m model) rereadStands(msg response) bool {
-	return !msg.reread || m.written.wholeAt[pieceResults] == msg.rereadOf
-}
-
 // knownSince reports whether what writes leave shown of p, its last whole
 // write and every item written into it after, is known to include position
 // of store history history.
@@ -996,8 +946,7 @@ func lastWhole(writes []pieceWrite, p piece) int {
 // reconcileSelections derived every selection from it once; this puts back
 // the operator's focused task group, which reconcileSelections writes, and
 // the notice. Every list or board kept is known to include the answer's
-// sequence, but for a saved view's rows the client reads again, so the
-// update position the answer sets stands.
+// sequence, so the update position the answer sets stands.
 //
 // The notice is put back too, unless the answer could not reach the host,
 // whose loss is the latest news, or it is a rejection and the notice before

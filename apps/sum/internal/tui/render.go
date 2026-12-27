@@ -480,8 +480,8 @@ func (m model) renderLegacyProjections(width int) []string {
 		lines = append(lines, fmt.Sprintf("Skill %s · content version %s", safeText(m.skill.Source.Name), safeText(m.skill.Version)))
 		lines = appendWrapped(lines, safeText(m.skill.Content), width)
 	}
-	if m.view != nil {
-		lines = append(lines, fmt.Sprintf("View %s (revision %d)", safeText(m.view.Name), m.view.Revision))
+	lines = append(lines, m.resultsHeading()...)
+	if m.resultsFrom != nil {
 		for _, result := range m.results {
 			lines = append(lines, fmt.Sprintf("Result %d · %s · origin %s", result.ID, safeText(result.Kind), safeText(result.Origin)))
 			lines = appendWrapped(lines, safeText(result.Content), width)
@@ -943,7 +943,7 @@ func resultArtifactLocation(artifactHost string) string {
 }
 
 func (m model) renderResults(width int) []string {
-	lines := []string{"Results · Enter inspect · e export"}
+	lines := append([]string{"Results · Enter inspect · e export"}, m.resultsHeading()...)
 	if m.resultsTruncated {
 		lines = append(lines, "Result projection is explicitly truncated; narrow history with a saved view")
 	}

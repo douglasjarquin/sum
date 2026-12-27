@@ -108,16 +108,16 @@ func (h *readHost) serveCounting(t *testing.T, m model) (model, int) {
 		default:
 			return m, snapshots
 		}
-		reading, viewAnswer := m.resultsView.reading, len(views) > 0 || !m.reads.inFlight
+		reading, viewAnswer := m.choice.reading, len(views) > 0 || !m.reads.inFlight
 		next, cmd := m.Update(msg)
 		m = next.(model)
-		if m.resultsView.reading && (!reading || viewAnswer) {
+		if m.choice.reading && (!reading || viewAnswer) {
 			for _, req := range rereads(sentBy(cmd)) {
-				views = append(views, viewRead{req, m.resultsView.name})
+				views = append(views, viewRead{req, m.choice.name})
 			}
 		}
 	}
-	t.Fatalf("the client kept sending reads (reads %+v, view %+v)", m.reads, m.resultsView)
+	t.Fatalf("the client kept sending reads (reads %+v, view %+v)", m.reads, m.choice)
 	return m, snapshots
 }
 
@@ -259,7 +259,8 @@ func TestABackgroundReadChangesOnlyConnectionState(t *testing.T) {
 	m, _ = m.wantRead(readInspection, "cn_a")
 	m, _ = m.wantRead(readGrants, "cn_a")
 	m = h.serve(t, m)
-	m = update(t, m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 5, Kind: "summary", Content: "kept"}}}})
+	m, open := chosen(m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 5, Kind: "summary", Content: "kept"}}}})
+	m = update(t, m, open)
 	m.selectedResultID, m.scroll = 5, 3
 	m.notice = "Keep this notice"
 	m.detachedMutation = "pause-connection was not acknowledged by the host"
@@ -310,7 +311,8 @@ func TestAnIdlePollKeepsASavedViewsFilteredResults(t *testing.T) {
 	m = h.serve(t, m)
 	m.surface = "Results"
 	filtered := []store.Result{{ID: 1, Kind: "summary", Content: "old summary"}}
-	m = update(t, m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: filtered}})
+	m, open := chosen(m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: filtered}})
+	m = update(t, m, open)
 	m.selectedResultID = 1
 	h.results = []store.Result{{ID: 2, Kind: "note", Content: "a note"}, {ID: 3, Kind: "note", Content: "another note"}}
 	h.sequence = 2

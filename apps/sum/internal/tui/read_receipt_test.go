@@ -57,7 +57,7 @@ func (d *driven) answerAll(sent []response) int {
 			snapshots++
 		}
 		// The client's own read of a view reads the view its results show.
-		subject := map[bool]string{true: d.m.resultsView.name}[sent[0].reread]
+		subject := map[bool]string{true: d.m.choice.name}[sent[0].own]
 		sent = append(sent[1:], d.deliver(d.h.answer(sent[0], subject))...)
 	}
 	d.t.Fatal("the client kept sending requests")
@@ -240,13 +240,13 @@ func (s keptSchedule) run(t *testing.T) {
 	// What the client shows at the end: the host's list, or, while the
 	// operator's latest choice of results is the summaries view, the host's
 	// evaluation of that view, which each snapshot reads again (main
-	// replaces the view with the snapshot's results instead); except after
-	// a rejected snapshot with nothing newer to report, where main keeps
-	// the old answer it applied last too.
+	// replaces the view with the snapshot's results, or the old list's,
+	// instead); except after a rejected snapshot with nothing newer to
+	// report, where main keeps the old answer it applied last too.
 	final, snapshots := s.hosted(h, s.view && (s.ending == "Fresh" || s.ending == "Newer")), 1
 	switch {
 	case s.ending == "Stale" || s.ending == "Fresh":
-		want := s.hosted(h, s.view && s.ending == "Fresh")
+		want := s.hosted(h, s.view)
 		if d.m.sequence != h.sequence || s.shown(d.m) != want {
 			t.Fatalf("after the snapshot that waited: sequence %d showing %s; want %s at %d", d.m.sequence, s.shown(d.m), want, h.sequence)
 		}
@@ -279,8 +279,9 @@ func (s keptSchedule) run(t *testing.T) {
 // snapshot shows what is newer at once; a rejected snapshot leaves the old
 // answer, as main does, until a poll reports something newer; a lost one
 // leaves it until the recovery snapshot; and a saved view opened while the
-// snapshot waits stays when it is known to be as new as the snapshot, and
-// is replaced as the Results list is otherwise.
+// snapshot waits stays: the old Results list answers an earlier choice of
+// results and changes nothing, and the snapshot leaves the view, which is
+// read again.
 func TestAWaitedSnapshotKeepsOnlyWhatIsKnownToBeAsNew(t *testing.T) {
 	var schedules []keptSchedule
 	for _, kind := range []string{"Results", "Tasks", "Routines"} {

@@ -70,7 +70,8 @@ func TestARejectedRecoverySnapshotIsNotSentAgainOverASavedView(t *testing.T) {
 	h.results = []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}
 	m := rejectedRecovery(t, h, readsClientOn(t, h, "cn_a"))
 	m.surface = "Results"
-	m = update(t, m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}}})
+	m, open := chosen(m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 1, Kind: "summary", Content: "a summary"}}}})
+	m = update(t, m, open)
 	m.selectedResultID = 1
 	delete(h.fail, "snapshot")
 	// The poll sampled the host before it committed the note and a

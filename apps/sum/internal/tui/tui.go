@@ -55,11 +55,11 @@ type response struct {
 	// keep is what applying this answer to a read that waited for the slot
 	// leaves as it is (see kept).
 	keep keep
-	// reread marks the client's own read of the saved view the results
-	// show (readView), sent when the latest whole write of the results was
-	// write rereadOf.
-	reread   bool
-	rereadOf uint64
+	// choice and viewRead are the model's choice of results and its count
+	// of saved-view reads when the request was sent, and own marks the
+	// client's own read of the chosen view (see results.go).
+	choice, viewRead uint64
+	own              bool
 }
 
 // initialSnapshot asks Update for the first snapshot. Init cannot record a
@@ -212,9 +212,11 @@ type model struct {
 	// reported or a snapshot read from it applied.
 	history uint64
 	known   int64
-	// resultsView is the saved view the results show, if the operator's
-	// latest choice of results was one (see readView).
-	resultsView viewSource
+	// resultsFrom is the saved view the results were read from, or nil for
+	// the newest results, and choice the operator's choice of results (see
+	// results.go).
+	resultsFrom *store.View
+	choice      resultsChoice
 	// paletteEnterHeld is set by the Enter that selects a palette action and cleared by the next other key.
 	// While it is set, Enter never submits the composer, so a held or repeated selection Enter cannot send a draft.
 	paletteEnterHeld bool
@@ -317,7 +319,7 @@ func (m model) request(req protocol.Request, send bool) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout(req.Command))
 		defer cancel()
 		r, err := protocol.Call(ctx, m.socket, req)
-		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", history: m.history, known: m.known, losses: m.reads.losses, operator: !read}
+		return response{value: r, err: err, send: send, command: req.Command, connectionID: req.ConnectionID, attemptID: req.OAuthAttemptID, mutation: mutationCommand(req.Command), decision: req.Command == "accept-memory" || req.Command == "reject-memory", interactive: send || mutationCommand(req.Command) || clearsBusy(req.Command) || req.Command == "accept-memory" || req.Command == "reject-memory" || req.Command == "open-view" || req.Command == "list-skills" || req.Command == "read-skill" || req.Command == "list-projects", history: m.history, known: m.known, losses: m.reads.losses, operator: !read, choice: m.choice.count, viewRead: m.choice.sent}
 	}
 }
 func nextPoll() tea.Cmd { return tea.Tick(time.Second, func(time.Time) tea.Msg { return pollTick{} }) }
@@ -418,19 +420,22 @@ func (m model) applySnapshot(snapshot store.Snapshot, engineConfigured bool, his
 		board := *snapshot.Board
 		m.board = &board
 	}
-	// Results that are a saved view's rows stay, and the client reads
-	// that view once more (readView), unless the store no longer has it:
-	// then the snapshot's results show (handleResponse reports it).
-	if name := m.resultsView.name; name != "" && snapshot.Views != nil && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == name }) {
-		m.resultsView, k.pieces = viewSource{reading: m.resultsView.reading}, k.pieces&^(1<<pieceResults)
-		if m.view != nil && m.view.Name == name {
-			m.view = nil
-		}
+	// A chosen view the store no longer has ends the choice
+	// (handleResponse reports it). A view still chosen leaves the results
+	// and is read once more (readView); otherwise the snapshot's results
+	// show, over a view's rows even when it would keep the results.
+	if name := m.choice.name; name != "" && snapshot.Views != nil && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == name }) {
+		m = m.chooseResults("")
 	}
-	m.resultsView.wanted = m.resultsView.name != ""
-	if snapshot.Results != nil && !m.resultsView.wanted && install(pieceResults) {
-		m.results = append([]store.Result{}, snapshot.Results...)
-		m.resultsTruncated = snapshot.ResultsTruncated
+	if m.choice.name != "" {
+		m.choice.wanted = true
+	} else if snapshot.Results != nil {
+		if m.resultsFrom != nil {
+			k.pieces &^= 1 << pieceResults
+		}
+		if install(pieceResults) {
+			m = m.showResults(snapshot.Results, snapshot.ResultsTruncated, nil)
+		}
 	}
 	if snapshot.Projects != nil && install(pieceProjects) {
 		m.projects = append([]store.Project{}, snapshot.Projects...)
@@ -514,22 +519,16 @@ func (m model) dropCustody(id string) model {
 // what was written while it waited (see keepWritten). Reads never set the
 // busy state, so their answers never clear it.
 func (m model) handleResponse(msg response) (model, tea.Cmd) {
+	if msg.own {
+		return m.viewAnswer(msg)
+	}
 	kind, read := connectionRead(msg.command)
 	if !read {
 		if msg.interactive && (!m.busy || m.busyCommand == "" || m.busyCommand == msg.command) {
 			m.busy = false
 			m.busyCommand = ""
 		}
-		if msg.reread {
-			// One that could not reach the host is wanted again, and sent
-			// once an answer shows the host reachable (readView).
-			m.resultsView.reading = false
-			m.resultsView.wanted = m.resultsView.wanted || m.resultsView.name != "" && msg.err != nil && rejectionOf(msg.err) == nil
-		}
-		var cmd, view tea.Cmd
-		m, cmd = m.applyResponse(msg)
-		m, view = m.readView()
-		return m, tea.Batch(cmd, view)
+		return m.applyResponse(msg)
 	}
 	sent, connectionID, token, sentAt, discard := m.reads.inFlightOrigin, m.reads.inFlightConnection, m.reads.token, m.reads.sentAt, m.reads.discard
 	asked, sentCount := m.reads.inFlightAsked, m.reads.inFlightSent
@@ -565,7 +564,7 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m, cmd = m.applyResponse(msg)
 		m = m.keepWritten(before, msg.keep, lost, rejected)
 	}
-	if name := before.resultsView.name; name != "" && m.resultsView.name == "" {
+	if name := before.choice.name; name != "" && m.choice.name == "" {
 		m.notice = "View " + safeText(name) + " is no longer saved; showing the newest results"
 	}
 	if !discard {
@@ -596,21 +595,18 @@ func (m model) lostHost() model {
 // answered records what msg, an answer, says about the host, whatever it
 // answers: one that could not reach the host loses it, and any other, a
 // rejection included, shows it connected. The notice shows the answer's
-// error, or is cleared, unless the answer is a saved view's read again
-// that succeeded, which leaves it. The typed reads losses dropped stay
+// error, or is cleared. The typed reads losses dropped stay
 // named until the host answers, with success or a rejection, a request the
 // operator sent after the latest loss that dropped one (rule 8); a request
 // that could not reach the host was answered by nothing.
 func (m model) answered(msg response) model {
 	err := msg.err
 	reached := err == nil || rejectionOf(err) != nil
-	if err != nil || !msg.reread {
-		m.notice = ""
-		if err != nil {
-			m.notice = err.Error()
-		}
-		m.written.wrote(pieceNotice)
+	m.notice = ""
+	if err != nil {
+		m.notice = err.Error()
 	}
+	m.written.wrote(pieceNotice)
 	if msg.operator && reached && msg.losses >= m.reads.droppedAt {
 		m.reads.dropped = nil
 	}
@@ -624,6 +620,9 @@ func (m model) answered(msg response) model {
 
 func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	m = m.answered(msg)
+	if resultsRequest(msg.command) {
+		m = m.resultsAnswer(msg)
+	}
 	if msg.err != nil {
 		rejection := rejectionOf(msg.err)
 		if rejection == nil {
@@ -694,12 +693,6 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 	if msg.command == "inspect-memory" || msg.command == "edit-memory" {
 		m.memoryItem = msg.value.Memory
 	}
-	if msg.command == "list-results" {
-		m.results = append([]store.Result{}, msg.value.Results...)
-		m.resultsTruncated = false
-		m.written.record(msg.read(pieceResults))
-		m.resultsView = viewSource{reading: m.resultsView.reading}
-	}
 	if msg.value.ResultInspection != nil || msg.value.ResultExport != nil {
 		m.resultInspection = msg.value.ResultInspection
 		m.resultExport = msg.value.ResultExport
@@ -754,21 +747,7 @@ func (m model) applyResponse(msg response) (model, tea.Cmd) {
 		}
 	}
 	if view := msg.value.View; view != nil {
-		// The client's own read of a view applies in full, name and
-		// revision with the rows, while the results are still those it
-		// read again, leaving another view the operator inspected since.
-		stands := m.rereadStands(msg)
-		if !msg.reread || stands && m.view != nil && m.view.Name == view.Name {
-			m.view = view
-		}
-		if msg.command == "open-view" && stands {
-			m.results = msg.value.Results
-			m.resultsTruncated = false
-			m.written.record(msg.read(pieceResults))
-			if !msg.reread {
-				m.resultsView = viewSource{name: view.Name, reading: m.resultsView.reading}
-			}
-		}
+		m.view = view
 	}
 	if msg.value.Board != nil {
 		m.board = msg.value.Board
@@ -1171,6 +1150,9 @@ func (m model) submitRequest(req protocol.Request, clearComposer bool) (model, t
 	}
 	if clearComposer {
 		m.input.SetValue("")
+	}
+	if resultsRequest(req.Command) {
+		m = m.chooseResults(req.Name)
 	}
 	if kind, read := connectionRead(req.Command); read {
 		// A connection-state read has nothing to acknowledge and never holds

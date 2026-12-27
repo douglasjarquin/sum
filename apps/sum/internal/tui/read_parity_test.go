@@ -235,7 +235,8 @@ func TestAfterARejectedRecoverySnapshotQuietPollsChangeOnlyConnectionState(t *te
 
 	m, _ = m.gotoSurface("Results")
 	sent(t, m, "saved view")
-	m = step(t, m, "saved view", response{command: "open-view", interactive: true, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}})
+	m, open := chosen(m, response{command: "open-view", interactive: true, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}})
+	m = step(t, m, "saved view", open)
 	m.selectedResultID = summary.ID
 	m = quiet(t, m, "saved view")
 	if m.view == nil || len(m.results) != 1 || m.results[0].ID != summary.ID || m.selectedResultID != summary.ID {

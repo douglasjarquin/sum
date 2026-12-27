@@ -28,10 +28,16 @@ func (m model) gotoSurface(surface string) (model, tea.Cmd) {
 	m.scroll = 0
 	m.bodyFocus = true
 	m.input.Blur()
+	if surface == "Results" {
+		// Opening Results chooses the newest results (see results.go).
+		m = m.chooseResults("")
+	}
 	return m.surfaceRead()
 }
 
-// surfaceRead reads what the open surface shows.
+// surfaceRead reads what the open surface shows: on Results, the newest
+// results while they are chosen; a saved view chosen is read again after
+// the snapshot a refresh takes (readView).
 func (m model) surfaceRead() (model, tea.Cmd) {
 	req := func(command string) tea.Cmd {
 		return m.request(protocol.Request{Command: command, Space: m.space}, false)
@@ -53,6 +59,9 @@ func (m model) surfaceRead() (model, tea.Cmd) {
 			return msg
 		})
 	case "Results":
+		if m.choice.name != "" {
+			return m, nil
+		}
 		return m, req("list-results")
 	case "Memory":
 		return m, m.request(protocol.Request{Command: "list-memory-sources", Space: m.space, ProjectRoot: m.activeProject}, false)

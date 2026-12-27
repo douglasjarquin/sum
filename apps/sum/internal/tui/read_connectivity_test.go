@@ -23,8 +23,8 @@ import (
 // read is wanted.
 func settled(t *testing.T, m model) {
 	t.Helper()
-	if m.busy || m.reads.inFlight || slices.Contains(m.reads.wanted[:], true) || m.resultsView.reading || m.resultsView.wanted {
-		t.Fatalf("requests are outstanding: busy %t (reads %+v, view %+v)", m.busy, m.reads, m.resultsView)
+	if m.busy || m.reads.inFlight || slices.Contains(m.reads.wanted[:], true) || m.choice.reading || m.choice.wanted {
+		t.Fatalf("requests are outstanding: busy %t (reads %+v, view %+v)", m.busy, m.reads, m.choice)
 	}
 }
 
@@ -44,7 +44,7 @@ func TestAListAnsweredAfterALossKeepsASavedView(t *testing.T) {
 	held := h.answer(t, m)
 	m = update(t, m, response{command: "list-provider-questions"})
 	m, _ = typeCommand(t, m, "/view-open summaries")
-	m = update(t, m, response{command: "open-view", interactive: true, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}})
+	m = update(t, m, answering(m, response{command: "open-view", interactive: true, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}}))
 	m = update(t, m, refused)
 	m = update(t, m, held)
 	settled(t, m)
@@ -322,8 +322,8 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 						if opened {
 							reread++
 						}
-						if !slices.Equal(resultIDs(m.results), resultIDs(before.results)) || m.resultsView.name != "summaries" || !m.resultsView.wanted && !m.resultsView.reading {
-							t.Fatalf("seed %d, %s: a snapshot at %d that waited replaced the view the results show, or left it unread: %v, was %v (view %+v)", seed, step, snapshot.Sequence, resultIDs(m.results), resultIDs(before.results), m.resultsView)
+						if !slices.Equal(resultIDs(m.results), resultIDs(before.results)) || m.choice.name != "summaries" || !m.choice.wanted && !m.choice.reading {
+							t.Fatalf("seed %d, %s: a snapshot at %d that waited replaced the view the results show, or left it unread: %v, was %v (view %+v)", seed, step, snapshot.Sequence, resultIDs(m.results), resultIDs(before.results), m.choice)
 						}
 					case opened && !slices.Equal(resultIDs(m.results), resultIDs(before.results)):
 						t.Fatalf("seed %d, %s: a read that waited replaced a view opened meanwhile: %v, was %v", seed, step, resultIDs(m.results), resultIDs(before.results))
@@ -515,7 +515,8 @@ func TestOrderedReadsTakeTheSnapshotsMainTakes(t *testing.T) {
 				m = update(t, m, msg)
 			case 12:
 				step = "a view opened"
-				msg := response{command: "open-view", interactive: true, history: m.history, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}}
+				var msg response
+				m, msg = chosen(m, response{command: "open-view", interactive: true, history: m.history, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{summary}}})
 				rule.answered(msg)
 				viewAt, noticeAt, viewShown = i, i, true
 				readAt["results"] = h.sequence

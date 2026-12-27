@@ -223,9 +223,9 @@ func TestAWaitedSnapshotKeepsEverySelectionStillShown(t *testing.T) {
 			t.Fatalf("setup: the snapshot is not waiting (reads %+v)", m.reads)
 		}
 		m, _ = typeCommand(t, m, "/view-open summaries")
-		m = update(t, m, response{command: "open-view", interactive: true, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: summaries}})
+		m = update(t, m, answering(m, response{command: "open-view", interactive: true, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: summaries}}))
 		m, _ = m.gotoSurface("Results")
-		m = update(t, m, response{command: "list-results", known: m.known, value: protocol.Response{Results: summaries}})
+		m = update(t, m, answering(m, response{command: "list-results", known: m.known, value: protocol.Response{Results: summaries}}))
 		if m = update(t, m, letter("j")); m.selectedResultID != 2 {
 			t.Fatalf("setup: j selected %d", m.selectedResultID)
 		}

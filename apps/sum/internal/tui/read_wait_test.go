@@ -72,7 +72,7 @@ func snapshotWentFirst(t *testing.T, m model) {
 func openSummaries(t *testing.T, m model) model {
 	t.Helper()
 	m, _ = typeCommand(t, m, "/view-open summaries")
-	return update(t, m, response{command: "open-view", interactive: true, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{waitSummary}}})
+	return update(t, m, answering(m, response{command: "open-view", interactive: true, known: m.known, value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{waitSummary}}}))
 }
 
 // advanceAndPoll moves the host to sequence 2 and delivers the poll that
@@ -482,7 +482,11 @@ func TestEveryAnswerThatChangesAKeptFieldRecordsIt(t *testing.T) {
 			before := readsClientOn(t, h, "cn_a")
 			// A list asked for is in flight, so every write is kept for it.
 			before.reads.inFlight, before.reads.inFlightKind, before.reads.inFlightOrigin, before.reads.inFlightAsked = true, readList, readAsked, before.written.count
-			after, _ := before.applyResponse(response{command: command, connectionID: "cn_a", value: value, mutation: mutationCommand(command)})
+			msg := response{command: command, connectionID: "cn_a", value: value, mutation: mutationCommand(command)}
+			if resultsRequest(command) {
+				before, msg = chosen(before, msg)
+			}
+			after, _ := before.applyResponse(msg)
 			var recorded pieces
 			class := ""
 			for _, write := range after.written.between(before.written.count, after.written.count) {

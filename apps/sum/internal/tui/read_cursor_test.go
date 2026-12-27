@@ -54,6 +54,9 @@ func TestARejectedRecoverySnapshotNeverHidesAResultCommittedLater(t *testing.T) 
 			m := rejectedRecovery(t, h, readsClientOn(t, h, "cn_a"))
 			m.surface = "Results"
 			for _, shown := range schedule.shown {
+				if resultsRequest(shown.command) {
+					m, shown = chosen(m, shown)
+				}
 				m = update(t, m, shown)
 			}
 			m.selectedResultID = old.ID

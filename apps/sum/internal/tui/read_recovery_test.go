@@ -397,7 +397,8 @@ func TestASnapshotAfterAnUpdateIsAnOrdinarySnapshot(t *testing.T) {
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	m := readsClientOn(t, h, "cn_a")
 	m.surface = "Results"
-	m = update(t, m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 1, Kind: "summary", Content: "summary A"}}}})
+	m, open := chosen(m, response{command: "open-view", value: protocol.Response{View: &store.View{Name: "summaries", KindFilter: "summary"}, Results: []store.Result{{ID: 1, Kind: "summary", Content: "summary A"}}}})
+	m = update(t, m, open)
 	h.results = []store.Result{{ID: 2, Kind: "note", Content: "note B"}, {ID: 3, Kind: "summary", Content: "summary C"}}
 	h.sequence = 2
 	m = update(t, m, pollResponse{updates: &store.Updates{Items: []store.Update{{Sequence: 2, Kind: "results"}}}})

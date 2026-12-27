@@ -589,7 +589,7 @@ func TestTheWriteLogStaysBoundedWhileOffline(t *testing.T) {
 	for range 1000 {
 		m = update(t, m, refused)
 		m, _ = m.gotoSurface("Results")
-		m = update(t, m, unreachable)
+		m = update(t, m, answering(m, unreachable))
 		if m.reads.inFlight || m.reads.owed || slices.Contains(m.reads.wanted[:], true) {
 			t.Fatalf("setup: a read is in flight, owed or wanted (reads %+v)", m.reads)
 		}
@@ -627,7 +627,7 @@ func TestTheWriteLogStaysBoundedWhileARecoverySnapshotIsOwed(t *testing.T) {
 	for range 1000 {
 		m = update(t, m, refused)
 		m, _ = m.gotoSurface("Results")
-		m = update(t, m, unreachable)
+		m = update(t, m, answering(m, unreachable))
 		if !m.reads.owed || m.reads.inFlight {
 			t.Fatalf("setup: the recovery snapshot is no longer owed, or a read is in flight (reads %+v)", m.reads)
 		}
