@@ -94,17 +94,23 @@ func waitedMemoryMessage(t *testing.T, answer string) {
 // narrow terminal the selection's group, Waiting, is focused, as on main.
 // At 120 columns or more the group is not derived from the selection, so
 // Backlog stays either way.
+//
+// Refresh: the store advances as in Update, and the operator presses
+// Ctrl+R before any poll, its board read refused: that snapshot too counts
+// from its own ask and pays the debt, so Waiting is focused on a narrow
+// terminal.
 func TestAnUpdatePollTakesAnOrdinarySnapshotNotTheRecoverysFirstAsk(t *testing.T) {
 	t.Parallel()
 	for _, s := range []struct {
-		name   string
-		update bool
-		width  int
-		group  string
+		name            string
+		update, refresh bool
+		width           int
+		group           string
 	}{
-		{"Quiet", false, 100, store.GroupBacklog},
-		{"Update", true, 100, store.GroupWaiting},
-		{"UpdateWide", true, 120, store.GroupBacklog},
+		{"Quiet", false, false, 100, store.GroupBacklog},
+		{"Update", true, false, 100, store.GroupWaiting},
+		{"UpdateWide", true, false, 120, store.GroupBacklog},
+		{"Refresh", true, true, 100, store.GroupWaiting},
 	} {
 		t.Run(s.name, func(t *testing.T) {
 			h := &storeHost{sequence: 1, next: 1, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
@@ -132,6 +138,17 @@ func TestAnUpdatePollTakesAnOrdinarySnapshotNotTheRecoverysFirstAsk(t *testing.T
 				h.replace(1, false)
 			}
 			h.tasks = h.tasks[:1]
+			if s.refresh {
+				// The board read Ctrl+R also sends is refused, so it
+				// reconciles nothing and the snapshot alone decides.
+				for _, req := range d.refresh() {
+					if req.command == "board" {
+						d.answerAll(d.deliver(failedList(h.answer(req, ""), locked)))
+					} else {
+						d.answerAll([]response{req})
+					}
+				}
+			}
 			d.cursorPolls(5)
 			if d.m.reads.owed || d.m.taskGroup != s.group || sortedTasks(d.m.board)[0] != "1:waiting" || len(d.m.board.Backlog) != 0 {
 				t.Fatalf("after five polls: owed %t group %s tasks %v; want %s focused over task 1 alone", d.m.reads.owed, d.m.taskGroup, sortedTasks(d.m.board), s.group)
