@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
 
@@ -276,4 +277,50 @@ func TestAsksForASnapshotWhileItWaitsAreSentAsOne(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The dropped-reads row restored in review 27's check of the shortened
+// limits: a typed /connections waits behind the list opening Connections
+// and a lost poll drops it unsent. The answer to the list sent before the
+// loss, which reaches the host so the next poll takes no recovery snapshot,
+// Thread's snapshot, the reads opening Connections again and
+// Enter's inspection and grant list, which the operator did not type, all
+// leave the row; the answer to /connections typed again ends it.
+func TestOnlyAnAnswerToARequestTheOperatorSentEndsTheDroppedReadsRow(t *testing.T) {
+	t.Parallel()
+	h := &storeHost{sequence: 1, next: 1, rows: []store.Connection{row("cn_a", "ae_1", "active", "ready")}}
+	d := drivenClient(t, h)
+	sent := d.run(d.m.gotoSurface("Connections"))
+	d.answerAll([]response{sentRequest(t, sent, "list-provider-questions")})
+	list := sentRequest(t, sent, "list-connections")
+	typed, cmd := typeCommand(t, d.m, "/connections")
+	if d.run(typed, cmd); !d.m.reads.typedPending() {
+		t.Fatalf("setup: /connections is not waiting (reads %+v)", d.m.reads)
+	}
+	d.answerAll(d.deliver(refused))
+	shown := func(step string, want bool) {
+		t.Helper()
+		if got := len(d.m.reads.dropped) > 0 && strings.Contains(d.m.View().Content, "/connections dropped"); got != want {
+			t.Fatalf("%s: dropped row shown %t, want %t (dropped %v)", step, got, want, d.m.reads.dropped)
+		}
+	}
+	shown("after the loss", true)
+	d.answerAll(d.deliver(h.answer(list, "")))
+	shown("after the list sent before the loss", true)
+	d.answerAll(d.deliver(h.poll(d.m)))
+	if snapshots := d.answerAll(d.run(d.m.gotoSurface("Thread"))); snapshots != 1 {
+		t.Fatalf("setup: opening Thread took %d snapshots", snapshots)
+	}
+	shown("after the poll and Thread's snapshot", true)
+	d.answerAll(d.run(d.m.gotoSurface("Connections")))
+	shown("after opening Connections again", true)
+	enter := d.deliver(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !slices.ContainsFunc(enter, func(req response) bool { return req.command == "inspect-connection" }) {
+		t.Fatalf("setup: Enter sent %d requests, no inspection", len(enter))
+	}
+	d.answerAll(enter)
+	shown("after Enter's reads", true)
+	typed, cmd = typeCommand(t, d.m, "/connections")
+	d.answerAll(d.run(typed, cmd))
+	shown("after /connections typed again", false)
 }
