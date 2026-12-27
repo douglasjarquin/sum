@@ -56,9 +56,10 @@ var unreachable = errors.New("dial unix host.sock: connect: connection refused")
 // view is removed and its read, not found, ends the choice with the notice;
 // then the background read is answered, the snapshot is sent and answered
 // with answer: a success, a rejection (locked), or a loss. The snapshot was
-// asked for before the notice was written and sent after it, so it keeps
-// the notice, as main's, sent when asked, came before it; only a loss,
-// the latest news, replaces it.
+// asked for before the ending notice was recorded and sent after it, so its
+// answer leaves the notice field as it stands at delivery, here the ending
+// notice, as main's, sent when asked, came before it; the rejection is
+// hidden behind it, and only a loss, the latest news, replaces it.
 //
 // sustained is the reviewer's TestReview25Wait: the background read is the
 // inspection of cn_a, wanted when the first snapshot after it applied and
@@ -66,10 +67,21 @@ var unreachable = errors.New("dial unix host.sock: connect: connection refused")
 // queued before the previous snapshot was answered, with the client's own
 // read of the view each sends answered. Otherwise it is an idle
 // connection list overdue at the poll that sends it.
+//
+// local is review 26 finding P2 1: after the end, still before the
+// snapshot is sent, the operator types /view-unknown, and the client shows
+// its own message. The recorded write is what keeps the notice field, not
+// who wrote the value in it at delivery, so that message stays instead of
+// the ending notice, through a success and over a rejection; only a loss
+// replaces it.
 type waitedEnd struct {
 	sustained bool
+	local     bool
 	answer    string
 }
+
+// unknownView is the message the client shows on its own for /view-unknown.
+const unknownView = "Unknown /view- command; nothing was sent"
 
 func (s waitedEnd) run(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
@@ -124,11 +136,17 @@ func (s waitedEnd) run(t *testing.T) {
 		t.Fatalf("the read alone, not found, sent %d more reads of the view", len(more))
 	}
 	endedView(t, "the client's own read alone, not found", d, newest)
+	want := viewGone("summaries")
+	if s.local {
+		if d.run(typeCommand(t, d.m, "/view-unknown")); d.m.notice != unknownView {
+			t.Fatalf("setup: notice %q; want the client's own message", d.m.notice)
+		}
+		want = unknownView
+	}
 	// Overdue background reads, the inspection's grant list with it, go
 	// first; then the snapshot is sent.
 	waited := d.untilSnapshot(d.deliver(h.answer(background, "")))
 	answer := h.answer(waited, "")
-	want := viewGone("summaries")
 	switch s.answer {
 	case "Rejected":
 		answer = failedList(answer, locked)
@@ -165,9 +183,12 @@ func TestAWaitedSnapshotKeepsTheNoticeOfAChoiceTheClientsReadEnded(t *testing.T)
 	}
 }
 
-// The neighbor outside the record: a message the client shows on its own
-// while a snapshot waits, not an answer's notice, is replaced by that
-// snapshot's answer, as any answer replaces it.
+// The control with no recorded write: a message the client shows on its
+// own while a snapshot waits is not recorded, and when no answer wrote the
+// notice between the snapshot's ask and its send, the snapshot's answer
+// replaces it, as any answer replaces it. With such a write, the field is
+// kept whoever wrote the value in it, so the same message stays
+// (TestAWaitedSnapshotKeepsALocalMessageAfterARecordedNoticeWrite).
 func TestAWaitedSnapshotReplacesAMessageTheClientShowedOnItsOwn(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1_800_000_000, 0)
