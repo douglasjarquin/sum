@@ -546,6 +546,9 @@ func (m model) handleResponse(msg response) (model, tea.Cmd) {
 		m, cmd = m.applyResponse(msg)
 		m = m.keepWritten(before, msg.keep, lost, rejected)
 	}
+	// A snapshot that ends the choice of a saved view shows that notice
+	// over any other, even one kept from while it waited (results.go rule
+	// 2).
 	if name := before.choice.name; name != "" && m.choice.name == "" {
 		m.notice = viewGone(name)
 	}

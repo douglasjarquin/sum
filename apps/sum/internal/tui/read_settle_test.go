@@ -356,12 +356,14 @@ func (h *storeHost) poll(m model) pollResponse {
 // results numbers a Results list or a read of a saved view among those
 // sent, whose about is the view it reads, empty for a list, and order
 // numbers it among every request sent. wrote and tells are the run's
-// counts when it was sent (settleRun).
+// counts when it was sent (settleRun), and lost the run's count of the
+// host's absences of the view about when the host read it.
 type held struct {
 	req       response
 	about     string
 	read      *response
 	readAt    storePosition
+	lost      int
 	known     int64
 	knownFrom int
 	history   int
@@ -424,6 +426,30 @@ func selectedShown(m model, p piece, before model) bool {
 		return slices.ContainsFunc(m.projects, func(project store.Project) bool { return project.Root == before.activeProject })
 	}
 	return false
+}
+
+// shown is how many rows m shows in list p: the memory and skills of the
+// active project, every task on the board whatever group is focused.
+func shown(m model, p piece) int {
+	switch p {
+	case pieceResults:
+		return len(m.results)
+	case pieceBoard:
+		return len(allBoardTasks(m.board))
+	case pieceRoutines:
+		return len(m.routines)
+	case pieceQuestions:
+		return len(m.questions)
+	case pieceViews:
+		return len(m.views)
+	case pieceMemory:
+		return len(m.effectiveMemorySources())
+	case pieceSkills:
+		return len(m.effectiveSkillSources())
+	case pieceProjects:
+		return len(m.projects)
+	}
+	return 0
 }
 
 // projection is what the client shows as the results: rows, the saved view
@@ -568,8 +594,9 @@ func listsWritten(command string) []piece {
 // read of a view sent after it was answered while that view was chosen,
 // under any choice. A snapshot sent after the choice that lacks the view
 // while a read of it the harness holds is unanswered leaves the decision
-// to the next read of it judged: success keeps the view, failure ends the
-// choice with that snapshot's results. From those, and from
+// to the reads of it judged: the success of one sent since the choice
+// keeps the view, and the failure of one with no later read of the view
+// held ends the choice with that snapshot's results. From those, and from
 // the snapshots that apply and install their results, it records the
 // projection the client shows, and expects the rows marked as last read
 // once a read of the chosen source failed, a read of the chosen view or a
@@ -590,9 +617,16 @@ func listsWritten(command string) []piece {
 // list it carries with its own, and to owe a confirmation until a snapshot
 // applies that owes none, which settling must reach. It records the result
 // and the task the operator selected, and expects each still selected
-// after settling unless a projection the harness recorded left it out; and
+// after settling unless a projection the harness recorded left it out;
 // after every step it expects each selection, in every list a snapshot
-// carries, unchanged while what it selects is still shown.
+// carries, unchanged while what it selects is still shown, and, in each of
+// those lists that shows any row, naming a row shown: the memory and skills
+// of the active project, a task anywhere on the board. Independently of how it judges the answers, it records the
+// operator's latest choice and, when that choice was a view whose read
+// succeeded, expects the client to end with that view chosen, unmarked,
+// showing the host's rows of it, if the host has saved the view ever since
+// it read that, every read of the view sent after it succeeded, and no
+// snapshot sent after it that lacks the view applied.
 //
 // Two things the settle test does not compare (differences):
 //
@@ -703,6 +737,22 @@ type settleRun struct {
 	lostTelling int
 	// hidden counts the tellings a snapshot of a replaced store hid.
 	hidden int
+	// lost counts, for each of the two views the operator opens, the store
+	// changes after which the host did not save it. chosen is the
+	// operator's latest choice of results, as the operator made it, and
+	// opened the view whose read that choice sent, numbered openedOrder,
+	// once its answer was delivered as a success the host read with the
+	// view's absences at openedLost, until the operator chooses again or a
+	// snapshot sent after it that lacks the view applies; failedViews
+	// numbers, for each view, the reads of it delivered as failures.
+	lost        map[string]int
+	chosen      string
+	opened      string
+	openedOrder int
+	openedLost  int
+	failedViews map[string][]int
+	// operatorOpens counts the runs the operator-open check applied to.
+	operatorOpens int
 	// waited counts answers to reads that waited, losses transport
 	// failures, windows inspections inside a waited snapshot's window
 	// followed by a change to the routine, readAtSend requests the host
@@ -713,7 +763,7 @@ type settleRun struct {
 
 // newSettleRun is a run against h whose client has applied h's snapshot.
 func newSettleRun(t *testing.T, h *storeHost, readNow func(req response) bool) *settleRun {
-	r := &settleRun{t: t, h: h, now: time.Unix(1_800_000_000, 0), readNow: readNow, replacedAt: map[piece]storePosition{}, stale: map[piece]bool{}, staleRoutines: map[string]bool{}, readAt: map[piece]storePosition{}, toldIn: -1}
+	r := &settleRun{t: t, h: h, now: time.Unix(1_800_000_000, 0), readNow: readNow, replacedAt: map[piece]storePosition{}, stale: map[piece]bool{}, staleRoutines: map[string]bool{}, readAt: map[piece]storePosition{}, toldIn: -1, lost: map[string]int{}, failedViews: map[string][]int{}}
 	r.m = readsClient()
 	r.m.socket, r.m.width = "", 100
 	r.m.clock = func() time.Time { return r.now }
@@ -772,6 +822,9 @@ func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) 
 		if selectedShown(r.m, list, before) && selection(r.m) != selection(before) {
 			r.t.Fatalf("seed %d: %s moved the selection in the %s from %q, still shown, to %q\n%s", r.seed, name, listNames[list], selection(before), selection(r.m), strings.Join(r.log, "\n"))
 		}
+		if shown(r.m, list) > 0 && !selectedShown(r.m, list, r.m) {
+			r.t.Fatalf("seed %d: after %s the %s select %q, which is not among the %d shown\n%s", r.seed, name, listNames[list], selection(r.m), shown(r.m, list), strings.Join(r.log, "\n"))
+		}
 	}
 	for _, req := range sentBy(cmd) {
 		r.requests++
@@ -786,7 +839,7 @@ func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) 
 			r.reread++
 		case req.command == "open-view":
 			r.choose(about)
-			r.chosenAt = p.order
+			r.chosen, r.chosenAt, r.opened = about, p.order, ""
 		case req.command == "list-results":
 			p.about = ""
 		}
@@ -799,7 +852,7 @@ func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) 
 		}
 		if r.readNow(req) {
 			read := r.h.answer(req, p.about)
-			p.read, p.readAt = &read, r.h.position()
+			p.read, p.readAt, p.lost = &read, r.h.position(), r.lost[p.about]
 			r.readAtSend++
 		}
 		r.pending = append(r.pending, p)
@@ -847,6 +900,7 @@ func (r *settleRun) openResults() { r.open("Results") }
 func (r *settleRun) open(surface string) {
 	if surface == "Results" {
 		r.choose("")
+		r.chosen, r.opened = "", ""
 	}
 	sent := r.sent
 	r.step("open "+surface, func() (model, tea.Cmd) { return r.m.gotoSurface(surface) }, "")
@@ -871,7 +925,20 @@ func (r *settleRun) typed(text string) func() (model, tea.Cmd) {
 }
 
 // change makes one store change and logs it.
-func (r *settleRun) change(rng *rand.Rand) { r.log = append(r.log, r.h.change(rng)) }
+func (r *settleRun) change(rng *rand.Rand) {
+	r.log = append(r.log, r.h.change(rng))
+	r.absences()
+}
+
+// absences counts each of the two views the operator opens that the host
+// no longer saves.
+func (r *settleRun) absences() {
+	for _, view := range openable() {
+		if _, ok := r.h.saved(view.Name); !ok {
+			r.lost[view.Name]++
+		}
+	}
+}
 
 // replace replaces the store with one at a sequence no higher than the
 // old one's, holding what up to three more changes made of the old one's
@@ -887,7 +954,7 @@ func (r *settleRun) replace(rng *rand.Rand) {
 		for i, p := range r.pending {
 			if p.read == nil && (p.req.command == "snapshot") == (freeze == 0) {
 				read := r.h.answer(p.req, p.about)
-				r.pending[i].read, r.pending[i].readAt = &read, r.h.position()
+				r.pending[i].read, r.pending[i].readAt, r.pending[i].lost = &read, r.h.position(), r.lost[p.about]
 			}
 		}
 	}
@@ -903,6 +970,7 @@ func (r *settleRun) replace(rng *rand.Rand) {
 	}
 	gapped := rng.IntN(2) == 0
 	r.h.replace(sequence, gapped)
+	r.absences()
 	r.log = append(r.log, fmt.Sprintf("the store replaced at %d%s%s", sequence, without, map[bool]string{true: ", gapped", false: ""}[gapped]))
 }
 
@@ -940,7 +1008,7 @@ func (r *settleRun) release(i int, outcome error) {
 	}
 	if answer == nil {
 		read := r.h.answer(p.req, p.about)
-		answer, readAt = &read, r.h.position()
+		answer, readAt, p.lost = &read, r.h.position(), r.lost[p.about]
 	} else {
 		name += fmt.Sprintf(" read at %d", readAt.sequence)
 		if readAt.history != r.h.history {
@@ -969,6 +1037,9 @@ func (r *settleRun) release(i int, outcome error) {
 	}
 	if p.req.own && msg.err != nil {
 		r.failed++
+	}
+	if p.req.command == "open-view" && msg.err != nil {
+		r.failedViews[p.about] = append(r.failedViews[p.about], p.order)
 	}
 	if msg.command == "list-results" && rejectionOf(msg.err) != nil {
 		r.refusedLists++
@@ -1048,6 +1119,15 @@ func (r *settleRun) release(i int, outcome error) {
 		shownBefore[list], selectedBefore[list] = shownList(r.m, list), selectionOf(r.m, list)
 	}
 	r.step(name, r.deliver(msg), "")
+	// The operator's open succeeding is recorded from the host's answer
+	// alone; a snapshot sent after it that lacks the view may have been read
+	// after a removal, so it ends the record.
+	switch {
+	case p.req.command == "open-view" && !p.req.own && p.order == r.chosenAt && p.about == r.chosen && msg.err == nil:
+		r.opened, r.openedOrder, r.openedLost = p.about, p.order, p.lost
+	case applies && r.opened != "" && p.order > r.openedOrder && !slices.ContainsFunc(snapshot.Views, func(view store.View) bool { return view.Name == r.opened }):
+		r.opened = ""
+	}
 	if p.req.command == "snapshot" && answers && msg.err != nil && p.tells == r.tells && !r.confirm && r.tells > 0 {
 		r.lostTelling++
 	}
@@ -1096,15 +1176,21 @@ func (r *settleRun) release(i int, outcome error) {
 	case command == "open-view" && (p.about != r.view || slices.ContainsFunc(r.judged, func(n int) bool { return n > p.results })):
 		return
 	case command == "open-view":
+		// A success of a read sent since the choice keeps the view; a
+		// failure ends it only when no read of the view sent after it is
+		// held unanswered.
 		r.judged = append(r.judged, p.results)
-		gone := r.gone
-		r.gone = nil
-		if msg.err != nil && gone != nil {
+		later := slices.ContainsFunc(r.pending, func(q held) bool { return q.req.command == "open-view" && q.about == r.view && q.results > p.results })
+		switch gone := r.gone; {
+		case msg.err == nil:
+			if p.order >= r.chosenAt {
+				r.gone = nil
+			}
+		case gone != nil && !later:
 			r.choose("")
 			r.show(gone.Results, nil, gone.ResultsTruncated)
 			return
-		}
-		if msg.err != nil {
+		default:
 			r.marked = true
 			return
 		}
@@ -1238,6 +1324,15 @@ func (r *settleRun) differences() string {
 	}
 	if r.pickedTask != 0 && r.m.selectedTaskID != r.pickedTask {
 		out = append(out, fmt.Sprintf("the operator selected task %d, still shown; the client selects %d", r.pickedTask, r.m.selectedTaskID))
+	}
+	// The operator's latest choice was a view whose read succeeded; if the
+	// host has saved it ever since it read that, and every read of it sent
+	// after succeeded, the view is chosen and shows its rows, unmarked.
+	if view := r.opened; view != "" && view == r.chosen && r.lost[view] == r.openedLost && !slices.ContainsFunc(r.failedViews[view], func(n int) bool { return n > r.openedOrder }) {
+		r.operatorOpens++
+		if r.m.choice.name != view || r.m.choice.stale || r.m.resultsFrom == nil || r.m.resultsFrom.Name != view || fmt.Sprint(sortedResults(r.m.results)) != fmt.Sprint(sortedResults(r.h.viewed(view))) {
+			out = append(out, fmt.Sprintf("the operator's open of the %s view succeeded and the host still saves it; the client chose %q, marked %t, showing %v from %+v, where the view shows %v", view, r.m.choice.name, r.m.choice.stale, sortedResults(r.m.results), r.m.resultsFrom, sortedResults(r.h.viewed(view))))
+		}
 	}
 	if r.seen != r.h.history && r.toldIn != r.h.history {
 		return strings.Join(out, "\n")

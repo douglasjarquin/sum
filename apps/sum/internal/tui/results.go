@@ -36,28 +36,34 @@ import (
 //     saved views without it ends the choice, its results show, and the
 //     notice says the view is no longer saved, unless a read of the view,
 //     the operator's or the client's own, is sent and unanswered (viewed):
-//     the host may have read that after the view was saved again, so its
-//     answer decides when it applies (resultsAnswer). Success keeps the view
-//     and shows its rows; failure ends the choice then, showing that
-//     snapshot's results, with the notice. A later snapshot sent after the
-//     choice that lists the view settles it. A read of a view writes nothing
-//     a snapshot carries, so a snapshot in flight owes no confirmation for
-//     it (owesSnapshot).
+//     the host may have read that after the view was saved again, so the
+//     choice's reads decide as they apply (resultsAnswer). The success of a
+//     read sent since the choice keeps the view and shows its rows; the
+//     failure of the latest read sent ends the choice then, showing that
+//     snapshot's results, with the notice. An earlier read's failure, or one
+//     sent before the choice, only marks the rows while a later read is
+//     out, and a read sent before the choice never keeps the view. A later
+//     snapshot sent after the choice that lists the view settles it. A read
+//     of a view writes nothing a snapshot carries, so a snapshot in flight
+//     owes no confirmation for it (owesSnapshot).
 //  3. While a view is chosen, every snapshot that applies leaves the results,
 //     and the client reads the view once more on its own (readView): one read
 //     per applied snapshot, at most one in flight, and snapshots that apply
 //     while one is in flight send exactly one more after its answer. A loss
 //     drops neither: the one more is sent after the answer even when the
-//     recovery snapshot was rejected meanwhile, and its failure marks the
-//     rows as any failed read of the view does (rule 4). Nothing else sends
+//     recovery snapshot was rejected meanwhile, unless that answer ended the
+//     choice, and its failure marks the rows as any failed read of the view
+//     does (rule 4), or ends the choice (rule 2). Nothing else sends
 //     it; Ctrl+R reads it through the snapshot it takes. Its answer is the
 //     client's own, as a background connection read's is: success or failure,
 //     it never changes connectivity, the notice, the busy state, the
 //     dropped-reads row, any other read, or any selection but the results'
-//     (viewAnswer), except that, failing while a snapshot that lacked the
-//     view waits on it, it ends the choice with the notice (rule 2). A loss
-//     does not discard a read in flight: its answer still installs the rows
-//     the host read of the chosen view.
+//     (viewAnswer), except that, the latest read failing while a snapshot
+//     that lacked the view waits on it, it ends the choice (rule 2): the
+//     notice says so, replacing any other, a rejected recovery snapshot's
+//     included, and no more read is wanted. A loss does not discard a read
+//     in flight: its answer still installs the rows the host read of the
+//     chosen view.
 //  4. A failed read of the chosen source marks the rows shown (stale) on both
 //     surfaces until rows of it show: a read of the chosen view that was
 //     rejected or could not reach the host, unless it ends the choice
@@ -85,7 +91,7 @@ type resultsChoice struct {
 	sent, answered, listed, at, viewed uint64
 	// gone is the last snapshot sent after the choice whose saved views
 	// lacked the chosen one while a read of it was sent and unanswered,
-	// until that read's answer decides (rule 2).
+	// until that choice's reads decide (rule 2).
 	gone *store.Snapshot
 	// wanted is set when a snapshot applied since the client last sent its
 	// own read of the view, reading while that read is in flight, whatever
@@ -138,8 +144,9 @@ func (m model) readView() (model, tea.Cmd) {
 }
 
 // viewAnswer applies the answer to the client's own read of the chosen
-// view (rule 3): only to the results and their selection, and then sends
-// the read a snapshot asked for meanwhile.
+// view (rule 3): only to the results and their selection, unless its
+// failure ends the choice, which also sets the notice (rule 2), and then
+// sends the read a snapshot asked for meanwhile, if a view is still chosen.
 func (m model) viewAnswer(msg response) (model, tea.Cmd) {
 	m.choice.reading = false
 	return m.resultsAnswer(msg).reconcileResult().readView()
@@ -167,15 +174,26 @@ func (m model) resultsAnswer(msg response) model {
 			return m
 		}
 		c.answered = msg.resultsRead
-		gone := c.gone
-		c.gone = nil
-		switch {
-		case msg.err != nil && gone != nil:
-			m = m.endView(*gone)
-		case msg.err != nil:
+		switch gone := c.gone; {
+		case msg.err == nil:
+			// A success of a read sent since the choice settles it.
+			if msg.resultsRead > c.at {
+				c.gone = nil
+			}
+			if msg.value.View != nil {
+				m = m.showResults(msg.value.Results, false, msg.value.View)
+			}
+		case gone != nil && msg.resultsRead == c.viewed:
+			// The latest read of the choice failed, so no read still out can
+			// apply. The selection follows the rows here: a failed typed
+			// answer returns before applyResponse reconciles.
+			m = m.endView()
+			if gone.Results != nil {
+				m = m.showResults(gone.Results, gone.ResultsTruncated, nil)
+			}
+			m = m.reconcileResult()
+		default:
 			c.stale = true
-		case msg.value.View != nil:
-			m = m.showResults(msg.value.Results, false, msg.value.View)
 		}
 		return m
 	}
@@ -200,9 +218,9 @@ func (m model) resultsAnswer(msg response) model {
 // savedViews applies the saved views of snapshot, which the client sent
 // after the operator chose the view chosen now (rule 2). Listing the view,
 // it settles any earlier snapshot that lacked it. Lacking it, it ends the
-// choice, unless a read of the view is sent and unanswered: the host may
-// have read that after the view was saved again, so its answer decides,
-// keeping the view if it succeeds and ending the choice if it fails.
+// choice, and applySnapshot shows its results, unless a read of the view
+// is sent and unanswered: the host may have read that after the view was
+// saved again, so the choice's reads decide (resultsAnswer).
 func (m model) savedViews(snapshot store.Snapshot) model {
 	c := &m.choice
 	c.gone = nil
@@ -211,20 +229,17 @@ func (m model) savedViews(snapshot store.Snapshot) model {
 	case c.viewed > c.answered:
 		c.gone = &snapshot
 	default:
-		m = m.endView(snapshot)
+		m = m.endView()
 	}
 	return m
 }
 
-// endView ends the choice of a saved view snapshot lacked: its results
-// show, and the notice says the view is no longer saved.
-func (m model) endView(snapshot store.Snapshot) model {
+// endView ends the choice of a saved view a snapshot lacked, and the
+// notice says the view is no longer saved; the caller shows that
+// snapshot's results.
+func (m model) endView() model {
 	m.notice = viewGone(m.choice.name)
-	m = m.chooseResults("")
-	if snapshot.Results != nil {
-		m = m.showResults(snapshot.Results, snapshot.ResultsTruncated, nil)
-	}
-	return m
+	return m.chooseResults("")
 }
 
 // viewGone is the notice that the chosen view name is no longer saved.
