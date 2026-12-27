@@ -109,35 +109,36 @@ import (
 //     reads the client sends on its own or orders behind another read, and
 //     whatever reading the Connections surface sends never remove it
 //     (answered, surfaceRead).
-//  9. A background read wanted for idleRefreshInterval is overdue: it is
-//     sent before any read the operator or the projection asked for that is
-//     not yet sent, and is not abandoned once sent. An idle list is overdue
-//     when wanted, since the rows it refreshes are that old. Any other read
-//     asked for is sent when asked unless another such read or an overdue
-//     one is in flight: a background read in flight that is not overdue is
-//     abandoned for it and wanted again since it was first wanted (sendRead).
-//     Asked-for kinds take turns, which overdue reads do not move, so an
-//     asked-for read waits for the read in flight, at most one waiting read
-//     of each other kind, and at most one overdue read of each background
-//     kind. A read that waited is applied as if it had been sent when it was
-//     asked (kept): the notice, the focused task group and the decision
-//     page, if written since it was asked and before it was sent, are not
-//     replaced, since main's answer, sent then, came before them. A snapshot
+//  9. A background read wanted for idleRefreshInterval is overdue: it is sent
+//     before any read the operator or the projection asked for that is not
+//     yet sent, and is not abandoned once sent. An idle list is overdue when
+//     wanted, since the rows it refreshes are that old. Any other read asked
+//     for is sent when asked unless another such read or an overdue one is in
+//     flight: a background read in flight that is not overdue is abandoned
+//     for it and wanted again since it was first wanted (sendRead). Asked-for
+//     kinds take turns, which overdue reads do not move, so an asked-for read
+//     waits for the read in flight, at most one waiting read of each other
+//     kind, and at most one overdue read of each background kind. A read that
+//     waited is applied as if it had been sent when it was asked (kept): the
+//     notice an answer set, the focused task group and the decision page, if
+//     written since it was asked and before it was sent, are not replaced,
+//     since main's answer, sent then, came before them; a message the client
+//     shows on its own is not an answer's notice and is replaced. A snapshot
 //     does not replace a list, board or item an answer wrote after the
 //     snapshot was sent, nor anything selected in it: the host may have read
 //     that answer after the snapshot, and a confirmation sent after both is
 //     owed (rule 2), even when the snapshot starts a new store history: the
 //     host may have read that answer from the new store too. What is not
-//     replaced is never installed, so selections are reconciled once,
-//     against what is shown; the notice from before is put back unless the
-//     answer lost the host, or was a rejection with no notice before it
-//     (keepWritten). A store's sequence never goes back,
-//     so a snapshot of the history it was sent in, below the sequence the
-//     client knew when it sent it, was read from a store that replaced
-//     that one: it starts a new history exactly as a resynchronization
-//     does, before it is applied (handleResponse). Any snapshot that
-//     applies sets the update position to its own sequence, unless it was
-//     sent in a history since left (applySnapshot).
+//     replaced is never installed, so selections are reconciled once, against
+//     what is shown; the notice from before is put back unless the answer
+//     lost the host, or was a rejection with no notice before it
+//     (keepWritten). A store's sequence never goes back, so a snapshot of the
+//     history it was sent in, below the sequence the client knew when it sent
+//     it, was read from a store that replaced that one: it starts a new
+//     history exactly as a resynchronization does, before it is applied
+//     (handleResponse). Any snapshot that applies sets the update position to
+//     its own sequence, unless it was sent in a history since left
+//     (applySnapshot).
 //  10. While the operator has chosen a saved view as the results, a
 //     snapshot leaves them, and the client reads the view once more on its
 //     own (results.go): that read is not a connection read, takes no part
@@ -708,8 +709,9 @@ func (m model) shownGrants(connection store.Connection) []store.ConnectionGrant 
 // piece is a part of what the client shows, outside connection state, that
 // an answer to a read replaces and that something else writes too: the
 // operator moves the focused task group and turns the decision page, any
-// answer sets the notice, and each other answer that replaces a list or
-// board a snapshot carries, or upserts one routine or provider question
+// answer sets the notice, as does the client's own read of a saved view that
+// ends the choice (viewAnswer), and each other answer that replaces a list
+// or board a snapshot carries, or upserts one routine or provider question
 // into one, writes its piece (applyResponse).
 type piece int
 
