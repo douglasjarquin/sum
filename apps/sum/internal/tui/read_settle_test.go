@@ -355,8 +355,7 @@ func (h *storeHost) poll(m model) pollResponse {
 // held is a request the client sent and the host has not answered: about
 // is its subject, and read, if set, the answer the host read when it was
 // sent, at store position readAt. known and history are what the harness
-// tracks the client to have known of its store when it sent the request,
-// knownFrom the host's store that knowledge came from;
+// tracks the client to have known of its store when it sent the request;
 // results numbers a Results list or a read of a saved view among those
 // sent, whose about is the view it reads, empty for a list, and order
 // numbers it among every request sent. wrote and tells are the run's
@@ -364,19 +363,18 @@ func (h *storeHost) poll(m model) pollResponse {
 // host's absences of the view about when the host read it. alone is set on
 // a read of a view sent while no other was held, until another is sent.
 type held struct {
-	req       response
-	about     string
-	alone     bool
-	read      *response
-	readAt    storePosition
-	lost      int
-	known     int64
-	knownFrom int
-	history   int
-	results   int
-	order     int
-	wrote     int
-	tells     int
+	req     response
+	about   string
+	alone   bool
+	read    *response
+	readAt  storePosition
+	lost    int
+	known   int64
+	history int
+	results int
+	order   int
+	wrote   int
+	tells   int
 }
 
 // listWrite is an answer that wrote lists a snapshot carries, read from
@@ -689,11 +687,9 @@ type settleRun struct {
 	readAt map[piece]storePosition
 	// known and history are what the client knows of its store: the
 	// highest sequence a poll reported or a snapshot applied, in the
-	// store history its resynchronizations and backwards snapshots count;
-	// knownFrom is the host's store known came from.
-	known     int64
-	knownFrom int
-	history   int
+	// store history its resynchronizations and backwards snapshots count.
+	known   int64
+	history int
 	// view is the saved view the operator chose as the results, or none;
 	// sent numbers the reads of results, judged the reads of views
 	// answered while the view each read was chosen, listed the latest
@@ -847,7 +843,7 @@ func (r *settleRun) step(name string, do func() (model, tea.Cmd), about string) 
 	}
 	for _, req := range sentBy(cmd) {
 		r.requests++
-		p := held{req: req, about: about, known: r.known, knownFrom: r.knownFrom, history: r.history, order: r.requests, wrote: len(r.writes), tells: r.tells}
+		p := held{req: req, about: about, known: r.known, history: r.history, order: r.requests, wrote: len(r.writes), tells: r.tells}
 		// One connection read is in flight at a time: one sent while
 		// another is held abandons that one, whose answer then answers
 		// nothing.
@@ -913,9 +909,9 @@ func (r *settleRun) poll() func() (model, tea.Cmd) {
 	below := r.m.sequence < r.known
 	told := updates.Resnapshot || len(updates.Items) > 0 || below
 	if updates.Resnapshot || len(updates.Items) == 0 && below {
-		r.history, r.known, r.knownFrom = r.history+1, 0, r.h.history
+		r.history, r.known = r.history+1, 0
 	} else if n := len(updates.Items); n > 0 && updates.Items[n-1].Sequence > r.known {
-		r.known, r.knownFrom = updates.Items[n-1].Sequence, r.h.history
+		r.known = updates.Items[n-1].Sequence
 	}
 	if told {
 		r.tell()
@@ -1100,7 +1096,7 @@ func (r *settleRun) release(i int, outcome error) {
 			r.toldIn = -1
 			r.hidden++
 		}
-		r.seen, r.known, r.knownFrom = readAt.history, snapshot.Sequence, readAt.history
+		r.seen, r.known = readAt.history, snapshot.Sequence
 	} else if applies && current {
 		r.seen = readAt.history
 	}
