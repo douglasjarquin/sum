@@ -222,6 +222,13 @@ func TestTheThreadMarksOnlyRowsItShows(t *testing.T) {
 // Review 4 finding P3 1: a snapshot older than the one shown is not
 // applied, so it neither resolves a lost acknowledgement nor says the
 // projection was resynchronized.
+//
+// This exercises the applySnapshot guard in isolation, with a synthetic
+// answer: readHost stamps no known sequence, which the client's request
+// does (request), so this answer carries 0 where the request the client
+// sent at 9 carries 9. The real answer to that request at 1 starts a new
+// history and applies (review 29 finding P3 1:
+// TestASnapshotBelowWhatTheClientKnewWhenSentResolvesTheLostAcknowledgement).
 func TestASnapshotOlderThanTheOneShownResolvesNothing(t *testing.T) {
 	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
 	h.sequence = 9

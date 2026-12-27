@@ -44,7 +44,10 @@ func newReadHost(connections ...store.Connection) *readHost {
 }
 
 // answer is the host's answer to the read m has in flight, sent in the
-// store history m is in now.
+// store history m is in now. It carries no known sequence, which the
+// client's request stamps (request), so a snapshot below what the client
+// knew is not taken as a replacement here: tests of that use the requests
+// the client sends (storeHost).
 func (h *readHost) answer(t *testing.T, m model) response {
 	t.Helper()
 	if !m.reads.inFlight {
