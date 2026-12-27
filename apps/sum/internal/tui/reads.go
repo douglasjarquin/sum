@@ -830,7 +830,10 @@ func (w written) between(after, through uint64) []pieceWrite {
 
 // pruneWritten forgets the writes no read asked for and not yet answered
 // can keep: those made before the oldest such read was asked for, or before
-// an owed recovery snapshot was (rule 2).
+// an owed recovery snapshot was (rule 2), and every whole write of a piece
+// followed by another, unless the read in flight was sent between the two.
+// Of the whole writes of a piece, kept reads only the last one up to the
+// sending of the read it keeps for, and the last one shown.
 func (m model) pruneWritten() model {
 	oldest := m.written.count
 	for kind := range readKinds {
@@ -838,13 +841,25 @@ func (m model) pruneWritten() model {
 			oldest = min(oldest, m.reads.askedAt[kind])
 		}
 	}
+	sent := uint64(0)
 	if m.reads.inFlight && m.reads.inFlightOrigin != readBackground {
-		oldest = min(oldest, m.reads.inFlightAsked)
+		oldest, sent = min(oldest, m.reads.inFlightAsked), m.reads.inFlightSent
 	}
 	if m.reads.owed {
 		oldest = min(oldest, m.reads.owedAt)
 	}
-	m.written.log = slices.DeleteFunc(slices.Clone(m.written.log), func(write pieceWrite) bool { return write.at <= oldest })
+	var last, lastSent [pieceKinds]uint64
+	for _, write := range m.written.log {
+		if write.whole() {
+			last[write.piece] = write.at
+			if write.at <= sent {
+				lastSent[write.piece] = write.at
+			}
+		}
+	}
+	m.written.log = slices.DeleteFunc(slices.Clone(m.written.log), func(write pieceWrite) bool {
+		return write.at <= oldest || write.whole() && write.at != last[write.piece] && write.at != lastSent[write.piece]
+	})
 	return m
 }
 

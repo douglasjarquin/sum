@@ -599,3 +599,41 @@ func TestTheWriteLogStaysBoundedWhileOffline(t *testing.T) {
 		t.Fatalf("the write log grew to %d writes", most)
 	}
 }
+
+// Review 17 limit P3 1: the same offline loop while a recovery snapshot is
+// owed, which pins every write since it was first asked for. The
+// reviewer's setup: hold the Connections list, lose an acknowledgement,
+// answer a quiet poll, which owes the recovery snapshot behind the list,
+// fail the next poll, which drops it unsent, and release the discarded
+// list. The log keeps, of the notices written since, only the latest,
+// which is all a snapshot sent later keeps.
+func TestTheWriteLogStaysBoundedWhileARecoverySnapshotIsOwed(t *testing.T) {
+	h := newReadHost(row("cn_a", "ae_1", "active", "ready"))
+	m := readsClientOn(t, h, "cn_a")
+	m, _ = m.gotoSurface("Connections")
+	list := h.answer(t, m)
+	m = update(t, m, response{command: "list-provider-questions"})
+	m = update(t, m, response{command: "pause-connection", connectionID: "cn_a", mutation: true, interactive: true, err: errors.New("connection refused")})
+	m = update(t, m, h.poll(m))
+	if !m.reads.owed || !m.reads.wanted[readSnapshot] {
+		t.Fatalf("setup: the recovery snapshot is not owed behind the list (reads %+v)", m.reads)
+	}
+	m = update(t, update(t, m, refused), list)
+	if !m.reads.owed || m.reads.inFlight || slices.Contains(m.reads.wanted[:], true) {
+		t.Fatalf("setup: the recovery snapshot is not owed unsent with nothing in flight (reads %+v)", m.reads)
+	}
+	unreachable := response{command: "list-results", interactive: true, err: errors.New("connection refused")}
+	most := 0
+	for range 1000 {
+		m = update(t, m, refused)
+		m, _ = m.gotoSurface("Results")
+		m = update(t, m, unreachable)
+		if !m.reads.owed || m.reads.inFlight {
+			t.Fatalf("setup: the recovery snapshot is no longer owed, or a read is in flight (reads %+v)", m.reads)
+		}
+		most = max(most, len(m.written.log))
+	}
+	if most > 2 {
+		t.Fatalf("the write log grew to %d writes", most)
+	}
+}
