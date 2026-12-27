@@ -27,7 +27,8 @@ import (
 //     background read (rule 9), whose request still runs on the host but
 //     whose answer is ignored.
 //  2. A lost host, reconnection or resynchronization discards the answer in
-//     flight as a failure (rule 6) and drops custody states
+//     flight as a failure, without resending it (rule 6), and drops custody
+//     states
 //     (invalidateReads); a lost host also drops, as failed, the reads the
 //     operator or the projection asked for that are not yet sent
 //     (dropAsked). A discarded answer's rows, custody state and grants are
@@ -45,17 +46,19 @@ import (
 //     its own (want), so a snapshot sent meanwhile, such as one a poll
 //     takes for an update it reports or Ctrl+R's, has its own window and
 //     pays the debt. Once a recovery snapshot was sent, rejected or lost,
-//     quiet polls do not ask for it again.
+//     quiet polls do not ask for it again; they still ask for the snapshot
+//     a later failed Results list owes, and for a confirmation.
 //     A snapshot that applies after an answer that wrote a list, board or
 //     item a snapshot carries was delivered while it was in flight leaves
 //     what that answer wrote (rule 9) and owes a confirmation (confirm):
 //     each answered poll asks for a snapshot while none is wanted or in
-//     flight, until one applies that owes none. The confirmation goes
-//     before the list of rule 5, so while the host rejects it the rows can
-//     stay failed.
+//     flight, until one applies that owes none; until then what that answer
+//     wrote can be older than the host's, or read from a replaced store. The
+//     confirmation goes before the list of rule 5, so while the host
+//     rejects it the rows can stay failed.
 //  3. Each applied snapshot or list reads the inspection and grant-list
-//     targets again, and forgets a target whose connection it lacks when it
-//     was sent after the target was set and no read the operator or the
+//     targets again, and forgets a target whose connection it lacks only
+//     when it was sent after the target was set and no read the operator or the
 //     projection asked for of that target is waiting (afterRows).
 //  4. Grants are kept for the grant-list target and shown on its row at the
 //     epoch shown (shownGrants). A grant change the client makes discards a
@@ -79,14 +82,17 @@ import (
 //  8. A typed read is pending (typedPending) until it is answered, fails,
 //     is superseded, or is dropped. A grant read asked for another
 //     connection supersedes a typed grant read: one not yet sent is
-//     replaced (want), and the newer read is pending only if the operator
-//     typed it too; one already sent stops being pending (applyGrants). A
+//     replaced (want), and the newer read is pending, and named if a loss
+//     drops it, only if the operator typed it too; one already sent stops
+//     being pending (applyGrants). A
 //     typed read is dropped when it is discarded in flight or when a lost
 //     host drops it unsent (dropAsked); those dropped unsent are named, by
 //     command, in a footer row of their own (droppedRow). A loss that drops
 //     a typed read restarts the row's wait: it stays until the host
 //     answers, with success or a rejection, a request the operator sent
-//     after that loss (answered, surfaceRead).
+//     after that loss (answered, surfaceRead); snapshots, connection reads
+//     the operator did not type, and the reads opening Connections do not
+//     end it.
 //  9. A background read wanted for idleRefreshInterval is overdue: it is
 //     sent before the reads the operator or the projection asked for that
 //     are not yet sent, and is not abandoned once sent; an idle list is
@@ -94,7 +100,11 @@ import (
 //     another such read or an overdue one is in flight; a background read in
 //     flight that is not overdue is abandoned for it and wanted again since
 //     it was first wanted (sendRead). Asked-for kinds take turns, which
-//     overdue reads do not move.
+//     overdue reads do not move. Each kind has one wanted bit, so asks for
+//     a snapshot, or for the same connection read, made while it waits are
+//     one request, read by the host when it is sent; the latest ask sets
+//     its window, apart from the re-ask of an owed snapshot (want,
+//     owedSnapshot).
 //     A read that waited is applied as if it had been sent when last asked
 //     for (kept, keepWritten), from the log of the pieces answers and the
 //     operator wrote (written). For the notice, the focused task group and
@@ -109,7 +119,10 @@ import (
 //     it was sent, and leaves, with their selections, those an answer wrote
 //     after it was sent, even when it starts a new store history, owing the
 //     confirmation of rule 2. What is not replaced is not installed, so
-//     selections are reconciled once, against what is shown.
+//     selections are reconciled once, against what is shown: a selection
+//     in a list the snapshot leaves stays while its row is shown, and
+//     memory and skills show only the rows of the active project, which a
+//     snapshot that replaces the projects can change.
 //     A snapshot of the history it was sent in, below the sequence the
 //     client knew when it sent it, starts a new history as a
 //     resynchronization does, before it is applied (handleResponse). A
