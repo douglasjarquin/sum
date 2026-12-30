@@ -81,9 +81,9 @@ func CredentialBindingSHA256(accountID string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// validCredentialSHA256 reports whether value is exactly a lowercase hex
+// ValidCredentialSHA256 reports whether value is exactly a lowercase hex
 // SHA-256 digest as carried by execution.json and the sidecar binding.
-func validCredentialSHA256(value string) bool {
+func ValidCredentialSHA256(value string) bool {
 	if len(value) != 64 {
 		return false
 	}

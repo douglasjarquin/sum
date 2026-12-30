@@ -167,18 +167,6 @@ func validExecutionAccount(account string) bool {
 	return true
 }
 
-func validExecutionCredentialSHA256(value string) bool {
-	if len(value) != 64 {
-		return false
-	}
-	for _, r := range value {
-		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 func engineExecutionIdentity(profile string) (engineExecutionConfig, error) {
 	identity := engineExecutionConfig{}
 	path := filepath.Join(profile, "execution.json")
@@ -213,7 +201,7 @@ func engineExecutionIdentity(profile string) (engineExecutionConfig, error) {
 	if err = json.Unmarshal(body, &identity, json.RejectUnknownMembers(true)); err != nil {
 		return identity, errors.New("engine execution identity is not valid JSON")
 	}
-	if identity.Provider != "openai-codex" || !validExecutionAccount(identity.Account) || !validModel(identity.Model) || !validExecutionToken(identity.Route, 128) || !validExecutionToken(identity.Template, 256) || !validExecutionCredentialSHA256(identity.CredentialSHA256) {
+	if identity.Provider != "openai-codex" || !validExecutionAccount(identity.Account) || !validModel(identity.Model) || !validExecutionToken(identity.Route, 128) || !validExecutionToken(identity.Template, 256) || !engine.ValidCredentialSHA256(identity.CredentialSHA256) {
 		return identity, errors.New("engine execution identity is incomplete or invalid")
 	}
 	return identity, nil
