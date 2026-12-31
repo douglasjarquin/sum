@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +22,8 @@ type fakeService struct {
 	t          *testing.T
 	dir        string
 	configured bool
+	// supervised says the running host is the service's own, not a foreground one.
+	supervised bool
 	calls      []string
 	host       *host.Host
 	done       chan error
@@ -53,6 +56,11 @@ func (f *fakeService) serve() error {
 	return nil
 }
 
+func (f *fakeService) start() error {
+	f.supervised = true
+	return f.serve()
+}
+
 func (f *fakeService) stop() error {
 	if f.host == nil {
 		return service.ErrNotRunning
@@ -72,18 +80,40 @@ func (f *fakeService) supervisor() supervisor {
 	}
 	return supervisor{
 		configured: func() (bool, error) { return f.configured, nil },
+		running:    func() (bool, error) { return f.supervised && f.host != nil, nil },
 		setup: record("setup", func() error {
 			f.configured = true
-			return f.serve()
+			return f.start()
 		}),
-		start: record("start", f.serve),
+		start: record("start", f.start),
 		stop:  record("stop", f.stop),
+		uninstall: record("uninstall", func() error {
+			f.configured = false
+			return nil
+		}),
 	}
 }
 
+// thisExecutable is the path a host served by this test binary reports.
+func thisExecutable(t *testing.T) string {
+	t.Helper()
+	executable, err := os.Executable()
+	if err == nil {
+		executable, err = filepath.EvalSymlinks(executable)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return executable
+}
+
 func (f *fakeService) ensure(build string) ([]string, error) {
+	return f.ensureFrom(build, thisExecutable(f.t))
+}
+
+func (f *fakeService) ensureFrom(build, executable string) ([]string, error) {
 	var statuses []string
-	err := ensureHost(f.socket(), build, f.supervisor(), func(status string) { statuses = append(statuses, status) })
+	err := ensureHost(f.socket(), build, executable, f.supervisor(), func(status string) { statuses = append(statuses, status) })
 	return statuses, err
 }
 
@@ -128,17 +158,28 @@ func TestLaunchLeavesAHostOfTheSameBuildRunning(t *testing.T) {
 	}
 }
 
-func TestLaunchRestartsASupervisedHostOfAnotherBuildOnce(t *testing.T) {
-	f := newFakeService(t)
-	f.configured = true
-	if err := f.serve(); err != nil {
-		t.Fatal(err)
+const otherBuild = "sum 9.9.9 (commit new)"
+
+func (f *fakeService) running(supervised bool) {
+	f.t.Helper()
+	serve := f.serve
+	if supervised {
+		serve = f.start
+	}
+	if err := serve(); err != nil {
+		f.t.Fatal(err)
 	}
 	if err := waitForHost(f.socket(), 5*time.Second); err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
+}
+
+func TestLaunchRestartsItsOwnSupervisedHostOfAnotherBuild(t *testing.T) {
+	f := newFakeService(t)
+	f.configured = true
+	f.running(true)
 	first := f.host
-	statuses, err := f.ensure("sum 9.9.9 (commit new)")
+	statuses, err := f.ensure(otherBuild)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,27 +194,47 @@ func TestLaunchRestartsASupervisedHostOfAnotherBuildOnce(t *testing.T) {
 	}
 }
 
-func TestLaunchUsesAnUnsupervisedHostOfAnotherBuildAsItIs(t *testing.T) {
-	f := newFakeService(t)
-	if err := f.serve(); err != nil {
-		t.Fatal(err)
-	}
-	if err := waitForHost(f.socket(), 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	statuses, err := f.ensure("sum 9.9.9 (commit new)")
-	if err != nil || len(f.calls) != 0 || len(statuses) != 0 {
-		t.Fatalf("calls %v, statuses %v, err %v", f.calls, statuses, err)
+func TestLaunchUsesAHostItShouldNotRestartAsItIs(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		configured, supervised bool
+		executable             string
+	}{
+		{name: "foreground host without a service definition"},
+		{name: "foreground host beside a stopped service", configured: true},
+		{name: "supervised host of another installation", configured: true, supervised: true, executable: "/elsewhere/lib/sum/sum"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeService(t)
+			f.configured = tc.configured
+			f.running(tc.supervised)
+			first := f.host
+			executable := tc.executable
+			if executable == "" {
+				executable = thisExecutable(t)
+			}
+			statuses, err := f.ensureFrom(otherBuild, executable)
+			if err != nil || len(f.calls) != 0 || len(statuses) != 0 || f.host != first {
+				t.Fatalf("calls %v, statuses %v, err %v", f.calls, statuses, err)
+			}
+		})
 	}
 }
 
-func TestLaunchReportsAServiceThatCannotBeSetUp(t *testing.T) {
+func TestLaunchRemovesAServiceDefinitionThatCannotStartAndPointsToTheForegroundHost(t *testing.T) {
 	f := newFakeService(t)
 	sv := f.supervisor()
 	refused := errors.New("no user service manager")
-	sv.setup = func() error { return refused }
-	if err := ensureHost(f.socket(), buildinfo.String(), sv, func(string) {}); !errors.Is(err, refused) {
+	sv.setup = func() error {
+		f.configured = true
+		return refused
+	}
+	err := ensureHost(f.socket(), buildinfo.String(), thisExecutable(t), sv, func(string) {})
+	if !errors.Is(err, refused) || !strings.Contains(err.Error(), "sum host run") {
 		t.Fatalf("setup failure: %v", err)
+	}
+	if f.configured || !reflect.DeepEqual(f.calls, []string{"uninstall"}) {
+		t.Fatalf("a definition that cannot start was kept: configured %t, calls %v", f.configured, f.calls)
 	}
 }
 

@@ -20,12 +20,16 @@ Each launch does what is needed before the terminal UI appears:
 
 - A released installation checks for a newer release at most once a day, installs it, and continues as the new version; offline or failed checks continue with the installed one.
 - The host user service is installed on first use and started when it is stopped.
-- A supervised host whose build differs from the `sum` that was launched is restarted once, which is how an update reaches the host.
+- The supervised host is restarted when it runs this same installation at another build, which is how an update reaches the host.
+  If the user service cannot start, as on a machine with no user service manager, the launch removes the definition it wrote and points to `sum host run`.
 - With no `--space`, the only space opens, several prompt for a choice, and a host with none opens `main`.
 
 An opening animation plays while this happens; any key skips it, and Esc or Ctrl+C leaves.
 Updating or restarting stops the host, so attempts in flight then are interrupted and recover as they do after any host restart.
-A host started with `sum host run` is never restarted by a launch.
+A launch never restarts a host started with `sum host run`, or a supervised host that runs another installation; it uses them as they are.
+An update does stop any running host, because it replaces the files that host runs from.
+The newest release is the highest `X.Y.Z` among the repository's 100 most recent releases; prereleases are ignored.
+Leaving the opening animation with Esc while the host is restarting can leave it stopped until the next launch.
 A development build (`sum version` reports `dev`) and a `sum` outside the `PREFIX/lib/sum` release layout never update themselves.
 No `sum-vX.Y.Z` release is published until a maintainer pushes such a tag; until then the installer reports that none exists.
 

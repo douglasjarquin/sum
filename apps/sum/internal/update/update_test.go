@@ -256,3 +256,86 @@ func TestDueAllowsOneCheckPerInterval(t *testing.T) {
 		t.Fatal("a stamp from the future suppresses the check")
 	}
 }
+
+func TestLatestIsTheHighestVersionWhateverTheListingOrder(t *testing.T) {
+	serveReleases(t, "1.9.1", "1.10.0", "1.2.0")
+	latest, err := Latest(testContext(t), t.TempDir())
+	if err != nil || latest != "1.10.0" {
+		t.Fatalf("latest = %q, %v", latest, err)
+	}
+}
+
+func TestADeadlineEndsACheckAgainstAServerThatNeverAnswers(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+	t.Setenv("SUM_RELEASES_URL", server.URL+"/releases")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if _, err := Latest(ctx, t.TempDir()); err == nil {
+		t.Fatal("a check against a silent server succeeded")
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("the check outlived its deadline by %s", elapsed)
+	}
+}
+
+func TestInstallRefusesToReplaceAnUnrelatedDirectory(t *testing.T) {
+	serveReleases(t, "1.2.0")
+	prefix := t.TempDir()
+	other := filepath.Join(prefix, "lib", "sum", "data")
+	if err := os.MkdirAll(filepath.Dir(other), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Install(testContext(t), prefix); err == nil || !strings.Contains(err.Error(), "refusing to replace it") {
+		t.Fatalf("install over an unrelated directory: %v", err)
+	}
+	if body, err := os.ReadFile(other); err != nil || string(body) != "other" {
+		t.Fatalf("unrelated directory changed: %q, %v", body, err)
+	}
+}
+
+func TestFirstInstallPutsTheCommandOnPathOnceAndLeavesNoStaging(t *testing.T) {
+	serveReleases(t, "1.2.0")
+	home := t.TempDir()
+	prefix := filepath.Join(home, ".local")
+	t.Setenv("HOME", home)
+	t.Setenv("ZDOTDIR", "")
+	t.Setenv("SHELL", "/bin/zsh")
+	line := "export PATH=\"" + prefix + "/bin:$PATH\"\n"
+	for attempt, want := range []string{"Added " + prefix + "/bin to PATH", "Open a new terminal"} {
+		out, err := run(testContext(t), prefix, "open")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Without a terminal the installer names the command instead of opening it.
+		if !strings.Contains(out, want) || !strings.Contains(out, "Run "+prefix+"/bin/sum to open Sum.") {
+			t.Fatalf("attempt %d output:\n%s", attempt, out)
+		}
+		rc, err := os.ReadFile(filepath.Join(home, ".zshrc"))
+		if err != nil || strings.Count(string(rc), line) != 1 {
+			t.Fatalf("attempt %d rc file: %q, %v", attempt, rc, err)
+		}
+	}
+	leftovers, err := filepath.Glob(filepath.Join(prefix, "lib", ".sum-install.*"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("staging directories left behind: %v, %v", leftovers, err)
+	}
+}
+
+func TestFirstInstallUnderAnotherShellPrintsThePathLine(t *testing.T) {
+	serveReleases(t, "1.2.0")
+	home := t.TempDir()
+	prefix := filepath.Join(home, ".local")
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/usr/bin/fish")
+	out, err := run(testContext(t), prefix, "open")
+	if err != nil || !strings.Contains(out, "Put "+prefix+"/bin first on PATH") {
+		t.Fatalf("output: %q, %v", out, err)
+	}
+}

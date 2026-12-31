@@ -171,7 +171,7 @@ chmod 700 "$install_dir"
 cp -R "$src/bin/." "$install_dir/"
 cp "$src/manifest.json" "$src/manifest.sha256" "$src/uninstall.sh" "$install_dir/"
 ln -s "../lib/sum/sum" "$link"
-printf 'sum installed; run %s host run or %s host setup\n' "$link" "$link"
+printf 'sum installed; run %s to open it\n' "$link"
 `
 
 const uninstallScript = `#!/bin/sh

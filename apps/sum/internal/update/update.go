@@ -1,7 +1,8 @@
 // Package update installs and updates the released application.
 //
-// The embedded install.sh is the one implementation of finding, verifying, and
-// installing a release. The website serves the same file for first installs.
+// The embedded install.sh finds, verifies, and installs a published release.
+// The website serves the same file for first installs. A release archive also
+// carries its own install.sh for a first install without network access.
 package update
 
 import (
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -62,6 +64,11 @@ func run(ctx context.Context, prefix, mode string) (string, error) {
 	cmd := exec.CommandContext(ctx, "sh", "-s", "--", mode)
 	cmd.Stdin = strings.NewReader(script)
 	cmd.Env = append(os.Environ(), "SUM_INSTALL_PREFIX="+prefix)
+	// The script's children hold its output pipes, so a deadline has to end
+	// the whole group for Run to return.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

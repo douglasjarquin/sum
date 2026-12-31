@@ -377,6 +377,11 @@ func (h *Host) serveClient(conn net.Conn) {
 				}
 				response.RouteInterpreter = report
 				response.HostBuild = buildinfo.String()
+				if executable, err := os.Executable(); err == nil {
+					if executable, err = filepath.EvalSymlinks(executable); err == nil {
+						response.HostExecutable = executable
+					}
+				}
 			case "list-spaces":
 				spaces, err := h.store.Spaces(context.Background())
 				if err != nil {

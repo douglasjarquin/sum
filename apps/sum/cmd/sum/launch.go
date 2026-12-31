@@ -22,11 +22,18 @@ const firstSpace = "main"
 
 // supervisor is the user-service surface a launch drives.
 type supervisor struct {
-	configured         func() (bool, error)
-	setup, start, stop func() error
+	configured, running           func() (bool, error)
+	setup, start, stop, uninstall func() error
 }
 
-var hostService = supervisor{configured: service.Configured, setup: service.Setup, start: service.Start, stop: service.Stop}
+var hostService = supervisor{
+	configured: service.Configured,
+	running: func() (bool, error) {
+		status, err := service.Status()
+		return status.Running, err
+	},
+	setup: service.Setup, start: service.Start, stop: service.Stop, uninstall: service.Uninstall,
+}
 
 // launchSpace reads the space from the arguments of a launch: none, or --space NAME.
 func launchSpace(args []string) (string, bool) {
@@ -45,8 +52,15 @@ func launch(base, dir, space string) error {
 		return err
 	}
 	socket := filepath.Join(dir, "host.sock")
-	err := tui.Intro(func(status func(string)) error {
-		return ensureHost(socket, buildinfo.String(), hostService, status)
+	executable, err := os.Executable()
+	if err == nil {
+		executable, err = filepath.EvalSymlinks(executable)
+	}
+	if err != nil {
+		return err
+	}
+	err = tui.Intro(func(status func(string)) error {
+		return ensureHost(socket, buildinfo.String(), executable, hostService, status)
 	})
 	if errors.Is(err, tui.ErrCanceled) {
 		return nil
@@ -93,9 +107,10 @@ func selfUpdate(base string) error {
 }
 
 // ensureHost leaves a host answering on socket. It installs the user service
-// on first use, starts a stopped one, and restarts a supervised host whose
-// build differs from build. A host running outside the supervisor is used as it is.
-func ensureHost(socket, build string, sv supervisor, status func(string)) error {
+// on first use and starts a stopped one. It restarts a running host only when
+// that host is the supervised service running executable at another build,
+// which is the state an update leaves; any other running host is used as it is.
+func ensureHost(socket, build, executable string, sv supervisor, status func(string)) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	response, err := protocol.Call(ctx, socket, protocol.Request{Command: "status"})
 	cancel()
@@ -107,11 +122,17 @@ func ensureHost(socket, build string, sv supervisor, status func(string)) error 
 		return configuredErr
 	}
 	if err == nil {
-		if response.HostBuild == build || !configured {
+		if response.HostBuild == build || response.HostExecutable != executable || !configured {
 			return nil
 		}
+		if running, runningErr := sv.running(); runningErr != nil || !running {
+			return runningErr
+		}
 		status("Restarting the host")
-		if err = stopHost(socket, sv); err != nil {
+		if err = sv.stop(); err != nil && !errors.Is(err, service.ErrNotRunning) {
+			return err
+		}
+		if err = waitForHostStop(socket, 10*time.Second); err != nil {
 			return err
 		}
 	}
@@ -120,25 +141,21 @@ func ensureHost(socket, build string, sv supervisor, status func(string)) error 
 		err = sv.start()
 	} else {
 		status("Setting up the host")
-		err = sv.setup()
+		if err = sv.setup(); err != nil {
+			// A definition that cannot start would fail every later launch the same way.
+			_ = sv.uninstall()
+		}
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("the host user service did not start: %w\nRun \"sum host run\" in another terminal to use Sum without the service", err)
 	}
 	return waitForHost(socket, 10*time.Second)
 }
 
-func stopHost(socket string, sv supervisor) error {
-	if err := sv.stop(); err != nil && !errors.Is(err, service.ErrNotRunning) {
-		return err
-	}
-	// A host started outside the supervisor answers the stop request itself.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_, _ = protocol.Call(ctx, socket, protocol.Request{Command: "stop"})
-	cancel()
-	deadline := time.Now().Add(10 * time.Second)
+func waitForHostStop(socket string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
 	for {
-		ctx, cancel = context.WithTimeout(context.Background(), 250*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 		_, err := protocol.Call(ctx, socket, protocol.Request{Command: "status"})
 		cancel()
 		if hostSocketAbsent(err) {
