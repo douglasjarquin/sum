@@ -74,6 +74,7 @@ func TestEveryCommandHelpFormExitsZero(t *testing.T) {
 	}{
 		{name: "root", want: "sum - operate the optional Sum Thread application"},
 		{name: "version", path: []string{"version"}, want: "usage: sum version"},
+		{name: "dev", path: []string{"dev"}, want: "usage: sum dev SPACE"},
 		{name: "host", path: []string{"host"}, want: "sum host - run and supervise"},
 		{name: "host setup", path: []string{"host", "setup"}, want: "usage: sum host setup"},
 		{name: "host start", path: []string{"host", "start"}, want: "usage: sum host start"},

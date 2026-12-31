@@ -117,6 +117,7 @@ func (target replyTarget) String() string {
 }
 
 type model struct {
+	development, reloading  bool
 	socket, space           string
 	outbox                  string
 	input                   textarea.Model
@@ -278,20 +279,76 @@ func (m *model) sizeComposer() {
 	m.input.SetHeight(composerHeight(height))
 }
 
+// ErrReload is what RunDevelopment returns when the operator pressed F5,
+// so the development launcher rebuilds the application and opens it again.
+var ErrReload = errors.New("reload development TUI")
+
 func Run(socket, space string) error {
-	input := newComposer()
-	outbox := filepath.Join(filepath.Dir(socket), "outbox")
-	pending, err := loadPending(outbox, space)
+	return run(socket, space, false)
+}
+
+// RunDevelopment runs the TUI as Run does, and F5 reloads it (reload).
+func RunDevelopment(socket, space string) error {
+	return run(socket, space, true)
+}
+
+func run(socket, space string, development bool) error {
+	m, err := newClient(socket, space, development)
 	if err != nil {
 		return err
 	}
-	m := model{socket: socket, space: space, outbox: outbox, input: input, width: 80, height: 24, pending: pending, surface: "Thread", replyTarget: threadReplyTarget(), taskGroup: store.GroupWaiting}
+	final, err := tea.NewProgram(m).Run()
+	if err == nil && final.(model).reloading {
+		return ErrReload
+	}
+	return err
+}
+
+// newClient is the client a launch opens: nothing read yet, the Thread
+// surface, and the send the outbox kept, if any.
+func newClient(socket, space string, development bool) (model, error) {
+	outbox := filepath.Join(filepath.Dir(socket), "outbox")
+	pending, err := loadPending(outbox, space)
+	if err != nil {
+		return model{}, err
+	}
+	m := model{development: development, socket: socket, space: space, outbox: outbox, input: newComposer(), width: 80, height: 24, pending: pending, surface: "Thread", replyTarget: threadReplyTarget(), taskGroup: store.GroupWaiting}
 	if pending != nil {
 		m.notice = lostSendNotice
 	}
 	m.sizeComposer()
-	_, err = tea.NewProgram(m).Run()
-	return err
+	return m, nil
+}
+
+// reload ends a development client for the launcher to rebuild and open
+// again, which also stops and restarts its private host. It ends the
+// client as Esc does, so nothing the client holds in memory reaches the
+// next one: the connection read in flight is abandoned with the host that
+// would answer it, the inspection and grant-list targets the operator set
+// (reads.go rule 3) and a saved view chosen as the results (results.go)
+// are forgotten, and the dropped-reads row ends. The next client opens as
+// any launch does: its first snapshot takes the read slot (initialSnapshot),
+// and the send the outbox kept comes back with its notice (newClient).
+//
+// What the operator is still waiting for refuses the reload instead, each
+// already on screen: a draft in the composer, and in the status line a
+// request the operator sent that the host has not answered (busy) and a
+// typed read that is pending (reads.go rule 8). The refusal changes only the notice,
+// a message the client shows on its own, so it records no write (rule 9)
+// and leaves the reads as they were.
+func (m model) reload() (model, tea.Cmd) {
+	switch {
+	case m.input.Value() != "":
+		m.notice = "Send or clear your draft before reloading"
+	case m.busy:
+		m.notice = "Wait for the host request in flight before reloading"
+	case m.reads.typedPending():
+		m.notice = "Wait for the pending read before reloading"
+	default:
+		m.reloading = true
+		return m, tea.Quit
+	}
+	return m, nil
 }
 
 func requestTimeout(command string) time.Duration {
@@ -982,6 +1039,9 @@ func (m model) handleKeyPress(msg tea.KeyPressMsg) (model, tea.Cmd) {
 		} else {
 			m.paletteEnterHeld = false
 		}
+	}
+	if key == "f5" && m.development {
+		return m.reload()
 	}
 	if key == "esc" {
 		return m, tea.Quit
