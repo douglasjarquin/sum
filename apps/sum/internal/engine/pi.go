@@ -79,7 +79,7 @@ func (p *Pi) Dispatch(ctx context.Context, attempt Attempt, emit func(Event) (st
 		// Signing into another account replaces the stable account claim, so the
 		// digest comparison fails closed here and inside the sidecar. Ordinary
 		// thread turns carry no execution identity and are never bound.
-		if !validCredentialSHA256(p.CredentialSHA256) {
+		if !ValidCredentialSHA256(p.CredentialSHA256) {
 			return outcome, errors.New("Pi backend has no resolvable execution credential binding")
 		}
 		digest, digestErr := CredentialBindingSHA256ForFile(filepath.Join(p.Profile, "auth.json"), attempt.Execution.Provider)
