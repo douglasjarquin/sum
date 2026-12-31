@@ -22,8 +22,8 @@ const firstSpace = "main"
 
 // supervisor is the user-service surface a launch drives.
 type supervisor struct {
-	configured, running           func() (bool, error)
-	setup, start, stop, uninstall func() error
+	configured, running func() (bool, error)
+	setup, start, stop  func() error
 }
 
 var hostService = supervisor{
@@ -32,7 +32,7 @@ var hostService = supervisor{
 		status, err := service.Status()
 		return status.Running, err
 	},
-	setup: service.Setup, start: service.Start, stop: service.Stop, uninstall: service.Uninstall,
+	setup: service.Setup, start: service.Start, stop: service.Stop,
 }
 
 // launchSpace reads the space from the arguments of a launch: none, or --space NAME.
@@ -141,10 +141,7 @@ func ensureHost(socket, build, executable string, sv supervisor, status func(str
 		err = sv.start()
 	} else {
 		status("Setting up the host")
-		if err = sv.setup(); err != nil {
-			// A definition that cannot start would fail every later launch the same way.
-			_ = sv.uninstall()
-		}
+		err = sv.setup()
 	}
 	if err != nil {
 		return fmt.Errorf("the host user service did not start: %w\nRun \"sum host run\" in another terminal to use Sum without the service", err)

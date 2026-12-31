@@ -223,3 +223,25 @@ exit 1
 		t.Fatalf("darwin enablement is misleading: %+v", status)
 	}
 }
+
+func TestDarwinSetupLeavesNoDefinitionWhenTheServiceCannotStart(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\necho 'Bootstrap failed: 125: Domain does not support specified action' >&2\nexit 125\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+	t.Setenv("HOME", root)
+	t.Setenv("SUM_STATE_DIR", filepath.Join(root, "state"))
+	t.Setenv("SUM_SERVICE_LABEL", "org.sum.test-cannot-start")
+	t.Setenv("SUM_HELPER_CHECKOUT", "")
+	if err := Setup(); err == nil || !strings.Contains(err.Error(), "launchctl bootstrap") {
+		t.Fatalf("setup without a launchd domain: %v", err)
+	}
+	if configured, err := Configured(); err != nil || configured {
+		t.Fatalf("a definition that cannot start was kept: %t, %v", configured, err)
+	}
+}

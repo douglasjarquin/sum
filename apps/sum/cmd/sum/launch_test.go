@@ -87,10 +87,6 @@ func (f *fakeService) supervisor() supervisor {
 		}),
 		start: record("start", f.start),
 		stop:  record("stop", f.stop),
-		uninstall: record("uninstall", func() error {
-			f.configured = false
-			return nil
-		}),
 	}
 }
 
@@ -221,20 +217,14 @@ func TestLaunchUsesAHostItShouldNotRestartAsItIs(t *testing.T) {
 	}
 }
 
-func TestLaunchRemovesAServiceDefinitionThatCannotStartAndPointsToTheForegroundHost(t *testing.T) {
+func TestLaunchPointsToTheForegroundHostWhenTheServiceCannotStart(t *testing.T) {
 	f := newFakeService(t)
 	sv := f.supervisor()
 	refused := errors.New("no user service manager")
-	sv.setup = func() error {
-		f.configured = true
-		return refused
-	}
+	sv.setup = func() error { return refused }
 	err := ensureHost(f.socket(), buildinfo.String(), thisExecutable(t), sv, func(string) {})
 	if !errors.Is(err, refused) || !strings.Contains(err.Error(), "sum host run") {
 		t.Fatalf("setup failure: %v", err)
-	}
-	if f.configured || !reflect.DeepEqual(f.calls, []string{"uninstall"}) {
-		t.Fatalf("a definition that cannot start was kept: configured %t, calls %v", f.configured, f.calls)
 	}
 }
 

@@ -339,3 +339,29 @@ func TestFirstInstallUnderAnotherShellPrintsThePathLine(t *testing.T) {
 		t.Fatalf("output: %q, %v", out, err)
 	}
 }
+
+func TestFirstInstallUnderBashKeepsAnExistingLoginFile(t *testing.T) {
+	serveReleases(t, "1.2.0")
+	home := t.TempDir()
+	prefix := filepath.Join(home, ".local")
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/bin/bash")
+	want := ".bashrc"
+	if runtime.GOOS == "darwin" {
+		// bash reads only the first login file that exists, so the line joins it.
+		want = ".profile"
+		if err := os.WriteFile(filepath.Join(home, want), []byte("existing\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := run(testContext(t), prefix, "open"); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := os.ReadFile(filepath.Join(home, want))
+	if err != nil || !strings.Contains(string(rc), prefix+"/bin:$PATH") {
+		t.Fatalf("%s: %q, %v", want, rc, err)
+	}
+	if _, err = os.Stat(filepath.Join(home, ".bash_profile")); err == nil {
+		t.Fatal("a .bash_profile was created beside an existing login file")
+	}
+}

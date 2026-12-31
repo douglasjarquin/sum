@@ -117,12 +117,24 @@ main() {
     rc=
     case ${SHELL:-} in
       */zsh) rc=${ZDOTDIR:-$HOME}/.zshrc ;;
-      # macOS terminals start bash as a login shell, which reads .bash_profile.
-      */bash) if [ "$os" = darwin ]; then rc=$HOME/.bash_profile; else rc=$HOME/.bashrc; fi ;;
+      */bash)
+        rc=$HOME/.bashrc
+        if [ "$os" = darwin ]; then
+          # macOS terminals start bash as a login shell, which reads only the
+          # first of these that exists; creating one would hide the others.
+          rc=$HOME/.bash_profile
+          for file in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+            if [ -e "$file" ]; then
+              rc=$file
+              break
+            fi
+          done
+        fi
+        ;;
     esac
     if [ -n "$rc" ] && grep -qsF "$line" "$rc"; then
       printf 'Open a new terminal to use the sum command.\n'
-    elif [ -n "$rc" ] && printf '\n# Sum\n%s\n' "$line" >>"$rc" 2>/dev/null; then
+    elif [ -n "$rc" ] && { printf '\n# Sum\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
       printf 'Added %s to PATH in %s; open a new terminal to use the sum command.\n' "$prefix/bin" "$rc"
     else
       printf 'Put %s first on PATH to use the sum command:\n  %s\n' "$prefix/bin" "$line"
