@@ -1,0 +1,67 @@
+name: Release sum
+
+on:
+  push:
+    # sum-vX.Y.Z only; sum-verify-v* tags belong to the verifier's release.
+    tags: ["sum-v[0-9]*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MISE_ENABLE_TOOLS: go,node
+      # Build only with the mise-pinned Go; never switch to another toolchain.
+      GOTOOLCHAIN: local
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a release tag on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # The installer finds releases by this exact tag form.
+          [[ "$TAG" =~ ^sum-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag $TAG is not sum-vX.Y.Z" >&2; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag is not on main" >&2; exit 1; }
+
+      - name: Set up pinned Go and Node
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+        with:
+          version: 2026.9.3
+          install_args: go node
+          cache: false
+
+      - name: Install pinned sidecar dependencies
+        run: mise run app:deps
+
+      - name: Build archives and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PATH="$(dirname "$(mise which go)"):$PATH" apps/sum/scripts/package-release.sh dist "${TAG#sum-v}"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Install or update:"
+            echo
+            echo '```sh'
+            echo "curl -fsSL https://douglasjarquin.github.io/sum/install.sh | sh"
+            echo '```'
+            echo
+            echo "An installed \`sum\` updates itself to this release the next time it opens."
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"

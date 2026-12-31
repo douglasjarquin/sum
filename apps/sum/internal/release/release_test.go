@@ -68,7 +68,8 @@ func moduleFixture(t *testing.T) string {
 			if item.IsDir() {
 				return os.MkdirAll(filepath.Join(target, rel), 0755)
 			}
-			if strings.HasSuffix(path, ".go") {
+			// install.sh is embedded by internal/update, so the module does not build without it.
+			if strings.HasSuffix(path, ".go") || rel == filepath.Join("internal", "update", "install.sh") {
 				copyFileForTest(t, path, filepath.Join(target, rel))
 			}
 			return nil

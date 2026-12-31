@@ -15,7 +15,6 @@ import (
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/redact"
 	"github.com/douglasjarquin/sum/apps/sum/internal/service"
-	"github.com/douglasjarquin/sum/apps/sum/internal/tui"
 )
 
 func main() {
@@ -76,6 +75,7 @@ func rootUsage() string {
 	return `sum - operate the optional Sum Thread application
 
 usage:
+  sum [--space NAME]
   sum host setup|start|run|status|stop|uninstall
   sum connections ...
   sum routines ...
@@ -90,7 +90,7 @@ usage:
   sum version
 
 Use "sum COMMAND --help", "sum COMMAND -h", or "sum COMMAND help" for
-command-specific usage. There is no separate "sum service" supervisor command;
+command-specific usage. With no command, sum opens the terminal UI. There is no separate "sum service" supervisor command;
 use the sum host service commands shown by "sum service --help".`
 }
 
@@ -148,10 +148,14 @@ func engineSubcommandUsage(sub string) string {
 }
 
 func tuiUsage() string {
-	return `usage: sum tui [--space NAME]
+	return `usage: sum [--space NAME]
+       sum tui [--space NAME]
 
-Open the operator terminal UI. Without --space, sum tui first prompts for a space.
-If no host is reachable, the TUI starts a configured supervised host when one exists.`
+Open the operator terminal UI. A released installation first updates itself to
+the newest release, at most once a day. The host user service is installed on
+first use, started when stopped, and restarted when its build differs from this
+one. Without --space, the only space opens, several prompt for a choice, and a
+host with none opens "main".`
 }
 
 func serviceUsage() string {
@@ -347,42 +351,12 @@ func run(args []string) error {
 		}
 		return errors.New("usage: sum engine login [MODEL] | logout")
 	}
-	if (len(args) == 1 && args[0] == "tui") || (len(args) == 3 && args[0] == "tui" && args[1] == "--space" && args[2] != "") {
-		socket := filepath.Join(dir, "host.sock")
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		_, statusErr := protocol.Call(ctx, socket, protocol.Request{Command: "status"})
-		cancel()
-		if statusErr != nil {
-			if !hostSocketAbsent(statusErr) {
-				return fmt.Errorf("cannot safely determine existing host state before starting the service: %w", statusErr)
-			}
-			configured, err := service.Configured()
-			if err != nil {
-				return err
-			}
-			if !configured {
-				return errors.New("host is not running; start it or opt in with sum host setup")
-			}
-			if err = service.Start(); err != nil {
-				return err
-			}
-			if err = waitForHost(socket, 5*time.Second); err != nil {
-				return err
-			}
-		}
-		space := ""
-		if len(args) == 3 {
-			space = args[2]
-		} else {
-			space, err = tui.Select(socket)
-			if err != nil {
-				return err
-			}
-			if space == "" {
-				return nil
-			}
-		}
-		return tui.Run(socket, space)
+	launchArgs := args
+	if len(args) != 0 && args[0] == "tui" {
+		launchArgs = args[1:]
+	}
+	if space, ok := launchSpace(launchArgs); ok {
+		return launch(base, dir, space)
 	}
 	if len(args) != 2 || args[0] != "host" {
 		return errors.New(rootUsage())
