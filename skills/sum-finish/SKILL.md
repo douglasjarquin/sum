@@ -164,7 +164,8 @@ Before merging, the lead confirms each step in the moment, in this order, and at
 
 1. The candidate is `complete`, the PR was marked ready and read back under [the default delivery flow](#default-delivery-flow), and no assignment can still push to its branch.
 2. The task note records that this task created the PR, with the PR URL, repository, base branch, and head branch recorded when it was created.
-3. The registry, read again now, still carries the same token on the task's project line; that line's checkout passes [the checkout check](../sum-projects/SKILL.md#check-a-checkout); the identity read from that checkout's `origin` equals the token's identity; and when the line records an identity, it equals the token's identity too.
+3. The registry, read again now, still carries the same token on the task's project line; that line's checkout passes [the checkout check](../sum-projects/SKILL.md#check-a-checkout); the token's identity equals the line's recorded identity; and [the identity command](../sum-projects/SKILL.md#read-the-identity) on that checkout prints exactly that identity, so the grant equals both the recorded and the live identity.
+   A recorded identity of `no-remote`, an `unverifiable` result, a failed command, or any other output is a difference.
    Any difference voids the grant until the user confirms it again under Projects.
 4. One read of the PR by its recorded URL, `gh pr view <url> --json url,state,isDraft,isCrossRepository,autoMergeRequest,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup`, shows all of these together:
    - the host, owner, and repository in `url` equal the granted identity;
