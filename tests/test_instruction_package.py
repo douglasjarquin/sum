@@ -1018,8 +1018,8 @@ class InstructionPackageTest(unittest.TestCase):
         for name, text in l4_texts.items():
             self.assertEqual([match.group(0) for match in advice.finditer(text)], [], name)
         # The stop report's rule is also pinned whole where the plan, the solution note, and the feature rows state it, with the
-        # plan's note on the Herdr app's Remove worktree, so a deleted sentence or a "no" turned into "the", which no pattern
-        # above can see, fails.
+        # plan's note on the Herdr app's Remove worktree and its preflight's worktree step, so a deleted sentence or a "no"
+        # turned into "the", which no pattern above can see, fails.
         pinned = {
             "plan": (plan, [
                 "- When the preflight stops, the lead's report says exactly what each finding is (the step, the path, ref, or object, and the count) and what it may hold that no remote has, names every step that did not run or could not finish and what is therefore unknown, and says that Sum changed nothing, that unregistering removes only the registry line, deletes nothing, and ends Sum's ability to check the clone or delete it, and that Sum will check again whenever the user asks while the project stays registered.",
@@ -1028,6 +1028,7 @@ class InstructionPackageTest(unittest.TestCase):
                 "- For the user: a clone that has been worked in usually stops the preflight, Sum then tells the user what it found and nothing more, and clearing it is the user's own Git work; a clone never worked in passes, unless its remote has changed since, the user's Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering is always available and deletes nothing.",
                 "  - Sum names no step to clear a finding (the lead's decision after review 5). Cost: a clone that has been worked in usually stops, Sum tells the user what it found and nothing more, and clearing it is the user's own Git work. The alternative, the lead naming routine steps with what each discards, was tried in repairs 2 to 4 and withdrawn, because each named step needed its own proof that it cannot lose work, and three reviews in a row found one that could.",
                 '- Removal: the app offers Remove worktree, a dialog that removes a linked worktree and blocks removal of a checkout it identifies as the main one; the removal preflight reports a linked worktree as a finding and names no step.',
+                "2. `git worktree list`: no linked worktree at all, including ones the Herdr app made; any linked worktree is a finding, so removal stops, the lead reports what it found and names no step, and Sum never removes the worktree.",
             ]),
             "solution note": (note, [
                 'When the preflight stops, report what it found and nothing more.',

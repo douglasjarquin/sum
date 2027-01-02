@@ -502,7 +502,7 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
 Removal preflight, all read-only:
 
 1. Task notes and `hc ls`: no unfinished assignment, queued work, or live terminal whose working directory is in the checkout or any of its worktrees.
-2. `git worktree list`: no linked worktree at all, including ones the Herdr app made; the user removes those through the app's Remove worktree, and Sum never does.
+2. `git worktree list`: no linked worktree at all, including ones the Herdr app made; any linked worktree is a finding, so removal stops, the lead reports what it found and names no step, and Sum never removes the worktree.
 3. `git --no-optional-locks status --porcelain --ignored --untracked-files=all --ignore-submodules=none` in the checkout: clean, with no untracked and no ignored files and no modified submodule.
    The flags are explicit because a user's configuration, such as `status.showUntrackedFiles=no` or a submodule's `ignore` setting, can otherwise hide entries.
    Ignored files can hold local configuration, data, or build output the user wants, so any entry is a finding.
