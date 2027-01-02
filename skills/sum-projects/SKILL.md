@@ -208,9 +208,8 @@ A line whose checkout no longer exists is unregistered the same way.
 *Delete a clone* removes a repository Sum made under `projects/` in this Sum checkout, and then its line.
 A directory under `projects/` that Sum did not make is never deleted.
 A checkout registered in place is never deleted, moved, or modified by remove; it can only be unregistered.
-A clone that has been worked in usually stops the preflight until the user takes routine steps that [the stop report](#removal-preflight) names; a clone never worked in passes, unless its remote has changed since, the user's Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering is always available and deletes nothing.
-Sum does not delete a clone while the preflight finds any of the last three, because no routine step resolves them.
-Whenever Sum will not delete a clone, because a check below or the preflight stopped, the lead never calls deleting its directory safe, in words or by implication, and never suggests deleting it: it says which step stopped and why, which checks did not run and what is therefore unknown, that unregistering removes only the registry line and deletes nothing, and that what to do with the directory is the user's decision.
+A clone that has been worked in usually stops the preflight, and [the stop report](#removal-preflight) then says what Sum found and nothing more, because clearing a finding is the user's own Git work; a clone never worked in passes, unless its remote has changed since, the user's Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering is always available and deletes nothing.
+Whenever Sum will not delete a clone, because a check below or the preflight stopped, the lead reports as [the stop report](#removal-preflight) says: it names no command or step for the user to take on the clone, deleting its directory included, and never says or implies that any action on it is safe.
 Delete only on the user's explicit instruction, in the moment, that names that project and asks for deletion.
 When the user named the project and asked for deletion, state the exact path and ask nothing further; otherwise ask once whether to unregister only or also delete, stating the exact path.
 Either way, say that two things cannot be checked from the clone: a program outside HC, such as an editor, a server, or a shell, that has it open, and another repository made with `git clone --shared` or `--reference` that borrows its objects.
@@ -243,7 +242,7 @@ The advertised commits go on standard input, each with its own `^`, because a re
 1. Helpers and terminals: no task note records unfinished or queued work in the clone or any of its worktrees, and `hc ls` shows no live terminal whose working directory is inside them, in a space the Herdr app made or not.
    `hc ls` lists only HC terminals, so a program outside HC is not checked, as remove says when it states the path.
 2. Worktrees: `git -C <path> worktree list --porcelain` lists only the clone itself.
-   Any linked worktree is a finding, including one the Herdr app made; Sum never removes it, and no step here reads the work in it, so when the lead names the app's Remove worktree as the user's step, it says that this discards the worktree's directory and any work in it that no commit holds.
+   Any linked worktree is a finding, including one the Herdr app made; Sum never removes it, and no step here reads its index or its working tree.
 3. Git directory: it holds no entry other than `HEAD`, `config`, `description`, `hooks`, `index`, `info`, `logs`, `objects`, `packed-refs`, `refs`, `sum-projects-made`, `FETCH_HEAD`, `ORIG_HEAD`, `COMMIT_EDITMSG`, `AUTO_MERGE`, and `REBASE_HEAD`.
    Every entry in `hooks` ends in `.sample`, `info` holds only `exclude` and `refs`, and `exclude` holds nothing but blank lines and lines that start with `#`.
    Git itself writes `AUTO_MERGE` after a rebase, cherry-pick, or revert, `REBASE_HEAD` after a rebase that stopped on a conflict, and `info/refs` when it collects garbage: the first two each name one object, which step 7 reads, and `info/refs` lists the refs that steps 7 and 8 read, so none of them holds anything of the user's.
@@ -274,16 +273,16 @@ The advertised commits go on standard input, each with its own `^`, because a re
 Any finding, any command that fails where a step expects success, and any output the lead cannot interpret with certainty stops removal.
 Report it, change nothing, and keep the clone and its line until the user decides.
 Never make the preflight pass by forcing, stashing, resetting, cleaning, fetching, pruning, expiring reflogs, collecting garbage, or deleting anything; the user resolves each finding.
-When a finding has a routine resolution, name it in the report as a step the user can take and say what it would discard, but never take it, and never present it, or any deleting, pruning, or garbage collection, as safe while a step has not run or has not passed; when several apply, name them in this order, because collecting garbage keeps what a branch or a reflog still holds:
+Report each finding exactly as found: the step, the path, ref, or object it names, how many there are, and what it may hold that no remote has.
+Name every step that did not run or could not finish, with what is therefore unknown:
 
-- A local branch that is not reached, or a local tag that no remote advertises: the user pushes it, which keeps its work on the remote; only when the user knows the remote already has that work, such as a branch whose pull request the forge squash-merged, the user deletes it instead, which discards it and, after the steps below, the commits only it holds.
-- A remote-tracking ref that is not reached, or an advertised commit missing from the clone: the user fetches with pruning, which discards the remote-tracking refs of branches the remote deleted and, after the steps below, the commits only they hold.
-- A commit held only by a reflog, as after an amend or a rebase: when the user wants to keep it, they put a branch on it and push that branch; otherwise the user expires every reflog's unreachable entries now, which discards those entries, including every stash entry but the newest, and, after the next step, the commits only they hold.
-- An unreachable object: the user collects garbage, pruning now, which discards every unreachable object, including content that was staged and then discarded before any commit.
-- A named file, such as ignored build output, an untracked file, or a hook: the user removes it, which discards it.
+- When remove's step 1 fails, the preflight did not run, so nothing is known about the work the clone holds.
+- After a finding in step 2, no step reads a linked worktree's index or working tree, so its uncommitted and untracked work is unknown.
+- After a finding in step 3, steps 4 to 9 did not run, so whether the clone holds uncommitted, untracked, or ignored work, commits or tags that no remote has, stashes, unreachable objects, an initialized submodule's commits, or large-file content is unknown.
+- When step 5 fails, the advertised commits are missing or incomplete, so step 7's reach and reflog tests and step 8 cannot finish: whether a remote has the clone's branches, the commits its reflogs hold, and its tags is unknown, and the lead reports them as unknown, not as missing from a remote.
 
-Report which step stopped removal and why, and name every step that did not run or could not finish, with what is therefore unknown: after a finding in step 3, steps 4 to 9 did not run, so whether the clone holds uncommitted, untracked, or ignored work, commits or tags that no remote has, stashes, or unreachable objects is unknown.
-Two findings have no routine resolution: an `lfs` directory in step 3, with the hooks and configuration keys Git LFS writes beside it, and in step 4 a symlink leading outside the clone that `git -C <path> ls-files` lists.
-For either, name no step to take; as for every clone Sum will not delete, never suggest deleting the directory or call it safe, say that unregistering removes only the registry line and deletes nothing, and leave what to do with the directory to the user.
-Report any other finding with what its step says the user can do, if anything, and with every finding, offer to unregister instead.
+Say that Sum changed nothing, that unregistering removes only the registry line and deletes nothing, and that Sum will check again whenever the user asks.
+Name no command, no step, and no order of steps for the user to take on the clone, and never say or imply that any action on it is safe, because a step that looks routine can itself lose the work the stop protects.
+If the user asks how to clear a finding, explain what the finding is and what Git keeps there, and still recommend nothing destructive; what the user does in their own clone is theirs.
+With every finding, offer to unregister instead.
 If the preflight was interrupted, or anything may have changed the clone since it ran, run it again instead of reusing an earlier read.
