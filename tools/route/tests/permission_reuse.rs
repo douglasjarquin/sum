@@ -2,6 +2,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/executable.rs"]
+mod executable;
 
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -30,8 +32,7 @@ impl Lab {
         let lab = Lab { root };
         for program in ["devin", "grok", "codex"] {
             let path = lab.root.join("bin").join(program);
-            fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            executable::write_executable(&path, "#!/bin/sh\nexit 0\n");
         }
         lab
     }
@@ -837,15 +838,13 @@ fn local_machine() -> String {
 
 fn write_fresh_remainder(lab: &Lab) -> PathBuf {
     let fake = lab.root.join("bin").join("remainder");
-    fs::write(
+    executable::write_executable(
         &fake,
         r#"#!/bin/sh
 observed=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
 printf '%s\n' "{\"schema_version\":\"v1\",\"provider\":\"${2}\",\"profile\":\"default\",\"account\":{\"last_observed\":\"account:test\",\"binding\":\"verified\"},\"source\":{\"kind\":\"test\",\"name\":\"test\"},\"observed_at\":\"${observed}\",\"freshness\":\"fresh\",\"outcome\":\"complete\",\"windows\":[]}"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     fake
 }
 
@@ -943,7 +942,7 @@ fn codex_exact_cli_args(
 fn logging_fresh_remainder(lab: &Lab) -> (PathBuf, PathBuf) {
     let bin = lab.root.join("remainder-logging");
     let log = lab.root.join("remainder-env.log");
-    fs::write(
+    executable::write_executable(
         &bin,
         format!(
             r#"#!/bin/sh
@@ -955,9 +954,7 @@ printf '%s\n' "{{\"schema_version\":\"v1\",\"provider\":\"${{2}}\",\"profile\":\
 "#,
             log.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (bin, log)
 }
 
@@ -1374,7 +1371,7 @@ web_search = "disabled"
         let args = codex_exact_cli_args(&lab, "codex-restricted-profile", fixed, None);
         let log = lab.root.join("named-profile-collector.log");
         let bin = lab.root.join("remainder-profile-logging");
-        fs::write(
+        executable::write_executable(
             &bin,
             format!(
                 r#"#!/bin/sh
@@ -1385,9 +1382,7 @@ printf 'profile=%s codex=%s
                 log.display(),
                 fresh_account_script("account:test")
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
             .args(args)
             .args([
@@ -1930,8 +1925,7 @@ fn old_task_grant_does_not_cover_retargeted_executable_or_changed_context() {
     let alternate_dir = lab.root.join("alternate-bin");
     fs::create_dir_all(&alternate_dir).unwrap();
     let alternate = alternate_dir.join("devin");
-    fs::write(&alternate, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&alternate, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write_executable(&alternate, "#!/bin/sh\nexit 0\n");
     fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&alternate, &link).unwrap();
     policy["templates"]["devin-linked"] = lab.candidate("devin-linked");
@@ -4949,12 +4943,10 @@ impl TapWrite for PathBuf {
 fn counting_remainder(lab: &Lab, body: &str) -> (PathBuf, PathBuf) {
     let count = lab.root.join("collector-count");
     let bin = lab.root.join("remainder-counting");
-    fs::write(
+    executable::write_executable(
         &bin,
         format!("#!/bin/sh\necho x >> '{}'\n{}", count.display(), body),
-    )
-    .unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (bin, count)
 }
 

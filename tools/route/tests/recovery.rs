@@ -2,6 +2,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/executable.rs"]
+mod executable;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -719,8 +721,7 @@ impl SelectorLab {
         fs::create_dir_all(root.join("templates")).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
         let devin = root.join("bin/devin");
-        fs::write(&devin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&devin, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&devin, "#!/bin/sh\nexit 0\n");
         let lab = Self { root };
         for name in ["first", "second"] {
             lab.write_template(name, "Task body.\n");
@@ -2439,15 +2440,13 @@ fn fixed_named_zero_capacity_matches_automatic_concurrency_and_skips_collection(
         let evidence = devin_remainder_evidence("verified", "fresh", None);
         let calls = lab.root.join("capacity-collector-calls");
         let stub = lab.root.join("remainder-capacity-stub");
-        fs::write(
+        executable::write_executable(
             &stub,
             format!(
                 "#!/bin/sh\necho called >> '{}'\ncat <<'EOF'\n{evidence}\nEOF\n",
                 calls.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let helpers = lab.root.join("helpers-zero-capacity.json");
         if fixed {
             fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
@@ -2506,8 +2505,7 @@ fn fixed_argv_zero_allowance_blocks_without_named_policy_or_borrowed_argv_policy
         evidence_value["windows"][0]["limits"][0]["amount"] = json!(0.0);
         let evidence = evidence_value.to_string();
         let stub = lab.root.join("remainder-zero-stub");
-        fs::write(&stub, format!("#!/bin/sh\ncat <<'EOF'\n{evidence}\nEOF\n")).unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&stub, format!("#!/bin/sh\ncat <<'EOF'\n{evidence}\nEOF\n"));
         let helpers = lab.root.join("helpers-argv-zero.json");
         fs::write(
             &helpers,
@@ -2552,8 +2550,7 @@ fn fixed_argv_zero_allowance_blocks_without_named_policy_or_borrowed_argv_policy
     evidence_value["windows"][0]["limits"][0]["amount"] = json!(0.0);
     let evidence = evidence_value.to_string();
     let stub = lab.root.join("remainder-named-zero-stub");
-    fs::write(&stub, format!("#!/bin/sh\ncat <<'EOF'\n{evidence}\nEOF\n")).unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write_executable(&stub, format!("#!/bin/sh\ncat <<'EOF'\n{evidence}\nEOF\n"));
     let helpers = lab.root.join("helpers-named-zero.json");
     fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
     let input = lab.recovery_input(json!([prelaunch_attempt()]));
@@ -2585,12 +2582,10 @@ fn fixed_argv_zero_allowance_blocks_without_named_policy_or_borrowed_argv_policy
 
     let available = devin_remainder_evidence("verified", "fresh", None);
     let available_stub = lab.root.join("remainder-argv-available-stub");
-    fs::write(
+    executable::write_executable(
         &available_stub,
         format!("#!/bin/sh\ncat <<'EOF'\n{available}\nEOF\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&available_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let argv_helpers = lab.root.join("helpers-argv-available.json");
     fs::write(
         &argv_helpers,
@@ -3102,16 +3097,14 @@ fn fixed_recovery_collects_live_allowance_for_fixed_context() {
         .replace("\"provider\": \"codex\"", "\"provider\": \"devin\"");
     let stub = lab.root.join("remainder-stub");
     let calls = lab.root.join("remainder-calls");
-    fs::write(
+    executable::write_executable(
         &stub,
         format!(
             "#!/bin/sh\necho \"$@\" >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
             calls.display(),
             fixture
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let helpers = lab.root.join("helpers-fixed-live.json");
     fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
     let input = lab.recovery_input(json!([prelaunch_attempt()]));
@@ -3348,16 +3341,14 @@ fn fixed_live_collection_uses_frozen_launch_and_skips_permanent_foreign_mapping(
         .replace("\"provider\":\"codex\"", "\"provider\":\"devin\"")
         .replace("\"provider\": \"codex\"", "\"provider\": \"devin\"");
     let mutating = lab.root.join("remainder-mutating");
-    fs::write(
+    executable::write_executable(
         &mutating,
         format!(
             "#!/bin/sh\necho mutation >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
             lab.root.join("templates/second.md").display(),
             fixture
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&mutating, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let helpers = lab.root.join("helpers-frozen.json");
     fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
     let input = lab.recovery_input(json!([prelaunch_attempt()]));
@@ -3386,12 +3377,10 @@ fn fixed_live_collection_uses_frozen_launch_and_skips_permanent_foreign_mapping(
     fs::write(&policy, serde_json::to_string(&value).unwrap()).unwrap();
     let calls = lab.root.join("foreign-calls");
     let stub = lab.root.join("remainder-foreign-stub");
-    fs::write(
+    executable::write_executable(
         &stub,
         format!("#!/bin/sh\necho called >> '{}'\nexit 1\n", calls.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let helpers = lab.root.join("helpers-foreign-live.json");
     fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
     let input = lab.recovery_input(json!([prelaunch_attempt()]));
@@ -3572,16 +3561,14 @@ fn fixed_live_collection_skips_static_ineligibility_but_not_argv_only() {
         .replace("\"provider\": \"codex\"", "\"provider\": \"devin\"");
     let stub = lab.root.join("remainder-static-stub");
     let calls = lab.root.join("remainder-static-calls");
-    fs::write(
+    executable::write_executable(
         &stub,
         format!(
             "#!/bin/sh\necho \"$@\" >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
             calls.display(),
             fixture
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let helpers = lab.root.join("helpers-static-fixed.json");
     fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
     let input = lab.recovery_input(json!([prelaunch_attempt()]));
@@ -3760,16 +3747,14 @@ fn argv_only_fixed_recovery_ignores_unrelated_named_argv_policy_for_live_collect
         .replace("\"provider\": \"codex\"", "\"provider\": \"devin\"");
     let stub = lab.root.join("remainder-argv-stub");
     let calls = lab.root.join("remainder-argv-calls");
-    fs::write(
+    executable::write_executable(
         &stub,
         format!(
             "#!/bin/sh\necho \"$@\" >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
             calls.display(),
             fixture
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let policy = lab.write_policy();
     let mut policy_value: Value =
         serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
@@ -3984,16 +3969,14 @@ fn machine_live_fixture(lab: &SelectorLab) -> (PathBuf, PathBuf, Vec<String>) {
         .expect("verified account identity");
     let stub = lab.root.join("remainder-machine-stub");
     let calls = lab.root.join("remainder-machine-calls");
-    fs::write(
+    executable::write_executable(
         &stub,
         format!(
             "#!/bin/sh\nprintf 'called\\n' >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
             calls.display(),
             evidence
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let helpers = lab.root.join("helpers-machine-allowlisted.json");
     fs::write(&helpers, r#"{"build":{"template":"second"}}"#).unwrap();
     let input_path = lab.recovery_input(json!([prelaunch_attempt()]));
@@ -4745,15 +4728,13 @@ fn write_calling_remainder_stub(lab: &SelectorLab, name: &str) -> (PathBuf, Path
     let calls = lab.root.join(format!("{name}-calls"));
     let stub = lab.root.join(name);
     let evidence = devin_remainder_evidence("verified", "fresh", None);
-    fs::write(
+    executable::write_executable(
         &stub,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"${{DEVIN_HOME:-unset}}\" >> '{}'\ncat <<'EOF'\n{evidence}\nEOF\n",
             calls.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (stub, calls)
 }
 

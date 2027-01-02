@@ -2,6 +2,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/executable.rs"]
+mod executable;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -33,8 +35,7 @@ impl Lab {
 
     fn program(&self, name: &str) -> String {
         let path = self.root.join("bin").join(name);
-        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&path, "#!/bin/sh\nexit 0\n");
         path.to_string_lossy().into_owned()
     }
 
@@ -1154,7 +1155,7 @@ fn codex_symlink_identity_and_retargeting_are_bound() {
     );
 
     let retarget = lab.bin("codex-1.2.3");
-    fs::copy(&codex, &retarget).unwrap();
+    executable::write_executable(Path::new(&retarget), fs::read(&codex).unwrap());
     fs::remove_file(&worker).unwrap();
     symlink(&retarget, &worker).unwrap();
     let retargeted = lab.decide(&request("review"), Some(&policy), Some(facts));
@@ -1188,7 +1189,10 @@ fn conflicting_or_unknown_symlink_harness_identity_fails_closed() {
     );
 
     let unknown_target = lab.bin("agent-host");
-    fs::copy(lab.bin("codex"), &unknown_target).unwrap();
+    executable::write_executable(
+        Path::new(&unknown_target),
+        fs::read(lab.bin("codex")).unwrap(),
+    );
     let unknown = alias_dir.join("worker");
     symlink(&unknown_target, &unknown).unwrap();
     lab.template_body(
@@ -2754,7 +2758,7 @@ fn codex_companion_binary_never_qualifies_through_a_supported_symlink_name() {
     let lab = Lab::new();
     lab.inventory();
     let companion = lab.bin("codex-code-mode-host");
-    fs::copy(lab.bin("codex"), &companion).unwrap();
+    executable::write_executable(Path::new(&companion), fs::read(lab.bin("codex")).unwrap());
     let aliases = lab.root.join("aliases");
     fs::create_dir_all(&aliases).unwrap();
     let supported_name = aliases.join("codex");
@@ -2801,15 +2805,14 @@ fn versioned_grok_companion_suffixes_fail_closed_in_selection() {
             ".grok/downloads/agent-host-1.2.3-mcp-server",
         ),
     ] {
-        let executable = lab.root.join(relative);
-        fs::create_dir_all(executable.parent().unwrap()).unwrap();
-        fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let program = lab.root.join(relative);
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        executable::write_executable(&program, "#!/bin/sh\nexit 0\n");
         lab.template_body(
             name,
             &format!(
                 "'{}' '--permission-mode' 'bypassPermissions'",
-                executable.to_string_lossy()
+                program.to_string_lossy()
             ),
             "A versioned companion suffix is not a platform package.",
         );
@@ -2822,7 +2825,7 @@ fn versioned_grok_companion_suffixes_fail_closed_in_selection() {
             "{name} pin"
         );
 
-        let canonical = fs::canonicalize(&executable)
+        let canonical = fs::canonicalize(&program)
             .unwrap()
             .to_string_lossy()
             .into_owned();
@@ -3773,16 +3776,14 @@ fn live_collection_uses_the_selected_role_template_credential_context() {
     let fake = lab.root.join("bin").join("remainder");
     let capture = lab.root.join("remainder-capture");
     let envelope = r#"{"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[]}"#;
-    fs::write(
+    executable::write_executable(
         &fake,
         format!(
             "#!/bin/sh\nprintf 'profile=%s home=%s\\n' \"$4\" \"$GROK_HOME\" > '{}'\nprintf '%s' '{}'\n",
             capture.display(),
             envelope
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let (code, _, stderr) = cli_full(
         &lab,
         &[
@@ -3821,15 +3822,13 @@ fn changed_unapproved_home_never_reaches_live_remainder_and_env_unset_is_enforce
     fs::write(&grok_template, changed).unwrap();
     let fake = lab.root.join("bin").join("remainder");
     let capture = lab.root.join("capture");
-    fs::write(
+    executable::write_executable(
         &fake,
         format!(
             "#!/bin/sh\necho invoked > '{}'\nprintf '%s' '{{}}'\n",
             capture.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let (code, _, _) = cli_full(
         &lab,
         &[
@@ -3867,16 +3866,14 @@ fn changed_unapproved_home_never_reaches_live_remainder_and_env_unset_is_enforce
     let fake = lab.root.join("bin").join("remainder");
     let capture = lab.root.join("capture");
     let envelope = r#"{"schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],"diagnostics":[]}"#;
-    fs::write(
+    executable::write_executable(
         &fake,
         format!(
             "#!/bin/sh\nprintf 'home=%s\\n' \"${{DEVIN_HOME+set}}\" > '{}'\nprintf '%s' '{}'\n",
             capture.display(),
             envelope
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_sum-route"))
         .args([
             "select",

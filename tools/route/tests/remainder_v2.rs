@@ -1,5 +1,7 @@
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/executable.rs"]
+mod executable;
 
 use sum_route::remainder::{AllowancePolicy, AllowanceStatus, AllowanceValue, EvidenceSet};
 
@@ -317,19 +319,16 @@ fn malformed_timestamp_bytes_are_rejected_without_panicking() {
 
 #[test]
 fn exit_130_envelope_preserves_cancellation_and_unrelated_exit2_never_falls_back() {
-    use std::os::unix::fs::PermissionsExt;
     let root = common::canonical_fixture_root("remainder-invoke");
     let cancel = root.join("cancel-remainder");
     let envelope = serde_json::json!({
         "schema_version":"v2","outcome":"unavailable","observations":[],"observation_metadata":[],
         "diagnostics":[{"category":"cancellation","origin":"producer","provider":"codex","profile":"default","failure_kind":"transient","retry_at":"2999-01-01T00:00:00Z","provider_retry_at":"2999-01-01T00:00:30Z","message":"cancelled"}]
     }).to_string();
-    std::fs::write(
+    executable::write_executable(
         &cancel,
         format!("#!/bin/sh\nprintf '%s' '{}' \nexit 130\n", envelope),
-    )
-    .unwrap();
-    std::fs::set_permissions(&cancel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let set = sum_route::remainder::invoke_with_context("codex", &cancel, "default", &[]);
     assert_eq!(set.envelope_outcome.as_deref(), Some("unavailable"));
     assert_eq!(set.typed_diagnostics[0].category, "cancellation");
@@ -340,15 +339,13 @@ fn exit_130_envelope_preserves_cancellation_and_unrelated_exit2_never_falls_back
 
     let usage = root.join("usage-remainder");
     let count = root.join("count");
-    std::fs::write(
+    executable::write_executable(
         &usage,
         format!(
             "#!/bin/sh\necho \"$6\" >> '{}'\necho 'invalid command usage: invalid profile --format json-v2' >&2\nexit 2\n",
             count.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&usage, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let set = sum_route::remainder::invoke_with_context("codex", &usage, "default", &[]);
     assert!(set.observations.is_empty());
     assert_eq!(

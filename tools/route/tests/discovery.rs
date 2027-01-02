@@ -2,6 +2,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/executable.rs"]
+mod executable;
 
 use std::fs;
 use std::io::Read;
@@ -80,6 +82,10 @@ fn copy_tree(source: &Path, destination: &Path) {
     }
 }
 
+fn install_real_binary_at(path: &Path) {
+    executable::write_executable(path, fs::read(env!("CARGO_BIN_EXE_sum-route")).unwrap());
+}
+
 struct Lab {
     root: PathBuf,
     checkout: PathBuf,
@@ -133,12 +139,11 @@ impl Lab {
     }
 
     fn install_real_binary(&self) {
-        fs::copy(env!("CARGO_BIN_EXE_sum-route"), &self.artifact).unwrap();
+        install_real_binary_at(&self.artifact);
     }
 
     fn install_script(&self, body: &str) {
-        fs::write(&self.artifact, body).unwrap();
-        fs::set_permissions(&self.artifact, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&self.artifact, body);
     }
 
     fn discover(&self, extra: &[&str]) -> Value {
@@ -286,8 +291,7 @@ fn available_from_target_worktree_and_fake_path_binary_is_ignored() {
     let fake_bin = lab.root.join("fake-bin");
     fs::create_dir_all(&fake_bin).unwrap();
     let fake = fake_bin.join("sum-route");
-    fs::write(&fake, "#!/bin/sh\nprintf 'fake\\n'\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write_executable(&fake, "#!/bin/sh\nprintf 'fake\\n'\n");
     let path = format!(
         "{}:{}",
         fake_bin.display(),
@@ -336,8 +340,7 @@ fn absent_canonical_artifact_is_absent_even_when_path_has_sum_route() {
     let fake_bin = lab.root.join("fake-bin");
     fs::create_dir_all(&fake_bin).unwrap();
     let fake = fake_bin.join("sum-route");
-    fs::write(&fake, "#!/bin/sh\nprintf 'fake\\n'\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write_executable(&fake, "#!/bin/sh\nprintf 'fake\\n'\n");
     let path = format!(
         "{}:{}",
         fake_bin.display(),
@@ -711,7 +714,7 @@ fn symlinked_artifact_or_parent_directory_is_never_available() {
     let outside = lab.root.join("outside");
     fs::create_dir_all(&outside).unwrap();
     let outside_binary = outside.join("sum-route");
-    fs::copy(&lab.artifact, &outside_binary).unwrap();
+    install_real_binary_at(&outside_binary);
     fs::remove_file(&lab.artifact).unwrap();
     symlink(&outside_binary, &lab.artifact).unwrap();
     let result = lab.discover(&[]);
@@ -729,7 +732,7 @@ fn symlinked_artifact_or_parent_directory_is_never_available() {
     let real_release = lab.route.join("target/release");
     let outside_release = lab.root.join("outside-release");
     fs::create_dir_all(&outside_release).unwrap();
-    fs::copy(&lab.artifact, outside_release.join("sum-route")).unwrap();
+    install_real_binary_at(&outside_release.join("sum-route"));
     fs::remove_file(&lab.artifact).unwrap();
     fs::remove_dir(&real_release).unwrap();
     symlink(&outside_release, &real_release).unwrap();
@@ -1160,8 +1163,7 @@ fn install_selecting_template(lab: &Lab) -> PathBuf {
     fs::create_dir_all(&templates).unwrap();
     fs::create_dir_all(&bin).unwrap();
     let codex = bin.join("codex");
-    fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write_executable(&codex, "#!/bin/sh\nexit 0\n");
     fs::write(
         templates.join("worker.md"),
         format!(
@@ -1829,7 +1831,7 @@ fn delayed_remainder_fixture(lab: &Lab, delay_seconds: u32) -> PathBuf {
     )
     .unwrap();
     let producer = lab.root.join("remainder");
-    fs::write(
+    executable::write_executable(
         &producer,
         format!(
             "#!/bin/sh
@@ -1838,9 +1840,7 @@ cat '{}'
 ",
             evidence.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&producer, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     producer
 }
 
@@ -1916,8 +1916,7 @@ fn live_remainder_selection_uses_the_bounded_live_default_and_explicit_timeout_w
 fn flag_shaped_policy_operand_keeps_the_non_live_default_deadline() {
     let lab = Lab::new();
     let real = lab.root.join("real-sum-route");
-    fs::copy(env!("CARGO_BIN_EXE_sum-route"), &real).unwrap();
-    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    install_real_binary_at(&real);
     lab.install_script(&format!(
         "#!/bin/sh\nif [ \"$1\" = contract ]; then exec '{}' contract; fi\nsleep 6\nexec '{}' \"$@\"\n",
         real.display(), real.display()
@@ -4059,8 +4058,7 @@ fn fixed_argv_selection_accepts_canonical_identity_through_symlinked_bin_directo
         let usr_bin = lab.root.join("usr/bin");
         fs::create_dir_all(&usr_bin).unwrap();
         let real_program = usr_bin.join("codex");
-        fs::write(&real_program, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&real_program, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&real_program, "#!/bin/sh\nexit 0\n");
         std::os::unix::fs::symlink(&usr_bin, lab.root.join("bin")).unwrap();
         let linked_program = lab.root.join("bin/codex");
         assert_ne!(fs::canonicalize(&linked_program).unwrap(), linked_program);
@@ -4687,8 +4685,7 @@ fn fixed_argv_launch_executables_are_bound_to_the_configured_resolution() {
         let other_bin = lab.root.join("other-bin");
         fs::create_dir_all(&other_bin).unwrap();
         let other_codex = other_bin.join("codex");
-        fs::write(&other_codex, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&other_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&other_codex, "#!/bin/sh\nexit 0\n");
         let mut wrong_directory = result["output"].clone();
         wrong_directory["launch"]["executable"] = other_codex.to_string_lossy().as_ref().into();
         wrong_directory["launch"]["launch_executable"] =
@@ -5213,8 +5210,7 @@ fn fixed_argv_case_alias_env_wrapper_uses_platform_canonicalization() {
         let wrapper_dir = lab.root.join("WrapperBin");
         fs::create_dir_all(&wrapper_dir).unwrap();
         let wrapper = wrapper_dir.join("env");
-        fs::write(&wrapper, "#!/bin/sh\nexec /usr/bin/env \"$@\"\n").unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&wrapper, "#!/bin/sh\nexec /usr/bin/env \"$@\"\n");
         let alias_dir = lab.root.join("wrapperbin");
         if !alias_dir.exists()
             || fs::canonicalize(&alias_dir).ok() != fs::canonicalize(&wrapper_dir).ok()
