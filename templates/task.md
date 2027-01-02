@@ -23,11 +23,11 @@ Launch route per helper role (authorization source, requested pin when present, 
 Optional bounded work-kind outcome and route evidence, when used: <fixed kind, caller-approved route, ordinary fallback, or none>
 Optional approved project tag outcome and vocabulary revision, when used: <tag, no_tag, or none>
 Optional reviewer/computer preference evidence, when used: <eligible option preference or ordinary selection/placement>
-Standing merge grant, when the project's line carries `+merge` (the granted identity and whether it held or was void at intake, then each merge step's result, the merge method, and the merge commit or the reason the merge was withheld; private, never published), or none:
+Standing merge grant, when the project's line carries `+merge` (the granted identity, whether its grant record matched and the grant held or was void at intake, then each merge step's result, with the base branch's tip commit that steps 5 and 6 read, the merge method and whether the repository allowed only it or the user chose it, and the merge commit or the reason the merge was withheld; private, never published), or none:
 
 ## Source and candidate
 
-Project, when the private registry of registered projects exists (registered name, checkout path, and resolution source, or not registered):
+Project, when the private registry of registered projects exists (registered name or not registered, with checkout path and resolution source in either case; an identity the user accepted for this task, with the recorded and live identities and the answer):
 Repository, worktree, branch, and candidate/snapshot identity:
 Candidate state:
 Relevant dirty/untracked inputs and how they remain frozen for review/checks:
