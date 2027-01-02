@@ -15,5 +15,5 @@ Each entry is one line that starts with `- ` outside a code block, in this form:
 The name is one word of letters, digits, `.`, `-`, or `_`, unique in this file, ignoring case.
 The description only helps the lead match requests; project knowledge stays in the repository.
 The path is the absolute or `~/` path of a checkout registered where it is.
-An optional `[+merge=<host>/<owner>/<repo>]` between the name and the description marks a standing merge grant that the lead added, with its private grant record, through Sum's grant steps on the user's explicit instruction; its identity is the line's recorded identity, a token added by hand grants nothing until the user confirms it through those steps, and deleting it revokes the grant at once.
+An optional `[+merge=<host>/<owner>/<repo>]` between the name and the description marks a standing merge grant that the lead added, with its private grant record, through Sum's grant steps on the user's explicit instruction; its identity is the line's recorded identity, a token without its grant record, such as one added by hand, grants nothing until the user confirms it through those steps, and deleting it revokes the grant at once.
 Entries go below this line.

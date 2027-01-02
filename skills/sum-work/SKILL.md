@@ -80,7 +80,7 @@ Neither case ever falls through to the current checkout, another line, or an unr
 A repository that is not registered keeps working exactly as before; mention at most once in the conversation that it is not registered.
 
 Name the resolved registered project and its checkout path in the reply that starts the work, or say that the repository is not registered.
-When the project's line carries a merge token, say in that reply whether its [standing merge grant](../sum-projects/SKILL.md#merge-authority) holds, and for which identity, or that the token grants nothing because it has no matching grant record.
+When the project's line carries a merge token or the grant record has a line for that project, say in that reply whether its [standing merge grant](../sum-projects/SKILL.md#merge-authority) holds, and for which identity, or that it grants nothing because the token has no matching grant record line or the grant record line has no matching token.
 Record the name, checkout path, and resolution source (explicit, follow-up of a named task, matched, or the user's answer) in the task note's Project row.
 That row holds for the rest of the task, including after [Resume](../sum-resume/SKILL.md); only a new explicit user instruction changes it.
 The resolved checkout is the task's source checkout.

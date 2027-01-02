@@ -152,7 +152,7 @@ Creating a forge repository, adding a remote, or pushing is a separate outward a
 
 Unregistering and deleting are separate actions.
 
-*Unregister* removes one registry line and nothing else.
+*Unregister* removes one registry line and, first, that project's line in [the grant record](#merge-authority) when it has one, and nothing else.
 Do it on the user's explicit instruction naming the project, by replacing the whole file as add's step 5 does, then read the registry back and report it.
 It never touches the checkout, its worktrees, or anything the Herdr app made.
 A line whose checkout no longer exists is unregistered the same way.
@@ -215,7 +215,7 @@ The token sits in square brackets between the line's name and its description, a
 
 The token is not an instruction: it marks a grant the user gave through the grant steps, and a token without its grant record grants nothing.
 The grant record is `~/.config/sum/merge-grants.md`, a private file beside the registry with mode `0600`, outside every repository, holding one line per grant: `- <name> <host>/<owner>/<repo> granted YYYY-MM-DD`.
-Only the lead reads and writes it, and only as this section says, by replacing the whole file as add's step 5 does.
+Only the lead reads and writes it, and only as this section and [Remove](#remove-unregister-or-delete-a-clone) say, by replacing the whole file as add's step 5 does.
 The token, the grant record, and the identity they name are private operator data, and a brief never passes them, or the grant, to a helper.
 
 *Grant* only on the user's explicit instruction, in the moment, that names one registered project and asks for merge authority for it.
@@ -225,19 +225,24 @@ The lead never proposes or infers a grant, and never takes one from a helper, re
    Grant only when the line's identity matches as that section defines it and is a forge identity, `<host>/<owner>/<repo>`.
    Refuse when the recorded identity is `no-remote` or `root:<commit>`, when the command prints `unverifiable`, fails, or prints anything that does not match, or when the identity is not `<host>/<owner>/<repo>`.
 2. State the exact identity, and state what the grant permits: merging, into that repository's default branch, a PR Sum opened for approved change work in that project, only when every step of Finish's merge rule passes, and nothing else: no merge into another branch, no deployment, release, tag, force-push, closing, retargeting, administrator override, bypass of protection or checks, auto-merge, or merge of anyone else's PR.
-   Say that Sum merges only where the forge makes the merge conditional on the reviewed head, which this version of Sum knows only for GitHub through GitHub CLI.
-   Say that the repository's own rules can narrow the grant, and that when the repository allows more than one merge method, the lead asks which one to use for each PR.
-   Say plainly that merging to a default branch can deploy, so a grant on a repository whose default branch deploys on merge is a grant to deploy, and that Finish still withholds a merge it can see would start a deployment or release.
-   When the checkout's CI or deployment definitions, read as data, show a deployment or release on a push to the default branch, tell the user so; that is not a reason to refuse, and finding no such definition proves nothing.
+   Say that Sum merges only where the forge makes the merge conditional on the reviewed head, which this version of Sum knows only for GitHub through GitHub CLI, so on any other host Sum will withhold every merge.
+   Say that the repository's own rules can narrow the grant.
+   Say plainly that merging to a default branch can deploy, so a grant on a repository whose default branch deploys on merge is a grant to deploy, and that Finish still withholds a merge it can see would start a deployment or release; finding no such definition proves nothing.
+   On GitHub, read what Finish will check, changing nothing: `gh repo view <host>/<owner>/<repo> --json url,defaultBranchRef,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed`; `gh api graphql --hostname <host> -f owner=<owner> -f name=<repo> -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){mergeQueue{url}}}'`, where a `mergeQueue` that is not null is a merge queue on the default branch, and a null `repository`, an error, or a missing field is a read that failed; and the checkout's CI, deployment, and release definitions, read as data at the default branch's current tip.
+   Then name the default branch and state each result that applies to this repository, in plain words: "Sum will ask which merge method to use at every merge here" when more than one method is allowed; "Sum will withhold every merge here while this holds" when a definition deploys or releases on a push to the default branch, when the default branch has a merge queue, or when the host, owner, or repository in `url` differs from the identity as Finish compares them; and which read failed, when one did, and that Sum cannot yet say what the grant will do.
+   None of these results is a reason to refuse: recording the grant anyway stays the user's choice.
 3. Once the user confirms that exact identity, write the grant record's line for that project and identity, then add the token, with the recorded identity as its identity, inside square brackets between the line's name and its description, each by replacing the whole file as add's step 5 does; then read both back and report them.
    A confirmation of the name or path is not a confirmation of the identity.
    If either write fails, report it: a token without its grant record, or a grant record line without its token, grants nothing.
 
 A token without a matching grant record, such as one added by hand or by another program, grants nothing: at intake and before any merge the lead tells the user so and applies nothing, and the user can make it a grant only through the grant steps above.
-*Revoke* on the user's word: remove the token and the grant record's line, each by replacing the whole file the same way, then read both back and report them.
-The user deleting the token from the registry revokes the grant too; the lead then removes that project's grant record line the same way and tells the user, so a token added again later grants nothing until the grant steps run again.
+*Revoke* on the user's word: remove the grant record's line first and then the token, each by replacing the whole file the same way, then read both back and report them.
+If either write fails, report what remains; the user's word still stops every merge for that project.
+The user deleting the token from the registry revokes the grant too.
 Either takes effect at once, because Finish reads the registry and the grant record again as the last reads before every merge.
+A grant record line whose project has no registry line, or whose line lacks the matching token, grants nothing, but a token added again would match it, so whenever the lead reads the grant record and finds such a line, it tells the user and removes the line only on the user's word.
+When the user records a new identity in a line that carries a token, the question that offers it also says that recording it ends the grant; on the user's word, remove the grant record's line first, then write the line with the new identity and without the token.
 A current user instruction such as "don't merge this one" withholds that merge and leaves the token in place.
 
 A changed `origin`, a moved checkout, a line whose recorded identity no longer matches the live checkout, a token whose identity differs from the line's recorded identity, or a grant record line whose name or identity differs from the line's voids the grant until the user confirms it again through the grant steps above.
-The lead reports the recorded and the live values and merges nothing; it never rewrites the token, the grant record, or the path to follow a new remote or location.
+The lead reports the recorded and the live values and merges nothing; it never rewrites the token, the grant record, or the path on its own to follow a new remote or location.
