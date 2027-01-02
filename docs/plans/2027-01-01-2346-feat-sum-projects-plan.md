@@ -248,16 +248,26 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
   The plan's "Create with `gh`, then clone and add" is not built; creating a forge repository, adding a remote, or pushing stays a separate outward action that needs the user's explicit instruction naming the owner and visibility, and is never a default.
 - Clone accepts only an `https://`, `ssh://`, or SSH `host:path` source, exactly as the user gave it, and refuses other transports, local paths, a leading `-`, credentials, and a query or fragment; it runs `git clone -- <source> <destination>` with no other option and runs none of the repository's code.
 - A name that becomes a directory must also start with a letter or digit, so it is never `.`, `..`, or hidden, and an invalid default name leads to a question rather than a repaired name.
-- Only a sanitized identity, host and repository path, is shown or recorded, never a remote URL.
-  Clone and create record that identity in the new entry; the registry format that carries it arrives with L3's repair, so the two must be joined when the branches merge.
+- Only the identity the identity command prints is shown or recorded, never a remote URL.
+  After L3's repair was merged in, clone states the source reduced by the identity rules, confirms the identity command prints it after cloning, and writes it as the line's identity field; create records `no-remote`.
+- Deletion needs positive evidence that Sum made the repository in this Sum checkout: a made-here marker, `sum-projects-made` in the repository's Git directory, holding the repository's real path, written only by clone and create right after making it.
+  Remove deletes only when that marker names the target's current real path, the registry entry has no path, and its identity matches the live one; otherwise it only offers to unregister.
+  The registry is shared by every Sum checkout on the machine while `projects/` belongs to each, so a pathless line alone could point at a directory the user placed in another checkout; the marker closes that, because Git never copies a Git directory's own files in a clone.
+  Consequences: a created repository, whose line records `no-remote`, is never deleted, and after the Sum checkout moves its repositories can only be unregistered.
 - A clone is registered only after it succeeds and passes the checkout check; a conflict found on re-reading the registry, or a failed registry write, leaves the clone unregistered and reported, never deleted.
-- Delete resolves the target's real path, requires it to be a direct child of the Sum checkout's real `projects/` directory and the path the line names, refuses a symlinked target or `projects/`, and refuses a clone holding a symlink that leads outside it; it repeats those checks immediately before `rm -r`.
+- Delete resolves the target's real path, requires it to be a direct child of the Sum checkout's real `projects/` directory and the path the line names, with its Git directory a real `.git` directory inside it, refuses a symlinked target or `projects/`, and refuses a clone holding a symlink that leads outside it; it repeats those checks immediately before `rm -r -- <path> </dev/null`, so macOS `rm` never prompts for write-protected object files.
 - The preflight reads only live branches and tags (`ls-remote --branches --tags`), so forge-only refs such as pull-request heads neither count as evidence nor make every clone fail on missing objects.
 - Beyond the plan's seven steps, the preflight also stops on a merge, rebase, cherry-pick, revert, or bisect in progress, on an initialized submodule, and on a Git `modules` or `lfs` directory, because those hold state it does not compare with a remote.
+- Independent review 1 found that commits held only by a reflog or a dropped stash, hand-written hooks, local configuration, and edits hidden by skip-worktree or assume-unchanged flags were lost without being read; the lead decided, with the reviewer's agreement, to stop on them.
+  The preflight now checks the Git directory against the entries a clone makes, hooks for `.sample` only, `info/` for an unchanged `exclude`, and local configuration against the keys a clone writes, before any command that could act on that configuration; `ls-files -v` for any tag but `H`; `rev-list --all --reflog` against the advertised commits; and `fsck --unreachable` for unreachable commits.
+- The advertised evidence comes only from remotes whose fetch and push URLs are `https://`, `ssh://`, or SSH `host:path` addresses that do not point at the clone, because a local path or the clone itself advertises the clone's own refs.
+- A remote-tracking ref whose commit no remote advertises, such as one left after the remote deleted its branch, stops removal even though it is never the evidence, because it can hold the only copy of a commit.
+  This was a product call; it was chosen conservatively, for the user to confirm.
+- The preflight needs Git 2.46 or later for `ls-remote --branches`; older Git fails the command, which stops removal.
 - Step 1 of the preflight names terminals in spaces the Herdr app made, and no step creates, removes, or changes a worktree or space.
-- The preflight does not read reflogs, local Git configuration, or hooks, so a commit reachable only from a reflog, or a customized hook, is not protected.
+  `hc ls` sees only HC terminals, so remove tells the user that a program outside HC, and another repository that borrows the clone's objects through `git clone --shared` or `--reference`, cannot be checked from the clone.
 - The Herdr app's presentation of a clone is stated as read from its documentation and worktree mod, not exercised.
-- `skills/README.md`'s index line now names clone, create, and remove; the website skills page still describes add only and was left unchanged.
+- `skills/README.md`'s index line and the website skills page now name clone, create, and remove.
 
 ### Lifecycle
 
