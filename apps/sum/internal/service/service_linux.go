@@ -77,14 +77,22 @@ func Setup() error {
 		os.Remove(path)
 		return err
 	}
-	if err = systemctl("daemon-reload"); err != nil {
-		return err
-	}
 	name, err := serviceName(strings.TrimSuffix(unitName, ".service"))
 	if err != nil {
+		os.Remove(path)
 		return err
 	}
-	return systemctl("enable", "--now", name+".service")
+	if err = systemctl("daemon-reload"); err == nil {
+		err = systemctl("enable", "--now", name+".service")
+	}
+	if err != nil {
+		// A definition that cannot start would make every later start fail the same way.
+		_ = systemctl("disable", name+".service")
+		os.Remove(path)
+		_ = systemctl("daemon-reload")
+		return err
+	}
+	return nil
 }
 func Start() error {
 	name, err := serviceName(strings.TrimSuffix(unitName, ".service"))

@@ -152,3 +152,26 @@ func TestApprovedSystemdEnabledStateIsExplicit(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxSetupLeavesNoDefinitionWhenTheServiceCannotStart(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\necho 'Failed to connect to bus: No medium found' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("SUM_STATE_DIR", filepath.Join(root, "state"))
+	t.Setenv("SUM_SERVICE_LABEL", "org.sum.test-cannot-start")
+	t.Setenv("SUM_HELPER_CHECKOUT", "")
+	if err := Setup(); err == nil {
+		t.Fatal("setup without a user service manager succeeded")
+	}
+	if configured, err := Configured(); err != nil || configured {
+		t.Fatalf("a definition that cannot start was kept: %t, %v", configured, err)
+	}
+}

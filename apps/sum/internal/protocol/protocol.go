@@ -193,6 +193,11 @@ type Response struct {
 	// RouteInterpreter is set on every status reply from a host that reports its route resolver interpreter.
 	// Its absence means the host did not supply that information, not that route selection is off.
 	RouteInterpreter *RouteInterpreter `json:"route_interpreter,omitempty"`
+	// HostBuild is the host's own build identity, set on every status reply from a host that reports it.
+	// A launcher restarts a supervised host whose build differs from its own.
+	HostBuild string `json:"host_build,omitempty"`
+	// HostExecutable is the resolved path of the host's executable, reported with HostBuild.
+	HostExecutable string `json:"host_executable,omitempty"`
 
 	Connections             []store.Connection       `json:"connections"`
 	Connection              *store.Connection        `json:"connection,omitempty"`

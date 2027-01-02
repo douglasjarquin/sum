@@ -86,7 +86,7 @@ func TestEveryCommandHelpFormExitsZero(t *testing.T) {
 		{name: "engine login", path: []string{"engine", "login"}, want: "usage: sum engine login"},
 		{name: "engine logout", path: []string{"engine", "logout"}, want: "usage: sum engine logout"},
 		{name: "engine auth-lock", path: []string{"engine", "auth-lock"}, want: "usage: sum engine auth-lock"},
-		{name: "tui", path: []string{"tui"}, want: "usage: sum tui"},
+		{name: "tui", path: []string{"tui"}, want: "sum tui [--space NAME]"},
 		{name: "service", path: []string{"service"}, want: "sum host setup"},
 		{name: "doctor", path: []string{"doctor"}, want: "usage: sum doctor"},
 		{name: "diagnostics", path: []string{"diagnostics"}, want: "usage: sum doctor"},

@@ -84,7 +84,12 @@ func Setup() error {
 		os.Remove(path)
 		return err
 	}
-	return Start()
+	if err = Start(); err != nil {
+		// A definition that cannot start would make every later start fail the same way.
+		os.Remove(path)
+		return err
+	}
+	return nil
 }
 func Start() error {
 	path, err := agentPath()

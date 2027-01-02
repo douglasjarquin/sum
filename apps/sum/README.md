@@ -3,6 +3,38 @@
 This application is experimental and separate from native Sum startup.
 The Pi engine and the macOS and Linux user-service journeys remain subject to live qualification.
 
+## Install and open
+
+One command installs Sum and opens it:
+
+```sh
+curl -fsSL https://douglasjarquin.github.io/sum/install.sh | sh
+```
+
+It downloads the newest `sum-vX.Y.Z` release for this machine, checks it against the release's `SHA256SUMS`, installs it under `~/.local`, and opens the terminal UI.
+Set `SUM_INSTALL_PREFIX` to install elsewhere.
+macOS ships an unrelated `/usr/bin/sum`, so when `sum` does not already resolve to the installation the installer adds `~/.local/bin` to the front of `PATH` in `~/.zshrc` or `~/.bashrc` and says so; open a new terminal afterwards.
+
+After that, run `sum`.
+Each launch does what is needed before the terminal UI appears:
+
+- A released installation checks for a newer release at most once a day, installs it, and continues as the new version; offline or failed checks continue with the installed one.
+- The host user service is installed on first use and started when it is stopped.
+- The supervised host is restarted when it runs this same installation at another build, which is how an update reaches the host.
+  If the user service cannot start, as on a machine with no user service manager, the launch removes the definition it wrote and points to `sum host run`.
+- With no `--space`, the only space opens, several prompt for a choice, and a host with none opens `main`.
+
+An opening animation plays while this happens; any key skips it, and Esc or Ctrl+C leaves.
+Updating or restarting stops the host, so attempts in flight then are interrupted and recover as they do after any host restart.
+A launch never restarts a host started with `sum host run`, or a supervised host that runs another installation; it uses them as they are.
+An update does stop any running host, because it replaces the files that host runs from.
+The newest release is the highest `X.Y.Z` among the repository's 100 most recent releases; prereleases are ignored.
+Leaving the opening animation with Esc while the host is restarting can leave it stopped until the next launch.
+A development build (`sum version` reports `dev`) and a `sum` outside the `PREFIX/lib/sum` release layout never update themselves.
+No `sum-vX.Y.Z` release is published until a maintainer pushes such a tag; until then the installer reports that none exists.
+
+## Build from source
+
 Build with the repository's pinned Go and Node versions:
 
 ```sh
@@ -449,7 +481,7 @@ When using foreground operation, start `sum host run` in its dedicated terminal 
 
 ## Host lifecycle, supervisors, logout, and reboot
 
-Run `.artifacts/sum/sum host run` in the foreground for direct operation, or opt into the user service with `sum host setup`; setup installs and starts the service.
+Run `.artifacts/sum/sum host run` in the foreground for direct operation, or use the user service: launching `sum` installs and starts it on first use, and `sum host setup` does the same without opening the terminal UI.
 Use `sum host start` after a stop or supervisor interruption; it is a no-op when a compatible host is already reachable.
 `sum host setup` refuses to install a duplicate supervised host while a compatible foreground or supervised host is running.
 Set `SUM_HELPER_CHECKOUT` to the helper checkout, `SUM_JUDGE_PIN` to the judge artifact digest, `SUM_JUDGE_HOOKS` to the comma-separated qualified hooks, and `SUM_JUDGMENT_GRANTS` to the absolute path of the use-bound judgment-grant file before either start.
@@ -577,7 +609,7 @@ The ordinary Sum distro path remains `Herdr -> cd sum -> native agent`.
 It requires no `sum` executable, no application database, no host service, no Pi installation, and no engine login.
 The optional application in this directory is additive and must not become a prerequisite for native Sum startup.
 
-Use `sum tui` to select a space, or `sum tui --space NAME` to attach directly.
+Use `sum` to open the terminal UI, or `sum --space NAME` to attach to a named space directly; `sum tui` is the same command spelled out.
 The host retains messages before acknowledging them and shows uncertain attempts rather than replaying them.
 Later work in the same space waits until matching completion evidence or an explicit continuation resolves uncertainty.
 A completed continuation can allow later work; canceling it does not resolve the original uncertainty.
