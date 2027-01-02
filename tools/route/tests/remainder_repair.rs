@@ -2,6 +2,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/executable.rs"]
+mod executable;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,8 +26,7 @@ impl Lab {
         fs::create_dir_all(root.join("templates")).unwrap();
         for provider in ["grok", "devin"] {
             let program = root.join(provider);
-            fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            executable::write_executable(&program, "#!/bin/sh\nexit 0\n");
         }
         Lab {
             templates: root.join("templates"),
@@ -128,8 +129,7 @@ impl Lab {
 
     fn producer(&self, body: &str) -> PathBuf {
         let path = self.root.join("remainder");
-        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write_executable(&path, format!("#!/bin/sh\n{body}"));
         path
     }
 }
@@ -1586,8 +1586,7 @@ fn cli_v060_restriction_metadata_links_weekly_zero_and_reserve() {
 fn cli_fixed_pin_inline_unrelated_relative_credential_path_selects_without_remainder() {
     let lab = Lab::new();
     let claude = lab.root.join("claude");
-    fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write_executable(&claude, "#!/bin/sh\nexit 0\n");
     let command = format!(
         "'/usr/bin/env' 'GROK_AUTH_JSON=fixture/relative.json' '{}' '--permission-mode' 'bypassPermissions'",
         claude.to_string_lossy()
