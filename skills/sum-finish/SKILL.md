@@ -248,8 +248,9 @@ Report what changed, how it was checked, what shipped, and what remains; no unat
 
 Sum removes only a worktree it created for a task under [Work's task worktree rule](../sum-work/SKILL.md#task-worktree-for-a-registered-project), and only as this subsection says.
 The Herdr app's worktrees live in the same directory, so a location is never evidence that Sum made a worktree.
-Every other worktree, including each one the app made, is the user's, who removes it through the app's Remove worktree.
+Every other worktree, including each one the app made, is the user's.
 Sum never runs `git worktree prune`, `move`, `repair`, `lock`, or `unlock`, and never deletes a worktree's directory any other way.
+Every Git command in this subsection carries the prefix that [the checkout check](../sum-projects/SKILL.md#check-a-checkout) requires, in the same shell invocation.
 
 The lead may remove a Sum-made worktree once its task's PR, read by its recorded URL with `gh pr view <url> --json state`, is `MERGED` or `CLOSED`, or when the user says to remove it; a task delivered without a PR keeps its worktree until the user says so.
 It first confirms each of these in the same moment, changing nothing, and at the first that fails or cannot be read it leaves the worktree and reports why:
@@ -259,14 +260,16 @@ It first confirms each of these in the same moment, changing nothing, and at the
 3. `git -C <checkout> worktree list --porcelain` lists the recorded path, compared after resolving symlinks, with `branch refs/heads/<branch>` and without `locked` or `prunable`.
 4. No task note records an unfinished or queued assignment in the worktree, and `hc ls` shows no live terminal whose working directory is inside it.
    `hc ls` lists only HC terminals, so a program outside HC, such as an editor, is not checked, and the report of the removal says so.
-5. It passes the Working tree step of the [removal preflight](../sum-projects/SKILL.md#removal-preflight), run on `<path>`, for the reasons that step gives: `git -C <path> --no-optional-locks -c core.fsmonitor=false status --porcelain --ignored --untracked-files=all --ignore-submodules=none` exits zero and prints nothing, and every line `git -C <path> ls-files -v` prints starts with `H `.
+5. It passes every test of the Working tree step of the [removal preflight](../sum-projects/SKILL.md#removal-preflight), run on `<path>`, for the reasons that step gives.
 6. `git -C <path> symbolic-ref -q HEAD` prints `refs/heads/<branch>`, and `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge`, and `rebase-apply` do not exist at the paths `git -C <path> rev-parse --git-path <name>` prints.
 7. `git -C <path> submodule status --recursive` prints no line that starts with anything but `-`.
 8. Nothing lives only in the worktree: `git -C <path> for-each-ref refs/worktree refs/bisect` prints nothing, and `git -C <path> log -g --format=%H HEAD | git -C <path> rev-list --stdin --not --branches --tags --remotes` prints nothing.
-9. The worktree's own Git directory, the one check 2 reads, holds only what `git worktree add` and ordinary commits, fetches, and rebases write there: run in it, `find . -mindepth 1` prints no entry but `./HEAD`, `./ORIG_HEAD`, `./FETCH_HEAD`, `./COMMIT_EDITMSG`, `./commondir`, `./gitdir`, `./index`, `./logs`, `./logs/HEAD`, `./refs`, and `./sum-worktree`.
+9. The worktree's own Git directory, the one check 2 reads, holds only what `git worktree add` and ordinary commits, fetches, rebases, cherry-picks, and reverts write there: run in it, `find . -mindepth 1` prints no entry but `./HEAD`, `./ORIG_HEAD`, `./FETCH_HEAD`, `./COMMIT_EDITMSG`, `./AUTO_MERGE`, `./REBASE_HEAD`, `./commondir`, `./gitdir`, `./index`, `./logs`, `./logs/HEAD`, `./refs`, and `./sum-worktree`.
+   Git itself writes `AUTO_MERGE` and `REBASE_HEAD`, as the Git directory step of the [removal preflight](../sum-projects/SKILL.md#removal-preflight) says; each names one object Git made, and removing a worktree deletes no object from the repository's shared object store.
    Anything else there, such as a `config.worktree` or an `info/sparse-checkout` the user set for this worktree, is the user's, and removal would delete it.
 
 Then run `git -C <checkout> -c core.fsmonitor=false worktree remove <path>`, never with `--force`, so a file-system monitor cannot answer Git's own check before it deletes.
 If Git refuses, report its error and leave the worktree.
+Whenever it leaves a worktree, its report names no command or step for the user to take on it and calls nothing safe, as [the removal preflight's stop report](../sum-projects/SKILL.md#removal-preflight) does, because a step that looks routine, such as the app's Remove worktree, which at 0.1.21 forces the removal of a worktree with uncommitted changes, can lose the work the stop protects.
 Read back that `git -C <checkout> worktree list --porcelain` no longer lists the path and that nothing exists there, record the removal in the task note, and report it.
 The branch stays; deleting a branch is a separate action the user authorizes.

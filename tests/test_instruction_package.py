@@ -389,9 +389,10 @@ TASK_WORKTREE_WORK = [
     "Sum places the worktree where the Herdr app's New worktree would place a checkout of that branch, so the app finds it at one of its own locations; Sum reads the app's setting and never changes it.",
     'This covers only this computer: the registered checkout, the lead, and the Herdr app all run on it.',
     'For work on another machine, Sum creates no worktree there and says so.',
+    'Every Git command in the steps below carries the prefix that [the checkout check](../sum-projects/SKILL.md#check-a-checkout) requires, in the same shell invocation.',
     '1. Look for a Herdr worktree command in `hc --help`, `hc schema`, and `herdr-app commands`; HC 0.1.23 and Herdr.app 0.1.21 have none.',
     '   When one appears, read its help and use it instead of steps 2 to 8; if it would also create, name, or close a space, ask the user first.',
-    '   Record a worktree made that way in the task note without a token: Finish never removes it, and the user removes it through the app.',
+    "   Record a worktree made that way in the task note without a token: Finish never removes it, and it stays the user's.",
     "2. Confirm the folders the app uses and that steps 3 to 6 still state the app's rule.",
     "   The app's home folder is `~/.config/herdr-app`, or the folder `HERDR_APP_HOME` names, and `~` is the user's home folder, each as the running app has them rather than as the lead's environment does.",
     "   `pgrep -x Herdr` must print one process ID, and `ps -E -ww -o command= -p <pid> | tr ' ' '\\n' | grep -E '^(HOME|HERDR_APP_HOME)='`, which prints only those two entries of the app's environment and never the rest, must show `HOME=` with the lead's `$HOME` and show `HERDR_APP_HOME=` only with the value the lead's environment sets, if any.",
@@ -399,6 +400,7 @@ TASK_WORKTREE_WORK = [
     '   Continue only when `shasum -a 256` of that whole file prints `cf148b5dff6606639190aff3b3129e34981841fd1f25a166fcef202dd5a04d73`; any change to the file stops here, even one far from the path rule.',
     "   When the app is not running, its folders differ from the lead's, the folder or file is missing, or the command fails, stop and report that the app's folders or worktree mod must be read again; never adapt the rule.",
     "   When the digest differs, create no worktree: tell the user that the Herdr app's worktree mod has changed since Sum's rule was read, and ask once for the task whether to work in the registered checkout or to wait until Sum's rule is read again in maintenance.",
+    "   Say what the first choice means: the writer then works in the user's own checkout, on its checked-out branch and beside any uncommitted work there, and no one else writes there meanwhile, because a checkout has one source writer.",
     '   Infer nothing else from the difference, and never read the changed file to apply its rule.',
     "3. The root: read `settings.json` in the app's home folder, and never write it or any other file of the app.",
     "   With no such file, or when `worktrees` or `worktrees.directory` is absent or null, the value is the app's default, `~/.herdr/worktrees`; say that the default applies.",
@@ -412,7 +414,8 @@ TASK_WORKTREE_WORK = [
     "   The app's rule for other names has cases Sum does not compute, so choose a name in this form, or ask the user for one.",
     '6. The path is `<root>/<repository name>/<branch folder>`, used exactly, wherever the setting puts it.',
     '   Refuse, creating nothing, when anything exists at that path, even a broken symlink, when the branch already exists in the repository, checked out or not, or when, for a checkout with an `origin`, `git -C <checkout> ls-remote --heads origin refs/heads/<branch>` fails or prints a line; never reuse a worktree the app or anyone else made.',
-    "   When the branch exists, Sum makes no worktree for it: the lead tells the user that the branch exists, that the app's own New worktree can open an existing local branch, and that they can say to work in the registered checkout for this task.",
+    '   When the branch exists, Sum makes no worktree for it: the lead tells the user that the branch exists, where it is checked out when `git -C <checkout> worktree list --porcelain` lists it, and that they can say to work in the registered checkout for this task.',
+    "   Only for a local branch that no worktree has checked out does the lead add that the app's own New worktree can open it; it never points to New worktree for a branch that exists only on `origin`, because New worktree then starts a new local branch of that name from the space's `HEAD` instead.",
     '7. Fetch the base branch, the one the task names, or else the one `git -C <checkout> ls-remote --symref origin HEAD` names on its `ref: refs/heads/<base>` line, or else one the user names, with `git -C <checkout> fetch origin +refs/heads/<base>:refs/remotes/origin/<base>`, and read its commit with `git -C <checkout> rev-parse --verify refs/remotes/origin/<base>^{commit}`.',
     '   With no `origin`, use the local base branch the task names and say it was not fetched.',
     '   Record the path and branch in the task note as an uncertain effect, then run `git -C <checkout> worktree add --no-track -b <branch> <path> <commit>`.',
@@ -432,8 +435,9 @@ TASK_WORKTREE_WORK = [
 SUM_MADE_WORKTREES_FINISH = [
     "Sum removes only a worktree it created for a task under [Work's task worktree rule](../sum-work/SKILL.md#task-worktree-for-a-registered-project), and only as this subsection says.",
     "The Herdr app's worktrees live in the same directory, so a location is never evidence that Sum made a worktree.",
-    "Every other worktree, including each one the app made, is the user's, who removes it through the app's Remove worktree.",
+    "Every other worktree, including each one the app made, is the user's.",
     "Sum never runs `git worktree prune`, `move`, `repair`, `lock`, or `unlock`, and never deletes a worktree's directory any other way.",
+    'Every Git command in this subsection carries the prefix that [the checkout check](../sum-projects/SKILL.md#check-a-checkout) requires, in the same shell invocation.',
     "The lead may remove a Sum-made worktree once its task's PR, read by its recorded URL with `gh pr view <url> --json state`, is `MERGED` or `CLOSED`, or when the user says to remove it; a task delivered without a PR keeps its worktree until the user says so.",
     'It first confirms each of these in the same moment, changing nothing, and at the first that fails or cannot be read it leaves the worktree and reports why:',
     '1. The task note records that Sum created this worktree, with its path, branch, checkout, and token, and no later record says it was removed.',
@@ -441,14 +445,16 @@ SUM_MADE_WORKTREES_FINISH = [
     '3. `git -C <checkout> worktree list --porcelain` lists the recorded path, compared after resolving symlinks, with `branch refs/heads/<branch>` and without `locked` or `prunable`.',
     '4. No task note records an unfinished or queued assignment in the worktree, and `hc ls` shows no live terminal whose working directory is inside it.',
     '   `hc ls` lists only HC terminals, so a program outside HC, such as an editor, is not checked, and the report of the removal says so.',
-    '5. It passes the Working tree step of the [removal preflight](../sum-projects/SKILL.md#removal-preflight), run on `<path>`, for the reasons that step gives: `git -C <path> --no-optional-locks -c core.fsmonitor=false status --porcelain --ignored --untracked-files=all --ignore-submodules=none` exits zero and prints nothing, and every line `git -C <path> ls-files -v` prints starts with `H `.',
+    '5. It passes every test of the Working tree step of the [removal preflight](../sum-projects/SKILL.md#removal-preflight), run on `<path>`, for the reasons that step gives.',
     '6. `git -C <path> symbolic-ref -q HEAD` prints `refs/heads/<branch>`, and `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge`, and `rebase-apply` do not exist at the paths `git -C <path> rev-parse --git-path <name>` prints.',
     '7. `git -C <path> submodule status --recursive` prints no line that starts with anything but `-`.',
     '8. Nothing lives only in the worktree: `git -C <path> for-each-ref refs/worktree refs/bisect` prints nothing, and `git -C <path> log -g --format=%H HEAD | git -C <path> rev-list --stdin --not --branches --tags --remotes` prints nothing.',
-    "9. The worktree's own Git directory, the one check 2 reads, holds only what `git worktree add` and ordinary commits, fetches, and rebases write there: run in it, `find . -mindepth 1` prints no entry but `./HEAD`, `./ORIG_HEAD`, `./FETCH_HEAD`, `./COMMIT_EDITMSG`, `./commondir`, `./gitdir`, `./index`, `./logs`, `./logs/HEAD`, `./refs`, and `./sum-worktree`.",
+    "9. The worktree's own Git directory, the one check 2 reads, holds only what `git worktree add` and ordinary commits, fetches, rebases, cherry-picks, and reverts write there: run in it, `find . -mindepth 1` prints no entry but `./HEAD`, `./ORIG_HEAD`, `./FETCH_HEAD`, `./COMMIT_EDITMSG`, `./AUTO_MERGE`, `./REBASE_HEAD`, `./commondir`, `./gitdir`, `./index`, `./logs`, `./logs/HEAD`, `./refs`, and `./sum-worktree`.",
+    "   Git itself writes `AUTO_MERGE` and `REBASE_HEAD`, as the Git directory step of the [removal preflight](../sum-projects/SKILL.md#removal-preflight) says; each names one object Git made, and removing a worktree deletes no object from the repository's shared object store.",
     "   Anything else there, such as a `config.worktree` or an `info/sparse-checkout` the user set for this worktree, is the user's, and removal would delete it.",
     "Then run `git -C <checkout> -c core.fsmonitor=false worktree remove <path>`, never with `--force`, so a file-system monitor cannot answer Git's own check before it deletes.",
     'If Git refuses, report its error and leave the worktree.',
+    "Whenever it leaves a worktree, its report names no command or step for the user to take on it and calls nothing safe, as [the removal preflight's stop report](../sum-projects/SKILL.md#removal-preflight) does, because a step that looks routine, such as the app's Remove worktree, which at 0.1.21 forces the removal of a worktree with uncommitted changes, can lose the work the stop protects.",
     'Read back that `git -C <checkout> worktree list --porcelain` no longer lists the path and that nothing exists there, record the removal in the task note, and report it.',
     'The branch stays; deleting a branch is a separate action the user authorizes.',
 ]
@@ -460,7 +466,7 @@ CAPACITY_PROJECTS = [
     '- billing [max=2] - invoicing service and its admin UI (added 2027-01-01) github.com/acme/billing ~/src/billing',
     '```',
     'N is a whole number from 1 up, written in decimal digits with no sign or leading zero.',
-    'A token is a `max` token when the text before its first `=`, or the whole token when it has none, is `max` in any letter case, so `MAX=2` and `max` are `max` tokens, and only the lowercase `max=N` form is valid.',
+    'A token is a `max` token when it starts with `max` in any letter case, so `MAX=2`, `max`, `max:2`, and `maximum=2` are `max` tokens, and only the lowercase `max=N` form is valid.',
     'A line without the token has no ceiling, and the token grants nothing: it never starts work, and the lead never treats it as a number of writers to reach.',
     "Set, change, or remove it only on the user's explicit instruction, in the moment, that names the project and, to set or change it, the number, at add or later; the lead never proposes or infers one.",
     "Before writing, refuse a value that is not such a number, including `0`, and a second `max` token; then replace the whole file as add's step 5 does, read the line back, and report it.",
@@ -1207,10 +1213,12 @@ class InstructionPackageTest(unittest.TestCase):
         self.assertEqual(re.findall(r"^#+ .*$", finish, re.M)[-2:], ["### Cleanup", "### Sum-made worktrees"])
         self.assertEqual(re.findall(r"^#+ .*$", skill, re.M)[-1], "## Capacity")
 
-        # Every line that names max=N, the token file, or a worktree add, remove, or prune is one L6 owns, so such a rule added elsewhere fails.
-        owned_re = re.compile(r"(?i:max)=|sum-worktree|worktree (add|remove|prune|move|repair)\b")
-        # A rule that removes a worktree, reads the app's worktree directory or worktree mod, or touches per-worktree configuration, in any wording these catch, is L6's too.
-        broad_re = re.compile(owned_re.pattern + r"|worktrees?\.directory|\.herdr/worktrees|worktree directory|worktree mod\b|config\.worktree"
+        # Every line that names max=N or another spelling of the max token, the token file, or a worktree add, remove, or prune is one
+        # L6 owns, so such a rule added elsewhere fails.
+        owned_re = re.compile(r"(?i:max)\w*[=:]|sum-worktree|worktree (add|remove|prune|move|repair)\b")
+        # A rule that removes a worktree, reads the app's worktree directory or worktree mod, touches per-worktree configuration, or points
+        # to the app's New worktree, in any wording these catch, is L6's too.
+        broad_re = re.compile(owned_re.pattern + r"|worktrees?\.directory|\.herdr/worktrees|worktree directory|worktree mod\b|config\.worktree|\bNew worktree\b"
                               r"|\bremov\w* (a|an|any|every|each|the|its|that) (\S+ )?worktrees?\b", re.I)
         capacity = heading_section(work, "### Capacity of a registered project")
         placement = heading_section(work, "### Task worktree for a registered project")

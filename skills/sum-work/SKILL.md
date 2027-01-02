@@ -131,10 +131,11 @@ Before naming it in a later writer's brief, the lead confirms checks 1 to 3 of [
 Sum places the worktree where the Herdr app's New worktree would place a checkout of that branch, so the app finds it at one of its own locations; Sum reads the app's setting and never changes it.
 This covers only this computer: the registered checkout, the lead, and the Herdr app all run on it.
 For work on another machine, Sum creates no worktree there and says so.
+Every Git command in the steps below carries the prefix that [the checkout check](../sum-projects/SKILL.md#check-a-checkout) requires, in the same shell invocation.
 
 1. Look for a Herdr worktree command in `hc --help`, `hc schema`, and `herdr-app commands`; HC 0.1.23 and Herdr.app 0.1.21 have none.
    When one appears, read its help and use it instead of steps 2 to 8; if it would also create, name, or close a space, ask the user first.
-   Record a worktree made that way in the task note without a token: Finish never removes it, and the user removes it through the app.
+   Record a worktree made that way in the task note without a token: Finish never removes it, and it stays the user's.
 2. Confirm the folders the app uses and that steps 3 to 6 still state the app's rule.
    The app's home folder is `~/.config/herdr-app`, or the folder `HERDR_APP_HOME` names, and `~` is the user's home folder, each as the running app has them rather than as the lead's environment does.
    `pgrep -x Herdr` must print one process ID, and `ps -E -ww -o command= -p <pid> | tr ' ' '\n' | grep -E '^(HOME|HERDR_APP_HOME)='`, which prints only those two entries of the app's environment and never the rest, must show `HOME=` with the lead's `$HOME` and show `HERDR_APP_HOME=` only with the value the lead's environment sets, if any.
@@ -142,6 +143,7 @@ For work on another machine, Sum creates no worktree there and says so.
    Continue only when `shasum -a 256` of that whole file prints `cf148b5dff6606639190aff3b3129e34981841fd1f25a166fcef202dd5a04d73`; any change to the file stops here, even one far from the path rule.
    When the app is not running, its folders differ from the lead's, the folder or file is missing, or the command fails, stop and report that the app's folders or worktree mod must be read again; never adapt the rule.
    When the digest differs, create no worktree: tell the user that the Herdr app's worktree mod has changed since Sum's rule was read, and ask once for the task whether to work in the registered checkout or to wait until Sum's rule is read again in maintenance.
+   Say what the first choice means: the writer then works in the user's own checkout, on its checked-out branch and beside any uncommitted work there, and no one else writes there meanwhile, because a checkout has one source writer.
    Infer nothing else from the difference, and never read the changed file to apply its rule.
 3. The root: read `settings.json` in the app's home folder, and never write it or any other file of the app.
    With no such file, or when `worktrees` or `worktrees.directory` is absent or null, the value is the app's default, `~/.herdr/worktrees`; say that the default applies.
@@ -155,7 +157,8 @@ For work on another machine, Sum creates no worktree there and says so.
    The app's rule for other names has cases Sum does not compute, so choose a name in this form, or ask the user for one.
 6. The path is `<root>/<repository name>/<branch folder>`, used exactly, wherever the setting puts it.
    Refuse, creating nothing, when anything exists at that path, even a broken symlink, when the branch already exists in the repository, checked out or not, or when, for a checkout with an `origin`, `git -C <checkout> ls-remote --heads origin refs/heads/<branch>` fails or prints a line; never reuse a worktree the app or anyone else made.
-   When the branch exists, Sum makes no worktree for it: the lead tells the user that the branch exists, that the app's own New worktree can open an existing local branch, and that they can say to work in the registered checkout for this task.
+   When the branch exists, Sum makes no worktree for it: the lead tells the user that the branch exists, where it is checked out when `git -C <checkout> worktree list --porcelain` lists it, and that they can say to work in the registered checkout for this task.
+   Only for a local branch that no worktree has checked out does the lead add that the app's own New worktree can open it; it never points to New worktree for a branch that exists only on `origin`, because New worktree then starts a new local branch of that name from the space's `HEAD` instead.
 7. Fetch the base branch, the one the task names, or else the one `git -C <checkout> ls-remote --symref origin HEAD` names on its `ref: refs/heads/<base>` line, or else one the user names, with `git -C <checkout> fetch origin +refs/heads/<base>:refs/remotes/origin/<base>`, and read its commit with `git -C <checkout> rev-parse --verify refs/remotes/origin/<base>^{commit}`.
    With no `origin`, use the local base branch the task names and say it was not fetched.
    Record the path and branch in the task note as an uncertain effect, then run `git -C <checkout> worktree add --no-track -b <branch> <path> <commit>`.
