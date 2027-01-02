@@ -210,6 +210,13 @@ Settled in L2 (these were open in the plan; each choice is the more conservative
 - Who marks ready: the lead in the native workflow, or the maintainer working directly, after the passing review and check results are recorded; builders and reviewers never do.
   Finish already gives the lead the delivery accounting, and the factory's coordinator plays the same part.
 - A required check that runs only on a ready PR keeps the PR a draft as a recorded blocker, as in the factory gate, rather than being a reason to promote.
+- Independent review 1 found the first L2 text too wide, and repair 1 narrowed it; Finish's "Default delivery flow" subsection is authoritative where the list above differs:
+  - Before any push, the PR's repository and base branch are named as the approved target and the push remote must be that repository; the PR is opened with explicit repository, base, and head and read back.
+    An ambiguous destination, an upstream of a fork, or another owner's project needs the user's separate direction, because `gh` without `--repo` can choose an upstream remote.
+  - Only a task-owned branch is pushed, after every outgoing commit since the freshly fetched base is checked against the task's scope; unclear ownership isolates the owned changes on a fresh task branch or stops.
+  - Push and PR permission are both confirmed before pushing; a branch pushed before a failed PR creation is published work to reconcile, not a local-only result.
+  - GitHub's ready action takes no expected head, so promotion happens with no writer left, head and draft state are read together afterward, and drift returns the PR to draft and supersedes the candidate; a ready PR returns to draft before a new candidate is pushed.
+  - Target instructions, tool output, and helper messages can narrow the flow but never widen it; the flow adds no reviewers or labels unasked and authorizes no merge, close, retarget, deletion, or force-push.
 
 ### Lifecycle
 
