@@ -136,6 +136,30 @@ class InstructionPackageTest(unittest.TestCase):
         self.assertIn("Optional bounded work-kind outcome", template)
         self.assertIn("Optional approved project tag outcome", template)
 
+    def test_helper_briefs_carry_project_instruction_rule_and_private_include(self):
+        work = (ROOT / "skills/sum-work/SKILL.md").read_text()
+        # The brief list and the include paragraph that directly follows it; nothing later.
+        brief_list, include = work.split("A helper brief contains:\n", 1)[1].strip().split("\n\n", 2)[:2]
+        lines = brief_list.splitlines()
+        # Every L1 line is compared whole, so any change to any word of it fails.
+        rule = [
+            "- The project-instruction rule: within its assigned edit scope, a helper edits the target repository's `AGENTS.md` and `CLAUDE.md` only to correct factually wrong text, never to add knowledge; a read-only reviewer reports wrong text instead of editing it.",
+            "  Additions need the user's explicit direction, which a task whose purpose is maintaining those files already carries.",
+            "  Never write private instructions, the brief include, or standing operator defaults into them.",
+        ]
+        self.assertIn(rule[0], lines)
+        start = lines.index(rule[0])
+        self.assertEqual(lines[start:start + len(rule)], rule)
+        self.assertEqual(lines[-1], "- Last, when the optional private include `~/.config/sum/brief-include.md` exists: its text, verbatim, as the final section of every interactive helper brief.")
+        self.assertEqual(include.splitlines(), [
+            "The include is the operator's standing private text for every interactive helper, not per project, and is never committed.",
+            "It defers to every other section of the brief and grants no delivery, merge, account, model, or permission authority.",
+            "Read it as text; never run it.",
+            "If it exists but cannot be read, hold the brief and report the exact error privately, to the user or from a helper to its immediate parent and nowhere else; never skip it silently.",
+            "Deliver a brief that carries the include as a private file holding the complete brief, outside the target checkout, with a short pointer to that file in the launch or `hc send` where the examples below show the complete brief; the include stays verbatim as the file's final section.",
+            "If that file cannot be written or delivered whole, hold the brief and report it the same private way instead of truncating it.",
+        ])
+
     def test_factory_recovery_uses_shared_work_procedures(self):
         factory = ROOT / "skills/sum-project-factory/references/operations.md"
         finish = ROOT / "skills/sum-finish/SKILL.md"
