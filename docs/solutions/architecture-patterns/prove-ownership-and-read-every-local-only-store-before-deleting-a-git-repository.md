@@ -1,6 +1,7 @@
 ---
 title: Prove ownership and read every local-only store before deleting a Git repository
 date: 2027-01-02
+last_updated: 2027-01-02
 category: architecture-patterns
 module: sum-projects
 problem_type: architecture_pattern
@@ -10,7 +11,7 @@ applies_when:
   - "A procedure or tool deletes a Git checkout, clone, or worktree it believes it made"
   - "A shared record (a registry, a config file, a task list) names where the thing to delete lives"
   - "A removal preflight decides that a repository holds nothing that a remote does not also hold"
-tags: [deletion, data-loss, provenance, git, preflight, reflog, skip-worktree, remote-evidence]
+tags: [deletion, data-loss, provenance, git, preflight, reflog, skip-worktree, remote-evidence, fsck, allowlist]
 ---
 
 # Prove ownership and read every local-only store before deleting a Git repository
@@ -33,6 +34,17 @@ Local-only state: on Git 2.54 these survived an empty `status --porcelain --igno
 - hand-written hooks, local configuration such as a signing key, `info/` files, and `rr-cache`;
 - an unpushed branch "advertised" by a remote that is the clone itself (`git remote add self .`), or by an `https://` remote that a global `insteadOf` rewrites to a local path.
 
+Independent review 2 found two more gaps in the repaired preflight.
+A file staged with `git add` and then discarded with `git reset --hard` survives only as an unreachable blob, and a preflight that read only `unreachable commit` lines from `git fsck --unreachable` deleted it unread.
+And an ordinary worked-in, fully pushed clone could never pass, because the Git-directory allowlist had been built from a fresh clone and called every other entry "the user's".
+Git itself leaves files there during ordinary use; a probe of commit, amend, switch, clean and conflicted rebase, merge (clean, conflicted, squash), cherry-pick, revert, stash and drop, reset, fetch with and without pruning, push, pull, worktree add and remove, bisect, `gc --auto`, `gc`, and maintenance on Git 2.54 found three that persist:
+
+- `AUTO_MERGE`, left by a conflict-free rebase, cherry-pick, or revert until the next switch or commit;
+- `REBASE_HEAD`, left after a rebase that stopped on a conflict has finished, and kept through `gc`;
+- `info/refs`, written by plain `git gc` through `update-server-info`.
+
+Files such as `MERGE_HEAD`, `rebase-merge`, and `BISECT_*` exist only while an operation is in progress and vanish when it ends.
+
 ## Guidance
 
 Before an irreversible delete, require positive provenance, not a locator.
@@ -43,11 +55,20 @@ A moved checkout or a copied directory then fails safe.
 
 Then read every store of local-only state with a command configuration cannot hide, and accept remote evidence only from a remote that is not local:
 
-- Git directory: allow only the entries a clone makes, hooks ending in `.sample`, an `info/exclude` with only comments, and the local configuration keys a clone writes.
+- Git directory: allow only the entries a clone makes plus the files Git writes during ordinary use (`AUTO_MERGE`, `REBASE_HEAD`, `info/refs`), hooks ending in `.sample`, an `info/exclude` with only comments, and the local configuration keys a clone writes.
+  Build that list by probing ordinary use, not from a fresh clone, and say of any other entry that it *may* be the user's.
+  Allowing a pseudoref is safe only because `fsck` does not count `ORIG_HEAD`, `REBASE_HEAD`, or `AUTO_MERGE` as a root, so an object only one of them names is still reported as unreachable; `rev-list --all` does not include them either, and `gc --prune=now` prunes such objects and leaves `fsck` clean.
   Check this first and stop on a finding, so later commands never run repository-local configuration such as filters or a file-system monitor.
 - Working tree: explicit-flag status with `-c core.fsmonitor=false`, and every `git ls-files -v` line tagged `H ` (`S` is skip-worktree, a lowercase tag is assume-unchanged).
-- Commits: `git rev-list --all --reflog --not <every advertised commit>` prints nothing, which also covers stale remote-tracking refs and stashes, and `git fsck --unreachable --no-progress` prints no `unreachable commit` line.
+- Commits: `git rev-list --all --reflog --stdin`, given `^<id>` on standard input for every advertised commit, prints nothing, which also covers stale remote-tracking refs and stashes.
+  Pass the IDs on standard input with their own `^`: a command-line `--not` does not apply to standard input, so `rev-list <ref> --not --stdin` lists commits the remote has (on Git 2.54 it listed 3 where the `^` form listed 1).
+- Objects: `git fsck --unreachable --no-progress` prints no `unreachable` line of any type; an unreachable blob, tree, or tag can hold the only copy of work, such as content staged and then discarded.
 - Remotes: read fetch and push URLs with `git remote get-url --all` and `--push --all`, which expand `insteadOf`, and accept only `https://`, `ssh://`, or `host:path` addresses that do not point at the clone.
+
+When the preflight stops, name the user's routine resolution and what it discards, but never run it: delete a local branch that is not reached (for example one whose pull request was squash-merged), fetch with pruning, expire every reflog's unreachable entries now, collect garbage pruning now, or remove a named file.
+Give them in that order, because garbage collection keeps whatever a branch or a reflog still holds (demonstrated: collecting first still stopped).
+Say that expiring every reflog's unreachable entries also empties the stash list: `refs/stash` keeps only the newest stash, and garbage collection then discards every older one (on Git 2.54, three stashes became an empty `git stash list`).
+A clone that was worked in usually needs some of these steps before it can be deleted; one never worked in passes, and unregistering stays available.
 
 ## Why This Matters
 
@@ -64,6 +85,11 @@ A stop rule such as "stop on anything uncertain" cannot fire on state no step re
 The scratch demonstration for the repair used two fake Sum checkouts sharing one stand-in registry and a local bare remote.
 The other checkout's hand-made clone, whose preflight passed, stopped at "made-here marker missing"; a copied clone stopped at "marker names another path"; a created repository with no remote and a clone whose origin changed stopped at the identity match.
 The hidden-flag clone, where the old status command printed nothing, stopped on `S a` and `h b`; the reflog, dropped-stash, expired-reflog, hook and config, self-remote, `insteadOf`-to-self, and stale remote-tracking cases each stopped in the preflight.
+
+Repair 2's demonstration used one fake Sum checkout and local bare remotes.
+A staged-then-reset file, a deleted annotated tag, and a commit named only by `REBASE_HEAD` after the reflogs expired each stopped on `fsck` unreachable objects.
+A clone that was branched, committed, amended, pushed, squash-merged on the forge, and pulled stopped, and passed after the user deleted the branch, fetched with pruning, expired the reflogs, and collected garbage, with `info/refs` present and no Git internals deleted by hand.
+Clones left with `AUTO_MERGE` or `REBASE_HEAD` passed after the same steps, a clone never worked in passed, and every data-bearing case from repair 1 still stopped.
 
 ## Related
 
