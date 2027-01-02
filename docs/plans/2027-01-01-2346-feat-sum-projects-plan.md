@@ -80,7 +80,9 @@ D3 answers P2 differently from firstmate: the user wants one delivery flow that 
   `docs/routing.md` already places the operator's private routing policy at `~/.config/sum/routing.json`, mode `0600`.
   The registry is `~/.config/sum/projects.md` and the include is `~/.config/sum/brief-include.md`, same mode, never committed.
 - KD4. **Registered paths are never moved.**
-  A linked worktree's `.git` file, including one the Herdr app made, records its main checkout's absolute path, so moving a main checkout breaks its worktrees.
+  By default a linked worktree's `.git` file, including one the Herdr app made, records its main checkout's absolute path, so moving a main checkout can break its worktrees' links.
+  Git can link with relative paths instead (`git worktree add --relative-paths`, or `worktree.useRelativePaths`), and `git worktree repair` can reconnect moved checkouts, but Sum does not rely on either.
+  Sum never moves a registered checkout, whatever its worktrees' link style.
   Only repositories Sum clones go to `projects/<name>` inside the Sum checkout (D2); an existing checkout is registered where it is and never moved into `projects/`.
 - KD5. **Each authority change is a separate layer.**
   The default delivery flow and standing merge authority change Finish's policy and need independent root review; each ships as its own PR.
@@ -233,13 +235,19 @@ Removal preflight, all read-only:
 
 1. Task notes and `hc ls`: no unfinished assignment, queued work, or live terminal whose working directory is in the checkout or any of its worktrees.
 2. `git worktree list`: no linked worktree at all, including ones the Herdr app made; the user removes those through the app's Remove worktree, and Sum never does.
-3. `git status --porcelain --ignored` in the checkout: clean, with no untracked and no ignored files.
+3. `git --no-optional-locks status --porcelain --ignored --untracked-files=all --ignore-submodules=none` in the checkout: clean, with no untracked and no ignored files and no modified submodule.
+   The flags are explicit because a user's configuration, such as `status.showUntrackedFiles=no` or a submodule's `ignore` setting, can otherwise hide entries.
    Ignored files can hold local configuration, data, or build output the user wants, so any entry is a finding.
+   A nonzero exit from the command is a finding, never a clean result.
+   `--no-optional-locks` keeps the step read-only, because plain `git status` may write a refreshed index.
 4. Live remote refs: `git ls-remote <remote>` for every configured remote lists the refs that remote advertises now.
    Remote-tracking refs are never the evidence, because one can still name a branch already deleted on the remote.
    A remote that cannot be read, a clone with no configured remote, or an advertised commit missing from the clone, so that reachability cannot be computed locally, is a finding.
 5. Detached HEAD: if `HEAD` is detached, its commit is reachable from a commit that step 4 found advertised.
-6. Local-only refs: no local branch, tag, note, or other ref outside `refs/remotes/` whose commit no commit advertised in step 4 reaches, and no stash entries.
+6. Local-only refs: no local branch, note, or other ref outside `refs/remotes/` and `refs/tags/` whose commit no commit advertised in step 4 reaches, and no stash entries.
+7. Tags: every local tag has a tag ref of the same name that a remote advertised in step 4 with the identical unpeeled object ID, the ID `git for-each-ref refs/tags` prints and the one `git ls-remote` lists on the line without `^{}`.
+   A reachable commit is not enough: an annotated tag's object and message exist only in the tag, so a local-only tag on an advertised commit is a finding, and so is a same-named tag whose advertised ID differs.
+   A local ref that points at anything other than a commit or a tag is a finding.
 
 Any finding, and any result the lead cannot interpret with certainty, stops removal: the lead reports it and preserves the clone until the user decides.
 The live read belongs to the same preflight as the deletion; if the preflight is interrupted, or anything changes the clone after it, the lead runs it again instead of reusing an earlier read.
@@ -260,7 +268,7 @@ What that means:
   `tests/test_house_rules.py` walks the whole Sum checkout for hand-written `.mjs` files and fails on any outside its grandfathered set, so a clone under `projects/` holding its own `.mjs` file fails Sum's suite even though Git ignores it.
   The clone layer excludes only the root `projects/` directory from that scan, not every directory named `projects`, and adds coverage with a clone under `projects/` that contains such a file.
 - The clones follow the Sum checkout.
-  If the user replaces or moves the Sum checkout, as happened once at the HC cutover, the clones move or are left behind with it, and every linked worktree of a moved clone (app-made ones included) breaks (KD4).
+  If the user replaces or moves the Sum checkout, as happened once at the HC cutover, the clones move or are left behind with it, and the linked worktrees of a moved clone (app-made ones included) can lose their link to the clone, as they do with Git's default absolute links (KD4).
   Sum never moves the Sum checkout; the lead says this once when the first clone is made.
 - KD4 and in-place registration are unchanged: existing checkouts stay where they are, and only new clones go to `projects/`.
 - The registry keeps a path column only for in-place registrations (see "The model").
@@ -273,10 +281,13 @@ What that means:
 ### Worktrees, clones, and the Herdr app
 
 Read-only inspection of the installed app (Herdr.app 0.1.21, HC 0.1.23): the app's `settings.json` documents only one placement setting, `worktrees.directory` (default `~/.herdr/worktrees`), used by its shipped `worktree` mod.
-That mod names a repository after its main checkout's basename, creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add` from the current `HEAD`, lists with `git worktree list --porcelain`, removes with `git worktree remove` (adding `--force` after confirming a dirty tree or submodules), and opens an unnamed space that nests under its repository's main checkout.
+That mod names a repository after its main checkout's basename and creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add`, checking out an existing branch as it is or starting a new branch at the current checkout's `HEAD`.
+It lists with `git worktree list --porcelain`, and removes with `git worktree remove`, adding `--force` when the tree is dirty or has submodules, after the person confirms a dialog that warns about uncommitted changes and unpushed submodule commits.
+It then opens an unnamed space that nests under its repository's main checkout.
 The app has no project list, no clone directory, and no clone command.
 HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, and the app's New worktree is a user-interface action, so Sum cannot ask Herdr to create a worktree today.
-A terminal appears in the app only when it carries `herdr.space` and `herdr.tab` labels; the lead terminal here carries them, and its HC-launched helper does not.
+The app's `AGENTS.md` says a terminal carrying `herdr.space` and `herdr.tab` labels shows up in the app; `hc get` shows that the lead terminal here carries them and its HC-launched helper does not.
+Whether an unlabeled terminal can appear some other way was not checked.
 
 | Where firstmate decides placement or presentation | Firstmate | What Sum does |
 | --- | --- | --- |
@@ -363,7 +374,7 @@ Verified by the package test and a manual transcript: register a checkout, then 
 ### L4. Clone, create, and remove
 
 Delivers R7 and the lifecycle above, including clones under `projects/`, the preflight, and the `.gitignore` comment.
-Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, a linked worktree, a detached commit no remote reaches, a detached commit whose remote branch was deleted while its remote-tracking ref remains, an unreachable remote, an unpushed branch, a local-only tag, and a stash, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
+Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, an untracked file while `status.showUntrackedFiles=no` is set, a modified submodule whose `ignore` setting is `all`, a linked worktree, a detached commit no remote reaches, a detached commit whose remote branch was deleted while its remote-tracking ref remains, an unreachable remote, an unpushed branch, a stash, and, as cases separate from an unreachable commit, a local-only annotated tag on a commit a remote branch advertises and a same-named tag whose advertised object ID differs, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
 It also changes `tests/test_house_rules.py` as "Clones inside the Sum checkout" describes.
 Before it ships, confirm in the Herdr app that a space opened in `projects/<name>` shows as that clone's own repository, as the app's docs and mod source indicate.
 
