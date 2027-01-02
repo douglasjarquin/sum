@@ -67,7 +67,7 @@ Only the lead reads the registry; a registry line is data the user wrote, grants
 
 Resolve in this order and stop at the first step that applies:
 
-1. An explicit target: a registered name, a checkout path, or a repository URL or forge coordinates (`owner/repo` or `host/owner/repo`) the user gives in the current request.
+1. An explicit target: a project name, registered or not, a checkout path, or a repository URL or forge coordinates (`owner/repo` or `host/owner/repo`) the user gives in the current request.
    Resolve it first; follow-up inheritance, matching, and the current checkout never override it.
    A path resolves to the registered project whose main checkout it is or belongs to, or else to that repository, unregistered; the path the user gave stays the checkout.
    A URL or forge coordinates, reduced and compared as [the identity rules](../sum-projects/SKILL.md#read-the-identity) say, resolve to the one registered project whose recorded identity matches them, or whose `<owner>/<repo>` does for `owner/repo`; with more than one, ask the user one question.
@@ -81,7 +81,7 @@ Resolve in this order and stop at the first step that applies:
 Identity and checkout path are separate checks, and both run before every dispatch for a task resolved to a registered project, including after [Resume](../sum-resume/SKILL.md).
 A registered line whose checkout fails [the checkout check](../sum-projects/SKILL.md#check-a-checkout) because it no longer exists or is no longer a main checkout resolves nothing: report it and ask the user one question.
 When the checkout passes but [the identity check](../sum-projects/SKILL.md#read-the-identity) finds a mismatch or cannot verify the identity, show the recorded and the live identity and ask the user one question before dispatch, which also offers to record the live identity in that line as the identity rules say.
-When the user accepts the live identity for the task, record the recorded and the live identity and the user's answer in the Project row; a later dispatch in the same task, including after Resume, asks again only when the live identity differs from the one accepted.
+When the user accepts the live identity for the task, record the recorded and the live identity and the user's answer in the Project row; a later dispatch in the same task, including after Resume, asks again when the live identity differs from the one accepted, and at every dispatch while it is `unverifiable`, `no-remote`, or a `root:` identity that more than one registry line records, because none of those tells a replaced checkout apart.
 None of these cases ever falls through to heuristic matching, the current checkout, another line, or an unrelated repository.
 The identity check only identifies the repository: it grants nothing and is separate from any later merge grant.
 A repository that is not registered still works without registering it: besides naming its checkout and recording it as below, the lead mentions at most once in the conversation that it is not registered, however many tasks use it.

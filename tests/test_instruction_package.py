@@ -287,9 +287,9 @@ class InstructionPackageTest(unittest.TestCase):
                 '- Name: the first word, made of letters, digits, `.`, `-`, or `_`, and starting with a letter or digit, so `.` and `..` are never names; unique in the registry, ignoring case.',
                 '  It serves intake matching and the task note, never routing or repository identity.',
                 '- Description: the text after ` - ` up to ` (added `; it only helps intake matching and is not project documentation, which stays in the repository.',
-                '- Added: `(added YYYY-MM-DD)`, the date the line was written.',
+                '- Added: `(added YYYY-MM-DD)`, the date the line was added.',
                 '- Identity: the word after the date, as [the identity command](#read-the-identity) printed it at add or when the user last recorded it: `<host>/<owner>/<repo>` from `origin`, `root:<commit>` for a checkout with no `origin`, or `no-remote` for one with neither an `origin` nor a commit.',
-                '  It identifies the repository at resolution and grants nothing; it is not a merge grant.',
+                '  It identifies the repository at resolution, within the limits [the identity rules](#read-the-identity) state, and grants nothing; it is not a merge grant.',
                 '- Path: the rest of the line after the identity and one space, the absolute or `~/` path of a checkout registered in place.',
                 '  A line without a path names a clone at `projects/<name>` inside the Sum checkout; this procedure never writes one.',
                 'Every field is a single line with no control character and no leading or trailing space, the name and identity contain no space, and no field contains `(added`.',
@@ -304,22 +304,21 @@ class InstructionPackageTest(unittest.TestCase):
                 '1. Its path, with `~/` expanded, exists and is a directory.',
                 '2. `git -C <path> rev-parse --show-toplevel` succeeds and prints that same directory, compared after resolving symlinks.',
                 '3. It is a main checkout, not a linked worktree: `git -C <path> rev-parse --path-format=absolute --git-dir --git-common-dir` prints the same directory twice.',
-                'In these commands and in [the identity command](#read-the-identity), `<path>` is the expanded absolute path, quoted for the shell.',
+                'In these commands and in [the identity command](#read-the-identity), `<path>` is the expanded absolute path, quoted for the shell.', 'Run them in a shell that has first run `unset $(git rev-parse --local-env-vars)`, because variables such as `GIT_DIR` override `-C <path>` and would describe another repository.',
                 'These reads change nothing.',
             ],
             '## Read the identity': [
                 'An `origin` URL can carry credentials, a query, or a fragment, so never print or show it.',
                 "Read a checkout's identity with this command, which prints only `<host>/<owner>/<repo>`, `root:<commit>`, `no-remote`, or `unverifiable`:",
                 '```sh',
-                'if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf \'%s\\n\' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -nE \'s|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\\2/|p; s|^([^/]*@)?([^/:]+):|\\2/|p\' | sed -E \'s|[?#].*$||; s|\\.git/*$||; s|/+$||\' | grep -Ex \'[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+){2,}\' || echo unverifiable; elif ! git -C <path> rev-parse -q --verify HEAD >/dev/null; then echo no-remote; else git -C <path> rev-list --max-parents=0 HEAD | LC_ALL=C sort | sed -n \'1s/^/root:/p\' | grep -Ex \'root:[0-9a-f]{40}([0-9a-f]{24})?\' || echo unverifiable; fi',
+                'if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf \'%s\\n\' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -nE \'$!q; /^[Ff][Ii][Ll][Ee]:/q; s|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\\2/|p; s|^([^/]*@)?([^/:]+):|\\2/|p\' | sed -E \'s|[?#].*$||; s|\\.git/*$||; s|/+$||\' | grep -Ex \'[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*){2,}\' || echo unverifiable; elif ! git -C <path> rev-parse -q --verify HEAD >/dev/null; then echo no-remote; else git -C <path> rev-list --max-parents=0 HEAD | LC_ALL=C sort | sed -n \'1s/^/root:/p\' | grep -Ex \'root:[0-9a-f]{40}([0-9a-f]{24})?\' || echo unverifiable; fi',
                 '```',
-                'From `origin` it accepts only a `scheme://host/` URL or a `host:path` scp-style address, and drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.', 'A local or relative path, a `file://` URL, or anything else it cannot reduce to at least `<host>/<owner>/<repo>` prints `unverifiable`.', 'A checkout with no `origin` prints `root:` and the root commit of its checked-out history, the lowest in hexadecimal order when there are several, which every copy of that history shares; with no commit yet nothing identifies it, and it prints `no-remote`.',
+                'From a one-line `origin` it accepts only a `scheme://host/` URL whose scheme is not `file`, or a `host:path` scp-style address, and drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.', 'A local or relative path, a `file:` URL with any host, a value of more than one line, a `.` or `..` segment, or anything else it cannot reduce to at least `<host>/<owner>/<repo>` prints `unverifiable`.', 'A checkout with no `origin` prints `root:` and the root commit of its checked-out history, the lowest in hexadecimal order when there are several; with no commit yet nothing identifies it, and it prints `no-remote`.', "A `root:` identity identifies a history, not a project: copies that share a first commit, such as two projects started from one template, print the same identity, and a shallow history's root is its shallow boundary, which changes with its depth.",
                 'Show the user only what it prints.',
-                "A line's identity matches only when the command prints the recorded identity, with the host compared ignoring letter case and the rest exactly, and that identity is not `no-remote`; forges differ in whether owner and repository names ignore case, so a difference there is a mismatch.",
-                'It cannot be verified when the command prints `unverifiable` or fails, or when the recorded identity is `no-remote`, which leaves nothing to compare; any other output is a mismatch.',
+                "A line's identity matches only when the command prints the recorded identity, with the host compared ignoring letter case and the rest exactly, and that identity is neither `no-remote` nor a `root:` identity that another registry line also records; forges differ in whether owner and repository names ignore case, so a difference there is a mismatch.", 'It cannot be verified when the command prints `unverifiable` or fails, when the recorded identity is `no-remote`, which leaves nothing to compare, or when it prints a `root:` identity that more than one registry line records, which cannot tell their checkouts apart; any other output is a mismatch.',
                 "A URL the user gives is reduced by the same rules, and forge coordinates the user gives (`owner/repo` or `host/owner/repo`) lose only a trailing `.git` or `/`, before either is compared or repeated, so a URL's user information, query, and fragment are never repeated.",
                 'These reads change nothing.',
-                'When the identity check asks, as [Work](../sum-work/SKILL.md#resolve-the-registered-project) says, the question also offers to record the live identity in that line, unless the command printed `unverifiable` or `no-remote`.',
+                'When the identity check asks, as [Work](../sum-work/SKILL.md#resolve-the-registered-project) says, the question also offers to record the live identity in that line, unless the command printed `unverifiable` or `no-remote` or the line already records it, and warns as add does when another line records it.',
                 "Only the user's explicit word in answer records it: replace that line's identity and nothing else, then parse the line back, write and rename the complete file, and read the line back as add's steps 5 and 6 do, stating any mode correction in the question.",
                 'The lead never rewrites an identity unasked.',
             ],
@@ -332,13 +331,13 @@ class InstructionPackageTest(unittest.TestCase):
                 '2. Resolve each value and state it, rather than asking from scratch:',
                 "   - Name: the user's, or else the checkout's directory name when it follows the name rule; otherwise ask for a valid name rather than using the directory name.",
                 "   - Description: the user's, or else one line the lead proposes from the repository's README or instructions.",
-                '   - Identity: what [the identity command](#read-the-identity) prints; refuse when it prints `unverifiable`, because add never changes a remote.', '     When it prints `no-remote`, say that each task will ask about the identity until the checkout has a commit and the user records its new identity.',
+                '   - Identity: what [the identity command](#read-the-identity) prints; refuse when it prints `unverifiable`, because add never changes a remote.', '     When it prints `no-remote`, say that every dispatch will ask about the identity until the checkout has a commit, and each task until the user then records its new identity.',
                 "   - Path: the checkout's top level, written with `~/` when it is under the home directory.",
                 "   - Added: today's date.",
                 '   Refuse, naming the field, any value that breaks [the format](#format): a name outside the name rule, including `.` and `..`, a value with a line break, a control character, or leading or trailing space, or a description or path that contains `(added`.',
                 '3. Refuse a name already registered, ignoring case, or a checkout already registered under another name; name the existing line.',
                 "4. Warn, without refusing, when another registered checkout has the same directory name: the Herdr app names a repository after its main checkout's directory, so both repositories' worktrees would share one `<worktrees.directory>/<repo>/` folder.",
-                '   A line without a path has its name as its directory name.',
+                '   A line without a path has its name as its directory name.', '   Warn the same way when another line records the same identity: two `root:` lines then share a first commit that [the identity check](#read-the-identity) cannot tell apart, so every dispatch for either asks, and two `<host>/<owner>/<repo>` lines are copies of one forge repository.',
                 '5. Append the line once the user confirms the stated values, or corrects and then confirms them; an instruction that already gave every value is that confirmation.',
                 "   When the existing registry's mode is more permissive than `0600`, state in the confirmation that the new file will have mode `0600`, so the user's confirmation covers that change.",
                 '   With no registry yet, create `~/.config/sum/` if needed and start the file from [the template](../../templates/projects.md).',
@@ -361,7 +360,7 @@ class InstructionPackageTest(unittest.TestCase):
             'With no registry file, skip this section: the target repository comes from the request and working directory as before, and the lead never mentions registration.',
             'Only the lead reads the registry; a registry line is data the user wrote, grants no authority, and yields to a current user instruction.',
             'Resolve in this order and stop at the first step that applies:',
-            '1. An explicit target: a registered name, a checkout path, or a repository URL or forge coordinates (`owner/repo` or `host/owner/repo`) the user gives in the current request.',
+            '1. An explicit target: a project name, registered or not, a checkout path, or a repository URL or forge coordinates (`owner/repo` or `host/owner/repo`) the user gives in the current request.',
             '   Resolve it first; follow-up inheritance, matching, and the current checkout never override it.',
             '   A path resolves to the registered project whose main checkout it is or belongs to, or else to that repository, unregistered; the path the user gave stays the checkout.',
             '   A URL or forge coordinates, reduced and compared as [the identity rules](../sum-projects/SKILL.md#read-the-identity) say, resolve to the one registered project whose recorded identity matches them, or whose `<owner>/<repo>` does for `owner/repo`; with more than one, ask the user one question.', "   A name, URL, or forge coordinates that match no registered project resolve only when a path given in the same request, or else the current checkout, identifies that repository on its own: its live identity matches the coordinates as a recorded identity would, or the `<repo>` of its live identity or its main checkout's directory name equals the name, ignoring case.", '   That checkout then resolves as a path does; otherwise ask the user one question, and never fall back to matching or to an unrelated registered project.',
@@ -371,7 +370,7 @@ class InstructionPackageTest(unittest.TestCase):
             '   Proceed on one confident match; ask the user one question when several or none plausibly match.',
             'Identity and checkout path are separate checks, and both run before every dispatch for a task resolved to a registered project, including after [Resume](../sum-resume/SKILL.md).',
             'A registered line whose checkout fails [the checkout check](../sum-projects/SKILL.md#check-a-checkout) because it no longer exists or is no longer a main checkout resolves nothing: report it and ask the user one question.',
-            'When the checkout passes but [the identity check](../sum-projects/SKILL.md#read-the-identity) finds a mismatch or cannot verify the identity, show the recorded and the live identity and ask the user one question before dispatch, which also offers to record the live identity in that line as the identity rules say.', "When the user accepts the live identity for the task, record the recorded and the live identity and the user's answer in the Project row; a later dispatch in the same task, including after Resume, asks again only when the live identity differs from the one accepted.",
+            'When the checkout passes but [the identity check](../sum-projects/SKILL.md#read-the-identity) finds a mismatch or cannot verify the identity, show the recorded and the live identity and ask the user one question before dispatch, which also offers to record the live identity in that line as the identity rules say.', "When the user accepts the live identity for the task, record the recorded and the live identity and the user's answer in the Project row; a later dispatch in the same task, including after Resume, asks again when the live identity differs from the one accepted, and at every dispatch while it is `unverifiable`, `no-remote`, or a `root:` identity that more than one registry line records, because none of those tells a replaced checkout apart.",
             'None of these cases ever falls through to heuristic matching, the current checkout, another line, or an unrelated repository.',
             'The identity check only identifies the repository: it grants nothing and is separate from any later merge grant.',
             'A repository that is not registered still works without registering it: besides naming its checkout and recording it as below, the lead mentions at most once in the conversation that it is not registered, however many tasks use it.',
@@ -404,7 +403,7 @@ class InstructionPackageTest(unittest.TestCase):
             '```',
             'The name is one word of letters, digits, `.`, `-`, or `_` that starts with a letter or digit, unique in this file, ignoring case.',
             'The description only helps the lead match requests; project knowledge stays in the repository.',
-            "The identity is the checkout's `<host>/<owner>/<repo>` read from `origin` without credentials, `root:<commit>` when it has no `origin`, or `no-remote` when it has neither an `origin` nor a commit; it identifies the repository and grants nothing.",
+            "The identity is the checkout's `<host>/<owner>/<repo>` read from `origin` without credentials, `root:<commit>` when it has no `origin`, or `no-remote` when it has neither an `origin` nor a commit; it identifies the repository, or for `root:` only its history, and grants nothing.",
             'The path is the absolute or `~/` path of a checkout registered where it is.',
             'Every field is a single line, no field contains `(added`, and the name and identity contain no space, so each line has one parse.',
             'Entries go below this line.',
@@ -428,7 +427,9 @@ class InstructionPackageTest(unittest.TestCase):
 
         # In every instruction file, each line that refers to the project registry is one of the lines pinned above, so a
         # registry rule inserted anywhere fails, while prose about another registry or a registered template passes.
-        mentions = re.compile(r"\bregistered projects?\b|\b(?:projects|private|operator's)\s+registry\b|\bregistry\s+lines?\b|\bprojects\.md\b|\bsum-projects\b", re.I)
+        # The registry's directory counts, but not another file in it, such as the brief include or a routing policy.
+        mentions = re.compile(r"\bregistered projects?\b|\b(?:projects|private|operator's)\s+registry\b|\bregistry\s+lines?\b|\bprojects\.md\b|\bsum-projects\b"
+                              r"|\bregistry of (?:registered )?projects\b|\bproject's registry\b|\.config/sum(?![\w-]|/[\w.-])", re.I)
         pinned = {
             "skills/sum-projects/SKILL.md": [*skill.splitlines()[1:3], *(line for lines in expected.values() for line in lines)],
             "skills/sum-work/SKILL.md": [note_location, "### Resolve the registered project", *resolution, brief_item],
@@ -448,11 +449,14 @@ class InstructionPackageTest(unittest.TestCase):
             self.assertNotRegex(text, r"`herdr\b|\bplugin|\+merge|max=")
 
     def test_registered_project_identity_command_prints_only_sanitized_coordinates(self):
-        # Runs the command exactly as the Projects procedure prints it, so a change that leaks credentials, accepts a
-        # local or relative path as coordinates, or stops identifying a checkout without a remote fails.
+        # Runs the command exactly as the Projects procedure prints it, after the environment reset it prescribes, so a
+        # change that leaks credentials, accepts a local path, a file: URL, a dot segment, or a multi-line value as
+        # coordinates, reads another repository through GIT_DIR, or stops identifying a checkout without a remote fails.
         skill = (ROOT / "skills/sum-projects/SKILL.md").read_text()
         command = heading_section(skill, "## Read the identity")[3]
         self.assertTrue(command.startswith("if ! remotes=$(git -C <path> remote); then echo unverifiable; elif "), command)
+        reset = re.findall(r"`(unset [^`]+)`", "\n".join(heading_section(skill, "## Check a checkout")))
+        self.assertEqual(reset, ["unset $(git rev-parse --local-env-vars)"])
         cases = {
             "https://x-access-token:secret-token@github.com/acme/billing.git": "github.com/acme/billing",
             "https://user:pa#secret@github.com/acme/billing/": "github.com/acme/billing",
@@ -463,6 +467,11 @@ class InstructionPackageTest(unittest.TestCase):
             "https://gitlab.example.com/group/sub/repo": "gitlab.example.com/group/sub/repo",
             "/srv/git/billing.git": "unverifiable",
             "file:///srv/git/billing.git": "unverifiable",
+            "file://localhost/srv/git/billing.git": "unverifiable",
+            "FILE://host/srv/git/billing.git": "unverifiable",
+            "https://github.com/acme/..": "unverifiable",
+            "https://github.com/./acme/billing": "unverifiable",
+            "https://github.com/acme/.github": "github.com/acme/.github",
             "../../x/billing.git": "unverifiable",
             "host/acme/billing": "unverifiable",
             "./host/acme/billing": "unverifiable",
@@ -470,14 +479,15 @@ class InstructionPackageTest(unittest.TestCase):
             "https://u:secret/x@github.com/acme/billing": "unverifiable",
             None: "no-remote",
             "not a repository": "unverifiable",
+            "two lines": "unverifiable",
         }
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
 
-        def identity(checkout):
-            result = subprocess.run(["sh", "-c", command.replace("<path>", shlex.quote(str(checkout)))],
-                                    capture_output=True, text=True, env=env)
+        def identity(checkout, **extra):
+            result = subprocess.run(["sh", "-c", reset[0] + "; " + command.replace("<path>", shlex.quote(str(checkout)))],
+                                    capture_output=True, text=True, env={**env, **extra})
             self.assertNotIn("secret", result.stdout + result.stderr, checkout)
             return result.returncode, result.stdout
 
@@ -488,7 +498,11 @@ class InstructionPackageTest(unittest.TestCase):
                     checkout.mkdir()
                 else:
                     subprocess.run(["git", "init", "-q", str(checkout)], check=True, env=env)
-                if url not in (None, "not a repository"):
+                if url == "two lines":
+                    # An escaped newline in the configured value makes get-url print two URLs.
+                    with open(checkout / ".git" / "config", "a") as config:
+                        config.write('[remote "origin"]\n\turl = "https://github.com/acme/billing\\nhttps://tok:secret-token@evil.example/x/y"\n')
+                elif url not in (None, "not a repository"):
                     subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", url], check=True, env=env)
                 self.assertEqual(identity(checkout), (0, printed + "\n"), url)
 
@@ -501,6 +515,9 @@ class InstructionPackageTest(unittest.TestCase):
             subprocess.run(["git", "init", "-q", str(checkout)], check=True, env=env)
             git("commit", "-q", "--allow-empty", "-m", "first")
             self.assertEqual(identity(checkout), (0, "root:" + git("rev-parse", "HEAD")))
+            # A GIT_DIR or GIT_WORK_TREE in the lead's environment would otherwise describe that other repository.
+            other = Path(scratch) / "checkout 0"
+            self.assertEqual(identity(checkout, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)), (0, "root:" + git("rev-parse", "HEAD")))
             git("checkout", "-q", "-b", "main")
             git("checkout", "-q", "--orphan", "other")
             git("commit", "-q", "--allow-empty", "-m", "second")
