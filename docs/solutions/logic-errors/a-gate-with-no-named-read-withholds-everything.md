@@ -10,6 +10,7 @@ symptoms:
   - "The builder concluded no merge-queue read existed because neither `gh pr view --json` nor `gh pr merge --help` lists one"
   - "The plan claimed GitHub exposes no repository default merge method, although `gh repo view --help` lists `viewerDefaultMergeMethod`"
   - "The reads that gated the merge ran before a question to the user, so a later merge could act on stale state"
+  - "After the first fix, the reads of the base branch's tip still ran before the question, and the deploy trigger was read only at the reviewed head, not at the base tip whose push workflows the merge commit also runs"
 root_cause: missing_validation
 resolution_type: documentation_update
 severity: medium
@@ -51,7 +52,10 @@ gh api graphql --hostname <host> -f url=<url> -f query='query($url:URI!){resourc
 A URL that names no PR returns `{"data":{"resource":null}}` with exit status 0, so a null resource, an error, or a missing field counts as a failed read, never as "no queue".
 `viewerDefaultMergeMethod` cannot tell the user's last choice from a forge default, so Finish does not treat it as the user's answer.
 
-The live reads (registry and grant record, the PR, the forge) now run last, after any question to the user, one after another; any delay restarts every step.
+Repair 1 moved the registry, grant record, PR, and forge reads after the method question, but independent review 2 found that the reads of the base branch's tip, the deploy trigger and the target repository's instructions, still ran before it, and that the deploy trigger was read only at the reviewed head.
+A merge commit carries the base tip's workflow files as well as the head's, so a deploy-on-push workflow added to the base after the PR branched runs on the merge even though the reviewed head lacks it.
+Repair 2 makes the method question the first step that can wait on the user; every read of the base tip or of live state runs after it, one after another, and any delay once they begin restarts every step.
+The deploy and instruction reads use one base tip commit, recorded in the task note, and the final forge read confirms the base branch still points at it (`baseRef{target{oid}}`), which covers the lead's own reading time as well.
 The readback after the merge checks the PR's URL and base branch as well as its state and head, because the forge enforces only the head.
 
 The contract test in `tests/test_instruction_package.py` compares Finish's merge subsection whole, so the named read cannot be dropped silently.
@@ -61,3 +65,4 @@ The contract test in `tests/test_instruction_package.py` compares Finish's merge
 Before writing "no read exists" or "the forge exposes no X" into an instruction, a plan, or a report, check the service's schema read-only, and quote the field and its description.
 Every gate that withholds on "cannot be read" must name the exact read, what value passes, and what an empty or null answer means.
 Put the reads that gate an irreversible action immediately before it, after every question, and restart them after any wait.
+Read every input the action combines, not only the one under review: a merge also takes the base branch's tip, so a gate on what the merge will run reads the base tip too, and binds that read to the tip commit the action will use.
