@@ -249,6 +249,30 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
 - The Herdr app's presentation of a clone is stated as read from its documentation and worktree mod, not exercised.
 - `skills/README.md`'s index line now names clone, create, and remove; the website skills page still describes add only and was left unchanged.
 
+### Settled in L5
+
+L5 built standing merge authority: the `+merge=<host>/<owner>/<repo>` token and its grant, revocation, and voiding in `skills/sum-projects/SKILL.md`'s "Merge authority", and Finish's "Standing merge authority" subsection.
+It follows the L5 unit, Fields row, and risks of the newest plan on L1's branch, which this copy predates, and builds on the default delivery flow as it stands on L2's branch, linked rather than edited.
+`gh` behavior was taken from the installed gh 2.108.0 help only; no merge was run anywhere.
+These choices were open, differed from the plan, or were narrowed by the lead's brief; each is the more conservative one.
+
+- Chosen conservatively, for the user to confirm: Finish withholds a merge that it can see would start a deployment or release, following the plan's "never ... a production deployment", while Projects tells the user at grant that a grant on a repository whose default branch deploys on merge is a grant to deploy, because Sum cannot see every deployment trigger.
+  The wider alternative is that a grant given after the user was told of a deploy-on-merge definition covers the deployment that the merge itself starts.
+- Chosen conservatively, for the user to confirm: Sum merges only when the repository allows exactly one merge method; when it allows more than one, the lead asks the user which method to use for that PR, because GitHub exposes no repository default that Sum could follow without choosing.
+- Chosen conservatively, for the user to confirm: a merge is withheld when the base branch has a merge queue or when the lead cannot rule one out from the forge; the installed help documents no read that rules one out, so on GitHub this step may withhold every merge until such a read is established.
+- Chosen conservatively, for the user to confirm: only GitHub, through `gh pr merge --match-head-commit`, is known to make a merge conditional on the reviewed head, so a grant on another forge is recorded but every merge there is withheld.
+- Before merging, the live PR must be open, not a draft, from the same repository, without auto-merge, at the recorded base and head branches and the reviewed head, `MERGEABLE` and `CLEAN`, with no review required or changes requested, and with every check succeeded, neutral, or skipped, so a failing or pending check that is not required still withholds the merge.
+  The field names come from the installed help; their values follow GitHub's documented model and were not exercised.
+- Finish's "Only the user merges unless they explicitly granted merge authority for this task" stays unchanged, with one sentence beside it naming the standing grant, instead of the plan's rewording of "for this task"; the substance is the same, and the sentence the AGENTS.md merge rule rests on is kept word for word.
+- The grant is its own operation on the user's explicit instruction; add, clone, and create never propose or ask about it, narrowing the plan's "Confirm the name, path, description, merge authority, and capacity" at add.
+- A PR registered to an enrolled GitHub Projects factory is outside every grant, and the factory's rule governs it: "A human operator or separately authorized process merges."
+- "Don't merge this one" withholds that merge and leaves the token; the user's word to revoke removes the token; both take effect at once because Finish reads the registry again before every merge.
+- The token records no path, so a moved checkout voids the grant when the line's checkout fails the checkout check or its `origin` identity differs; a path the user edited to follow a move, with the same identity, is not distinguished.
+- The merge names the PR by URL, passes `--match-head-commit` and exactly one method flag, and never `--auto`, `--admin`, `--delete-branch`, `--disable-auto`, `--repo`, a subject, or a body; a refused merge is reported and not retried with other flags, and an uncertain one is reconciled under Resume.
+- L5 changes lines that lower layers own, because each stated that a registry line authorizes no merge or that no bracket token has an effect: the registry sentence and the reserved-token sentence in Projects, the registry sentence in Work's "Resolve the registered project", the template's authority sentence, the registry contract feature row, and the L3 test lines that compare them or forbid `+merge`.
+  Those lines conflict with L3's repair when the branches are joined; the task note's new grant line sits in "Goal and authority" so that it does not.
+- Projects' description and the skills index line are unchanged.
+
 ### Lifecycle
 
 `skills/sum-projects/SKILL.md` owns every step; the lead performs them itself, because each is a short, consent-bound project operation, the way firstmate's hard rule 1 carves them out.
