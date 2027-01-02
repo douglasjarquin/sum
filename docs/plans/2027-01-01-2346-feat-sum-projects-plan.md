@@ -13,7 +13,8 @@ execution: code
 - Objective: Sum gives the operator what firstmate's projects give its captain: a private list of the repositories they work in, standing defaults per repository, one procedure for adding and removing them, and the firstmate rules for project instructions.
 - Means: Instructions, one optional private registry file, one optional private brief-include file, and one default delivery flow in Finish; no script, service, or setup step.
 - Authority: The user's request ("inspired by https://github.com/kunchenguid/firstmate/tree/main, i want to implement projects for the same reasons that firstmate does (custom instructions per project, etc)"), their scope choice of full firstmate parity, their corrections: "no, just what firstmate does. dont step on my herdr worktree features" and "sum is herdr app only now", and their answers to D1 to D6 recorded in "Decisions" below.
-- Execution profile: This document is research and a plan; each layer below is one separately reviewable PR. D1 to D6 are answered, so every layer may be built in order.
+- Execution profile: This document is research and a plan; each layer below is one separately reviewable PR.
+  D1 to D6 are answered, so every layer may be built in order.
 - Stop conditions: A layer that changes Sum's merge or delivery authority without independent root review, or any step that would move, rename, remove, or reconfigure a worktree, space, or setting the Herdr app made.
 - Completion owner: The user approves the plan, merges each PR, and decides adoption.
 
@@ -24,10 +25,12 @@ execution: code
 ### Summary
 
 A *registered project* is one line in a private Markdown file that names a repository checkout, describes it, and carries the user's standing defaults for work in it.
-The lead resolves every request to a registered project (or to none), passes that project's defaults explicitly into each brief and into Finish, and keeps today's behavior for anything unregistered.
+The lead resolves every request to a registered project (or to none) and passes that project's defaults explicitly into each brief and into Finish.
+An unregistered repository gets no project defaults and is otherwise handled like any other task.
 A new `sum-projects` procedure owns the registry format and the add, clone, create, and remove lifecycle.
 Project instructions follow firstmate exactly: committed project knowledge lives in the target repository's own `AGENTS.md`, helpers may correct it but never extend it, and one private home-wide include is appended to every helper brief.
-Delivery is not a per-project setting: Sum gains one default flow for every task, draft PR, independent review, then ready (D3).
+Delivery is not a per-project setting: Sum gains one default flow for approved change work, draft PR, independent review, then ready (D3).
+Read-only investigation and review deliver nothing, and stricter delivery rules in a target repository's own instructions still apply.
 
 ### Problem Frame: why firstmate has projects, and what Sum already covers
 
@@ -50,7 +53,7 @@ F1 correction: firstmate's registry also "rebuild[s] an absent or stale project 
 F8 correction: the include applies to ship and scout briefs; secondmate charters never take it.
 F11 addition: before adding a project firstmate checks its secondmate routing table; Sum has no secondmates, so that step has no counterpart.
 
-D3 answers P2 differently from firstmate: the user wants one delivery flow that is Sum's default for every task, not a per-project posture.
+D3 answers P2 differently from firstmate: the user wants one delivery flow that is Sum's default for approved change work, not a per-project posture.
 
 ### Requirements
 
@@ -62,15 +65,25 @@ D3 answers P2 differently from firstmate: the user wants one delivery flow that 
 - R6. When the private include file exists, its text is appended verbatim as the last section of every interactive helper brief and defers to every other section.
 - R7. Creating a remote repository and removing a clone are one-way doors that need the user's explicit consent to exact values; removal first passes a preflight and stops on any finding.
 - R8. Sum never moves, renames, removes, or reconfigures a worktree, space, or setting the Herdr app made, and never changes the app's `worktrees.directory`.
-- R9. Sum's default delivery for approved change work is a draft PR, then independent review, then marking the PR ready once the candidate is complete; no per-task ask is needed for those steps, a current user instruction that narrows delivery wins, and merge stays with the user unless a project carries merge authority (D4).
+- R9. Sum's default delivery for approved change work is a draft PR, then independent review, then marking the PR ready once the candidate is complete; no per-task ask is needed for those steps, read-only investigation and review deliver nothing, a current user instruction or a stricter rule in the target repository's own instructions that narrows delivery wins, and merge stays with the user unless a project carries merge authority (D4).
 
 ### Key Decisions
 
-- KD1. **Instructions, not a parser.** Firstmate needs `bin/fm-project-mode.sh` because its bash scripts consume registry values mechanically (spawn refusal, fleet sync, home seeding). Sum has no mechanical consumer, so the lead reads the Markdown line itself. Parity needs no script or helper.
-- KD2. **Unregistered means no project defaults.** Firstmate resolves an unregistered project to its strictest posture and reports the gap. An unregistered repository in Sum gets no merge authority and no capacity cap, and the same default delivery flow as every other task (R9); the lead mentions the registration gap once.
-- KD3. **Private files live beside the routing policy.** `docs/routing.md` already places the operator's private routing policy at `~/.config/sum/routing.json`, mode `0600`. The registry is `~/.config/sum/projects.md` and the include is `~/.config/sum/brief-include.md`, same mode, never committed.
-- KD4. **Registered paths are never moved.** A linked worktree's `.git` file, including one the Herdr app made, records its main checkout's absolute path, so moving a main checkout breaks its worktrees. Only repositories Sum clones go to `projects/<name>` inside the Sum checkout (D2); an existing checkout is registered where it is and never moved into `projects/`.
-- KD5. **Each authority change is a separate layer.** The default delivery flow and standing merge authority change Finish's policy and need independent root review; each ships as its own PR.
+- KD1. **Instructions, not a parser.**
+  Firstmate needs `bin/fm-project-mode.sh` because its bash scripts consume registry values mechanically (spawn refusal, fleet sync, home seeding).
+  Sum has no mechanical consumer, so the lead reads the Markdown line itself.
+  Parity needs no script or helper.
+- KD2. **Unregistered means no project defaults.**
+  Firstmate resolves an unregistered project to its strictest posture and reports the gap.
+  An unregistered repository in Sum gets no merge authority and no capacity cap, and its approved change work gets the same default delivery flow as any other (R9); the lead mentions the registration gap once.
+- KD3. **Private files live beside the routing policy.**
+  `docs/routing.md` already places the operator's private routing policy at `~/.config/sum/routing.json`, mode `0600`.
+  The registry is `~/.config/sum/projects.md` and the include is `~/.config/sum/brief-include.md`, same mode, never committed.
+- KD4. **Registered paths are never moved.**
+  A linked worktree's `.git` file, including one the Herdr app made, records its main checkout's absolute path, so moving a main checkout breaks its worktrees.
+  Only repositories Sum clones go to `projects/<name>` inside the Sum checkout (D2); an existing checkout is registered where it is and never moved into `projects/`.
+- KD5. **Each authority change is a separate layer.**
+  The default delivery flow and standing merge authority change Finish's policy and need independent root review; each ships as its own PR.
 
 ### Scope Boundaries
 
@@ -92,7 +105,7 @@ The registry is `~/.config/sum/projects.md`:
 ```text
 # Sum projects (private; do not commit)
 
-- billing [max=2 +merge] - invoicing service and its admin UI (added 2027-01-01)
+- billing [max=2 +merge=github.com/acme/billing] - invoicing service and its admin UI (added 2027-01-01)
 - notes - personal scripts with no remote (added 2027-01-01) ~/src/notes
 ```
 
@@ -100,6 +113,8 @@ Each line carries the name, optional bracket tokens, a description, the date add
 A line without a path names a clone Sum made at `projects/<name>` inside the Sum checkout, as firstmate derives the path from the name (D2).
 A line with a path names an existing checkout registered where it is (KD4).
 So the registry keeps a path column, but only for in-place registrations; recording an absolute path for a `projects/` clone would go stale whenever the Sum checkout moves.
+Neither the name nor the path identifies the repository for authority: a `projects/<name>` path resolves against whichever Sum checkout is current, and a checkout's `origin` can change.
+So a merge grant names the forge repository the user confirmed, and Finish checks that identity against the live PR (see the Fields table).
 The registry is not documentation: the description only helps intake matching, and project knowledge stays in the repository.
 
 What is private to the operator: the registry, the include file, the resolved defaults recorded in task notes, and routing policy.
@@ -119,12 +134,12 @@ The removal preflight and capacity count are a handful of read-only `git` and `h
 | Description | Text after ` - ` | None; the lead proposes one at add, the user confirms | The user | Intake matching only | None |
 | Added | `(added YYYY-MM-DD)` | The add date | Set once at add | None | None |
 | Path | Absolute or `~/` path at line end, only for a checkout registered in place | Omitted: `projects/<name>` inside the Sum checkout, for a clone Sum made | The user, at add; never rewritten to move a checkout | Source checkout for helper worktrees; removal target; `--project owner/repo` for routing is read from this checkout's `origin`, as today | Work's worktree rule; routing's `--project` |
-| Merge authority | `+merge` | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
+| Merge authority | `+merge=<host>/<owner>/<repo>`, the forge repository identity the user confirmed when granting it | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; before merging it re-reads the live PR and merges only when the PR's base repository equals the granted identity and its target branch and head equal the reviewed ones, otherwise it withholds the merge and reports the mismatch; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
 | Capacity | `max=N`, a positive integer | None: uncapped | The user | Before launching a builder for the project, count that project's live builders from task notes and `hc ls` working directories; at the cap, record the work as queued and launch nothing; when routing reservations are in use, pass `--repository owner/repo --repository-limit N` | Routing's per-repository reservation limit; factory lane limits are unaffected |
 
-Delivery is not a field (D3): every task, registered or not, uses the default flow in "Default delivery flow" below.
+Delivery is not a field (D3): approved change work, registered or not, uses the default flow in "Default delivery flow" below, and read-only investigation delivers nothing.
 Review is not a field either.
-Work's "After collecting the builder's final report, the lead launches a separate reviewer" applies to every task, and in the default flow that review is the gate for marking the PR ready.
+Work's "After collecting the builder's final report, the lead launches a separate reviewer" applies to every builder's candidate, and in the default flow that review is the gate for marking the PR ready.
 The include file is not a field: it is home-wide, as in firstmate.
 
 ### Custom instructions per project
@@ -145,19 +160,27 @@ What Sum adds for parity is R5 (corrections only) and R6 (the home-wide include)
 
 What Finish says today about draft PRs, review, and promotion:
 
-- "Perform only delivery the user authorized: commit, push, PR creation, publication, merge, and deployment are separate actions." Every push and every PR needs the user's authorization for that task.
+- "Perform only delivery the user authorized: commit, push, PR creation, publication, merge, and deployment are separate actions."
+  Every push and every PR needs the user's authorization for that task.
 - "Only the user merges unless they explicitly granted merge authority for this task."
 - "For a requested PR, use the [PR template]..."
 - "An authorized draft PR may hold `published` before the other marks; it stays a draft and claims no completion."
-- The candidate table's `complete` row: "Report completion; the user decides merge." Finish names no step that marks a draft ready.
+- The candidate table's `complete` row: "Report completion; the user decides merge."
+  Finish names no step that marks a draft ready.
 - For an enrolled factory only, Finish defers to the factory's draft PR review gate (`skills/sum-project-factory/references/operations.md#review-and-promotion`), which already keeps a PR draft while review or checks are outstanding and marks it ready after re-reading the live head.
-  That gate is the skill the user remembered ("I think this is managed by a some skill today"); outside the factory nothing makes it the default.
+  That gate matches the flow the user described ("I think this is managed by a some skill today"); this plan does not assume it is the skill the user had in mind.
+  Outside the factory nothing makes that order the default.
 
 Work's brief list adds the PR body rule only "For a helper authorized to create or rewrite a PR body", so today a builder opens a PR only when the user authorized one for that task.
 
 What changes so the flow is the default without a per-task ask:
 
-- Finish's first delivery sentence becomes, in substance: Sum's default delivery for approved change work is a draft PR. The delivery role commits owned paths, pushes the task branch, and opens a draft PR without a separate ask, then marks it ready when the candidate is `complete`. A current user instruction that narrows or withholds delivery wins. Merge, deployment, and any other publication stay separate actions that need the user's authorization.
+- Finish's first delivery sentence becomes, in substance:
+  Sum's default delivery for approved change work is a draft PR.
+  The delivery role commits owned paths, pushes the task branch, and opens a draft PR without a separate ask, then marks it ready when the candidate is `complete`.
+  Read-only investigation and review deliver nothing.
+  A current user instruction, or a stricter rule in the target repository's own instructions, that narrows or withholds delivery wins.
+  Merge, deployment, and any other publication stay separate actions that need the user's authorization.
 - "For a requested PR" becomes "For a PR".
 - The draft sentence gains the promotion step: the draft holds `published` early and stays a draft until the candidate is `complete`; then the delivery role re-reads the live PR, confirms its head equals the reviewed identity, marks it ready, and reads back the non-draft state.
 - The `complete` row becomes "Mark the draft PR ready, read it back, and report completion; the user decides merge."
@@ -170,27 +193,52 @@ The factory's gate does not change; it already implements the same order for fac
 
 Still uncertain, for the layer to settle in review rather than in this plan:
 
-- A repository without a remote, or where the user's account cannot push, cannot reach a draft PR. The proposal is to stop with a clean, ready branch and report, as today; that is the absence of a remote, not a mode.
-- Who marks ready in the native workflow. The proposal is the lead, after it collects the passing review and check results, as in the task that built L1; Finish already gives the lead the delivery accounting.
-- Whether stricter delivery rules in a target repository's own instructions also win over the default. The proposal is yes, like a current user instruction.
+- A repository without a remote, or where the user's account cannot push, cannot reach a draft PR.
+  The proposal is to stop with a clean, ready branch and report, as today; that is the absence of a remote, not a mode.
+- Who marks ready in the native workflow.
+  The proposal is the lead, after it collects the passing review and check results, as in the task that built L1; Finish already gives the lead the delivery accounting.
 
 ### Lifecycle
 
 `skills/sum-projects/SKILL.md` owns every step; the lead performs them itself, because each is a short, consent-bound project operation, the way firstmate's hard rule 1 carves them out.
 
-- **Add (register an existing checkout).** Confirm the name, path, description, merge authority, and capacity, stating each resolved default rather than asking from scratch. Refuse a name already registered, a path that is not a Git checkout's top level, or a linked worktree as the path. Warn when another registered checkout has the same directory name, because the Herdr app would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder. Append the line with its path. Two-way door: a private file edit on the user's instruction.
-- **Clone.** Add intake with a URL. Confirm the same values; the destination is `projects/<name>` inside the Sum checkout; refuse an existing destination. Run `git clone`, then append the line (with no path) only after the clone succeeds; if the registry write fails, report the clone rather than deleting it. Two-way door.
-- **Create.** A new remote repository is outward-facing and a one-way door. Propose owner or organization, name, and visibility (default private), and obtain explicit consent to those exact values; a stated default never replaces consent. Create with `gh`, then clone and add. A repository the user wants with no remote instead gets `git init` at an unused `projects/<name>` and no remote call; the request to create it authorizes that local initialization but no remote. A new repository has no commit, so tell the user it needs a first commit before work can start.
-- **Initialize.** Firstmate's initialize runs `no-mistakes init` and `doctor` for pipeline projects. Sum has no pipeline and no setup, so there is no initialize step (see "What to leave out").
-- **Remove.** Two levels. *Unregister* removes the line only, a two-way door on the user's instruction. *Remove the clone* is destructive: obtain an explicit decision naming the project, then run the preflight and stop on any finding before changing anything. Sum removes only clones under `projects/`; a checkout registered in place is only ever unregistered.
+- **Add (register an existing checkout).**
+  Confirm the name, path, description, merge authority, and capacity, stating each resolved default rather than asking from scratch.
+  A merge grant names the forge repository identity read from the checkout's `origin`, and the user confirms that exact identity, not the name or path.
+  Refuse a name already registered, a path that is not a Git checkout's top level, or a linked worktree as the path.
+  Warn when another registered checkout has the same directory name, because the Herdr app would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
+  Append the line with its path.
+  Two-way door: a private file edit on the user's instruction.
+- **Clone.**
+  Add intake with a URL.
+  Confirm the same values; the destination is `projects/<name>` inside the Sum checkout; refuse an existing destination.
+  Run `git clone`, then append the line (with no path) only after the clone succeeds; if the registry write fails, report the clone rather than deleting it.
+  Two-way door.
+- **Create.**
+  A new remote repository is outward-facing and a one-way door.
+  Propose owner or organization, name, and visibility (default private), and obtain explicit consent to those exact values; a stated default never replaces consent.
+  Create with `gh`, then clone and add.
+  A repository the user wants with no remote instead gets `git init` at an unused `projects/<name>` and no remote call; the request to create it authorizes that local initialization but no remote.
+  A new repository has no commit, so tell the user it needs a first commit before work can start.
+- **Initialize.**
+  Firstmate's initialize runs `no-mistakes init` and `doctor` for pipeline projects.
+  Sum has no pipeline and no setup, so there is no initialize step (see "What to leave out").
+- **Remove.**
+  Two levels.
+  *Unregister* removes the line only, a two-way door on the user's instruction.
+  *Remove the clone* is destructive: obtain an explicit decision naming the project, then run the preflight and stop on any finding before changing anything.
+  Sum removes only clones under `projects/`; a checkout registered in place is only ever unregistered.
 
 Removal preflight, all read-only:
 
 1. Task notes and `hc ls`: no unfinished assignment, queued work, or live terminal whose working directory is in the checkout or any of its worktrees.
 2. `git worktree list`: no linked worktree at all, including ones the Herdr app made; the user removes those through the app's Remove worktree, and Sum never does.
-3. `git status --porcelain` in the checkout: clean, including untracked files.
-4. Unpushed work: no local branch ahead of its upstream or without one, and no stash entries.
+3. `git status --porcelain --ignored` in the checkout: clean, with no untracked and no ignored files.
+   Ignored files can hold local configuration, data, or build output the user wants, so any entry is a finding.
+4. Detached HEAD: if `HEAD` is detached, its commit is reachable from a remote-tracking ref.
+5. Local-only refs: no local branch ahead of its upstream or without one, no tag, note, or other ref outside `refs/remotes/` whose commit no remote-tracking ref reaches, and no stash entries.
 
+Any finding, and any result the lead cannot interpret with certainty, stops removal: the lead reports it and preserves the clone until the user decides.
 Only after a clean preflight does the lead delete the checkout directory and its line.
 A registry line whose path no longer exists is removed on the user's word so the registry matches reality.
 
@@ -199,13 +247,24 @@ A registry line whose path no longer exists is removed on the user's word so the
 D2 puts clones at `projects/<name>` inside the Sum checkout.
 What that means:
 
-- `.gitignore` already ignores `/projects/`, under a stale comment naming the retired `sumctl project enroll` clones (#349). The line stays; only its comment changes, to say the directory holds repositories `sum-projects` cloned. This is the clone layer's only `.gitignore` edit.
-- An ignored directory does not make the checkout dirty: `git status` omits ignored files, so Update's "Confirm `git status` is clean" and `git pull --ff-only` leave `projects/` alone. Nothing in Sum runs `git clean -x`.
-- The clones follow the Sum checkout. If the user replaces or moves the Sum checkout, as happened once at the HC cutover, the clones move or are left behind with it, and every linked worktree of a moved clone (app-made ones included) breaks (KD4). Sum never moves the Sum checkout; the lead says this once when the first clone is made.
+- `.gitignore` already ignores `/projects/`, under a stale comment naming the retired `sumctl project enroll` clones (#349).
+  The line stays; only its comment changes, to say the directory holds repositories `sum-projects` cloned.
+  This is the clone layer's only `.gitignore` edit.
+- An ignored directory does not make the checkout dirty: `git status` omits ignored files, so Update's "Confirm `git status` is clean" and `git pull --ff-only` leave `projects/` alone.
+  Nothing in Sum runs `git clean -x`.
+- One check does read ignored files.
+  `tests/test_house_rules.py` walks the whole Sum checkout for hand-written `.mjs` files and fails on any outside its grandfathered set, so a clone under `projects/` holding its own `.mjs` file fails Sum's suite even though Git ignores it.
+  The clone layer excludes only the root `projects/` directory from that scan, not every directory named `projects`, and adds coverage with a clone under `projects/` that contains such a file.
+- The clones follow the Sum checkout.
+  If the user replaces or moves the Sum checkout, as happened once at the HC cutover, the clones move or are left behind with it, and every linked worktree of a moved clone (app-made ones included) breaks (KD4).
+  Sum never moves the Sum checkout; the lead says this once when the first clone is made.
 - KD4 and in-place registration are unchanged: existing checkouts stay where they are, and only new clones go to `projects/`.
 - The registry keeps a path column only for in-place registrations (see "The model").
 - The Herdr app's worktree mod names a repository after its main checkout's basename, so `projects/billing` is the app's repository `billing`, and its worktrees go to `<worktrees.directory>/billing/<slug(branch)>`, outside the Sum checkout.
-- The clone's path sits inside the Sum checkout, but the app does not group by path. Its `AGENTS.md` says an unnamed space is called after its first terminal's repository and the default sidebar nests worktree spaces under their repository's space, and the mod finds the repository with `git rev-parse --show-toplevel` and `--git-common-dir` in the folder. A space in `projects/billing` therefore resolves to the clone's own repository `billing`, not to Sum. This was read from the docs and mod source, not exercised in the app; the clone layer confirms it in the app before it ships.
+- The clone's path sits inside the Sum checkout, but the app does not group by path.
+  Its `AGENTS.md` says an unnamed space is called after its first terminal's repository and the default sidebar nests worktree spaces under their repository's space, and the mod finds the repository with `git rev-parse --show-toplevel` and `--git-common-dir` in the folder.
+  A space in `projects/billing` therefore resolves to the clone's own repository `billing`, not to Sum.
+  This was read from the docs and mod source, not exercised in the app; the clone layer confirms it in the app before it ships.
 
 ### Worktrees, clones, and the Herdr app
 
@@ -254,6 +313,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 | `tests/test_instruction_package.py` | Assertions that briefs name the corrections-only rule and the include placement; default-flow sentences in Finish; `SKILLS` gains `sum-projects` | L1, L2, L3 |
 | `web/src/pages/skills/index.astro`, `web/src/pages/architecture/index.astro`, `web/src/components/Side.astro` | Procedure list and architecture wording | L3 |
 | `.gitignore` | Keep `/projects/`; replace its stale comment | L4 |
+| `tests/test_house_rules.py` | Exclude only the root `projects/` directory from the hand-written `.mjs` scan; cover a clone there that contains an `.mjs` file | L4 |
 | `VERIFY.md` | No change: `skills/` is already a policy file, so every layer needs independent root review | - |
 | `apps/sum/`, `tools/route/` | No change | - |
 
@@ -269,7 +329,8 @@ New text says "registered project" on first use in each page and "GitHub Project
 - Intake matching can pick the wrong project; R3's one-question rule and the named match in the lead's reply are the guard.
 - An in-place registry path can go stale when the user moves a checkout; the lead reports a missing path instead of guessing.
 - Clones inside the Sum checkout share its fate: replacing the Sum checkout strands or moves them and breaks their linked worktrees.
-- The default flow pushes and opens draft PRs without a per-task ask; a user who wanted a task kept local must say so in that task.
+- The default flow pushes and opens draft PRs for approved change work without a per-task ask; a user who wanted a task kept local must say so in that task.
+- A standing merge grant could follow a name or path to a different repository after an `origin` change or a switch of Sum checkout; binding it to the confirmed forge repository identity and rechecking the live PR before merging is the guard.
 
 ---
 
@@ -280,12 +341,12 @@ Each is verified with `mise run verify` and its feature-map row; native behavior
 
 ### L1. Project instructions (smallest end to end)
 
-Delivers R5 and R6 with no registry: Work's brief list gains the corrections-only rule for `AGENTS.md` and `CLAUDE.md` and the optional `~/.config/sum/brief-include.md`, appended last, static, never executed; an unreadable include path is reported and the brief is not sent.
+Delivers R5 and R6 with no registry: Work's brief list gains the corrections-only rule for `AGENTS.md` and `CLAUDE.md` and the optional `~/.config/sum/brief-include.md`, appended last, static, never executed, delivered as a private brief file behind a short pointer; an unreadable include path is reported privately and the brief is not sent.
 Verified by tests asserting both brief requirements exist in Work and by a manual transcript where a helper brief ends with the include.
 
 ### L2. Default delivery flow
 
-Delivers R9 as the Finish and Work sentence changes in "Default delivery flow", for every task, with no registry.
+Delivers R9 as the Finish and Work sentence changes in "Default delivery flow", for approved change work, with no registry.
 Verified by text tests on the changed Finish sentences and a manual transcript where a task reaches a draft PR without a per-task push question, passes independent review, and is marked ready with the head read back.
 Needs independent root review because it changes "Perform only delivery the user authorized".
 
@@ -297,12 +358,15 @@ Verified by the package test and a manual transcript: register a checkout, then 
 ### L4. Clone, create, and remove
 
 Delivers R7 and the lifecycle above, including clones under `projects/`, the preflight, and the `.gitignore` comment.
-Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, a linked worktree, an unpushed branch, and a stash, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
+Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, a linked worktree, a detached commit no remote reaches, an unpushed branch, a local-only tag, and a stash, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
+It also changes `tests/test_house_rules.py` as "Clones inside the Sum checkout" describes.
 Before it ships, confirm in the Herdr app that a space opened in `projects/<name>` shows as that clone's own repository, as the app's docs and mod source indicate.
 
 ### L5. Standing merge authority
 
-Delivers `+merge` in Finish, with the red, unreported-check, destructive, irreversible, security-sensitive, and production exclusions.
+Delivers `+merge=<host>/<owner>/<repo>` in Finish, with the red, unreported-check, destructive, irreversible, security-sensitive, and production exclusions.
+The grant is bound to the forge repository identity the user confirmed, not to the project's name or path.
+Before merging, Finish re-reads the live PR and withholds the merge and reports when its base repository, target branch, or head differs from the granted identity and the reviewed candidate.
 Verified by text tests and a manual transcript on a disposable repository; never exercised on a real project to manufacture evidence.
 
 ### L6. Capacity and worktree placement
@@ -314,15 +378,24 @@ Verified by a transcript with `max=1` deferring a second builder, and by reading
 
 ## What to leave out
 
-- **Per-project delivery modes (F3).** D3 chose one default flow for every task instead of firstmate's per-project modes, including the conditional `no-mistakes-prod-only` policy, `direct-PR` without review, and `local-only`.
-- **Branch prefix (F5).** Sum names no branches with an agent prefix, so the problem it solves is absent.
-- **Forge and PR-text tokens (F6).** They configure firstmate's Gerrit, Forgejo, and external-review adapters and its no-mistakes `pr` step; Sum has neither, and Finish already owns PR text.
-- **Initialize.** It runs firstmate's no-mistakes gate setup; Sum has no setup by design.
-- **`fm-ensure-agents-md.sh`.** A manual utility whose inserted sections are additions; L1's rule forbids helpers from making them, and users can write their own `AGENTS.md`.
-- **Secondmate routing before add.** Sum has no secondmates.
-- **Herdr.app space placement (`config/hc-spaces`).** It would put Sum-chosen labels into the app's window; the user asked Sum not to step on the app, and parent-linked helpers work without it.
-- **Clone freshness sync.** It writes to checkouts at session start, and Sum has no session start.
-- **Registry rebuild from clones.** `projects/` is now one to one with the clones Sum made, so those lines could be rebuilt, but in-place registrations could not; a partial rebuild would guess, so it stays out.
+- **Per-project delivery modes (F3).**
+  D3 chose one default flow for approved change work instead of firstmate's per-project modes, including the conditional `no-mistakes-prod-only` policy, `direct-PR` without review, and `local-only`.
+- **Branch prefix (F5).**
+  Sum names no branches with an agent prefix, so the problem it solves is absent.
+- **Forge and PR-text tokens (F6).**
+  They configure firstmate's Gerrit, Forgejo, and external-review adapters and its no-mistakes `pr` step; Sum has neither, and Finish already owns PR text.
+- **Initialize.**
+  It runs firstmate's no-mistakes gate setup; Sum has no setup by design.
+- **`fm-ensure-agents-md.sh`.**
+  A manual utility whose inserted sections are additions; L1's rule forbids helpers from making them, and users can write their own `AGENTS.md`.
+- **Secondmate routing before add.**
+  Sum has no secondmates.
+- **Herdr.app space placement (`config/hc-spaces`).**
+  It would put Sum-chosen labels into the app's window; the user asked Sum not to step on the app, and parent-linked helpers work without it.
+- **Clone freshness sync.**
+  It writes to checkouts at session start, and Sum has no session start.
+- **Registry rebuild from clones.**
+  `projects/` is now one to one with the clones Sum made, so those lines could be rebuilt, but in-place registrations could not; a partial rebuild would guess, so it stays out.
 
 ---
 
@@ -350,13 +423,13 @@ This replaces the earlier `root:` line and its recommendation; "Clones inside th
 Answer: no modes; one default delivery flow for Sum.
 The user: "No, I want to bake in the default ... delivery mode, which is draft PR, review, and once the review is passed, then mark the PR as ready. ... I think this is managed by a some skill today, but that's basically the delivery mode I want. I don't want separate ones, and I want it to be the default."
 There is no delivery-mode field, no `pr` or `local` token, and no per-project mode.
-The flow is a Finish change for every task (L2, "Default delivery flow"); the user still merges unless a project has merge authority.
+The flow is a Finish change for approved change work (L2, "Default delivery flow"); the user still merges unless a project has merge authority.
 
 ### D4. Standing merge authority (`+merge`)
 
 Answer: include it.
 The user: "standing merge authority. Yep, we should do that."
-It is opt-in per project, off by default, set only when the user dictates it, with the exclusions in the Fields table.
+It is opt-in per project, off by default, set only when the user dictates it, bound to the forge repository identity the user confirms, with the exclusions and the live-PR recheck in the Fields table.
 Finish's "for this task" becomes "for this task or by the user's standing grant for this project" (L5).
 
 ### D5. Where Sum-made worktrees go
