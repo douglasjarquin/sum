@@ -47,7 +47,7 @@ When a wrong answer is worse than no answer, pin the whole file:
 shasum -a 256 main.js
 ```
 
-That is sound, since any change to the file stops, and brittle, since any unrelated update stops too.
+That is sound for that file, since any change to it stops, and brittle, since any unrelated update stops too.
 Say the cost plainly and design the stop as a question, not a dead end:
 
 1. On a mismatch, do nothing the restated rule would do.
@@ -57,7 +57,7 @@ Say the cost plainly and design the stop as a question, not a dead end:
 
 Also confirm that the inputs the vendor code reads at run time come from the same place the restated rule reads them.
 Here the app reads its home folder and `$HOME` from its own process, so Work reads them from the running app's environment (only those two entries) rather than trusting the lead's environment.
-No pin sees a change in the vendor's runtime behind an unchanged file, such as what `appHome()` or `home()` return; state that limit rather than claim more.
+No pin sees a change outside the pinned file, such as in the vendor's runtime, what `appHome()` or `home()` return, or which mod and props the menu entry that opens the dialog uses; state that limit rather than claim more.
 
 ## Why This Matters
 

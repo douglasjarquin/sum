@@ -43,14 +43,14 @@ The unknown-token default is the same unsafe fallback as the unregistered one: f
 Work's "Capacity of a registered project" now treats any non-entry line whose square brackets hold a token starting with `max`, in any letter case, as an unreadable ceiling, never as no ceiling.
 When its name or path would resolve the request the way an entry would, the lead resolves nothing, even where intake resolution would find the repository unregistered: it launches no writer, tells the user the ceiling cannot be read, and asks them to correct the line.
 Projects' "Capacity" says the same, and the plan records the cost: a typo in the token stops that project's writers until the user fixes it.
-Repair 2 classified every spelling that could carry the limit as the limit's token: a token is a `max` token when the text before its first `=`, or the whole token when it has none, is `max` in any letter case, and only the lowercase `max=N` form is valid.
-So `MAX=2` is a malformed `max` token, the line is not an entry, and the rule above resolves nothing and asks the user; Work's example list names `MAX=2`.
+Repair 2 classified letter-case variants as the limit's token, and the L6 sync, after review 3 found that `max:2` and `maximum=2` still passed as unknown tokens with no ceiling, gave Projects the same test Work uses: a token is a `max` token when it starts with `max` in any letter case, and only the lowercase `max=N` form is valid.
+So `MAX=2`, `max:2`, and `maximum=2` are malformed `max` tokens, the line is not an entry, and the rule above resolves nothing and asks the user; Work's example list names `MAX=2`.
 The whole-line contract test compares the new sentences, and an in-memory mutation check that rewrites them (for example "resolves nothing" to "resolves it as unregistered", "in any letter case" to "in lowercase", or dropping `MAX=2`) fails the test.
 
 ## Prevention
 
 When a parser rejects a record that can carry a restriction, trace every path that reaches the record, including "never valid" as well as "became invalid", and confirm each lands in a state at least as strict as the restriction, never in the default for an unknown record.
-Do the same for the restriction's own spelling: decide which near-miss spellings (letter case, a missing value) still name the restriction, and classify them as a malformed restriction rather than an unknown field that the parser ignores.
+Do the same for the restriction's own spelling: decide which near-miss spellings (letter case, a missing value, another separator, a longer word that starts with the name) still name the restriction, use one test for them wherever the record is read, and classify them as a malformed restriction rather than an unknown field that the parser ignores.
 
 ## Related
 
