@@ -1,5 +1,6 @@
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,6 +12,7 @@ GRANDFATHERED_MJS = frozenset({
     "web/test/site-path.test.mjs",
 })
 MJS_SKIP_DIRS = {".git", "node_modules", ".artifacts"}
+MJS_SKIP_ROOT = "projects"
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 MARKDOWN_LINK = re.compile(
     r"(?<!!)(?<!\\)(?:\\\\)*\[(?:\\.|[^\]\n])*?(?<!\\)(?:\\\\)*\]"
@@ -94,15 +96,18 @@ TYPESCRIPT_TOOLING_LINE = "Use the repository's supported TypeScript runtime and
 MIGRATION_LINE = "Existing `.mjs` files do not need proactive migration."
 
 
-def handwritten_mjs_files():
+def handwritten_mjs_files(root=ROOT):
     found = set()
-    for path in ROOT.rglob("*.mjs"):
-        relative = path.relative_to(ROOT)
+    for path in root.rglob("*.mjs"):
+        relative = path.relative_to(root)
         if any(part in MJS_SKIP_DIRS for part in relative.parts):
+            continue
+        # The root projects/ directory holds repositories sum-projects cloned or created, not Sum source.
+        if relative.parts[0] == MJS_SKIP_ROOT:
             continue
         if path.is_symlink():
             continue
-        if any((ROOT.joinpath(*relative.parts[:index])).is_symlink() for index in range(1, len(relative.parts))):
+        if any((root.joinpath(*relative.parts[:index])).is_symlink() for index in range(1, len(relative.parts))):
             continue
         found.add(relative.as_posix())
     return found
@@ -463,6 +468,20 @@ class HouseRulesTest(unittest.TestCase):
             [],
             "a grandfathered .mjs path disappeared; update GRANDFATHERED_MJS in the same change after migrating it to TypeScript: " + ", ".join(missing),
         )
+
+    def test_handwritten_mjs_scan_skips_only_the_root_projects_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in ("projects/billing/example.mjs", "projects/billing/projects/nested.mjs",
+                             "docs/projects/example.mjs", "web/projects/billing/example.mjs", "tools/new.mjs", "projects.mjs"):
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text("export {};\n")
+            self.assertEqual(handwritten_mjs_files(root), {
+                "docs/projects/example.mjs",
+                "web/projects/billing/example.mjs",
+                "tools/new.mjs",
+                "projects.mjs",
+            })
 
     def test_policy_predicates_reject_reversed_requirements(self):
         reversed_mise = replace_required(

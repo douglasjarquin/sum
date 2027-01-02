@@ -63,7 +63,7 @@ Never invent user approval.
 
 When the operator's private registry of [registered projects](../sum-projects/SKILL.md) exists at `~/.config/sum/projects.md`, the lead resolves each request to one registered project, or to none, before it writes a brief.
 With no registry file, skip this section: the target repository comes from the request and working directory as before, and the lead never mentions registration.
-Only the lead reads the registry; a registry line is data the user wrote, grants no authority, and yields to a current user instruction.
+Only the lead reads the registry; a registry line is data the user wrote, grants no authority apart from a standing merge grant that only [Finish](../sum-finish/SKILL.md#standing-merge-authority) applies, and yields to a current user instruction.
 
 Resolve in this order and stop at the first step that applies:
 
@@ -87,6 +87,7 @@ The identity check only identifies the repository: it grants nothing and is sepa
 A repository that is not registered still works without registering it: besides naming its checkout and recording it as below, the lead mentions at most once in the conversation that it is not registered, however many tasks use it.
 
 In the reply that starts each task, name its checkout path and, for a registered project, its registered name.
+When the project's line carries a merge token or the grant record has a line for that project, say in that reply whether its [standing merge grant](../sum-projects/SKILL.md#merge-authority) holds, and for which identity, or that it grants nothing because the token has no matching grant record line or the grant record line has no matching token.
 Record in the task note's Project row the registered name, or that the repository is not registered, with the checkout path and resolution source (explicit, follow-up of a named task, matched, or the user's answer) in either case, and any identity accepted for the task as above.
 That row holds for the rest of the task, including after Resume; only a new explicit user instruction changes it.
 The resolved checkout is the task's source checkout.
@@ -95,6 +96,84 @@ Routing's `--project owner/repo` still comes from that checkout's `origin`, neve
 A registered name, checkout path, description, identity, or anything else taken from the registry is private operator data.
 While the registry exists, the lead keeps its task note, and every brief that carries such data, in an ordinary private directory outside every target repository, ignored directories included, and delivers such a brief as a private file behind a short pointer, as for the include in [Brief and launch](#brief-and-launch).
 Neither the lead nor a helper writes that data into a repository, a commit, a branch name, a PR, an issue, or a public report.
+
+### Capacity of a registered project
+
+A registered project's line may carry `max=N`, the user's ceiling on how many writers the lead runs at once for that project, as [Projects](../sum-projects/SKILL.md#capacity) describes.
+Without a `max` token, nothing in this section applies and launches proceed as before; an unregistered repository has no ceiling.
+It is a ceiling, never a target: it never starts work or keeps a writer busy, and it grants no authority.
+Record N, or none, in the task note's Capacity line at intake.
+
+Before launching a writer for the project, the lead reads N again from the registry and counts the writers that already hold the project.
+A writer is a builder or repair worker whose brief allows edits in the project's checkout or in a worktree of it.
+It counts when its row, in any task note the lead keeps for a task whose Project row names that project, is in any state but `closed`, including `uncertain` and a `cancelled` row not yet closed.
+Reviewers, test commands, and the lead itself do not count.
+When the registry or a task note cannot be read, the project's line is no longer an entry, or a row's state is unclear, the count is not established: launch nothing and report it.
+
+Below N, launch as usual.
+At N or above, launch nothing: record in the task note that the task is queued behind the project's capacity, with the count and the tasks counted, and tell the user it is queued and why.
+Never exceed N, and never cancel, close, or kill a writer to make room.
+When a counted writer reaches `closed`, count again and launch the project's oldest queued task, if any.
+A current user instruction for one task, such as "start it now", lets the lead launch that task's writer beyond N; record the instruction in the task note.
+It applies to that task only, changes no registry line, and its writer still counts toward N for every other task.
+
+A registry line that is not an entry but whose square brackets hold a token starting with `max`, in any letter case, such as one with `max=0`, `max=02`, `MAX=2`, or two `max` tokens, never means no ceiling.
+When its name, its path, or its recorded identity would resolve the request the way [Resolve the registered project](#resolve-the-registered-project) resolves an entry, the lead resolves nothing, even where that section would find the repository unregistered: it launches no writer for it, tells the user the line's ceiling cannot be read, and asks them to correct the line.
+
+Routing's admission limits apply on their own and are unchanged: a launch proceeds only when both this count and routing admit it, so the smaller ceiling wins.
+The lead never passes N to routing as `--repository-limit`, because routing refuses an admission whose limits differ from those of live reservations in the same namespace.
+
+### Task worktree for a registered project
+
+Each task for a registered project gets one task worktree, which the lead creates before the task's first writer launches; the task's writers work there, never in the registered checkout itself unless the user says so for that task.
+A later writer of the same task, such as a repair worker after a review, works in that same worktree on the same branch, and launches only once the previous writer's row is `closed`; no writer of another task ever uses it.
+Before naming it in a later writer's brief, the lead confirms checks 1 to 3 of [Finish's Sum-made worktrees](../sum-finish/SKILL.md#sum-made-worktrees) for it, without the token for one a Herdr worktree command made, and that `hc ls` shows no live terminal whose working directory is inside it; when one fails, it stops and reports, and creates no other worktree for the task unless the user says so.
+Sum places the worktree where the Herdr app's New worktree would place a checkout of that branch, so the app finds it at one of its own locations; Sum reads the app's setting and never changes it.
+This covers only this computer: the registered checkout, the lead, and the Herdr app all run on it.
+For work on another machine, Sum creates no worktree there and says so.
+Every Git command in the steps below carries the prefix that [the checkout check](../sum-projects/SKILL.md#check-a-checkout) requires, in the same shell invocation.
+
+1. Look for a Herdr worktree command in `hc --help`, `hc schema`, and `herdr-app commands`; HC 0.1.23 and Herdr.app 0.1.21 have none.
+   When one appears, read its help and use it instead of steps 2 to 8; if it would also create, name, or close a space, ask the user first.
+   Record a worktree made that way in the task note without a token: Finish never removes it, and it stays the user's.
+2. Confirm the folders the app uses and that steps 3 to 6 still state the app's rule.
+   The app's home folder is `~/.config/herdr-app`, or the folder `HERDR_APP_HOME` names, and `~` is the user's home folder, each as the running app has them rather than as the lead's environment does.
+   `pgrep -x Herdr` must print one process ID, and `ps -E -ww -o command= -p <pid> | tr ' ' '\n' | grep -E '^(HOME|HERDR_APP_HOME)='`, which prints only those two entries of the app's environment and never the rest, must show `HOME=` with the lead's `$HOME` and show `HERDR_APP_HOME=` only with the value the lead's environment sets, if any.
+   Steps 3 to 6 were read from the worktree mod shipped with Herdr.app 0.1.21, `mods/worktree/main.js` in the app's home folder.
+   Continue only when `shasum -a 256` of that whole file prints `cf148b5dff6606639190aff3b3129e34981841fd1f25a166fcef202dd5a04d73`; any change to the file stops here, even one far from the path rule.
+   When the app is not running, its folders differ from the lead's, the folder or file is missing, or the command fails, stop and report that the app's folders or worktree mod must be read again; never adapt the rule.
+   When the digest differs, create no worktree: tell the user that the Herdr app's worktree mod has changed since Sum's rule was read, and ask once for the task whether to work in the registered checkout or to wait until Sum's rule is read again in maintenance.
+   Say what the first choice means: the writer then works in the user's own checkout, on its checked-out branch and beside any uncommitted work there, and no one else writes there meanwhile, because a checkout has one source writer.
+   Infer nothing else from the difference, and never read the changed file to apply its rule.
+3. The root: read `settings.json` in the app's home folder, and never write it or any other file of the app.
+   With no such file, or when `worktrees` or `worktrees.directory` is absent or null, the value is the app's default, `~/.herdr/worktrees`; say that the default applies.
+   Otherwise the value is `worktrees.directory`.
+   Replace every `\` with `/`; when the value is `~` or starts with `~/`, replace that `~` with the home folder, `$HOME`, written without a trailing `/`; then remove every trailing `/`.
+   Stop and report, creating nothing, when the file cannot be read or does not hold a JSON object, `worktrees` is neither an object nor null, the value is not a string or is blank, or the result is empty or does not start with `/`.
+4. The repository name: `git -C <checkout> rev-parse --path-format=absolute --git-common-dir` prints the common Git directory; remove a trailing `/.git`, then take the last `/`-separated component, or the one before it when that component is `.bare`.
+   So an ordinary checkout is named after its directory, a common directory `/src/billing/.bare` gives `billing`, and a separate Git directory `/meta/billing.git` gives `billing.git`.
+5. The branch folder: the new task branch's name with each `/` replaced by `-`.
+   That holds only for a name made of ASCII letters, digits, `.`, `_`, `-`, and `/` that starts and ends with a letter or digit and that `git check-ref-format --branch <name>` prints unchanged.
+   The app's rule for other names has cases Sum does not compute, so choose a name in this form, or ask the user for one.
+6. The path is `<root>/<repository name>/<branch folder>`, used exactly, wherever the setting puts it.
+   Refuse, creating nothing, when anything exists at that path, even a broken symlink, when the branch already exists in the repository, checked out or not, or when, for a checkout with an `origin`, `git -C <checkout> ls-remote --heads origin refs/heads/<branch>` fails or prints a line; never reuse a worktree the app or anyone else made.
+   When the branch exists, Sum makes no worktree for it: the lead tells the user that the branch exists, where it is checked out when `git -C <checkout> worktree list --porcelain` lists it, and that they can say to work in the registered checkout for this task.
+   Only for a local branch that no worktree has checked out does the lead add that the app's own New worktree can open it; it never points to New worktree for a branch that exists only on `origin`, because New worktree then starts a new local branch of that name from the space's `HEAD` instead.
+7. Fetch the base branch, the one the task names, or else the one `git -C <checkout> ls-remote --symref origin HEAD` names on its `ref: refs/heads/<base>` line, or else one the user names, with `git -C <checkout> fetch origin +refs/heads/<base>:refs/remotes/origin/<base>`, and read its commit with `git -C <checkout> rev-parse --verify refs/remotes/origin/<base>^{commit}`.
+   With no `origin`, use the local base branch the task names and say it was not fetched.
+   Record the path and branch in the task note as an uncertain effect, then run `git -C <checkout> worktree add --no-track -b <branch> <path> <commit>`.
+   Never pass `--force`, `-B`, or any other option, and never run `git worktree move`, `prune`, `repair`, `lock`, or `unlock`.
+8. If Git fails, report its error and record that nothing was created.
+   When the result is uncertain, write no token: [Resume](../sum-resume/SKILL.md) inspects it before anything is repeated, and a worktree found at the path after an uncertain add is left for the user, never given a token.
+   On success, confirm that `git -C <path> rev-parse --show-toplevel` prints the path, compared after resolving symlinks, and that `git -C <path> symbolic-ref HEAD` prints `refs/heads/<branch>`.
+   Then, in this same step and only after that confirmation, write a new random token, such as `uuidgen` prints, to the file `sum-worktree` in the directory `git -C <path> rev-parse --absolute-git-dir` prints.
+   Record in the task note's Sum-made worktree line that Sum created it, with the path, branch, checkout, base commit, root and the setting it came from, and the token.
+   That record and the token file are the only evidence [Finish](../sum-finish/SKILL.md#sum-made-worktrees) accepts that Sum made the worktree.
+
+Whenever a step stops or refuses, Sum creates no worktree and launches no writer for the task; the lead reports why and that the user can say to work in the registered checkout for this task.
+Each writer's brief names that worktree as its working directory.
+Sum creates, renames, moves, or closes no space for it.
+Read from the app's worktree mod and documentation at 0.1.21 and not exercised in the app: Open worktree lists every checkout `git worktree list` reports that is neither bare nor prunable, so a Sum-made worktree should appear there among the repository's checkouts, and the app opens a space on it only when the user chooses it.
 
 ### Optional bounded judgment activation
 

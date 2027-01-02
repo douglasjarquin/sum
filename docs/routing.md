@@ -624,6 +624,7 @@ A pre-dispatch hold is uncertain, not reserved, and a failed activation leaves t
 Finished, settled, or failed cleanup does not require the policy file, including an explicit reconcile for those outcomes.
 
 `--repository-limit` requires `--repository` in the same reservation; omitting repository identity is invalid rather than silently skipping that cap.
+A [registered project](../skills/sum-projects/SKILL.md)'s `max=N` ceiling is applied by the lead before routing, as [Work](../skills/sum-work/SKILL.md#capacity-of-a-registered-project) describes, and is never passed as `--repository-limit`.
 Checkout paths must exist inside a Git worktree and are canonicalized to the enclosing worktree root before comparison, so symlink, `.`/`..`, root, and subdirectory aliases cannot duplicate a writer.
 `--checkout-limit` requires `--checkout`, including a zero limit.
 Repeat `--pool-key` for every `allowance.pool_keys` value emitted by the selected route; all keys are checked and held atomically under the same admission lock, with occupancy counted independently per key at both reserve and commit.
