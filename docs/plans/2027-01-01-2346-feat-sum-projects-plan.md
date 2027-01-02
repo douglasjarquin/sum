@@ -331,7 +331,8 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
   The first two name one object each, and `fsck` counts neither as a root, so anything only they name is reported as unreachable; `info/refs` only lists refs the later steps read.
   Any other entry may be the user's and still stops removal.
 - When a finding has a routine resolution, the lead's stop report names it with what it would discard, in this order: delete a local branch that is not reached, fetch with pruning, expire every reflog's unreachable entries now (which also discards every stash entry but the newest, as Git 2.54 showed), collect garbage pruning now, or remove a named file; Sum runs none of them.
-- For the user: a clone that has been worked in usually needs some of those steps from the user before Sum can delete it; a clone never worked in passes, unless its remote has changed since or the user's Git template added files to it; and unregistering is always available and deletes nothing.
+- For the user: a clone that has been worked in usually needs some of those steps from the user before Sum can delete it; a clone never worked in passes, unless its remote has changed since, the user's Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, or it tracks a symlink that leads outside it; and unregistering is always available and deletes nothing.
+  Sum never deletes a clone of either of the last two kinds: the lead tells the user that Sum will not delete it and that they can delete the directory themselves after unregistering.
 - The check for a symlink leading outside the clone moved from remove's provenance checks to the preflight's working-tree step, as an ordinary finding, because it says nothing about who made the clone.
 - The reach test and the reflog test pass the advertised commits to `rev-list --stdin`, each prefixed with `^`, instead of one command per pair or one long command line; Git 2.54 does not apply a command-line `--not` to standard input.
 - Remove states that the lead performs unregistering and deleting itself, because both read the registry, and that `<name>` in the target's path is the registered spelling.
@@ -339,7 +340,7 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
   - Stop on every unreachable object (the lead's decision). Cost: almost every clone that was worked in stops until the user collects garbage with immediate pruning, which also discards anything they might later have recovered from unreachable objects.
   - Stop on a remote-tracking ref whose commit no remote advertises (chosen conservatively in repair 1). Cost: after the remote deletes a branch, the user fetches with pruning before Sum can delete the clone.
   - Create writes no made-here marker (decision A). Cost: Sum never removes a repository it created, even after it is fully pushed; the user deletes it.
-  - A symlink leading outside the clone stays a finding. Cost: a clone holding one stops removal although `rm -r` removes only the link; dropping the check would lose no protection.
+  - A symlink leading outside the clone stays a finding. Cost: a clone holding one stops removal although `rm -r` removes only the link, and dropping the check would lose no protection; when the repository tracks such a link, the clone has no routine resolution, because removing the link shows in status as a deletion, so Sum can only unregister it and the user deletes the directory.
 
 ### Lifecycle
 

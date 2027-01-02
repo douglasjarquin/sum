@@ -68,7 +68,8 @@ Then read every store of local-only state with a command configuration cannot hi
 When the preflight stops, name the user's routine resolution and what it discards, but never run it: delete a local branch that is not reached (for example one whose pull request was squash-merged), fetch with pruning, expire every reflog's unreachable entries now, collect garbage pruning now, or remove a named file.
 Give them in that order, because garbage collection keeps whatever a branch or a reflog still holds (demonstrated: collecting first still stopped).
 Say that expiring every reflog's unreachable entries also empties the stash list: `refs/stash` keeps only the newest stash, and garbage collection then discards every older one (on Git 2.54, three stashes became an empty `git stash list`).
-A clone that was worked in usually needs some of these steps before it can be deleted; one never worked in passes, and unregistering stays available.
+A clone that was worked in usually needs some of these steps before it can be deleted; one never worked in passes, unless its remote has changed since, a Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, or it tracks a symlink that leads outside it; and unregistering stays available.
+The last two have no routine resolution, since Git LFS's directory, hooks, and configuration key stay findings and removing a tracked link shows in status as a deletion: say that Sum will not delete the clone and that the user can delete the directory themselves after unregistering.
 
 ## Why This Matters
 
