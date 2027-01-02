@@ -27,7 +27,7 @@ Record its state in the task note.
 | --- | --- | --- |
 | `editing` | A writer is changing the inputs | Freeze: record what identifies the snapshot; a commit SHA alone does not identify dirty or untracked content |
 | `frozen` | The snapshot identity is recorded and the inputs are held stable | Collect the missing marks |
-| `complete` | All three marks hold for this identity | Report completion; the user decides merge |
+| `complete` | All three marks hold for this identity | When a draft PR carries this identity, mark it ready under [the default delivery flow](#default-delivery-flow) and read back the non-draft state; report completion; the user decides merge |
 | `superseded` | The inputs or the published head differ from the identity, or a blocking finding requires a change | Start a new candidate: a fresh worker makes any change and a fresh reviewer inspects the result, each given the saved reports and the intervening changes; earlier marks do not carry over |
 
 A frozen candidate collects three marks in any order.
@@ -99,10 +99,11 @@ The replacement needs its required checks and fresh independent review before it
 
 ## Deliver and clean up
 
-Perform only delivery the user authorized: commit, push, PR creation, publication, merge, and deployment are separate actions.
+Deliver approved change work through [the default delivery flow](#default-delivery-flow) below.
+Beyond that flow, perform only delivery the user authorized: merge, deployment, publication beyond the PR, production changes, and force-pushing a shared branch are separate actions.
 Preserve unrelated WIP and stage only owned paths.
 Only the user merges unless they explicitly granted merge authority for this task.
-For a requested PR, use the [PR template](../../templates/pull-request.md), preserving any additional target-repository requirements.
+For every PR, use the [PR template](../../templates/pull-request.md), preserving any additional target-repository requirements.
 Keep every prescribed check and scenario, including setup, readiness, and teardown, accounted for with its source, status, evidence, and limitations in the verification report or task artifacts.
 The PR body contains a compact Pipeline table with Stage, Status, and Result columns: one row per category, never per test or execution instance.
 Summarize each category using the template's status rules, retain non-pass categories with short reasons, and link to detailed results when published instead of copying the inventory into the PR.
@@ -114,8 +115,26 @@ Use an explicit reason for unavailable baselines or not-applicable visual eviden
 A local artifact path is not a published artifact; retain local originals and expose the evidence on the PR.
 The authorized delivery role publishes; capture and review do not confer write authority.
 Read back the PR body and current head after publication; verify the table, review summary, and accessible evidence match the final candidate.
-An authorized draft PR may hold `published` before the other marks; it stays a draft and claims no completion.
+A draft PR may hold `published` before the other marks; it stays a draft and claims no completion until it is marked ready.
 Never claim local/static proof establishes authenticated native acceptance or production adoption.
+
+### Default delivery flow
+
+Sum's default delivery for approved change work is a draft PR, then independent review, then ready; these steps need no per-task ask.
+Read-only investigation, review, catch-up, and status requests deliver nothing.
+A current user instruction for the task or repository, such as "don't push", "keep it local", or "no PR", overrides the default, and so does a stricter delivery rule in the target repository's own instructions; follow the narrowest.
+
+1. The builder, or a maintainer working directly, commits the owned paths, pushes the task branch, and opens a draft PR; it never pushes to the target's default branch.
+   Opening a PR is visible to others, so before pushing it confirms that the remote is the target repository and the branch is the task branch, that the commits and PR body hold no secrets or private operator text, and that the body follows the PR template and [PR body rules](#pull-request-bodies).
+2. The lead, or the maintainer, has a separate reviewer inspect the frozen candidate under [Work](../sum-work/SKILL.md#review-the-completed-candidate) while the required checks run.
+   A blocking finding keeps the PR a draft and makes the candidate `superseded`.
+3. When the candidate is `complete`, the lead, or the maintainer, re-reads the live PR, confirms that its head equals the reviewed and checked identity, marks it ready, and reads back the non-draft state.
+   Builders and reviewers never mark a PR ready.
+
+Never mark a draft ready merely to start a check; a required check that cannot run on a draft stays a recorded blocker, and the PR stays a draft.
+With no remote, or when the account cannot push or open the PR, stop at a clean local branch ready to push and report that; never create a remote or a fork to satisfy the default.
+An uncertain push or PR creation may have succeeded: look up the exact branch and PR under [Resume](../sum-resume/SKILL.md) before repeating it.
+For an enrolled factory, the draft PR review gate named above adds its registration, linkage, and promotion checks to these steps.
 
 ### Pull request bodies
 
