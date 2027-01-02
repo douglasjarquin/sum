@@ -304,18 +304,21 @@ class InstructionPackageTest(unittest.TestCase):
                 '1. Its path, with `~/` expanded, exists and is a directory.',
                 '2. `git -C <path> rev-parse --show-toplevel` succeeds and prints that same directory, compared after resolving symlinks.',
                 '3. It is a main checkout, not a linked worktree: `git -C <path> rev-parse --path-format=absolute --git-dir --git-common-dir` prints the same directory twice.',
-                'In these commands and in [the identity command](#read-the-identity), `<path>` is the expanded absolute path, quoted for the shell.', 'Run them in a shell that has first run `unset $(git rev-parse --local-env-vars)`, because variables such as `GIT_DIR` override `-C <path>` and would describe another repository.',
+                'In these commands and in [the identity command](#read-the-identity), `<path>` is the expanded absolute path, quoted for the shell.', 'Prefix each of these commands, in the same shell invocation, with `unset $(git rev-parse --local-env-vars);`, because variables such as `GIT_DIR` override `-C <path>` and would describe another repository.',
                 'These reads change nothing.',
             ],
             '## Read the identity': [
                 'An `origin` URL can carry credentials, a query, or a fragment, so never print or show it.',
                 "Read a checkout's identity with this command, which prints only `<host>/<owner>/<repo>`, `root:<commit>`, `no-remote`, or `unverifiable`:",
                 '```sh',
-                'if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf \'%s\\n\' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -nE \'$!q; /^[Ff][Ii][Ll][Ee]:/q; s|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\\2/|p; s|^([^/]*@)?([^/:]+):|\\2/|p\' | sed -E \'s|[?#].*$||; s|\\.git/*$||; s|/+$||\' | grep -Ex \'[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*){2,}\' || echo unverifiable; elif ! git -C <path> rev-parse -q --verify HEAD >/dev/null; then echo no-remote; else git -C <path> rev-list --max-parents=0 HEAD | LC_ALL=C sort | sed -n \'1s/^/root:/p\' | grep -Ex \'root:[0-9a-f]{40}([0-9a-f]{24})?\' || echo unverifiable; fi',
+                'if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf \'%s\\n\' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -nE \'$!q; /^[Ff][Ii][Ll][Ee]:/q; s|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\\2/|p; s|^([^/]*@)?([^/:]+):|\\2/|p\' | sed -E \'s|[?#].*$||; s|\\.git/*$||; s|/+$||\' | grep -Ex \'[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*){2,}\' || echo unverifiable; elif ! git -C <path> rev-parse -q --verify HEAD >/dev/null; then echo no-remote; else git -C <path> rev-list --max-parents=0 --first-parent HEAD | sed -n \'1s/^/root:/p\' | grep -Ex \'root:[0-9a-f]{40}([0-9a-f]{24})?\' || echo unverifiable; fi',
                 '```',
-                'From a one-line `origin` it accepts only a `scheme://host/` URL whose scheme is not `file`, or a `host:path` scp-style address, and drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.', 'A local or relative path, a `file:` URL with any host, a value of more than one line, a `.` or `..` segment, or anything else it cannot reduce to at least `<host>/<owner>/<repo>` prints `unverifiable`.', 'A checkout with no `origin` prints `root:` and the root commit of its checked-out history, the lowest in hexadecimal order when there are several; with no commit yet nothing identifies it, and it prints `no-remote`.', "A `root:` identity identifies a history, not a project: copies that share a first commit, such as two projects started from one template, print the same identity, and a shallow history's root is its shallow boundary, which changes with its depth.",
+                'From a one-line `origin` it accepts only a `scheme://host/` URL whose scheme is not `file`, or a `host:path` scp-style address, and drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.', 'A local or relative path, a `file:` URL with any host, a value of more than one line, a `.` or `..` segment, or anything else it cannot reduce to at least `<host>/<owner>/<repo>` prints `unverifiable`.', "A checkout with no `origin` prints `root:` and the first commit of its checked-out branch's first-parent history, reached from `HEAD` by following each commit's first parent, so merging in another history, such as a library with its full history, never changes it; with no commit on the checked-out branch yet nothing identifies it, and it prints `no-remote`.",
+                "A `root:` identity identifies where that history starts, not a project: checkouts whose histories start at one commit print the same identity, such as copies of one repository, two projects started from one template, or a project built on another repository's history by merging into a copy of it or rebasing onto it, and a shallow history's root is its shallow boundary, which changes with its depth.",
+                "It follows the checked-out branch: a branch cut from the project's history prints the same identity, but a branch whose history starts elsewhere, such as an orphan branch or a merged library's own branch, prints that other start, which is a mismatch, so a dispatch with it checked out asks rather than passing.",
                 'Show the user only what it prints.',
                 "A line's identity matches only when the command prints the recorded identity, with the host compared ignoring letter case and the rest exactly, and that identity is neither `no-remote` nor a `root:` identity that another registry line also records; forges differ in whether owner and repository names ignore case, so a difference there is a mismatch.", 'It cannot be verified when the command prints `unverifiable` or fails, when the recorded identity is `no-remote`, which leaves nothing to compare, or when it prints a `root:` identity that more than one registry line records, which cannot tell their checkouts apart; any other output is a mismatch.',
+                'A line recorded when this command printed the lowest of several root commits may hold one it no longer prints: that is a mismatch like any other, which asks and offers to record the live identity, and the line stays as it is unless the user says to record it.',
                 "A URL the user gives is reduced by the same rules, and forge coordinates the user gives (`owner/repo` or `host/owner/repo`) lose only a trailing `.git` or `/`, before either is compared or repeated, so a URL's user information, query, and fragment are never repeated.",
                 'These reads change nothing.',
                 'When the identity check asks, as [Work](../sum-work/SKILL.md#resolve-the-registered-project) says, the question also offers to record the live identity in that line, unless the command printed `unverifiable` or `no-remote` or the line already records it, and warns as add does when another line records it.',
@@ -428,8 +431,8 @@ class InstructionPackageTest(unittest.TestCase):
         # In every instruction file, each line that refers to the project registry is one of the lines pinned above, so a
         # registry rule inserted anywhere fails, while prose about another registry or a registered template passes.
         # The registry's directory counts, but not another file in it, such as the brief include or a routing policy.
-        mentions = re.compile(r"\bregistered projects?\b|\b(?:projects|private|operator's)\s+registry\b|\bregistry\s+lines?\b|\bprojects\.md\b|\bsum-projects\b"
-                              r"|\bregistry of (?:registered )?projects\b|\bproject's registry\b|\.config/sum(?![\w-]|/[\w.-])", re.I)
+        mentions = re.compile(r"\bregistered projects?\b|\b(?:projects?|private|operator's)\s+registry\b|\bregistry\s+lines?\b|\bprojects\.md\b|\bsum-projects\b"
+                              r"|\bregistry of (?:the )?(?:[\w']+ )?projects\b|\bproject's registry\b|\.config/sum(?![\w-]|/[\w.-])|\.config/sum/projects\b", re.I)
         pinned = {
             "skills/sum-projects/SKILL.md": [*skill.splitlines()[1:3], *(line for lines in expected.values() for line in lines)],
             "skills/sum-work/SKILL.md": [note_location, "### Resolve the registered project", *resolution, brief_item],
@@ -456,7 +459,7 @@ class InstructionPackageTest(unittest.TestCase):
         command = heading_section(skill, "## Read the identity")[3]
         self.assertTrue(command.startswith("if ! remotes=$(git -C <path> remote); then echo unverifiable; elif "), command)
         reset = re.findall(r"`(unset [^`]+)`", "\n".join(heading_section(skill, "## Check a checkout")))
-        self.assertEqual(reset, ["unset $(git rev-parse --local-env-vars)"])
+        self.assertEqual(reset, ["unset $(git rev-parse --local-env-vars);"])
         cases = {
             "https://x-access-token:secret-token@github.com/acme/billing.git": "github.com/acme/billing",
             "https://user:pa#secret@github.com/acme/billing/": "github.com/acme/billing",
@@ -486,7 +489,7 @@ class InstructionPackageTest(unittest.TestCase):
                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
 
         def identity(checkout, **extra):
-            result = subprocess.run(["sh", "-c", reset[0] + "; " + command.replace("<path>", shlex.quote(str(checkout)))],
+            result = subprocess.run(["sh", "-c", reset[0] + " " + command.replace("<path>", shlex.quote(str(checkout)))],
                                     capture_output=True, text=True, env={**env, **extra})
             self.assertNotIn("secret", result.stdout + result.stderr, checkout)
             return result.returncode, result.stdout
@@ -506,7 +509,7 @@ class InstructionPackageTest(unittest.TestCase):
                     subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", url], check=True, env=env)
                 self.assertEqual(identity(checkout), (0, printed + "\n"), url)
 
-            # Without origin, the root commit of the checked-out history identifies the checkout, the lowest of several.
+            # Without origin, the first commit of the checked-out branch's first-parent history identifies the checkout.
             checkout = Path(scratch) / "local history"
 
             def git(*args):
@@ -514,19 +517,37 @@ class InstructionPackageTest(unittest.TestCase):
 
             subprocess.run(["git", "init", "-q", str(checkout)], check=True, env=env)
             git("commit", "-q", "--allow-empty", "-m", "first")
-            self.assertEqual(identity(checkout), (0, "root:" + git("rev-parse", "HEAD")))
+            own = git("rev-parse", "HEAD")
+            self.assertEqual(identity(checkout), (0, "root:" + own))
             # A GIT_DIR or GIT_WORK_TREE in the lead's environment would otherwise describe that other repository.
             other = Path(scratch) / "checkout 0"
-            self.assertEqual(identity(checkout, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)), (0, "root:" + git("rev-parse", "HEAD")))
+            self.assertEqual(identity(checkout, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)), (0, "root:" + own))
             git("checkout", "-q", "-b", "main")
-            git("checkout", "-q", "--orphan", "other")
-            git("commit", "-q", "--allow-empty", "-m", "second")
+            git("branch", "feature")
+            # A merged library with its full history never changes the identity, even when its root sorts lower, so two
+            # unrelated projects that merged one library keep their own identities.
+            for salt in range(256):
+                git("checkout", "-q", "--orphan", f"library {salt}".replace(" ", "-"))
+                git("commit", "-q", "--allow-empty", "-m", f"library {salt}")
+                library = git("rev-parse", "HEAD")
+                if library < own:
+                    break
+            self.assertLess(library, own)
             git("checkout", "-q", "main")
-            git("merge", "-q", "--allow-unrelated-histories", "-m", "join", "other")
+            git("merge", "-q", "--allow-unrelated-histories", "-m", "join", f"library-{salt}")
             git("remote", "add", "upstream", "https://github.com/acme/billing")
-            roots = sorted(git("rev-list", "--max-parents=0", "HEAD").split())
-            self.assertEqual(len(roots), 2)
-            self.assertEqual(identity(checkout), (0, "root:" + roots[0] + "\n"))
+            self.assertEqual(sorted(git("rev-list", "--max-parents=0", "HEAD").split()), sorted([own.strip(), library.strip()]))
+            self.assertEqual(identity(checkout), (0, "root:" + own))
+            # A branch cut from the project's history prints the same identity; one whose history starts elsewhere does not.
+            git("checkout", "-q", "feature")
+            self.assertEqual(identity(checkout), (0, "root:" + own))
+            git("checkout", "-q", f"library-{salt}")
+            self.assertEqual(identity(checkout), (0, "root:" + library))
+            # A project merged into a copy of another history takes that history's start.
+            git("commit", "-q", "--allow-empty", "-m", "library update")
+            git("merge", "-q", "-m", "join the other way", "main")
+            self.assertEqual(len(git("rev-list", "--max-parents=0", "HEAD").split()), 2)
+            self.assertEqual(identity(checkout), (0, "root:" + library))
 
     def test_factory_recovery_uses_shared_work_procedures(self):
         factory = ROOT / "skills/sum-project-factory/references/operations.md"

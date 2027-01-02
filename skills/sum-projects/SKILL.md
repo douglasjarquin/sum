@@ -61,7 +61,7 @@ A registered checkout passes this check only when all of these hold:
 3. It is a main checkout, not a linked worktree: `git -C <path> rev-parse --path-format=absolute --git-dir --git-common-dir` prints the same directory twice.
 
 In these commands and in [the identity command](#read-the-identity), `<path>` is the expanded absolute path, quoted for the shell.
-Run them in a shell that has first run `unset $(git rev-parse --local-env-vars)`, because variables such as `GIT_DIR` override `-C <path>` and would describe another repository.
+Prefix each of these commands, in the same shell invocation, with `unset $(git rev-parse --local-env-vars);`, because variables such as `GIT_DIR` override `-C <path>` and would describe another repository.
 These reads change nothing.
 
 ## Read the identity
@@ -70,16 +70,18 @@ An `origin` URL can carry credentials, a query, or a fragment, so never print or
 Read a checkout's identity with this command, which prints only `<host>/<owner>/<repo>`, `root:<commit>`, `no-remote`, or `unverifiable`:
 
 ```sh
-if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf '%s\n' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -nE '$!q; /^[Ff][Ii][Ll][Ee]:/q; s|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\2/|p; s|^([^/]*@)?([^/:]+):|\2/|p' | sed -E 's|[?#].*$||; s|\.git/*$||; s|/+$||' | grep -Ex '[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*){2,}' || echo unverifiable; elif ! git -C <path> rev-parse -q --verify HEAD >/dev/null; then echo no-remote; else git -C <path> rev-list --max-parents=0 HEAD | LC_ALL=C sort | sed -n '1s/^/root:/p' | grep -Ex 'root:[0-9a-f]{40}([0-9a-f]{24})?' || echo unverifiable; fi
+if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf '%s\n' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -nE '$!q; /^[Ff][Ii][Ll][Ee]:/q; s|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\2/|p; s|^([^/]*@)?([^/:]+):|\2/|p' | sed -E 's|[?#].*$||; s|\.git/*$||; s|/+$||' | grep -Ex '[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*){2,}' || echo unverifiable; elif ! git -C <path> rev-parse -q --verify HEAD >/dev/null; then echo no-remote; else git -C <path> rev-list --max-parents=0 --first-parent HEAD | sed -n '1s/^/root:/p' | grep -Ex 'root:[0-9a-f]{40}([0-9a-f]{24})?' || echo unverifiable; fi
 ```
 
 From a one-line `origin` it accepts only a `scheme://host/` URL whose scheme is not `file`, or a `host:path` scp-style address, and drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.
 A local or relative path, a `file:` URL with any host, a value of more than one line, a `.` or `..` segment, or anything else it cannot reduce to at least `<host>/<owner>/<repo>` prints `unverifiable`.
-A checkout with no `origin` prints `root:` and the root commit of its checked-out history, the lowest in hexadecimal order when there are several; with no commit yet nothing identifies it, and it prints `no-remote`.
-A `root:` identity identifies a history, not a project: copies that share a first commit, such as two projects started from one template, print the same identity, and a shallow history's root is its shallow boundary, which changes with its depth.
+A checkout with no `origin` prints `root:` and the first commit of its checked-out branch's first-parent history, reached from `HEAD` by following each commit's first parent, so merging in another history, such as a library with its full history, never changes it; with no commit on the checked-out branch yet nothing identifies it, and it prints `no-remote`.
+A `root:` identity identifies where that history starts, not a project: checkouts whose histories start at one commit print the same identity, such as copies of one repository, two projects started from one template, or a project built on another repository's history by merging into a copy of it or rebasing onto it, and a shallow history's root is its shallow boundary, which changes with its depth.
+It follows the checked-out branch: a branch cut from the project's history prints the same identity, but a branch whose history starts elsewhere, such as an orphan branch or a merged library's own branch, prints that other start, which is a mismatch, so a dispatch with it checked out asks rather than passing.
 Show the user only what it prints.
 A line's identity matches only when the command prints the recorded identity, with the host compared ignoring letter case and the rest exactly, and that identity is neither `no-remote` nor a `root:` identity that another registry line also records; forges differ in whether owner and repository names ignore case, so a difference there is a mismatch.
 It cannot be verified when the command prints `unverifiable` or fails, when the recorded identity is `no-remote`, which leaves nothing to compare, or when it prints a `root:` identity that more than one registry line records, which cannot tell their checkouts apart; any other output is a mismatch.
+A line recorded when this command printed the lowest of several root commits may hold one it no longer prints: that is a mismatch like any other, which asks and offers to record the live identity, and the line stays as it is unless the user says to record it.
 A URL the user gives is reduced by the same rules, and forge coordinates the user gives (`owner/repo` or `host/owner/repo`) lose only a trailing `.git` or `/`, before either is compared or repeated, so a URL's user information, query, and fragment are never repeated.
 These reads change nothing.
 
