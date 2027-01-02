@@ -233,10 +233,10 @@ These choices were open or unstated in the plan; each is the more conservative o
 - An explicit URL or forge coordinates in a request is an explicit target: it resolves to the one registered project with that identity; a name and a path or URL that disagree stop with a question.
 - Review 2 found that ordinary cases asked on every task and that the identity command accepted relative paths.
   Repair 2 settled these:
-  - Local-only projects are identified by their root commit (`root:<commit>`, the lowest when the checked-out history has several), so they verify instead of asking.
+  - Local-only projects are identified by their root commit (`root:<commit>`, since repair 4 the first commit of the checked-out branch's first-parent history), so they verify instead of asking.
     A checkout with no commit yet records `no-remote`, and lines already written with `no-remote` stay readable and ask until the user records the live identity.
     For the user to confirm: the lead chose the root-commit identity to keep ordinary local-only registrations quiet.
-    The trade-off is one question on every task for local-only projects, or none with this gap: a `root:` identity identifies a history, not a project, so a local-only checkout replaced by another copy that shares its first commit, such as a second project started from the same template, passes silently.
+    The trade-off is one question on every task for local-only projects, or none with this gap: a `root:` identity identifies where a history starts, not a project, so a local-only checkout replaced by another checkout whose history starts at the same commit, such as a copy, a second project started from the same template, or a project built on the registered one's history, passes silently.
     Lines that record the same `root:` identity ask at every dispatch (repair 3), which closes the gap only among registered lines; whether local-only projects should ask at all is the user's call.
   - The identity question offers to record the live identity in that line, on the user's explicit word only, through add's validated atomic replacement; nothing else in the line changes, and the lead never rewrites it unasked.
   - An identity the user accepts for a task is recorded in the `Project` row with the recorded and live identities and the answer, so one task asks at most once for the same live identity, including after Resume, unless that identity cannot tell a replaced checkout apart (repair 3).
@@ -252,6 +252,14 @@ These choices were open or unstated in the plan; each is the more conservative o
     This is narrower than falling back to the root commit when `origin` is unverifiable, which would change what add records and refuses.
   - An explicit target includes any project name, registered or not, so an unregistered name always takes the unregistered-target rule instead of matching.
   - The Added field is the date the line was added; the identity update keeps it.
+- Review 4 found that the `root:` limit was narrower than stated: the lowest of several root commits is a merged-in history's root whenever that sorts lower, so unrelated local-only projects that merged the same library printed the same identity.
+  Repair 4 settled these:
+  - A `root:` identity is the first commit of the checked-out branch's first-parent history, which is exactly one commit, so merging in another history never changes it and unrelated projects that merged one library keep their own identities.
+    Projects whose histories start at one commit still share it: copies, projects started from one template, and a project built on another repository's history by merging into a copy of it or rebasing onto it.
+  - The identity follows the checked-out branch, as every definition read from the checkout does: a branch cut from the project's history prints the same identity, and a branch whose history starts elsewhere, such as an orphan branch or a library's own branch, prints another one, which is a mismatch and asks.
+    The lowest-root definition changed more often: on a branch cut before a library merge, and after any merge of a history whose root sorts lower.
+  - A line recorded with the lowest of several roots may hold a root the command no longer prints; that is a mismatch, which asks and offers to record the live identity, and nothing rewrites the line unasked.
+  - The environment reset is a prefix in the same shell invocation as each command, because a harness that runs each command in a fresh shell would lose an earlier `unset`.
 - The lead's task note and every brief that carries registry data live outside every target repository, and no one writes registry data into a repository, commit, branch name, PR, issue, or public report.
 - The lead shows only the sanitized identity, never the `origin` URL, which can carry credentials.
 - The task's resolved project holds for the rest of the task, including after Resume; only a new explicit user instruction changes it.
