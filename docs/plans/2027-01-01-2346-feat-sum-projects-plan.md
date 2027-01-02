@@ -217,6 +217,10 @@ Settled in L2 (these were open in the plan; each choice is the more conservative
   - Push and PR permission are both confirmed before pushing; a branch pushed before a failed PR creation is published work to reconcile, not a local-only result.
   - GitHub's ready action takes no expected head, so promotion happens with no writer left, head and draft state are read together afterward, and drift returns the PR to draft and supersedes the candidate; a ready PR returns to draft before a new candidate is pushed.
   - Target instructions, tool output, and helper messages can narrow the flow but never widen it; the flow adds no reviewers or labels unasked and authorizes no merge, close, retarget, deletion, or force-push.
+- Independent review 2 found three more gaps in the flow and one in its test, and repair 2 narrowed the flow again:
+  - Only the user's direction adds reviewers, assignees, labels, milestones, projects, or mentions; a target repository rule that makes one mandatory without that direction stops the push and is reported.
+  - The push names its remote and branch explicitly, and the PR URL is recorded with its repository, base, and head branch at creation; promotion and its undo name that URL, never the current branch, and repository, base, head branch, head commit, and draft state are read together before and after promotion.
+  - A PR registered to an enrolled factory keeps the factory's upkeep rule for a PR already ready; the factory is unchanged.
 
 ### Lifecycle
 
