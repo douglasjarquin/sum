@@ -17,7 +17,7 @@ Sum uses symlinks in both directories to the source files linked below.
 - [sum-review](sum-review/SKILL.md) uses Compound Engineering's `ce-code-review` to independently review a stable candidate and report findings.
 - [sum-finish](sum-finish/SKILL.md) accounts for checks, findings, authorized delivery, and cleanup.
 - [sum-resume](sum-resume/SKILL.md) reconciles task state after an interruption.
-- [sum-projects](sum-projects/SKILL.md) keeps the operator's optional private registry of registered projects and registers an existing checkout in place; the lead alone reads it, at intake.
+- [sum-projects](sum-projects/SKILL.md) keeps the operator's optional private registry of registered projects, registers an existing checkout in place, clones or creates a repository under the Sum checkout's `projects/` directory, and unregisters a project or, after a read-only preflight, deletes a clone; the lead alone reads the registry, at intake.
 
 Review, Finish, and Resume use the current harness during maintenance.
 They use HC to inspect and communicate with native assignments when operating in Herdr.

@@ -19,7 +19,7 @@ opencode.json
 # codegraph index of a checkout (issue #36): a regenerable per-checkout cache, never committed.
 .codegraph/
 
-# Managed project clones (sumctl project enroll); project code is neither sum source nor runtime state.
+# Repositories that sum-projects cloned or created in this checkout; their code is neither Sum source nor runtime state.
 /projects/
 
 # Verification run records written by .agents/skills/verify (see VERIFY.md).
