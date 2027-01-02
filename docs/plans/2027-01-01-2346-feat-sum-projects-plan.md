@@ -158,45 +158,58 @@ What Sum adds for parity is R5 (corrections only) and R6 (the home-wide include)
 
 ### Default delivery flow
 
-What Finish says today about draft PRs, review, and promotion:
+What Finish said before L2 about draft PRs, review, and promotion:
 
 - "Perform only delivery the user authorized: commit, push, PR creation, publication, merge, and deployment are separate actions."
-  Every push and every PR needs the user's authorization for that task.
+  Every push and every PR needed the user's authorization for that task.
 - "Only the user merges unless they explicitly granted merge authority for this task."
 - "For a requested PR, use the [PR template]..."
 - "An authorized draft PR may hold `published` before the other marks; it stays a draft and claims no completion."
 - The candidate table's `complete` row: "Report completion; the user decides merge."
-  Finish names no step that marks a draft ready.
+  Finish named no step that marks a draft ready.
 - For an enrolled factory only, Finish defers to the factory's draft PR review gate (`skills/sum-project-factory/references/operations.md#review-and-promotion`), which already keeps a PR draft while review or checks are outstanding and marks it ready after re-reading the live head.
   That gate matches the flow the user described ("I think this is managed by a some skill today"); this plan does not assume it is the skill the user had in mind.
-  Outside the factory nothing makes that order the default.
+  Outside the factory nothing made that order the default.
 
-Work's brief list adds the PR body rule only "For a helper authorized to create or rewrite a PR body", so today a builder opens a PR only when the user authorized one for that task.
+Work's brief list added the PR body rule only "For a helper authorized to create or rewrite a PR body", so a builder opened a PR only when the user authorized one for that task.
 
-What changes so the flow is the default without a per-task ask:
+What L2 changed so the flow is the default without a per-task ask:
 
-- Finish's first delivery sentence becomes, in substance:
-  Sum's default delivery for approved change work is a draft PR.
-  The delivery role commits owned paths, pushes the task branch, and opens a draft PR without a separate ask, then marks it ready when the candidate is `complete`.
-  Read-only investigation and review deliver nothing.
-  A current user instruction, or a stricter rule in the target repository's own instructions, that narrows or withholds delivery wins.
-  Merge, deployment, and any other publication stay separate actions that need the user's authorization.
-- "For a requested PR" becomes "For a PR".
-- The draft sentence gains the promotion step: the draft holds `published` early and stays a draft until the candidate is `complete`; then the delivery role re-reads the live PR, confirms its head equals the reviewed identity, marks it ready, and reads back the non-draft state.
-- The `complete` row becomes "Mark the draft PR ready, read it back, and report completion; the user decides merge."
-- Work's brief item applies to every builder that prepares delivery under the default flow, not only to a helper separately authorized for a PR.
+- Finish's first delivery sentence became two:
+  "Deliver approved change work through the default delivery flow below."
+  "Beyond that flow, perform only delivery the user authorized: merge, deployment, publication beyond the PR, production changes, and force-pushing a shared branch are separate actions."
+- A new "Default delivery flow" subsection in Finish says:
+  - The default for approved change work is a draft PR, then independent review, then ready, with no per-task ask.
+  - Read-only investigation, review, catch-up, and status requests deliver nothing.
+  - A current user instruction for the task or repository ("don't push", "keep it local", "no PR") overrides the default, and so does a stricter delivery rule in the target repository's own instructions; the narrowest rule is followed.
+  - The builder, or a maintainer working directly, commits the owned paths, pushes the task branch (never the default branch), and opens a draft PR.
+    Because a PR is visible to others, it first confirms the remote is the target repository, the branch is the task branch, the commits and body hold no secrets or private operator text, and the body follows the PR template and PR body rules.
+  - The lead, or the maintainer, has a separate reviewer inspect the frozen candidate under Work while the required checks run; a blocking finding keeps the PR a draft and supersedes the candidate.
+  - When the candidate is `complete`, the lead, or the maintainer, re-reads the live PR, confirms its head equals the reviewed and checked identity, marks it ready, and reads back the non-draft state.
+    Builders and reviewers never mark a PR ready.
+  - A draft is never marked ready merely to start a check; a required check that cannot run on a draft stays a recorded blocker.
+  - With no remote, or when the account cannot push or open the PR, delivery stops at a clean local branch ready to push and says so; Sum never creates a remote or a fork to satisfy the default.
+  - An uncertain push or PR creation is reconciled under Resume before it is repeated.
+  - For an enrolled factory, the factory's gate adds its registration, linkage, and promotion checks.
+- "For a requested PR" became "For every PR".
+- The draft sentence became "A draft PR may hold `published` before the other marks; it stays a draft and claims no completion until it is marked ready."
+- The `complete` row became "When a draft PR carries this identity, mark it ready under the default delivery flow and read back the non-draft state; report completion; the user decides merge".
+- Work's brief list gained an item that states a builder's delivery: by default push and open a draft under Finish's flow, with its pre-push confirmations, never marking it ready, or the narrower delivery a current user instruction or the target's own rules require.
+  The PR body item now covers "a builder that opens a PR, or any helper that creates or rewrites a PR body".
 - The merge sentence is unchanged here; D4 changes it in its own layer.
 
 "Perform only delivery the user authorized" is a policy sentence in `skills/`, a declared policy path in `VERIFY.md`, so this layer needs independent root review.
 The AGENTS.md sentence "Only the user merges or authorizes production changes unless they explicitly delegated that action" does not change.
 The factory's gate does not change; it already implements the same order for factory work.
+The `published` mark is unchanged: a delivery that stops at a local branch, by instruction or for lack of a remote, holds no `published` mark and claims no completion, as before.
 
-Still uncertain, for the layer to settle in review rather than in this plan:
+Settled in L2 (these were open in the plan; each choice is the more conservative one):
 
-- A repository without a remote, or where the user's account cannot push, cannot reach a draft PR.
-  The proposal is to stop with a clean, ready branch and report, as today; that is the absence of a remote, not a mode.
-- Who marks ready in the native workflow.
-  The proposal is the lead, after it collects the passing review and check results, as in the task that built L1; Finish already gives the lead the delivery accounting.
+- A repository without a remote, or where the user's account cannot push or open a PR, cannot reach a draft PR.
+  Delivery stops at a clean local branch ready to push and reports it; Sum never creates a remote or a fork.
+- Who marks ready: the lead in the native workflow, or the maintainer working directly, after the passing review and check results are recorded; builders and reviewers never do.
+  Finish already gives the lead the delivery accounting, and the factory's coordinator plays the same part.
+- A required check that runs only on a ready PR keeps the PR a draft as a recorded blocker, as in the factory gate, rather than being a reason to promote.
 
 ### Lifecycle
 
@@ -310,7 +323,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 | `AGENTS.md` (and its `CLAUDE.md` pointer) | List `sum-projects`; merge sentence already allows explicit delegation | L3 |
 | `skills/README.md`, `docs/architecture.md`, `docs/terminology.md`, `docs/routing.md` | Procedure list; optional-registry sentence; "Registered project" term; where `--project` and `--repository-limit` come from | L3, L6 |
 | `docs/features/native.md` | New rows, manual driver, evidence "not-run here" until an authenticated transcript exists | each layer |
-| `tests/test_instruction_package.py` | Assertions that briefs name the corrections-only rule and the include placement; default-flow sentences in Finish; `SKILLS` gains `sum-projects` | L1, L2, L3 |
+| `tests/test_instruction_package.py` | Assertions that briefs name the corrections-only rule and the include placement; default-flow sentences in Finish and Work's delivery brief item; `SKILLS` gains `sum-projects` | L1, L2, L3 |
 | `web/src/pages/skills/index.astro`, `web/src/pages/architecture/index.astro`, `web/src/components/Side.astro` | Procedure list and architecture wording | L3 |
 | `.gitignore` | Keep `/projects/`; replace its stale comment | L4 |
 | `tests/test_house_rules.py` | Exclude only the root `projects/` directory from the hand-written `.mjs` scan; cover a clone there that contains an `.mjs` file | L4 |
@@ -347,7 +360,7 @@ Verified by tests asserting both brief requirements exist in Work and by a manua
 ### L2. Default delivery flow
 
 Delivers R9 as the Finish and Work sentence changes in "Default delivery flow", for approved change work, with no registry.
-Verified by text tests on the changed Finish sentences and a manual transcript where a task reaches a draft PR without a per-task push question, passes independent review, and is marked ready with the head read back.
+Verified by text tests on the changed Finish sentences and Work's delivery brief item, feature rows for the static contract and the live flow, and a manual transcript where a task reaches a draft PR without a per-task push question, passes independent review, and is marked ready with the head read back.
 Needs independent root review because it changes "Perform only delivery the user authorized".
 
 ### L3. Registry, intake, and add
