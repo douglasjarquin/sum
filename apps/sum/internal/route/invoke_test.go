@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 )
 
 func TestMissingHelperIsAbsentAndCargoIsRefused(t *testing.T) {
@@ -202,7 +204,7 @@ raise SystemExit(int((checkout / "tools" / "route" / "exit.txt").read_text()))
 		t.Fatal(err)
 	}
 	launcher := "#!/bin/sh\nexec " + shellQuote(python) + " " + shellQuote(script) + " \"$@\"\n"
-	if err = os.WriteFile(artifact, []byte(launcher), 0o700); err != nil {
+	if err = exectest.WriteFile(artifact, []byte(launcher), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	git := exec.Command("git", "init", "-q", checkout)

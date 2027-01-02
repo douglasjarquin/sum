@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 )
@@ -26,7 +27,7 @@ func envRecordingCheckout(t *testing.T) (string, string) {
 	bin := t.TempDir()
 	captured := filepath.Join(t.TempDir(), "env.txt")
 	script := "#!/bin/sh\n/usr/bin/env > '" + captured + "'\nprintf '%s' '{\"schema\":\"" + route.InvocationSchema + "\",\"state\":\"failed\",\"available\":false,\"exit_code\":2,\"output\":null,\"diagnostics\":[\"fixture\"]}'\n"
-	if err := os.WriteFile(filepath.Join(bin, "python3"), []byte(script), 0o700); err != nil {
+	if err := exectest.WriteFile(filepath.Join(bin, "python3"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":/usr/bin:/bin")

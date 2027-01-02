@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -45,7 +46,7 @@ func TestRealHCGovernedDispatchReadbackCommitAndSettlementSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := filepath.Join(binDir, "grok")
-	if err = os.WriteFile(worker, []byte("#!/bin/sh\nprintf '\\033]7501;state=idle\\007'\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
+	if err = exectest.WriteFile(worker, []byte("#!/bin/sh\nprintf '\\033]7501;state=idle\\007'\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	templateDir := filepath.Join(fixture.root, "config", "herdr-core", "templates")

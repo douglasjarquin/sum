@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 )
@@ -38,7 +39,7 @@ func blockingRemainderBin(t *testing.T) (string, string) {
 	log := filepath.Join(dir, "calls.log")
 	script := "#!/bin/sh\nprintf 'args=%s\\n' \"$*\" >> '" + log + "'\ncat '" + fifo + "' >/dev/null\n"
 	bin := filepath.Join(dir, "remainder")
-	if err = os.WriteFile(bin, []byte(script), 0o700); err != nil {
+	if err = exectest.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return bin, log

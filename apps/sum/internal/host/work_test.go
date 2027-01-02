@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -369,7 +370,7 @@ func TestApprovedLostLaunchStaysUnresolvedUntilTheBinaryIsMissing(t *testing.T) 
 		t.Fatalf("missing binary: %+v inspect %+v", missing, missingSeen)
 	}
 	bin := filepath.Join(t.TempDir(), "hc")
-	if err = os.WriteFile(bin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+	if err = exectest.WriteFile(bin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	_, _, _, getErr := realLauncher{bin: bin}.Get(context.Background(), "t1")
@@ -460,7 +461,7 @@ func TestApprovedSendFollowsStatusAndConfirmsOnlyDirectoryTrust(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "hc")
 	log := filepath.Join(t.TempDir(), "args")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\nprintf '%s\\n' '{\"error\":{\"kind\":\"status_mismatch\",\"message\":\"not idle\"}}'\nexit 10\n"
-	if err = os.WriteFile(bin, []byte(script), 0o755); err != nil {
+	if err = exectest.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sendErr := realLauncher{bin: bin}.Send(context.Background(), "t3", "two words", "idle")

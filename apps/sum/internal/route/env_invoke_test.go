@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 )
 
 // envCapturingResolver writes a checkout whose discover.py exists and a fake
@@ -25,7 +27,7 @@ func envCapturingResolver(t *testing.T) (DiscoverInvoker, string) {
 	captured := filepath.Join(t.TempDir(), "env.txt")
 	python := filepath.Join(t.TempDir(), "python3")
 	script := "#!/bin/sh\n/usr/bin/env > '" + captured + "'\nprintf '%s' '{\"schema\":\"" + InvocationSchema + "\",\"state\":\"completed\",\"available\":true,\"exit_code\":0,\"output\":null,\"diagnostics\":[]}'\n"
-	if err := os.WriteFile(python, []byte(script), 0o700); err != nil {
+	if err := exectest.WriteFile(python, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return DiscoverInvoker{Root: root, Python: python}, captured

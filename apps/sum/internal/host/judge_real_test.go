@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/judge"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
@@ -342,7 +343,7 @@ else:
     os.write(2, proc.stderr)
 sys.exit(proc.returncode)
 `, realBinary)
-	if err := os.WriteFile(artifact, []byte(script), 0o700); err != nil {
+	if err := exectest.WriteFile(artifact, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(script))

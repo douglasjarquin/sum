@@ -18,6 +18,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 )
 
 func copyFileForTest(t *testing.T, source, destination string) {
@@ -40,7 +42,7 @@ func copyFileForTest(t *testing.T, source, destination string) {
 	if info.Mode().Perm()&0111 != 0 {
 		perm = 0755
 	}
-	if err = os.WriteFile(destination, body, perm); err != nil {
+	if err = exectest.WriteFile(destination, body, perm); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -113,7 +115,7 @@ func moduleFixture(t *testing.T) string {
 	if err = os.MkdirAll(bin, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(bin, "tsc"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+	if err = exectest.WriteFile(filepath.Join(bin, "tsc"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	extraneous := filepath.Join(target, "sidecar", "node_modules", "extraneous-unlocked")
@@ -172,7 +174,7 @@ func TestApprovedReleaseMatrixBuildsManifestsChecksumsAndInstallLayout(t *testin
 	out := filepath.Join(t.TempDir(), "release")
 	nodeDir := t.TempDir()
 	nodeBinary := filepath.Join(nodeDir, "node")
-	if err := os.WriteFile(nodeBinary, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+	if err := exectest.WriteFile(nodeBinary, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	result, err := Package(context.Background(), Options{SourceDir: source, OutputDir: out, Version: "0.0.0-test", Commit: "0123456789abcdef", NodeBinary: func(context.Context, Target) (string, error) { return nodeBinary, nil }})
@@ -356,7 +358,7 @@ func TestApprovedReleaseArchiveBytesAreDeterministic(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "bin"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "bin", "sum"), []byte("binary"), 0755); err != nil {
+	if err := exectest.WriteFile(filepath.Join(root, "bin", "sum"), []byte("binary"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "manifest.json"), []byte("{}\n"), 0644); err != nil {

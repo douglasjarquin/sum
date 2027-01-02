@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/service"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -114,7 +115,7 @@ func TestApprovedDoctorJSONExportStdoutIsSingleJSONDocument(t *testing.T) {
 	if err := os.Mkdir(bin, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+	if err := exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
@@ -156,7 +157,7 @@ func TestApprovedDoctorOutputNeverDisclosesExportPathOrCommandStderr(t *testing.
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\nprintf '%s\\n' 'UNLABELED-STDERR-SECRET-999' >&2\nexit 2\n"
-	if err := os.WriteFile(filepath.Join(bin, "remainder"), []byte(script), 0700); err != nil {
+	if err := exectest.WriteFile(filepath.Join(bin, "remainder"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
@@ -285,7 +286,7 @@ func TestApprovedDarwinHostStatusNeverPrintsMisleadingEnabledFalse(t *testing.T)
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\nif [ \"$1\" = print ]; then printf 'state = running\\n\\tpid = 441\\n'; exit 0; fi\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
+	if err := exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -1645,7 +1646,7 @@ func TestJudgmentGrantConfigAuthorizesAdvice(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "judge-log")
 	mode := filepath.Join(t.TempDir(), "judge-mode")
 	script := "#!/usr/bin/env python3\nimport json,os,sys\nlog=" + strconv.Quote(log) + "\nmode=" + strconv.Quote(mode) + "\nif len(sys.argv)>1 and sys.argv[1]==\"contract\":\n open(log,\"a\").write(\"contract\\n\")\n sys.stdout.write('{\"schema\":\"sum-judge-contract-v1\",\"package\":\"sum-judge\",\"cli_contract_version\":1,\"uses\":[{\"use_id\":\"reviewer\",\"required_capability\":\"reviewer-hook\"}]}')\n sys.exit(0)\nif len(sys.argv)>1 and sys.argv[1]==\"digest\":\n open(log,\"a\").write(\"digest-start\\n\")\n sys.stdout.write(\"fnv1a64:0123456789abcdef\\n\")\n sys.exit(0)\ndata=sys.stdin.buffer.read()\ndoc=json.loads(data)\nopts=doc.get(\"input\",{}).get(\"options\") or []\nif \"decision_context\" not in doc.get(\"input\",{}) or not opts or not opts[0].get(\"eligible\"):\n sys.exit(1)\nopen(log,\"a\").write(\"consumer-start\\n\")\nopen(log,\"ab\").write(data)\nkind=open(mode).read().strip() if os.path.exists(mode) else \"answered\"\nif kind==\"unusable\":\n sys.stdout.write(\"not-json\")\n sys.exit(0)\nreport={\"use_id\":doc[\"use_id\"],\"request_id\":doc[\"request_id\"],\"invocation_digest\":\"fnv1a64:0123456789abcdef\",\"deadline_ms\":doc[\"deadline_ms\"],\"activation\":{\"state\":\"judged\",\"reason\":\"answered\"},\"judgment\":{\"outcome\":\"answered\",\"answer\":\"grok-4-7-high\",\"use_id\":doc[\"use_id\"],\"request_id\":doc[\"request_id\"],\"task_revision\":doc[\"task_revision\"],\"policy_revision\":doc[\"policy_revision\"],\"deadline_ms\":doc[\"deadline_ms\"]},\"application\":{\"decision\":\"applied\",\"answer\":\"grok-4-7-high\"},\"continuation\":{\"action\":\"reviewer_preference\",\"reason\":\"answered\"},\"revisions\":{\"task\":doc[\"task_revision\"],\"policy\":doc[\"policy_revision\"]}}\nif kind==\"abstain\":\n report[\"judgment\"][\"outcome\"]=\"abstained\"\n report[\"judgment\"][\"answer\"]=\"\"\n report[\"application\"]={\"decision\":\"rejected\",\"answer\":\"\"}\n report[\"continuation\"]={\"action\":\"ordinary_reviewer_selection\",\"reason\":\"abstained\"}\nsys.stdout.write(json.dumps(report))\n"
-	if err := os.WriteFile(artifact, []byte(script), 0o700); err != nil {
+	if err := exectest.WriteFile(artifact, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(script))
@@ -1837,7 +1838,7 @@ func TestIsolationUsesTheConfiguredPolicy(t *testing.T) {
 	if err = os.MkdirAll(filepath.Dir(artifact), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(artifact, []byte("#!/bin/sh\n"), 0o700); err != nil {
+	if err = exectest.WriteFile(artifact, []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	disabled, err := h.helperAbsentOrDisabled(context.Background(), checkout)

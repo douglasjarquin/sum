@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 )
 
 func TestApprovedServiceDefinitionUsesForegroundHost(t *testing.T) {
@@ -74,7 +76,7 @@ func TestApprovedDarwinSetupStartAndStatusUseOwnerOnlyLaunchAgent(t *testing.T) 
 	log := filepath.Join(root, "launchctl.log")
 	marker := filepath.Join(root, "loaded")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\nif [ \"$1\" = bootstrap ]; then touch '" + marker + "'; exit 0; fi\nif [ \"$1\" = print ]; then if [ -f '" + marker + "' ]; then printf 'org.sum.test-setup\\n\\tstate = running\\n\\tpid = 441\\n'; exit 0; fi; exit 1; fi\nif [ \"$1\" = bootout ]; then rm -f '" + marker + "'; exit 0; fi\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
+	if err := exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
@@ -132,11 +134,11 @@ func TestDarwinSetupWritesNothingForAMalformedInterpreterVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := filepath.Join(root, "launchctl.log")
-	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+log+"'\nexit 0\n"), 0700); err != nil {
+	if err := exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+log+"'\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	python := filepath.Join(root, "python3")
-	if err := os.WriteFile(python, []byte("#!/bin/sh\necho /opt/python/bin/python3\necho 3.11.garbage\n"), 0700); err != nil {
+	if err := exectest.WriteFile(python, []byte("#!/bin/sh\necho /opt/python/bin/python3\necho 3.11.garbage\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
@@ -166,7 +168,7 @@ func TestApprovedDarwinUninstallBootsOutAndRemovesOwnerOnlyDefinition(t *testing
 	}
 	log := filepath.Join(root, "launchctl.log")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\nif [ \"$1\" = bootout ]; then echo 'No such process' >&2; exit 3; fi\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
+	if err := exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
@@ -208,7 +210,7 @@ if [ "$1" = print ]; then
 fi
 exit 1
 `
-	if err := os.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
+	if err := exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")

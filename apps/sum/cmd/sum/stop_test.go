@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/host"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
@@ -30,7 +31,7 @@ func TestApprovedSetupAndStartDoNotDuplicateRunningHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(root, "launchctl-invoked")
-	if err = os.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\ntouch '"+marker+"'\nexit 0\n"), 0700); err != nil {
+	if err = exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\ntouch '"+marker+"'\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
@@ -66,7 +67,7 @@ func TestApprovedStopHandlesUnloadedServiceAndForegroundHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	if err = os.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\necho 'No such process' >&2\nexit 3\n"), 0700); err != nil {
+	if err = exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\necho 'No such process' >&2\nexit 3\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	agents := filepath.Join(root, "Library", "LaunchAgents")
@@ -107,7 +108,7 @@ func TestApprovedStopReportsUnrecognizedHostResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	if err = os.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+	if err = exectest.WriteFile(filepath.Join(bin, "launchctl"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	agents := filepath.Join(root, "Library", "LaunchAgents")

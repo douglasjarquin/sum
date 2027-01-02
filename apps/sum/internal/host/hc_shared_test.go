@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -238,7 +239,7 @@ func TestApprovedLostRunKeepsSharedClaimAcrossReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	listBin := filepath.Join(dir, "mock-hc-list")
-	if err = os.WriteFile(listBin, []byte("#!/bin/sh\nprintf '%s\\n' '"+string(listed)+"'\n"), 0700); err != nil {
+	if err = exectest.WriteFile(listBin, []byte("#!/bin/sh\nprintf '%s\\n' '"+string(listed)+"'\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	h.SetLauncher(realLauncher{bin: listBin})

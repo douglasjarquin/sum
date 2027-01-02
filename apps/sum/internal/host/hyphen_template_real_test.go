@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -38,7 +39,7 @@ func TestHyphenLeadingTemplateSelectionAndPrivateCommandVerification(t *testing.
 		t.Fatal(err)
 	}
 	worker := filepath.Join(dir, "grok")
-	if err = os.WriteFile(worker, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	if err = exectest.WriteFile(worker, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	names := []string{"pin", "-build"}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
 )
@@ -117,7 +118,7 @@ func TestIsolatedFallbackRefusesPresentHelperHoldGitFailureAndEnrollment(t *test
 			if err := os.MkdirAll(filepath.Dir(artifact), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(artifact, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			if err := exectest.WriteFile(artifact, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -151,7 +152,7 @@ func TestIsolatedFallbackRefusesPresentHelperHoldGitFailureAndEnrollment(t *test
 			if err := os.MkdirAll(filepath.Dir(artifact), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(artifact, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			if err := exectest.WriteFile(artifact, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			other := startWorktreeAcceptanceTask(t, h, "enrollment owner")

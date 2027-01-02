@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 )
@@ -23,7 +24,7 @@ func TestSelectionUsesTheRecordedInterpreterAndShowsItsRefusal(t *testing.T) {
 	}
 	interpreter := filepath.Join(t.TempDir(), "python3.9")
 	refusal := "sum-route discovery requires Python 3.11 or newer for tomllib; use a Python 3.11+ interpreter"
-	if err := os.WriteFile(interpreter, []byte("#!/bin/sh\necho '"+refusal+"' >&2\nexit 2\n"), 0o700); err != nil {
+	if err := exectest.WriteFile(interpreter, []byte("#!/bin/sh\necho '"+refusal+"' >&2\nexit 2\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(route.PythonEnv, interpreter)
