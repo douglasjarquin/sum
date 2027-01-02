@@ -23,6 +23,7 @@ Launch route per helper role (authorization source, requested pin when present, 
 Optional bounded work-kind outcome and route evidence, when used: <fixed kind, caller-approved route, ordinary fallback, or none>
 Optional approved project tag outcome and vocabulary revision, when used: <tag, no_tag, or none>
 Optional reviewer/computer preference evidence, when used: <eligible option preference or ordinary selection/placement>
+Standing merge grant, when the project's line carries `+merge` (the granted identity and whether it held or was void at intake, then each merge step's result, the merge method, and the merge commit or the reason the merge was withheld; private, never published), or none:
 
 ## Source and candidate
 

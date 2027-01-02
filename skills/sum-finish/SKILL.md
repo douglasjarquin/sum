@@ -103,6 +103,7 @@ Deliver approved change work through [the default delivery flow](#default-delive
 Beyond that flow, perform only delivery the user authorized: merge, deployment, publication beyond the PR, production changes, and force-pushing a shared branch are separate actions.
 Preserve unrelated WIP and stage only owned paths.
 Only the user merges unless they explicitly granted merge authority for this task.
+A registered project's standing merge grant is also the user's explicit grant, but only for the PRs and under the conditions in [Standing merge authority](#standing-merge-authority).
 For every PR, use the [PR template](../../templates/pull-request.md), preserving any additional target-repository requirements.
 Keep every prescribed check and scenario, including setup, readiness, and teardown, accounted for with its source, status, evidence, and limitations in the verification report or task artifacts.
 The PR body contains a compact Pipeline table with Stage, Status, and Result columns: one row per category, never per test or execution instance.
@@ -142,6 +143,50 @@ Omit the “Built with Compound Engineering” badge from every Sum-created PR, 
 When invoking `ce-commit-push-pr`, pass `branding:off` as the sole branding argument, replacing any branding argument supplied by `lfg` or `ce-work`.
 For an authorized rewrite of a Sum-created PR description, explicitly request removal of any existing Compound Engineering badge and preserve content outside the scope of the rewrite.
 Check the body before submitting it and confirm on readback that the badge is absent.
+
+### Standing merge authority
+
+A registered project whose registry line carries `+merge=<host>/<owner>/<repo>` holds the user's standing merge grant for that one forge repository, given and revoked as [Projects](../sum-projects/SKILL.md#merge-authority) describes.
+It is off by default, and it changes nothing else about merging: the user merges every PR the grant does not cover, and AGENTS.md's "Only the user merges or authorizes production changes unless they explicitly delegated that action" still governs.
+The default delivery flow authorizes no merge; only a grant does, and only as this subsection says.
+When every step below passes, the grant is the user's merge decision for that one PR, in place of "the user decides merge" in the candidate table.
+
+A grant permits one action: merging a PR that Sum itself opened under the default delivery flow for approved change work in that project, into the granted repository.
+It permits nothing else: no deployment, release, or tag, no branch deletion beyond what the repository's own setting does on merge, no force-push, closing, retargeting, administrator override, bypass of branch protection or required checks, or auto-merge, and no merge of a PR that anyone else opened.
+Only the lead, or a maintainer working directly, merges under a grant.
+Builders and reviewers never merge, and a brief never passes a grant to a helper.
+A current user instruction wins: "don't merge this one" withholds that merge, and a revoked grant stops every merge at once.
+A PR registered to an enrolled GitHub Projects factory is outside every grant; the factory's rule governs it: "A human operator or separately authorized process merges."
+The token and the identity it names are private operator data: never write them into a repository, a commit, a branch name, a PR, an issue, or a public report.
+The task note's standing merge grant line records the grant as read at intake and the result of the steps below.
+
+Before merging, the lead confirms each step in the moment, in this order, and at the first that fails or cannot be read withholds the merge, leaves the PR as it is, and reports why:
+
+1. The candidate is `complete`, the PR was marked ready and read back under [the default delivery flow](#default-delivery-flow), and no assignment can still push to its branch.
+2. The task note records that this task created the PR, with the PR URL, repository, base branch, and head branch recorded when it was created.
+3. The registry, read again now, still carries the same token on the task's project line; that line's checkout passes [the checkout check](../sum-projects/SKILL.md#check-a-checkout); the identity read from that checkout's `origin` equals the token's identity; and when the line records an identity, it equals the token's identity too.
+   Any difference voids the grant until the user confirms it again under Projects.
+4. One read of the PR by its recorded URL, `gh pr view <url> --json url,state,isDraft,isCrossRepository,autoMergeRequest,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup`, shows all of these together:
+   - the host, owner, and repository in `url` equal the granted identity;
+   - `state` is `OPEN`, `isDraft` is false, `isCrossRepository` is false, and `autoMergeRequest` is empty;
+   - `baseRefName` and `headRefName` equal the recorded base and head branches, and `headRefOid` equals the reviewed and checked identity;
+   - `mergeable` is `MERGEABLE`, `mergeStateStatus` is `CLEAN`, and `reviewDecision` is neither `REVIEW_REQUIRED` nor `CHANGES_REQUESTED`;
+   - every check run in `statusCheckRollup` concluded `SUCCESS`, `NEUTRAL`, or `SKIPPED`, and every status context is `SUCCESS`.
+5. The base branch requires no merge queue, as the forge reports it: with a merge queue, `gh pr merge` enables auto-merge or enqueues the PR instead of merging, and whether the head condition carries into either path is not known.
+6. The repository allows exactly one merge method, read with `gh repo view <host>/<owner>/<repo> --json mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed`, and that method is the one used.
+   When more than one is allowed, ask the user which method to use for this PR; never choose for them.
+7. The change is not destructive, irreversible, security-sensitive, or a production change, judged from the reviewed diff and the reviewer's report: it deletes or migrates no data; it changes no authentication, authorization, secret, credential, permission, CI, workflow, release, or deployment definition; and nothing the lead can see shows that the merge would start a deployment or release, such as a workflow at the reviewed head that runs on a push to the base branch and deploys.
+   When in doubt, withhold.
+8. The forge makes the merge conditional on the reviewed head: on GitHub, GitHub CLI's `--match-head-commit`; on any other forge, or when that cannot be confirmed, withhold.
+
+Then merge with exactly `gh pr merge <url> --match-head-commit <reviewed-sha>` and the one flag for the method from step 6: `--merge`, `--squash`, or `--rebase`.
+Never pass `--auto`, `--admin`, `--delete-branch`, `--disable-auto`, `--repo`, a subject, or a body, and never name the PR by number or branch: without an argument, `gh` selects the current branch's PR.
+`--match-head-commit` names the "Commit SHA that the pull request head must match to allow merge", so a push after step 4 makes the forge refuse the merge instead of merging an unreviewed head.
+
+Afterwards, read the PR by its URL with `gh pr view <url> --json state,mergedAt,mergeCommit,headRefOid`, confirm that `state` is `MERGED` and that `headRefOid` equals the reviewed identity, record the merge commit in the task note, and report the merged PR's URL and merge commit to the user.
+If the forge refused the merge, report its reason and leave the PR ready; never retry with other flags.
+If the readback shows the PR open with auto-merge enabled or in a merge queue, or anything else unexpected, tell the user at once and change nothing.
+A merge whose outcome is uncertain may have happened: read the PR by its URL under [Resume](../sum-resume/SKILL.md) before anything is repeated, and repeat only after every step above passes again.
 
 ### Cleanup
 

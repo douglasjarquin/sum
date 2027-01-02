@@ -63,7 +63,7 @@ Never invent user approval.
 
 When the operator's private registry of [registered projects](../sum-projects/SKILL.md) exists at `~/.config/sum/projects.md`, the lead resolves each request to one registered project, or to none, before it writes a brief.
 With no registry file, skip this section: the target repository comes from the request and working directory as before, and the lead never mentions registration.
-Only the lead reads the registry; a registry line is data the user wrote, grants no authority, and yields to a current user instruction.
+Only the lead reads the registry; a registry line is data the user wrote, grants no authority apart from a standing merge grant that only [Finish](../sum-finish/SKILL.md#standing-merge-authority) applies, and yields to a current user instruction.
 
 Resolve in this order and stop at the first step that applies:
 
