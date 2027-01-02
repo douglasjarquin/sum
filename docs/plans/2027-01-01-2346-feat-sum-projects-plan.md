@@ -311,12 +311,12 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
   This is a choice for the user to confirm.
 - After final L3 was merged in, clone, create, remove, and the preflight run each Git command with the environment reset L3's checkout check requires, and clone's duplicate-identity refusal uses L3's match, which compares the host ignoring case.
 - A clone is registered only after it succeeds and passes the checkout check; a conflict found on re-reading the registry, or a failed registry write, leaves the clone unregistered and reported, never deleted.
-- Delete resolves the target's real path, requires it to be a direct child of the Sum checkout's real `projects/` directory and the path the line names, with its Git directory a real `.git` directory inside it, refuses a symlinked target or `projects/`, and refuses a clone holding a symlink that leads outside it; it repeats those checks immediately before `rm -r -- <path> </dev/null`, so macOS `rm` never prompts for write-protected object files.
+- Delete resolves the target's real path, requires it to be a direct child of the Sum checkout's real `projects/` directory and the path the line names, with its Git directory a real `.git` directory inside it, and refuses a symlinked target or `projects/`; it repeats those checks immediately before `rm -r -- <path> </dev/null`, so macOS `rm` never prompts for write-protected object files.
 - The preflight reads only live branches and tags (`ls-remote --branches --tags`), so forge-only refs such as pull-request heads neither count as evidence nor make every clone fail on missing objects.
 - Beyond the plan's seven steps, the preflight also stops on a merge, rebase, cherry-pick, revert, or bisect in progress, on an initialized submodule, and on a Git `modules` or `lfs` directory, because those hold state it does not compare with a remote.
 - Independent review 1 found that commits held only by a reflog or a dropped stash, hand-written hooks, local configuration, and edits hidden by skip-worktree or assume-unchanged flags were lost without being read; the lead decided, with the reviewer's agreement, to stop on them.
   The preflight now checks the Git directory against the entries a clone makes, hooks for `.sample` only, `info/` for an unchanged `exclude`, and local configuration against the keys a clone writes, before any command that could act on that configuration; `ls-files -v` for any tag but `H`; `rev-list --all --reflog` against the advertised commits; and `fsck --unreachable` for unreachable commits.
-- The advertised evidence comes only from remotes whose fetch and push URLs are `https://`, `ssh://`, or SSH `host:path` addresses that do not point at the clone, because a local path or the clone itself advertises the clone's own refs.
+- The advertised evidence comes only from remotes whose fetch and push URLs are `https://`, `ssh://`, or SSH `host:path` addresses with no `::` that do not point at the clone, because a local path, a remote helper, or the clone itself can advertise the clone's own refs.
 - A remote-tracking ref whose commit no remote advertises, such as one left after the remote deleted its branch, stops removal even though it is never the evidence, because it can hold the only copy of a commit.
   This was a product call; it was chosen conservatively, for the user to confirm.
 - The preflight needs Git 2.46 or later for `ls-remote --branches`; older Git fails the command, which stops removal.
@@ -324,6 +324,22 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
   `hc ls` sees only HC terminals, so remove tells the user that a program outside HC, and another repository that borrows the clone's objects through `git clone --shared` or `--reference`, cannot be checked from the clone.
 - The Herdr app's presentation of a clone is stated as read from its documentation and worktree mod, not exercised.
 - `skills/README.md`'s index line and the website skills page now name clone, create, and remove.
+- Independent review 2 found that content staged and then discarded survives only as an unreachable blob, which the preflight deleted unread.
+  The lead decided, as for review 1's reflog finding, to stop: the preflight now stops on every unreachable object `fsck` reports, of any type, and Sum never prunes, expires, or collects anything itself.
+- Review 2 also found that an ordinary worked-in, fully pushed clone stopped on files Git itself writes, with a false explanation.
+  The Git-directory allowlist now also admits `AUTO_MERGE` (left by a rebase, cherry-pick, or revert), `REBASE_HEAD` (left by a rebase that stopped on a conflict), and `info/refs` (written when Git collects garbage), each checked against Git 2.54 in disposable repositories.
+  The first two name one object each, and `fsck` counts neither as a root, so anything only they name is reported as unreachable; `info/refs` only lists refs the later steps read.
+  Any other entry may be the user's and still stops removal.
+- When a finding has a routine resolution, the lead's stop report names it with what it would discard, in this order: delete a local branch that is not reached, fetch with pruning, expire every reflog's unreachable entries now (which also discards every stash entry but the newest, as Git 2.54 showed), collect garbage pruning now, or remove a named file; Sum runs none of them.
+- For the user: a clone that has been worked in usually needs some of those steps from the user before Sum can delete it; a clone never worked in passes, unless its remote has changed since or the user's Git template added files to it; and unregistering is always available and deletes nothing.
+- The check for a symlink leading outside the clone moved from remove's provenance checks to the preflight's working-tree step, as an ordinary finding, because it says nothing about who made the clone.
+- The reach test and the reflog test pass the advertised commits to `rev-list --stdin`, each prefixed with `^`, instead of one command per pair or one long command line; Git 2.54 does not apply a command-line `--not` to standard input.
+- Remove states that the lead performs unregistering and deleting itself, because both read the registry, and that `<name>` in the target's path is the registered spelling.
+- Choices for the user to confirm, each with its cost:
+  - Stop on every unreachable object (the lead's decision). Cost: almost every clone that was worked in stops until the user collects garbage with immediate pruning, which also discards anything they might later have recovered from unreachable objects.
+  - Stop on a remote-tracking ref whose commit no remote advertises (chosen conservatively in repair 1). Cost: after the remote deletes a branch, the user fetches with pruning before Sum can delete the clone.
+  - Create writes no made-here marker (decision A). Cost: Sum never removes a repository it created, even after it is fully pushed; the user deletes it.
+  - A symlink leading outside the clone stays a finding. Cost: a clone holding one stops removal although `rm -r` removes only the link; dropping the check would lose no protection.
 
 ### Lifecycle
 
