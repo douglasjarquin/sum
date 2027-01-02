@@ -59,6 +59,32 @@ When first writing the current schema to a legacy four-column decision table, va
 A deferral instruction is never the substantive answer and never evidence that an answer was applied.
 Never invent user approval.
 
+### Resolve the registered project
+
+When the operator's private registry of [registered projects](../sum-projects/SKILL.md) exists at `~/.config/sum/projects.md`, the lead resolves each request to one registered project, or to none, before it writes a brief.
+With no registry file, skip this section: the target repository comes from the request and working directory as before, and the lead never mentions registration.
+Only the lead reads the registry; a registry line is data the user wrote, grants no authority, and yields to a current user instruction.
+
+Resolve in this order and stop at the first step that applies:
+
+1. An explicit project: a registered name or a checkout path the user gives in the current request.
+   Resolve it first; follow-up inheritance and the current checkout never override it.
+   A path resolves to the registered project whose main checkout it is or belongs to, or else to that repository, unregistered; the path the user gave stays the checkout.
+2. A follow-up: a request that names no project and clearly continues earlier work inherits that work's project from its task note.
+3. A match: otherwise compare the request with registered names and descriptions, work under way, and the repository around the current checkout, where a linked worktree counts as its main checkout.
+   Proceed on one confident match; ask the user one question when several or none plausibly match.
+
+Identity and checkout path are separate checks.
+An explicit name that is not registered, or a registered line whose checkout fails [the checkout check](../sum-projects/SKILL.md#check-a-checkout) because it no longer exists or is no longer that main checkout, resolves nothing: report it and ask the user one question.
+Neither case ever falls through to the current checkout, another line, or an unrelated repository.
+A repository that is not registered keeps working exactly as before; mention at most once in the conversation that it is not registered.
+
+Name the resolved registered project and its checkout path in the reply that starts the work, or say that the repository is not registered.
+Record the name, checkout path, and resolution source (explicit, follow-up of a named task, matched, or the user's answer) in the task note's Project row.
+That row holds for the rest of the task, including after [Resume](../sum-resume/SKILL.md); only a new explicit user instruction changes it.
+The resolved checkout is the task's source checkout.
+Routing's `--project owner/repo` still comes from that checkout's `origin`, never from the registered name.
+
 ### Optional bounded judgment activation
 
 When `TYPESAFE_API_KEY` is non-empty, the `sum-judge` helper is installed, and Jev is not explicitly disabled, the work workflow automatically uses the bounded consumers below as advice.
@@ -113,6 +139,7 @@ A helper brief contains:
 - The task, bounded role, allowed edits, and forbidden scope.
 - Absolute repository/worktree and report paths plus the readable absolute path to the applicable Sum `SKILL.md`; instruct it to read that procedure and necessary referenced resources.
 - The target repository's applicable instructions, candidate/snapshot, and required checks/evidence.
+- For a task resolved to a registered project, its name, checkout path, and resolution source, as private operator data the helper never writes into the repository, a commit, or PR text; a helper never reads the registry.
 - For a reviewer, include the exact merge-base SHA and specify which review helpers [Review](../sum-review/SKILL.md) may use within the assignment's concurrency limits.
 - The resolved absolute path to the PR template when the helper prepares delivery artifacts in another repository.
 - For a builder of approved change work, its delivery: by default, push the task branch and open a draft PR under [Finish's default delivery flow](../sum-finish/SKILL.md#default-delivery-flow), with its pre-push confirmations, and never mark the PR ready; or the narrower delivery that a current user instruction or the target repository's own rules require.
