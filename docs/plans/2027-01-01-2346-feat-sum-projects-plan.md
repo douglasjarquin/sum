@@ -134,7 +134,7 @@ The removal preflight and capacity count are a handful of read-only `git` and `h
 | Description | Text after ` - ` | None; the lead proposes one at add, the user confirms | The user | Intake matching only | None |
 | Added | `(added YYYY-MM-DD)` | The add date | Set once at add | None | None |
 | Path | Absolute or `~/` path at line end, only for a checkout registered in place | Omitted: `projects/<name>` inside the Sum checkout, for a clone Sum made | The user, at add; never rewritten to move a checkout | Source checkout for helper worktrees; removal target; `--project owner/repo` for routing is read from this checkout's `origin`, as today | Work's worktree rule; routing's `--project` |
-| Merge authority | `+merge=<host>/<owner>/<repo>`, the forge repository identity the user confirmed when granting it | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; before merging it re-reads the live PR and merges only when the PR's base repository equals the granted identity and its target branch and head equal the reviewed ones, otherwise it withholds the merge and reports the mismatch; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
+| Merge authority | `+merge=<host>/<owner>/<repo>`, the forge repository identity the user confirmed when granting it | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; before merging it re-reads the live PR and proceeds only when the PR's base repository equals the granted identity and its target branch and head equal the reviewed ones, otherwise it withholds the merge and reports the mismatch; the merge itself is conditional on the reviewed head SHA and enforced by the forge (on GitHub, `gh pr merge --match-head-commit <sha>`), and is withheld when the forge cannot enforce that condition; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
 | Capacity | `max=N`, a positive integer | None: uncapped | The user | Before launching a builder for the project, count that project's live builders from task notes and `hc ls` working directories; at the cap, record the work as queued and launch nothing; when routing reservations are in use, pass `--repository owner/repo --repository-limit N` | Routing's per-repository reservation limit; factory lane limits are unaffected |
 
 Delivery is not a field (D3): approved change work, registered or not, uses the default flow in "Default delivery flow" below, and read-only investigation delivers nothing.
@@ -235,10 +235,14 @@ Removal preflight, all read-only:
 2. `git worktree list`: no linked worktree at all, including ones the Herdr app made; the user removes those through the app's Remove worktree, and Sum never does.
 3. `git status --porcelain --ignored` in the checkout: clean, with no untracked and no ignored files.
    Ignored files can hold local configuration, data, or build output the user wants, so any entry is a finding.
-4. Detached HEAD: if `HEAD` is detached, its commit is reachable from a remote-tracking ref.
-5. Local-only refs: no local branch ahead of its upstream or without one, no tag, note, or other ref outside `refs/remotes/` whose commit no remote-tracking ref reaches, and no stash entries.
+4. Live remote refs: `git ls-remote <remote>` for every configured remote lists the refs that remote advertises now.
+   Remote-tracking refs are never the evidence, because one can still name a branch already deleted on the remote.
+   A remote that cannot be read, a clone with no configured remote, or an advertised commit missing from the clone, so that reachability cannot be computed locally, is a finding.
+5. Detached HEAD: if `HEAD` is detached, its commit is reachable from a commit that step 4 found advertised.
+6. Local-only refs: no local branch, tag, note, or other ref outside `refs/remotes/` whose commit no commit advertised in step 4 reaches, and no stash entries.
 
 Any finding, and any result the lead cannot interpret with certainty, stops removal: the lead reports it and preserves the clone until the user decides.
+The live read belongs to the same preflight as the deletion; if the preflight is interrupted, or anything changes the clone after it, the lead runs it again instead of reusing an earlier read.
 Only after a clean preflight does the lead delete the checkout directory and its line.
 A registry line whose path no longer exists is removed on the user's word so the registry matches reality.
 
@@ -331,6 +335,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 - Clones inside the Sum checkout share its fate: replacing the Sum checkout strands or moves them and breaks their linked worktrees.
 - The default flow pushes and opens draft PRs for approved change work without a per-task ask; a user who wanted a task kept local must say so in that task.
 - A standing merge grant could follow a name or path to a different repository after an `origin` change or a switch of Sum checkout; binding it to the confirmed forge repository identity and rechecking the live PR before merging is the guard.
+- A push between Finish's live read and its merge could substitute an unreviewed head; a forge-enforced merge condition on the reviewed head SHA, withheld where the forge cannot enforce it, is the guard.
 
 ---
 
@@ -358,7 +363,7 @@ Verified by the package test and a manual transcript: register a checkout, then 
 ### L4. Clone, create, and remove
 
 Delivers R7 and the lifecycle above, including clones under `projects/`, the preflight, and the `.gitignore` comment.
-Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, a linked worktree, a detached commit no remote reaches, an unpushed branch, a local-only tag, and a stash, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
+Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, a linked worktree, a detached commit no remote reaches, a detached commit whose remote branch was deleted while its remote-tracking ref remains, an unreachable remote, an unpushed branch, a local-only tag, and a stash, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
 It also changes `tests/test_house_rules.py` as "Clones inside the Sum checkout" describes.
 Before it ships, confirm in the Herdr app that a space opened in `projects/<name>` shows as that clone's own repository, as the app's docs and mod source indicate.
 
@@ -367,6 +372,11 @@ Before it ships, confirm in the Herdr app that a space opened in `projects/<name
 Delivers `+merge=<host>/<owner>/<repo>` in Finish, with the red, unreported-check, destructive, irreversible, security-sensitive, and production exclusions.
 The grant is bound to the forge repository identity the user confirmed, not to the project's name or path.
 Before merging, Finish re-reads the live PR and withholds the merge and reports when its base repository, target branch, or head differs from the granted identity and the reviewed candidate.
+A push between that read and the merge could substitute an unreviewed head, so the merge is conditional on the reviewed head SHA and the forge enforces the condition.
+On GitHub that is `gh pr merge --match-head-commit <reviewed-sha>`, which `gh pr merge --help` (gh 2.108.0) describes as the "Commit SHA that the pull request head must match to allow merge".
+Finish merges directly and never passes `--auto` or `--admin` under a standing grant.
+It withholds the merge and reports when the condition cannot be enforced: a forge or `gh` without such a check, or a target branch that requires a merge queue, where the help says the command enables auto-merge or enqueues the PR instead of merging, and how the head condition carries into those paths is not confirmed.
+The manual transcript includes a push after the live read and shows the conditional merge refused.
 Verified by text tests and a manual transcript on a disposable repository; never exercised on a real project to manufacture evidence.
 
 ### L6. Capacity and worktree placement
