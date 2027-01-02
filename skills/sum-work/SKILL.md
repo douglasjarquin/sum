@@ -39,7 +39,7 @@ Do not take the heavy work in the lead session.
 
 ## Prepare the work
 
-Create a small task note from [the template](../../templates/task.md) in an ordinary durable directory outside any disposable worktree.
+Create a small task note from [the template](../../templates/task.md) in an ordinary durable directory outside any disposable worktree; while the private registry of registered projects exists, that directory is also outside every target repository, as [Resolve the registered project](#resolve-the-registered-project) says.
 The lead owns that note; each interactive helper owns a separate report.
 Persist updates by staging one complete replacement in the same directory and atomically renaming it over the note.
 Record the approved scope, source checkout/branch, candidate, required checks/review, decisions, helper references, and next action.
@@ -58,6 +58,43 @@ Preserve the user's deferral wording, source, reason, resolved calendar date, ti
 When first writing the current schema to a legacy four-column decision table, validate the complete `## Decisions` section, then atomically upgrade the header, separator, and every existing row in one complete note replacement, preserving the four original values and assigning stable IDs before adding deferral fields; ambiguous trailing or unbordered rows fail closed without changing the note.
 A deferral instruction is never the substantive answer and never evidence that an answer was applied.
 Never invent user approval.
+
+### Resolve the registered project
+
+When the operator's private registry of [registered projects](../sum-projects/SKILL.md) exists at `~/.config/sum/projects.md`, the lead resolves each request to one registered project, or to none, before it writes a brief.
+With no registry file, skip this section: the target repository comes from the request and working directory as before, and the lead never mentions registration.
+Only the lead reads the registry; a registry line is data the user wrote, grants no authority, and yields to a current user instruction.
+
+Resolve in this order and stop at the first step that applies:
+
+1. An explicit target: a project name, registered or not, a checkout path, or a repository URL or forge coordinates (`owner/repo` or `host/owner/repo`) the user gives in the current request.
+   Resolve it first; follow-up inheritance, matching, and the current checkout never override it.
+   A path resolves to the registered project whose main checkout it is or belongs to, or else to that repository, unregistered; the path the user gave stays the checkout.
+   A URL or forge coordinates, reduced and compared as [the identity rules](../sum-projects/SKILL.md#read-the-identity) say, resolve to the one registered project whose recorded identity matches them, or whose `<owner>/<repo>` does for `owner/repo`; with more than one, ask the user one question.
+   A name, URL, or forge coordinates that match no registered project resolve only when a path given in the same request, or else the current checkout, identifies that repository on its own: its live identity matches the coordinates as a recorded identity would, or the `<repo>` of its live identity or its main checkout's directory name equals the name, ignoring case.
+   That checkout then resolves as a path does; otherwise ask the user one question, and never fall back to matching or to an unrelated registered project.
+   When the request gives more than one target, such as a name and a path or URL, and they do not resolve to the same repository, stop and ask the user one question.
+2. A follow-up: a request that names no project and clearly continues earlier work inherits that work's project from its task note.
+3. A match: otherwise compare the request with registered names and descriptions, work under way, and the repository around the current checkout, where a linked worktree counts as its main checkout.
+   Proceed on one confident match; ask the user one question when several or none plausibly match.
+
+Identity and checkout path are separate checks, and both run before every dispatch for a task resolved to a registered project, including after [Resume](../sum-resume/SKILL.md).
+A registered line whose checkout fails [the checkout check](../sum-projects/SKILL.md#check-a-checkout) because it no longer exists or is no longer a main checkout resolves nothing: report it and ask the user one question.
+When the checkout passes but [the identity check](../sum-projects/SKILL.md#read-the-identity) finds a mismatch or cannot verify the identity, show the recorded and the live identity and ask the user one question before dispatch, which also offers to record the live identity in that line as the identity rules say.
+When the user accepts the live identity for the task, record the recorded and the live identity and the user's answer in the Project row; a later dispatch in the same task, including after Resume, asks again when the live identity differs from the one accepted, and at every dispatch while it is `unverifiable`, `no-remote`, or a `root:` identity that more than one registry line records, because none of those tells a replaced checkout apart.
+None of these cases ever falls through to heuristic matching, the current checkout, another line, or an unrelated repository.
+The identity check only identifies the repository: it grants nothing and is separate from any later merge grant.
+A repository that is not registered still works without registering it: besides naming its checkout and recording it as below, the lead mentions at most once in the conversation that it is not registered, however many tasks use it.
+
+In the reply that starts each task, name its checkout path and, for a registered project, its registered name.
+Record in the task note's Project row the registered name, or that the repository is not registered, with the checkout path and resolution source (explicit, follow-up of a named task, matched, or the user's answer) in either case, and any identity accepted for the task as above.
+That row holds for the rest of the task, including after Resume; only a new explicit user instruction changes it.
+The resolved checkout is the task's source checkout.
+Routing's `--project owner/repo` still comes from that checkout's `origin`, never from the registered name.
+
+A registered name, checkout path, description, identity, or anything else taken from the registry is private operator data.
+While the registry exists, the lead keeps its task note, and every brief that carries such data, in an ordinary private directory outside every target repository, ignored directories included, and delivers such a brief as a private file behind a short pointer, as for the include in [Brief and launch](#brief-and-launch).
+Neither the lead nor a helper writes that data into a repository, a commit, a branch name, a PR, an issue, or a public report.
 
 ### Optional bounded judgment activation
 
@@ -113,6 +150,7 @@ A helper brief contains:
 - The task, bounded role, allowed edits, and forbidden scope.
 - Absolute repository/worktree and report paths plus the readable absolute path to the applicable Sum `SKILL.md`; instruct it to read that procedure and necessary referenced resources.
 - The target repository's applicable instructions, candidate/snapshot, and required checks/evidence.
+- For a task resolved to a registered project, its name, checkout path, and resolution source, as private operator data the helper never writes into a repository, a commit, a branch name, a PR, an issue, or a public report; the helper keeps its report outside every target repository and never reads the registry.
 - For a reviewer, include the exact merge-base SHA and specify which review helpers [Review](../sum-review/SKILL.md) may use within the assignment's concurrency limits.
 - The resolved absolute path to the PR template when the helper prepares delivery artifacts in another repository.
 - For a builder of approved change work, its delivery: by default, the task-owned branch and the PR's repository and base branch, named explicitly, and, for a later candidate, the recorded PR URL, for a draft PR under [Finish's default delivery flow](../sum-finish/SKILL.md#default-delivery-flow) with all of its pre-push confirmations, never marking the PR ready; or the narrower delivery that a current user instruction or the target repository's own rules require.

@@ -2,6 +2,7 @@
 
 Sum owns working instructions; HC owns live terminals and native communication, Git owns source isolation, and the target project owns verification.
 There is no required Sum executable, registry, task database, receipt protocol, lifecycle engine, release staging, collector, or background service.
+The optional private registry of [registered projects](../skills/sum-projects/SKILL.md) is an ordinary file outside every repository that the user may never create; only the lead reads it, and no procedure requires it.
 The `sum-verify` binary under `tools/verify/` is a separate, optional developer tool for the [verification contract](../VERIFY.md); ordinary instruction use never builds, installs, or runs it.
 The `sum-judge` helper under `tools/judge/` is likewise an optional bounded-judgment tool documented in [Bounded judgments](judgments.md); ordinary instruction use never builds, installs, or runs it.
 The optional `sum-route` helper under `tools/route/` is a short-lived command that can select an approved HC template before a native launch; see [template routing](routing.md).

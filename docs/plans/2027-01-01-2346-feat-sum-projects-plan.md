@@ -107,15 +107,18 @@ The registry is `~/.config/sum/projects.md`:
 ```text
 # Sum projects (private; do not commit)
 
-- billing [max=2 +merge=github.com/acme/billing] - invoicing service and its admin UI (added 2027-01-01)
-- notes - personal scripts with no remote (added 2027-01-01) ~/src/notes
+- billing [max=2 +merge=github.com/acme/billing] - invoicing service and its admin UI (added 2027-01-01) github.com/acme/billing
+- notes - personal scripts with no remote (added 2027-01-01) root:dff69ae73ffc194e38d90e4a489c34c98e5f6fbb ~/src/notes
 ```
 
-Each line carries the name, optional bracket tokens, a description, the date added, and, for a checkout registered in place, its absolute or `~/` path.
+Each line carries the name, optional bracket tokens, a description, the date added, the repository identity, and, for a checkout registered in place, its absolute or `~/` path.
+The identity is the `<host>/<owner>/<repo>` read from the checkout's `origin` at add, without credentials, query, or fragment; for a checkout with no `origin`, `root:` and its root commit; or `no-remote` when it has neither an `origin` nor a commit.
+As built in L3, the lead compares it with the live checkout before dispatch and asks on a mismatch or when it cannot verify it, offering to record the live identity on the user's word.
 A line without a path names a clone Sum made at `projects/<name>` inside the Sum checkout, as firstmate derives the path from the name (D2).
 A line with a path names an existing checkout registered where it is (KD4).
 So the registry keeps a path column, but only for in-place registrations; recording an absolute path for a `projects/` clone would go stale whenever the Sum checkout moves.
-Neither the name nor the path identifies the repository for authority: a `projects/<name>` path resolves against whichever Sum checkout is current, and a checkout's `origin` can change.
+Neither the name nor the path identifies the repository: a `projects/<name>` path resolves against whichever Sum checkout is current, a checkout's `origin` can change, and another repository can replace a checkout at the same path.
+The recorded identity only identifies the repository for resolution and grants nothing.
 So a merge grant names the forge repository the user confirmed, and Finish checks that identity against the live PR (see the Fields table).
 The registry is not documentation: the description only helps intake matching, and project knowledge stays in the repository.
 
@@ -135,6 +138,7 @@ The removal preflight and capacity count are a handful of read-only `git` and `h
 | Name | First text on the line; unique; equals the directory name under `projects/` for clones Sum makes | None; required | The user, at add | Intake matching (R3); task note `Project` row; never used as routing identity | Work "Read the approved goal ... and target repository instructions" |
 | Description | Text after ` - ` | None; the lead proposes one at add, the user confirms | The user | Intake matching only | None |
 | Added | `(added YYYY-MM-DD)` | The add date | Set once at add | None | None |
+| Identity | `<host>/<owner>/<repo>` after the date, read from `origin` without credentials, query, or fragment; `root:<commit>` without `origin`; or `no-remote` without `origin` or commit | None; required | Set at add from the checkout; rewritten only on the user's explicit word in answer to the identity question | Before dispatch, compared with the live checkout's identity; a mismatch, or an identity that cannot be verified (including `no-remote` and a `root:` identity that more than one line records), produces one question that offers to record the live identity, asked at most once per task for the same live identity unless that identity cannot tell a replaced checkout apart; identification only, never authority | Work's intake resolution |
 | Path | Absolute or `~/` path at line end, only for a checkout registered in place | Omitted: `projects/<name>` inside the Sum checkout, for a clone Sum made | The user, at add; never rewritten to move a checkout | Source checkout for helper worktrees; removal target; `--project owner/repo` for routing is read from this checkout's `origin`, as today | Work's worktree rule; routing's `--project` |
 | Merge authority | `+merge=<host>/<owner>/<repo>`, the forge repository identity the user confirmed when granting it | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; before merging it re-reads the live PR and proceeds only when the PR's base repository equals the granted identity and its target branch and head equal the reviewed ones, otherwise it withholds the merge and reports the mismatch; the merge itself is conditional on the reviewed head SHA and enforced by the forge (on GitHub, `gh pr merge --match-head-commit <sha>`), and is withheld when the forge cannot enforce that condition; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
 | Capacity | `max=N`, a positive integer | None: uncapped | The user | Before launching a builder for the project, count that project's live builders from task notes and `hc ls` working directories; at the cap, record the work as queued and launch nothing; when routing reservations are in use, pass `--repository owner/repo --repository-limit N` | Routing's per-repository reservation limit; factory lane limits are unaffected |
@@ -232,12 +236,66 @@ Settled in L2 (these were open in the plan; each choice is the more conservative
   - The push clears configured push options with `-c push.pushOption=`, because `--no-push-option` does not, and `gh` is given the push URL's host in `--repo`, because `GH_HOST` otherwise chooses the host.
   - A later candidate's readback expects a draft unless the factory upkeep rule left the PR ready, and Work's builder brief carries the recorded PR URL for a later candidate.
 
+### Settled in L3
+
+L3 built the registry format and add in `skills/sum-projects/SKILL.md`, intake resolution in Work's "Resolve the registered project", the registry template, and the task note's `Project` row.
+These choices were open or unstated in the plan; each is the more conservative one, except the root-commit identity, whose trade-off is stated where it is settled.
+
+- With no registry file, Work skips resolution and never mentions registration, so R1 holds exactly; with a registry, an unregistered repository still works without registration, its checkout is named for each task, and it is mentioned at most once (KD2).
+- Bracket tokens are reserved, and L3 defines and applies none; the lead tells the user once that a token has no effect, so no line carries authority before L5 and L6 define their fields.
+- Add also refuses a checkout already registered under another name, because two lines for one checkout would make resolution ambiguous; names are compared ignoring case.
+- A name is one word of letters, digits, `.`, `-`, or `_` that starts with a letter or digit, so `.` and `..` are never names and the name can later be a directory under `projects/`; a directory name that breaks the rule is not used as the default, and the lead asks for a valid name.
+- Every field is one line without control characters or leading or trailing space, the name and identity contain no space, and no field contains `(added`, so a line has exactly one parse even when the description or path contains spaces; add parses the new line back before writing it.
+- An unreadable registry stops resolution with a private report and one question instead of falling back to the working directory.
+- Review 1 found that a name and the structural check do not identify the repository: an unrelated clone at the same path passed.
+  So each line records the repository identity after the date, as sanitized `<host>/<owner>/<repo>` coordinates from `origin` or `no-remote`, and Work checks it against the live checkout, beside the structural check, before every dispatch; a mismatch or an identity that cannot be verified asks the user.
+  The identity identifies the repository only; binding merge authority to a forge repository stays with L5's separate grant.
+  Clone lines that L4 writes carry the identity too.
+- An explicit URL or forge coordinates in a request is an explicit target: it resolves to the one registered project with that identity; a name and a path or URL that disagree stop with a question.
+- Review 2 found that ordinary cases asked on every task and that the identity command accepted relative paths.
+  Repair 2 settled these:
+  - Local-only projects are identified by their root commit (`root:<commit>`, since repair 4 the first commit of the checked-out branch's first-parent history), so they verify instead of asking.
+    A checkout with no commit yet records `no-remote`, and lines already written with `no-remote` stay readable and ask until the user records the live identity.
+    For the user to confirm: the lead chose the root-commit identity to keep ordinary local-only registrations quiet.
+    The trade-off is one question on every task for local-only projects, or none with this gap: a `root:` identity identifies where a history starts, not a project, so a local-only checkout replaced by another checkout whose history starts at the same commit, such as a copy, a second project started from the same template, or a project built on the registered one's history, passes silently.
+    Lines that record the same `root:` identity ask at every dispatch (repair 3), which closes the gap only among registered lines; whether local-only projects should ask at all is the user's call.
+  - The identity question offers to record the live identity in that line, on the user's explicit word only, through add's validated atomic replacement; nothing else in the line changes, and the lead never rewrites it unasked.
+  - An identity the user accepts for a task is recorded in the `Project` row with the recorded and live identities and the answer, so one task asks at most once for the same live identity, including after Resume, unless that identity cannot tell a replaced checkout apart (repair 3).
+  - A name, URL, or coordinates that match no registered project resolve to a repository only when a path in the same request or the current checkout identifies that repository on its own, then resolve as that path does; otherwise the lead asks, and nothing falls back to matching or to an unrelated registered project.
+  - The identity command accepts only a `scheme://host/` URL or a `host:path` scp-style address from `origin`; a local or relative path prints `unverifiable`.
+    The host is compared ignoring case, and owner and repository exactly.
+- Review 3 found that a `file:` URL with a host and a multi-line value still printed coordinates, that a `root:` identity cannot tell apart projects that share a first commit, and that an accepted `unverifiable` or `no-remote` identity carried across dispatches.
+  Repair 3 settled these:
+  - The identity command also rejects a `file:` URL with any host, a value of more than one line, and `.` or `..` segments, and the checkout check and the identity command run after `unset $(git rev-parse --local-env-vars)`, so `GIT_DIR` and similar variables cannot point them at another repository.
+  - A `root:` identity is defined as identifying a history, not a project, and a shallow history's root as its shallow boundary.
+    Add and the identity update warn when another line records the same identity, and a live `root:` identity that more than one line records cannot be verified, so it asks.
+  - An accepted identity carries to later dispatches in the task only when it tells a replaced checkout apart: while the live identity is `unverifiable`, `no-remote`, or a `root:` identity that more than one line records, every dispatch asks.
+    This is narrower than falling back to the root commit when `origin` is unverifiable, which would change what add records and refuses.
+  - An explicit target includes any project name, registered or not, so an unregistered name always takes the unregistered-target rule instead of matching.
+  - The Added field is the date the line was added; the identity update keeps it.
+- Review 4 found that the `root:` limit was narrower than stated: the lowest of several root commits is a merged-in history's root whenever that sorts lower, so unrelated local-only projects that merged the same library printed the same identity.
+  Repair 4 settled these:
+  - A `root:` identity is the first commit of the checked-out branch's first-parent history, which is exactly one commit, so merging in another history never changes it and unrelated projects that merged one library keep their own identities.
+    Projects whose histories start at one commit still share it: copies, projects started from one template, and a project built on another repository's history by merging into a copy of it or rebasing onto it.
+  - The identity follows the checked-out branch, as every definition read from the checkout does: a branch cut from the project's history prints the same identity, and a branch whose history starts elsewhere, such as an orphan branch or a library's own branch, prints another one, which is a mismatch and asks.
+    The lowest-root definition changed more often: on a branch cut before a library merge, and after any merge of a history whose root sorts lower.
+  - A line recorded with the lowest of several roots may hold a root the command no longer prints; that is a mismatch, which asks and offers to record the live identity, and nothing rewrites the line unasked.
+  - The environment reset is a prefix in the same shell invocation as each command, because a harness that runs each command in a fresh shell would lose an earlier `unset`.
+- The lead's task note and every brief that carries registry data live outside every target repository, and no one writes registry data into a repository, commit, branch name, PR, issue, or public report.
+- The lead shows only the sanitized identity, never the `origin` URL, which can carry credentials.
+- The task's resolved project holds for the rest of the task, including after Resume; only a new explicit user instruction changes it.
+- The `Project` row records the registered name or that the repository is not registered, with the checkout path and resolution source in either case, and the lead names the checkout for every task; L5 and L6 add the merge grant and capacity.
+- Adding to a registry whose mode is more permissive than `0600` states the mode correction in the confirmation, so the user's confirmation covers it.
+- Add's warning and never-move rule say that moving a main checkout *can* break its linked worktrees, following L1's review 3 on KD4, whose correction belongs to L1's branch.
+- The website skills page names `sum-projects` in a paragraph, as it does the factory, because its browser test fixes the four-procedure row list; `templates/README.md` gained one index line.
+
 ### Lifecycle
 
 `skills/sum-projects/SKILL.md` owns every step; the lead performs them itself, because each is a short, consent-bound project operation, the way firstmate's hard rule 1 carves them out.
 
 - **Add (register an existing checkout).**
   Confirm the name, path, description, merge authority, and capacity, stating each resolved default rather than asking from scratch.
+  As built in L3, add confirms the name, path, description, and the sanitized identity from `origin`; merge authority and capacity join this step in L5 and L6.
   A merge grant names the forge repository identity read from the checkout's `origin`, and the user confirms that exact identity, not the name or path.
   Refuse a name already registered, a path that is not a Git checkout's top level, or a linked worktree as the path.
   Warn when another registered checkout has the same directory name, because for an ordinary checkout the Herdr app names the repository after that directory (see "Worktrees, clones, and the Herdr app") and would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
@@ -358,7 +416,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 | `skills/sum-finish/SKILL.md` | Default delivery flow; standing merge grant; Sum-made worktree cleanup only | L2, L5, L6 |
 | `skills/sum-projects/SKILL.md` (new), `.agents/skills/sum-projects`, `.claude/skills/sum-projects` (symlinks) | Registry format, fields, add, clone, create, remove, preflight | L3, L4 |
 | `templates/projects.md` (new) | Registry template with the format and the private-file rule | L3 |
-| `templates/task.md` | `Project` row: name, resolution source, merge grant, capacity | L3 |
+| `templates/task.md` | `Project` row: name, checkout path, and resolution source (L3); merge grant (L5) and capacity (L6) | L3, L5, L6 |
 | `skills/sum-review/SKILL.md` | None expected: reviewer briefs take the include through Work | - |
 | `AGENTS.md` (and its `CLAUDE.md` pointer) | List `sum-projects`; merge sentence already allows explicit delegation | L3 |
 | `skills/README.md`, `docs/architecture.md`, `docs/terminology.md`, `docs/routing.md` | Procedure list; optional-registry sentence; "Registered project" term; where `--project` and `--repository-limit` come from | L3, L6 |

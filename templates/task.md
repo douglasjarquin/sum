@@ -26,6 +26,7 @@ Optional reviewer/computer preference evidence, when used: <eligible option pref
 
 ## Source and candidate
 
+Project, when the private registry of registered projects exists (registered name or not registered, with checkout path and resolution source in either case; an identity the user accepted for this task, with the recorded and live identities and the answer):
 Repository, worktree, branch, and candidate/snapshot identity:
 Candidate state:
 Relevant dirty/untracked inputs and how they remain frozen for review/checks:

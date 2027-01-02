@@ -469,6 +469,7 @@ Regular-file and standard-input records are limited to 1 MiB.
 
 Replacement selection uses the same inspected selector pipeline as `select`.
 Pass the ordinary selection inputs with `--role`, `--policy`, `--helpers`, `--facts`, `--remainder-file`, `--remainder-live`, `--remainder-bin`, `--pin`, `--prefer-template`, `--prefer-machine`, `--machine`, `--project`, `--context`, `--task-id`, `--operation`, `--launch-cwd`, repeatable `--account-evidence`, repeatable `--require-technical-boundary`, `--require`, `--min-quality`, and `--templates-dir`.
+For a [registered project](../skills/sum-projects/SKILL.md), `--project` is still the `owner/repo` of the resolved checkout's `origin`, never the registered name.
 When the recovery input names a `task_id` and the flag is omitted, recovery uses that identity for exact grant matching rather than widening the replacement to an unscoped launch.
 A caller-supplied `--task-id` that differs from a non-empty frozen input `task_id` is invalid input rather than a split between grant identity and reservation identity.
 Recovery adds rejected-route and demonstrated shared-pool cooldown exclusions before ranking inside that selector.
