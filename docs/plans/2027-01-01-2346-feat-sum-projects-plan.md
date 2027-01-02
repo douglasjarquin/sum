@@ -276,6 +276,35 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
   Those lines conflict with L3's repair when the branches are joined; the task note's new grant line sits in "Goal and authority" so that it does not.
 - Projects' description and the skills index line are unchanged.
 
+### Settled in L6
+
+L6 built capacity and worktree placement: the `max=N` token in `skills/sum-projects/SKILL.md`'s "Capacity", Work's "Capacity of a registered project" and "Task worktree for a registered project", and Finish's "Sum-made worktrees".
+It follows the L6 unit, the Fields table's capacity row, D5, and "Worktrees, clones, and the Herdr app" of the newest plan on L1's branch, which this copy predates.
+As that section requires, the app's rule was read again from the installed source: Herdr.app 0.1.21, its `AGENTS.md`, and the shipped `mods/worktree/main.js` (functions `root`, `repoOf`, `slug`, and `create`); HC 0.1.23's `hc --help` and `hc schema` and the app's `herdr-app commands` list no worktree operation.
+The stated rule was compared with the mod's own functions, loaded read-only with stubbed app imports and run against disposable repositories and scratch settings, never the app's settings or its worktree directory: every accepted case gave the same path, and every other case stops or refuses in Sum.
+Nothing was exercised in the Herdr app.
+These choices were open, differed from the plan, or were narrowed by the lead's brief; each is the more conservative one.
+
+- Chosen conservatively, for the user to confirm: Work pins the SHA-256 of the installed worktree mod, and any other digest stops Sum from creating worktrees until the rule is read again in Sum's own maintenance, so a Herdr update that touches that file pauses Sum-made worktrees even when the path rule did not change.
+  The wider alternative is to compare only the lines that build the path, or to let the lead read the functions and apply them at run time, which the plan's reviews showed is easy to get wrong.
+- Chosen conservatively, for the user to confirm: Sum creates a worktree only for a task branch whose name uses ASCII letters, digits, `.`, `_`, `-`, and `/` and starts and ends with a letter or digit, where the app's folder is the name with each `/` replaced by `-`; for any other name the lead chooses one in that form or asks the user.
+  The wider alternative is to state the app's whole folder rule, with Unicode normalization, Unicode letter, mark, and number classes, trimming, and a hash for names that leave nothing, which depends on the Unicode version of the app's JavaScript engine.
+- Chosen conservatively, for the user to confirm: Sum stops on settings the app would quietly accept, such as `worktrees` that is not an object, a `settings.json` whose top level is not an object, or a directory of `/`, instead of following the app there.
+- Chosen conservatively, for the user to confirm: when a Herdr worktree command appears, Sum uses it in place of plain Git, but asks the user first if it would also create, name, or close a space, because Sum otherwise creates no space.
+- Chosen conservatively, for the user to confirm: Finish removes a Sum-made worktree only after its PR is merged or closed, or on the user's word, and only when it is clean by the removal preflight's standard plus the checks the first review of L4 asked for: an ignored file, an edit hidden by `--skip-worktree` or `--assume-unchanged`, a per-worktree ref, or a commit that only the worktree's own HEAD history holds, which includes one left behind by an amend or rebase, keeps the worktree for the user.
+- Chosen conservatively, for the user to confirm: a writer for a registered project always works in a Sum-made worktree and never in the registered checkout, unless the user says so for the task.
+- Chosen conservatively, for the user to confirm: a `max` token that is not a whole number from 1 up makes the line not an entry until the user corrects it, instead of leaving the project without a ceiling, and a writer counts toward N in every state but `closed`, including `uncertain` and a `cancelled` row not yet closed.
+- The lead does not pass N to routing as `--repository-limit`, which the plan's Fields row suggested: routing persists one limit per reservation namespace and refuses an admission whose limits differ from live reservations, so a changed N or a one-task override would block unrelated launches.
+  Both gates apply independently, so the smaller ceiling wins, and `tools/route` is unchanged.
+- The count comes from the lead's task notes only, not also from `hc ls` working directories as the Fields row suggested, because `hc ls` also lists the user's own terminals in the app's spaces, and an idle shell there would hold the ceiling.
+- Positive evidence for removal is the task note's record plus a random token the lead writes to `sum-worktree` in the new worktree's own Git directory, so a worktree the app later makes at the same path after the first was removed is never taken for Sum's.
+- The branch starts from the freshly fetched base commit with `--no-track`, so the new branch has no upstream; the app's own New worktree starts a new branch from the space's `HEAD`, which does not change the path.
+- L6 covers only this computer: the registered checkout, the lead, and the Herdr app run on it; for work on another machine Sum creates no worktree.
+- A `/.bare` layout's working checkouts are linked worktrees, which L3's checkout check refuses to register in place; the rule still names a main checkout whose own directory is `.bare` after its parent, as the app does.
+- L6 adds two lines to `templates/task.md` and one to `templates/projects.md`, which the plan's file table did not list for L6, because the count and the removal evidence live in the task note and the template documents the registry's tokens.
+- L6 changes lines that lower layers own: Projects' reserved-token sentence, which L5 made name one token, now names two, with a new sentence on separating tokens; and the L3 and L5 tests that compare that sentence, the headings, the template, Work's registry mentions, and the L3 guard that forbade `max=`.
+  Those lines conflict with L3's and L5's repairs when the branches are joined.
+
 ### Lifecycle
 
 `skills/sum-projects/SKILL.md` owns every step; the lead performs them itself, because each is a short, consent-bound project operation, the way firstmate's hard rule 1 carves them out.
