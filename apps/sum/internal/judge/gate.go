@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -104,24 +105,40 @@ func (g Gate) bindArtifact() (string, func(), error) {
 	if hex.EncodeToString(sum[:]) != strings.TrimSpace(g.Pin) {
 		return "", nil, errors.New("judge pin does not match the artifact")
 	}
-	temp, err := os.CreateTemp("", "sum-judge-*")
+	name, err := writeArtifactCopy(body)
 	if err != nil {
 		return "", nil, err
+	}
+	if err = os.Chmod(name, 0o700); err != nil {
+		os.Remove(name)
+		return "", nil, err
+	}
+	return name, func() { os.Remove(name) }, nil
+}
+
+// writeArtifactCopy writes the verified artifact bytes to a new temporary
+// file that the gate then runs. It holds syscall.ForkLock for reading until
+// the file is closed: a fork by another goroutine copies every open
+// descriptor and keeps it until its own exec, and Linux refuses to exec a
+// file that any process holds open for writing ("text file busy"). Every
+// fork in syscall and os/exec holds the lock for writing across the clone.
+func writeArtifactCopy(body []byte) (string, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	temp, err := os.CreateTemp("", "sum-judge-*")
+	if err != nil {
+		return "", err
 	}
 	if _, err = temp.Write(body); err != nil {
 		temp.Close()
 		os.Remove(temp.Name())
-		return "", nil, err
+		return "", err
 	}
 	if err = temp.Close(); err != nil {
 		os.Remove(temp.Name())
-		return "", nil, err
+		return "", err
 	}
-	if err = os.Chmod(temp.Name(), 0o700); err != nil {
-		os.Remove(temp.Name())
-		return "", nil, err
-	}
-	return temp.Name(), func() { os.Remove(temp.Name()) }, nil
+	return temp.Name(), nil
 }
 
 func admitUse(contract Contract, useID string, qualified []string, key string, disabled bool) error {
