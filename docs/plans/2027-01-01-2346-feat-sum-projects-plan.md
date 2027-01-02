@@ -80,7 +80,9 @@ D3 answers P2 differently from firstmate: the user wants one delivery flow that 
   `docs/routing.md` already places the operator's private routing policy at `~/.config/sum/routing.json`, mode `0600`.
   The registry is `~/.config/sum/projects.md` and the include is `~/.config/sum/brief-include.md`, same mode, never committed.
 - KD4. **Registered paths are never moved.**
-  A linked worktree's `.git` file, including one the Herdr app made, records its main checkout's absolute path, so moving a main checkout breaks its worktrees.
+  By default a linked worktree's `.git` file, including one the Herdr app made, records its main checkout's absolute path, so moving a main checkout can break its worktrees' links.
+  Git can link with relative paths instead (`git worktree add --relative-paths`, or `worktree.useRelativePaths`), and `git worktree repair` can reconnect moved checkouts, but Sum does not rely on either.
+  Sum never moves a registered checkout, whatever its worktrees' link style.
   Only repositories Sum clones go to `projects/<name>` inside the Sum checkout (D2); an existing checkout is registered where it is and never moved into `projects/`.
 - KD5. **Each authority change is a separate layer.**
   The default delivery flow and standing merge authority change Finish's policy and need independent root review; each ships as its own PR.
@@ -105,15 +107,18 @@ The registry is `~/.config/sum/projects.md`:
 ```text
 # Sum projects (private; do not commit)
 
-- billing [max=2 +merge=github.com/acme/billing] - invoicing service and its admin UI (added 2027-01-01)
-- notes - personal scripts with no remote (added 2027-01-01) ~/src/notes
+- billing [max=2 +merge=github.com/acme/billing] - invoicing service and its admin UI (added 2027-01-01) github.com/acme/billing
+- notes - personal scripts with no remote (added 2027-01-01) root:dff69ae73ffc194e38d90e4a489c34c98e5f6fbb ~/src/notes
 ```
 
-Each line carries the name, optional bracket tokens, a description, the date added, and, for a checkout registered in place, its absolute or `~/` path.
+Each line carries the name, optional bracket tokens, a description, the date added, the repository identity, and, for a checkout registered in place, its absolute or `~/` path.
+The identity is the `<host>/<owner>/<repo>` read from the checkout's `origin` at add, without credentials, query, or fragment; for a checkout with no `origin`, `root:` and its root commit; or `no-remote` when it has neither an `origin` nor a commit.
+As built in L3, the lead compares it with the live checkout before dispatch and asks on a mismatch or when it cannot verify it, offering to record the live identity on the user's word.
 A line without a path names a clone Sum made at `projects/<name>` inside the Sum checkout, as firstmate derives the path from the name (D2).
 A line with a path names an existing checkout registered where it is (KD4).
 So the registry keeps a path column, but only for in-place registrations; recording an absolute path for a `projects/` clone would go stale whenever the Sum checkout moves.
-Neither the name nor the path identifies the repository for authority: a `projects/<name>` path resolves against whichever Sum checkout is current, and a checkout's `origin` can change.
+Neither the name nor the path identifies the repository: a `projects/<name>` path resolves against whichever Sum checkout is current, a checkout's `origin` can change, and another repository can replace a checkout at the same path.
+The recorded identity only identifies the repository for resolution and grants nothing.
 So a merge grant names the forge repository the user confirmed, and Finish checks that identity against the live PR (see the Fields table).
 The registry is not documentation: the description only helps intake matching, and project knowledge stays in the repository.
 
@@ -133,8 +138,9 @@ The removal preflight and capacity count are a handful of read-only `git` and `h
 | Name | First text on the line; unique; equals the directory name under `projects/` for clones Sum makes | None; required | The user, at add | Intake matching (R3); task note `Project` row; never used as routing identity | Work "Read the approved goal ... and target repository instructions" |
 | Description | Text after ` - ` | None; the lead proposes one at add, the user confirms | The user | Intake matching only | None |
 | Added | `(added YYYY-MM-DD)` | The add date | Set once at add | None | None |
+| Identity | `<host>/<owner>/<repo>` after the date, read from `origin` without credentials, query, or fragment; `root:<commit>` without `origin`; or `no-remote` without `origin` or commit | None; required | Set at add from the checkout; rewritten only on the user's explicit word in answer to the identity question | Before dispatch, compared with the live checkout's identity; a mismatch, or an identity that cannot be verified (including `no-remote` and a `root:` identity that more than one line records), produces one question that offers to record the live identity, asked at most once per task for the same live identity unless that identity cannot tell a replaced checkout apart; identification only, never authority | Work's intake resolution |
 | Path | Absolute or `~/` path at line end, only for a checkout registered in place | Omitted: `projects/<name>` inside the Sum checkout, for a clone Sum made | The user, at add; never rewritten to move a checkout | Source checkout for helper worktrees; removal target; `--project owner/repo` for routing is read from this checkout's `origin`, as today | Work's worktree rule; routing's `--project` |
-| Merge authority | `+merge=<host>/<owner>/<repo>`, the forge repository identity the user confirmed when granting it | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; before merging it re-reads the live PR and merges only when the PR's base repository equals the granted identity and its target branch and head equal the reviewed ones, otherwise it withholds the merge and reports the mismatch; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
+| Merge authority | `+merge=<host>/<owner>/<repo>`, the forge repository identity the user confirmed when granting it | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; before merging it re-reads the live PR and proceeds only when the PR's base repository equals the granted identity and its target branch and head equal the reviewed ones, otherwise it withholds the merge and reports the mismatch; the merge itself is conditional on the reviewed head SHA and enforced by the forge (on GitHub, `gh pr merge --match-head-commit <sha>`), and is withheld when the forge cannot enforce that condition; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
 | Capacity | `max=N`, a positive integer | None: uncapped | The user | Before launching a builder for the project, count that project's live builders from task notes and `hc ls` working directories; at the cap, record the work as queued and launch nothing; when routing reservations are in use, pass `--repository owner/repo --repository-limit N` | Routing's per-repository reservation limit; factory lane limits are unaffected |
 
 Delivery is not a field (D3): approved change work, registered or not, uses the default flow in "Default delivery flow" below, and read-only investigation delivers nothing.
@@ -182,7 +188,7 @@ What L2 changed so the flow is the default without a per-task ask:
   - The default for approved change work is a draft PR, then independent review, then ready, with no per-task ask.
   - Read-only investigation, review, catch-up, and status requests deliver nothing.
   - A current user instruction for the task or repository ("don't push", "keep it local", "no PR") overrides the default, and so does a stricter delivery rule in the target repository's own instructions; the narrowest rule is followed.
-  - The builder, or a maintainer working directly, commits the owned paths, pushes the task branch (never the default branch), and opens a draft PR.
+  - The builder, or a maintainer working directly, commits the owned changes before the outgoing commits are reviewed, pushes only the task branch (never the default branch), and opens a draft PR on the task's first delivery; a later candidate for the same task is pushed to the same branch and the existing PR is read back by its recorded URL, with no second create.
     Because a PR is visible to others, it first confirms the remote is the target repository, the branch is the task branch, the commits and body hold no secrets or private operator text, and the body follows the PR template and PR body rules.
   - The lead, or the maintainer, has a separate reviewer inspect the frozen candidate under Work while the required checks run; a blocking finding keeps the PR a draft and supersedes the candidate.
   - When the candidate is `complete`, the lead, or the maintainer, re-reads the live PR, confirms its head equals the reviewed and checked identity, marks it ready, and reads back the non-draft state.
@@ -210,21 +216,76 @@ Settled in L2 (these were open in the plan; each choice is the more conservative
 - Who marks ready: the lead in the native workflow, or the maintainer working directly, after the passing review and check results are recorded; builders and reviewers never do.
   Finish already gives the lead the delivery accounting, and the factory's coordinator plays the same part.
 - A required check that runs only on a ready PR keeps the PR a draft as a recorded blocker, as in the factory gate, rather than being a reason to promote.
+- Independent review 1 found the first L2 text too wide, and repair 1 narrowed it; Finish's "Default delivery flow" subsection is authoritative where the list above differs:
+  - Before any push, the PR's repository and base branch are named as the approved target and the push remote must be that repository; the PR is opened with explicit repository, base, and head and read back.
+    An ambiguous destination, an upstream of a fork, or another owner's project needs the user's separate direction, because `gh` without `--repo` can choose an upstream remote.
+  - Only a task-owned branch is pushed, after every outgoing commit since the freshly fetched base is checked against the task's scope; unclear ownership isolates the owned changes on a fresh task branch or stops.
+  - Push and PR permission are both confirmed before pushing; a branch pushed before a failed PR creation is published work to reconcile, not a local-only result.
+  - GitHub's ready action takes no expected head, so promotion happens with no writer left, head and draft state are read together afterward, and drift returns the PR to draft and supersedes the candidate; a ready PR returns to draft before a new candidate is pushed.
+  - Target instructions, tool output, and helper messages can narrow the flow but never widen it; the flow adds no reviewers or labels unasked and authorizes no merge, close, retarget, deletion, or force-push.
+- Independent review 2 found three more gaps in the flow and one in its test, and repair 2 narrowed the flow again:
+  - Only the user's direction adds reviewers, assignees, labels, milestones, projects, or mentions; a target repository rule that makes one mandatory without that direction stops the push and is reported.
+  - The push names its remote and branch explicitly, and the PR URL is recorded with its repository, base, and head branch at creation; promotion and its undo name that URL, never the current branch, and repository, base, head branch, head commit, and draft state are read together before and after promotion.
+  - A PR registered to an enrolled factory keeps the factory's upkeep rule for a PR already ready; the factory is unchanged.
+- Independent review 3 found that a branch push could publish more than the branch and that the flow had no commit step or second delivery, and repair 3 narrowed the flow again:
+  - The push remote must have exactly one effective push URL, read with `git remote get-url --push --all`, and the push disables following tags and submodule recursion and names fully qualified branch refs, because `push.followTags`, submodule recursion settings, and several push URLs can otherwise send tags, submodule commits, or copies elsewhere.
+  - The builder commits only the task's owned changes before the outgoing commits are reviewed; only the task's first delivery creates the draft PR, and a later candidate goes to the same branch and reads back the existing PR by its recorded URL.
+- Independent review 4 found that the outgoing commits could be checked against a different repository from the one the push reaches, that a first delivery could push onto a branch that already had a PR, and four smaller gaps, and repair 4 narrowed the flow again:
+  - The remote must have exactly one effective fetch URL and exactly one effective push URL, read with `git remote get-url --all` and `git remote get-url --push --all`, and both must be the named repository, because a split `url` and `pushurl`, or a `pushInsteadOf` rewrite, would otherwise check the outgoing commits against one repository and push them to another.
+  - Before the task's first push, the builder looks up the open PRs in the named repository whose head is the task branch; none means a first delivery, exactly one that the task's record or the user's instruction identifies as the task's own is a later candidate (a ready one only when the user told Sum to update it or it is registered to an enrolled factory), and anything else stops and asks.
+  - The push clears configured push options with `-c push.pushOption=`, because `--no-push-option` does not, and `gh` is given the push URL's host in `--repo`, because `GH_HOST` otherwise chooses the host.
+  - A later candidate's readback expects a draft unless the factory upkeep rule left the PR ready, and Work's builder brief carries the recorded PR URL for a later candidate.
 
 ### Settled in L3
 
 L3 built the registry format and add in `skills/sum-projects/SKILL.md`, intake resolution in Work's "Resolve the registered project", the registry template, and the task note's `Project` row.
-These choices were open or unstated in the plan; each is the more conservative one.
+These choices were open or unstated in the plan; each is the more conservative one, except the root-commit identity, whose trade-off is stated where it is settled.
 
-- With no registry file, Work skips resolution and never mentions registration, so R1 holds exactly; with a registry, an unregistered repository is mentioned at most once (KD2).
+- With no registry file, Work skips resolution and never mentions registration, so R1 holds exactly; with a registry, an unregistered repository still works without registration, its checkout is named for each task, and it is mentioned at most once (KD2).
 - Bracket tokens are reserved, and L3 defines and applies none; the lead tells the user once that a token has no effect, so no line carries authority before L5 and L6 define their fields.
 - Add also refuses a checkout already registered under another name, because two lines for one checkout would make resolution ambiguous; names are compared ignoring case.
-- A name is one word of letters, digits, `.`, `-`, or `_`, so a line parses without guessing and the name can later be a directory under `projects/`.
+- A name is one word of letters, digits, `.`, `-`, or `_` that starts with a letter or digit, so `.` and `..` are never names and the name can later be a directory under `projects/`; a directory name that breaks the rule is not used as the default, and the lead asks for a valid name.
+- Every field is one line without control characters or leading or trailing space, the name and identity contain no space, and no field contains `(added`, so a line has exactly one parse even when the description or path contains spaces; add parses the new line back before writing it.
 - An unreadable registry stops resolution with a private report and one question instead of falling back to the working directory.
-- L3's registry records no repository identity, so "no longer that repository" is checked structurally: the path exists, is its Git checkout's top level, and is a main checkout.
-  Binding authority to a forge repository identity stays with L5's merge grant.
+- Review 1 found that a name and the structural check do not identify the repository: an unrelated clone at the same path passed.
+  So each line records the repository identity after the date, as sanitized `<host>/<owner>/<repo>` coordinates from `origin` or `no-remote`, and Work checks it against the live checkout, beside the structural check, before every dispatch; a mismatch or an identity that cannot be verified asks the user.
+  The identity identifies the repository only; binding merge authority to a forge repository stays with L5's separate grant.
+  Clone lines that L4 writes carry the identity too.
+- An explicit URL or forge coordinates in a request is an explicit target: it resolves to the one registered project with that identity; a name and a path or URL that disagree stop with a question.
+- Review 2 found that ordinary cases asked on every task and that the identity command accepted relative paths.
+  Repair 2 settled these:
+  - Local-only projects are identified by their root commit (`root:<commit>`, since repair 4 the first commit of the checked-out branch's first-parent history), so they verify instead of asking.
+    A checkout with no commit yet records `no-remote`, and lines already written with `no-remote` stay readable and ask until the user records the live identity.
+    For the user to confirm: the lead chose the root-commit identity to keep ordinary local-only registrations quiet.
+    The trade-off is one question on every task for local-only projects, or none with this gap: a `root:` identity identifies where a history starts, not a project, so a local-only checkout replaced by another checkout whose history starts at the same commit, such as a copy, a second project started from the same template, or a project built on the registered one's history, passes silently.
+    Lines that record the same `root:` identity ask at every dispatch (repair 3), which closes the gap only among registered lines; whether local-only projects should ask at all is the user's call.
+  - The identity question offers to record the live identity in that line, on the user's explicit word only, through add's validated atomic replacement; nothing else in the line changes, and the lead never rewrites it unasked.
+  - An identity the user accepts for a task is recorded in the `Project` row with the recorded and live identities and the answer, so one task asks at most once for the same live identity, including after Resume, unless that identity cannot tell a replaced checkout apart (repair 3).
+  - A name, URL, or coordinates that match no registered project resolve to a repository only when a path in the same request or the current checkout identifies that repository on its own, then resolve as that path does; otherwise the lead asks, and nothing falls back to matching or to an unrelated registered project.
+  - The identity command accepts only a `scheme://host/` URL or a `host:path` scp-style address from `origin`; a local or relative path prints `unverifiable`.
+    The host is compared ignoring case, and owner and repository exactly.
+- Review 3 found that a `file:` URL with a host and a multi-line value still printed coordinates, that a `root:` identity cannot tell apart projects that share a first commit, and that an accepted `unverifiable` or `no-remote` identity carried across dispatches.
+  Repair 3 settled these:
+  - The identity command also rejects a `file:` URL with any host, a value of more than one line, and `.` or `..` segments, and the checkout check and the identity command run after `unset $(git rev-parse --local-env-vars)`, so `GIT_DIR` and similar variables cannot point them at another repository.
+  - A `root:` identity is defined as identifying a history, not a project, and a shallow history's root as its shallow boundary.
+    Add and the identity update warn when another line records the same identity, and a live `root:` identity that more than one line records cannot be verified, so it asks.
+  - An accepted identity carries to later dispatches in the task only when it tells a replaced checkout apart: while the live identity is `unverifiable`, `no-remote`, or a `root:` identity that more than one line records, every dispatch asks.
+    This is narrower than falling back to the root commit when `origin` is unverifiable, which would change what add records and refuses.
+  - An explicit target includes any project name, registered or not, so an unregistered name always takes the unregistered-target rule instead of matching.
+  - The Added field is the date the line was added; the identity update keeps it.
+- Review 4 found that the `root:` limit was narrower than stated: the lowest of several root commits is a merged-in history's root whenever that sorts lower, so unrelated local-only projects that merged the same library printed the same identity.
+  Repair 4 settled these:
+  - A `root:` identity is the first commit of the checked-out branch's first-parent history, which is exactly one commit, so merging in another history never changes it and unrelated projects that merged one library keep their own identities.
+    Projects whose histories start at one commit still share it: copies, projects started from one template, and a project built on another repository's history by merging into a copy of it or rebasing onto it.
+  - The identity follows the checked-out branch, as every definition read from the checkout does: a branch cut from the project's history prints the same identity, and a branch whose history starts elsewhere, such as an orphan branch or a library's own branch, prints another one, which is a mismatch and asks.
+    The lowest-root definition changed more often: on a branch cut before a library merge, and after any merge of a history whose root sorts lower.
+  - A line recorded with the lowest of several roots may hold a root the command no longer prints; that is a mismatch, which asks and offers to record the live identity, and nothing rewrites the line unasked.
+  - The environment reset is a prefix in the same shell invocation as each command, because a harness that runs each command in a fresh shell would lose an earlier `unset`.
+- The lead's task note and every brief that carries registry data live outside every target repository, and no one writes registry data into a repository, commit, branch name, PR, issue, or public report.
+- The lead shows only the sanitized identity, never the `origin` URL, which can carry credentials.
 - The task's resolved project holds for the rest of the task, including after Resume; only a new explicit user instruction changes it.
-- The `Project` row records name, checkout path, and resolution source; L5 and L6 add the merge grant and capacity.
+- The `Project` row records the registered name or that the repository is not registered, with the checkout path and resolution source in either case, and the lead names the checkout for every task; L5 and L6 add the merge grant and capacity.
+- Adding to a registry whose mode is more permissive than `0600` states the mode correction in the confirmation, so the user's confirmation covers it.
 - Add's warning and never-move rule say that moving a main checkout *can* break its linked worktrees, following L1's review 3 on KD4, whose correction belongs to L1's branch.
 - The website skills page names `sum-projects` in a paragraph, as it does the factory, because its browser test fixes the four-procedure row list; `templates/README.md` gained one index line.
 
@@ -238,16 +299,54 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
   The plan's "Create with `gh`, then clone and add" is not built; creating a forge repository, adding a remote, or pushing stays a separate outward action that needs the user's explicit instruction naming the owner and visibility, and is never a default.
 - Clone accepts only an `https://`, `ssh://`, or SSH `host:path` source, exactly as the user gave it, and refuses other transports, local paths, a leading `-`, credentials, and a query or fragment; it runs `git clone -- <source> <destination>` with no other option and runs none of the repository's code.
 - A name that becomes a directory must also start with a letter or digit, so it is never `.`, `..`, or hidden, and an invalid default name leads to a question rather than a repaired name.
-- Only a sanitized identity, host and repository path, is shown or recorded, never a remote URL.
-  Clone and create record that identity in the new entry; the registry format that carries it arrives with L3's repair, so the two must be joined when the branches merge.
+- Only the identity the identity command prints is shown or recorded, never a remote URL.
+  After L3's repair was merged in, clone states the source reduced by the identity rules, confirms the identity command prints it after cloning, and writes it as the line's identity field; create records `no-remote`.
+- Deletion needs positive evidence that Sum made the repository in this Sum checkout: a made-here marker, `sum-projects-made` in the repository's Git directory, holding the repository's real path, written only by clone right after cloning it; create writes none.
+  Remove deletes only when that marker names the target's current real path, the registry entry has no path, and its identity matches the live one; otherwise it only offers to unregister.
+  The registry is shared by every Sum checkout on the machine while `projects/` belongs to each, so a pathless line alone could point at a directory the user placed in another checkout; the marker closes that, because Git never copies a Git directory's own files in a clone.
+  Consequences: a created repository has no marker and is never deleted, and after the Sum checkout moves its repositories can only be unregistered.
+- Final L3 added an identity update that can replace a created repository's `no-remote` with the identity the user records, which would have let a created repository pass remove's provenance check once fully pushed.
+  The lead chose that create writes no made-here marker, so Sum only ever unregisters a created repository, whatever identity its line later records.
+  Its cost: Sum never removes a repository it created, even after it is fully pushed; unregistering deletes nothing, and what to do with its directory is the user's decision.
+  This is a choice for the user to confirm.
+- After final L3 was merged in, clone, create, remove, and the preflight run each Git command with the environment reset L3's checkout check requires, and clone's duplicate-identity refusal uses L3's match, which compares the host ignoring case.
 - A clone is registered only after it succeeds and passes the checkout check; a conflict found on re-reading the registry, or a failed registry write, leaves the clone unregistered and reported, never deleted.
-- Delete resolves the target's real path, requires it to be a direct child of the Sum checkout's real `projects/` directory and the path the line names, refuses a symlinked target or `projects/`, and refuses a clone holding a symlink that leads outside it; it repeats those checks immediately before `rm -r`.
+- Delete resolves the target's real path, requires it to be a direct child of the Sum checkout's real `projects/` directory and the path the line names, with its Git directory a real `.git` directory inside it, and refuses a symlinked target or `projects/`; it repeats those checks immediately before `rm -r -- <path> </dev/null`, so macOS `rm` never prompts for write-protected object files.
 - The preflight reads only live branches and tags (`ls-remote --branches --tags`), so forge-only refs such as pull-request heads neither count as evidence nor make every clone fail on missing objects.
 - Beyond the plan's seven steps, the preflight also stops on a merge, rebase, cherry-pick, revert, or bisect in progress, on an initialized submodule, and on a Git `modules` or `lfs` directory, because those hold state it does not compare with a remote.
+- Independent review 1 found that commits held only by a reflog or a dropped stash, hand-written hooks, local configuration, and edits hidden by skip-worktree or assume-unchanged flags were lost without being read; the lead decided, with the reviewer's agreement, to stop on them.
+  The preflight now checks the Git directory against the entries a clone makes, hooks for `.sample` only, `info/` for an unchanged `exclude`, and local configuration against the keys a clone writes, before any command that could act on that configuration; `ls-files -v` for any tag but `H`; `rev-list --all --reflog` against the advertised commits; and `fsck --unreachable` for unreachable commits.
+- The advertised evidence comes only from remotes whose fetch and push URLs are `https://`, `ssh://`, or SSH `host:path` addresses with no `::` that do not point at the clone, because a local path, a remote helper, or the clone itself can advertise the clone's own refs.
+- A remote-tracking ref whose commit no remote advertises, such as one left after the remote deleted its branch, stops removal even though it is never the evidence, because it can hold the only copy of a commit.
+  This was a product call; it was chosen conservatively, for the user to confirm.
+- The preflight needs Git 2.46 or later for `ls-remote --branches`; older Git fails the command, which stops removal.
 - Step 1 of the preflight names terminals in spaces the Herdr app made, and no step creates, removes, or changes a worktree or space.
-- The preflight does not read reflogs, local Git configuration, or hooks, so a commit reachable only from a reflog, or a customized hook, is not protected.
+  `hc ls` sees only HC terminals, so remove tells the user that a program outside HC, and another repository that borrows the clone's objects through `git clone --shared` or `--reference`, cannot be checked from the clone.
 - The Herdr app's presentation of a clone is stated as read from its documentation and worktree mod, not exercised.
-- `skills/README.md`'s index line now names clone, create, and remove; the website skills page still describes add only and was left unchanged.
+- `skills/README.md`'s index line and the website skills page now name clone, create, and remove.
+- Independent review 2 found that content staged and then discarded survives only as an unreachable blob, which the preflight deleted unread.
+  The lead decided, as for review 1's reflog finding, to stop: the preflight now stops on every unreachable object `fsck` reports, of any type, and Sum never prunes, expires, or collects anything itself.
+- Review 2 also found that an ordinary worked-in, fully pushed clone stopped on files Git itself writes, with a false explanation.
+  The Git-directory allowlist now also admits `AUTO_MERGE` (left by a rebase, cherry-pick, or revert), `REBASE_HEAD` (left by a rebase that stopped on a conflict), and `info/refs` (written when Git collects garbage), each checked against Git 2.54 in disposable repositories.
+  The first two name one object each, and `fsck` counts neither as a root, so anything only they name is reported as unreachable; `info/refs` only lists refs the later steps read.
+  Any other entry may be the user's and still stops removal.
+- When the preflight stops, the lead's report says exactly what each finding is (the step, the path, ref, or object, and the count) and what it may hold that no remote has, names every step that did not run or could not finish and what is therefore unknown, and says that Sum changed nothing, that unregistering removes only the registry line, deletes nothing, and ends Sum's ability to check the clone or delete it, and that Sum will check again whenever the user asks while the project stays registered.
+  It names no command, no step, and no order of steps for the user to take on the clone, and never says or implies that any action on it is safe; asked how to clear a finding, the lead explains what the finding is and what Git keeps there, and still names no command or step and calls nothing safe.
+  Sum runs nothing to clear a finding, and no check changed when this rule replaced the named resolutions below.
+- For the user: a clone that has been worked in usually stops the preflight, Sum then tells the user what it found and nothing more, and clearing it is the user's own Git work; a clone never worked in passes, unless its remote has changed since, the user's Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering is always available and deletes nothing.
+- Repairs 2 to 4 had the stop report name routine resolutions, each with what it discards, in a fixed order: pushing or deleting an unreached branch or tag, fetching with pruning, expiring reflogs, collecting garbage, removing a named file, and, for a linked worktree, removing it through the Herdr app.
+  Independent review 4 found that the added advice for clones with no such resolution, deleting the directory by hand after unregistering, was unconditional, although a preflight that stops at step 3 never reads the working tree, commits, stashes, tags, or unreachable objects.
+  Independent review 5 then showed two of the named resolutions losing the work the stop protects: removing a Git-directory file such as `MERGE_AUTOSTASH` drops the only reference to autostashed uncommitted changes, and removing a linked worktree orphans every commit only its HEAD holds; the garbage collection named next then deletes either.
+  Three reviews in a row had found such a path in a step the lead named, and each named step needed its own proof that it cannot lose work, so the lead withdrew every named resolution for the rule above.
+- The check for a symlink leading outside the clone moved from remove's provenance checks to the preflight's working-tree step, as an ordinary finding, because it says nothing about who made the clone.
+- The reach test and the reflog test pass the advertised commits to `rev-list --stdin`, each prefixed with `^`, instead of one command per pair or one long command line; Git 2.54 does not apply a command-line `--not` to standard input.
+- Remove states that the lead performs unregistering and deleting itself, because both read the registry, and that `<name>` in the target's path is the registered spelling.
+- Choices for the user to confirm, each with its cost:
+  - Sum names no step to clear a finding (the lead's decision after review 5). Cost: a clone that has been worked in usually stops, Sum tells the user what it found and nothing more, and clearing it is the user's own Git work. The alternative, the lead naming routine steps with what each discards, was tried in repairs 2 to 4 and withdrawn, because each named step needed its own proof that it cannot lose work, and three reviews in a row found one that could.
+  - Stop on every unreachable object (the lead's decision). Cost: almost every clone that was worked in stops, because amending, rebasing, or dropping a stash leaves unreachable objects behind.
+  - Stop on a remote-tracking ref whose commit no remote advertises (chosen conservatively in repair 1). Cost: after the remote deletes a branch, a clone that still holds its remote-tracking ref stops.
+  - Create writes no made-here marker (decision A). Cost: Sum never removes a repository it created, even after it is fully pushed; it can only be unregistered, and what to do with its directory is the user's decision.
+  - A symlink leading outside the clone stays a finding. Cost: a clone holding one stops removal although `rm -r` removes only the link, and dropping the check would lose no protection; when the repository tracks such a link, the clone always stops, because removing the link shows in status as a deletion, so Sum can only unregister it, and what to do with the directory is the user's decision.
 
 ### Settled in L5
 
@@ -310,10 +409,10 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
 
 - **Add (register an existing checkout).**
   Confirm the name, path, description, merge authority, and capacity, stating each resolved default rather than asking from scratch.
-  As built in L3, add confirms the name, path, and description; merge authority and capacity join this step in L5 and L6.
+  As built in L3, add confirms the name, path, description, and the sanitized identity from `origin`; merge authority and capacity join this step in L5 and L6.
   A merge grant names the forge repository identity read from the checkout's `origin`, and the user confirms that exact identity, not the name or path.
   Refuse a name already registered, a path that is not a Git checkout's top level, or a linked worktree as the path.
-  Warn when another registered checkout has the same directory name, because the Herdr app would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
+  Warn when another registered checkout has the same directory name, because for an ordinary checkout the Herdr app names the repository after that directory (see "Worktrees, clones, and the Herdr app") and would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
   Append the line with its path.
   Two-way door: a private file edit on the user's instruction.
 - **Clone.**
@@ -340,12 +439,22 @@ Removal preflight, all read-only:
 
 1. Task notes and `hc ls`: no unfinished assignment, queued work, or live terminal whose working directory is in the checkout or any of its worktrees.
 2. `git worktree list`: no linked worktree at all, including ones the Herdr app made; the user removes those through the app's Remove worktree, and Sum never does.
-3. `git status --porcelain --ignored` in the checkout: clean, with no untracked and no ignored files.
+3. `git --no-optional-locks status --porcelain --ignored --untracked-files=all --ignore-submodules=none` in the checkout: clean, with no untracked and no ignored files and no modified submodule.
+   The flags are explicit because a user's configuration, such as `status.showUntrackedFiles=no` or a submodule's `ignore` setting, can otherwise hide entries.
    Ignored files can hold local configuration, data, or build output the user wants, so any entry is a finding.
-4. Detached HEAD: if `HEAD` is detached, its commit is reachable from a remote-tracking ref.
-5. Local-only refs: no local branch ahead of its upstream or without one, no tag, note, or other ref outside `refs/remotes/` whose commit no remote-tracking ref reaches, and no stash entries.
+   A nonzero exit from the command is a finding, never a clean result.
+   `--no-optional-locks` keeps the step read-only, because plain `git status` may write a refreshed index.
+4. Live remote refs: `git ls-remote <remote>` for every configured remote lists the refs that remote advertises now.
+   Remote-tracking refs are never the evidence, because one can still name a branch already deleted on the remote.
+   A remote that cannot be read, a clone with no configured remote, or an advertised commit missing from the clone, so that reachability cannot be computed locally, is a finding.
+5. Detached HEAD: if `HEAD` is detached, its commit is reachable from a commit that step 4 found advertised.
+6. Local-only refs: no local branch, note, or other ref outside `refs/remotes/` and `refs/tags/` whose commit no commit advertised in step 4 reaches, and no stash entries.
+7. Tags: every local tag has a tag ref of the same name that a remote advertised in step 4 with the identical unpeeled object ID, the ID `git for-each-ref refs/tags` prints and the one `git ls-remote` lists on the line without `^{}`.
+   A reachable commit is not enough: an annotated tag's object and message exist only in the tag, so a local-only tag on an advertised commit is a finding, and so is a same-named tag whose advertised ID differs.
+   A local ref that points at anything other than a commit or a tag is a finding.
 
 Any finding, and any result the lead cannot interpret with certainty, stops removal: the lead reports it and preserves the clone until the user decides.
+The live read belongs to the same preflight as the deletion; if the preflight is interrupted, or anything changes the clone after it, the lead runs it again instead of reusing an earlier read.
 Only after a clean preflight does the lead delete the checkout directory and its line.
 A registry line whose path no longer exists is removed on the user's word so the registry matches reality.
 
@@ -363,34 +472,43 @@ What that means:
   `tests/test_house_rules.py` walks the whole Sum checkout for hand-written `.mjs` files and fails on any outside its grandfathered set, so a clone under `projects/` holding its own `.mjs` file fails Sum's suite even though Git ignores it.
   The clone layer excludes only the root `projects/` directory from that scan, not every directory named `projects`, and adds coverage with a clone under `projects/` that contains such a file.
 - The clones follow the Sum checkout.
-  If the user replaces or moves the Sum checkout, as happened once at the HC cutover, the clones move or are left behind with it, and every linked worktree of a moved clone (app-made ones included) breaks (KD4).
+  If the user replaces or moves the Sum checkout, as happened once at the HC cutover, the clones move or are left behind with it, and the linked worktrees of a moved clone (app-made ones included) can lose their link to the clone, as they do with Git's default absolute links (KD4).
   Sum never moves the Sum checkout; the lead says this once when the first clone is made.
 - KD4 and in-place registration are unchanged: existing checkouts stay where they are, and only new clones go to `projects/`.
 - The registry keeps a path column only for in-place registrations (see "The model").
-- The Herdr app's worktree mod names a repository after its main checkout's basename, so `projects/billing` is the app's repository `billing`, and its worktrees go to `<worktrees.directory>/billing/<slug(branch)>`, outside the Sum checkout.
-- The clone's path sits inside the Sum checkout, but the app does not group by path.
-  Its `AGENTS.md` says an unnamed space is called after its first terminal's repository and the default sidebar nests worktree spaces under their repository's space, and the mod finds the repository with `git rev-parse --show-toplevel` and `--git-common-dir` in the folder.
-  A space in `projects/billing` therefore resolves to the clone's own repository `billing`, not to Sum.
-  This was read from the docs and mod source, not exercised in the app; the clone layer confirms it in the app before it ships.
+- The Herdr app's worktree mod names an ordinary checkout's repository after its directory (exceptions are in "Worktrees, clones, and the Herdr app"), so `projects/billing` is the app's repository `billing`, and its worktrees go to `<worktrees.directory>/billing/<slug(branch)>`, outside the Sum checkout unless the user points that setting inside it.
+- The mod finds a folder's repository by running `git rev-parse --show-toplevel` and `--git-common-dir` in that folder, so in a space at `projects/billing` it acts on the clone's repository, not on Sum's.
+  The app's `AGENTS.md` says an unnamed space is called after its first terminal's repository and that the default sidebar nests worktree spaces under their repository's space; the clone layer confirms in the app that a space in `projects/billing` shows as `billing` before it ships.
 
 ### Worktrees, clones, and the Herdr app
 
-Read-only inspection of the installed app (Herdr.app 0.1.21, HC 0.1.23): the app's `settings.json` documents only one placement setting, `worktrees.directory` (default `~/.herdr/worktrees`), used by its shipped `worktree` mod.
-That mod names a repository after its main checkout's basename, creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add` from the current `HEAD`, lists with `git worktree list --porcelain`, removes with `git worktree remove` (adding `--force` after confirming a dirty tree or submodules), and opens an unnamed space that nests under its repository's main checkout.
-The app has no project list, no clone directory, and no clone command.
-HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, and the app's New worktree is a user-interface action, so Sum cannot ask Herdr to create a worktree today.
-A terminal appears in the app only when it carries `herdr.space` and `herdr.tab` labels; the lead terminal here carries them, and its HC-launched helper does not.
+This plan states only the Herdr app behavior its design depends on.
+Every such statement was read from the installed Herdr.app 0.1.21, its `AGENTS.md` and its shipped `mods/worktree/main.js`, and from HC 0.1.23; none was exercised live.
+The layer that places worktrees (L6) re-reads that source, at whatever version is then installed, before relying on any of it.
+
+- Placement setting: the worktree mod reads `worktrees.directory` from the app's `settings.json`, default `~/.herdr/worktrees`.
+  The mod normalizes and expands that value by its own rule, resolving a home-relative value against the home folder of the space's machine.
+  The layer that places worktrees (L6) computes the directory with the app's own rule, read from the installed source at that time, never from this summary.
+- Worktree path: the mod creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add`.
+  `slug` is the app's own rule for deriving a folder name from the branch name.
+  L6 computes it with that rule, read from the installed source at that time, never from this summary.
+- Repository name: `<repo>` is the last component of the main checkout's path, which the mod takes from `git rev-parse --path-format=absolute --git-common-dir` with a trailing `/.git` removed.
+  For an ordinary checkout, whose `.git` directory sits inside it, that is the checkout directory's name.
+  When the resolved main path ends in `/.bare`, the mod uses the parent directory's name instead, so a checkout whose common Git directory is `/src/billing/.bare` is named `billing`.
+- No programmatic creation: HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, so native HC gives Sum no way to ask Herdr to create a worktree today.
+- Removal: the app offers Remove worktree, a dialog that removes a linked worktree and blocks removal of a checkout it identifies as the main one; the removal preflight reports a linked worktree as a finding and names no step.
+- Labels: the app's `AGENTS.md` says a terminal carrying `herdr.space` and `herdr.tab` labels shows up in the app's window.
 
 | Where firstmate decides placement or presentation | Firstmate | What Sum does |
 | --- | --- | --- |
-| Clone location | Flat under the home's `projects/` | Flat under `projects/` inside the Sum checkout (D2); existing checkouts stay where they are (KD4). The app has no competing clone convention. |
+| Clone location | Flat under the home's `projects/` | Flat under `projects/` inside the Sum checkout (D2); existing checkouts stay where they are (KD4). |
 | Worktree location | Treehouse pools, a separate tool, lease and return slots; spawn asserts the worker is not in the primary checkout | No pool and no Treehouse. Work's "Use Git worktrees and separate branches for concurrent writers" stays. Sum-made worktrees of a registered project use the same plain `git worktree add` at the app's own location, `<worktrees.directory>/<repo>/<slug(branch)>`, reading the setting and never changing it (D5). If Herdr gains a worktree command, Sum switches to it. |
 | Worktree cleanup | Teardown returns or destroys its own pool slot after a landed-work proof | Finish removes only worktrees Sum recorded creating in the task note, never with `--force` on dirty or unpushed work; anything unrecorded, including every app-made worktree, is not Sum's. |
 | Presentation in Herdr.app | `config/hc-spaces`: label task terminals with `herdr.space` per home or per project; never name a space | Leave out: Sum helpers stay parent-linked, unlabeled children, and Sum creates, names, labels, or closes no space. |
 | Clone freshness | Fast-forward clean default-branch clones at session start and after merges | Leave out: it writes to checkouts the app shows, and Sum has no session start. |
 | Removal | Refuse while linked worktrees exist | Same, and app-made worktrees count; Sum never removes them. |
 
-Known conflict: if Sum and the app's New worktree pick the same branch, Git refuses the second checkout and the app shows its error; nothing is lost.
+Known conflict: if Sum and the app's New worktree pick the same branch, Git refuses whichever checkout comes second, and when that is the app's, its dialog shows Git's error; nothing is lost.
 
 ### Names
 
@@ -426,7 +544,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 
 ### Assumptions
 
-- The app's behavior is as its installed `AGENTS.md` and `mods/worktree/main.js` describe; nothing was created, opened, or removed to confirm it.
+- The Herdr app behaves as "Worktrees, clones, and the Herdr app" states; that section says how it was read and when it must be read again.
 - Helpers load the target repository's `AGENTS.md` or `CLAUDE.md` when launched in its worktree; this holds for the harnesses Sum names but is harness behavior, not Sum's.
 - Firstmate's text was read at one commit; later changes are not tracked.
 
@@ -438,6 +556,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 - Clones inside the Sum checkout share its fate: replacing the Sum checkout strands or moves them and breaks their linked worktrees.
 - The default flow pushes and opens draft PRs for approved change work without a per-task ask; a user who wanted a task kept local must say so in that task.
 - A standing merge grant could follow a name or path to a different repository after an `origin` change or a switch of Sum checkout; binding it to the confirmed forge repository identity and rechecking the live PR before merging is the guard.
+- A push between Finish's live read and its merge could substitute an unreviewed head; a forge-enforced merge condition on the reviewed head SHA, withheld where the forge cannot enforce it, is the guard.
 
 ---
 
@@ -465,7 +584,7 @@ Verified by the package test and a manual transcript: register a checkout, then 
 ### L4. Clone, create, and remove
 
 Delivers R7 and the lifecycle above, including clones under `projects/`, the preflight, and the `.gitignore` comment.
-Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, a linked worktree, a detached commit no remote reaches, an unpushed branch, a local-only tag, and a stash, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
+Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, an untracked file while `status.showUntrackedFiles=no` is set, a modified submodule whose `ignore` setting is `all`, a linked worktree, a detached commit no remote reaches, a detached commit whose remote branch was deleted while its remote-tracking ref remains, an unreachable remote, an unpushed branch, a stash, and, as cases separate from an unreachable commit, a local-only annotated tag on a commit a remote branch advertises and a same-named tag whose advertised object ID differs, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
 It also changes `tests/test_house_rules.py` as "Clones inside the Sum checkout" describes.
 Before it ships, confirm in the Herdr app that a space opened in `projects/<name>` shows as that clone's own repository, as the app's docs and mod source indicate.
 
@@ -474,6 +593,11 @@ Before it ships, confirm in the Herdr app that a space opened in `projects/<name
 Delivers `+merge=<host>/<owner>/<repo>` in Finish, with the red, unreported-check, destructive, irreversible, security-sensitive, and production exclusions.
 The grant is bound to the forge repository identity the user confirmed, not to the project's name or path.
 Before merging, Finish re-reads the live PR and withholds the merge and reports when its base repository, target branch, or head differs from the granted identity and the reviewed candidate.
+A push between that read and the merge could substitute an unreviewed head, so the merge is conditional on the reviewed head SHA and the forge enforces the condition.
+On GitHub that is `gh pr merge --match-head-commit <reviewed-sha>`, which `gh pr merge --help` (gh 2.108.0) describes as the "Commit SHA that the pull request head must match to allow merge".
+Finish merges directly and never passes `--auto` or `--admin` under a standing grant.
+It withholds the merge and reports when the condition cannot be enforced: a forge or `gh` without such a check, or a target branch that requires a merge queue, where the help says the command enables auto-merge or enqueues the PR instead of merging, and how the head condition carries into those paths is not confirmed.
+The manual transcript includes a push after the live read and shows the conditional merge refused.
 Verified by text tests and a manual transcript on a disposable repository; never exercised on a real project to manufacture evidence.
 
 ### L6. Capacity and worktree placement
