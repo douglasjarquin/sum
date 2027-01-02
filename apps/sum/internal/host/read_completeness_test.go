@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
 
@@ -25,7 +26,7 @@ func TestRealLauncherReadRejectsIncompleteTerminalText(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bin := filepath.Join(t.TempDir(), "hc")
 			script := "#!/usr/bin/env python3\nimport sys\nsys.stdout.write(" + strconv.Quote(tc.body) + " + \"\\n\")\n"
-			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			if err := exectest.WriteFile(bin, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			text, err := realLauncher{bin: bin}.Read(context.Background(), "t3")

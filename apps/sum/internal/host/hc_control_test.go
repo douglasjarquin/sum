@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -341,7 +342,7 @@ func installHCListOutput(t *testing.T, body string) {
 		"echo unexpected hc invocation >&2\n" +
 		"exit 1\n"
 	path := filepath.Join(dir, "hc")
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+	if err := exectest.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

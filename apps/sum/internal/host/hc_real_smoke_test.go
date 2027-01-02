@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/hcclient"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -141,7 +142,7 @@ func TestRealHCProductionLaunchReadbackAndObservationSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := filepath.Join(fixture.root, "grok")
-	if err = os.WriteFile(worker, []byte("#!/bin/sh\nprintf '\\033]7501;state=idle\\007'\nprintf 'sum-smoke-ready\\n'\ntrap 'exit 0' INT\nwhile IFS= read -r line; do\n\tprintf 'sum-smoke-input:%s\\n' \"$line\"\ndone\n"), 0700); err != nil {
+	if err = exectest.WriteFile(worker, []byte("#!/bin/sh\nprintf '\\033]7501;state=idle\\007'\nprintf 'sum-smoke-ready\\n'\ntrap 'exit 0' INT\nwhile IFS= read -r line; do\n\tprintf 'sum-smoke-input:%s\\n' \"$line\"\ndone\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	argv := []string{worker}
@@ -263,7 +264,7 @@ func TestRealHCRejectedStartedLaunchIsContained(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := filepath.Join(fixture.root, "grok")
-	if err = os.WriteFile(worker, []byte("#!/bin/sh\nprintf 'sum-containment-marker\n'\nwhile :; do sleep 1; done\n"), 0700); err != nil {
+	if err = exectest.WriteFile(worker, []byte("#!/bin/sh\nprintf 'sum-containment-marker\n'\nwhile :; do sleep 1; done\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	_, err = h.launchWorker(ctx, protocol.Request{Space: "work", TaskID: task.ID, Profile: "manual", Harness: "grok", Argv: []string{worker}, Parentage: "no_parent", Cwd: checkout}, now, "")
@@ -322,7 +323,7 @@ func TestRealHCCoreRestartContinuityProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := filepath.Join(fixture.root, "grok")
-	if err = os.WriteFile(worker, []byte("#!/bin/sh\nprintf 'sum-restart-read-marker\\n'\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
+	if err = exectest.WriteFile(worker, []byte("#!/bin/sh\nprintf 'sum-restart-read-marker\\n'\ntrap 'exit 0' INT\nwhile :; do sleep 1; done\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	argv := []string{worker}

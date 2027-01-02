@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/connections/auth"
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -37,7 +38,7 @@ func writeExecutable(t *testing.T, path, body string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+	if err := exectest.WriteFile(path, []byte(body), 0700); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -634,7 +635,7 @@ func TestApprovedDoctorRedactsBearerAndCredentialPatternsDeterministically(t *te
 func fakePython(t *testing.T, executable, version string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "python3")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\necho "+executable+"\necho "+version+"\n"), 0o700); err != nil {
+	if err := exectest.WriteFile(path, []byte("#!/bin/sh\necho "+executable+"\necho "+version+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return path

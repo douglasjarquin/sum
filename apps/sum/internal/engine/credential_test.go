@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 )
 
 // The expected digests were produced by the TypeScript sidecar implementation
@@ -231,7 +233,7 @@ func TestPiRefusesReplacedCredentialBeforeInference(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "spawned")
 	node := filepath.Join(t.TempDir(), "fake-node")
 	// A script that records any execution; the digest check must fire first.
-	if err := os.WriteFile(node, []byte("#!/bin/sh\ntouch \""+marker+"\"\nexit 0\n"), 0700); err != nil {
+	if err := exectest.WriteFile(node, []byte("#!/bin/sh\ntouch \""+marker+"\"\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	backend := synthesisPiTestBackend(profile, node, filepath.Join(profile, "sidecar.ts"))
@@ -338,7 +340,7 @@ func TestPiThreadTurnsDoNotRequireBinding(t *testing.T) {
 	}
 	// No auth.json at all: thread turns must not consult the credential file.
 	node := filepath.Join(t.TempDir(), "fake-node")
-	if err := os.WriteFile(node, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+	if err := exectest.WriteFile(node, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	backend := synthesisPiTestBackend(profile, node, filepath.Join(profile, "sidecar.ts"))
@@ -395,7 +397,7 @@ globalThis.fetch = async () => {
 	replacement := string(testCredentialDocument(t, "acct-bravo", "")) + "\n"
 	wrapper := filepath.Join(fixture, "node-wrapper")
 	wrapperSource := "#!/bin/sh\ncat > " + shellQuoteForTest(auth) + " <<'EOF'\n" + replacement + "EOF\nchmod 600 " + shellQuoteForTest(auth) + "\nexport SUM_INFERENCE_MARKER=" + shellQuoteForTest(marker) + "\nexport NODE_OPTIONS=" + shellQuoteForTest("--import "+preload) + "\nexec " + shellQuoteForTest(node) + " \"$@\"\n"
-	if err = os.WriteFile(wrapper, []byte(wrapperSource), 0700); err != nil {
+	if err = exectest.WriteFile(wrapper, []byte(wrapperSource), 0700); err != nil {
 		t.Fatal(err)
 	}
 	backend := synthesisPiTestBackend(profile, wrapper, sidecar)
@@ -450,7 +452,7 @@ globalThis.fetch = async () => {
 	moved := filepath.Join(profile, "auth-preflight.json")
 	wrapper := filepath.Join(fixture, "node-wrapper")
 	wrapperSource := "#!/bin/sh\nmv " + shellQuoteForTest(auth) + " " + shellQuoteForTest(moved) + "\nexport SUM_INFERENCE_MARKER=" + shellQuoteForTest(marker) + "\nexport NODE_OPTIONS=" + shellQuoteForTest("--import "+preload) + "\nexec " + shellQuoteForTest(node) + " \"$@\"\n"
-	if err = os.WriteFile(wrapper, []byte(wrapperSource), 0700); err != nil {
+	if err = exectest.WriteFile(wrapper, []byte(wrapperSource), 0700); err != nil {
 		t.Fatal(err)
 	}
 	backend := synthesisPiTestBackend(profile, wrapper, sidecar)

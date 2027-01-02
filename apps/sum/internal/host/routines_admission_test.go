@@ -17,6 +17,7 @@ import (
 
 	"github.com/douglasjarquin/sum/apps/sum/internal/admission"
 	"github.com/douglasjarquin/sum/apps/sum/internal/engine"
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 	routineexec "github.com/douglasjarquin/sum/apps/sum/internal/routines"
@@ -812,7 +813,7 @@ func TestRoutineSynthesisCredentialReplacementFailsClosedBeforeInference(t *test
 	writeAuth("acct-bravo")
 	marker := filepath.Join(t.TempDir(), "spawned")
 	node := filepath.Join(t.TempDir(), "fake-node")
-	if err := os.WriteFile(node, []byte("#!/bin/sh\ntouch \""+marker+"\"\nexit 0\n"), 0700); err != nil {
+	if err := exectest.WriteFile(node, []byte("#!/bin/sh\ntouch \""+marker+"\"\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	identity := synthesisExecutionIdentity()

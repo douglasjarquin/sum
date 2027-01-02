@@ -1,11 +1,11 @@
 package service
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 )
 
@@ -52,7 +52,7 @@ func TestSetupRecordsTheQualifiedRouteInterpreter(t *testing.T) {
 
 	t.Setenv("SUM_HELPER_CHECKOUT", filepath.Join(root, "helper"))
 	shim := filepath.Join(t.TempDir(), "python3")
-	if err = os.WriteFile(shim, []byte("#!/bin/sh\necho /opt/python/3.13.5/bin/python3.13\necho 3.13.5\n"), 0o700); err != nil {
+	if err = exectest.WriteFile(shim, []byte("#!/bin/sh\necho /opt/python/3.13.5/bin/python3.13\necho 3.13.5\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(route.PythonEnv, shim)
@@ -64,7 +64,7 @@ func TestSetupRecordsTheQualifiedRouteInterpreter(t *testing.T) {
 	}
 
 	bin := t.TempDir()
-	if err = os.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\necho /usr/bin/python3\necho 3.9.6\n"), 0o700); err != nil {
+	if err = exectest.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\necho /usr/bin/python3\necho 3.9.6\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(route.PythonEnv, "")
@@ -78,7 +78,7 @@ func TestSetupRecordsTheQualifiedRouteInterpreter(t *testing.T) {
 			t.Fatalf("setup refusal is missing %q: %v", want, err)
 		}
 	}
-	if err = os.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\necho /opt/python/bin/python3\necho 3.11.garbage\n"), 0o700); err != nil {
+	if err = exectest.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\necho /opt/python/bin/python3\necho 3.11.garbage\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = definition(filepath.Join(root, "sum")); err == nil || !strings.Contains(err.Error(), `unreadable version "3.11.garbage"`) {

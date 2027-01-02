@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 	"github.com/douglasjarquin/sum/apps/sum/internal/store"
@@ -26,7 +27,7 @@ func fakeRemainderBin(t *testing.T, envelope []byte, code int) (string, string) 
 	log := filepath.Join(dir, "calls.log")
 	script := "#!/bin/sh\nprintf 'args=%s home=%s\\n' \"$*\" \"$HOME\" >> '" + log + "'\ncat '" + output + "'\nexit " + string(rune('0'+code)) + "\n"
 	bin := filepath.Join(dir, "remainder")
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+	if err := exectest.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return bin, log

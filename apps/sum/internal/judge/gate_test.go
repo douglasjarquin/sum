@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 )
 
 func TestExactCheckBeforeJev(t *testing.T) {
@@ -33,7 +35,7 @@ func TestExactCheckBeforeJev(t *testing.T) {
 	}
 	report := fmt.Sprintf(`{"use_id":"reviewer","request_id":"task-1","invocation_digest":%q,"deadline_ms":5000,"activation":{"state":"judged","reason":"answered"},"judgment":{"outcome":"answered","answer":"grok-4-7-high","use_id":"reviewer","request_id":"task-1","task_revision":1,"policy_revision":1,"deadline_ms":5000},"application":{"decision":"applied","answer":"grok-4-7-high"},"continuation":{"action":"reviewer_preference","reason":"answered"},"revisions":{"task":1,"policy":1}}`, independent)
 	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = contract ]; then\n  printf '%%s\\n' contract >> %q\n  printf '%%s\\n' '{\"schema\":\"sum-judge-contract-v1\",\"package\":\"sum-judge\",\"cli_contract_version\":1,\"uses\":[{\"use_id\":\"reviewer\"},{\"use_id\":\"saved_reset\",\"required_capability\":\"saved-reset-provider-hook\"},{\"use_id\":\"inside_approved_job\",\"required_capability\":\"inside-approved-job-enforcing-hook\"}]}'\n  exit 0\nfi\nif [ \"$1\" = digest ]; then\n  printf '%%s\\n' digest >> %q\n  printf '%%s\\n' %q\n  exit 0\nfi\nprintf '%%s\\n' judgment >> %q\nprintf '%%s\\n' %q\nexit 0\n", log, log, independent, log, report)
-	if err := os.WriteFile(artifact, []byte(script), 0o700); err != nil {
+	if err := exectest.WriteFile(artifact, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(script))
@@ -190,7 +192,7 @@ func TestJudgmentRecheckAndTypedResults(t *testing.T) {
 	log := filepath.Join(dir, "calls")
 	const digest = "fnv1a64:0123456789abcdef"
 	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = contract ]; then\n  printf '%%s\\n' '{\"schema\":\"sum-judge-contract-v1\",\"package\":\"sum-judge\",\"cli_contract_version\":1,\"uses\":[{\"use_id\":\"reviewer\"}]}'\n  exit 0\nfi\nif [ \"$1\" = digest ]; then\n  printf '%%s\\n' digest >> %q\n  printf '%%s\\n' %q\n  exit 0\nfi\nprintf '%%s\\n' judgment >> %q\nexit 0\n", log, digest, log)
-	if err := os.WriteFile(artifact, []byte(script), 0o700); err != nil {
+	if err := exectest.WriteFile(artifact, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(script))

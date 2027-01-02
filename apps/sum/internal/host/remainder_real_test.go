@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 	"github.com/douglasjarquin/sum/apps/sum/internal/route"
 )
@@ -45,7 +46,7 @@ func newRemainderRealFixture(t *testing.T) remainderRealFixture {
 		t.Fatalf("initialize checkout: %v %s", initErr, initOut)
 	}
 	worker := filepath.Join(dir, "grok")
-	if err = os.WriteFile(worker, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	if err = exectest.WriteFile(worker, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	template := "---\ncommand: '" + worker + "' --permission-mode bypassPermissions\nsubmit: enter\n---\nSynthetic fixture.\n"

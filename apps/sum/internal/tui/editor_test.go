@@ -12,6 +12,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/douglasjarquin/sum/apps/sum/internal/exectest"
 	"github.com/douglasjarquin/sum/apps/sum/internal/protocol"
 )
 
@@ -22,7 +23,7 @@ func writeEditorScript(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "editor")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0700); err != nil {
+	if err := exectest.WriteFile(path, []byte("#!/bin/sh\n"+body), 0700); err != nil {
 		t.Fatal(err)
 	}
 	return path
