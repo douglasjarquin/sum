@@ -283,14 +283,16 @@ Every such statement was read from the installed Herdr.app 0.1.21, its `AGENTS.m
 The layer that places worktrees (L6) re-reads that source, at whatever version is then installed, before relying on any of it.
 
 - Placement setting: the worktree mod reads `worktrees.directory` from the app's `settings.json`, default `~/.herdr/worktrees`.
-  A value of `~` or one starting with `~/` is taken from the home folder of the space's machine; any other value must be an absolute path.
+  The mod normalizes and expands that value by its own rule, resolving a home-relative value against the home folder of the space's machine.
+  The layer that places worktrees (L6) computes the directory with the app's own rule, read from the installed source at that time, never from this summary.
 - Worktree path: the mod creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add`.
-  `slug` normalizes the branch name to NFC, replaces each run of characters other than letters, marks, digits, `.`, `_`, and `-` with one `-`, and trims dashes from both ends; a name left empty becomes `branch-` and an eight-digit hexadecimal hash of the name.
+  `slug` is the app's own rule for deriving a folder name from the branch name.
+  L6 computes it with that rule, read from the installed source at that time, never from this summary.
 - Repository name: `<repo>` is the last component of the main checkout's path, which the mod takes from `git rev-parse --path-format=absolute --git-common-dir` with a trailing `/.git` removed.
   For an ordinary checkout, whose `.git` directory sits inside it, that is the checkout directory's name.
   When the resolved main path ends in `/.bare`, the mod uses the parent directory's name instead, so a checkout whose common Git directory is `/src/billing/.bare` is named `billing`.
-- No programmatic creation: HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, and the app's New worktree is a dialog a person fills in, so Sum cannot ask Herdr to create a worktree today.
-- Removal: the app offers Remove worktree, a dialog that removes a linked worktree and refuses a main checkout; the removal preflight points the user to it for app-made worktrees.
+- No programmatic creation: HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, so native HC gives Sum no way to ask Herdr to create a worktree today.
+- Removal: the app offers Remove worktree, a dialog that removes a linked worktree and blocks removal of a checkout it identifies as the main one; the removal preflight points the user to it for app-made worktrees.
 - Labels: the app's `AGENTS.md` says a terminal carrying `herdr.space` and `herdr.tab` labels shows up in the app's window.
 
 | Where firstmate decides placement or presentation | Firstmate | What Sum does |
