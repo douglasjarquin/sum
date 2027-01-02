@@ -138,23 +138,34 @@ class InstructionPackageTest(unittest.TestCase):
 
     def test_helper_briefs_carry_project_instruction_rule_and_private_include(self):
         work = (ROOT / "skills/sum-work/SKILL.md").read_text()
-        brief = work.split("A helper brief contains:\n", 1)[1].split("\nFor a separately assigned repair", 1)[0]
-        items = [line for line in brief.splitlines() if line.startswith("- ")]
+        # The brief list and the include paragraph that directly follows it; nothing later.
+        brief_list, include = work.split("A helper brief contains:\n", 1)[1].strip().split("\n\n", 2)[:2]
+        self.assertTrue(include.startswith("The include is "), include)
+        items = [line for line in brief_list.splitlines() if line.startswith("- ")]
         rule = next(line for line in items if line.startswith("- The project-instruction rule:"))
         self.assertIn("`AGENTS.md` and `CLAUDE.md` only to correct factually wrong text, never to add knowledge", rule)
         self.assertIn("within its assigned edit scope", rule)
         self.assertIn("a read-only reviewer reports wrong text instead of editing it", rule)
-        self.assertIn("Additions need the user's explicit direction, which a task whose purpose is maintaining those files already carries.", brief)
-        self.assertIn("Never write private instructions, the brief include, or standing operator defaults into them.", brief)
+        self.assertIn("Additions need the user's explicit direction, which a task whose purpose is maintaining those files already carries.", brief_list)
+        self.assertIn("Never write private instructions, the brief include, or standing operator defaults into them.", brief_list)
         self.assertTrue(items[-1].startswith("- Last, when the optional private include `~/.config/sum/brief-include.md` exists:"), items[-1])
         self.assertIn("its text, verbatim, as the final section of every interactive helper brief", items[-1])
+        sentences = include.splitlines()
         for sentence in (
+            "The include is the operator's standing private text for every interactive helper, not per project, and is never committed.",
             "It defers to every other section of the brief and grants no delivery, merge, account, model, or permission authority.",
             "Read it as text; never run it.",
-            "If it exists but cannot be read, hold the brief and report the exact error",
-            "never skip it silently.",
+            "If it exists but cannot be read, hold the brief and report the exact error privately, to the user or from a helper to its immediate parent and nowhere else; never skip it silently.",
+            "If that file cannot be written or delivered whole, hold the brief and report it the same private way instead of truncating it.",
         ):
-            self.assertIn(sentence, brief)
+            self.assertIn(sentence, sentences)
+        delivery = next(line for line in sentences if line.startswith("Deliver a brief that carries the include "))
+        for phrase in (
+            "as a private file holding the complete brief, outside the target checkout,",
+            "with a short pointer to that file in the launch or `hc send`",
+            "the include stays verbatim as the file's final section.",
+        ):
+            self.assertIn(phrase, delivery)
 
     def test_factory_recovery_uses_shared_work_procedures(self):
         factory = ROOT / "skills/sum-project-factory/references/operations.md"

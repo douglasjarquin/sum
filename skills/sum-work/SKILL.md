@@ -123,10 +123,12 @@ A helper brief contains:
   Never write private instructions, the brief include, or standing operator defaults into them.
 - Last, when the optional private include `~/.config/sum/brief-include.md` exists: its text, verbatim, as the final section of every interactive helper brief.
 
-The include is the operator's standing private text for every helper, not per project, and is never committed.
+The include is the operator's standing private text for every interactive helper, not per project, and is never committed.
 It defers to every other section of the brief and grants no delivery, merge, account, model, or permission authority.
 Read it as text; never run it.
-If it exists but cannot be read, hold the brief and report the exact error to the user, or from a helper to its immediate parent; never skip it silently.
+If it exists but cannot be read, hold the brief and report the exact error privately, to the user or from a helper to its immediate parent and nowhere else; never skip it silently.
+Deliver a brief that carries the include as a private file holding the complete brief, outside the target checkout, with a short pointer to that file in the launch or `hc send` where the examples below show the complete brief; the include stays verbatim as the file's final section.
+If that file cannot be written or delivered whole, hold the brief and report it the same private way instead of truncating it.
 
 For a separately assigned repair of a current independent finding, include the finding, the saved review report, and the exact candidate it covers.
 Specify the paths and checks authorized for the repair and any lesson capture, and point the worker to [Finish's repair procedure](../sum-finish/SKILL.md#capture-lessons-from-review-repairs).
