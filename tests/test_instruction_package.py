@@ -136,6 +136,26 @@ class InstructionPackageTest(unittest.TestCase):
         self.assertIn("Optional bounded work-kind outcome", template)
         self.assertIn("Optional approved project tag outcome", template)
 
+    def test_helper_briefs_carry_project_instruction_rule_and_private_include(self):
+        work = (ROOT / "skills/sum-work/SKILL.md").read_text()
+        brief = work.split("A helper brief contains:\n", 1)[1].split("\nFor a separately assigned repair", 1)[0]
+        items = [line for line in brief.splitlines() if line.startswith("- ")]
+        rule = next(line for line in items if line.startswith("- The project-instruction rule:"))
+        self.assertIn("`AGENTS.md` and `CLAUDE.md` only to correct factually wrong text, never to add knowledge", rule)
+        self.assertIn("within its assigned edit scope", rule)
+        self.assertIn("a read-only reviewer reports wrong text instead of editing it", rule)
+        self.assertIn("Additions need the user's explicit direction, which a task whose purpose is maintaining those files already carries.", brief)
+        self.assertIn("Never write private instructions, the brief include, or standing operator defaults into them.", brief)
+        self.assertTrue(items[-1].startswith("- Last, when the optional private include `~/.config/sum/brief-include.md` exists:"), items[-1])
+        self.assertIn("its text, verbatim, as the final section of every interactive helper brief", items[-1])
+        for sentence in (
+            "It defers to every other section of the brief and grants no delivery, merge, account, model, or permission authority.",
+            "Read it as text; never run it.",
+            "If it exists but cannot be read, hold the brief and report the exact error",
+            "never skip it silently.",
+        ):
+            self.assertIn(sentence, brief)
+
     def test_factory_recovery_uses_shared_work_procedures(self):
         factory = ROOT / "skills/sum-project-factory/references/operations.md"
         finish = ROOT / "skills/sum-finish/SKILL.md"

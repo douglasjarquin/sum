@@ -118,6 +118,15 @@ A helper brief contains:
 - For a helper authorized to create or rewrite a PR body, include the absolute path to [Finish](../sum-finish/SKILL.md#pull-request-bodies) and state the badge rule in the brief, including when publishing through `lfg` or `ce-work`.
 - Whether bounded further delegation is allowed.
 - The actual immediate parent and this obligation: save the report, then report findings, completion, a question, or a blocker with `hc send <actual-parent-address>`; wait for the parent to collect the report and close the completed worker.
+- The project-instruction rule: within its assigned edit scope, a helper edits the target repository's `AGENTS.md` and `CLAUDE.md` only to correct factually wrong text, never to add knowledge; a read-only reviewer reports wrong text instead of editing it.
+  Additions need the user's explicit direction, which a task whose purpose is maintaining those files already carries.
+  Never write private instructions, the brief include, or standing operator defaults into them.
+- Last, when the optional private include `~/.config/sum/brief-include.md` exists: its text, verbatim, as the final section of every interactive helper brief.
+
+The include is the operator's standing private text for every helper, not per project, and is never committed.
+It defers to every other section of the brief and grants no delivery, merge, account, model, or permission authority.
+Read it as text; never run it.
+If it exists but cannot be read, hold the brief and report the exact error to the user, or from a helper to its immediate parent; never skip it silently.
 
 For a separately assigned repair of a current independent finding, include the finding, the saved review report, and the exact candidate it covers.
 Specify the paths and checks authorized for the repair and any lesson capture, and point the worker to [Finish's repair procedure](../sum-finish/SKILL.md#capture-lessons-from-review-repairs).
