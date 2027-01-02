@@ -451,15 +451,6 @@ func preflightContinuation(useID, action, reason string) bool {
 	}
 }
 
-func knownContinuation(action string) bool {
-	switch action {
-	case "ordinary_native", "route_task", "apply_tag", "no_positive_tag", "instruction_proposal", "persist_instruction", "no_instruction_persistence", "pass_event", "suppress_optional_event", "keep_draft", "advise_revision", "ordinary_reviewer_selection", "reviewer_preference", "ordinary_computer_placement", "computer_preference", "saved_reset_unavailable", "saved_reset_wait", "saved_reset_authorized_candidate", "normal_permission_handling", "inside_approved_single_request":
-		return true
-	default:
-		return false
-	}
-}
-
 func bindReport(raw, invocation []byte, expectedDigest string) (json.RawMessage, error) {
 	var sent struct {
 		UseID          string `json:"use_id"`
@@ -586,15 +577,6 @@ func bindReport(raw, invocation []byte, expectedDigest string) (json.RawMessage,
 	}
 }
 
-func detailTrue(details map[string]json.RawMessage, key string) bool {
-	raw, ok := details[key]
-	if !ok {
-		return false
-	}
-	var value bool
-	return json.Unmarshal(raw, &value) == nil && value
-}
-
 func (g Gate) readContract(ctx context.Context) (Contract, error) {
 	path, cleanup, err := g.bindArtifact()
 	if err != nil {
@@ -643,17 +625,6 @@ func pathOrDefault() string {
 		return path
 	}
 	return "/usr/bin:/bin"
-}
-
-func withoutKey(env []string) []string {
-	var out []string
-	for _, item := range env {
-		if strings.HasPrefix(item, "TYPESAFE_API_KEY=") {
-			continue
-		}
-		out = append(out, item)
-	}
-	return out
 }
 
 func contains(values []string, want string) bool {
