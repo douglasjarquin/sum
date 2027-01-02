@@ -14,7 +14,7 @@ Each entry is one line that starts with `- ` outside a code block, in this form:
 
 The name is one word of letters, digits, `.`, `-`, or `_` that starts with a letter or digit, unique in this file, ignoring case.
 The description only helps the lead match requests; project knowledge stays in the repository.
-The identity is the checkout's `<host>/<owner>/<repo>` read from `origin` without credentials, or `no-remote`; it identifies the repository and grants nothing.
+The identity is the checkout's `<host>/<owner>/<repo>` read from `origin` without credentials, `root:<commit>` when it has no `origin`, or `no-remote` when it has neither an `origin` nor a commit; it identifies the repository, or for `root:` only its history, and grants nothing.
 The path is the absolute or `~/` path of a checkout registered where it is.
 Every field is a single line, no field contains `(added`, and the name and identity contain no space, so each line has one parse.
 Entries go below this line.
