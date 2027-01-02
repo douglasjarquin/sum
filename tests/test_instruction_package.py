@@ -486,7 +486,9 @@ class InstructionPackageTest(unittest.TestCase):
         }
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
-                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
+                   # Fixed dates make every commit hash below, and so which root sorts lower, the same on every run.
+                   GIT_AUTHOR_DATE="2027-01-01T00:00:00Z", GIT_COMMITTER_DATE="2027-01-01T00:00:00Z")
 
         def identity(checkout, **extra):
             result = subprocess.run(["sh", "-c", reset[0] + " " + command.replace("<path>", shlex.quote(str(checkout)))],
@@ -526,22 +528,19 @@ class InstructionPackageTest(unittest.TestCase):
             git("branch", "feature")
             # A merged library with its full history never changes the identity, even when its root sorts lower, so two
             # unrelated projects that merged one library keep their own identities.
-            for salt in range(256):
-                git("checkout", "-q", "--orphan", f"library {salt}".replace(" ", "-"))
-                git("commit", "-q", "--allow-empty", "-m", f"library {salt}")
-                library = git("rev-parse", "HEAD")
-                if library < own:
-                    break
+            git("checkout", "-q", "--orphan", "library")
+            git("commit", "-q", "--allow-empty", "-m", "library history")
+            library = git("rev-parse", "HEAD")
             self.assertLess(library, own)
             git("checkout", "-q", "main")
-            git("merge", "-q", "--allow-unrelated-histories", "-m", "join", f"library-{salt}")
+            git("merge", "-q", "--allow-unrelated-histories", "-m", "join", "library")
             git("remote", "add", "upstream", "https://github.com/acme/billing")
             self.assertEqual(sorted(git("rev-list", "--max-parents=0", "HEAD").split()), sorted([own.strip(), library.strip()]))
             self.assertEqual(identity(checkout), (0, "root:" + own))
             # A branch cut from the project's history prints the same identity; one whose history starts elsewhere does not.
             git("checkout", "-q", "feature")
             self.assertEqual(identity(checkout), (0, "root:" + own))
-            git("checkout", "-q", f"library-{salt}")
+            git("checkout", "-q", "library")
             self.assertEqual(identity(checkout), (0, "root:" + library))
             # A project merged into a copy of another history takes that history's start.
             git("commit", "-q", "--allow-empty", "-m", "library update")
