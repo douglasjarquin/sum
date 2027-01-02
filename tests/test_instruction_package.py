@@ -260,7 +260,7 @@ class InstructionPackageTest(unittest.TestCase):
                 'At intake the lead uses the registry to turn a request such as "fix the login bug in billing" into a checkout, as [Work](../sum-work/SKILL.md#resolve-the-registered-project) describes.',
                 'The registry is optional.',
                 'With no registry file, no Sum procedure changes, and the lead never mentions registration.',
-                'A repository that is not registered keeps working exactly as before.',
+                'A repository that is not registered still works without registering it; [Work](../sum-work/SKILL.md#resolve-the-registered-project) says what a registry changes for it.',
                 'The registry is not the GitHub Projects factory, which keeps its own repository allowlist and never reads it.',
                 "Routing's `--project owner/repo` still comes from the checkout's `origin`, never from a registered name.",
             ],
@@ -282,13 +282,13 @@ class InstructionPackageTest(unittest.TestCase):
                 'An entry is a line that starts with `- ` outside a code block:',
                 '```text',
                 '- billing - invoicing service and its admin UI (added 2027-01-01) github.com/acme/billing ~/src/billing',
-                '- notes - personal scripts (added 2027-01-01) no-remote ~/src/notes',
+                '- notes - personal scripts (added 2027-01-01) root:dff69ae73ffc194e38d90e4a489c34c98e5f6fbb ~/src/notes',
                 '```',
                 '- Name: the first word, made of letters, digits, `.`, `-`, or `_`, and starting with a letter or digit, so `.` and `..` are never names; unique in the registry, ignoring case.',
                 '  It serves intake matching and the task note, never routing or repository identity.',
                 '- Description: the text after ` - ` up to ` (added `; it only helps intake matching and is not project documentation, which stays in the repository.',
                 '- Added: `(added YYYY-MM-DD)`, the date the line was written.',
-                '- Identity: the word after the date, `<host>/<owner>/<repo>` as [the identity command](#read-the-identity) printed it at add, or `no-remote` when the checkout had no `origin`.',
+                '- Identity: the word after the date, as [the identity command](#read-the-identity) printed it at add or when the user last recorded it: `<host>/<owner>/<repo>` from `origin`, `root:<commit>` for a checkout with no `origin`, or `no-remote` for one with neither an `origin` nor a commit.',
                 '  It identifies the repository at resolution and grants nothing; it is not a merge grant.',
                 '- Path: the rest of the line after the identity and one space, the absolute or `~/` path of a checkout registered in place.',
                 '  A line without a path names a clone at `projects/<name>` inside the Sum checkout; this procedure never writes one.',
@@ -309,16 +309,19 @@ class InstructionPackageTest(unittest.TestCase):
             ],
             '## Read the identity': [
                 'An `origin` URL can carry credentials, a query, or a fragment, so never print or show it.',
-                "Read a checkout's identity with this command, which prints only `<host>/<owner>/<repo>`, `no-remote`, or `unverifiable`:",
+                "Read a checkout's identity with this command, which prints only `<host>/<owner>/<repo>`, `root:<commit>`, `no-remote`, or `unverifiable`:",
                 '```sh',
-                'if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf \'%s\\n\' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -E \'s|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\\2/|; s|^([^/]*@)?([^/:]+):|\\2/|; s|[?#].*$||; s|\\.git/*$||; s|/+$||\' | grep -Ex \'[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+){2,}\' || echo unverifiable; else echo no-remote; fi',
+                'if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf \'%s\\n\' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -nE \'s|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\\2/|p; s|^([^/]*@)?([^/:]+):|\\2/|p\' | sed -E \'s|[?#].*$||; s|\\.git/*$||; s|/+$||\' | grep -Ex \'[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+){2,}\' || echo unverifiable; elif ! git -C <path> rev-parse -q --verify HEAD >/dev/null; then echo no-remote; else git -C <path> rev-list --max-parents=0 HEAD | LC_ALL=C sort | sed -n \'1s/^/root:/p\' | grep -Ex \'root:[0-9a-f]{40}([0-9a-f]{24})?\' || echo unverifiable; fi',
                 '```',
-                'It drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.',
+                'From `origin` it accepts only a `scheme://host/` URL or a `host:path` scp-style address, and drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.', 'A local or relative path, a `file://` URL, or anything else it cannot reduce to at least `<host>/<owner>/<repo>` prints `unverifiable`.', 'A checkout with no `origin` prints `root:` and the root commit of its checked-out history, the lowest in hexadecimal order when there are several, which every copy of that history shares; with no commit yet nothing identifies it, and it prints `no-remote`.',
                 'Show the user only what it prints.',
-                "A line's identity matches only when the command prints exactly the recorded identity and that identity is not `no-remote`.",
+                "A line's identity matches only when the command prints the recorded identity, with the host compared ignoring letter case and the rest exactly, and that identity is not `no-remote`; forges differ in whether owner and repository names ignore case, so a difference there is a mismatch.",
                 'It cannot be verified when the command prints `unverifiable` or fails, or when the recorded identity is `no-remote`, which leaves nothing to compare; any other output is a mismatch.',
-                'A URL or forge coordinates the user gives are reduced by the same rules before they are compared or repeated, so their user information, query, and fragment are never repeated.',
+                "A URL the user gives is reduced by the same rules, and forge coordinates the user gives (`owner/repo` or `host/owner/repo`) lose only a trailing `.git` or `/`, before either is compared or repeated, so a URL's user information, query, and fragment are never repeated.",
                 'These reads change nothing.',
+                'When the identity check asks, as [Work](../sum-work/SKILL.md#resolve-the-registered-project) says, the question also offers to record the live identity in that line, unless the command printed `unverifiable` or `no-remote`.',
+                "Only the user's explicit word in answer records it: replace that line's identity and nothing else, then parse the line back, write and rename the complete file, and read the line back as add's steps 5 and 6 do, stating any mode correction in the question.",
+                'The lead never rewrites an identity unasked.',
             ],
             '## Add: register an existing checkout in place': [
                 'Use this when the user explicitly asks to register, or add, a checkout as a project.',
@@ -329,7 +332,7 @@ class InstructionPackageTest(unittest.TestCase):
                 '2. Resolve each value and state it, rather than asking from scratch:',
                 "   - Name: the user's, or else the checkout's directory name when it follows the name rule; otherwise ask for a valid name rather than using the directory name.",
                 "   - Description: the user's, or else one line the lead proposes from the repository's README or instructions.",
-                '   - Identity: what [the identity command](#read-the-identity) prints; refuse when it prints `unverifiable`, because add never changes a remote.',
+                '   - Identity: what [the identity command](#read-the-identity) prints; refuse when it prints `unverifiable`, because add never changes a remote.', '     When it prints `no-remote`, say that each task will ask about the identity until the checkout has a commit and the user records its new identity.',
                 "   - Path: the checkout's top level, written with `~/` when it is under the home directory.",
                 "   - Added: today's date.",
                 '   Refuse, naming the field, any value that breaks [the format](#format): a name outside the name rule, including `.` and `..`, a value with a line break, a control character, or leading or trailing space, or a description or path that contains `(added`.',
@@ -345,7 +348,7 @@ class InstructionPackageTest(unittest.TestCase):
                 'Register the checkout where it is.',
                 'Never move, rename, copy, or reinitialize it, and never change its remotes, branches, or Git configuration; moving a main checkout can break its linked worktrees, including ones the Herdr app made.',
                 'Add creates no worktree and changes nothing the Herdr app made.',
-                'This version covers add only; clone, create, and remove are not available, so tell the user so rather than improvising them.',
+                'This version covers add and the identity update in [Read the identity](#read-the-identity) only; clone, create, and remove are not available, so tell the user so rather than improvising them.',
             ],
         }
         for heading, lines in expected.items():
@@ -361,19 +364,19 @@ class InstructionPackageTest(unittest.TestCase):
             '1. An explicit target: a registered name, a checkout path, or a repository URL or forge coordinates (`owner/repo` or `host/owner/repo`) the user gives in the current request.',
             '   Resolve it first; follow-up inheritance, matching, and the current checkout never override it.',
             '   A path resolves to the registered project whose main checkout it is or belongs to, or else to that repository, unregistered; the path the user gave stays the checkout.',
-            '   A URL or forge coordinates, reduced as [the identity rules](../sum-projects/SKILL.md#read-the-identity) say, resolve only to the one registered project whose recorded identity equals them, or whose `<owner>/<repo>` does for `owner/repo`; with no such project, or more than one, ask the user one question.',
-            '   When the request gives more than one target, such as a name and a path or URL, and they do not resolve to the same registered project, stop and ask the user one question.',
+            '   A URL or forge coordinates, reduced and compared as [the identity rules](../sum-projects/SKILL.md#read-the-identity) say, resolve to the one registered project whose recorded identity matches them, or whose `<owner>/<repo>` does for `owner/repo`; with more than one, ask the user one question.', "   A name, URL, or forge coordinates that match no registered project resolve only when a path given in the same request, or else the current checkout, identifies that repository on its own: its live identity matches the coordinates as a recorded identity would, or the `<repo>` of its live identity or its main checkout's directory name equals the name, ignoring case.", '   That checkout then resolves as a path does; otherwise ask the user one question, and never fall back to matching or to an unrelated registered project.',
+            '   When the request gives more than one target, such as a name and a path or URL, and they do not resolve to the same repository, stop and ask the user one question.',
             "2. A follow-up: a request that names no project and clearly continues earlier work inherits that work's project from its task note.",
             '3. A match: otherwise compare the request with registered names and descriptions, work under way, and the repository around the current checkout, where a linked worktree counts as its main checkout.',
             '   Proceed on one confident match; ask the user one question when several or none plausibly match.',
             'Identity and checkout path are separate checks, and both run before every dispatch for a task resolved to a registered project, including after [Resume](../sum-resume/SKILL.md).',
-            'An explicit name that is not registered, or a registered line whose checkout fails [the checkout check](../sum-projects/SKILL.md#check-a-checkout) because it no longer exists or is no longer a main checkout, resolves nothing: report it and ask the user one question.',
-            'When the checkout passes but [the identity check](../sum-projects/SKILL.md#read-the-identity) finds a mismatch or cannot verify the identity, show the recorded and the live identity and ask the user one question before dispatch; an identity the user already accepted for this task, with the same live result, needs no second question.',
+            'A registered line whose checkout fails [the checkout check](../sum-projects/SKILL.md#check-a-checkout) because it no longer exists or is no longer a main checkout resolves nothing: report it and ask the user one question.',
+            'When the checkout passes but [the identity check](../sum-projects/SKILL.md#read-the-identity) finds a mismatch or cannot verify the identity, show the recorded and the live identity and ask the user one question before dispatch, which also offers to record the live identity in that line as the identity rules say.', "When the user accepts the live identity for the task, record the recorded and the live identity and the user's answer in the Project row; a later dispatch in the same task, including after Resume, asks again only when the live identity differs from the one accepted.",
             'None of these cases ever falls through to heuristic matching, the current checkout, another line, or an unrelated repository.',
             'The identity check only identifies the repository: it grants nothing and is separate from any later merge grant.',
-            'A repository that is not registered keeps working exactly as before; mention at most once in the conversation that it is not registered, however many tasks use it.',
+            'A repository that is not registered still works without registering it: besides naming its checkout and recording it as below, the lead mentions at most once in the conversation that it is not registered, however many tasks use it.',
             'In the reply that starts each task, name its checkout path and, for a registered project, its registered name.',
-            "Record in the task note's Project row the registered name, or that the repository is not registered, with the checkout path and resolution source (explicit, follow-up of a named task, matched, or the user's answer) in either case.",
+            "Record in the task note's Project row the registered name, or that the repository is not registered, with the checkout path and resolution source (explicit, follow-up of a named task, matched, or the user's answer) in either case, and any identity accepted for the task as above.",
             'That row holds for the rest of the task, including after Resume; only a new explicit user instruction changes it.',
             "The resolved checkout is the task's source checkout.",
             "Routing's `--project owner/repo` still comes from that checkout's `origin`, never from the registered name.",
@@ -387,7 +390,8 @@ class InstructionPackageTest(unittest.TestCase):
         brief_list = work.split("A helper brief contains:\n", 1)[1].strip().split("\n\n", 1)[0].splitlines()
         self.assertIn(brief_item, brief_list)
 
-        self.assertEqual([line for line in (ROOT / "templates/projects.md").read_text().splitlines() if line.strip()], [
+        template = [line for line in (ROOT / "templates/projects.md").read_text().splitlines() if line.strip()]
+        self.assertEqual(template, [
             '# Sum projects (private; do not commit)',
             "This is the operator's private registry of registered projects for Sum.",
             'Keep it at `~/.config/sum/projects.md` with mode `0600`, outside every repository.',
@@ -400,12 +404,12 @@ class InstructionPackageTest(unittest.TestCase):
             '```',
             'The name is one word of letters, digits, `.`, `-`, or `_` that starts with a letter or digit, unique in this file, ignoring case.',
             'The description only helps the lead match requests; project knowledge stays in the repository.',
-            "The identity is the checkout's `<host>/<owner>/<repo>` read from `origin` without credentials, or `no-remote`; it identifies the repository and grants nothing.",
+            "The identity is the checkout's `<host>/<owner>/<repo>` read from `origin` without credentials, `root:<commit>` when it has no `origin`, or `no-remote` when it has neither an `origin` nor a commit; it identifies the repository and grants nothing.",
             'The path is the absolute or `~/` path of a checkout registered where it is.',
             'Every field is a single line, no field contains `(added`, and the name and identity contain no space, so each line has one parse.',
             'Entries go below this line.',
         ])
-        task_row = 'Project, when the private registry of registered projects exists (registered name or not registered, with checkout path and resolution source in either case):'
+        task_row = 'Project, when the private registry of registered projects exists (registered name or not registered, with checkout path and resolution source in either case; an identity the user accepted for this task, with the recorded and live identities and the answer):'
         self.assertIn(task_row, heading_section((ROOT / "templates/task.md").read_text(), "## Source and candidate"))
 
         pointers = {
@@ -422,26 +426,30 @@ class InstructionPackageTest(unittest.TestCase):
         self.assertIn(term, terminology)
         self.assertEqual(terminology[terminology.index(term) + 1], "  It is separate from the GitHub Projects factory's board, routing's `owner/repo` project value, and the optional application's projects.")
 
-        # In these pages every line that refers to the project registry is one of the lines above, so an inserted
-        # registry rule fails, while a sentence about some other registry, such as a package registry, does not.
-        mentions = re.compile(r"\b(?:the|a|an|its|this|that|private|optional|operator's|projects?)\s+registry\b"
-                              r"|\bregistry\s+(?:line|file|entry|entries)\b|\bregistered\b|\bprojects\.md\b|\bsum-projects\b", re.I)
-        own = {
-            "skills/sum-work/SKILL.md": [note_location, "### Resolve the registered project", *filter(mentions.search, resolution), brief_item],
-            "docs/terminology.md": [term],
+        # In every instruction file, each line that refers to the project registry is one of the lines pinned above, so a
+        # registry rule inserted anywhere fails, while prose about another registry or a registered template passes.
+        mentions = re.compile(r"\bregistered projects?\b|\b(?:projects|private|operator's)\s+registry\b|\bregistry\s+lines?\b|\bprojects\.md\b|\bsum-projects\b", re.I)
+        pinned = {
+            "skills/sum-projects/SKILL.md": [*skill.splitlines()[1:3], *(line for lines in expected.values() for line in lines)],
+            "skills/sum-work/SKILL.md": [note_location, "### Resolve the registered project", *resolution, brief_item],
+            "templates/projects.md": template,
             "templates/task.md": [task_row],
-            "README.md": [],
+            "docs/terminology.md": [term],
             **{name: [line] for name, line in pointers.items()},
         }
-        for name, lines in own.items():
-            self.assertEqual(list(filter(mentions.search, (ROOT / name).read_text().splitlines())), lines, name)
+        instruction_files = {*ROOT.glob("skills/**/*.md"), *ROOT.glob("templates/**/*.md"), *ROOT.glob("docs/*.md"), ROOT / "AGENTS.md", ROOT / "README.md"}
+        self.assertTrue({ROOT / name for name in pinned} <= instruction_files)
+        for path in sorted(instruction_files):
+            name = path.relative_to(ROOT).as_posix()
+            self.assertEqual(list(filter(mentions.search, path.read_text().splitlines())), list(filter(mentions.search, pinned.get(name, []))), name)
 
         # No registry text names a Herdr command line, a plugin, or a later layer's authority token.
         for text in (skill, "\n".join(resolution), (ROOT / "templates/projects.md").read_text()):
             self.assertNotRegex(text, r"`herdr\b|\bplugin|\+merge|max=")
 
     def test_registered_project_identity_command_prints_only_sanitized_coordinates(self):
-        # Runs the command exactly as the Projects procedure prints it, so a change that leaks credentials fails.
+        # Runs the command exactly as the Projects procedure prints it, so a change that leaks credentials, accepts a
+        # local or relative path as coordinates, or stops identifying a checkout without a remote fails.
         skill = (ROOT / "skills/sum-projects/SKILL.md").read_text()
         command = heading_section(skill, "## Read the identity")[3]
         self.assertTrue(command.startswith("if ! remotes=$(git -C <path> remote); then echo unverifiable; elif "), command)
@@ -449,16 +457,30 @@ class InstructionPackageTest(unittest.TestCase):
             "https://x-access-token:secret-token@github.com/acme/billing.git": "github.com/acme/billing",
             "https://user:pa#secret@github.com/acme/billing/": "github.com/acme/billing",
             "git@github.com:acme/billing.git": "github.com/acme/billing",
+            "gw:acme/billing": "gw/acme/billing",
             "ssh://git@github.com:2222/acme/billing.git": "github.com/acme/billing",
             "https://github.com/acme/billing?token=secret-query#secret-fragment": "github.com/acme/billing",
             "https://gitlab.example.com/group/sub/repo": "gitlab.example.com/group/sub/repo",
             "/srv/git/billing.git": "unverifiable",
+            "file:///srv/git/billing.git": "unverifiable",
+            "../../x/billing.git": "unverifiable",
+            "host/acme/billing": "unverifiable",
+            "./host/acme/billing": "unverifiable",
             "https:/user:secret-token@github.com/acme/billing": "unverifiable",
+            "https://u:secret/x@github.com/acme/billing": "unverifiable",
             None: "no-remote",
             "not a repository": "unverifiable",
         }
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+
+        def identity(checkout):
+            result = subprocess.run(["sh", "-c", command.replace("<path>", shlex.quote(str(checkout)))],
+                                    capture_output=True, text=True, env=env)
+            self.assertNotIn("secret", result.stdout + result.stderr, checkout)
+            return result.returncode, result.stdout
+
         with tempfile.TemporaryDirectory() as scratch:
             for number, (url, printed) in enumerate(cases.items()):
                 checkout = Path(scratch) / f"checkout {number}"
@@ -468,10 +490,26 @@ class InstructionPackageTest(unittest.TestCase):
                     subprocess.run(["git", "init", "-q", str(checkout)], check=True, env=env)
                 if url not in (None, "not a repository"):
                     subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", url], check=True, env=env)
-                result = subprocess.run(["sh", "-c", command.replace("<path>", shlex.quote(str(checkout)))],
-                                        capture_output=True, text=True, env=env)
-                self.assertEqual((result.returncode, result.stdout), (0, printed + "\n"), url)
-                self.assertNotIn("secret", result.stdout + result.stderr, url)
+                self.assertEqual(identity(checkout), (0, printed + "\n"), url)
+
+            # Without origin, the root commit of the checked-out history identifies the checkout, the lowest of several.
+            checkout = Path(scratch) / "local history"
+
+            def git(*args):
+                return subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True, text=True, env=env).stdout
+
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True, env=env)
+            git("commit", "-q", "--allow-empty", "-m", "first")
+            self.assertEqual(identity(checkout), (0, "root:" + git("rev-parse", "HEAD")))
+            git("checkout", "-q", "-b", "main")
+            git("checkout", "-q", "--orphan", "other")
+            git("commit", "-q", "--allow-empty", "-m", "second")
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--allow-unrelated-histories", "-m", "join", "other")
+            git("remote", "add", "upstream", "https://github.com/acme/billing")
+            roots = sorted(git("rev-list", "--max-parents=0", "HEAD").split())
+            self.assertEqual(len(roots), 2)
+            self.assertEqual(identity(checkout), (0, "root:" + roots[0] + "\n"))
 
     def test_factory_recovery_uses_shared_work_procedures(self):
         factory = ROOT / "skills/sum-project-factory/references/operations.md"

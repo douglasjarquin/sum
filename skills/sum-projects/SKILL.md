@@ -8,7 +8,7 @@ A *registered project* is one line in the operator's private registry that names
 At intake the lead uses the registry to turn a request such as "fix the login bug in billing" into a checkout, as [Work](../sum-work/SKILL.md#resolve-the-registered-project) describes.
 The registry is optional.
 With no registry file, no Sum procedure changes, and the lead never mentions registration.
-A repository that is not registered keeps working exactly as before.
+A repository that is not registered still works without registering it; [Work](../sum-work/SKILL.md#resolve-the-registered-project) says what a registry changes for it.
 The registry is not the GitHub Projects factory, which keeps its own repository allowlist and never reads it.
 Routing's `--project owner/repo` still comes from the checkout's `origin`, never from a registered name.
 
@@ -33,14 +33,14 @@ An entry is a line that starts with `- ` outside a code block:
 
 ```text
 - billing - invoicing service and its admin UI (added 2027-01-01) github.com/acme/billing ~/src/billing
-- notes - personal scripts (added 2027-01-01) no-remote ~/src/notes
+- notes - personal scripts (added 2027-01-01) root:dff69ae73ffc194e38d90e4a489c34c98e5f6fbb ~/src/notes
 ```
 
 - Name: the first word, made of letters, digits, `.`, `-`, or `_`, and starting with a letter or digit, so `.` and `..` are never names; unique in the registry, ignoring case.
   It serves intake matching and the task note, never routing or repository identity.
 - Description: the text after ` - ` up to ` (added `; it only helps intake matching and is not project documentation, which stays in the repository.
 - Added: `(added YYYY-MM-DD)`, the date the line was written.
-- Identity: the word after the date, `<host>/<owner>/<repo>` as [the identity command](#read-the-identity) printed it at add, or `no-remote` when the checkout had no `origin`.
+- Identity: the word after the date, as [the identity command](#read-the-identity) printed it at add or when the user last recorded it: `<host>/<owner>/<repo>` from `origin`, `root:<commit>` for a checkout with no `origin`, or `no-remote` for one with neither an `origin` nor a commit.
   It identifies the repository at resolution and grants nothing; it is not a merge grant.
 - Path: the rest of the line after the identity and one space, the absolute or `~/` path of a checkout registered in place.
   A line without a path names a clone at `projects/<name>` inside the Sum checkout; this procedure never writes one.
@@ -66,18 +66,24 @@ These reads change nothing.
 ## Read the identity
 
 An `origin` URL can carry credentials, a query, or a fragment, so never print or show it.
-Read a checkout's identity with this command, which prints only `<host>/<owner>/<repo>`, `no-remote`, or `unverifiable`:
+Read a checkout's identity with this command, which prints only `<host>/<owner>/<repo>`, `root:<commit>`, `no-remote`, or `unverifiable`:
 
 ```sh
-if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf '%s\n' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -E 's|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\2/|; s|^([^/]*@)?([^/:]+):|\2/|; s|[?#].*$||; s|\.git/*$||; s|/+$||' | grep -Ex '[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+){2,}' || echo unverifiable; else echo no-remote; fi
+if ! remotes=$(git -C <path> remote); then echo unverifiable; elif printf '%s\n' "$remotes" | grep -qx origin; then git -C <path> remote get-url origin | sed -nE 's|^[A-Za-z][A-Za-z0-9+.-]*://([^/]*@)?([^/:]+)(:[0-9]*)?/|\2/|p; s|^([^/]*@)?([^/:]+):|\2/|p' | sed -E 's|[?#].*$||; s|\.git/*$||; s|/+$||' | grep -Ex '[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+){2,}' || echo unverifiable; elif ! git -C <path> rev-parse -q --verify HEAD >/dev/null; then echo no-remote; else git -C <path> rev-list --max-parents=0 HEAD | LC_ALL=C sort | sed -n '1s/^/root:/p' | grep -Ex 'root:[0-9a-f]{40}([0-9a-f]{24})?' || echo unverifiable; fi
 ```
 
-It drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.
+From `origin` it accepts only a `scheme://host/` URL or a `host:path` scp-style address, and drops the scheme, user information, port, query, fragment, and `.git`; a nested group on a forge that has them stays part of `<owner>`.
+A local or relative path, a `file://` URL, or anything else it cannot reduce to at least `<host>/<owner>/<repo>` prints `unverifiable`.
+A checkout with no `origin` prints `root:` and the root commit of its checked-out history, the lowest in hexadecimal order when there are several, which every copy of that history shares; with no commit yet nothing identifies it, and it prints `no-remote`.
 Show the user only what it prints.
-A line's identity matches only when the command prints exactly the recorded identity and that identity is not `no-remote`.
+A line's identity matches only when the command prints the recorded identity, with the host compared ignoring letter case and the rest exactly, and that identity is not `no-remote`; forges differ in whether owner and repository names ignore case, so a difference there is a mismatch.
 It cannot be verified when the command prints `unverifiable` or fails, or when the recorded identity is `no-remote`, which leaves nothing to compare; any other output is a mismatch.
-A URL or forge coordinates the user gives are reduced by the same rules before they are compared or repeated, so their user information, query, and fragment are never repeated.
+A URL the user gives is reduced by the same rules, and forge coordinates the user gives (`owner/repo` or `host/owner/repo`) lose only a trailing `.git` or `/`, before either is compared or repeated, so a URL's user information, query, and fragment are never repeated.
 These reads change nothing.
+
+When the identity check asks, as [Work](../sum-work/SKILL.md#resolve-the-registered-project) says, the question also offers to record the live identity in that line, unless the command printed `unverifiable` or `no-remote`.
+Only the user's explicit word in answer records it: replace that line's identity and nothing else, then parse the line back, write and rename the complete file, and read the line back as add's steps 5 and 6 do, stating any mode correction in the question.
+The lead never rewrites an identity unasked.
 
 ## Add: register an existing checkout in place
 
@@ -91,6 +97,7 @@ The lead performs it itself, because it is a short private file edit on the user
    - Name: the user's, or else the checkout's directory name when it follows the name rule; otherwise ask for a valid name rather than using the directory name.
    - Description: the user's, or else one line the lead proposes from the repository's README or instructions.
    - Identity: what [the identity command](#read-the-identity) prints; refuse when it prints `unverifiable`, because add never changes a remote.
+     When it prints `no-remote`, say that each task will ask about the identity until the checkout has a commit and the user records its new identity.
    - Path: the checkout's top level, written with `~/` when it is under the home directory.
    - Added: today's date.
 
@@ -108,4 +115,4 @@ The lead performs it itself, because it is a short private file edit on the user
 Register the checkout where it is.
 Never move, rename, copy, or reinitialize it, and never change its remotes, branches, or Git configuration; moving a main checkout can break its linked worktrees, including ones the Herdr app made.
 Add creates no worktree and changes nothing the Herdr app made.
-This version covers add only; clone, create, and remove are not available, so tell the user so rather than improvising them.
+This version covers add and the identity update in [Read the identity](#read-the-identity) only; clone, create, and remove are not available, so tell the user so rather than improvising them.
