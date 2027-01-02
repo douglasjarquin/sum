@@ -273,16 +273,16 @@ The advertised commits go on standard input, each with its own `^`, because a re
 Any finding, any command that fails where a step expects success, and any output the lead cannot interpret with certainty stops removal.
 Report it, change nothing, and keep the clone and its line until the user decides.
 Never make the preflight pass by forcing, stashing, resetting, cleaning, fetching, pruning, expiring reflogs, collecting garbage, or deleting anything; the user resolves each finding.
-Report each finding exactly as found: the step, the path, ref, or object it names, how many there are, and what it may hold that no remote has.
+Report each finding exactly as found: the step, the path, ref, or object it names (a remote URL by its remote's name and kind, never its text), how many there are, and what it may hold that no remote has.
 Name every step that did not run or could not finish, with what is therefore unknown:
 
-- When remove's step 1 fails, the preflight did not run, so nothing is known about the work the clone holds.
+- When remove's step 1 fails, the preflight did not run, so nothing is known about the work the clone holds, and Sum will not delete this directory.
 - After a finding in step 2, no step reads a linked worktree's index or working tree, so its uncommitted and untracked work is unknown.
 - After a finding in step 3, steps 4 to 9 did not run, so whether the clone holds uncommitted, untracked, or ignored work, commits or tags that no remote has, stashes, unreachable objects, an initialized submodule's commits, or large-file content is unknown.
-- When step 5 fails, the advertised commits are missing or incomplete, so step 7's reach and reflog tests and step 8 cannot finish: whether a remote has the clone's branches, the commits its reflogs hold, and its tags is unknown, and the lead reports them as unknown, not as missing from a remote.
+- When step 5 fails, the advertised commits are missing or incomplete, so step 6's detached-HEAD test, step 7's reach and reflog tests, and step 8 cannot finish: whether a remote has a detached HEAD's commit, the clone's branches, the commits its reflogs hold, and its tags is unknown, and the lead reports them as unknown, not as missing from a remote.
 
-Say that Sum changed nothing, that unregistering removes only the registry line and deletes nothing, and that Sum will check again whenever the user asks.
+Say that Sum changed nothing, that unregistering removes only the registry line, deletes nothing, and ends Sum's ability to check the clone or delete it, and that Sum will check again whenever the user asks while the project stays registered.
 Name no command, no step, and no order of steps for the user to take on the clone, and never say or imply that any action on it is safe, because a step that looks routine can itself lose the work the stop protects.
-If the user asks how to clear a finding, explain what the finding is and what Git keeps there, and still recommend nothing destructive; what the user does in their own clone is theirs.
+If the user asks how to clear a finding, explain what the finding is and what Git keeps there, and still name no command or step and call nothing safe; what the user does in their own clone is theirs.
 With every finding, offer to unregister instead.
 If the preflight was interrupted, or anything may have changed the clone since it ran, run it again instead of reusing an earlier read.

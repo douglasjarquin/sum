@@ -143,15 +143,15 @@ PROJECTS_LIFECYCLE = {
         'Any finding, any command that fails where a step expects success, and any output the lead cannot interpret with certainty stops removal.',
         'Report it, change nothing, and keep the clone and its line until the user decides.',
         'Never make the preflight pass by forcing, stashing, resetting, cleaning, fetching, pruning, expiring reflogs, collecting garbage, or deleting anything; the user resolves each finding.',
-        'Report each finding exactly as found: the step, the path, ref, or object it names, how many there are, and what it may hold that no remote has.',
+        "Report each finding exactly as found: the step, the path, ref, or object it names (a remote URL by its remote's name and kind, never its text), how many there are, and what it may hold that no remote has.",
         'Name every step that did not run or could not finish, with what is therefore unknown:',
-        "- When remove's step 1 fails, the preflight did not run, so nothing is known about the work the clone holds.",
+        "- When remove's step 1 fails, the preflight did not run, so nothing is known about the work the clone holds, and Sum will not delete this directory.",
         "- After a finding in step 2, no step reads a linked worktree's index or working tree, so its uncommitted and untracked work is unknown.",
         "- After a finding in step 3, steps 4 to 9 did not run, so whether the clone holds uncommitted, untracked, or ignored work, commits or tags that no remote has, stashes, unreachable objects, an initialized submodule's commits, or large-file content is unknown.",
-        "- When step 5 fails, the advertised commits are missing or incomplete, so step 7's reach and reflog tests and step 8 cannot finish: whether a remote has the clone's branches, the commits its reflogs hold, and its tags is unknown, and the lead reports them as unknown, not as missing from a remote.",
-        'Say that Sum changed nothing, that unregistering removes only the registry line and deletes nothing, and that Sum will check again whenever the user asks.',
+        "- When step 5 fails, the advertised commits are missing or incomplete, so step 6's detached-HEAD test, step 7's reach and reflog tests, and step 8 cannot finish: whether a remote has a detached HEAD's commit, the clone's branches, the commits its reflogs hold, and its tags is unknown, and the lead reports them as unknown, not as missing from a remote.",
+        "Say that Sum changed nothing, that unregistering removes only the registry line, deletes nothing, and ends Sum's ability to check the clone or delete it, and that Sum will check again whenever the user asks while the project stays registered.",
         'Name no command, no step, and no order of steps for the user to take on the clone, and never say or imply that any action on it is safe, because a step that looks routine can itself lose the work the stop protects.',
-        'If the user asks how to clear a finding, explain what the finding is and what Git keeps there, and still recommend nothing destructive; what the user does in their own clone is theirs.',
+        'If the user asks how to clear a finding, explain what the finding is and what Git keeps there, and still name no command or step and call nothing safe; what the user does in their own clone is theirs.',
         'With every finding, offer to unregister instead.',
         'If the preflight was interrupted, or anything may have changed the clone since it ran, run it again instead of reusing an earlier read.',
     ],
@@ -659,6 +659,15 @@ class InstructionPackageTest(unittest.TestCase):
             # The withdrawn steps in the imperative: "delete the directory", "remove each named file, then collect garbage".
             + r"|(?<!not\s)(?<!\*)\b(?:delete|remove|push|prune|discard|drop|wipe|erase|trash|rm|clear|collect|expire)\s+" + target
             + r"|\bcollect\s+garbage\b|\bexpire\s+(?:every|the|all|its)\b|\bfetch\s+with\s+pruning\b|\bprune\s+now\b"
+            # Permission to recommend some steps, as "still recommend nothing destructive" read: any word for recommending or
+            # suggesting, and any step called non-destructive, harmless, reversible, or safe, or one that keeps or loses nothing.
+            + r"|\b(?:recommend\w*|suggest\w*|advis(?:e|es|ed|ing|able)|propos(?:e|es|ed|ing))\b"
+            + r"|\b(?:non-?)?(?:destructive|harmless|lossless|reversible|risky|riskless)\b|\b(?:be|been|being|is|are)\s+undone\b|\bcan\s+undo\b"
+            + r"|\bsafe(?:ly|st|r)?\s+(?:[\w'-]+\s+)?(?:steps?|commands?|actions?|options?|ways?|fix(?:es)?|resolutions?|routes?|paths?)\b"
+            + r"|\b(?:steps?|commands?|actions?|options?|ways?|fix(?:es)?|resolutions?)\s+(?:that|which)\s+(?:[\w'-]+\s+){0,2}?"
+            + r"(?:keeps?|preserves?|(?:lose|loses|discard|discards|destroy|destroys)\s+(?:nothing|no|work|data|all|every|the\s+work))\b"
+            + r"|\b(?:lose|loses|losing|discard|discards|destroy|destroys)\s+(?:nothing|no\s+(?:work|data|commits?))\b"
+            + r"|\bnothing\s+(?:that|which)\s+(?:[\w'-]+\s+){0,2}?(?:lose|loses|discard|discards|destroy|destroys|delete|deletes)\b"
             # A Git command that changes a clone, or a forced removal.
             + r"|\bgit\s+(?:push|gc|prune|reflog\s+expire|branch\s+-[dD]|worktree\s+(?:remove|prune)|clean|reset|stash|rm|fetch\s+(?:-p|--prune)|merge\s+--(?:abort|quit))\b|\brm\s+-[a-z]*f",
             re.I | re.M)
@@ -680,6 +689,35 @@ class InstructionPackageTest(unittest.TestCase):
         self.assertEqual(len(l4_texts["L4 feature rows"].splitlines()), 2)
         for name, text in l4_texts.items():
             self.assertEqual([match.group(0) for match in advice.finditer(text)], [], name)
+        # The stop report's rule is also pinned whole where the plan, the solution note, and the feature rows state it, with the
+        # plan's note on the Herdr app's Remove worktree, so a deleted sentence or a "no" turned into "the", which no pattern
+        # above can see, fails.
+        pinned = {
+            "plan": (plan, [
+                "- When the preflight stops, the lead's report says exactly what each finding is (the step, the path, ref, or object, and the count) and what it may hold that no remote has, names every step that did not run or could not finish and what is therefore unknown, and says that Sum changed nothing, that unregistering removes only the registry line, deletes nothing, and ends Sum's ability to check the clone or delete it, and that Sum will check again whenever the user asks while the project stays registered.",
+                '  It names no command, no step, and no order of steps for the user to take on the clone, and never says or implies that any action on it is safe; asked how to clear a finding, the lead explains what the finding is and what Git keeps there, and still names no command or step and calls nothing safe.',
+                '  Sum runs nothing to clear a finding, and no check changed when this rule replaced the named resolutions below.',
+                "- For the user: a clone that has been worked in usually stops the preflight, Sum then tells the user what it found and nothing more, and clearing it is the user's own Git work; a clone never worked in passes, unless its remote has changed since, the user's Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering is always available and deletes nothing.",
+                "  - Sum names no step to clear a finding (the lead's decision after review 5). Cost: a clone that has been worked in usually stops, Sum tells the user what it found and nothing more, and clearing it is the user's own Git work. The alternative, the lead naming routine steps with what each discards, was tried in repairs 2 to 4 and withdrawn, because each named step needed its own proof that it cannot lose work, and three reviews in a row found one that could.",
+                '- Removal: the app offers Remove worktree, a dialog that removes a linked worktree and blocks removal of a checkout it identifies as the main one; the removal preflight reports a linked worktree as a finding and names no step.',
+            ]),
+            "solution note": (note, [
+                'When the preflight stops, report what it found and nothing more.',
+                "Give each finding exactly as read (the step, the path, ref, or object, and the count) and what it may hold that no remote has; name every step that did not run or could not finish and what is therefore unknown; and say that nothing changed, that unregistering removes only the registry line, deletes nothing, and ends Sum's ability to check the clone or delete it, and that the check runs again whenever the user asks while the project stays registered.",
+                'Name no command, no step, and no order of steps for the user to take in the clone, and never say or imply that any action there is safe.',
+                "A clone that was worked in usually stops, and clearing it is the user's own Git work; one never worked in passes, unless its remote has changed since, a Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering stays available.",
+                "- expiring every reflog's unreachable entries, which also empties the stash list, because `refs/stash` keeps only the newest stash (on Git 2.54, three stashes became an empty stash list, and only the newest survived under `refs/stash`).",
+                "So the stop report names no step at all: it says exactly what was found and what did not run, and clearing a finding stays the user's own Git work.",
+                'The cost is convenience, not data: a worked-in clone usually stops, and Sum does not say how to clear it.',
+            ]),
+            "L4 feature rows": (l4_texts["L4 feature rows"], [
+                "| `native.projects-lifecycle-contract` | Projects clones a repository the user named (https or SSH URL only, exact source, no credentials, query, or fragment, never guessed) or creates a local repository with no remote, forge call, or push, at a validated projects/<name> directly inside the Sum checkout, refusing a taken name or identity and any existing destination, running none of the repository's code, recording only the identity the identity command prints, writing a made-here marker in a clone's Git directory and none in a created repository's, and registering only after success; it unregisters on the user's instruction and deletes only a clone Sum made in this Sum checkout, proven by a marker naming its real path and a matching recorded identity, so a directory Sum did not make, a created repository, whatever identity its line later records, and a checkout registered in place are never deleted; deletion follows the user's explicit instruction for that project, real-path and Git-directory checks, and a read-only preflight (no helper, HC terminal, or linked worktree; a Git directory holding only what a clone or Git's ordinary use writes, with no user hooks, extra configuration, or other files; an empty explicit-flag status with no skip-worktree or assume-unchanged entry and no symlink leading outside; live remote branches and tags from https or SSH remotes only; a reached detached HEAD; no operation in progress; no unreached local ref, stash, remote-tracking ref, or reflog entry, and no unreachable object of any type; tags advertised with the same unpeeled object ID; no initialized submodule or large-file store) that stops on any finding and reports exactly what it found and which steps did not run, naming no command or step for the user to take on the clone, never forcing, stashing, resetting, cleaning, fetching, pruning, expiring, or collecting garbage; the house-rules .mjs scan skips only the root projects/ directory | automated: tests/test_instruction_package.py, tests/test_house_rules.py | Static instruction contract and scan-scope check only; implementation: `skills/sum-projects/SKILL.md`, `.gitignore`, `tests/test_instruction_package.py`, `tests/test_house_rules.py`; live behavior remains `native.project-clones` |",
+                "| `native.project-clones` | With a private registry, the lead clones a repository the user named into projects/<name>, writes its made-here marker, and registers it, creates a local repository there with no marker, refuses a taken name and an existing destination, refuses deletion of a directory without a matching marker and identity and on each preflight finding, reporting what it found and naming no step for the user to take, deletes a clean clone, including a worked-in one once nothing in it is a finding, only on the user's explicit instruction, and only unregisters a created repository or a checkout registered in place; a space opened in projects/<name> shows in the Herdr app as that clone's own repository | manual: docs/ACCEPTANCE.md | Authenticated native transcript and a disposable repository required; the app's presentation of a clone is read from its documentation and worktree mod, not exercised; not-run here |",
+            ]),
+        }
+        for name, (text, lines) in pinned.items():
+            for line in lines:
+                self.assertIn(line, text.splitlines(), name)
 
         ignore = (ROOT / ".gitignore").read_text().splitlines()
         self.assertEqual(ignore[ignore.index("/projects/") - 1],
