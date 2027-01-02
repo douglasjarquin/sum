@@ -182,7 +182,7 @@ What L2 changed so the flow is the default without a per-task ask:
   - The default for approved change work is a draft PR, then independent review, then ready, with no per-task ask.
   - Read-only investigation, review, catch-up, and status requests deliver nothing.
   - A current user instruction for the task or repository ("don't push", "keep it local", "no PR") overrides the default, and so does a stricter delivery rule in the target repository's own instructions; the narrowest rule is followed.
-  - The builder, or a maintainer working directly, commits the owned paths, pushes the task branch (never the default branch), and opens a draft PR.
+  - The builder, or a maintainer working directly, commits the owned changes before the outgoing commits are reviewed, pushes only the task branch (never the default branch), and opens a draft PR on the task's first delivery; a later candidate for the same task is pushed to the same branch and the existing PR is read back by its recorded URL, with no second create.
     Because a PR is visible to others, it first confirms the remote is the target repository, the branch is the task branch, the commits and body hold no secrets or private operator text, and the body follows the PR template and PR body rules.
   - The lead, or the maintainer, has a separate reviewer inspect the frozen candidate under Work while the required checks run; a blocking finding keeps the PR a draft and supersedes the candidate.
   - When the candidate is `complete`, the lead, or the maintainer, re-reads the live PR, confirms its head equals the reviewed and checked identity, marks it ready, and reads back the non-draft state.
@@ -221,6 +221,9 @@ Settled in L2 (these were open in the plan; each choice is the more conservative
   - Only the user's direction adds reviewers, assignees, labels, milestones, projects, or mentions; a target repository rule that makes one mandatory without that direction stops the push and is reported.
   - The push names its remote and branch explicitly, and the PR URL is recorded with its repository, base, and head branch at creation; promotion and its undo name that URL, never the current branch, and repository, base, head branch, head commit, and draft state are read together before and after promotion.
   - A PR registered to an enrolled factory keeps the factory's upkeep rule for a PR already ready; the factory is unchanged.
+- Independent review 3 found that a branch push could publish more than the branch and that the flow had no commit step or second delivery, and repair 3 narrowed the flow again:
+  - The push remote must have exactly one effective push URL, read with `git remote get-url --push --all`, and the push disables following tags and submodule recursion and names fully qualified branch refs, because `push.followTags`, submodule recursion settings, and several push URLs can otherwise send tags, submodule commits, or copies elsewhere.
+  - The builder commits only the task's owned changes before the outgoing commits are reviewed; only the task's first delivery creates the draft PR, and a later candidate goes to the same branch and reads back the existing PR by its recorded URL.
 
 ### Lifecycle
 
