@@ -228,6 +228,27 @@ These choices were open or unstated in the plan; each is the more conservative o
 - Add's warning and never-move rule say that moving a main checkout *can* break its linked worktrees, following L1's review 3 on KD4, whose correction belongs to L1's branch.
 - The website skills page names `sum-projects` in a paragraph, as it does the factory, because its browser test fixes the four-procedure row list; `templates/README.md` gained one index line.
 
+### Settled in L4
+
+L4 built clone, create, unregister, and delete with its preflight in `skills/sum-projects/SKILL.md`, the `.gitignore` comment, and the house-rules scan exclusion with its test.
+It follows the removal preflight, scan exclusion, and worktree-link wording of the newest plan on L1's branch, which this copy predates.
+These choices were open, differed from the plan, or were narrowed by the lead's brief; each is the more conservative one.
+
+- Create is local only: `git init` at `projects/<name>`, with no remote, forge call, or push.
+  The plan's "Create with `gh`, then clone and add" is not built; creating a forge repository, adding a remote, or pushing stays a separate outward action that needs the user's explicit instruction naming the owner and visibility, and is never a default.
+- Clone accepts only an `https://`, `ssh://`, or SSH `host:path` source, exactly as the user gave it, and refuses other transports, local paths, a leading `-`, credentials, and a query or fragment; it runs `git clone -- <source> <destination>` with no other option and runs none of the repository's code.
+- A name that becomes a directory must also start with a letter or digit, so it is never `.`, `..`, or hidden, and an invalid default name leads to a question rather than a repaired name.
+- Only a sanitized identity, host and repository path, is shown or recorded, never a remote URL.
+  Clone and create record that identity in the new entry; the registry format that carries it arrives with L3's repair, so the two must be joined when the branches merge.
+- A clone is registered only after it succeeds and passes the checkout check; a conflict found on re-reading the registry, or a failed registry write, leaves the clone unregistered and reported, never deleted.
+- Delete resolves the target's real path, requires it to be a direct child of the Sum checkout's real `projects/` directory and the path the line names, refuses a symlinked target or `projects/`, and refuses a clone holding a symlink that leads outside it; it repeats those checks immediately before `rm -r`.
+- The preflight reads only live branches and tags (`ls-remote --branches --tags`), so forge-only refs such as pull-request heads neither count as evidence nor make every clone fail on missing objects.
+- Beyond the plan's seven steps, the preflight also stops on a merge, rebase, cherry-pick, revert, or bisect in progress, on an initialized submodule, and on a Git `modules` or `lfs` directory, because those hold state it does not compare with a remote.
+- Step 1 of the preflight names terminals in spaces the Herdr app made, and no step creates, removes, or changes a worktree or space.
+- The preflight does not read reflogs, local Git configuration, or hooks, so a commit reachable only from a reflog, or a customized hook, is not protected.
+- The Herdr app's presentation of a clone is stated as read from its documentation and worktree mod, not exercised.
+- `skills/README.md`'s index line now names clone, create, and remove; the website skills page still describes add only and was left unchanged.
+
 ### Lifecycle
 
 `skills/sum-projects/SKILL.md` owns every step; the lead performs them itself, because each is a short, consent-bound project operation, the way firstmate's hard rule 1 carves them out.
