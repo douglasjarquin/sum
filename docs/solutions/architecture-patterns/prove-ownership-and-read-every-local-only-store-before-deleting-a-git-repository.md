@@ -62,22 +62,29 @@ Then read every store of local-only state with a command configuration cannot hi
 - Working tree: explicit-flag status with `-c core.fsmonitor=false`, and every `git ls-files -v` line tagged `H ` (`S` is skip-worktree, a lowercase tag is assume-unchanged).
 - Commits: `git rev-list --all --reflog --stdin`, given `^<id>` on standard input for every advertised commit, prints nothing, which also covers stale remote-tracking refs and stashes.
   Pass the IDs on standard input with their own `^`: a command-line `--not` does not apply to standard input, so `rev-list <ref> --not --stdin` lists commits the remote has (on Git 2.54 it listed 3 where the `^` form listed 1).
-- Objects: `git fsck --unreachable --no-progress` prints no `unreachable` line of any type; an unreachable blob, tree, or tag can hold the only copy of work, such as content staged and then discarded.
+- Objects: `git fsck --connectivity-only --unreachable --no-progress` prints no `unreachable` line of any type, and any other line is a finding; an unreachable blob, tree, or tag can hold the only copy of work, such as content staged and then discarded.
 - Remotes: read fetch and push URLs with `git remote get-url --all` and `--push --all`, which expand `insteadOf`, and accept only `https://`, `ssh://`, or `host:path` addresses that do not point at the clone.
 
-When the preflight stops, name the user's routine resolution and what it discards, but never run it: push a local branch that is not reached or a local tag that no remote advertises, or delete it only when the user knows the remote already has its work (for example a branch whose pull request was squash-merged); fetch with pruning; put a branch on a commit held only by a reflog and push it, or else expire every reflog's unreachable entries now; collect garbage pruning now; or remove a named file.
-Never present any of them, or any deleting, pruning, or garbage collection, as safe while a step has not run or has not passed.
-Give them in that order, because garbage collection keeps whatever a branch or a reflog still holds (demonstrated: collecting first still stopped).
-Say that expiring every reflog's unreachable entries also empties the stash list: `refs/stash` keeps only the newest stash, and garbage collection then discards every older one (on Git 2.54, three stashes became an empty `git stash list`).
-A clone that was worked in usually needs some of these steps before it can be deleted; one never worked in passes, unless its remote has changed since, a Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering stays available.
-The last three have no routine resolution, since Git LFS's directory, hooks, and configuration key stay findings, removing a tracked link shows in status as a deletion, and colliding paths always show as a change.
-Whenever the clone will not be deleted, never suggest deleting its directory or call that safe: a preflight that stopped early, as at the Git-directory step, read none of the later stores, so the directory can hold the only copy of unpushed commits, stashes, or uncommitted work (independent review 4 showed this for a Git LFS clone).
-Say which step stopped and why, which checks did not run and what is therefore unknown, that unregistering removes only the registry line and deletes nothing, and that what to do with the directory is the user's decision.
+When the preflight stops, report what it found and nothing more.
+Give each finding exactly as read (the step, the path, ref, or object, and the count) and what it may hold that no remote has; name every step that did not run or could not finish and what is therefore unknown; and say that nothing changed, that unregistering removes only the registry line and deletes nothing, and that the check runs again whenever the user asks.
+Name no command, no step, and no order of steps for the user to take in the clone, and never say or imply that any action there is safe.
+A clone that was worked in usually stops, and clearing it is the user's own Git work; one never worked in passes, unless its remote has changed since, a Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering stays available.
 
 ## Why This Matters
 
 Each gap was a silent, unrecoverable loss: the deleted repository was either someone else's or held the only copy of the user's work.
 A stop rule such as "stop on anything uncertain" cannot fire on state no step reads, so the enumeration itself is the safety property.
+
+A stop is also only as safe as what it tells the user to do next.
+A step that reads as routine can lose exactly the work the stop protects, and each one needs its own proof that it cannot; repairs 2 to 4 of PR 479 named such steps, and three reviews in a row found a way to lose work through one:
+
+- deleting the directory after unregistering, where a preflight that stopped at the Git-directory step had read none of the later stores, so the directory could hold the only copy of unpushed commits, stashes, or uncommitted work (review 4, a Git LFS clone);
+- removing an unexpected Git-directory file, where `MERGE_AUTOSTASH`, left by `git merge --autostash` stopping on a conflict, held the only reference to the uncommitted changes, which the garbage collection named next deleted (review 5);
+- removing a linked worktree, which orphans every commit only its HEAD holds, so the same garbage collection deletes them (review 5);
+- expiring every reflog's unreachable entries, which also empties the stash list, because `refs/stash` keeps only the newest stash (on Git 2.54, three stashes became none).
+
+So the stop report names no step at all: it says exactly what was found and what did not run, and clearing a finding stays the user's own Git work.
+The cost is convenience, not data: a worked-in clone usually stops, and Sum does not say how to clear it.
 
 ## When to Apply
 
@@ -92,8 +99,8 @@ The hidden-flag clone, where the old status command printed nothing, stopped on 
 
 Repair 2's demonstration used one fake Sum checkout and local bare remotes.
 A staged-then-reset file, a deleted annotated tag, and a commit named only by `REBASE_HEAD` after the reflogs expired each stopped on `fsck` unreachable objects.
-A clone that was branched, committed, amended, pushed, squash-merged on the forge, and pulled stopped, and passed after the user deleted the branch, fetched with pruning, expired the reflogs, and collected garbage, with `info/refs` present and no Git internals deleted by hand.
-Clones left with `AUTO_MERGE` or `REBASE_HEAD` passed after the same steps, a clone never worked in passed, and every data-bearing case from repair 1 still stopped.
+A clone that was branched, committed, amended, pushed, squash-merged on the forge, and pulled stopped; once the scratch run had cleared its branch, remote-tracking ref, reflogs, and unreachable objects, it passed with `info/refs` present and no other Git-directory entry touched.
+Clones left with `AUTO_MERGE` or `REBASE_HEAD` passed after the same clearing, a clone never worked in passed, and every data-bearing case from repair 1 still stopped.
 
 ## Related
 
