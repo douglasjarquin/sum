@@ -211,12 +211,30 @@ Settled in L2 (these were open in the plan; each choice is the more conservative
   Finish already gives the lead the delivery accounting, and the factory's coordinator plays the same part.
 - A required check that runs only on a ready PR keeps the PR a draft as a recorded blocker, as in the factory gate, rather than being a reason to promote.
 
+### Settled in L3
+
+L3 built the registry format and add in `skills/sum-projects/SKILL.md`, intake resolution in Work's "Resolve the registered project", the registry template, and the task note's `Project` row.
+These choices were open or unstated in the plan; each is the more conservative one.
+
+- With no registry file, Work skips resolution and never mentions registration, so R1 holds exactly; with a registry, an unregistered repository is mentioned at most once (KD2).
+- Bracket tokens are reserved, and L3 defines and applies none; the lead tells the user once that a token has no effect, so no line carries authority before L5 and L6 define their fields.
+- Add also refuses a checkout already registered under another name, because two lines for one checkout would make resolution ambiguous; names are compared ignoring case.
+- A name is one word of letters, digits, `.`, `-`, or `_`, so a line parses without guessing and the name can later be a directory under `projects/`.
+- An unreadable registry stops resolution with a private report and one question instead of falling back to the working directory.
+- L3's registry records no repository identity, so "no longer that repository" is checked structurally: the path exists, is its Git checkout's top level, and is a main checkout.
+  Binding authority to a forge repository identity stays with L5's merge grant.
+- The task's resolved project holds for the rest of the task, including after Resume; only a new explicit user instruction changes it.
+- The `Project` row records name, checkout path, and resolution source; L5 and L6 add the merge grant and capacity.
+- Add's warning and never-move rule say that moving a main checkout *can* break its linked worktrees, following L1's review 3 on KD4, whose correction belongs to L1's branch.
+- The website skills page names `sum-projects` in a paragraph, as it does the factory, because its browser test fixes the four-procedure row list; `templates/README.md` gained one index line.
+
 ### Lifecycle
 
 `skills/sum-projects/SKILL.md` owns every step; the lead performs them itself, because each is a short, consent-bound project operation, the way firstmate's hard rule 1 carves them out.
 
 - **Add (register an existing checkout).**
   Confirm the name, path, description, merge authority, and capacity, stating each resolved default rather than asking from scratch.
+  As built in L3, add confirms the name, path, and description; merge authority and capacity join this step in L5 and L6.
   A merge grant names the forge repository identity read from the checkout's `origin`, and the user confirms that exact identity, not the name or path.
   Refuse a name already registered, a path that is not a Git checkout's top level, or a linked worktree as the path.
   Warn when another registered checkout has the same directory name, because the Herdr app would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
@@ -318,7 +336,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 | `skills/sum-finish/SKILL.md` | Default delivery flow; standing merge grant; Sum-made worktree cleanup only | L2, L5, L6 |
 | `skills/sum-projects/SKILL.md` (new), `.agents/skills/sum-projects`, `.claude/skills/sum-projects` (symlinks) | Registry format, fields, add, clone, create, remove, preflight | L3, L4 |
 | `templates/projects.md` (new) | Registry template with the format and the private-file rule | L3 |
-| `templates/task.md` | `Project` row: name, resolution source, merge grant, capacity | L3 |
+| `templates/task.md` | `Project` row: name, checkout path, and resolution source (L3); merge grant (L5) and capacity (L6) | L3, L5, L6 |
 | `skills/sum-review/SKILL.md` | None expected: reviewer briefs take the include through Work | - |
 | `AGENTS.md` (and its `CLAUDE.md` pointer) | List `sum-projects`; merge sentence already allows explicit delegation | L3 |
 | `skills/README.md`, `docs/architecture.md`, `docs/terminology.md`, `docs/routing.md` | Procedure list; optional-registry sentence; "Registered project" term; where `--project` and `--repository-limit` come from | L3, L6 |
