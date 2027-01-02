@@ -674,15 +674,15 @@ class InstructionPackageTest(unittest.TestCase):
             "When a counted writer reaches `closed`, count again and launch the project's oldest queued task, if any.",
             'A current user instruction for one task, such as "start it now", lets the lead launch that task\'s writer beyond N; record the instruction in the task note.',
             'It applies to that task only, changes no registry line, and its writer still counts toward N for every other task.',
-            'A registry line that is not an entry but whose square brackets hold a token starting with `max`, in any letter case, such as one with `max=0`, `max=02`, or two `max` tokens, never means no ceiling.',
-            "When its name or its path would resolve the request the way [Resolve the registered project](#resolve-the-registered-project) resolves an entry, the lead resolves nothing, even where that section would find the repository unregistered: it launches no writer for it, tells the user the line's ceiling cannot be read, and asks them to correct the line.",
+            'A registry line that is not an entry but whose square brackets hold a token starting with `max`, in any letter case, such as one with `max=0`, `max=02`, `MAX=2`, or two `max` tokens, never means no ceiling.',
+            "When its name, its path, or its recorded identity would resolve the request the way [Resolve the registered project](#resolve-the-registered-project) resolves an entry, the lead resolves nothing, even where that section would find the repository unregistered: it launches no writer for it, tells the user the line's ceiling cannot be read, and asks them to correct the line.",
             "Routing's admission limits apply on their own and are unchanged: a launch proceeds only when both this count and routing admit it, so the smaller ceiling wins.",
             'The lead never passes N to routing as `--repository-limit`, because routing refuses an admission whose limits differ from those of live reservations in the same namespace.',
         ])
         self.assertEqual(heading_section(work, '### Task worktree for a registered project'), [
             "Each task for a registered project gets one task worktree, which the lead creates before the task's first writer launches; the task's writers work there, never in the registered checkout itself unless the user says so for that task.",
             "A later writer of the same task, such as a repair worker after a review, works in that same worktree on the same branch, and launches only once the previous writer's row is `closed`; no writer of another task ever uses it.",
-            "Before naming it in a later writer's brief, the lead confirms checks 1 to 3 of [Finish's Sum-made worktrees](../sum-finish/SKILL.md#sum-made-worktrees) for it, without the token for one a Herdr worktree command made; when one fails, it stops and reports, and creates no other worktree for the task unless the user says so.",
+            "Before naming it in a later writer's brief, the lead confirms checks 1 to 3 of [Finish's Sum-made worktrees](../sum-finish/SKILL.md#sum-made-worktrees) for it, without the token for one a Herdr worktree command made, and that `hc ls` shows no live terminal whose working directory is inside it; when one fails, it stops and reports, and creates no other worktree for the task unless the user says so.",
             "Sum places the worktree where the Herdr app's New worktree would place a checkout of that branch, so the app finds it at one of its own locations; Sum reads the app's setting and never changes it.",
             'This covers only this computer: the registered checkout, the lead, and the Herdr app all run on it.',
             'For work on another machine, Sum creates no worktree there and says so.',
@@ -692,16 +692,11 @@ class InstructionPackageTest(unittest.TestCase):
             "2. Confirm the folders the app uses and that steps 3 to 6 still state the app's rule.",
             "   The app's home folder is `~/.config/herdr-app`, or the folder `HERDR_APP_HOME` names, and `~` is the user's home folder, each as the running app has them rather than as the lead's environment does.",
             "   `pgrep -x Herdr` must print one process ID, and `ps -E -ww -o command= -p <pid> | tr ' ' '\\n' | grep -E '^(HOME|HERDR_APP_HOME)='`, which prints only those two entries of the app's environment and never the rest, must show `HOME=` with the lead's `$HOME` and show `HERDR_APP_HOME=` only with the value the lead's environment sets, if any.",
-            "   Steps 3 to 6 were read from the worktree mod shipped with Herdr.app 0.1.21, `mods/worktree/main.js` in the app's home folder, where the functions `root`, `slug`, `git`, and `repoOf`, the method `create`, and the lines that call them or set the values they use build the path; the rest of that file does not.",
-            "   Run each command below in that file's folder; continue only when each prints the digest beside it:",
-            "   - `sed -n '/^async function root(userHome) {$/,/^}$/p' main.js | shasum -a 256` prints `b520920857c3ac10a7ae79e3fdfcf2addacd632535ad0c158aef544dddf28fb0`.",
-            "   - `sed -n '/^const slug = (branch) => {$/,/^};$/p' main.js | shasum -a 256` prints `09013be8a9ae1eaebd988e39851eb29351a6a509db3f94a6845cbb5436d6d26a`.",
-            "   - `sed -n '/^async function git(cwd, args, on, timeout) {$/,/^}$/p' main.js | shasum -a 256` prints `63d9e31fee30f70f16f7d8a737c66a1526926317dc30ec082597c31d4e129af6`.",
-            "   - `sed -n '/^async function repoOf(folder, on) {$/,/^}$/p' main.js | shasum -a 256` prints `6a8e446808e714209c31a7aa04b9424af97c2c05846a3bf850ae2bd26e398cb2`.",
-            "   - `sed -n '/^  async create() {$/,/^  }$/p' main.js | shasum -a 256` prints `3ded8fd66ea52604230af5386e1c76696caca9007ddf3e678c63b959e3a1ff50`.",
-            "   - `grep -E '\\b(root|slug|repoOf)\\b *(=|\\()|this\\.(on|root|repo|userHome) *=[^=]' main.js | shasum -a 256` prints `241728644476c0ef5c6cce5e8e12a0a105fd83e2c38fc300c2eede70bc706024`.",
-            '   An app update that changes only other parts of the file leaves these digests as they are.',
-            "   When the app is not running, its folders differ from the lead's, the folder or file is missing, a command fails, or a digest differs, stop and report that the app's worktree rule or folders must be read again; never adapt the rule.",
+            "   Steps 3 to 6 were read from the worktree mod shipped with Herdr.app 0.1.21, `mods/worktree/main.js` in the app's home folder.",
+            '   Continue only when `shasum -a 256` of that whole file prints `cf148b5dff6606639190aff3b3129e34981841fd1f25a166fcef202dd5a04d73`; any change to the file stops here, even one far from the path rule.',
+            "   When the app is not running, its folders differ from the lead's, the folder or file is missing, or the command fails, stop and report that the app's folders or worktree mod must be read again; never adapt the rule.",
+            "   When the digest differs, create no worktree: tell the user that the Herdr app's worktree mod has changed since Sum's rule was read, and ask once for the task whether to work in the registered checkout or to wait until Sum's rule is read again in maintenance.",
+            '   Infer nothing else from the difference, and never read the changed file to apply its rule.',
             "3. The root: read `settings.json` in the app's home folder, and never write it or any other file of the app.",
             "   With no such file, or when `worktrees` or `worktrees.directory` is absent or null, the value is the app's default, `~/.herdr/worktrees`; say that the default applies.",
             '   Otherwise the value is `worktrees.directory`.',
@@ -713,7 +708,8 @@ class InstructionPackageTest(unittest.TestCase):
             '   That holds only for a name made of ASCII letters, digits, `.`, `_`, `-`, and `/` that starts and ends with a letter or digit and that `git check-ref-format --branch <name>` prints unchanged.',
             "   The app's rule for other names has cases Sum does not compute, so choose a name in this form, or ask the user for one.",
             '6. The path is `<root>/<repository name>/<branch folder>`, used exactly, wherever the setting puts it.',
-            '   Refuse, creating nothing, when anything exists at that path, even a broken symlink, or when the branch already exists in the repository, checked out or not; never reuse a worktree the app or anyone else made.',
+            '   Refuse, creating nothing, when anything exists at that path, even a broken symlink, when the branch already exists in the repository, checked out or not, or when, for a checkout with an `origin`, `git -C <checkout> ls-remote --heads origin refs/heads/<branch>` fails or prints a line; never reuse a worktree the app or anyone else made.',
+            "   When the branch exists, Sum makes no worktree for it: the lead tells the user that the branch exists, that the app's own New worktree can open an existing local branch, and that they can say to work in the registered checkout for this task.",
             '7. Fetch the base branch, the one the task names, or else the one `git -C <checkout> ls-remote --symref origin HEAD` names on its `ref: refs/heads/<base>` line, or else one the user names, with `git -C <checkout> fetch origin +refs/heads/<base>:refs/remotes/origin/<base>`, and read its commit with `git -C <checkout> rev-parse --verify refs/remotes/origin/<base>^{commit}`.',
             '   With no `origin`, use the local base branch the task names and say it was not fetched.',
             '   Record the path and branch in the task note as an uncertain effect, then run `git -C <checkout> worktree add --no-track -b <branch> <path> <commit>`.',
@@ -745,6 +741,8 @@ class InstructionPackageTest(unittest.TestCase):
             '6. `git -C <path> symbolic-ref -q HEAD` prints `refs/heads/<branch>`, and `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge`, and `rebase-apply` do not exist at the paths `git -C <path> rev-parse --git-path <name>` prints.',
             '7. `git -C <path> submodule status --recursive` prints no line that starts with anything but `-`.',
             '8. Nothing lives only in the worktree: `git -C <path> for-each-ref refs/worktree refs/bisect` prints nothing, and `git -C <path> log -g --format=%H HEAD | git -C <path> rev-list --stdin --not --branches --tags --remotes` prints nothing.',
+            "9. The worktree's own Git directory, the one check 2 reads, holds only what `git worktree add` and ordinary commits, fetches, and rebases write there: run in it, `find . -mindepth 1` prints no entry but `./HEAD`, `./ORIG_HEAD`, `./FETCH_HEAD`, `./COMMIT_EDITMSG`, `./commondir`, `./gitdir`, `./index`, `./logs`, `./logs/HEAD`, `./refs`, and `./sum-worktree`.",
+            "   Anything else there, such as a `config.worktree` or an `info/sparse-checkout` the user set for this worktree, is the user's, and removal would delete it.",
             "Then run `git -C <checkout> -c core.fsmonitor=false worktree remove <path>`, never with `--force`, so a file-system monitor cannot answer Git's own check before it deletes.",
             'If Git refuses, report its error and leave the worktree.',
             'Read back that `git -C <checkout> worktree list --porcelain` no longer lists the path and that nothing exists there, record the removal in the task note, and report it.',
@@ -757,10 +755,11 @@ class InstructionPackageTest(unittest.TestCase):
             '- billing [max=2] - invoicing service and its admin UI (added 2027-01-01) github.com/acme/billing ~/src/billing',
             '```',
             'N is a whole number from 1 up, written in decimal digits with no sign or leading zero.',
+            'A token is a `max` token when the text before its first `=`, or the whole token when it has none, is `max` in any letter case, so `MAX=2` and `max` are `max` tokens, and only the lowercase `max=N` form is valid.',
             'A line without the token has no ceiling, and the token grants nothing: it never starts work, and the lead never treats it as a number of writers to reach.',
             "Set, change, or remove it only on the user's explicit instruction, in the moment, that names the project and, to set or change it, the number, at add or later; the lead never proposes or infers one.",
             "Before writing, refuse a value that is not such a number, including `0`, and a second `max` token; then replace the whole file as add's step 5 does, read the line back, and report it.",
-            'A line whose `max` token is not such a number, or that carries two, does not follow [the format](#format), so it is not an entry; [Work](../sum-work/SKILL.md#capacity-of-a-registered-project) never reads it as no ceiling and launches no writer for the project it names until the user corrects it.',
+            'A line whose `max` token is not in that form, or that carries two, does not follow [the format](#format), so it is not an entry; [Work](../sum-work/SKILL.md#capacity-of-a-registered-project) never reads it as no ceiling and launches no writer for the project it names until the user corrects it.',
         ])
 
         # The sections sit where L6 put them: Work's after intake resolution, Finish's last, Projects' last.
@@ -772,9 +771,9 @@ class InstructionPackageTest(unittest.TestCase):
         self.assertEqual(re.findall(r"^#+ .*$", skill, re.M)[-1], "## Capacity")
 
         # Every line that names max=N, the token file, or a worktree add, remove, or prune is one L6 owns, so such a rule added elsewhere fails.
-        owned_re = re.compile(r"max=|sum-worktree|worktree (add|remove|prune|move|repair)\b")
-        # A rule that removes a worktree or reads the app's worktree directory, in any wording these catch, is L6's too.
-        broad_re = re.compile(owned_re.pattern + r"|worktrees?\.directory|\.herdr/worktrees|worktree directory"
+        owned_re = re.compile(r"(?i:max)=|sum-worktree|worktree (add|remove|prune|move|repair)\b")
+        # A rule that removes a worktree, reads the app's worktree directory or worktree mod, or touches per-worktree configuration, in any wording these catch, is L6's too.
+        broad_re = re.compile(owned_re.pattern + r"|worktrees?\.directory|\.herdr/worktrees|worktree directory|worktree mod\b|config\.worktree"
                               r"|\bremov\w* (a|an|any|every|each|the|its|that) (\S+ )?worktrees?\b", re.I)
         capacity = heading_section(work, "### Capacity of a registered project")
         placement = heading_section(work, "### Task worktree for a registered project")
@@ -796,14 +795,14 @@ class InstructionPackageTest(unittest.TestCase):
                 "A [registered project](../skills/sum-projects/SKILL.md)'s `max=N` ceiling is applied by the lead before routing, as [Work](../skills/sum-work/SKILL.md#capacity-of-a-registered-project) describes, and is never passed as `--repository-limit`.",
             ],
             "docs/features/native.md": [
-                "| `native.capacity-worktrees-contract` | Projects defines an optional max=N token (a whole number from 1 up, set only on the user's explicit instruction, refused when invalid, granting nothing), and a line whose max token is invalid never means no ceiling; Work counts a registered project's writers from task notes before each launch, queues at N and says so, never exceeds N or stops a writer to make room, lets a current user instruction lift N for one task, leaves routing's limits unchanged and never passes N to routing; Work creates one task worktree per task only on this computer, which the task's later writers reuse one at a time, after checking for a Herdr worktree command, that the running app's folders are the lead's, and that the text of the installed worktree mod that builds the path still matches pinned digests, at the app's own location computed from its settings (read, never written), repository name, and a restricted branch-name form, refusing an existing path or branch and never forcing, and records it with a token; Finish removes only such a recorded worktree, after the PR is merged or closed or on the user's word, when the token, Git's worktree list, terminals, and clean, history, and submodule checks all pass with the file-system monitor off, with a non-forced remove that also turns the monitor off and no prune | automated: tests/test_instruction_package.py | Static instruction contract only; implementation: `tests/test_instruction_package.py`; placement was compared with the installed mod's own functions and create and remove were run on disposable repositories outside this map; live native behavior remains `native.capacity-worktrees` |",
+                "| `native.capacity-worktrees-contract` | Projects defines an optional max=N token (a whole number from 1 up, set only on the user's explicit instruction, refused when invalid, granting nothing), and a line whose max token is invalid never means no ceiling; Work counts a registered project's writers from task notes before each launch, queues at N and says so, never exceeds N or stops a writer to make room, lets a current user instruction lift N for one task, leaves routing's limits unchanged and never passes N to routing; Work creates one task worktree per task only on this computer, which the task's later writers reuse one at a time, after checking for a Herdr worktree command, that the running app's folders are the lead's, and that the whole installed worktree mod file still matches its pinned digest, asking the user once for the task when it does not, at the app's own location computed from its settings (read, never written), repository name, and a restricted branch-name form, refusing an existing path or a branch that exists locally or on origin and never forcing, and records it with a token; Finish removes only such a recorded worktree, after the PR is merged or closed or on the user's word, when the token, Git's worktree list, terminals, clean, history, and submodule checks, and the worktree's own Git directory all pass with the file-system monitor off, with a non-forced remove that also turns the monitor off and no prune | automated: tests/test_instruction_package.py | Static instruction contract only; implementation: `tests/test_instruction_package.py`; placement was compared with the installed mod's own functions and create and remove were run on disposable repositories outside this map; live native behavior remains `native.capacity-worktrees` |",
                 "| `native.capacity-worktrees` | With a registered project carrying max=1, the lead queues a second writer and says so, then launches it when the first closes; a repair writer for a task works in that task's existing worktree; the lead creates a writer's task worktree at the path the Herdr app's setting gives, without editing that setting, the app lists it under Open worktree, and Finish removes it only after delivery while every app-made worktree stays | manual: docs/ACCEPTANCE.md | Authenticated native transcript and a disposable repository required; the app's presentation of a Sum-made worktree is read from its worktree mod, not exercised; not-run here |",
             ],
         }
         self.assertEqual(len(owned["docs/features/native.md"]), 2)
         self.assertEqual(len(owned["skills/sum-work/SKILL.md"]), 5)
-        self.assertEqual(len(owned["skills/sum-finish/SKILL.md"]), 3)
-        self.assertEqual(len(owned["skills/sum-projects/SKILL.md"]), 3)
+        self.assertEqual(len(owned["skills/sum-finish/SKILL.md"]), 4)
+        self.assertEqual(len(owned["skills/sum-projects/SKILL.md"]), 4)
         for name, lines in owned.items():
             self.assertEqual([line for line in (ROOT / name).read_text().splitlines() if owned_re.search(line)], lines, name)
         for name in ("AGENTS.md", "CLAUDE.md", "skills/README.md", "skills/sum-review/SKILL.md", "skills/sum-resume/SKILL.md",

@@ -228,6 +228,8 @@ It first confirms each of these in the same moment, changing nothing, and at the
 6. `git -C <path> symbolic-ref -q HEAD` prints `refs/heads/<branch>`, and `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge`, and `rebase-apply` do not exist at the paths `git -C <path> rev-parse --git-path <name>` prints.
 7. `git -C <path> submodule status --recursive` prints no line that starts with anything but `-`.
 8. Nothing lives only in the worktree: `git -C <path> for-each-ref refs/worktree refs/bisect` prints nothing, and `git -C <path> log -g --format=%H HEAD | git -C <path> rev-list --stdin --not --branches --tags --remotes` prints nothing.
+9. The worktree's own Git directory, the one check 2 reads, holds only what `git worktree add` and ordinary commits, fetches, and rebases write there: run in it, `find . -mindepth 1` prints no entry but `./HEAD`, `./ORIG_HEAD`, `./FETCH_HEAD`, `./COMMIT_EDITMSG`, `./commondir`, `./gitdir`, `./index`, `./logs`, `./logs/HEAD`, `./refs`, and `./sum-worktree`.
+   Anything else there, such as a `config.worktree` or an `info/sparse-checkout` the user set for this worktree, is the user's, and removal would delete it.
 
 Then run `git -C <checkout> -c core.fsmonitor=false worktree remove <path>`, never with `--force`, so a file-system monitor cannot answer Git's own check before it deletes.
 If Git refuses, report its error and leave the worktree.
