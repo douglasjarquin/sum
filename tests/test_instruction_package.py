@@ -75,6 +75,7 @@ PROJECTS_LIFECYCLE = {
     ],
     '## Remove: unregister, or delete a clone': [
         'Unregistering and deleting are separate actions.',
+        'The lead performs both itself and launches no helper, because both read the registry, which helpers never read.',
         '*Unregister* removes one registry line and nothing else.',
         "Do it on the user's explicit instruction naming the project, by replacing the whole file as add's step 5 does, then read the registry back and report it.",
         'It never touches the checkout, its worktrees, or anything the Herdr app made.',
@@ -82,6 +83,7 @@ PROJECTS_LIFECYCLE = {
         '*Delete a clone* removes a repository Sum made under `projects/` in this Sum checkout, and then its line.',
         'A directory under `projects/` that Sum did not make is never deleted.',
         'A checkout registered in place is never deleted, moved, or modified by remove; it can only be unregistered.',
+        "A clone that has been worked in usually stops the preflight until the user takes routine steps that [the stop report](#removal-preflight) names; a clone never worked in passes, unless its remote has changed since or the user's Git template added files to it; and unregistering is always available and deletes nothing.",
         "Delete only on the user's explicit instruction, in the moment, that names that project and asks for deletion.",
         'When the user named the project and asked for deletion, state the exact path and ask nothing further; otherwise ask once whether to unregister only or also delete, stating the exact path.',
         'Either way, say that two things cannot be checked from the clone: a program outside HC, such as an editor, a server, or a shell, that has it open, and another repository made with `git clone --shared` or `--reference` that borrows its objects.',
@@ -89,11 +91,10 @@ PROJECTS_LIFECYCLE = {
         '   - The registry, read now, holds exactly one entry with that name, ignoring case, and that entry has no path.',
         '   - The name passes the check for [a name that becomes a directory](#repositories-under-projects).',
         "   - The Sum checkout's `projects/` directory, resolved to its real path, is the Sum checkout's real path followed by `/projects`.",
-        '   - The target is not a symlink, and its real path is that `projects/` directory followed by `/<name>`: a direct child that is the path the registry line names.',
+        '   - The target is not a symlink, and its real path is that `projects/` directory followed by `/<name>`, with `<name>` spelled as the registry entry spells it, not as the user typed it: a direct child that is the path the registry line names.',
         '   - The target passes [the checkout check](#check-a-checkout), and `git -C <path> rev-parse --path-format=absolute --git-dir` prints `<path>/.git`, which is a real directory, not a symlink or a file.',
         '   - [The made-here marker](#repositories-under-projects) is a regular file, not a symlink, that holds exactly one line, `<path>`.',
         "   - The entry's identity matches, as [Read the identity](#read-the-identity) defines a match, so an entry that records `no-remote` never does.",
-        '   - `find <path> -type l` lists no symlink whose target, once resolved, lies outside the clone.',
         '   When any of these fails, the target is not a clone Sum made here that it may delete: say which check failed, delete nothing, and offer only to unregister.',
         '2. Run the [removal preflight](#removal-preflight).',
         '3. Immediately before deleting, repeat step 1.',
@@ -106,20 +107,23 @@ PROJECTS_LIFECYCLE = {
         "`<path>` is the real path remove's step 1 checked, quoted for the shell, and the clone's Git directory is `<path>/.git`.",
         'The commands need Git 2.46 or later, for `ls-remote --branches`; on older Git that command fails, which stops removal.',
         'Run the steps in order; after a finding in step 3, run none of the later steps, because they would act on configuration that is not known.',
-        'A commit is *advertised* when step 5 lists it, and *reached* when `git -C <path> merge-base --is-ancestor <commit> <advertised>` succeeds for at least one advertised commit.',
+        "A commit is *advertised* when step 5 lists it, and *reached* when `git -C <path> rev-list --stdin <commit>` prints nothing while its standard input holds one line for each advertised commit: `^` followed by that commit's ID.",
+        'The advertised commits go on standard input, each with its own `^`, because a remote with many tags advertises too many for one command line, and a `--not` on the command line does not apply to standard input.',
         '1. Helpers and terminals: no task note records unfinished or queued work in the clone or any of its worktrees, and `hc ls` shows no live terminal whose working directory is inside them, in a space the Herdr app made or not.',
         '   `hc ls` lists only HC terminals, so a program outside HC is not checked, as remove says when it states the path.',
         '2. Worktrees: `git -C <path> worktree list --porcelain` lists only the clone itself.',
         "   Any linked worktree is a finding, including one the Herdr app made, which the user removes through the app's Remove worktree; Sum never removes it.",
-        '3. Git directory: it holds no entry other than `HEAD`, `config`, `description`, `hooks`, `index`, `info`, `logs`, `objects`, `packed-refs`, `refs`, `sum-projects-made`, `FETCH_HEAD`, `ORIG_HEAD`, and `COMMIT_EDITMSG`.',
-        '   Every entry in `hooks` ends in `.sample`, and `info` holds only `exclude`, with nothing but blank lines and lines that start with `#`.',
+        '3. Git directory: it holds no entry other than `HEAD`, `config`, `description`, `hooks`, `index`, `info`, `logs`, `objects`, `packed-refs`, `refs`, `sum-projects-made`, `FETCH_HEAD`, `ORIG_HEAD`, `COMMIT_EDITMSG`, `AUTO_MERGE`, and `REBASE_HEAD`.',
+        '   Every entry in `hooks` ends in `.sample`, `info` holds only `exclude` and `refs`, and `exclude` holds nothing but blank lines and lines that start with `#`.',
+        "   Git itself writes `AUTO_MERGE` after a rebase, cherry-pick, or revert, `REBASE_HEAD` after a rebase that stopped on a conflict, and `info/refs` when it collects garbage: the first two each name one object, which step 7 reads, and `info/refs` lists the refs that steps 7 and 8 read, so none of them holds anything of the user's.",
         '   `git -C <path> config --local --name-only --list` names only keys a clone writes: `core.repositoryformatversion`, `core.filemode`, `core.bare`, `core.logallrefupdates`, `core.ignorecase`, `core.precomposeunicode`, `remote.<remote>.url`, `remote.<remote>.fetch`, `branch.<branch>.remote`, and `branch.<branch>.merge`.',
-        "   Hooks, configuration, and other files there are the user's and no remote holds them, so any other entry or key is a finding.",
+        "   Any other hook, configuration key, or file there may be the user's, and no remote holds it, so any other entry or key is a finding.",
         '4. Working tree: `git -C <path> --no-optional-locks -c core.fsmonitor=false status --porcelain --ignored --untracked-files=all --ignore-submodules=none` exits zero and prints nothing, and every line `git -C <path> ls-files -v` prints starts with `H `.',
         "   The flags are explicit because configuration such as `status.showUntrackedFiles=no` or a submodule's `ignore` setting can hide entries, `--no-optional-locks` keeps the read from rewriting the index, and `core.fsmonitor=false` keeps a file-system monitor from answering for the working tree.",
         '   A tracked file marked skip-worktree, tagged `S`, or assume-unchanged, tagged with a lowercase letter, hides its local edits from status, so either is a finding.',
         '   Ignored files can hold configuration, data, or output the user wants, so any entry is a finding.',
-        '5. Live remote refs: `git -C <path> remote` names at least one remote, and for each one every URL that `git -C <path> remote get-url --all <remote>` and `git -C <path> remote get-url --push --all <remote>` print is an `https://` URL, an `ssh://` URL, or an SSH `[user@]host:path` address that does not point at the clone or anything inside it, and `git -C <path> ls-remote --branches --tags <remote>` succeeds, listing the branches and tags that remote advertises now.',
+        '   A symlink that `find <path> -type l` lists, whose target, once resolved, lies outside the clone, is a finding too, although `rm -r` removes only the link and never what it points to.',
+        '5. Live remote refs: `git -C <path> remote` names at least one remote, and for each one every URL that `git -C <path> remote get-url --all <remote>` and `git -C <path> remote get-url --push --all <remote>` print is an `https://` URL, an `ssh://` URL, or an SSH `[user@]host:path` address with no `::` that does not point at the clone or anything inside it, and `git -C <path> ls-remote --branches --tags <remote>` succeeds, listing the branches and tags that remote advertises now.',
         '   Read those URLs without showing them.',
         "   Remote-tracking refs are never the evidence, because one can still name a branch already deleted on the remote, and neither is a local path or the clone itself, because it advertises the clone's own refs.",
         '   A clone with no remote, a remote URL of any other kind, a remote that cannot be read, or an advertised commit that `git -C <path> cat-file -e <id>^{commit}` cannot find in the clone is a finding.',
@@ -127,15 +131,23 @@ PROJECTS_LIFECYCLE = {
         '   No merge, rebase, cherry-pick, revert, or bisect is in progress: `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge`, and `rebase-apply` do not exist at the paths `git -C <path> rev-parse --git-path <name>` prints.',
         "7. Local-only commits: in `git -C <path> for-each-ref --format='%(refname) %(objectname) %(objecttype)'`, every ref outside `refs/remotes/` and `refs/tags/`, such as a branch or a note, points at a reached commit.",
         '   A stash entry is a finding, and so is a ref that points at anything other than a commit or a tag.',
-        '   `git -C <path> rev-list --all --reflog --not <every advertised commit>` prints nothing, and `git -C <path> fsck --unreachable --no-progress` prints no line that starts with `unreachable commit`, so no commit survives only in a reflog, a remote-tracking ref, or a dropped stash.',
+        '   `git -C <path> rev-list --all --reflog --stdin`, given the advertised commits on standard input as for *reached*, prints nothing, so no commit survives only in a reflog, a remote-tracking ref, or a dropped stash.',
         '   A remote-tracking ref whose commit is not reached, such as one left after the remote deleted its branch, is therefore a finding, even though it is never the evidence.',
+        "   `git -C <path> fsck --unreachable --no-progress` prints no line that starts with `unreachable`, whatever the object's type, so nothing survives only as an unreachable commit, tree, tag, or blob, such as a file that was staged and then discarded before any commit.",
         '8. Tags: every local tag has a tag ref of the same name that a remote advertised in step 5 with the identical unpeeled object ID, the ID `git -C <path> for-each-ref refs/tags` prints and the one `git ls-remote` lists on the line without `^{}`.',
         "   A reached commit is not enough: an annotated tag's object and message exist only in the tag, so a local-only tag on an advertised commit is a finding, and so is a same-named tag whose advertised ID differs.",
         "9. Repositories inside: `git -C <path> submodule status --recursive` prints no line that starts with anything but `-`, and the clone's Git directory holds no `modules` or `lfs` directory.",
         '   An initialized submodule or stored large-file content can hold data this preflight does not compare with a remote, so either is a finding.',
         'Any finding, any command that fails where a step expects success, and any output the lead cannot interpret with certainty stops removal.',
         'Report it, change nothing, and keep the clone and its line until the user decides.',
-        'Never make the preflight pass by forcing, stashing, resetting, cleaning, fetching, pruning, or deleting anything; the user resolves each finding.',
+        'Never make the preflight pass by forcing, stashing, resetting, cleaning, fetching, pruning, expiring reflogs, collecting garbage, or deleting anything; the user resolves each finding.',
+        'When a finding has a routine resolution, name it in the report as a step the user can take and say what it would discard, but never take it; when several apply, name them in this order, because collecting garbage keeps what a branch or a reflog still holds:',
+        '- A local branch that is not reached, such as one whose pull request the forge squash-merged: the user deletes the branch, which discards it and, after the steps below, the commits only it holds.',
+        '- A remote-tracking ref that is not reached, or an advertised commit missing from the clone: the user fetches with pruning, which discards the remote-tracking refs of branches the remote deleted and, after the steps below, the commits only they hold.',
+        "- A commit held only by a reflog, as after an amend or a rebase: the user expires every reflog's unreachable entries now, which discards those entries, including every stash entry but the newest, and, after the next step, the commits only they hold.",
+        '- An unreachable object: the user collects garbage, pruning now, which discards every unreachable object, including content that was staged and then discarded before any commit.',
+        '- A named file, such as ignored build output, an untracked file, or a hook: the user removes it, which discards it.',
+        'Report any other finding with what its step says the user can do, if anything, and offer to unregister instead.',
         'If the preflight was interrupted, or anything may have changed the clone since it ran, run it again instead of reusing an earlier read.',
     ],
 }
@@ -602,8 +614,21 @@ class InstructionPackageTest(unittest.TestCase):
         self.assertEqual(skill[:len(frontmatter) + len("# Projects\n")], frontmatter + "# Projects\n")
         for heading, lines in PROJECTS_LIFECYCLE.items():
             self.assertEqual(heading_section(skill, heading), lines, heading)
-        # The skill never forces, stashes, resets, cleans, prunes, or rewrites a clone, and never names a Herdr command line or plugin.
-        self.assertNotRegex(skill, r"--force|rm -[A-Za-z]*f|git (stash|reset|clean|gc|prune|fetch|checkout|restore|update-index)\b|worktree (remove|prune)|`herdr\b|\bplugin")
+        # The skill never forces, stashes, resets, cleans, prunes, expires, deletes a branch, or rewrites a clone, and never names a Herdr command line or plugin.
+        self.assertNotRegex(skill, r"--force|rm -[A-Za-z]*f|git (stash|reset|clean|gc|prune|fetch|checkout|restore|update-index|reflog|branch\s+-[dD])\b|worktree (remove|prune)|`herdr\b|\bplugin")
+        # Outside sum-projects, every instruction line that names the root projects/ directory, a clone, or a recursive
+        # removal is one of these, so a clone or deletion rule added to Work, Finish, Resume, or AGENTS.md fails.
+        outside = re.compile(r"(?<![\w.-])projects/|\bclon(?:e|es|ed|ing)\b|\brm\s+-[A-Za-z]*r", re.I)
+        allowed = {
+            "skills/README.md": ["- [sum-projects](sum-projects/SKILL.md) keeps the operator's optional private registry of registered projects, registers an existing checkout in place, clones or creates a repository under the Sum checkout's `projects/` directory, and unregisters a project or, after a read-only preflight, deletes a clone it made there; the lead alone reads the registry, at intake."],
+            "README.md": ["2. Clone this repository into a separate path, enter it, and launch your chosen interactive agent there."],
+            "docs/update.md": ["3. Clone the new instruction distribution into a different path; start new tasks there from an existing supported HC-backed Herdr terminal."],
+        }
+        instruction_files = {*ROOT.glob("skills/**/*.md"), *ROOT.glob("templates/**/*.md"), *ROOT.glob("docs/*.md"), ROOT / "AGENTS.md", ROOT / "README.md"}
+        self.assertTrue({ROOT / name for name in allowed} <= instruction_files)
+        for path in sorted(instruction_files - {ROOT / "skills/sum-projects/SKILL.md"}):
+            name = path.relative_to(ROOT).as_posix()
+            self.assertEqual(list(filter(outside.search, path.read_text().splitlines())), allowed.get(name, []), name)
 
         ignore = (ROOT / ".gitignore").read_text().splitlines()
         self.assertEqual(ignore[ignore.index("/projects/") - 1],
