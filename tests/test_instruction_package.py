@@ -70,7 +70,7 @@ PROJECTS_LIFECYCLE = {
         '5. Tell the user the repository has no commit yet and needs a first commit before work can start in it, and say what [add](#add-register-an-existing-checkout-in-place) says for an identity of `no-remote`.',
         'Create makes a local repository only.',
         'It adds no remote, creates no repository on a forge, and pushes nothing.',
-        'A created repository has no made-here marker, so Sum only ever unregisters it and never deletes it, whatever identity its line later records and even after everything in it is pushed; the user deletes it.',
+        "A created repository has no made-here marker, so Sum only ever unregisters it and never deletes it, whatever identity its line later records and even after everything in it is pushed; unregistering deletes nothing, and what to do with its directory is the user's decision.",
         "Creating a forge repository, adding a remote, or pushing is a separate outward action that needs the user's explicit instruction naming the owner and visibility; it is never a default, and a stated default or proposal is never that instruction.",
     ],
     '## Remove: unregister, or delete a clone': [
@@ -83,8 +83,9 @@ PROJECTS_LIFECYCLE = {
         '*Delete a clone* removes a repository Sum made under `projects/` in this Sum checkout, and then its line.',
         'A directory under `projects/` that Sum did not make is never deleted.',
         'A checkout registered in place is never deleted, moved, or modified by remove; it can only be unregistered.',
-        "A clone that has been worked in usually stops the preflight until the user takes routine steps that [the stop report](#removal-preflight) names; a clone never worked in passes, unless its remote has changed since, the user's Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, or it tracks a symlink that leads outside it; and unregistering is always available and deletes nothing.",
-        'Sum never deletes a clone of either of the last two kinds: the preflight stops on [their findings](#removal-preflight), and the lead tells the user that Sum will not delete this clone and that they can delete the directory themselves after unregistering.',
+        "A clone that has been worked in usually stops the preflight until the user takes routine steps that [the stop report](#removal-preflight) names; a clone never worked in passes, unless its remote has changed since, the user's Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering is always available and deletes nothing.",
+        'Sum does not delete a clone while the preflight finds any of the last three, because no routine step resolves them.',
+        "Whenever Sum will not delete a clone, because a check below or the preflight stopped, the lead never calls deleting its directory safe, in words or by implication, and never suggests deleting it: it says which step stopped and why, which checks did not run and what is therefore unknown, that unregistering removes only the registry line and deletes nothing, and that what to do with the directory is the user's decision.",
         "Delete only on the user's explicit instruction, in the moment, that names that project and asks for deletion.",
         'When the user named the project and asked for deletion, state the exact path and ask nothing further; otherwise ask once whether to unregister only or also delete, stating the exact path.',
         'Either way, say that two things cannot be checked from the clone: a program outside HC, such as an editor, a server, or a shell, that has it open, and another repository made with `git clone --shared` or `--reference` that borrows its objects.',
@@ -113,7 +114,7 @@ PROJECTS_LIFECYCLE = {
         '1. Helpers and terminals: no task note records unfinished or queued work in the clone or any of its worktrees, and `hc ls` shows no live terminal whose working directory is inside them, in a space the Herdr app made or not.',
         '   `hc ls` lists only HC terminals, so a program outside HC is not checked, as remove says when it states the path.',
         '2. Worktrees: `git -C <path> worktree list --porcelain` lists only the clone itself.',
-        "   Any linked worktree is a finding, including one the Herdr app made, which the user removes through the app's Remove worktree; Sum never removes it.",
+        "   Any linked worktree is a finding, including one the Herdr app made; Sum never removes it, and no step here reads the work in it, so when the lead names the app's Remove worktree as the user's step, it says that this discards the worktree's directory and any work in it that no commit holds.",
         '3. Git directory: it holds no entry other than `HEAD`, `config`, `description`, `hooks`, `index`, `info`, `logs`, `objects`, `packed-refs`, `refs`, `sum-projects-made`, `FETCH_HEAD`, `ORIG_HEAD`, `COMMIT_EDITMSG`, `AUTO_MERGE`, and `REBASE_HEAD`.',
         '   Every entry in `hooks` ends in `.sample`, `info` holds only `exclude` and `refs`, and `exclude` holds nothing but blank lines and lines that start with `#`.',
         "   Git itself writes `AUTO_MERGE` after a rebase, cherry-pick, or revert, `REBASE_HEAD` after a rebase that stopped on a conflict, and `info/refs` when it collects garbage: the first two each name one object, which step 7 reads, and `info/refs` lists the refs that steps 7 and 8 read, so none of them holds anything of the user's.",
@@ -143,14 +144,15 @@ PROJECTS_LIFECYCLE = {
         'Any finding, any command that fails where a step expects success, and any output the lead cannot interpret with certainty stops removal.',
         'Report it, change nothing, and keep the clone and its line until the user decides.',
         'Never make the preflight pass by forcing, stashing, resetting, cleaning, fetching, pruning, expiring reflogs, collecting garbage, or deleting anything; the user resolves each finding.',
-        'When a finding has a routine resolution, name it in the report as a step the user can take and say what it would discard, but never take it; when several apply, name them in this order, because collecting garbage keeps what a branch or a reflog still holds:',
+        'When a finding has a routine resolution, name it in the report as a step the user can take and say what it would discard, but never take it, and never present it, or any deleting, pruning, or garbage collection, as safe while a step has not run or has not passed; when several apply, name them in this order, because collecting garbage keeps what a branch or a reflog still holds:',
         '- A local branch that is not reached, or a local tag that no remote advertises: the user pushes it, which keeps its work on the remote; only when the user knows the remote already has that work, such as a branch whose pull request the forge squash-merged, the user deletes it instead, which discards it and, after the steps below, the commits only it holds.',
         '- A remote-tracking ref that is not reached, or an advertised commit missing from the clone: the user fetches with pruning, which discards the remote-tracking refs of branches the remote deleted and, after the steps below, the commits only they hold.',
         "- A commit held only by a reflog, as after an amend or a rebase: when the user wants to keep it, they put a branch on it and push that branch; otherwise the user expires every reflog's unreachable entries now, which discards those entries, including every stash entry but the newest, and, after the next step, the commits only they hold.",
         '- An unreachable object: the user collects garbage, pruning now, which discards every unreachable object, including content that was staged and then discarded before any commit.',
         '- A named file, such as ignored build output, an untracked file, or a hook: the user removes it, which discards it.',
+        'Report which step stopped removal and why, and name every step that did not run or could not finish, with what is therefore unknown: after a finding in step 3, steps 4 to 9 did not run, so whether the clone holds uncommitted, untracked, or ignored work, commits or tags that no remote has, stashes, or unreachable objects is unknown.',
         'Two findings have no routine resolution: an `lfs` directory in step 3, with the hooks and configuration keys Git LFS writes beside it, and in step 4 a symlink leading outside the clone that `git -C <path> ls-files` lists.',
-        'For either, name no step to take: tell the user that Sum will not delete this clone and that they can delete the directory themselves after unregistering.',
+        'For either, name no step to take; as for every clone Sum will not delete, never suggest deleting the directory or call it safe, say that unregistering removes only the registry line and deletes nothing, and leave what to do with the directory to the user.',
         'Report any other finding with what its step says the user can do, if anything, and with every finding, offer to unregister instead.',
         'If the preflight was interrupted, or anything may have changed the clone since it ran, run it again instead of reusing an earlier read.',
     ],
@@ -633,6 +635,26 @@ class InstructionPackageTest(unittest.TestCase):
         for path in sorted(instruction_files - {ROOT / "skills/sum-projects/SKILL.md"}):
             name = path.relative_to(ROOT).as_posix()
             self.assertEqual(list(filter(outside.search, path.read_text().splitlines())), allowed.get(name, []), name)
+
+        # No L4 text tells the user they can delete a directory Sum will not delete, or calls deleting one safe:
+        # a preflight that stopped early read none of the later stores, so the directory can hold unpushed work.
+        advice = re.compile(
+            r"\b(?:user|they|you)\b(?:\s+(?:can|may|could|should|must|then))?\s+(?:delete|deletes|remove|removes)\s+"
+            r"(?:the\s+(?:directory|folder|clone|repository|checkout)\b|its\s+directory\b|it(?=\s*(?:themselves|yourself|by\s+hand|after|once|[.;]|$)))"
+            r"|\b(?:delete|remove)\s+(?:the|its|this)\s+(?:directory|folder|clone)\s+(?:yourself|themselves|by\s+hand)\b"
+            r"|\bsafe\s+to\s+(?:delete|remove)\b"
+            r"|\b(?:deleting|removing)\s+(?:the|its|this)\s+(?:directory|folder|clone)(?:\s+by\s+hand)?\s+is\s+safe\b",
+            re.I | re.M)
+        plan = (ROOT / "docs/plans/2027-01-01-2346-feat-sum-projects-plan.md").read_text()
+        l4_texts = {
+            "skills/sum-projects/SKILL.md": skill,
+            "plan, Settled in L4": "\n".join(heading_section(plan, "### Settled in L4")),
+            "solution note": (ROOT / "docs/solutions/architecture-patterns/prove-ownership-and-read-every-local-only-store-before-deleting-a-git-repository.md").read_text(),
+            "skills/README.md": (ROOT / "skills/README.md").read_text(),
+            "web skills page": (ROOT / "web/src/pages/skills/index.astro").read_text(),
+        }
+        for name, text in l4_texts.items():
+            self.assertEqual(advice.findall(text), [], name)
 
         ignore = (ROOT / ".gitignore").read_text().splitlines()
         self.assertEqual(ignore[ignore.index("/projects/") - 1],
