@@ -80,7 +80,9 @@ D3 answers P2 differently from firstmate: the user wants one delivery flow that 
   `docs/routing.md` already places the operator's private routing policy at `~/.config/sum/routing.json`, mode `0600`.
   The registry is `~/.config/sum/projects.md` and the include is `~/.config/sum/brief-include.md`, same mode, never committed.
 - KD4. **Registered paths are never moved.**
-  A linked worktree's `.git` file, including one the Herdr app made, records its main checkout's absolute path, so moving a main checkout breaks its worktrees.
+  By default a linked worktree's `.git` file, including one the Herdr app made, records its main checkout's absolute path, so moving a main checkout can break its worktrees' links.
+  Git can link with relative paths instead (`git worktree add --relative-paths`, or `worktree.useRelativePaths`), and `git worktree repair` can reconnect moved checkouts, but Sum does not rely on either.
+  Sum never moves a registered checkout, whatever its worktrees' link style.
   Only repositories Sum clones go to `projects/<name>` inside the Sum checkout (D2); an existing checkout is registered where it is and never moved into `projects/`.
 - KD5. **Each authority change is a separate layer.**
   The default delivery flow and standing merge authority change Finish's policy and need independent root review; each ships as its own PR.
@@ -138,7 +140,7 @@ The removal preflight and capacity count are a handful of read-only `git` and `h
 | Added | `(added YYYY-MM-DD)` | The add date | Set once at add | None | None |
 | Identity | `<host>/<owner>/<repo>` after the date, read from `origin` without credentials, query, or fragment; `root:<commit>` without `origin`; or `no-remote` without `origin` or commit | None; required | Set at add from the checkout; rewritten only on the user's explicit word in answer to the identity question | Before dispatch, compared with the live checkout's identity; a mismatch, or an identity that cannot be verified (including `no-remote` and a `root:` identity that more than one line records), produces one question that offers to record the live identity, asked at most once per task for the same live identity unless that identity cannot tell a replaced checkout apart; identification only, never authority | Work's intake resolution |
 | Path | Absolute or `~/` path at line end, only for a checkout registered in place | Omitted: `projects/<name>` inside the Sum checkout, for a clone Sum made | The user, at add; never rewritten to move a checkout | Source checkout for helper worktrees; removal target; `--project owner/repo` for routing is read from this checkout's `origin`, as today | Work's worktree rule; routing's `--project` |
-| Merge authority | `+merge=<host>/<owner>/<repo>`, the forge repository identity the user confirmed when granting it | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; before merging it re-reads the live PR and merges only when the PR's base repository equals the granted identity and its target branch and head equal the reviewed ones, otherwise it withholds the merge and reports the mismatch; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
+| Merge authority | `+merge=<host>/<owner>/<repo>`, the forge repository identity the user confirmed when granting it | Off | Only the user, explicitly; the lead never proposes it | Finish may merge a PR that is green, fully checked and reviewed, and in scope; before merging it re-reads the live PR and proceeds only when the PR's base repository equals the granted identity and its target branch and head equal the reviewed ones, otherwise it withholds the merge and reports the mismatch; the merge itself is conditional on the reviewed head SHA and enforced by the forge (on GitHub, `gh pr merge --match-head-commit <sha>`), and is withheld when the forge cannot enforce that condition; never red or with a required check unreported; never destructive, irreversible, security-sensitive, or a production deployment; reports the merged URL | AGENTS.md "Only the user merges or authorizes production changes unless they explicitly delegated that action"; Finish's "for this task" wording widens to a standing project grant (D4) |
 | Capacity | `max=N`, a positive integer | None: uncapped | The user | Before launching a builder for the project, count that project's live builders from task notes and `hc ls` working directories; at the cap, record the work as queued and launch nothing; when routing reservations are in use, pass `--repository owner/repo --repository-limit N` | Routing's per-repository reservation limit; factory lane limits are unaffected |
 
 Delivery is not a field (D3): approved change work, registered or not, uses the default flow in "Default delivery flow" below, and read-only investigation delivers nothing.
@@ -296,7 +298,7 @@ These choices were open or unstated in the plan; each is the more conservative o
   As built in L3, add confirms the name, path, description, and the sanitized identity from `origin`; merge authority and capacity join this step in L5 and L6.
   A merge grant names the forge repository identity read from the checkout's `origin`, and the user confirms that exact identity, not the name or path.
   Refuse a name already registered, a path that is not a Git checkout's top level, or a linked worktree as the path.
-  Warn when another registered checkout has the same directory name, because the Herdr app would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
+  Warn when another registered checkout has the same directory name, because for an ordinary checkout the Herdr app names the repository after that directory (see "Worktrees, clones, and the Herdr app") and would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
   Append the line with its path.
   Two-way door: a private file edit on the user's instruction.
 - **Clone.**
@@ -323,12 +325,22 @@ Removal preflight, all read-only:
 
 1. Task notes and `hc ls`: no unfinished assignment, queued work, or live terminal whose working directory is in the checkout or any of its worktrees.
 2. `git worktree list`: no linked worktree at all, including ones the Herdr app made; the user removes those through the app's Remove worktree, and Sum never does.
-3. `git status --porcelain --ignored` in the checkout: clean, with no untracked and no ignored files.
+3. `git --no-optional-locks status --porcelain --ignored --untracked-files=all --ignore-submodules=none` in the checkout: clean, with no untracked and no ignored files and no modified submodule.
+   The flags are explicit because a user's configuration, such as `status.showUntrackedFiles=no` or a submodule's `ignore` setting, can otherwise hide entries.
    Ignored files can hold local configuration, data, or build output the user wants, so any entry is a finding.
-4. Detached HEAD: if `HEAD` is detached, its commit is reachable from a remote-tracking ref.
-5. Local-only refs: no local branch ahead of its upstream or without one, no tag, note, or other ref outside `refs/remotes/` whose commit no remote-tracking ref reaches, and no stash entries.
+   A nonzero exit from the command is a finding, never a clean result.
+   `--no-optional-locks` keeps the step read-only, because plain `git status` may write a refreshed index.
+4. Live remote refs: `git ls-remote <remote>` for every configured remote lists the refs that remote advertises now.
+   Remote-tracking refs are never the evidence, because one can still name a branch already deleted on the remote.
+   A remote that cannot be read, a clone with no configured remote, or an advertised commit missing from the clone, so that reachability cannot be computed locally, is a finding.
+5. Detached HEAD: if `HEAD` is detached, its commit is reachable from a commit that step 4 found advertised.
+6. Local-only refs: no local branch, note, or other ref outside `refs/remotes/` and `refs/tags/` whose commit no commit advertised in step 4 reaches, and no stash entries.
+7. Tags: every local tag has a tag ref of the same name that a remote advertised in step 4 with the identical unpeeled object ID, the ID `git for-each-ref refs/tags` prints and the one `git ls-remote` lists on the line without `^{}`.
+   A reachable commit is not enough: an annotated tag's object and message exist only in the tag, so a local-only tag on an advertised commit is a finding, and so is a same-named tag whose advertised ID differs.
+   A local ref that points at anything other than a commit or a tag is a finding.
 
 Any finding, and any result the lead cannot interpret with certainty, stops removal: the lead reports it and preserves the clone until the user decides.
+The live read belongs to the same preflight as the deletion; if the preflight is interrupted, or anything changes the clone after it, the lead runs it again instead of reusing an earlier read.
 Only after a clean preflight does the lead delete the checkout directory and its line.
 A registry line whose path no longer exists is removed on the user's word so the registry matches reality.
 
@@ -346,34 +358,43 @@ What that means:
   `tests/test_house_rules.py` walks the whole Sum checkout for hand-written `.mjs` files and fails on any outside its grandfathered set, so a clone under `projects/` holding its own `.mjs` file fails Sum's suite even though Git ignores it.
   The clone layer excludes only the root `projects/` directory from that scan, not every directory named `projects`, and adds coverage with a clone under `projects/` that contains such a file.
 - The clones follow the Sum checkout.
-  If the user replaces or moves the Sum checkout, as happened once at the HC cutover, the clones move or are left behind with it, and every linked worktree of a moved clone (app-made ones included) breaks (KD4).
+  If the user replaces or moves the Sum checkout, as happened once at the HC cutover, the clones move or are left behind with it, and the linked worktrees of a moved clone (app-made ones included) can lose their link to the clone, as they do with Git's default absolute links (KD4).
   Sum never moves the Sum checkout; the lead says this once when the first clone is made.
 - KD4 and in-place registration are unchanged: existing checkouts stay where they are, and only new clones go to `projects/`.
 - The registry keeps a path column only for in-place registrations (see "The model").
-- The Herdr app's worktree mod names a repository after its main checkout's basename, so `projects/billing` is the app's repository `billing`, and its worktrees go to `<worktrees.directory>/billing/<slug(branch)>`, outside the Sum checkout.
-- The clone's path sits inside the Sum checkout, but the app does not group by path.
-  Its `AGENTS.md` says an unnamed space is called after its first terminal's repository and the default sidebar nests worktree spaces under their repository's space, and the mod finds the repository with `git rev-parse --show-toplevel` and `--git-common-dir` in the folder.
-  A space in `projects/billing` therefore resolves to the clone's own repository `billing`, not to Sum.
-  This was read from the docs and mod source, not exercised in the app; the clone layer confirms it in the app before it ships.
+- The Herdr app's worktree mod names an ordinary checkout's repository after its directory (exceptions are in "Worktrees, clones, and the Herdr app"), so `projects/billing` is the app's repository `billing`, and its worktrees go to `<worktrees.directory>/billing/<slug(branch)>`, outside the Sum checkout unless the user points that setting inside it.
+- The mod finds a folder's repository by running `git rev-parse --show-toplevel` and `--git-common-dir` in that folder, so in a space at `projects/billing` it acts on the clone's repository, not on Sum's.
+  The app's `AGENTS.md` says an unnamed space is called after its first terminal's repository and that the default sidebar nests worktree spaces under their repository's space; the clone layer confirms in the app that a space in `projects/billing` shows as `billing` before it ships.
 
 ### Worktrees, clones, and the Herdr app
 
-Read-only inspection of the installed app (Herdr.app 0.1.21, HC 0.1.23): the app's `settings.json` documents only one placement setting, `worktrees.directory` (default `~/.herdr/worktrees`), used by its shipped `worktree` mod.
-That mod names a repository after its main checkout's basename, creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add` from the current `HEAD`, lists with `git worktree list --porcelain`, removes with `git worktree remove` (adding `--force` after confirming a dirty tree or submodules), and opens an unnamed space that nests under its repository's main checkout.
-The app has no project list, no clone directory, and no clone command.
-HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, and the app's New worktree is a user-interface action, so Sum cannot ask Herdr to create a worktree today.
-A terminal appears in the app only when it carries `herdr.space` and `herdr.tab` labels; the lead terminal here carries them, and its HC-launched helper does not.
+This plan states only the Herdr app behavior its design depends on.
+Every such statement was read from the installed Herdr.app 0.1.21, its `AGENTS.md` and its shipped `mods/worktree/main.js`, and from HC 0.1.23; none was exercised live.
+The layer that places worktrees (L6) re-reads that source, at whatever version is then installed, before relying on any of it.
+
+- Placement setting: the worktree mod reads `worktrees.directory` from the app's `settings.json`, default `~/.herdr/worktrees`.
+  The mod normalizes and expands that value by its own rule, resolving a home-relative value against the home folder of the space's machine.
+  The layer that places worktrees (L6) computes the directory with the app's own rule, read from the installed source at that time, never from this summary.
+- Worktree path: the mod creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add`.
+  `slug` is the app's own rule for deriving a folder name from the branch name.
+  L6 computes it with that rule, read from the installed source at that time, never from this summary.
+- Repository name: `<repo>` is the last component of the main checkout's path, which the mod takes from `git rev-parse --path-format=absolute --git-common-dir` with a trailing `/.git` removed.
+  For an ordinary checkout, whose `.git` directory sits inside it, that is the checkout directory's name.
+  When the resolved main path ends in `/.bare`, the mod uses the parent directory's name instead, so a checkout whose common Git directory is `/src/billing/.bare` is named `billing`.
+- No programmatic creation: HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, so native HC gives Sum no way to ask Herdr to create a worktree today.
+- Removal: the app offers Remove worktree, a dialog that removes a linked worktree and blocks removal of a checkout it identifies as the main one; the removal preflight points the user to it for app-made worktrees.
+- Labels: the app's `AGENTS.md` says a terminal carrying `herdr.space` and `herdr.tab` labels shows up in the app's window.
 
 | Where firstmate decides placement or presentation | Firstmate | What Sum does |
 | --- | --- | --- |
-| Clone location | Flat under the home's `projects/` | Flat under `projects/` inside the Sum checkout (D2); existing checkouts stay where they are (KD4). The app has no competing clone convention. |
+| Clone location | Flat under the home's `projects/` | Flat under `projects/` inside the Sum checkout (D2); existing checkouts stay where they are (KD4). |
 | Worktree location | Treehouse pools, a separate tool, lease and return slots; spawn asserts the worker is not in the primary checkout | No pool and no Treehouse. Work's "Use Git worktrees and separate branches for concurrent writers" stays. Sum-made worktrees of a registered project use the same plain `git worktree add` at the app's own location, `<worktrees.directory>/<repo>/<slug(branch)>`, reading the setting and never changing it (D5). If Herdr gains a worktree command, Sum switches to it. |
 | Worktree cleanup | Teardown returns or destroys its own pool slot after a landed-work proof | Finish removes only worktrees Sum recorded creating in the task note, never with `--force` on dirty or unpushed work; anything unrecorded, including every app-made worktree, is not Sum's. |
 | Presentation in Herdr.app | `config/hc-spaces`: label task terminals with `herdr.space` per home or per project; never name a space | Leave out: Sum helpers stay parent-linked, unlabeled children, and Sum creates, names, labels, or closes no space. |
 | Clone freshness | Fast-forward clean default-branch clones at session start and after merges | Leave out: it writes to checkouts the app shows, and Sum has no session start. |
 | Removal | Refuse while linked worktrees exist | Same, and app-made worktrees count; Sum never removes them. |
 
-Known conflict: if Sum and the app's New worktree pick the same branch, Git refuses the second checkout and the app shows its error; nothing is lost.
+Known conflict: if Sum and the app's New worktree pick the same branch, Git refuses whichever checkout comes second, and when that is the app's, its dialog shows Git's error; nothing is lost.
 
 ### Names
 
@@ -409,7 +430,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 
 ### Assumptions
 
-- The app's behavior is as its installed `AGENTS.md` and `mods/worktree/main.js` describe; nothing was created, opened, or removed to confirm it.
+- The Herdr app behaves as "Worktrees, clones, and the Herdr app" states; that section says how it was read and when it must be read again.
 - Helpers load the target repository's `AGENTS.md` or `CLAUDE.md` when launched in its worktree; this holds for the harnesses Sum names but is harness behavior, not Sum's.
 - Firstmate's text was read at one commit; later changes are not tracked.
 
@@ -421,6 +442,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 - Clones inside the Sum checkout share its fate: replacing the Sum checkout strands or moves them and breaks their linked worktrees.
 - The default flow pushes and opens draft PRs for approved change work without a per-task ask; a user who wanted a task kept local must say so in that task.
 - A standing merge grant could follow a name or path to a different repository after an `origin` change or a switch of Sum checkout; binding it to the confirmed forge repository identity and rechecking the live PR before merging is the guard.
+- A push between Finish's live read and its merge could substitute an unreviewed head; a forge-enforced merge condition on the reviewed head SHA, withheld where the forge cannot enforce it, is the guard.
 
 ---
 
@@ -448,7 +470,7 @@ Verified by the package test and a manual transcript: register a checkout, then 
 ### L4. Clone, create, and remove
 
 Delivers R7 and the lifecycle above, including clones under `projects/`, the preflight, and the `.gitignore` comment.
-Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, a linked worktree, a detached commit no remote reaches, an unpushed branch, a local-only tag, and a stash, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
+Verified by a disposable local repository: clone into a scratch Sum checkout's `projects/`, add, refuse a duplicate, refuse removal with a dirty file, an ignored file, an untracked file while `status.showUntrackedFiles=no` is set, a modified submodule whose `ignore` setting is `all`, a linked worktree, a detached commit no remote reaches, a detached commit whose remote branch was deleted while its remote-tracking ref remains, an unreachable remote, an unpushed branch, a stash, and, as cases separate from an unreachable commit, a local-only annotated tag on a commit a remote branch advertises and a same-named tag whose advertised object ID differs, then remove cleanly; `create` is exercised only in the user's presence because it is a one-way door.
 It also changes `tests/test_house_rules.py` as "Clones inside the Sum checkout" describes.
 Before it ships, confirm in the Herdr app that a space opened in `projects/<name>` shows as that clone's own repository, as the app's docs and mod source indicate.
 
@@ -457,6 +479,11 @@ Before it ships, confirm in the Herdr app that a space opened in `projects/<name
 Delivers `+merge=<host>/<owner>/<repo>` in Finish, with the red, unreported-check, destructive, irreversible, security-sensitive, and production exclusions.
 The grant is bound to the forge repository identity the user confirmed, not to the project's name or path.
 Before merging, Finish re-reads the live PR and withholds the merge and reports when its base repository, target branch, or head differs from the granted identity and the reviewed candidate.
+A push between that read and the merge could substitute an unreviewed head, so the merge is conditional on the reviewed head SHA and the forge enforces the condition.
+On GitHub that is `gh pr merge --match-head-commit <reviewed-sha>`, which `gh pr merge --help` (gh 2.108.0) describes as the "Commit SHA that the pull request head must match to allow merge".
+Finish merges directly and never passes `--auto` or `--admin` under a standing grant.
+It withholds the merge and reports when the condition cannot be enforced: a forge or `gh` without such a check, or a target branch that requires a merge queue, where the help says the command enables auto-merge or enqueues the PR instead of merging, and how the head condition carries into those paths is not confirmed.
+The manual transcript includes a push after the live read and shows the conditional merge refused.
 Verified by text tests and a manual transcript on a disposable repository; never exercised on a real project to manufacture evidence.
 
 ### L6. Capacity and worktree placement
