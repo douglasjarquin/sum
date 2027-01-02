@@ -301,10 +301,15 @@ These choices were open, differed from the plan, or were narrowed by the lead's 
 - A name that becomes a directory must also start with a letter or digit, so it is never `.`, `..`, or hidden, and an invalid default name leads to a question rather than a repaired name.
 - Only the identity the identity command prints is shown or recorded, never a remote URL.
   After L3's repair was merged in, clone states the source reduced by the identity rules, confirms the identity command prints it after cloning, and writes it as the line's identity field; create records `no-remote`.
-- Deletion needs positive evidence that Sum made the repository in this Sum checkout: a made-here marker, `sum-projects-made` in the repository's Git directory, holding the repository's real path, written only by clone and create right after making it.
+- Deletion needs positive evidence that Sum made the repository in this Sum checkout: a made-here marker, `sum-projects-made` in the repository's Git directory, holding the repository's real path, written only by clone right after cloning it; create writes none.
   Remove deletes only when that marker names the target's current real path, the registry entry has no path, and its identity matches the live one; otherwise it only offers to unregister.
   The registry is shared by every Sum checkout on the machine while `projects/` belongs to each, so a pathless line alone could point at a directory the user placed in another checkout; the marker closes that, because Git never copies a Git directory's own files in a clone.
-  Consequences: a created repository, whose line records `no-remote`, is never deleted, and after the Sum checkout moves its repositories can only be unregistered.
+  Consequences: a created repository has no marker and is never deleted, and after the Sum checkout moves its repositories can only be unregistered.
+- Final L3 added an identity update that can replace a created repository's `no-remote` with the identity the user records, which would have let a created repository pass remove's provenance check once fully pushed.
+  The lead chose that create writes no made-here marker, so Sum only ever unregisters a created repository, whatever identity its line later records.
+  Its cost: Sum never removes a repository it created, even after it is fully pushed; the user deletes it.
+  This is a choice for the user to confirm.
+- After final L3 was merged in, clone, create, remove, and the preflight run each Git command with the environment reset L3's checkout check requires, and clone's duplicate-identity refusal uses L3's match, which compares the host ignoring case.
 - A clone is registered only after it succeeds and passes the checkout check; a conflict found on re-reading the registry, or a failed registry write, leaves the clone unregistered and reported, never deleted.
 - Delete resolves the target's real path, requires it to be a direct child of the Sum checkout's real `projects/` directory and the path the line names, with its Git directory a real `.git` directory inside it, refuses a symlinked target or `projects/`, and refuses a clone holding a symlink that leads outside it; it repeats those checks immediately before `rm -r -- <path> </dev/null`, so macOS `rm` never prompts for write-protected object files.
 - The preflight reads only live branches and tags (`ls-remote --branches --tags`), so forge-only refs such as pull-request heads neither count as evidence nor make every clone fail on missing objects.
