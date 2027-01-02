@@ -282,8 +282,10 @@ What that means:
 
 Read-only inspection of the installed app (Herdr.app 0.1.21, HC 0.1.23): the app's `settings.json` documents only one placement setting, `worktrees.directory` (default `~/.herdr/worktrees`), used by its shipped `worktree` mod.
 That mod names a repository after its main checkout's basename and creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add`, checking out an existing branch as it is or starting a new branch at the current checkout's `HEAD`.
-It lists with `git worktree list --porcelain`, and removes with `git worktree remove`, adding `--force` when the tree is dirty or has submodules, after the person confirms a dialog that warns about uncommitted changes and unpushed submodule commits.
-It then opens an unnamed space that nests under its repository's main checkout.
+After successful creation, the mod opens an unnamed space that nests under its repository's main checkout.
+It lists with `git worktree list --porcelain`.
+To remove, the person confirms a dialog, which warns about uncommitted changes or unpushed submodule commits only when it finds them.
+The mod then closes the space the dialog was opened from, waits for its terminals to stop, and runs `git worktree remove`, adding `--force` when the tree is dirty or has submodules; removal opens no space.
 The app has no project list, no clone directory, and no clone command.
 HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, and the app's New worktree is a user-interface action, so Sum cannot ask Herdr to create a worktree today.
 The app's `AGENTS.md` says a terminal carrying `herdr.space` and `herdr.tab` labels shows up in the app; `hc get` shows that the lead terminal here carries them and its HC-launched helper does not.
