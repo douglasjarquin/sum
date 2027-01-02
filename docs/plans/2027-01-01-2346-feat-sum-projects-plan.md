@@ -224,6 +224,11 @@ Settled in L2 (these were open in the plan; each choice is the more conservative
 - Independent review 3 found that a branch push could publish more than the branch and that the flow had no commit step or second delivery, and repair 3 narrowed the flow again:
   - The push remote must have exactly one effective push URL, read with `git remote get-url --push --all`, and the push disables following tags and submodule recursion and names fully qualified branch refs, because `push.followTags`, submodule recursion settings, and several push URLs can otherwise send tags, submodule commits, or copies elsewhere.
   - The builder commits only the task's owned changes before the outgoing commits are reviewed; only the task's first delivery creates the draft PR, and a later candidate goes to the same branch and reads back the existing PR by its recorded URL.
+- Independent review 4 found that the outgoing commits could be checked against a different repository from the one the push reaches, that a first delivery could push onto a branch that already had a PR, and four smaller gaps, and repair 4 narrowed the flow again:
+  - The remote must have exactly one effective fetch URL and exactly one effective push URL, read with `git remote get-url --all` and `git remote get-url --push --all`, and both must be the named repository, because a split `url` and `pushurl`, or a `pushInsteadOf` rewrite, would otherwise check the outgoing commits against one repository and push them to another.
+  - Before the task's first push, the builder looks up the open PRs in the named repository whose head is the task branch; none means a first delivery, exactly one that the task's record or the user's instruction identifies as the task's own is a later candidate (a ready one only when the user told Sum to update it or it is registered to an enrolled factory), and anything else stops and asks.
+  - The push clears configured push options with `-c push.pushOption=`, because `--no-push-option` does not, and `gh` is given the push URL's host in `--repo`, because `GH_HOST` otherwise chooses the host.
+  - A later candidate's readback expects a draft unless the factory upkeep rule left the PR ready, and Work's builder brief carries the recorded PR URL for a later candidate.
 
 ### Lifecycle
 
