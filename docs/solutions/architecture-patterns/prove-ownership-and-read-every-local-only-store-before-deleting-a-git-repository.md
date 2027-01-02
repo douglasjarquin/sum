@@ -66,7 +66,7 @@ Then read every store of local-only state with a command configuration cannot hi
 - Remotes: read fetch and push URLs with `git remote get-url --all` and `--push --all`, which expand `insteadOf`, and accept only `https://`, `ssh://`, or `host:path` addresses that do not point at the clone.
 
 When the preflight stops, report what it found and nothing more.
-Give each finding exactly as read (the step, the path, ref, or object, and the count) and what it may hold that no remote has; name every step that did not run or could not finish and what is therefore unknown; and say that nothing changed, that unregistering removes only the registry line and deletes nothing, and that the check runs again whenever the user asks.
+Give each finding exactly as read (the step, the path, ref, or object, and the count) and what it may hold that no remote has; name every step that did not run or could not finish and what is therefore unknown; and say that nothing changed, that unregistering removes only the registry line, deletes nothing, and ends Sum's ability to check the clone or delete it, and that the check runs again whenever the user asks while the project stays registered.
 Name no command, no step, and no order of steps for the user to take in the clone, and never say or imply that any action there is safe.
 A clone that was worked in usually stops, and clearing it is the user's own Git work; one never worked in passes, unless its remote has changed since, a Git template added files to it, its repository uses Git LFS and was cloned with Git LFS installed, it tracks a symlink that leads outside it, or, rarely, its repository cannot be checked out cleanly on this file system, such as one that tracks two paths differing only in case; and unregistering stays available.
 
@@ -81,7 +81,7 @@ A step that reads as routine can lose exactly the work the stop protects, and ea
 - deleting the directory after unregistering, where a preflight that stopped at the Git-directory step had read none of the later stores, so the directory could hold the only copy of unpushed commits, stashes, or uncommitted work (review 4, a Git LFS clone);
 - removing an unexpected Git-directory file, where `MERGE_AUTOSTASH`, left by `git merge --autostash` stopping on a conflict, held the only reference to the uncommitted changes, which the garbage collection named next deleted (review 5);
 - removing a linked worktree, which orphans every commit only its HEAD holds, so the same garbage collection deletes them (review 5);
-- expiring every reflog's unreachable entries, which also empties the stash list, because `refs/stash` keeps only the newest stash (on Git 2.54, three stashes became none).
+- expiring every reflog's unreachable entries, which also empties the stash list, because `refs/stash` keeps only the newest stash (on Git 2.54, three stashes became an empty stash list, and only the newest survived under `refs/stash`).
 
 So the stop report names no step at all: it says exactly what was found and what did not run, and clearing a finding stays the user's own Git work.
 The cost is convenience, not data: a worked-in clone usually stops, and Sum does not say how to clear it.
