@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -271,5 +272,64 @@ func TestJudgmentRecheckAndTypedResults(t *testing.T) {
 	authorized, err := bindReport([]byte(`{"use_id":"correction_retention","request_id":"task-1","invocation_digest":"fnv1a64:0123456789abcdef","deadline_ms":5000,"activation":{"state":"judged"},"judgment":{"outcome":"answered","answer":"retain","use_id":"correction_retention","request_id":"task-1","task_revision":1,"policy_revision":1,"deadline_ms":5000},"application":{"decision":"applied","answer":"retain"},"continuation":{"action":"persist_instruction"},"revisions":{"task":1,"policy":1}}`), []byte(`{"use_id":"correction_retention","request_id":"task-1","input":{"explicitly_authorized_persistence":true},"deadline_ms":5000,"task_revision":1,"policy_revision":1}`), digest)
 	if err != nil || authorized == nil {
 		t.Fatalf("authorized nested retain was refused: %v", err)
+	}
+}
+
+// TestAdmitRunsItsArtifactCopyWhileOtherGoroutinesFork admits a pinned
+// artifact repeatedly while other goroutines of the process keep forking, as
+// the host does when it starts hc and other helpers. Each admission copies
+// the artifact and runs the copy; on Linux a fork that copies the copy's
+// write descriptor makes that run fail with "text file busy".
+func TestAdmitRunsItsArtifactCopyWhileOtherGoroutinesFork(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux refuses to exec a file that another process holds open for writing")
+	}
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip("true is unavailable")
+	}
+	checkout := filepath.Join(t.TempDir(), "checkout")
+	artifact := Artifact(checkout)
+	if err = os.MkdirAll(filepath.Dir(artifact), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"sum-judge-contract-v1\",\"package\":\"sum-judge\",\"cli_contract_version\":1,\"uses\":[{\"use_id\":\"reviewer\"}]}'\n"
+	if err = os.WriteFile(artifact, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(script))
+	gate := Gate{Checkout: checkout, Pin: hex.EncodeToString(sum[:])}
+	stop := make(chan struct{})
+	var forkers sync.WaitGroup
+	forkErrs := make(chan error, 4)
+	for range 4 {
+		forkers.Add(1)
+		go func() {
+			defer forkers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := exec.Command(truePath).Run(); err != nil {
+					forkErrs <- err
+					return
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(stop)
+		forkers.Wait()
+		close(forkErrs)
+		for err := range forkErrs {
+			t.Errorf("forker: %v", err)
+		}
+	}()
+	for i := range 200 {
+		if err := gate.Admit(context.Background(), "reviewer", "present", false); err != nil {
+			t.Fatalf("admission %d: %v", i, err)
+		}
 	}
 }
