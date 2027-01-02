@@ -223,12 +223,13 @@ It first confirms each of these in the same moment, changing nothing, and at the
 2. The file `sum-worktree` in the directory `git -C <path> rev-parse --absolute-git-dir` prints holds exactly the recorded token.
 3. `git -C <checkout> worktree list --porcelain` lists the recorded path, compared after resolving symlinks, with `branch refs/heads/<branch>` and without `locked` or `prunable`.
 4. No task note records an unfinished or queued assignment in the worktree, and `hc ls` shows no live terminal whose working directory is inside it.
-5. It is clean by the [removal preflight](../sum-projects/SKILL.md#removal-preflight)'s standard: `git -C <path> --no-optional-locks status --porcelain --ignored --untracked-files=all --ignore-submodules=none` exits zero and prints nothing, and `git -C <path> ls-files -v` prints no line whose tag is `S` or a lowercase letter, which marks an edit status does not show.
+   `hc ls` lists only HC terminals, so a program outside HC, such as an editor, is not checked, and the report of the removal says so.
+5. It passes the Working tree step of the [removal preflight](../sum-projects/SKILL.md#removal-preflight), run on `<path>`, for the reasons that step gives: `git -C <path> --no-optional-locks -c core.fsmonitor=false status --porcelain --ignored --untracked-files=all --ignore-submodules=none` exits zero and prints nothing, and every line `git -C <path> ls-files -v` prints starts with `H `.
 6. `git -C <path> symbolic-ref -q HEAD` prints `refs/heads/<branch>`, and `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge`, and `rebase-apply` do not exist at the paths `git -C <path> rev-parse --git-path <name>` prints.
 7. `git -C <path> submodule status --recursive` prints no line that starts with anything but `-`.
 8. Nothing lives only in the worktree: `git -C <path> for-each-ref refs/worktree refs/bisect` prints nothing, and `git -C <path> log -g --format=%H HEAD | git -C <path> rev-list --stdin --not --branches --tags --remotes` prints nothing.
 
-Then run `git -C <checkout> worktree remove <path>`, never with `--force`.
+Then run `git -C <checkout> -c core.fsmonitor=false worktree remove <path>`, never with `--force`, so a file-system monitor cannot answer Git's own check before it deletes.
 If Git refuses, report its error and leave the worktree.
 Read back that `git -C <checkout> worktree list --porcelain` no longer lists the path and that nothing exists there, record the removal in the task note, and report it.
 The branch stays; deleting a branch is a separate action the user authorizes.

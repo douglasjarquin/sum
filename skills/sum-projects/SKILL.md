@@ -251,4 +251,4 @@ N is a whole number from 1 up, written in decimal digits with no sign or leading
 A line without the token has no ceiling, and the token grants nothing: it never starts work, and the lead never treats it as a number of writers to reach.
 Set, change, or remove it only on the user's explicit instruction, in the moment, that names the project and, to set or change it, the number, at add or later; the lead never proposes or infers one.
 Before writing, refuse a value that is not such a number, including `0`, and a second `max` token; then replace the whole file as add's step 5 does, read the line back, and report it.
-A line whose `max` token is not such a number does not follow [the format](#format), so it is not an entry until the user corrects it.
+A line whose `max` token is not such a number, or that carries two, does not follow [the format](#format), so it is not an entry; [Work](../sum-work/SKILL.md#capacity-of-a-registered-project) never reads it as no ceiling and launches no writer for the project it names until the user corrects it.
