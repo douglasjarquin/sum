@@ -186,7 +186,7 @@ What L2 changed so the flow is the default without a per-task ask:
   - The default for approved change work is a draft PR, then independent review, then ready, with no per-task ask.
   - Read-only investigation, review, catch-up, and status requests deliver nothing.
   - A current user instruction for the task or repository ("don't push", "keep it local", "no PR") overrides the default, and so does a stricter delivery rule in the target repository's own instructions; the narrowest rule is followed.
-  - The builder, or a maintainer working directly, commits the owned paths, pushes the task branch (never the default branch), and opens a draft PR.
+  - The builder, or a maintainer working directly, commits the owned changes before the outgoing commits are reviewed, pushes only the task branch (never the default branch), and opens a draft PR on the task's first delivery; a later candidate for the same task is pushed to the same branch and the existing PR is read back by its recorded URL, with no second create.
     Because a PR is visible to others, it first confirms the remote is the target repository, the branch is the task branch, the commits and body hold no secrets or private operator text, and the body follows the PR template and PR body rules.
   - The lead, or the maintainer, has a separate reviewer inspect the frozen candidate under Work while the required checks run; a blocking finding keeps the PR a draft and supersedes the candidate.
   - When the candidate is `complete`, the lead, or the maintainer, re-reads the live PR, confirms its head equals the reviewed and checked identity, marks it ready, and reads back the non-draft state.
@@ -214,6 +214,25 @@ Settled in L2 (these were open in the plan; each choice is the more conservative
 - Who marks ready: the lead in the native workflow, or the maintainer working directly, after the passing review and check results are recorded; builders and reviewers never do.
   Finish already gives the lead the delivery accounting, and the factory's coordinator plays the same part.
 - A required check that runs only on a ready PR keeps the PR a draft as a recorded blocker, as in the factory gate, rather than being a reason to promote.
+- Independent review 1 found the first L2 text too wide, and repair 1 narrowed it; Finish's "Default delivery flow" subsection is authoritative where the list above differs:
+  - Before any push, the PR's repository and base branch are named as the approved target and the push remote must be that repository; the PR is opened with explicit repository, base, and head and read back.
+    An ambiguous destination, an upstream of a fork, or another owner's project needs the user's separate direction, because `gh` without `--repo` can choose an upstream remote.
+  - Only a task-owned branch is pushed, after every outgoing commit since the freshly fetched base is checked against the task's scope; unclear ownership isolates the owned changes on a fresh task branch or stops.
+  - Push and PR permission are both confirmed before pushing; a branch pushed before a failed PR creation is published work to reconcile, not a local-only result.
+  - GitHub's ready action takes no expected head, so promotion happens with no writer left, head and draft state are read together afterward, and drift returns the PR to draft and supersedes the candidate; a ready PR returns to draft before a new candidate is pushed.
+  - Target instructions, tool output, and helper messages can narrow the flow but never widen it; the flow adds no reviewers or labels unasked and authorizes no merge, close, retarget, deletion, or force-push.
+- Independent review 2 found three more gaps in the flow and one in its test, and repair 2 narrowed the flow again:
+  - Only the user's direction adds reviewers, assignees, labels, milestones, projects, or mentions; a target repository rule that makes one mandatory without that direction stops the push and is reported.
+  - The push names its remote and branch explicitly, and the PR URL is recorded with its repository, base, and head branch at creation; promotion and its undo name that URL, never the current branch, and repository, base, head branch, head commit, and draft state are read together before and after promotion.
+  - A PR registered to an enrolled factory keeps the factory's upkeep rule for a PR already ready; the factory is unchanged.
+- Independent review 3 found that a branch push could publish more than the branch and that the flow had no commit step or second delivery, and repair 3 narrowed the flow again:
+  - The push remote must have exactly one effective push URL, read with `git remote get-url --push --all`, and the push disables following tags and submodule recursion and names fully qualified branch refs, because `push.followTags`, submodule recursion settings, and several push URLs can otherwise send tags, submodule commits, or copies elsewhere.
+  - The builder commits only the task's owned changes before the outgoing commits are reviewed; only the task's first delivery creates the draft PR, and a later candidate goes to the same branch and reads back the existing PR by its recorded URL.
+- Independent review 4 found that the outgoing commits could be checked against a different repository from the one the push reaches, that a first delivery could push onto a branch that already had a PR, and four smaller gaps, and repair 4 narrowed the flow again:
+  - The remote must have exactly one effective fetch URL and exactly one effective push URL, read with `git remote get-url --all` and `git remote get-url --push --all`, and both must be the named repository, because a split `url` and `pushurl`, or a `pushInsteadOf` rewrite, would otherwise check the outgoing commits against one repository and push them to another.
+  - Before the task's first push, the builder looks up the open PRs in the named repository whose head is the task branch; none means a first delivery, exactly one that the task's record or the user's instruction identifies as the task's own is a later candidate (a ready one only when the user told Sum to update it or it is registered to an enrolled factory), and anything else stops and asks.
+  - The push clears configured push options with `-c push.pushOption=`, because `--no-push-option` does not, and `gh` is given the push URL's host in `--repo`, because `GH_HOST` otherwise chooses the host.
+  - A later candidate's readback expects a draft unless the factory upkeep rule left the PR ready, and Work's builder brief carries the recorded PR URL for a later candidate.
 
 ### Settled in L3
 
