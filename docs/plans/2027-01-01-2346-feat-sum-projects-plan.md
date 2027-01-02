@@ -208,7 +208,7 @@ Still uncertain, for the layer to settle in review rather than in this plan:
   Confirm the name, path, description, merge authority, and capacity, stating each resolved default rather than asking from scratch.
   A merge grant names the forge repository identity read from the checkout's `origin`, and the user confirms that exact identity, not the name or path.
   Refuse a name already registered, a path that is not a Git checkout's top level, or a linked worktree as the path.
-  Warn when another registered checkout has the same directory name, because the Herdr app would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
+  Warn when another registered checkout has the same directory name, because for an ordinary checkout the Herdr app names the repository after that directory (see "Worktrees, clones, and the Herdr app") and would put both repositories' worktrees in one `<worktrees.directory>/<repo>/` folder.
   Append the line with its path.
   Two-way door: a private file edit on the user's instruction.
 - **Clone.**
@@ -272,35 +272,37 @@ What that means:
   Sum never moves the Sum checkout; the lead says this once when the first clone is made.
 - KD4 and in-place registration are unchanged: existing checkouts stay where they are, and only new clones go to `projects/`.
 - The registry keeps a path column only for in-place registrations (see "The model").
-- The Herdr app's worktree mod names a repository after its main checkout's basename, so `projects/billing` is the app's repository `billing`, and its worktrees go to `<worktrees.directory>/billing/<slug(branch)>`, outside the Sum checkout.
-- The clone's path sits inside the Sum checkout, but the app does not group by path.
-  Its `AGENTS.md` says an unnamed space is called after its first terminal's repository and the default sidebar nests worktree spaces under their repository's space, and the mod finds the repository with `git rev-parse --show-toplevel` and `--git-common-dir` in the folder.
-  A space in `projects/billing` therefore resolves to the clone's own repository `billing`, not to Sum.
-  This was read from the docs and mod source, not exercised in the app; the clone layer confirms it in the app before it ships.
+- The Herdr app's worktree mod names an ordinary checkout's repository after its directory (exceptions are in "Worktrees, clones, and the Herdr app"), so `projects/billing` is the app's repository `billing`, and its worktrees go to `<worktrees.directory>/billing/<slug(branch)>`, outside the Sum checkout unless the user points that setting inside it.
+- The mod finds a folder's repository by running `git rev-parse --show-toplevel` and `--git-common-dir` in that folder, so in a space at `projects/billing` it acts on the clone's repository, not on Sum's.
+  The app's `AGENTS.md` says an unnamed space is called after its first terminal's repository and that the default sidebar nests worktree spaces under their repository's space; the clone layer confirms in the app that a space in `projects/billing` shows as `billing` before it ships.
 
 ### Worktrees, clones, and the Herdr app
 
-Read-only inspection of the installed app (Herdr.app 0.1.21, HC 0.1.23): the app's `settings.json` documents only one placement setting, `worktrees.directory` (default `~/.herdr/worktrees`), used by its shipped `worktree` mod.
-That mod names a repository after its main checkout's basename and creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add`, checking out an existing branch as it is or starting a new branch at the current checkout's `HEAD`.
-After successful creation, the mod opens an unnamed space that nests under its repository's main checkout.
-It lists with `git worktree list --porcelain`.
-To remove, the person confirms a dialog, which warns about uncommitted changes or unpushed submodule commits only when it finds them.
-The mod then closes the space the dialog was opened from, waits for its terminals to stop, and runs `git worktree remove`, adding `--force` when the tree is dirty or has submodules; removal opens no space.
-The app has no project list, no clone directory, and no clone command.
-HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, and the app's New worktree is a user-interface action, so Sum cannot ask Herdr to create a worktree today.
-The app's `AGENTS.md` says a terminal carrying `herdr.space` and `herdr.tab` labels shows up in the app; `hc get` shows that the lead terminal here carries them and its HC-launched helper does not.
-Whether an unlabeled terminal can appear some other way was not checked.
+This plan states only the Herdr app behavior its design depends on.
+Every such statement was read from the installed Herdr.app 0.1.21, its `AGENTS.md` and its shipped `mods/worktree/main.js`, and from HC 0.1.23; none was exercised live.
+The layer that places worktrees (L6) re-reads that source, at whatever version is then installed, before relying on any of it.
+
+- Placement setting: the worktree mod reads `worktrees.directory` from the app's `settings.json`, default `~/.herdr/worktrees`.
+  A value of `~` or one starting with `~/` is taken from the home folder of the space's machine; any other value must be an absolute path.
+- Worktree path: the mod creates `<directory>/<repo>/<slug(branch)>` with plain `git worktree add`.
+  `slug` normalizes the branch name to NFC, replaces each run of characters other than letters, marks, digits, `.`, `_`, and `-` with one `-`, and trims dashes from both ends; a name left empty becomes `branch-` and an eight-digit hexadecimal hash of the name.
+- Repository name: `<repo>` is the last component of the main checkout's path, which the mod takes from `git rev-parse --path-format=absolute --git-common-dir` with a trailing `/.git` removed.
+  For an ordinary checkout, whose `.git` directory sits inside it, that is the checkout directory's name.
+  When the resolved main path ends in `/.bare`, the mod uses the parent directory's name instead, so a checkout whose common Git directory is `/src/billing/.bare` is named `billing`.
+- No programmatic creation: HC 0.1.23 (`hc --help`, `hc schema`) exposes no worktree operation, and the app's New worktree is a dialog a person fills in, so Sum cannot ask Herdr to create a worktree today.
+- Removal: the app offers Remove worktree, a dialog that removes a linked worktree and refuses a main checkout; the removal preflight points the user to it for app-made worktrees.
+- Labels: the app's `AGENTS.md` says a terminal carrying `herdr.space` and `herdr.tab` labels shows up in the app's window.
 
 | Where firstmate decides placement or presentation | Firstmate | What Sum does |
 | --- | --- | --- |
-| Clone location | Flat under the home's `projects/` | Flat under `projects/` inside the Sum checkout (D2); existing checkouts stay where they are (KD4). The app has no competing clone convention. |
+| Clone location | Flat under the home's `projects/` | Flat under `projects/` inside the Sum checkout (D2); existing checkouts stay where they are (KD4). |
 | Worktree location | Treehouse pools, a separate tool, lease and return slots; spawn asserts the worker is not in the primary checkout | No pool and no Treehouse. Work's "Use Git worktrees and separate branches for concurrent writers" stays. Sum-made worktrees of a registered project use the same plain `git worktree add` at the app's own location, `<worktrees.directory>/<repo>/<slug(branch)>`, reading the setting and never changing it (D5). If Herdr gains a worktree command, Sum switches to it. |
 | Worktree cleanup | Teardown returns or destroys its own pool slot after a landed-work proof | Finish removes only worktrees Sum recorded creating in the task note, never with `--force` on dirty or unpushed work; anything unrecorded, including every app-made worktree, is not Sum's. |
 | Presentation in Herdr.app | `config/hc-spaces`: label task terminals with `herdr.space` per home or per project; never name a space | Leave out: Sum helpers stay parent-linked, unlabeled children, and Sum creates, names, labels, or closes no space. |
 | Clone freshness | Fast-forward clean default-branch clones at session start and after merges | Leave out: it writes to checkouts the app shows, and Sum has no session start. |
 | Removal | Refuse while linked worktrees exist | Same, and app-made worktrees count; Sum never removes them. |
 
-Known conflict: if Sum and the app's New worktree pick the same branch, Git refuses the second checkout and the app shows its error; nothing is lost.
+Known conflict: if Sum and the app's New worktree pick the same branch, Git refuses whichever checkout comes second, and when that is the app's, its dialog shows Git's error; nothing is lost.
 
 ### Names
 
@@ -336,7 +338,7 @@ New text says "registered project" on first use in each page and "GitHub Project
 
 ### Assumptions
 
-- The app's behavior is as its installed `AGENTS.md` and `mods/worktree/main.js` describe; nothing was created, opened, or removed to confirm it.
+- The Herdr app behaves as "Worktrees, clones, and the Herdr app" states; that section says how it was read and when it must be read again.
 - Helpers load the target repository's `AGENTS.md` or `CLAUDE.md` when launched in its worktree; this holds for the harnesses Sum names but is harness behavior, not Sum's.
 - Firstmate's text was read at one commit; later changes are not tracked.
 
