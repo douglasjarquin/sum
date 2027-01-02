@@ -9,17 +9,59 @@ import (
 )
 
 var (
-	bearerPattern    = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	credentialAssign = regexp.MustCompile(`(?i)\b(([A-Za-z0-9_.-]*[._-])?(access[_-]?token|refresh[_-]?token|receipt[_-]?token|settlement[_-]?receipt[_-]?token|client[_-]?secret|authorization[_-]?code|oauth[_-]?code|api[_-]?key|relay[_-]?secret|typesafe[_-]?api[_-]?key|code|token))("?\s*[:=]\s*"?)([^\s",}]+)`)
-	tokenShape       = regexp.MustCompile(`\b(ya29\.[A-Za-z0-9._~-]{8,}|1//[A-Za-z0-9._~-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}|sk-[A-Za-z0-9_-]{8,}|tsafe_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|ntn_[A-Za-z0-9_]{8,}|secret_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})`)
+	bearerPattern        = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	credentialAssign     = regexp.MustCompile(`(?i)\b(([A-Za-z0-9_.-]*[._-])?(access[_-]?token|refresh[_-]?token|receipt[_-]?token|settlement[_-]?receipt[_-]?token|client[_-]?secret|authorization[_-]?code|oauth[_-]?code|api[_-]?key|relay[_-]?secret|typesafe[_-]?api[_-]?key|code|token))("?\s*[:=]\s*"?)([^\s",}]+)`)
+	tokenShape           = regexp.MustCompile(`\b(ya29\.[A-Za-z0-9._~-]{8,}|1//[A-Za-z0-9._~-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}|sk-[A-Za-z0-9_-]{8,}|tsafe_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|ntn_[A-Za-z0-9_]{8,}|secret_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})`)
+	sensitiveKeyReplacer = strings.NewReplacer("_", "", "-", "", ".", "")
+	sensitiveKeySuffixes = [...]string{
+		"accesstoken",
+		"refreshtoken",
+		"receipttoken",
+		"settlementreceipttoken",
+		"continuationtoken",
+		"clientsecret",
+		"authorizationcode",
+		"oauthcode",
+		"authcode",
+		"apikey",
+		"typesafeapikey",
+		"relaysecret",
+		"bearertoken",
+	}
 )
 
 func sensitiveKey(key string) bool {
-	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "", ".", "").Replace(key))
+	var normalized string
+	if len(key) <= 64 {
+		var buf [64]byte
+		n := 0
+		ascii := true
+		for i := range len(key) {
+			c := key[i]
+			if c >= 0x80 {
+				ascii = false
+				break
+			}
+			if c == '_' || c == '-' || c == '.' {
+				continue
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[n] = c
+			n++
+		}
+		if ascii {
+			normalized = string(buf[:n])
+		}
+	}
+	if normalized == "" && key != "" {
+		normalized = strings.ToLower(sensitiveKeyReplacer.Replace(key))
+	}
 	if normalized == "token" {
 		return true
 	}
-	for _, sensitive := range []string{"accesstoken", "refreshtoken", "receipttoken", "settlementreceipttoken", "continuationtoken", "clientsecret", "authorizationcode", "oauthcode", "authcode", "apikey", "typesafeapikey", "relaysecret", "bearertoken"} {
+	for _, sensitive := range sensitiveKeySuffixes {
 		if strings.HasSuffix(normalized, sensitive) {
 			return true
 		}
