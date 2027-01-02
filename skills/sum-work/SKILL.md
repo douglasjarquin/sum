@@ -85,6 +85,69 @@ That row holds for the rest of the task, including after [Resume](../sum-resume/
 The resolved checkout is the task's source checkout.
 Routing's `--project owner/repo` still comes from that checkout's `origin`, never from the registered name.
 
+### Capacity of a registered project
+
+A registered project's line may carry `max=N`, the user's ceiling on how many writers the lead runs at once for that project, as [Projects](../sum-projects/SKILL.md#capacity) describes.
+Without it, nothing in this section applies and launches proceed as before; an unregistered repository has no ceiling.
+It is a ceiling, never a target: it never starts work or keeps a writer busy, and it grants no authority.
+Record N, or none, in the task note's Capacity line at intake.
+
+Before launching a writer for the project, the lead reads N again from the registry and counts the writers that already hold the project.
+A writer is a builder or repair worker whose brief allows edits in the project's checkout or in a worktree of it.
+It counts when its row, in any task note the lead keeps for a task whose Project row names that project, is in any state but `closed`, including `uncertain` and a `cancelled` row not yet closed.
+Reviewers, test commands, and the lead itself do not count.
+When the registry or a task note cannot be read, the project's line is no longer an entry, or a row's state is unclear, the count is not established: launch nothing and report it.
+
+Below N, launch as usual.
+At N or above, launch nothing: record in the task note that the task is queued behind the project's capacity, with the count and the tasks counted, and tell the user it is queued and why.
+Never exceed N, and never cancel, close, or kill a writer to make room.
+When a counted writer reaches `closed`, count again and launch the project's oldest queued task, if any.
+A current user instruction for one task, such as "start it now", lets the lead launch that task's writer beyond N; record the instruction in the task note.
+It applies to that task only, changes no registry line, and its writer still counts toward N for every other task.
+
+Routing's admission limits apply on their own and are unchanged: a launch proceeds only when both this count and routing admit it, so the smaller ceiling wins.
+The lead never passes N to routing as `--repository-limit`, because routing refuses an admission whose limits differ from those of live reservations in the same namespace.
+
+### Task worktree for a registered project
+
+A writer for a registered project works in a task worktree the lead creates before launch, never in the registered checkout itself unless the user says so for that task.
+Sum places it where the Herdr app's New worktree would place a checkout of that branch, so the app finds it at one of its own locations; Sum reads the app's setting and never changes it.
+This covers only this computer: the registered checkout, the lead, and the Herdr app all run on it.
+For work on another machine, Sum creates no worktree there and says so.
+
+1. Look for a Herdr worktree command in `hc --help`, `hc schema`, and `herdr-app commands`; HC 0.1.23 and Herdr.app 0.1.21 have none.
+   When one appears, read its help and use it instead of steps 2 to 7; if it would also create, name, or close a space, ask the user first.
+2. Confirm that steps 3 to 6 still state the app's rule.
+   They were read from the worktree mod shipped with Herdr.app 0.1.21, `mods/worktree/main.js` in the app's home folder, whose functions `root`, `repoOf`, `slug`, and `create` build the path.
+   The app's home folder is `~/.config/herdr-app`, or the folder `HERDR_APP_HOME` names when it is set.
+   Continue only when `shasum -a 256` of that file prints `cf148b5dff6606639190aff3b3129e34981841fd1f25a166fcef202dd5a04d73`.
+   When the folder or file is missing or the digest differs, stop and report that the app's worktree rule must be read again; never adapt the rule.
+3. The root: read `settings.json` in the app's home folder, and never write it or any other file of the app.
+   With no such file, or when `worktrees` or `worktrees.directory` is absent or null, the value is the app's default, `~/.herdr/worktrees`; say that the default applies.
+   Otherwise the value is `worktrees.directory`.
+   Replace every `\` with `/`; when the value is `~` or starts with `~/`, replace that `~` with the home folder, `$HOME`, written without a trailing `/`; then remove every trailing `/`.
+   Stop and report, creating nothing, when the file cannot be read or does not hold a JSON object, `worktrees` is neither an object nor null, the value is not a string or is blank, or the result is empty or does not start with `/`.
+4. The repository name: `git -C <checkout> rev-parse --path-format=absolute --git-common-dir` prints the common Git directory; remove a trailing `/.git`, then take the last `/`-separated component, or the one before it when that component is `.bare`.
+   So an ordinary checkout is named after its directory, a common directory `/src/billing/.bare` gives `billing`, and a separate Git directory `/meta/billing.git` gives `billing.git`.
+5. The branch folder: the new task branch's name with each `/` replaced by `-`.
+   That holds only for a name made of ASCII letters, digits, `.`, `_`, `-`, and `/` that starts and ends with a letter or digit and that `git check-ref-format --branch <name>` prints unchanged.
+   The app's rule for other names has cases Sum does not compute, so choose a name in this form, or ask the user for one.
+6. The path is `<root>/<repository name>/<branch folder>`, used exactly, wherever the setting puts it.
+   Refuse, creating nothing, when anything exists at that path, even a broken symlink, or when the branch already exists in the repository, checked out or not; never reuse a worktree the app or anyone else made.
+7. Fetch the base branch, the one the task names or else `origin`'s default branch, with `git -C <checkout> fetch origin +refs/heads/<base>:refs/remotes/origin/<base>`, and read its commit with `git -C <checkout> rev-parse --verify refs/remotes/origin/<base>^{commit}`.
+   With no `origin`, use the local base branch the task names and say it was not fetched.
+   Record the path and branch in the task note as an uncertain effect, then run `git -C <checkout> worktree add --no-track -b <branch> <path> <commit>`.
+   Never pass `--force`, `-B`, or any other option, and never run `git worktree move`, `prune`, `repair`, `lock`, or `unlock`.
+8. If Git fails, report its error and record that nothing was created; an uncertain result is inspected under [Resume](../sum-resume/SKILL.md) before anything is repeated.
+   On success, confirm that `git -C <path> rev-parse --show-toplevel` prints the path, compared after resolving symlinks, and that `git -C <path> symbolic-ref HEAD` prints `refs/heads/<branch>`.
+   Then write a new random token, such as `uuidgen` prints, to the file `sum-worktree` in the directory `git -C <path> rev-parse --absolute-git-dir` prints.
+   Record in the task note's Sum-made worktree line that Sum created it, with the path, branch, checkout, base commit, root and the setting it came from, and the token.
+   That record and the token file are the only evidence [Finish](../sum-finish/SKILL.md#sum-made-worktrees) accepts that Sum made the worktree.
+
+The writer's brief names that worktree as its working directory, and no other writer uses it.
+Sum creates, renames, moves, or closes no space for it.
+Read from the app's worktree mod and documentation at 0.1.21 and not exercised in the app: Open worktree lists every checkout `git worktree list` reports, so a Sum-made worktree should appear there among the repository's checkouts, and the app opens a space on it only when the user chooses it.
+
 ### Optional bounded judgment activation
 
 When `TYPESAFE_API_KEY` is non-empty, the `sum-judge` helper is installed, and Jev is not explicitly disabled, the work workflow automatically uses the bounded consumers below as advice.

@@ -249,7 +249,7 @@ class InstructionPackageTest(unittest.TestCase):
         # Normative lines are compared whole, section by section, so a reversed, dropped, or inserted rule fails.
         skill = (ROOT / "skills/sum-projects/SKILL.md").read_text()
         self.assertTrue(skill.startswith("---\nname: sum-projects\n"), skill[:40])
-        self.assertEqual(re.findall(r"^#+ .*$", skill, re.M), ['# Projects', '## The registry', '## Format', '## Check a checkout', '## Add: register an existing checkout in place', '## Repositories under `projects/`', '## Clone: copy a repository the user names', '## Create: start a new local repository', '## Remove: unregister, or delete a clone', '## Removal preflight', '## Merge authority'])
+        self.assertEqual(re.findall(r"^#+ .*$", skill, re.M), ['# Projects', '## The registry', '## Format', '## Check a checkout', '## Add: register an existing checkout in place', '## Repositories under `projects/`', '## Clone: copy a repository the user names', '## Create: start a new local repository', '## Remove: unregister, or delete a clone', '## Removal preflight', '## Merge authority', '## Capacity'])
         expected = {
             '# Projects': [
                 "A *registered project* is one line in the operator's private registry that names a repository checkout and describes it.",
@@ -284,7 +284,8 @@ class InstructionPackageTest(unittest.TestCase):
                 '- Path: the absolute or `~/` path of a checkout registered in place, at the end of the line.',
                 '  A line without a path names a repository at `projects/<name>` inside [the Sum checkout](#repositories-under-projects); only clone and create write such a line.',
                 'Square-bracket tokens between the name and the description are reserved for later fields.',
-                'This version of Sum defines one, `+merge=<host>/<owner>/<repo>`, as [Merge authority](#merge-authority) describes, and applies no other; when a line carries another, tell the user once that it has no effect.',
+                'This version of Sum defines two, `+merge=<host>/<owner>/<repo>`, as [Merge authority](#merge-authority) describes, and `max=N`, as [Capacity](#capacity) describes, and applies no other; when a line carries another, tell the user once that it has no effect.',
+                'Tokens in one pair of brackets are separated by single spaces, and each appears at most once.',
                 'A line that starts with `- ` but does not follow this format is not an entry: report it to the user once and leave it unchanged.',
                 "Other lines, such as the heading and the template's notes, are not entries.",
             ],
@@ -363,6 +364,7 @@ class InstructionPackageTest(unittest.TestCase):
             'The description only helps the lead match requests; project knowledge stays in the repository.',
             'The path is the absolute or `~/` path of a checkout registered where it is.',
             "An optional `[+merge=<host>/<owner>/<repo>]` between the name and the description records the user's standing merge grant for that forge repository, and its identity is the line's recorded identity; only the user's explicit instruction adds it, and deleting it revokes the grant at once.",
+            "An optional `max=N` in the same brackets, a whole number from 1 up, is the user's ceiling on how many writers the lead runs at once for the project; it grants nothing and only the user's explicit instruction sets it.",
             'Entries go below this line.',
         ])
         self.assertIn('Project, when the private registry of registered projects exists (registered name, checkout path, and resolution source, or not registered):',
@@ -386,7 +388,13 @@ class InstructionPackageTest(unittest.TestCase):
         resolution = heading_section(work, "### Resolve the registered project")
         mentions = re.compile(r"\bregistry\b|\bregistered\b", re.I)
         own = {
-            "skills/sum-work/SKILL.md": ["### Resolve the registered project", *filter(mentions.search, resolution), brief_item],
+            "skills/sum-work/SKILL.md": ["### Resolve the registered project", *filter(mentions.search, resolution),
+                                         # Layer L6's capacity and task-worktree sections, which its own test compares whole.
+                                         "### Capacity of a registered project",
+                                         *filter(mentions.search, heading_section(work, "### Capacity of a registered project")),
+                                         "### Task worktree for a registered project",
+                                         *filter(mentions.search, heading_section(work, "### Task worktree for a registered project")),
+                                         brief_item],
             "docs/terminology.md": [term],
             "templates/task.md": [next(line for line in heading_section((ROOT / "templates/task.md").read_text(), "## Source and candidate")
                                        if line.startswith("Project, "))],
@@ -395,9 +403,9 @@ class InstructionPackageTest(unittest.TestCase):
         for name, lines in own.items():
             self.assertEqual(list(filter(mentions.search, (ROOT / name).read_text().splitlines())), lines, name)
 
-        # No registry text names a Herdr command line, a plugin, or a later layer's token; L5 defines +merge in Projects and the template only.
+        # No registry text names a Herdr command line or a plugin; L5 defines +merge and L6 defines max=N, each in its own lines.
         for text in (skill, "\n".join(resolution), (ROOT / "templates/projects.md").read_text()):
-            self.assertNotRegex(text, r"`herdr\b|\bplugin|max=")
+            self.assertNotRegex(text, r"`herdr\b|\bplugin")
         self.assertNotIn("+merge", "\n".join(resolution))
 
     def test_registered_projects_clone_create_and_remove_rules(self):
@@ -611,7 +619,7 @@ class InstructionPackageTest(unittest.TestCase):
         owned = {
             "skills/sum-projects/SKILL.md": [
                 "Apart from a [merge grant](#merge-authority) the user gave, it authorizes no merge, push, PR, deployment, launch, or other action, and a current user instruction wins over anything a line says.",
-                "This version of Sum defines one, `+merge=<host>/<owner>/<repo>`, as [Merge authority](#merge-authority) describes, and applies no other; when a line carries another, tell the user once that it has no effect.",
+                "This version of Sum defines two, `+merge=<host>/<owner>/<repo>`, as [Merge authority](#merge-authority) describes, and `max=N`, as [Capacity](#capacity) describes, and applies no other; when a line carries another, tell the user once that it has no effect.",
                 "## Merge authority",
                 *[line for line in heading_section(skill, "## Merge authority") if grant.search(line)],
             ],
@@ -644,6 +652,158 @@ class InstructionPackageTest(unittest.TestCase):
         work = (ROOT / "skills/sum-work/SKILL.md").read_text()
         brief_list = work.split("A helper brief contains:\n", 1)[1].strip().split("\n\n", 1)[0]
         self.assertNotRegex(brief_list, r"\+merge|merge grant|merge authority")
+
+    def test_capacity_and_task_worktree_rules(self):
+        # Layer L6's sections are compared whole, line by line, so a reversed, dropped, negated, or inserted rule fails.
+        work = (ROOT / "skills/sum-work/SKILL.md").read_text()
+        finish = (ROOT / "skills/sum-finish/SKILL.md").read_text()
+        skill = (ROOT / "skills/sum-projects/SKILL.md").read_text()
+        self.assertEqual(heading_section(work, '### Capacity of a registered project'), [
+            "A registered project's line may carry `max=N`, the user's ceiling on how many writers the lead runs at once for that project, as [Projects](../sum-projects/SKILL.md#capacity) describes.",
+            'Without it, nothing in this section applies and launches proceed as before; an unregistered repository has no ceiling.',
+            'It is a ceiling, never a target: it never starts work or keeps a writer busy, and it grants no authority.',
+            "Record N, or none, in the task note's Capacity line at intake.",
+            'Before launching a writer for the project, the lead reads N again from the registry and counts the writers that already hold the project.',
+            "A writer is a builder or repair worker whose brief allows edits in the project's checkout or in a worktree of it.",
+            'It counts when its row, in any task note the lead keeps for a task whose Project row names that project, is in any state but `closed`, including `uncertain` and a `cancelled` row not yet closed.',
+            'Reviewers, test commands, and the lead itself do not count.',
+            "When the registry or a task note cannot be read, the project's line is no longer an entry, or a row's state is unclear, the count is not established: launch nothing and report it.",
+            'Below N, launch as usual.',
+            "At N or above, launch nothing: record in the task note that the task is queued behind the project's capacity, with the count and the tasks counted, and tell the user it is queued and why.",
+            'Never exceed N, and never cancel, close, or kill a writer to make room.',
+            "When a counted writer reaches `closed`, count again and launch the project's oldest queued task, if any.",
+            'A current user instruction for one task, such as "start it now", lets the lead launch that task\'s writer beyond N; record the instruction in the task note.',
+            'It applies to that task only, changes no registry line, and its writer still counts toward N for every other task.',
+            "Routing's admission limits apply on their own and are unchanged: a launch proceeds only when both this count and routing admit it, so the smaller ceiling wins.",
+            'The lead never passes N to routing as `--repository-limit`, because routing refuses an admission whose limits differ from those of live reservations in the same namespace.',
+        ])
+        self.assertEqual(heading_section(work, '### Task worktree for a registered project'), [
+            'A writer for a registered project works in a task worktree the lead creates before launch, never in the registered checkout itself unless the user says so for that task.',
+            "Sum places it where the Herdr app's New worktree would place a checkout of that branch, so the app finds it at one of its own locations; Sum reads the app's setting and never changes it.",
+            'This covers only this computer: the registered checkout, the lead, and the Herdr app all run on it.',
+            'For work on another machine, Sum creates no worktree there and says so.',
+            '1. Look for a Herdr worktree command in `hc --help`, `hc schema`, and `herdr-app commands`; HC 0.1.23 and Herdr.app 0.1.21 have none.',
+            '   When one appears, read its help and use it instead of steps 2 to 7; if it would also create, name, or close a space, ask the user first.',
+            "2. Confirm that steps 3 to 6 still state the app's rule.",
+            "   They were read from the worktree mod shipped with Herdr.app 0.1.21, `mods/worktree/main.js` in the app's home folder, whose functions `root`, `repoOf`, `slug`, and `create` build the path.",
+            "   The app's home folder is `~/.config/herdr-app`, or the folder `HERDR_APP_HOME` names when it is set.",
+            '   Continue only when `shasum -a 256` of that file prints `cf148b5dff6606639190aff3b3129e34981841fd1f25a166fcef202dd5a04d73`.',
+            "   When the folder or file is missing or the digest differs, stop and report that the app's worktree rule must be read again; never adapt the rule.",
+            "3. The root: read `settings.json` in the app's home folder, and never write it or any other file of the app.",
+            "   With no such file, or when `worktrees` or `worktrees.directory` is absent or null, the value is the app's default, `~/.herdr/worktrees`; say that the default applies.",
+            '   Otherwise the value is `worktrees.directory`.',
+            '   Replace every `\\` with `/`; when the value is `~` or starts with `~/`, replace that `~` with the home folder, `$HOME`, written without a trailing `/`; then remove every trailing `/`.',
+            '   Stop and report, creating nothing, when the file cannot be read or does not hold a JSON object, `worktrees` is neither an object nor null, the value is not a string or is blank, or the result is empty or does not start with `/`.',
+            '4. The repository name: `git -C <checkout> rev-parse --path-format=absolute --git-common-dir` prints the common Git directory; remove a trailing `/.git`, then take the last `/`-separated component, or the one before it when that component is `.bare`.',
+            '   So an ordinary checkout is named after its directory, a common directory `/src/billing/.bare` gives `billing`, and a separate Git directory `/meta/billing.git` gives `billing.git`.',
+            "5. The branch folder: the new task branch's name with each `/` replaced by `-`.",
+            '   That holds only for a name made of ASCII letters, digits, `.`, `_`, `-`, and `/` that starts and ends with a letter or digit and that `git check-ref-format --branch <name>` prints unchanged.',
+            "   The app's rule for other names has cases Sum does not compute, so choose a name in this form, or ask the user for one.",
+            '6. The path is `<root>/<repository name>/<branch folder>`, used exactly, wherever the setting puts it.',
+            '   Refuse, creating nothing, when anything exists at that path, even a broken symlink, or when the branch already exists in the repository, checked out or not; never reuse a worktree the app or anyone else made.',
+            "7. Fetch the base branch, the one the task names or else `origin`'s default branch, with `git -C <checkout> fetch origin +refs/heads/<base>:refs/remotes/origin/<base>`, and read its commit with `git -C <checkout> rev-parse --verify refs/remotes/origin/<base>^{commit}`.",
+            '   With no `origin`, use the local base branch the task names and say it was not fetched.',
+            '   Record the path and branch in the task note as an uncertain effect, then run `git -C <checkout> worktree add --no-track -b <branch> <path> <commit>`.',
+            '   Never pass `--force`, `-B`, or any other option, and never run `git worktree move`, `prune`, `repair`, `lock`, or `unlock`.',
+            '8. If Git fails, report its error and record that nothing was created; an uncertain result is inspected under [Resume](../sum-resume/SKILL.md) before anything is repeated.',
+            '   On success, confirm that `git -C <path> rev-parse --show-toplevel` prints the path, compared after resolving symlinks, and that `git -C <path> symbolic-ref HEAD` prints `refs/heads/<branch>`.',
+            '   Then write a new random token, such as `uuidgen` prints, to the file `sum-worktree` in the directory `git -C <path> rev-parse --absolute-git-dir` prints.',
+            "   Record in the task note's Sum-made worktree line that Sum created it, with the path, branch, checkout, base commit, root and the setting it came from, and the token.",
+            '   That record and the token file are the only evidence [Finish](../sum-finish/SKILL.md#sum-made-worktrees) accepts that Sum made the worktree.',
+            "The writer's brief names that worktree as its working directory, and no other writer uses it.",
+            'Sum creates, renames, moves, or closes no space for it.',
+            "Read from the app's worktree mod and documentation at 0.1.21 and not exercised in the app: Open worktree lists every checkout `git worktree list` reports, so a Sum-made worktree should appear there among the repository's checkouts, and the app opens a space on it only when the user chooses it.",
+        ])
+        self.assertEqual(heading_section(finish, '### Sum-made worktrees'), [
+            "Sum removes only a worktree it created for a task under [Work's task worktree rule](../sum-work/SKILL.md#task-worktree-for-a-registered-project), and only as this subsection says.",
+            "The Herdr app's worktrees live in the same directory, so a location is never evidence that Sum made a worktree.",
+            "Every other worktree, including each one the app made, is the user's, who removes it through the app's Remove worktree.",
+            "Sum never runs `git worktree prune`, `move`, `repair`, `lock`, or `unlock`, and never deletes a worktree's directory any other way.",
+            "The lead may remove a Sum-made worktree once its task's PR, read by its recorded URL with `gh pr view <url> --json state`, is `MERGED` or `CLOSED`, or when the user says to remove it; a task delivered without a PR keeps its worktree until the user says so.",
+            'It first confirms each of these in the same moment, changing nothing, and at the first that fails or cannot be read it leaves the worktree and reports why:',
+            '1. The task note records that Sum created this worktree, with its path, branch, checkout, and token, and no later record says it was removed.',
+            '2. The file `sum-worktree` in the directory `git -C <path> rev-parse --absolute-git-dir` prints holds exactly the recorded token.',
+            '3. `git -C <checkout> worktree list --porcelain` lists the recorded path, compared after resolving symlinks, with `branch refs/heads/<branch>` and without `locked` or `prunable`.',
+            '4. No task note records an unfinished or queued assignment in the worktree, and `hc ls` shows no live terminal whose working directory is inside it.',
+            "5. It is clean by the [removal preflight](../sum-projects/SKILL.md#removal-preflight)'s standard: `git -C <path> --no-optional-locks status --porcelain --ignored --untracked-files=all --ignore-submodules=none` exits zero and prints nothing, and `git -C <path> ls-files -v` prints no line whose tag is `S` or a lowercase letter, which marks an edit status does not show.",
+            '6. `git -C <path> symbolic-ref -q HEAD` prints `refs/heads/<branch>`, and `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge`, and `rebase-apply` do not exist at the paths `git -C <path> rev-parse --git-path <name>` prints.',
+            '7. `git -C <path> submodule status --recursive` prints no line that starts with anything but `-`.',
+            '8. Nothing lives only in the worktree: `git -C <path> for-each-ref refs/worktree refs/bisect` prints nothing, and `git -C <path> log -g --format=%H HEAD | git -C <path> rev-list --stdin --not --branches --tags --remotes` prints nothing.',
+            'Then run `git -C <checkout> worktree remove <path>`, never with `--force`.',
+            'If Git refuses, report its error and leave the worktree.',
+            'Read back that `git -C <checkout> worktree list --porcelain` no longer lists the path and that nothing exists there, record the removal in the task note, and report it.',
+            'The branch stays; deleting a branch is a separate action the user authorizes.',
+        ])
+        self.assertEqual(heading_section(skill, '## Capacity'), [
+            "A `max=N` token records the user's ceiling on how many writers the lead runs at once for that project, which [Work](../sum-work/SKILL.md#capacity-of-a-registered-project) applies.",
+            "It sits in the line's square brackets with any other token:",
+            '```text',
+            '- billing [max=2] - invoicing service and its admin UI (added 2027-01-01) github.com/acme/billing ~/src/billing',
+            '```',
+            'N is a whole number from 1 up, written in decimal digits with no sign or leading zero.',
+            'A line without the token has no ceiling, and the token grants nothing: it never starts work, and the lead never treats it as a number of writers to reach.',
+            "Set, change, or remove it only on the user's explicit instruction, in the moment, that names the project and, to set or change it, the number, at add or later; the lead never proposes or infers one.",
+            "Before writing, refuse a value that is not such a number, including `0`, and a second `max` token; then replace the whole file as add's step 5 does, read the line back, and report it.",
+            'A line whose `max` token is not such a number does not follow [the format](#format), so it is not an entry until the user corrects it.',
+        ])
+
+        # The sections sit where L6 put them: Work's after intake resolution, Finish's last, Projects' last.
+        work_headings = re.findall(r"^#+ .*$", work, re.M)
+        i = work_headings.index("### Resolve the registered project")
+        self.assertEqual(work_headings[i:i + 4], ["### Resolve the registered project", "### Capacity of a registered project",
+                                                  "### Task worktree for a registered project", "### Optional bounded judgment activation"])
+        self.assertEqual(re.findall(r"^#+ .*$", finish, re.M)[-2:], ["### Cleanup", "### Sum-made worktrees"])
+        self.assertEqual(re.findall(r"^#+ .*$", skill, re.M)[-1], "## Capacity")
+
+        # Every line that names max=N, the token file, or a worktree add, remove, or prune is one L6 owns, so such a rule added elsewhere fails.
+        owned_re = re.compile(r"max=|sum-worktree|worktree (add|remove|prune|move|repair)\b")
+        capacity = heading_section(work, "### Capacity of a registered project")
+        placement = heading_section(work, "### Task worktree for a registered project")
+        removal = heading_section(finish, "### Sum-made worktrees")
+        owned = {
+            "skills/sum-work/SKILL.md": [line for line in capacity + placement if owned_re.search(line)],
+            "skills/sum-finish/SKILL.md": [line for line in removal if owned_re.search(line)],
+            "skills/sum-projects/SKILL.md": [
+                "This version of Sum defines two, `+merge=<host>/<owner>/<repo>`, as [Merge authority](#merge-authority) describes, and `max=N`, as [Capacity](#capacity) describes, and applies no other; when a line carries another, tell the user once that it has no effect.",
+                *[line for line in heading_section(skill, "## Capacity") if owned_re.search(line)],
+            ],
+            "templates/projects.md": [
+                "An optional `max=N` in the same brackets, a whole number from 1 up, is the user's ceiling on how many writers the lead runs at once for the project; it grants nothing and only the user's explicit instruction sets it.",
+            ],
+            "templates/task.md": [
+                "Capacity, when the project's line carries `max=N` (N as read at intake, then for each writer launch N as read again, the count, the tasks counted, and whether the launch went ahead, was queued, or went ahead on the user's instruction for this task), or none:",
+            ],
+            "docs/routing.md": [
+                "A [registered project](../skills/sum-projects/SKILL.md)'s `max=N` ceiling is applied by the lead before routing, as [Work](../skills/sum-work/SKILL.md#capacity-of-a-registered-project) describes, and is never passed as `--repository-limit`.",
+            ],
+        }
+        self.assertEqual(len(owned["skills/sum-work/SKILL.md"]), 4)
+        self.assertEqual(len(owned["skills/sum-finish/SKILL.md"]), 3)
+        self.assertEqual(len(owned["skills/sum-projects/SKILL.md"]), 3)
+        for name, lines in owned.items():
+            self.assertEqual([line for line in (ROOT / name).read_text().splitlines() if owned_re.search(line)], lines, name)
+        for name in ("AGENTS.md", "CLAUDE.md", "skills/README.md", "skills/sum-review/SKILL.md", "skills/sum-resume/SKILL.md",
+                     "skills/sum-develop/SKILL.md", "skills/sum-update/SKILL.md", "skills/sum-project-factory/SKILL.md",
+                     "skills/sum-project-factory/references/operations.md", "docs/architecture.md", "docs/terminology.md"):
+            self.assertNotRegex((ROOT / name).read_text(), owned_re, name)
+
+        # The task note carries both records after the source section's last line, and routing's line follows its repository-limit rule.
+        source = heading_section((ROOT / "templates/task.md").read_text(), "## Source and candidate")
+        self.assertEqual(source[-3:], [
+            "Task record location outside disposable worktrees:",
+            owned["templates/task.md"][0],
+            "Sum-made worktree, when the lead created one (path, branch, checkout, base commit, root and the setting it came from, and token; then created, uncertain, removed, or left for the user, with the reason; private, never published), or none:",
+        ])
+        routing = (ROOT / "docs/routing.md").read_text().splitlines()
+        rule = "`--repository-limit` requires `--repository` in the same reservation; omitting repository identity is invalid rather than silently skipping that cap."
+        self.assertEqual(routing[routing.index(rule) + 1], owned["docs/routing.md"][0])
+
+        # Finish's existing cleanup sentences stay, and the default never forces removal.
+        finish_lines = finish.splitlines()
+        for kept in ("Retain unfinished branches/worktrees and unresolved evidence; never force-reset or delete them to make the task look clean.",
+                     "Use ordinary Git cleanup only after delivery/preservation requirements and user authority are satisfied.",
+                     "Use Git worktrees and separate branches for concurrent writers; do not share a writable checkout or source-generating output tree."):
+            self.assertIn(kept, finish_lines + work.splitlines())
 
     def test_factory_recovery_uses_shared_work_procedures(self):
         factory = ROOT / "skills/sum-project-factory/references/operations.md"

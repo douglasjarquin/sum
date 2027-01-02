@@ -32,6 +32,8 @@ Repository, worktree, branch, and candidate/snapshot identity:
 Candidate state:
 Relevant dirty/untracked inputs and how they remain frozen for review/checks:
 Task record location outside disposable worktrees:
+Capacity, when the project's line carries `max=N` (N as read at intake, then for each writer launch N as read again, the count, the tasks counted, and whether the launch went ahead, was queued, or went ahead on the user's instruction for this task), or none:
+Sum-made worktree, when the lead created one (path, branch, checkout, base commit, root and the setting it came from, and token; then created, uncertain, removed, or left for the user, with the reason; private, never published), or none:
 
 ## Helpers and checks
 

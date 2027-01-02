@@ -16,4 +16,5 @@ The name is one word of letters, digits, `.`, `-`, or `_`, unique in this file, 
 The description only helps the lead match requests; project knowledge stays in the repository.
 The path is the absolute or `~/` path of a checkout registered where it is.
 An optional `[+merge=<host>/<owner>/<repo>]` between the name and the description records the user's standing merge grant for that forge repository, and its identity is the line's recorded identity; only the user's explicit instruction adds it, and deleting it revokes the grant at once.
+An optional `max=N` in the same brackets, a whole number from 1 up, is the user's ceiling on how many writers the lead runs at once for the project; it grants nothing and only the user's explicit instruction sets it.
 Entries go below this line.

@@ -208,3 +208,27 @@ Only the task-note owner replaces the task note.
 A bounded helper never edits or replaces the parent's task note.
 It writes confirmed effects, each uncertain external attempt together with the exact target, recipient, or receipt to check before repeating it, the unfinished next step, and any unsaved-information disclosure to its assigned report, then sends that report pointer to its immediate parent.
 Report what changed, how it was checked, what shipped, and what remains; no unattended completion is promised after this conversation ends.
+
+### Sum-made worktrees
+
+Sum removes only a worktree it created for a task under [Work's task worktree rule](../sum-work/SKILL.md#task-worktree-for-a-registered-project), and only as this subsection says.
+The Herdr app's worktrees live in the same directory, so a location is never evidence that Sum made a worktree.
+Every other worktree, including each one the app made, is the user's, who removes it through the app's Remove worktree.
+Sum never runs `git worktree prune`, `move`, `repair`, `lock`, or `unlock`, and never deletes a worktree's directory any other way.
+
+The lead may remove a Sum-made worktree once its task's PR, read by its recorded URL with `gh pr view <url> --json state`, is `MERGED` or `CLOSED`, or when the user says to remove it; a task delivered without a PR keeps its worktree until the user says so.
+It first confirms each of these in the same moment, changing nothing, and at the first that fails or cannot be read it leaves the worktree and reports why:
+
+1. The task note records that Sum created this worktree, with its path, branch, checkout, and token, and no later record says it was removed.
+2. The file `sum-worktree` in the directory `git -C <path> rev-parse --absolute-git-dir` prints holds exactly the recorded token.
+3. `git -C <checkout> worktree list --porcelain` lists the recorded path, compared after resolving symlinks, with `branch refs/heads/<branch>` and without `locked` or `prunable`.
+4. No task note records an unfinished or queued assignment in the worktree, and `hc ls` shows no live terminal whose working directory is inside it.
+5. It is clean by the [removal preflight](../sum-projects/SKILL.md#removal-preflight)'s standard: `git -C <path> --no-optional-locks status --porcelain --ignored --untracked-files=all --ignore-submodules=none` exits zero and prints nothing, and `git -C <path> ls-files -v` prints no line whose tag is `S` or a lowercase letter, which marks an edit status does not show.
+6. `git -C <path> symbolic-ref -q HEAD` prints `refs/heads/<branch>`, and `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `rebase-merge`, and `rebase-apply` do not exist at the paths `git -C <path> rev-parse --git-path <name>` prints.
+7. `git -C <path> submodule status --recursive` prints no line that starts with anything but `-`.
+8. Nothing lives only in the worktree: `git -C <path> for-each-ref refs/worktree refs/bisect` prints nothing, and `git -C <path> log -g --format=%H HEAD | git -C <path> rev-list --stdin --not --branches --tags --remotes` prints nothing.
+
+Then run `git -C <checkout> worktree remove <path>`, never with `--force`.
+If Git refuses, report its error and leave the worktree.
+Read back that `git -C <checkout> worktree list --porcelain` no longer lists the path and that nothing exists there, record the removal in the task note, and report it.
+The branch stays; deleting a branch is a separate action the user authorizes.

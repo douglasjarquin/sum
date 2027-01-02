@@ -41,7 +41,8 @@ An entry is a line that starts with `- ` outside a code block:
   A line without a path names a repository at `projects/<name>` inside [the Sum checkout](#repositories-under-projects); only clone and create write such a line.
 
 Square-bracket tokens between the name and the description are reserved for later fields.
-This version of Sum defines one, `+merge=<host>/<owner>/<repo>`, as [Merge authority](#merge-authority) describes, and applies no other; when a line carries another, tell the user once that it has no effect.
+This version of Sum defines two, `+merge=<host>/<owner>/<repo>`, as [Merge authority](#merge-authority) describes, and `max=N`, as [Capacity](#capacity) describes, and applies no other; when a line carries another, tell the user once that it has no effect.
+Tokens in one pair of brackets are separated by single spaces, and each appears at most once.
 A line that starts with `- ` but does not follow this format is not an entry: report it to the user once and leave it unchanged.
 Other lines, such as the heading and the template's notes, are not entries.
 
@@ -236,3 +237,18 @@ A current user instruction such as "don't merge this one" withholds that merge a
 
 A changed `origin`, a moved checkout, a line whose recorded identity no longer matches the live checkout, or a token whose identity differs from the line's recorded identity voids the grant until the user confirms it again through the grant steps above.
 The lead reports the recorded and the live values and merges nothing; it never rewrites the token or the path to follow a new remote or location.
+
+## Capacity
+
+A `max=N` token records the user's ceiling on how many writers the lead runs at once for that project, which [Work](../sum-work/SKILL.md#capacity-of-a-registered-project) applies.
+It sits in the line's square brackets with any other token:
+
+```text
+- billing [max=2] - invoicing service and its admin UI (added 2027-01-01) github.com/acme/billing ~/src/billing
+```
+
+N is a whole number from 1 up, written in decimal digits with no sign or leading zero.
+A line without the token has no ceiling, and the token grants nothing: it never starts work, and the lead never treats it as a number of writers to reach.
+Set, change, or remove it only on the user's explicit instruction, in the moment, that names the project and, to set or change it, the number, at add or later; the lead never proposes or infers one.
+Before writing, refuse a value that is not such a number, including `0`, and a second `max` token; then replace the whole file as add's step 5 does, read the line back, and report it.
+A line whose `max` token is not such a number does not follow [the format](#format), so it is not an entry until the user corrects it.
